@@ -112,8 +112,8 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
         )
     if source.name == "cuda_collision.cuh":
         warp_guard = "#if __HIP_ARCH__ >= 800"
-        if output.count(warp_guard) != 2:
-            raise ValueError("expected two NVIDIA warp reduction guards")
+        if output.count(warp_guard) != 1:
+            raise ValueError("expected one NVIDIA warp reduction guard")
         output = output.replace(
             warp_guard,
             "#if defined(__HIP_PLATFORM_NVIDIA__) && "

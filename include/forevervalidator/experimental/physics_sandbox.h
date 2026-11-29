@@ -65,6 +65,9 @@ struct PhysicsSandboxOptions {
             PhysicsSandboxTimelineMode::RecordedReplay;
     // Required in canonical mode and unset in recorded-replay mode.
     std::optional<std::uint32_t> simulationHorizonMs;
+    // Canonical mode: the race's validation seed (a replay records one; a
+    // standalone challenge has 0). Unset keeps the scenario's own.
+    std::optional<std::uint32_t> validationSeed;
 };
 
 enum class PhysicsSandboxInputAction : std::uint8_t {
@@ -322,11 +325,33 @@ struct PhysicsSandboxCheckpointTrigger {
     std::vector<PhysicsSandboxCollisionTriangle> triangles;
 };
 
+// What the race reads from the map besides its world: the environments,
+// the car, the play mode and how the race ends.
+struct PhysicsSandboxRaceRules {
+    MapEnvironment mapEnvironment = MapEnvironment::Unknown;
+    MapEnvironment decorationEnvironment = MapEnvironment::Unknown;
+    VehicleModel vehicleModel = VehicleModel::Unknown;
+    PlayMode playMode = PlayMode::Race;
+    bool lapRace = false;
+    // The laps to finish (1 unless lapRace).
+    std::uint32_t requiredLaps = 1u;
+    // A stunts race's time limit; 0 in the other modes.
+    std::uint32_t stuntsTimeLimitMs = 0u;
+};
+
+bool operator==(const PhysicsSandboxRaceRules &a,
+                const PhysicsSandboxRaceRules &b) noexcept;
+inline bool operator!=(const PhysicsSandboxRaceRules &a,
+                       const PhysicsSandboxRaceRules &b) noexcept {
+    return !(a == b);
+}
+
 struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxCollisionTriangle> collisionTriangles;
     // Car-local: the car's collision shapes at rest.
     std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
     std::vector<PhysicsSandboxCheckpointTrigger> checkpointTriggers;
+    PhysicsSandboxRaceRules raceRules;
 };
 
 struct PhysicsSandboxAcceptedCheckpointEvent {
@@ -604,6 +629,12 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     LogicalAnd,
     NotEqual,
     LogicalOr,
+    // abs(x), sqrt(x), round(x) (halves away from zero), min(a, b), max(a, b)
+    Absolute,
+    SquareRoot,
+    Round,
+    Minimum,
+    Maximum,
 };
 
 enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
@@ -651,6 +682,15 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     CurrentTime,
     CheckpointCount,
     CompletedLaps,
+    // The tick's inputs as the car takes them (steering in script units,
+    // -65536..65536; accelerate and brake 0..1), the race time (s), and the
+    // map's checkpoints per lap and laps to finish.
+    InputSteer,
+    InputAccelerate,
+    InputBrake,
+    RaceTime,
+    MapCheckpoints,
+    MapLaps,
 };
 
 struct PhysicsSandboxCudaConditionInstruction {
@@ -928,6 +968,9 @@ public:
             double lastRestartTimeSeconds) noexcept;
     PhysicsSandboxResult<bool> UpdateChangedSegmentCount(
             std::uint32_t changedSegmentCount) noexcept;
+    // How long creating the session took, by stage ("world 812 ms, gpu
+    // engine 40 ms, ..."); empty when not measured (twin sessions only).
+    std::string SetupTimes() const;
 
 private:
     struct Impl;

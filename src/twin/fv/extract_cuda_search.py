@@ -16,7 +16,8 @@ atomics or intrinsics); the script refuses to emit anything that is not.
 --device: the mutation functions only (IsAnalog .. ApplyModifier), with their
 CUDA qualifiers kept, for the GPU twin session's generation on the device
 (src/twin/fv/twin_search_device.cu); FV's generator class becomes
-DeviceMt19937Fv (the device file's own DeviceMt19937 is checked against it).
+DeviceMt19937Fv and its NormalizeEvents NormalizeEventsFv (the device file's
+own DeviceMt19937 and NormalizeEvents are checked against them).
 
 --judge: the evaluator's types and functions with their CUDA qualifiers, for
 the twin GPU engine's judge (src/twin/gpu/tw_gpu_judge.cuh): the evaluator
@@ -227,6 +228,9 @@ def main() -> int:
             # the device copy brings its own generator (same draws, verified against this one at start): FV's class
             # stays as the reference, renamed
             text = re.sub(r"\bDeviceMt19937\b", "DeviceMt19937Fv", text)
+        if device and entity == "NormalizeEvents":
+            # likewise the normalization (the device file's NormalizeEvents, which ApplyModifier calls, is checked against it)
+            text = re.sub(r"\bNormalizeEvents\b", "NormalizeEventsFv", text)
         if not device:
             text = text.replace("__host__ __device__ ", "").replace("__device__ ", "")
             text = text.replace("__forceinline__ ", "inline ").replace("__noinline__ ", "")

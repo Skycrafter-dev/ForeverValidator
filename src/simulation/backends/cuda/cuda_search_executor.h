@@ -88,6 +88,12 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     LogicalAnd,
     NotEqual,
     LogicalOr,
+    // abs(x), sqrt(x), round(x) (halves away from zero), min(a, b), max(a, b)
+    Absolute,
+    SquareRoot,
+    Round,
+    Minimum,
+    Maximum,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {
@@ -135,6 +141,15 @@ enum class CudaSearchConditionValue : std::uint32_t {
     CurrentTime,
     CheckpointCount,
     CompletedLaps,
+    // The tick's inputs as the car takes them (steering in script units,
+    // -65536..65536; accelerate and brake 0..1), the race time (s), and the
+    // map's checkpoints per lap and laps to finish.
+    InputSteer,
+    InputAccelerate,
+    InputBrake,
+    RaceTime,
+    MapCheckpoints,
+    MapLaps,
 };
 
 struct CudaSearchConditionInstruction {

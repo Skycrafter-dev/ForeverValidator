@@ -48,6 +48,8 @@ struct ReplayPuzzleBlockStockEntry {
 
 struct ReplayChallengeMetadata {
     std::string mapName;
+    // The map's own identifier: unique id, collection and author.
+    ReplayArchiveIdentifier mapIdentifier;
     ReplayArchiveIdentifier challengeVehicle;
     std::optional<EChallengePlayMode> playMode;
     std::optional<std::uint32_t> stuntsTimeLimitMs;

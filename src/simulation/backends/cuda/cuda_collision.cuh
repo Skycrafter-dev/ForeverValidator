@@ -248,6 +248,8 @@ __device__ inline const GmIso4 &ShapeWorldAt(
             scratch.slot];
 }
 
+// The unified moving bounds occupy the first shape pose slot: the cached
+// broad phase recomputes shape poses instead of storing them.
 __device__ inline GmBoxAligned UnifiedMovingBoundsAt(
         const CudaCollisionSearchScratch &scratch) {
     GmBoxAligned result;
@@ -407,6 +409,7 @@ __device__ inline void Clear(Scratch &scratch) {
     }
     scratch.overflow = false;
     scratch.overflowReason = OverflowReason::None;
+    scratch.contactBlocks.count = 0u;
 }
 
 template <typename Scratch>
@@ -709,31 +712,6 @@ __device__ inline GmBoxAligned ExpandBoundsAlong(
     };
 }
 
-__device__ inline GmBoxAligned IncludeBounds(
-        const GmBoxAligned &left,
-        const GmBoxAligned &right) {
-    const GmVec3 lower = {
-            fminf(left.center.x - left.halfExtents.x,
-                  right.center.x - right.halfExtents.x),
-            fminf(left.center.y - left.halfExtents.y,
-                  right.center.y - right.halfExtents.y),
-            fminf(left.center.z - left.halfExtents.z,
-                  right.center.z - right.halfExtents.z),
-    };
-    const GmVec3 upper = {
-            fmaxf(left.center.x + left.halfExtents.x,
-                  right.center.x + right.halfExtents.x),
-            fmaxf(left.center.y + left.halfExtents.y,
-                  right.center.y + right.halfExtents.y),
-            fmaxf(left.center.z + left.halfExtents.z,
-                  right.center.z + right.halfExtents.z),
-    };
-    return {
-            Scale(Add(lower, upper), 0.5f),
-            Scale(Subtract(upper, lower), 0.5f),
-    };
-}
-
 __device__ inline void ExpandBoundsForRounding(
         GmBoxAligned &bounds) {
     constexpr float FloatEpsilon =
@@ -949,7 +927,10 @@ __device__ inline void TransformNewCollisions(
     }
 }
 
-template <bool TrackDiagnostics, typename Scratch>
+template <
+        bool TrackDiagnostics,
+        bool UseMeshCellCache = false,
+        typename Scratch>
 __device__ inline int SphereMesh(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -959,7 +940,9 @@ __device__ inline int SphereMesh(
         const CudaVehicleCollisionShape &shape,
         std::uint32_t shapeIndex,
         const GmIso4 &shapeWorld,
-        Scratch &scratch) {
+        Scratch &scratch,
+        std::uint32_t cachedCellFirst = 0u,
+        std::uint32_t cachedCellCount = 0u) {
     const float radius = shape.localBounds.halfExtents.y;
     const GmIso4 sphereToMesh =
             Compose(shapeWorld, surface.worldToLocal);
@@ -986,23 +969,36 @@ __device__ inline int SphereMesh(
                     scene, scene->octreeCells);
     int hit = 0;
     std::uint32_t cell = 0u;
-    while (cell < surface.octreeCellCount) {
+    std::uint32_t cachedCell = 0u;
+    while (UseMeshCellCache
+                   ? cachedCell < cachedCellCount
+                   : cell < surface.octreeCellCount) {
         if constexpr (TrackDiagnostics) {
             ++scratch.meshCellVisits;
         }
+        std::uint32_t cellIndex = cell;
+        if constexpr (UseMeshCellCache) {
+            cellIndex = MeshCellAt(
+                    scratch, cachedCellFirst + cachedCell);
+            ++cachedCell;
+        }
         const CudaSceneOctreeCell &entry =
-                cells[surface.firstOctreeCell + cell];
+                cells[surface.firstOctreeCell + cellIndex];
         if (!BoundsIntersect(sphereBox, entry.bounds)) {
-            cell += entry.subtreeEntryCount;
+            if constexpr (!UseMeshCellCache) {
+                cell += entry.subtreeEntryCount;
+            }
             continue;
         }
         if constexpr (TrackDiagnostics) {
             ++scratch.meshCellIntersections;
         }
-        ++cell;
-        if (!entry.containsTriangle ||
-            entry.triangleIndex >= surface.triangleCount) {
-            continue;
+        if constexpr (!UseMeshCellCache) {
+            ++cell;
+            if (!entry.containsTriangle ||
+                entry.triangleIndex >= surface.triangleCount) {
+                continue;
+            }
         }
         if constexpr (TrackDiagnostics) {
             ++scratch.meshTriangleCells;
@@ -1494,11 +1490,9 @@ __device__ inline void EllipsoidMeshPairCached(
 // Preserve octree preorder while caching only triangle leaves. Each live
 // shape still applies the authoritative bounds and triangle tests, so its
 // contacts remain an ordered subset of this conservative union query.
-template<bool UnifiedBounds = false>
 __device__ inline void BuildMeshCellCache(
         const CudaPackedSceneHeader *scene,
         const CudaSceneSurface *surfaces,
-        std::uint32_t collisionShapeCount,
         CudaCollisionSearchScratch &scratch) {
     const CudaSceneOctreeCell *cells =
             SceneSection<CudaSceneOctreeCell>(
@@ -1523,31 +1517,9 @@ __device__ inline void BuildMeshCellCache(
             scratch.meshCacheValid = false;
             return;
         }
-        GmBoxAligned worldBounds;
-        bool hasBounds = false;
-        if constexpr (UnifiedBounds) {
-            worldBounds = UnifiedMovingBoundsAt(scratch);
-            hasBounds = true;
-        } else {
-            for (std::uint32_t traversal = 0u;
-                 traversal < collisionShapeCount;
-                 ++traversal) {
-                if ((hit.shapeMask & (1u << traversal)) == 0u) {
-                    continue;
-                }
-                const GmBoxAligned shapeBounds =
-                        MovingBoundsAt(scratch, traversal);
-                worldBounds = hasBounds
-                        ? IncludeBounds(worldBounds, shapeBounds)
-                        : shapeBounds;
-                hasBounds = true;
-            }
-        }
-        if (!hasBounds) {
-            continue;
-        }
         GmBoxAligned localBounds =
-                TransformBox(worldBounds, surface.worldToLocal);
+                TransformBox(UnifiedMovingBoundsAt(scratch),
+                             surface.worldToLocal);
         ExpandBoundsForRounding(localBounds);
         std::uint32_t cell = 0u;
         while (cell < surface.octreeCellCount) {
@@ -1593,6 +1565,11 @@ __device__ inline bool NearlyEqual(
 template <typename Scratch>
 __device__ inline void MergeShapeContacts(
         Scratch &scratch) {
+    if (scratch.shapeCollisionCount == 0u) return;
+    // Detection runs group by group, so the first contact names the group
+    // the shape first collided in.
+    const std::uint32_t firstActor =
+            ShapeCollisionAt(scratch, 0u).staticActorIndex;
     const std::uint32_t firstTarget =
             scratch.collisionCount;
     for (std::uint32_t index = 0u;
@@ -1627,6 +1604,79 @@ __device__ inline void MergeShapeContacts(
         }
     }
     scratch.shapeCollisionCount = 0u;
+    CudaContactBlocks &blocks = scratch.contactBlocks;
+    if (blocks.count >= ContactBlockCapacity) {
+        scratch.overflow = true;
+        scratch.overflowReason = OverflowReason::ContactBlockCapacity;
+        return;
+    }
+    blocks.end[blocks.count] =
+            static_cast<std::uint16_t>(scratch.collisionCount);
+    blocks.firstActor[blocks.count] = firstActor;
+    ++blocks.count;
+}
+
+// The CPU queues each moving shape's merged contacts when the shape first
+// collides and appends them after detection: by target group (1, 3, 4),
+// then traversal. Detection here goes shape by shape, so blocks of shapes
+// that first collided in a later group move behind the others. Contacts
+// that compare equal for the response sort (a wheel on two coplanar
+// surfaces) keep this order, and the last one names the wheel's material.
+template <typename Scratch>
+__device__ inline void OrderContactBlocks(
+        Scratch &scratch,
+        const CudaPackedSceneHeader *scene) {
+    const CudaContactBlocks &blocks = scratch.contactBlocks;
+    if (blocks.count < 2u) return;
+    const CudaSceneActor *actors =
+            SceneSection<CudaSceneActor>(scene, scene->actors);
+    std::uint32_t rank[ContactBlockCapacity];
+    std::uint32_t length[ContactBlockCapacity];
+    bool ordered = true;
+    for (std::uint32_t block = 0u; block < blocks.count; ++block) {
+        const std::uint32_t group = static_cast<std::uint32_t>(
+                actors[blocks.firstActor[block]].
+                        itemProperties.collisionGroup);
+        rank[block] = group == 1u ? 0u : group == 3u ? 1u : 2u;
+        length[block] = blocks.end[block] -
+                (block == 0u ? 0u : blocks.end[block - 1u]);
+        if (block != 0u && rank[block - 1u] > rank[block]) {
+            ordered = false;
+        }
+    }
+    if (ordered) return;
+    const auto reverse = [&scratch](std::uint32_t first,
+                                    std::uint32_t last) {
+        while (first + 1u < last) {
+            --last;
+            SwapOrdered(scratch, first, last);
+            ++first;
+        }
+    };
+    std::uint32_t start = length[0];
+    for (std::uint32_t block = 1u; block < blocks.count; ++block) {
+        const std::uint32_t insertedLength = length[block];
+        std::uint32_t current = block;
+        std::uint32_t currentStart = start;
+        while (current != 0u && rank[current - 1u] > rank[current]) {
+            const std::uint32_t previousStart =
+                    currentStart - length[current - 1u];
+            const std::uint32_t currentEnd =
+                    currentStart + length[current];
+            reverse(previousStart, currentStart);
+            reverse(currentStart, currentEnd);
+            reverse(previousStart, currentEnd);
+            const std::uint32_t swappedRank = rank[current];
+            rank[current] = rank[current - 1u];
+            rank[current - 1u] = swappedRank;
+            const std::uint32_t swappedLength = length[current];
+            length[current] = length[current - 1u];
+            length[current - 1u] = swappedLength;
+            currentStart = previousStart;
+            --current;
+        }
+        start += insertedLength;
+    }
 }
 
 __device__ inline GmIso4 BodyPose(
@@ -1685,28 +1735,6 @@ __device__ inline GmIso4 ShapeWorldPose(
     return world;
 }
 
-template<typename Scratch>
-__device__ inline GmIso4 CachedShapeWorldPose(
-        std::uint32_t shapeIndex,
-        const CudaVehicleCollisionShape *shapes,
-        const CudaCandidatePhysicsState &candidate,
-        const GmIso4 &bodyPose,
-        const Scratch &scratch) {
-    const CudaVehicleCollisionShape &shape =
-            shapes[shapeIndex];
-    if (shape.wheelIndex == UINT32_MAX &&
-        shape.parentShapeIndex < shapeIndex &&
-        shapes[shape.parentShapeIndex].traversalOrder ==
-                shape.parentShapeIndex) {
-        return Compose(
-                shape.localPose,
-                ShapeWorldAt(
-                        scratch, shape.parentShapeIndex));
-    }
-    return ShapeWorldPose(
-            shapeIndex, shapes, candidate, bodyPose);
-}
-
 template <typename Left, typename Right>
 __device__ inline int CompareForResponse(
         const Left &left,
@@ -1748,10 +1776,14 @@ __device__ inline int CompareForResponse(
 
 template <typename Scratch>
 __device__ inline void SortForResponse(
-        Scratch &scratch) {
+        Scratch &scratch,
+        const CudaPackedSceneHeader *scene = nullptr) {
     constexpr std::uint32_t Cutoff = 8u;
     constexpr std::uint32_t StackSize = 30u;
     InitializeResponseOrder(scratch);
+    if (scene != nullptr) {
+        OrderContactBlocks(scratch, scene);
+    }
     if (scratch.collisionCount < 2u) return;
     std::uint32_t lowStack[StackSize]{};
     std::uint32_t highStack[StackSize]{};
@@ -1960,8 +1992,7 @@ __device__ inline Status Detect(
                 !TriggerOnly &&
                 scratch.surfaceCacheEnabled &&
                 (EightOrderedEllipsoids ||
-                 collisionShapeCount == 5u ||
-                 collisionShapeCount == CachedShapeCount) &&
+                 collisionShapeCount <= CachedShapeCount) &&
                 scratch.shapeCapacity >= collisionShapeCount;
         bool refreshSurfaceCache = !scratch.surfaceCacheValid;
         if (useSurfaceCache) {
@@ -1969,12 +2000,16 @@ __device__ inline Status Detect(
                  traversal < collisionShapeCount;
                  ++traversal) {
                 const std::uint32_t shapeIndex = traversal;
-                if constexpr (!EightOrderedEllipsoids) {
+                if constexpr (!EightOrderedEllipsoids && !TrustedInputs) {
                     if (shapes[shapeIndex].traversalOrder != traversal ||
-                        shapes[shapeIndex].surfaceType !=
-                                static_cast<std::uint32_t>(
-                                        GmSurf::EGmSurfType::
-                                                Ellipsoid)) {
+                        (shapes[shapeIndex].surfaceType !=
+                                 static_cast<std::uint32_t>(
+                                         GmSurf::EGmSurfType::
+                                                 Ellipsoid) &&
+                         shapes[shapeIndex].surfaceType !=
+                                 static_cast<std::uint32_t>(
+                                         GmSurf::EGmSurfType::
+                                                 Sphere))) {
                         useSurfaceCache = false;
                         break;
                     }
@@ -1999,133 +2034,96 @@ __device__ inline Status Detect(
                                       candidate, bodyPose);
                 } else {
                     shapeWorld =
-                            detail::CachedShapeWorldPose(
+                            detail::ShapeWorldPose(
                                     shapeIndex, shapes,
-                                    candidate, bodyPose, scratch);
-                    detail::ShapeWorldAt(scratch, traversal) =
-                            shapeWorld;
+                                    candidate, bodyPose);
                 }
                 const GmBoxAligned movingBounds =
                         detail::TransformBox(
                                 shapes[shapeIndex].localBounds,
                                 shapeWorld);
-                if constexpr (EightOrderedEllipsoids) {
-                    if (!refreshSurfaceCache &&
-                        !detail::BoundsContain(
-                                detail::MovingBoundsAt(
-                                        scratch, traversal),
-                        movingBounds)) {
-                        refreshSurfaceCache = true;
-                    }
-                } else {
-                    if (!refreshSurfaceCache &&
-                        !detail::BoundsContain(
-                                detail::MovingBoundsAt(
-                                        scratch, traversal),
-                                movingBounds)) {
-                        refreshSurfaceCache = true;
-                        for (std::uint32_t previous = 0u;
-                             previous < traversal;
-                             ++previous) {
+                if (!refreshSurfaceCache &&
+                    !detail::BoundsContain(
                             detail::MovingBoundsAt(
-                                    scratch, previous) =
-                                    detail::ExpandBoundsAlong(
-                                            detail::TransformBox(
-                                                    shapes[previous].
-                                                            localBounds,
-                                                    detail::ShapeWorldAt(
-                                                            scratch,
-                                                            previous)),
-                                            surfaceCacheTravel,
-                                            SurfaceCacheMargin);
-                        }
-                    }
-                    if (refreshSurfaceCache) {
-                        detail::MovingBoundsAt(
-                                scratch, traversal) =
-                                detail::ExpandBoundsAlong(
-                                        movingBounds,
-                                        surfaceCacheTravel,
-                                        SurfaceCacheMargin);
-                    }
+                                    scratch, traversal),
+                            movingBounds)) {
+                    refreshSurfaceCache = true;
                 }
             }
-            if constexpr (EightOrderedEllipsoids) {
-                if (refreshSurfaceCache) {
-                    bool hasUnifiedMovingBounds = false;
-                    GmVec3 unifiedLower;
-                    GmVec3 unifiedUpper;
-                    for (std::uint32_t traversal = 0u;
-                         traversal < collisionShapeCount;
-                         ++traversal) {
-                        GmIso4 shapeWorld;
-                        shapeWorld =
-                                detail::ShapeWorldPose(
-                                        traversal, shapes,
-                                        candidate, bodyPose);
-                        const GmBoxAligned movingBounds =
-                                detail::TransformBox(
-                                        shapes[traversal].localBounds,
-                                        shapeWorld);
-                        GmBoxAligned cachedBounds =
-                                detail::ExpandBoundsAlong(
-                                        movingBounds,
-                                        surfaceCacheTravel,
-                                        SurfaceCacheMargin);
-                        detail::ExpandBoundsForRounding(
-                                cachedBounds);
-                        detail::MovingBoundsAt(
-                                scratch, traversal) = cachedBounds;
-                        const GmVec3 lower = {
-                                cachedBounds.center.x -
-                                        cachedBounds.halfExtents.x,
-                                cachedBounds.center.y -
-                                        cachedBounds.halfExtents.y,
-                                cachedBounds.center.z -
-                                        cachedBounds.halfExtents.z,
-                        };
-                        const GmVec3 upper = {
-                                cachedBounds.center.x +
-                                        cachedBounds.halfExtents.x,
-                                cachedBounds.center.y +
-                                        cachedBounds.halfExtents.y,
-                                cachedBounds.center.z +
-                                        cachedBounds.halfExtents.z,
-                        };
-                        if (hasUnifiedMovingBounds) {
-                            unifiedLower = {
-                                    fminf(unifiedLower.x, lower.x),
-                                    fminf(unifiedLower.y, lower.y),
-                                    fminf(unifiedLower.z, lower.z),
-                            };
-                            unifiedUpper = {
-                                    fmaxf(unifiedUpper.x, upper.x),
-                                    fmaxf(unifiedUpper.y, upper.y),
-                                    fmaxf(unifiedUpper.z, upper.z),
-                            };
-                        } else {
-                            unifiedLower = lower;
-                            unifiedUpper = upper;
-                            hasUnifiedMovingBounds = true;
-                        }
-                    }
-                    GmBoxAligned unifiedMovingBounds = {
-                            detail::Scale(
-                                    detail::Add(
-                                            unifiedLower,
-                                            unifiedUpper),
-                                    0.5f),
-                            detail::Scale(
-                                    detail::Subtract(
-                                            unifiedUpper,
-                                            unifiedLower),
-                                    0.5f),
-                    };
+            if (refreshSurfaceCache) {
+                bool hasUnifiedMovingBounds = false;
+                GmVec3 unifiedLower;
+                GmVec3 unifiedUpper;
+                for (std::uint32_t traversal = 0u;
+                     traversal < collisionShapeCount;
+                     ++traversal) {
+                    GmIso4 shapeWorld;
+                    shapeWorld =
+                            detail::ShapeWorldPose(
+                                    traversal, shapes,
+                                    candidate, bodyPose);
+                    const GmBoxAligned movingBounds =
+                            detail::TransformBox(
+                                    shapes[traversal].localBounds,
+                                    shapeWorld);
+                    GmBoxAligned cachedBounds =
+                            detail::ExpandBoundsAlong(
+                                    movingBounds,
+                                    surfaceCacheTravel,
+                                    SurfaceCacheMargin);
                     detail::ExpandBoundsForRounding(
-                            unifiedMovingBounds);
-                    detail::StoreUnifiedMovingBounds(
-                            scratch, unifiedMovingBounds);
+                            cachedBounds);
+                    detail::MovingBoundsAt(
+                            scratch, traversal) = cachedBounds;
+                    const GmVec3 lower = {
+                            cachedBounds.center.x -
+                                    cachedBounds.halfExtents.x,
+                            cachedBounds.center.y -
+                                    cachedBounds.halfExtents.y,
+                            cachedBounds.center.z -
+                                    cachedBounds.halfExtents.z,
+                    };
+                    const GmVec3 upper = {
+                            cachedBounds.center.x +
+                                    cachedBounds.halfExtents.x,
+                            cachedBounds.center.y +
+                                    cachedBounds.halfExtents.y,
+                            cachedBounds.center.z +
+                                    cachedBounds.halfExtents.z,
+                    };
+                    if (hasUnifiedMovingBounds) {
+                        unifiedLower = {
+                                fminf(unifiedLower.x, lower.x),
+                                fminf(unifiedLower.y, lower.y),
+                                fminf(unifiedLower.z, lower.z),
+                        };
+                        unifiedUpper = {
+                                fmaxf(unifiedUpper.x, upper.x),
+                                fmaxf(unifiedUpper.y, upper.y),
+                                fmaxf(unifiedUpper.z, upper.z),
+                        };
+                    } else {
+                        unifiedLower = lower;
+                        unifiedUpper = upper;
+                        hasUnifiedMovingBounds = true;
+                    }
                 }
+                GmBoxAligned unifiedMovingBounds = {
+                        detail::Scale(
+                                detail::Add(
+                                        unifiedLower,
+                                        unifiedUpper),
+                                0.5f),
+                        detail::Scale(
+                                detail::Subtract(
+                                        unifiedUpper,
+                                        unifiedLower),
+                                0.5f),
+                };
+                detail::ExpandBoundsForRounding(
+                        unifiedMovingBounds);
+                detail::StoreUnifiedMovingBounds(
+                        scratch, unifiedMovingBounds);
             }
         }
         if (useSurfaceCache && refreshSurfaceCache) {
@@ -2140,147 +2138,72 @@ __device__ inline Status Detect(
                 const CudaSceneAccelerationRange range =
                         scene->accelerationGroups[group - 1u];
                 if (range.cellCount <= 1u) continue;
-                if constexpr (EightOrderedEllipsoids) {
-                    std::uint32_t cursor = 0u;
-                    for (;;) {
-                        std::uint32_t index = cursor;
+                std::uint32_t cursor = 0u;
+                for (;;) {
+                    std::uint32_t index = cursor;
 #if __CUDA_ARCH__ >= 800
-                        if constexpr (WarpCoherentAcceleration) {
-                            index = __reduce_min_sync(
-                                    __activemask(), index);
-                        }
-#endif
-                        if (index >= range.cellCount) break;
-                        std::uint32_t shapeMask = 0u;
-                        if (cursor == index) {
-                            const CudaSceneAccelerationCell &cell =
-                                    acceleration[
-                                            range.firstCell + index];
-                            const bool intersects =
-                                    detail::BoundsIntersect(
-                                            detail::
-                                                    UnifiedMovingBoundsAt(
-                                                            scratch),
-                                            cell.bounds);
-                            cursor = index +
-                                    (intersects
-                                             ? 1u
-                                             : cell.subtreeEntryCount);
-                            if (intersects &&
-                                cell.surfaceIndex != UINT32_MAX &&
-                                cell.surfaceIndex <
-                                        scene->surfaces.count) {
-                                for (std::uint32_t traversal = 0u;
-                                     traversal <
-                                             collisionShapeCount;
-                                     ++traversal) {
-                                    if (detail::BoundsIntersect(
-                                                detail::
-                                                        MovingBoundsAt(
-                                                                scratch,
-                                                                traversal),
-                                                cell.bounds)) {
-                                        shapeMask |=
-                                                1u << traversal;
-                                    }
-                                }
-                            }
-                            if (shapeMask != 0u) {
-                                if (scratch.surfaceHitCount >=
-                                    SurfaceHitCapacity) {
-                                    useSurfaceCache = false;
-                                } else {
-                                    detail::SurfaceHitAt(
-                                            scratch,
-                                            scratch.
-                                                    surfaceHitCount++) = {
-                                            cell.surfaceIndex,
-                                            shapeMask};
-                                }
-                            }
-                        }
-                        if (!useSurfaceCache) break;
+                    if constexpr (WarpCoherentAcceleration) {
+                        index = __reduce_min_sync(
+                                __activemask(), index);
                     }
-                    if (!useSurfaceCache) break;
-                } else {
-                    std::uint32_t cursors[CachedShapeCount];
-#pragma unroll
-                    for (std::uint32_t traversal = 0u;
-                         traversal < CachedShapeCount;
-                         ++traversal) {
-                        cursors[traversal] =
-                                traversal < collisionShapeCount
-                                ? 0u
-                                : range.cellCount;
-                    }
-                    for (;;) {
-                        std::uint32_t index = range.cellCount;
-#pragma unroll
-                        for (std::uint32_t traversal = 0u;
-                             traversal < CachedShapeCount;
-                             ++traversal) {
-                            if (cursors[traversal] < index) {
-                                index = cursors[traversal];
-                            }
-                        }
-#if __CUDA_ARCH__ >= 800
-                        if constexpr (WarpCoherentAcceleration) {
-                            index = __reduce_min_sync(
-                                    __activemask(), index);
-                        }
 #endif
-                        if (index >= range.cellCount) break;
+                    if (index >= range.cellCount) break;
+                    std::uint32_t shapeMask = 0u;
+                    if (cursor == index) {
                         const CudaSceneAccelerationCell &cell =
                                 acceleration[
                                         range.firstCell + index];
-                        std::uint32_t shapeMask = 0u;
-#pragma unroll
-                        for (std::uint32_t traversal = 0u;
-                             traversal < CachedShapeCount;
-                             ++traversal) {
-                            if (cursors[traversal] != index) {
-                                continue;
-                            }
-                            const bool intersects =
-                                    detail::BoundsIntersect(
-                                            detail::MovingBoundsAt(
-                                                    scratch,
-                                                    traversal),
-                                            cell.bounds);
-                            cursors[traversal] = index +
-                                    (intersects
-                                             ? 1u
-                                             : cell.subtreeEntryCount);
-                            if (intersects) {
-                                shapeMask |= 1u << traversal;
-                            }
-                        }
-                        if (shapeMask == 0u ||
-                            cell.surfaceIndex == UINT32_MAX ||
-                            cell.surfaceIndex >=
+                        const bool intersects =
+                                detail::BoundsIntersect(
+                                        detail::
+                                                UnifiedMovingBoundsAt(
+                                                        scratch),
+                                        cell.bounds);
+                        cursor = index +
+                                (intersects
+                                         ? 1u
+                                         : cell.subtreeEntryCount);
+                        if (intersects &&
+                            cell.surfaceIndex != UINT32_MAX &&
+                            cell.surfaceIndex <
                                     scene->surfaces.count) {
-                            continue;
+                            for (std::uint32_t traversal = 0u;
+                                 traversal <
+                                         collisionShapeCount;
+                                 ++traversal) {
+                                if (detail::BoundsIntersect(
+                                            detail::
+                                                    MovingBoundsAt(
+                                                            scratch,
+                                                            traversal),
+                                            cell.bounds)) {
+                                    shapeMask |=
+                                            1u << traversal;
+                                }
+                            }
                         }
-                        if (scratch.surfaceHitCount >=
-                            SurfaceHitCapacity) {
-                            useSurfaceCache = false;
-                            break;
+                        if (shapeMask != 0u) {
+                            if (scratch.surfaceHitCount >=
+                                SurfaceHitCapacity) {
+                                useSurfaceCache = false;
+                            } else {
+                                detail::SurfaceHitAt(
+                                        scratch,
+                                        scratch.
+                                                surfaceHitCount++) = {
+                                        cell.surfaceIndex,
+                                        shapeMask};
+                            }
                         }
-                        detail::SurfaceHitAt(
-                                scratch,
-                                scratch.surfaceHitCount++) = {
-                                cell.surfaceIndex,
-                                shapeMask};
                     }
                     if (!useSurfaceCache) break;
                 }
+                if (!useSurfaceCache) break;
             }
             scratch.surfaceCacheValid = useSurfaceCache;
             if (scratch.surfaceCacheValid) {
-                detail::BuildMeshCellCache<
-                        EightOrderedEllipsoids>(
-                        scene, surfaces,
-                        collisionShapeCount, scratch);
+                detail::BuildMeshCellCache(
+                        scene, surfaces, scratch);
             }
         }
         if (useSurfaceCache) {
@@ -2453,7 +2376,7 @@ __device__ inline Status Detect(
                         return Status::Overflow;
                     }
                 }
-                detail::SortForResponse(scratch);
+                detail::SortForResponse(scratch, scene);
                 return Status::Success;
             }
 #endif
@@ -2463,16 +2386,9 @@ __device__ inline Status Detect(
                 const std::uint32_t shapeIndex = traversal;
                 const CudaVehicleCollisionShape &shape =
                         shapes[shapeIndex];
-                GmIso4 shapeWorld;
-                if constexpr (EightOrderedEllipsoids) {
-                    shapeWorld = detail::ShapeWorldPose(
-                            shapeIndex, shapes,
-                            candidate, bodyPose);
-                } else {
-                    shapeWorld =
-                            detail::ShapeWorldAt(
-                                    scratch, traversal);
-                }
+                const GmIso4 shapeWorld = detail::ShapeWorldPose(
+                        shapeIndex, shapes,
+                        candidate, bodyPose);
                 for (std::uint32_t hitIndex = 0u;
                      hitIndex < scratch.surfaceHitCount;
                      ++hitIndex) {
@@ -2490,18 +2406,42 @@ __device__ inline Status Detect(
                                 GmSurf::EGmSurfType::Mesh)) {
                         return Status::UnsupportedGeometry;
                     }
+                    const bool sphere =
+                            !EightOrderedEllipsoids &&
+                            shape.surfaceType ==
+                                    static_cast<std::uint32_t>(
+                                            GmSurf::EGmSurfType::Sphere);
                     if (scratch.meshCacheValid) {
                         const CudaCollisionMeshRange range =
                                 detail::MeshRangeAt(
                                         scratch, hitIndex);
-                        detail::EllipsoidMesh<false, true>(
+                        if (sphere) {
+                            detail::SphereMesh<false, true>(
+                                    scene, configuration, surface,
+                                    hit.surfaceIndex,
+                                    surface.actorIndex,
+                                    shape, shapeIndex,
+                                    shapeWorld,
+                                    scratch, range.first,
+                                    range.count);
+                        } else {
+                            detail::EllipsoidMesh<false, true>(
+                                    scene, configuration, surface,
+                                    hit.surfaceIndex,
+                                    surface.actorIndex,
+                                    shape, shapeIndex,
+                                    shapeWorld,
+                                    scratch, range.first,
+                                    range.count);
+                        }
+                    } else if (sphere) {
+                        detail::SphereMesh<false>(
                                 scene, configuration, surface,
                                 hit.surfaceIndex,
                                 surface.actorIndex,
                                 shape, shapeIndex,
                                 shapeWorld,
-                                scratch, range.first,
-                                range.count);
+                                scratch);
                     } else {
                         detail::EllipsoidMesh<false>(
                                 scene, configuration, surface,
@@ -2520,7 +2460,7 @@ __device__ inline Status Detect(
                     return Status::Overflow;
                 }
             }
-            detail::SortForResponse(scratch);
+            detail::SortForResponse(scratch, scene);
             return scratch.overflow
                     ? Status::Overflow
                     : Status::Success;
@@ -2535,14 +2475,14 @@ __device__ inline Status Detect(
          traversal < collisionShapeCount;
          ++traversal) {
         const std::uint32_t shapeIndex = traversal;
-        if constexpr (!EightOrderedEllipsoids) {
+        if constexpr (!EightOrderedEllipsoids && !TrustedInputs) {
             if (shapes[shapeIndex].traversalOrder != traversal) {
                 return Status::InvalidScene;
             }
         }
         const CudaVehicleCollisionShape &shape =
                 shapes[shapeIndex];
-        if constexpr (!EightOrderedEllipsoids) {
+        if constexpr (!EightOrderedEllipsoids && !TrustedInputs) {
             if (shape.surfaceType != static_cast<std::uint32_t>(
                         GmSurf::EGmSurfType::Ellipsoid) &&
                 shape.surfaceType != static_cast<std::uint32_t>(
@@ -2619,7 +2559,7 @@ __device__ inline Status Detect(
         detail::MergeShapeContacts(scratch);
         if (scratch.overflow) return Status::Overflow;
     }
-    detail::SortForResponse(scratch);
+    detail::SortForResponse(scratch, scene);
     if (scratch.overflow) return Status::Overflow;
     return Status::Success;
 }

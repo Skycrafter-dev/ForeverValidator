@@ -11,6 +11,7 @@ constexpr std::uint32_t CollisionCapacity = 512u;
 constexpr std::uint32_t ShapeCollisionCapacity = 256u;
 constexpr std::uint32_t SurfaceHitCapacity = 128u;
 constexpr std::uint32_t MeshCellHitCapacity = 1024u;
+constexpr std::uint32_t ContactBlockCapacity = 16u;
 static_assert(MeshCellHitCapacity <= 65535u);
 static_assert(CollisionCapacity <= MeshCellHitCapacity);
 
@@ -28,6 +29,15 @@ enum class OverflowReason : std::uint32_t {
     OrderingStackCapacity,
     MeshCellCapacity,
     CollisionReplacementCapacity,
+    ContactBlockCapacity,
+};
+
+// The contacts one moving shape added to the collision list, merged: they
+// end at `end`, and the shape first collided with static actor `firstActor`.
+struct CudaContactBlocks {
+    std::uint32_t count = 0u;
+    std::uint16_t end[ContactBlockCapacity]{};
+    std::uint32_t firstActor[ContactBlockCapacity]{};
 };
 
 struct CudaCollision {
@@ -165,6 +175,7 @@ struct CudaCollisionScratch {
     bool overflow = false;
     OverflowReason overflowReason = OverflowReason::None;
     std::uint32_t replacementOverflowCount = 0u;
+    CudaContactBlocks contactBlocks{};
     CudaCollision collisions[CollisionCapacity]{};
     CudaCollision shapeCollisions[ShapeCollisionCapacity]{};
 };
@@ -194,6 +205,7 @@ struct CudaCollisionSearchScratch {
     float replacementSumY = 0.0f;
     float replacementSumZ = 0.0f;
     std::uint16_t *responseOrderStorage = nullptr;
+    CudaContactBlocks contactBlocks{};
 };
 
 }  // namespace forevervalidator::simulation::cuda::collision

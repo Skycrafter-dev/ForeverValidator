@@ -756,7 +756,7 @@ __device__ inline void ApplyFrictionForces(
                     configuration,
                     HipTuningCurveId::
                             LateralContactSlowDownFromSpeed,
-                    speed.z);
+                    speed.z, true);
             AddCentralForce(candidate, {
                     speed.x * scale,
                     speed.y * scale,
@@ -1742,11 +1742,16 @@ __device__ inline ForceStatus ComputeModel3Ground(
             hip::facts::Tuning(configuration).handlingModel ==
             static_cast<std::uint32_t>(
                     CSceneVehicleCarHandlingModel_Lateral);
+    GmVec3 sharedWorldCenter{};
+    if constexpr (ReuseWheelPassInvariants) {
+        sharedWorldCenter = WorldCenterOfMass(candidate);
+    }
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         HipWheelState &wheel = vehicle.wheels.values[index];
         WheelSuspensionForce<ReuseWheelPassInvariants>(
-                candidate, configuration, wheel, index);
+                candidate, configuration, wheel, index,
+                sharedWorldCenter);
         if (!wheel.realTime.contactPresent ||
             !(hip::facts::Tuning(configuration).gearedDrive.
                       lateralForceScale > 0.0f) ||
@@ -1951,7 +1956,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
                     configuration,
                     HipTuningCurveId::
                             SlipResponseAccelFromSpeed,
-                    linearSpeed.z);
+                    linearSpeed.z, true);
     const float sideLimit =
             tuning::EvaluateSpeed(
                     configuration,
@@ -1984,7 +1989,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
                              configuration,
                              HipTuningCurveId::
                                      SteerSlowDownFromSpeed,
-                             linearSpeed.z)) *
+                             linearSpeed.z, true)) *
             driveScale;
     if (vehicle.controls.forcedLowSpeedFriction) {
         driveForce =
@@ -3007,7 +3012,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
             : tuning::EvaluateSpeed(
                       configuration,
                       HipTuningCurveId::SlipResponseAccelFromSpeed,
-                      linearSpeed.z, true);
+                      linearSpeed.z);
     const float blended =
             vehicle.gearedDrive.engineState ==
                     CSceneVehicleCarEngineControlState_GearShift
@@ -3027,7 +3032,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
             tuning::EvaluateSpeed(
                     configuration,
                     HipTuningCurveId::SteerSlowDownFromSpeed,
-                    linearSpeed.z, true) *
+                    linearSpeed.z) *
             (vehicle.engine.useLowSpeedGateB ? -1.0f : 1.0f);
     float drive =
             BurnoutExitAcceleration(

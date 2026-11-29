@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -20,6 +21,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "simulation/backends/cuda/cuda_candidate_events.cuh"
 #include "simulation/backends/cuda/cuda_custom_volume.cuh"
@@ -1896,7 +1898,8 @@ __device__ DeviceConditionValue ConditionSource(
         std::uint64_t iterationCount,
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds,
-        double currentTimeSeconds) {
+        double currentTimeSeconds,
+        double raceTimeMs) {
     const CHmsDyna::CHmsStateDyna &current = state.body.current;
     const CHmsDyna::CHmsStateDyna &previous = state.body.temporary;
     // From the body, as the previous tick's: the vehicle's frame history
@@ -1953,6 +1956,17 @@ __device__ DeviceConditionValue ConditionSource(
         return {static_cast<double>(state.race.progress.completedLapCount)};
     case CudaSearchConditionValue::CheckpointCount:
         return {static_cast<double>(state.race.progress.checkpointCount)};
+    case CudaSearchConditionValue::InputSteer:
+        return {static_cast<double>(state.vehicle.controls.steeringControl) * 65536.0};
+    case CudaSearchConditionValue::InputAccelerate:
+        return {static_cast<double>(state.vehicle.controls.lowSpeedGateA)};
+    case CudaSearchConditionValue::InputBrake:
+        return {static_cast<double>(state.vehicle.controls.lowSpeedGateB)};
+    case CudaSearchConditionValue::RaceTime: return {raceTimeMs / 1000.0};
+    case CudaSearchConditionValue::MapCheckpoints:
+        return {static_cast<double>(state.race.progress.requiredCheckpointCount)};
+    case CudaSearchConditionValue::MapLaps:
+        return {static_cast<double>(state.race.progress.requiredLapCount)};
     default: break;
     }
     const std::uint32_t raw = static_cast<std::uint32_t>(source);
@@ -1994,7 +2008,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         std::uint64_t iterationCount,
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds,
-        double currentTimeSeconds) {
+        double currentTimeSeconds,
+        double raceTimeMs) {
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -2018,7 +2033,7 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             DeviceConditionValue value = ConditionSource(
                     instruction.value, state, iterationCount,
                     lastImprovementTimeSeconds,
-                    lastRestartTimeSeconds, currentTimeSeconds);
+                    lastRestartTimeSeconds, currentTimeSeconds, raceTimeMs);
             if (instruction.opcode == CudaSearchConditionOpcode::Scalar &&
                 value.vector) {
                 const int component = static_cast<int>(instruction.x);
@@ -2039,6 +2054,16 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             stack[size - 1u].x *= instruction.opcode ==
                     CudaSearchConditionOpcode::KilometersPerHour
                     ? 3.6 : 57.2957795130823208768;
+            continue;
+        }
+        if (instruction.opcode == CudaSearchConditionOpcode::Absolute ||
+            instruction.opcode == CudaSearchConditionOpcode::SquareRoot ||
+            instruction.opcode == CudaSearchConditionOpcode::Round) {
+            if (size == 0u || stack[size - 1u].vector) return {};
+            double &x = stack[size - 1u].x;
+            x = instruction.opcode == CudaSearchConditionOpcode::Absolute ? fabs(x)
+                : instruction.opcode == CudaSearchConditionOpcode::SquareRoot ? sqrt(x)
+                                                                               : round(x);
             continue;
         }
         if (size < 2u) return {};
@@ -2063,10 +2088,13 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         case CudaSearchConditionOpcode::NotEqual: left = {left.x != right.x ? 1.0 : 0.0}; break;
         case CudaSearchConditionOpcode::LogicalAnd: left = {left.x != 0.0 && right.x != 0.0 ? 1.0 : 0.0}; break;
         case CudaSearchConditionOpcode::LogicalOr: left = {left.x != 0.0 || right.x != 0.0 ? 1.0 : 0.0}; break;
+        case CudaSearchConditionOpcode::Minimum: left = {right.x < left.x ? right.x : left.x}; break;
+        case CudaSearchConditionOpcode::Maximum: left = {right.x > left.x ? right.x : left.x}; break;
         default: return {};
         }
     }
-    if (size != 1u || stack[0].vector) return {};
+    // (a square root of a negative: no value, as on the CPU)
+    if (size != 1u || stack[0].vector || !isfinite(stack[0].x)) return {};
     return {stack[0].x, true};
 }
 
@@ -2077,11 +2105,12 @@ __device__ bool EvaluateCondition(
         std::uint64_t iterationCount,
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds,
-        double currentTimeSeconds) {
+        double currentTimeSeconds,
+        double raceTimeMs) {
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
-            currentTimeSeconds);
+            currentTimeSeconds, raceTimeMs);
     return result.valid && result.value != 0.0;
 }
 
@@ -2105,7 +2134,7 @@ __device__ bool UpdateScriptedSample(
                         objective.firstInstruction],
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
-                lastRestartTimeSeconds, currentTimeSeconds);
+                lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -3251,7 +3280,8 @@ __device__ State LoadSearchState(
 template <
         typename State,
         bool SimulateStunts,
-        CudaHandlingSpecialization Handling>
+        CudaHandlingSpecialization Handling,
+        bool EightOrderedEllipsoids>
 __global__ __launch_bounds__(
         SimulationBlockSize,
         SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(
@@ -3444,7 +3474,7 @@ __global__ __launch_bounds__(
                         true,
                         true,
                         true,
-                        true,
+                        EightOrderedEllipsoids,
                         true,
                         SimulateStunts,
                         Handling>(
@@ -3480,7 +3510,8 @@ __global__ __launch_bounds__(
                     condition, conditionInstructionCount, state,
                     baseline ? 0u : candidateId + 1u,
                     lastImprovementTimeSeconds,
-                    lastRestartTimeSeconds, currentTimeSeconds)) {
+                    lastRestartTimeSeconds, currentTimeSeconds,
+                    static_cast<double>(publicTime))) {
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;
             continue;
@@ -3612,7 +3643,8 @@ __global__ __launch_bounds__(
 
 template <
         typename State,
-        bool SimulateStunts>
+        bool SimulateStunts,
+        bool EightOrderedEllipsoids>
 __global__ void RefineSearchFinishTimesKernel(
         const void *sceneData,
         const void *configurationData,
@@ -3811,7 +3843,8 @@ __global__ void RefineSearchFinishTimesKernel(
         }
         const cuda::physics::Status physicsStatus =
                 cuda::finish::StepAndRefine<
-                        false, true, true, true, true, true>(
+                        false, true, true, true,
+                        EightOrderedEllipsoids, true>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
                         static_cast<const
@@ -4193,6 +4226,10 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t multiprocessorCount = 0u;
     CudaHandlingSpecialization handlingSpecialization =
             CudaHandlingSpecialization::Generic;
+    // Eight traversal-ordered ellipsoids (the StadiumCar) take the
+    // collision path specialized for that layout; every other layout
+    // dispatches each shape by its surface type.
+    bool eightOrderedEllipsoids = false;
     SimulationKernelMetrics simulationKernelMetrics;
 
     DeviceAllocation<CudaCandidateState> branchState;
@@ -4463,7 +4500,9 @@ struct CudaSearchExecutor::Impl {
                         configuration.maximumEventCount)};
     }
 
-    template <CudaHandlingSpecialization Handling>
+    template <
+            CudaHandlingSpecialization Handling,
+            bool EightOrderedEllipsoids>
     const void *SimulationKernel() const {
         if (configuration.branchState.stuntsEnabled &&
             configuration.evaluator.kind !=
@@ -4472,21 +4511,30 @@ struct CudaSearchExecutor::Impl {
                     SimulateSearchCandidatesKernel<
                             CudaCandidateState,
                             true,
-                            Handling>);
+                            Handling,
+                            EightOrderedEllipsoids>);
         }
         return reinterpret_cast<const void *>(
                 SimulateSearchCandidatesKernel<
                         CudaCandidatePhysicsState,
                         false,
-                        Handling>);
+                        Handling,
+                        EightOrderedEllipsoids>);
+    }
+
+    template <CudaHandlingSpecialization Handling>
+    const void *SimulationKernelForShapes() const {
+        return eightOrderedEllipsoids
+                ? SimulationKernel<Handling, true>()
+                : SimulationKernel<Handling, false>();
     }
 
     const void *SelectedSimulationKernel() const {
         return handlingSpecialization ==
                         CudaHandlingSpecialization::GearedDriveWater
-                ? SimulationKernel<
+                ? SimulationKernelForShapes<
                           CudaHandlingSpecialization::GearedDriveWater>()
-                : SimulationKernel<
+                : SimulationKernelForShapes<
                           CudaHandlingSpecialization::Generic>();
     }
 
@@ -5200,12 +5248,15 @@ struct CudaSearchExecutor::Impl {
         if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
             const auto launchFinishRefinement =
-                    [&](auto stateType, auto simulateStunts) {
+                    [&](auto stateType, auto simulateStunts,
+                        auto eightOrderedEllipsoids) {
                 using State = decltype(stateType);
                 constexpr bool SimulateStunts =
                         decltype(simulateStunts)::value;
+                constexpr bool EightOrderedEllipsoids =
+                        decltype(eightOrderedEllipsoids)::value;
                 RefineSearchFinishTimesKernel<
-                        State, SimulateStunts>
+                        State, SimulateStunts, EightOrderedEllipsoids>
                         <<<simulationBlocks, SimulationBlockSize>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
@@ -5252,8 +5303,15 @@ struct CudaSearchExecutor::Impl {
                         cancellation.Get(),
                         candidateCount);
             };
-            launchFinishRefinement(
-                    CudaCandidatePhysicsState{}, std::false_type{});
+            if (eightOrderedEllipsoids) {
+                launchFinishRefinement(
+                        CudaCandidatePhysicsState{}, std::false_type{},
+                        std::true_type{});
+            } else {
+                launchFinishRefinement(
+                        CudaCandidatePhysicsState{}, std::false_type{},
+                        std::false_type{});
+            }
         }
         cudaEventRecord(finishRefined.Get());
         std::size_t temporaryBytes = reductionTemporary.Bytes();
@@ -5630,6 +5688,49 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
             return {};
         }
+        std::vector<CudaVehicleCollisionShape> collisionShapes(
+                packedConfiguration.collisionShapes.count);
+        const cudaError_t shapesCopyError =
+                collisionShapes.empty()
+                ? cudaSuccess
+                : cudaMemcpy(
+                          collisionShapes.data(),
+                          static_cast<const std::byte *>(
+                                  configuration.deviceStaticConfiguration) +
+                                  packedConfiguration.collisionShapes.offset,
+                          collisionShapes.size() *
+                                  sizeof(CudaVehicleCollisionShape),
+                          cudaMemcpyDeviceToHost);
+        if (shapesCopyError != cudaSuccess) {
+            if (diagnostic != nullptr) {
+                *diagnostic = CudaFailure(
+                        "reading CUDA vehicle collision shapes",
+                        shapesCopyError);
+            }
+            return {};
+        }
+        // The search kernels trust the shapes to be traversal ordered
+        // spheres and ellipsoids.
+        bool eightOrderedEllipsoids = collisionShapes.size() == 8u;
+        for (std::uint32_t index = 0u;
+             index < collisionShapes.size(); ++index) {
+            const std::uint32_t type = collisionShapes[index].surfaceType;
+            const bool ellipsoid =
+                    type == static_cast<std::uint32_t>(
+                                    GmSurf::EGmSurfType::Ellipsoid);
+            if (collisionShapes[index].traversalOrder != index ||
+                (!ellipsoid &&
+                 type != static_cast<std::uint32_t>(
+                                 GmSurf::EGmSurfType::Sphere))) {
+                if (diagnostic != nullptr) {
+                    *diagnostic =
+                            "CUDA search supports cars made of spheres "
+                            "and ellipsoids";
+                }
+                return {};
+            }
+            eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+        }
         const std::int64_t mutableFromTimeMs =
                 configuration.branchTimeMs +
                 configuration.tickDurationMs;
@@ -5808,6 +5909,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                         packedConfiguration.water.present
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
+        impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
         impl->immutableInputPrefix =
                 std::move(inputPartition.immutablePrefix);
         impl->immutableInputTail =

@@ -111,7 +111,8 @@ public:
     bool Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
               const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
               std::size_t startCount, std::string *error, const HostWorld *world = nullptr);
-    // Other start states (a promoted baseline's branch and snapshots): no set in flight.
+    // Other start states (a promoted baseline's branch and snapshots) for the later submissions; the sets in flight keep
+    // the ones they were submitted with if those are the last ones (two at a time: none in flight reads older ones).
     bool SetStarts(const model::TwinState *starts, std::size_t startCount, std::string *error);
     // Asynchronous job sets (Sets() in flight, each on its own stream, so a set's kernel overlaps the host's work on
     // the next and the previous set's tail): fill Jobs(set, n) and Controls(set, count) (pinned host memory, valid

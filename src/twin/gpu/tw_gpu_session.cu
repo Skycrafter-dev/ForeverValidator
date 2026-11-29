@@ -409,7 +409,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
         if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
-            verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, previous, 0xFFFFFFFFu, finished, finishLowerNs, r.judge,
+            verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
             Remember(s, previous);
         } else {
@@ -537,7 +537,7 @@ struct LaneJobs {
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
         if (c->targets != 0u) {
-            verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, previous, ev.cpLastSlot, finished, finishLowerNs, r.judge,
+            verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
             Remember(s, previous);
         } else {
@@ -648,7 +648,9 @@ struct SearchEngine::Dev {
     ConstCarHold carHold;   // first: released last, after the sets' streams (TW_GPU_CONST_CAR)
     CarPacks car;
     CollisionPacks collision;
-    DevBuffer starts;
+    DevBuffer starts[2];   // the start states: Init's and every SetStarts' alternately (Starts: the last ones)
+    int startsAt = 0;
+    const model::TwinState *Starts() const { return static_cast<const model::TwinState *>(starts[startsAt].ptr); }
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer evaluator, condition, tables;   // SetTargets
     JobSet sets[kMaxSets];
@@ -667,7 +669,19 @@ SearchEngine::~SearchEngine() {
 
 bool SearchEngine::SetStarts(const model::TwinState *starts, std::size_t startCount, std::string *error) {
     if (!dev_) return *error = "twin gpu: the engine is not initialized", false;
-    return dev_->starts.Put(starts, sizeof(model::TwinState) * startCount, error);
+    // into the buffer the sets in flight do not read (theirs are the last SetStarts' or Init's), grown only when too small
+    // (freeing waits for the device); then the null stream waited for, so the copy (and any other upload on it, such as
+    // DeviceGeneration's) is complete before a later launch on a set's stream, which does not wait for the null stream
+    Dev &d = *dev_;
+    DevBuffer &b = d.starts[1 - d.startsAt];
+    const std::size_t bytes = sizeof(model::TwinState) * startCount;
+    if (b.bytes < bytes && !b.Alloc(bytes, error)) return false;
+    if (bytes != 0u && (!Check(cudaMemcpy(b.ptr, starts, bytes, cudaMemcpyHostToDevice), "starts H2D", error) ||
+                        !Check(cudaStreamSynchronize(nullptr), "starts H2D", error))) {
+        return false;
+    }
+    d.startsAt = 1 - d.startsAt;
+    return true;
 }
 
 bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
@@ -675,7 +689,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
                         std::size_t startCount, std::string *error, const HostWorld *world) {
     auto d = std::make_unique<Dev>();
     if (!d->car.Upload(car, water, race, error) || !d->collision.Upload(view, shapes, error, world) ||
-        !d->starts.Put(starts, sizeof(model::TwinState) * startCount, error))
+        !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
     {
         const CarPacks::Dev *car = d->car.dev();
@@ -970,14 +984,14 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         cudaEventRecord(js.e0, js.stream);
         SearchLanesKernel<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
                 packs /* M: by value (__grid_constant__) */, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
-                static_cast<std::uint32_t>(n), static_cast<const model::TwinState *>(d.starts.ptr),
+                static_cast<std::uint32_t>(n), d.Starts(),
                 static_cast<const std::uint32_t *>(js.dControls.b.ptr), static_cast<SearchResult *>(js.dResults.b.ptr),
                 static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, nullptr,
                 TailRec{nullptr, nullptr, nullptr, nullptr});
     } else {
     cudaEventRecord(js.e0, js.stream);
     SearchKernel<<<blocks, threads, 0, js.stream>>>(packs, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
-                                                    static_cast<std::uint32_t>(n), static_cast<const model::TwinState *>(d.starts.ptr),
+                                                    static_cast<std::uint32_t>(n), d.Starts(),
                                                     static_cast<const std::uint32_t *>(js.dControls.b.ptr),
                                                     static_cast<SearchResult *>(js.dResults.b.ptr), static_cast<KernelStats *>(js.stats.ptr),
                                                     clocks);
@@ -1112,7 +1126,7 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w};   // M: by value (__grid_constant__)
     SearchLanesKernel<<<blocks, js.space.threads, 0, js.stream>>>(
             packs, judged, jobs, static_cast<std::uint32_t>(maxJobs),
-            static_cast<const model::TwinState *>(d.starts.ptr), controls, static_cast<SearchResult *>(js.dResults.b.ptr),
+            d.Starts(), controls, static_cast<SearchResult *>(js.dResults.b.ptr),
             static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, count, Tail(js));
     cudaEventRecord(js.e1, js.stream);
     return Check(cudaGetLastError(), "SearchLanesKernel launch", error) &&

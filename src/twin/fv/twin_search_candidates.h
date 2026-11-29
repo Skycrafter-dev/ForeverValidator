@@ -96,10 +96,10 @@ struct ProgramClock {
 };
 
 // FV's CUDA EvaluateCondition, verbatim: the condition program on the state
-// (body.current, body.temporary = the previous tick, vehicle, race).
+// (body.current, body.temporary = the previous tick, vehicle, race) at a race time.
 bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
-                             const ProgramClock &clock);
+                             const ProgramClock &clock, double raceTimeMs);
 
 // FV's CUDA UpdateScriptedSample, verbatim: each objective's best so far.
 bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluator,

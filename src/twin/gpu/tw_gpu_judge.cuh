@@ -14,6 +14,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 
 #include "tw_gpu_session.h"
+#include "tw_race.h"
 
 namespace tw::gpu::fvjudge {
 
@@ -60,6 +61,7 @@ struct Vehicle {
     } frameHistory;
     struct {
         bool forcedLowSpeedFriction;
+        float lowSpeedGateA, lowSpeedGateB, steeringControl;   // the tick's inputs (OnTickTargets)
     } controls;
     struct {
         bool lateralSlowDownContactActive;
@@ -220,7 +222,7 @@ __device__ inline std::uint8_t Invalid(JudgeState &j) {   // TickJudge::Invalida
 // TickJudge::OnTick for the targets above (the kernel's order); scripted: the job's objective scores then metric
 // values (2 x CudaSearchMaximumScriptedObjectives doubles).
 __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t t, const model::TwinState &s,
-                                             const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
+                                             std::uint32_t control, const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
                                              std::uint64_t finishLowerNs, JudgeState &j, double *scripted) {
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
     const CudaSearchEvaluatorKind kind = e.kind;
@@ -228,10 +230,15 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     CudaCandidatePhysicsState state;
     ReadState(s, previous, cpLastSlot, c, state);
+    // the tick's inputs as the car took them (not twin state: the control word's)
+    const race::TwTickInputs inputs = race::TwCtlPhysicsInputs(control);
+    state.vehicle.controls.lowSpeedGateA = inputs.gas;
+    state.vehicle.controls.lowSpeedGateB = inputs.brake;
+    state.vehicle.controls.steeringControl = inputs.steer;
     const bool completed = state.race.progress.raceCompleted;
     if (c.conditionCount != 0u &&
         !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, 0u,
-                           c.clock[0], c.clock[1], c.clock[2])) {
+                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime))) {
         ++j.evaluationIndex;
         return completed ? kJudgeDone : kJudgeContinue;
     }

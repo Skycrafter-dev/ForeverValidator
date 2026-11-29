@@ -983,6 +983,7 @@ ReplayFileReadError ParseChallengeBody(
         return ReplayFileReadError::InvalidMap;
     }
     outMetadata->mapName = std::move(header->mapName);
+    outMetadata->mapIdentifier = ToReplayIdentifier(header->mapIdentifiers);
     return ReplayFileReadError::Success;
 }
 

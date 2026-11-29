@@ -66,9 +66,9 @@ cuda_search_detail::DeviceSample EvaluateSearchState(const CudaSearchEvaluatorCo
 
 bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
-                             const ProgramClock &clock) {
+                             const ProgramClock &clock, double raceTimeMs) {
     return extracted::EvaluateCondition(instructions, count, state, iteration, clock.lastImprovementSeconds,
-                                        clock.lastRestartSeconds, clock.currentSeconds);
+                                        clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs);
 }
 
 bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluator,

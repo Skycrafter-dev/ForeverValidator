@@ -536,6 +536,16 @@ struct LaneSpace {
             !Check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "cudaDeviceGetAttribute", error) ||
             !Check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, kernel, static_cast<int>(threadsPerBlock), 0), "occupancy", error))
             return false;
+        if (perSm <= 0 && jobs > 0u) {   // the kernel does not fit an SM of this GPU at this block size
+            cudaFuncAttributes a{};
+            cudaFuncGetAttributes(&a, kernel);
+            if (error != nullptr) {
+                *error = "lane kernel: no block of " + std::to_string(threadsPerBlock) + " threads fits on this GPU (" +
+                         std::to_string(a.numRegs) + " registers and " + std::to_string(a.localSizeBytes) +
+                         " bytes of local memory a thread, " + std::to_string(a.sharedSizeBytes) + " bytes of shared memory a block)";
+            }
+            return false;
+        }
         std::size_t want = static_cast<std::size_t>(sms) * static_cast<std::size_t>(perSm) * threadsPerBlock;
         if (maxLanes > 0u && maxLanes < want) want = maxLanes;
         const std::size_t most = (jobs + threadsPerBlock - 1u) / threadsPerBlock * threadsPerBlock;

@@ -65,6 +65,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
@@ -91,6 +92,7 @@
 #include "twin_world_build.h"
 #if FOREVERVALIDATOR_TWIN_GPU
 #include "tw_gpu_session.h"
+#include "tw_race.h"
 #include "tw_gpu_world.h"
 #include "twin_search_device.h"
 #include "twin_world_packs.h"
@@ -223,7 +225,7 @@ public:
     WorkerPool &operator=(const WorkerPool &) = delete;
 
     // fn(worker) on every worker (0 = the calling thread); returns when all have returned.
-    // Returns false if a helper's task threw (std::bad_alloc and the like).
+    // A task that threw: the first exception is thrown again here (with its message).
     bool Run(const std::function<void(std::uint32_t)> &fn) {
         if (threads_.empty()) {
             fn(0u);
@@ -234,19 +236,22 @@ public:
             task_ = &fn;
             pending_ = static_cast<std::uint32_t>(threads_.size());
             failed_ = false;
+            error_ = nullptr;
             ++generation_;
         }
         wake_.notify_all();
-        bool ok = true;
+        std::exception_ptr error;
         try {
             fn(0u);
         } catch (...) {
-            ok = false;
+            error = std::current_exception();
         }
         std::unique_lock<std::mutex> lock(m_);
         done_.wait(lock, [&] { return pending_ == 0u; });
         task_ = nullptr;
-        if (!ok) throw std::bad_alloc();
+        if (!error) error = error_;
+        error_ = nullptr;
+        if (error) std::rethrow_exception(error);
         return !failed_;
     }
 
@@ -262,15 +267,18 @@ private:
                 seen = generation_;
                 task = task_;
             }
-            bool failed = false;
+            std::exception_ptr error;
             try {
                 tmnf::simulation::DeterministicExecutionScope scope;
                 (*task)(t);
             } catch (...) {
-                failed = true;
+                error = std::current_exception();
             }
             std::lock_guard<std::mutex> lock(m_);
-            if (failed) failed_ = true;
+            if (error) {
+                failed_ = true;
+                if (!error_) error_ = error;
+            }
             if (--pending_ == 0u) done_.notify_one();
         }
     }
@@ -281,6 +289,7 @@ private:
     std::uint64_t generation_ = 0u;
     std::uint32_t pending_ = 0u;
     bool failed_ = false;
+    std::exception_ptr error_;   // a helper's first exception this run
     bool stop_ = false;
 };
 
@@ -336,6 +345,9 @@ public:
         frame.linearSpeed = state->frame.linearSpeed;
         frame.rotationQuat = state->frame.rotationQuaternion;
         view->state->race.progress = state->race;
+        view->state->vehicle.controls.lowSpeedGateA = state->controls.lowSpeedGateA;
+        view->state->vehicle.controls.lowSpeedGateB = state->controls.lowSpeedGateB;
+        view->state->vehicle.controls.steeringControl = state->controls.steering;
         view->finish = state->finishTime;
         view->stuntsScore = state->stuntsScore.value_or(0u);
     }
@@ -358,10 +370,21 @@ public:
     }
     bool Step(const ReplayControlTick &tick) override {
         experimental::twin::TwinEvents events;
-        return experimental::twin::TwinStep(*world_, state_, ToTwinControl(tick), &events) ==
+        control_ = ToTwinControl(tick);
+        return experimental::twin::TwinStep(*world_, state_, control_, &events) ==
                experimental::twin::TwinStatus::Ok;
     }
-    void Read(EvaluationView *view) override { ReadState(state_, nullptr, view); }
+    void Read(EvaluationView *view) override {
+        ReadState(state_, nullptr, view);
+        ReadControl(control_, view);
+    }
+    // The tick's inputs as the car took them: the control word's, not twin state.
+    static void ReadControl(std::uint32_t control, EvaluationView *view) {
+        const tw::race::TwTickInputs inputs = tw::race::TwCtlPhysicsInputs(control);
+        view->state->vehicle.controls.lowSpeedGateA = inputs.gas;
+        view->state->vehicle.controls.lowSpeedGateB = inputs.brake;
+        view->state->vehicle.controls.steeringControl = inputs.steer;
+    }
     static void ReadState(const experimental::twin::TwinState &state, const experimental::twin::TwinEvents *events,
                           EvaluationView *view) {
         // Direct field reads (offsets from the generated state layout); the
@@ -480,6 +503,7 @@ private:
     std::shared_ptr<const experimental::twin::TwinWorld> world_;
     experimental::twin::TwinState start_;
     experimental::twin::TwinState state_{};
+    std::uint32_t control_ = 0u;   // the last tick's control word
 };
 
 // FOREVERVALIDATOR_TWIN_SEARCH_RECORD (format at the top of this file).
@@ -598,6 +622,8 @@ public:
         };
         config_ = std::move(configuration);
         source_ = std::move(source);
+        setupTimes_.clear();
+        setupMark_ = Clock::now();
         if (source_.session == nullptr || !source_.startSession) return fail("no FV session");
         const CudaSearchEvaluatorKind kind = config_.evaluator.kind;
         // the judge's reads beyond the body and the finish (TwinPhysics::ReadFull)
@@ -673,10 +699,14 @@ public:
                 twinWorld_ = std::static_pointer_cast<const experimental::twin::TwinWorld>(
                         source_.session->CachedTwinWorld(worldKey));
             }
+            SetupStage("branch");
             if (!twinWorld_) {
                 twinWorld_ = tw::fv::BuildTwinWorld(world, source_.options.policy, tw::fv::TwinWorldLabel{}, &build);
                 if (!twinWorld_) return fail("world build: " + build);
                 if (KeepsTwinWorlds()) source_.session->KeepTwinWorld(worldKey, twinWorld_);
+                SetupStage("world");
+            } else {
+                SetupStage("world (kept)");
             }
             tw::model::TwinState start;
             if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, source_.validationSeed, &start, &build)) {
@@ -712,6 +742,7 @@ public:
         }
         if (!delegate_) workers_[0]->recorder = recorder_.get();
         pool_ = std::make_unique<WorkerPool>(threads_);
+        SetupStage("workers");
         if (!delegate_) {
             // the lane runner needs the world's ISA variant (a baseline-only CPU keeps the serial path)
             const char *lanes = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_LANES");
@@ -728,6 +759,7 @@ public:
         }
         if (!delegate_ && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic)) return false;
         if (!delegate_) ReportFirstChanges("first");
+        SetupStage("snapshots");
         if (!delegate_ && !InitGpu(diagnostic)) return false;
         if (source_.options.verifyWinners) {
             verifier_ = std::make_unique<FvPhysics>();
@@ -745,9 +777,21 @@ public:
                 verifierBackend_ = "optimized_cpu";
             }
         }
+        if (verifier_) SetupStage("verifier");
         SeedIncumbent();
         metrics_.verificationBackend = verifierBackend_;
         return true;
+    }
+
+    std::string SetupTimes() const override { return setupTimes_; }
+
+    // Setup's stages and their times, for the log ("world 812 ms, gpu engine 40 ms, ...").
+    void SetupStage(const char *name) {
+        const Clock::time_point now = Clock::now();
+        char text[96];
+        std::snprintf(text, sizeof text, "%s%s %.0f ms", setupTimes_.empty() ? "" : ", ", name, Ms(setupMark_, now));
+        setupTimes_ += text;
+        setupMark_ = now;
     }
 
     // The incumbent seed, as CudaSearchExecutor::Create.
@@ -816,8 +860,22 @@ public:
             const auto t0 = Clock::now();
             std::string error;
 #if FOREVERVALIDATOR_TWIN_GPU
+            // overlap (OverlapsPromotion): the kept batch stays in flight, finished once the next one is submitted
+            const bool overlap = gpu_ && OverlapsPromotion(configuration);
+            DevBatch keptBatch;
+            std::uint32_t keptPart = 0u;
+            DeviceSample keptIncumbent = globalBest_;
+            keptIncumbent.logicalOrder = 0u;
+            keptIncumbent.candidateSlot = InvalidCandidateSlot;
             if (gpu_) {
-                KeepNextBatch(configuration);
+                if (overlap) {
+                    kept_.reset();
+                    keptBatch = std::move(devAhead_.front());
+                    devAhead_.pop_front();
+                    keptPart = keptBatch.taken;
+                } else {
+                    KeepNextBatch(configuration);
+                }
                 DropAhead();
                 for (std::size_t k = 0; ahead_.valid && k < ahead_.jobs.size(); ++k) {
                     tw::gpu::SearchStats st;
@@ -825,11 +883,17 @@ public:
                 }
                 ahead_ = GpuBatch{};
             }
+#else
+            constexpr bool overlap = false;
 #endif
             const auto t1 = Clock::now();
             twin_search::MutationProgram program;
             std::string programDiagnostic;
             if (!twin_search::PrepareMutationProgram(configuration, &program, &programDiagnostic)) return fail(programDiagnostic);
+#if FOREVERVALIDATOR_TWIN_GPU
+            BaselineContext old;
+            if (overlap) old = TakeBaseline();
+#endif
             config_ = configuration;
             source_ = source;
             program_ = std::move(program);
@@ -848,14 +912,24 @@ public:
             if (source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic)) return false;
             ReportFirstChanges("promoted");
             const auto t3 = Clock::now();
+            auto tGen = t3;
 #if FOREVERVALIDATOR_TWIN_GPU
             if (gpu_) {
+                // overlap: the kept batch's generation stays as it is; the other one (made at the first overlap) takes this
+                // baseline
+                if (overlap) {
+                    old.generation = std::move(gpuGen_);
+                    gpuGen_ = std::move(gpuGenSpare_);
+                }
+                if ((gpuGen_ || overlap) && !InitDeviceGeneration(false, &error)) return fail(error);
+                tGen = Clock::now();
                 std::vector<tw::model::TwinState> starts;
                 starts.reserve(1u + snapStates_.size());
                 starts.push_back(experimental::twin::internal::ToModel(twinBranch_));
                 for (const experimental::twin::TwinState &state : snapStates_) {
                     starts.push_back(experimental::twin::internal::ToModel(state));
                 }
+                // (after the generation's uploads: SetStarts' wait for its own covers them)
                 if (!gpu_->SetStarts(starts.data(), starts.size(), &error)) return fail(error);
                 if (gpuTargets_) {
                     const std::vector<CudaSearchConditionInstruction> none;
@@ -868,15 +942,35 @@ public:
                         return fail(error);
                     }
                 }
-                if (gpuGen_ && !InitDeviceGeneration(false, &error)) return fail(error);
             }
 #endif
             SeedIncumbent();
             ++programVersion_;
             lastBatchChanged_ = true;
+            batchesSincePromotion_ = 0u;
+            const auto t4 = Clock::now();
+#if FOREVERVALIDATOR_TWIN_GPU
+            if (overlap) {
+                // the batch Execute submits when it takes the kept one, submitted now on a set the kept batch does not use
+                // (alone: the batch after it is the first a promotion would drop)
+                const std::uint32_t count = keptBatch.count;
+                const std::uint64_t keptFirst = keptBatch.first + static_cast<std::uint64_t>(keptPart) * count;
+                DeviceSample incumbent = globalBest_;
+                incumbent.logicalOrder = 0u;
+                incumbent.candidateSlot = InvalidCandidateSlot;
+                nextSet_ = (keptBatch.sets[0] + 1) % gpu_->Sets();
+                DevTake(keptFirst + count, count, incumbent, std::function<bool()>(), nullptr, promoteAlone_);
+                // the kept batch with its own baseline
+                SwapBaseline(old);
+                FinishKept(keptBatch, keptPart, keptIncumbent);
+                SwapBaseline(old);
+                gpuGenSpare_ = std::move(old.generation);
+            }
+#endif
             if (trace_) {
-                std::fprintf(stderr, "twin rebaseline: ahead dropped %.3f ms, program %.3f ms, snapshots %.3f ms, device %.3f ms\n",
-                             Ms(t0, t1), Ms(t1, t2), Ms(t2, t3), Ms(t3, Clock::now()));
+                std::fprintf(stderr, "twin rebaseline: ahead dropped %.3f ms, program %.3f ms, snapshots %.3f ms, device %.3f ms "
+                             "(generation %.3f ms), kept batch%s %.3f ms\n", Ms(t0, t1), Ms(t1, t2), Ms(t2, t3), Ms(t3, t4), Ms(t3, tGen),
+                             overlap ? " (overlapped)" : "", Ms(t4, Clock::now()));
             }
             return true;
         } catch (const std::exception &e) {
@@ -905,6 +999,7 @@ public:
             result.diagnostic = "twin candidate ID range overflow";
             return result;
         }
+        if (batchesSincePromotion_ != ~0u) ++batchesSincePromotion_;
         return Execute(first, count, false, cancel);
     }
 
@@ -1082,7 +1177,8 @@ private:
                 previous.rotation.Set(previous.rotationQuat);
                 if (!twin_search::EvaluateSearchCondition(c.condition->instructions.data(),
                                                           static_cast<std::uint32_t>(c.condition->instructions.size()),
-                                                          state, iteration, e_.clock_)) {
+                                                          state, iteration, e_.clock_,
+                                                          static_cast<double>(publicTime))) {
                     ++evaluationIndex_;
                     return progress.raceCompleted ? Verdict::Done : Verdict::Continue;
                 }
@@ -1331,6 +1427,7 @@ private:
                                        *lane.state);
             }
             TwinPhysics::ReadState(*lane.state, lane.events, &worker->view);
+            TwinPhysics::ReadControl(worker->controls[t], &worker->view);
             const TickJudge::Verdict verdict = worker->judge->OnTick(t, worker->view);
             worker->unsupported = verdict == TickJudge::Verdict::Unsupported;
             worker->times.evaluation += Tsc() - e0;
@@ -1535,6 +1632,7 @@ private:
         const std::uint64_t p0 = Tsc();
         for (std::uint32_t t = 0; t < first; ++t) {
             TwinPhysics::ReadState(snapStates_[t], &snapEvents_[t], &w.view);
+            TwinPhysics::ReadControl(snapControls_[t], &w.view);
             const TickJudge::Verdict verdict = judge.OnTick(t, w.view);
             if (verdict != TickJudge::Verdict::Continue) {
                 w.sharedPrefixTicks += t + 1u;
@@ -1619,6 +1717,7 @@ private:
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
             TwinPhysics::ReadState(snapStates_[t], &snapEvents_[t], &view);
+            TwinPhysics::ReadControl(snapControls_[t], &view);
             const TickJudge::Verdict verdict = judge.OnTick(t, view);
             prefix_.emplace_back();
             judge.Export(&prefix_.back());
@@ -1671,6 +1770,7 @@ private:
             // the candidate's own judge over the prefix (its programs read the iteration)
             for (std::uint32_t t = 0; t < firstChange; ++t) {
                 TwinPhysics::ReadState(snapStates_[t], &snapEvents_[t], &w.view);
+                TwinPhysics::ReadControl(snapControls_[t], &w.view);
                 const TickJudge::Verdict verdict = judge.OnTick(t, w.view);
                 if (verdict != TickJudge::Verdict::Continue) {
                     w.sharedPrefixTicks += t + 1u;
@@ -1772,6 +1872,7 @@ private:
     // The judge after one simulated tick of slot `sw` (the runner's evaluator, and the serial path's).
     static bool JudgeTick(SlotWork &sw, Worker &w, const tw::isa::BatchTick &tick) {
         TwinPhysics::ReadTick(tick, &w.view);
+        TwinPhysics::ReadControl(sw.controls[sw.first + tick.tick], &w.view);
         const TickJudge::Verdict verdict = sw.judge->OnTick(sw.first + tick.tick, w.view);
         if (sw.keepViews) sw.views.push_back(tick);
         sw.unsupported = verdict == TickJudge::Verdict::Unsupported;
@@ -1922,6 +2023,7 @@ private:
         TickJudge::Verdict verdict = TickJudge::Verdict::Continue;
         for (const tw::isa::BatchTick &tick : ow.views) {
             TwinPhysics::ReadTick(tick, &w.view);
+            TwinPhysics::ReadControl(ow.controls[ow.first + tick.tick], &w.view);
             verdict = sw.judge->OnTick(sw.first + tick.tick, w.view);
             if (verdict != TickJudge::Verdict::Continue) break;
         }
@@ -2078,10 +2180,12 @@ private:
         const tw::fv::TwinWorldPacks &p = *world.packs;
         const std::shared_ptr<const tw::gpu::HostWorld> hostWorld = GpuHostWorld(twinWorld_, p, &error);
         if (!hostWorld) return fail(error);
+        SetupStage("gpu world");
         if (!engine_->Init(*world.model.car, world.model.water, *world.model.race, p.view, p.shapes, starts.data(), starts.size(),
                            &error, hostWorld.get())) {
             return fail(error);
         }
+        SetupStage("gpu engine");
         gpu_ = std::move(engine_);
         if (gpuTargets_) {
             if (gpu_->TargetBytes() != sizeof(CudaSearchEvaluatorConfiguration)) {
@@ -2123,6 +2227,7 @@ private:
         if (!gpuTargets_ && (gen == nullptr || std::strcmp(gen, "host") != 0) &&
             (schedule == nullptr || std::strcmp(schedule, "tick") != 0)) {
             if (!InitDeviceGeneration(true, &error)) return fail(error);
+            SetupStage("gpu generation");
         }
         return true;
 #else
@@ -2666,17 +2771,17 @@ private:
 
     // The batches run ahead, dropped (their sets' work waited for: the sets are free again).
     // A promotion (Rebaseline) keeps the batch run ahead for the next ids: the device computed it from the old baseline, a
-    // complete and valid set of candidates. It is finished here with the old program (the host's reruns, the candidates' best's
-    // events) and handed to Execute when it asks for those ids, the device given the batch after it at once. Only the next
-    // batch is kept, which is always run ahead (except for the finish time and scripted targets: nothing kept), so what a
-    // search tries does not depend on timing. FOREVERVALIDATOR_TWIN_KEEP_AHEAD=0: dropped, as before.
+    // complete and valid set of candidates. It is finished with the old program (the host's reruns, the candidates' best's
+    // events) and handed to Execute when it asks for those ids. Only the next batch is kept, which is always run ahead
+    // (except for the finish time and scripted targets: nothing kept), so what a search tries does not depend on timing.
+    // FOREVERVALIDATOR_TWIN_KEEP_AHEAD=0: dropped.
     struct KeptBatch {
         std::uint64_t first = 0u;
         std::vector<SlotResult> slots;
     };
     std::optional<KeptBatch> kept_;
-    void KeepNextBatch(const CudaSearchExecutorConfiguration &next) {
-        kept_.reset();
+    // Whether a promotion to `next` keeps the batch run ahead (devAhead_'s front).
+    bool KeepsNextBatch(const CudaSearchExecutorConfiguration &next) const {
         static const bool keeps = [] {
             const char *value = std::getenv("FOREVERVALIDATOR_TWIN_KEEP_AHEAD");
             return value == nullptr || std::strcmp(value, "0") != 0;
@@ -2684,14 +2789,22 @@ private:
         if (!keeps || !gpuGen_ || devAhead_.empty() || config_.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ||
             config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ||
             next.evaluationStartTimeMs != config_.evaluationStartTimeMs || next.evaluationEndTimeMs != config_.evaluationEndTimeMs) {
-            return;
+            return false;
         }
-        DevBatch &b = devAhead_.front();
-        const std::uint32_t part = b.taken;
-        if (!b.valid || b.version != programVersion_ || b.sets.size() != 1u || part >= b.batches) return;
+        const DevBatch &b = devAhead_.front();
+        return b.valid && b.version == programVersion_ && b.sets.size() == 1u && b.taken < b.batches;
+    }
+    void KeepNextBatch(const CudaSearchExecutorConfiguration &next) {
+        kept_.reset();
+        if (!KeepsNextBatch(next)) return;
         DeviceSample incumbent = globalBest_;
         incumbent.logicalOrder = 0u;
         incumbent.candidateSlot = InvalidCandidateSlot;
+        FinishKept(devAhead_.front(), devAhead_.front().taken, incumbent);
+    }
+    // Batch `part` of the device batch `b` (waited for) into kept_, with the current baseline (the one it was made from) and
+    // that baseline's incumbent.
+    void FinishKept(DevBatch &b, std::uint32_t part, const DeviceSample &incumbent) {
         BuildPrefix(false, incumbent);
         KeptBatch kept;
         kept.first = b.first + static_cast<std::uint64_t>(part) * b.count;
@@ -2711,7 +2824,7 @@ private:
                 }
             }
         }
-        // the batch's best (Execute's pick over these slots can only be it or the incumbent): its events, from the old program
+        // the batch's best (Execute's pick over these slots can only be it or the incumbent): its events, from this program
         DeviceSample none{};
         const DeviceSample *pick = &none;
         for (const SlotResult &r : kept.slots)
@@ -2727,6 +2840,61 @@ private:
         if (trace_) std::fprintf(stderr, "twin rebaseline: kept the batch run ahead (ids %llu.., %zu slots)\n",
                                  static_cast<unsigned long long>(kept.first), kept.slots.size());
         kept_ = std::move(kept);
+    }
+
+    // Promotion with overlap (default; FOREVERVALIDATOR_TWIN_PROMOTE_OVERLAP=0: not): the batch kept stays on the device
+    // while the new baseline's first batch (the ids after it, the batch Execute would submit when it takes the kept one)
+    // is submitted, from a second generation and the engine's other start states; then the kept batch is waited for and
+    // finished with the old baseline's context (BaselineContext, swapped in for that). The device goes from one baseline's
+    // batch to the next without waiting for the host. Same candidates, same results.
+    bool OverlapsPromotion(const CudaSearchExecutorConfiguration &next) const {
+        static const bool overlaps = [] {
+            const char *value = std::getenv("FOREVERVALIDATOR_TWIN_PROMOTE_OVERLAP");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
+        if (!overlaps || !next.incumbent || aroundWalls_ != nullptr || !KeepsNextBatch(next)) return false;
+        const DevBatch &b = devAhead_.front();
+        const std::uint64_t keptFirst = b.first + static_cast<std::uint64_t>(b.taken) * b.count;
+        return DevEarly(b.count) && keptFirst <= std::numeric_limits<std::uint64_t>::max() - 2ull * b.count;
+    }
+    // What follows from a baseline on the host (the judge's and the generation's inputs), for the kept batch's old baseline.
+    struct BaselineContext {
+        CudaSearchExecutorConfiguration config;
+        TwinSearchExecutorSource source;
+        twin_search::MutationProgram program;
+        ReplayRaceProgress race{};
+        std::uint32_t evaluationTickCount = 0u, timelineTickCount = 0u;
+        std::vector<experimental::twin::TwinControl> snapControls;
+        std::vector<experimental::twin::TwinState> snapStates;
+        std::vector<experimental::twin::TwinEvents> snapEvents;
+        std::unique_ptr<twin_search::DeviceGeneration> generation;
+    };
+    // The current baseline's context moved out (Rebaseline makes the next one in its place).
+    BaselineContext TakeBaseline() {
+        BaselineContext c;
+        c.config = std::move(config_);
+        c.source = std::move(source_);
+        c.program = std::move(program_);
+        c.race = race_;
+        c.evaluationTickCount = evaluationTickCount_;
+        c.timelineTickCount = timelineTickCount_;
+        c.snapControls = std::move(snapControls_);
+        c.snapStates = std::move(snapStates_);
+        c.snapEvents = std::move(snapEvents_);
+        return c;
+    }
+    void SwapBaseline(BaselineContext &c) {
+        std::swap(config_, c.config);
+        std::swap(source_, c.source);
+        std::swap(program_, c.program);
+        std::swap(race_, c.race);
+        std::swap(evaluationTickCount_, c.evaluationTickCount);
+        std::swap(timelineTickCount_, c.timelineTickCount);
+        snapControls_.swap(c.snapControls);
+        snapStates_.swap(c.snapStates);
+        snapEvents_.swap(c.snapEvents);
+        gpuGen_.swap(c.generation);
+        for (auto &worker : workers_) worker->generator.Fit();
     }
 
     void DropAhead() {
@@ -2766,7 +2934,7 @@ private:
         return count <= chunk;
     }
     void DevTake(std::uint64_t first, std::uint32_t count, const DeviceSample &incumbent, const std::function<bool()> &cancel,
-                 std::vector<SlotResult> *slotsOrNull) {
+                 std::vector<SlotResult> *slotsOrNull, bool alone = false) {
         std::string error;
         eventsOmitted_ = true;
         const std::uint64_t a0 = Tsc();
@@ -2822,7 +2990,7 @@ private:
             // it (`most`, FOREVERVALIDATOR_TWIN_SEARCH_GPU_GROUP_FIRST=n: n, 0 or 1: alone): one kernel, the longest jobs of both
             // first (alone, the first batch's short jobs ran before the next batch's long ones: speedtech 16,384 x 2 178k against
             // 244k); the batches after the group run ahead once its last batch is taken (DevAhead)
-            const std::uint32_t firstGroup = gpuGroupFirst_ > 1u && oneChunk && most > 1u &&
+            const std::uint32_t firstGroup = !alone && gpuGroupFirst_ > 1u && oneChunk && most > 1u &&
                                                              first <= std::numeric_limits<std::uint64_t>::max() - (most + 1ull) * count
                                                      ? std::min(gpuGroupFirst_, most)
                                                      : 1u;
@@ -2901,7 +3069,9 @@ private:
             while (devAhead_.size() < 1u + depth) {
                 const DevBatch &back = devAhead_.back();
                 const std::uint64_t at = back.first + static_cast<std::uint64_t>(back.batches) * count;
-                std::uint32_t g = std::min(devGroupNext_, most);
+                // (one batch while promotions are recent: a promotion drops the batches after the one it keeps, a group's
+                // with them)
+                std::uint32_t g = batchesSincePromotion_ < promoteCalm_ ? 1u : std::min(devGroupNext_, most);
                 while (g > 1u && !room(at, g)) --g;
                 if (!room(at, g)) break;
                 DevBatch n;
@@ -3122,8 +3292,9 @@ private:
 #if FOREVERVALIDATOR_TWIN_GPU
                 slots = std::move(kept->slots);
                 eventsOmitted_ = true;
-                // the device on the batch after it meanwhile (the next Execute takes it as run ahead)
-                if (devEarly && first <= std::numeric_limits<std::uint64_t>::max() - 2ull * count) {
+                // the device on the batch after it meanwhile (the next Execute takes it as run ahead), unless the promotion
+                // submitted it (OverlapsPromotion)
+                if (devEarly && devAhead_.empty() && first <= std::numeric_limits<std::uint64_t>::max() - 2ull * count) {
                     DevTake(first + count, count, incumbent, cancel, nullptr);
                 }
 #endif
@@ -3253,9 +3424,13 @@ private:
             result.status = CudaSearchStatus::CapacityExceeded;
             result.diagnostic = "twin search host allocation failed";
             return result;
+        } catch (const std::exception &e) {
+            result.status = CudaSearchStatus::DeviceFailure;
+            result.diagnostic = std::string("twin search failed: ") + e.what();
+            return result;
         } catch (...) {
             result.status = CudaSearchStatus::DeviceFailure;
-            result.diagnostic = "unexpected twin search failure";
+            result.diagnostic = "twin search failed: unknown exception";
             return result;
         }
     }
@@ -3355,6 +3530,11 @@ private:
     std::uint32_t gpuDepth_ = 1u;       // device path: groups run ahead (FOREVERVALIDATOR_TWIN_SEARCH_GPU_AHEAD=n; finish time: 1)
     std::uint32_t gpuGroup_ = 2u;       // device path: batches a kernel (FOREVERVALIDATOR_TWIN_SEARCH_GPU_GROUP; finish time: 1)
     std::uint32_t devGroupNext_ = 1u;   // the next group's batches (doubles from 1 after a batch not run ahead)
+    std::uint32_t batchesSincePromotion_ = ~0u;   // mutation batches since the last promotion (Rebaseline)
+    std::uint32_t promoteCalm_ = [] {   // FOREVERVALIDATOR_TWIN_PROMOTE_CALM=n: batches after a promotion that run ahead alone
+        const char *v = std::getenv("FOREVERVALIDATOR_TWIN_PROMOTE_CALM");
+        return v != nullptr && *v != '\0' ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : 8u;
+    }();
     bool gpuReadyLanes_ = [] {          // FOREVERVALIDATOR_TWIN_SEARCH_GPU_READY=stream (measurement): the whole set done, not its lanes
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_READY");
         return v == nullptr || std::strcmp(v, "stream") != 0;
@@ -3389,6 +3569,11 @@ private:
     std::unique_ptr<tw::gpu::SearchEngine> gpu_;   // FOREVERVALIDATOR_TWIN_SEARCH_ENGINE=gpu
     GpuBatch ahead_;                                // the next batch, run ahead
     std::unique_ptr<twin_search::DeviceGeneration> gpuGen_;   // the per-candidate work on the device (default)
+    std::unique_ptr<twin_search::DeviceGeneration> gpuGenSpare_;   // the other baseline's (OverlapsPromotion)
+    bool promoteAlone_ = [] {   // FOREVERVALIDATOR_TWIN_PROMOTE_GROUP=1 (measurement): a promotion's first batch grouped as DevTake's
+        const char *v = std::getenv("FOREVERVALIDATOR_TWIN_PROMOTE_GROUP");
+        return v == nullptr || std::strcmp(v, "1") != 0;
+    }();
     std::deque<DevBatch> devAhead_;                 // its next batches, run ahead (in order)
     DevRun devRun_;                                 // the batch between DevTake and DevEnd
     std::vector<tw::gpu::JudgeState> devPrefix_;
@@ -3410,6 +3595,8 @@ private:
     bool globalBestStateValid_ = false;
     std::uint64_t bestControlCursor_ = 0u;
     TwinSearchHostMetrics metrics_;
+    std::string setupTimes_;            // Create's stages and their times (SetupTimes)
+    Clock::time_point setupMark_{};
 };
 
 }  // namespace
@@ -3423,6 +3610,9 @@ std::unique_ptr<TwinSearchExecutor> CreateTwinSearchExecutor(CudaSearchExecutorC
         return executor;
     } catch (const std::bad_alloc &) {
         if (diagnostic) *diagnostic = "twin search: allocation failed";
+        return nullptr;
+    } catch (const std::exception &e) {
+        if (diagnostic) *diagnostic = std::string("twin search: ") + e.what();
         return nullptr;
     }
 }

@@ -138,14 +138,9 @@ ValidationError AllocationError(
 }
 
 bool IsCudaSupportedRoute(const ReplayAssetRoute &route) noexcept {
-    const bool stadium =
-            route.mapEnvironment == ReplayMapEnvironment::Stadium &&
-            route.vehicleModel == ReplayVehicleModel::StadiumCar;
-    const bool speed =
-            route.mapEnvironment == ReplayMapEnvironment::Speed &&
-            route.vehicleModel == ReplayVehicleModel::DesertCar;
-    return route.mapEnvironment == route.decorationEnvironment &&
-           (stadium || speed);
+    return route.mapEnvironment != ReplayMapEnvironment::Unknown &&
+           route.vehicleModel != ReplayVehicleModel::Unknown &&
+           route.mapEnvironment == route.decorationEnvironment;
 }
 
 ValidationError CudaScopeError(
@@ -2691,6 +2686,21 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
 
         PhysicsSandboxSceneView scene = BuildSandboxScene(
                 *session, definition.Value());
+        const ReplayChallengeMetadata &challenge = replay.ChallengeMetadata();
+        PhysicsSandboxRaceRules &rules = scene.raceRules;
+        rules.mapEnvironment = ToPublicMapEnvironment(route.mapEnvironment);
+        rules.decorationEnvironment =
+                ToPublicMapEnvironment(route.decorationEnvironment);
+        rules.vehicleModel = ToPublicVehicleModel(route.vehicleModel);
+        rules.playMode = ToPublicPlayMode(
+                challenge.playMode.value_or(EChallengePlayMode::Race));
+        rules.lapRace = challenge.isLapRace;
+        rules.requiredLaps = challenge.isLapRace ? challenge.lapCount : 1u;
+        rules.stuntsTimeLimitMs =
+                route.validationMode == ReplayValidationMode::Stunts
+                        ? challenge.stuntsTimeLimitMs.value_or(
+                                  DefaultChallengeStuntsTimeLimitMs)
+                        : 0u;
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -2710,6 +2720,10 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             impl_->inputMetadata.raceTimeMs.reset();
             impl_->inputMetadata.respawnCount.reset();
             impl_->inputMetadata.stuntScore.reset();
+            if (impl_->options.validationSeed.has_value()) {
+                impl_->inputMetadata.validationSeed =
+                        *impl_->options.validationSeed;
+            }
             impl_->definedActions = {
                     ReplayInputActionKind::Accelerate,
                     ReplayInputActionKind::Gas,
@@ -3284,6 +3298,15 @@ std::optional<float> PhysicsSandbox::IntersectStaticSegment(
     }
 }
 
+bool operator==(const PhysicsSandboxRaceRules &a,
+                const PhysicsSandboxRaceRules &b) noexcept {
+    return a.mapEnvironment == b.mapEnvironment &&
+           a.decorationEnvironment == b.decorationEnvironment &&
+           a.vehicleModel == b.vehicleModel && a.playMode == b.playMode &&
+           a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
+           a.stuntsTimeLimitMs == b.stuntsTimeLimitMs;
+}
+
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()
         const noexcept {
     try {
@@ -3351,6 +3374,7 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
               *options.simulationHorizonMs % options.tickDurationMs != 0u ||
               *options.simulationHorizonMs > maximumHorizon)) ||
             (!canonical && options.simulationHorizonMs.has_value()) ||
+            (!canonical && options.validationSeed.has_value()) ||
             !simulation::IsSimulationBackendSupported(options.backend)) {
             return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
@@ -3823,6 +3847,11 @@ PhysicsSandboxCudaSearchSession::UpdateChangedSegmentCount(
                 "GPU mutation segment count is unavailable or invalid"));
     }
     return PhysicsSandboxResult<bool>::Success(true);
+}
+
+std::string PhysicsSandboxCudaSearchSession::SetupTimes() const {
+    return impl_ && impl_->twinExecutor ? impl_->twinExecutor->SetupTimes()
+                                        : std::string();
 }
 
 PhysicsSandboxResult<bool>
