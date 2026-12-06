@@ -161,6 +161,7 @@ def main() -> int:
         "cuda_collision_tests.cpp",
         "cuda_race_tests.cpp",
         "cuda_finish_time_origin_tests.cu",
+        "cuda_search_slices_tests.cpp",
     ):
         sources.append((
             ROOT / "tests" / test,

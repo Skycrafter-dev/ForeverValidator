@@ -271,6 +271,14 @@ struct CudaSearchExecutorConfiguration {
     bool useLegacyMutationPipelineForTesting = false;
     bool captureBestState = true;
     std::optional<CudaSearchIncumbent> incumbent;
+    // About how long one GPU launch may run (ms; 0: one launch runs every
+    // candidate's whole timeline). Each launch runs the candidates on from
+    // where they stopped until that long has passed, and the next resumes
+    // them: a display sharing the GPU waits for a launch to end, and a driver
+    // resets a GPU that one holds too long (Windows: 2 s).
+    double launchMilliseconds = 0.0;
+    // For tests: every launch runs the candidates this many ticks instead.
+    std::uint32_t launchTicksForTesting = 0u;
 };
 
 enum class CudaSearchStatus : std::uint32_t {
@@ -333,6 +341,10 @@ struct CudaSearchBatchExecution {
     double winnerReductionKernelMilliseconds = 0.0;
     double winnerStateCaptureKernelMilliseconds = 0.0;
     double finalizationKernelMilliseconds = 0.0;
+    // The simulation's launches (more than one: sliced, launchMilliseconds)
+    // and the batch's longest launch (ms).
+    std::uint32_t simulationLaunches = 0u;
+    double longestLaunchMilliseconds = 0.0;
     // Around walls: times the batch ran again after filling the corners it
     // needed (its time includes those runs and fills).
     std::uint32_t aroundWallsReruns = 0u;

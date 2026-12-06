@@ -703,7 +703,8 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                 stunt
                 collision
                 race
-                finish_time_origin)
+                finish_time_origin
+                search_slices)
             set(hip_test_source
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/hip_${hip_test}_tests.cpp")
             if(hip_test STREQUAL "search_branch_state" OR
@@ -837,6 +838,20 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             forevervalidator-cuda-timeline-tests)
         add_test(NAME forevervalidator-cuda-timeline
                  COMMAND forevervalidator-cuda-timeline-tests)
+
+        add_executable(forevervalidator-cuda-search-slices-tests
+            tests/cuda_search_slices_tests.cpp)
+        target_include_directories(
+            forevervalidator-cuda-search-slices-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(
+            forevervalidator-cuda-search-slices-tests PRIVATE
+            forevervalidator_core CUDA::cudart)
+        forevervalidator_configure_target(
+            forevervalidator-cuda-search-slices-tests)
+        add_test(NAME forevervalidator-cuda-search-slices
+                 COMMAND forevervalidator-cuda-search-slices-tests)
 
         add_executable(forevervalidator-cuda-stunt-tests
             tests/cuda_stunt_tests.cpp)

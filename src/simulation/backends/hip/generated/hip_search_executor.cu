@@ -271,6 +271,204 @@ std::string HipFailure(const char *operation, hipError_t error) {
             hipGetErrorString(error) + ")";
 }
 
+// A slice's limits: at most `ticks` ticks (UINT32_MAX: none), until the
+// timer passes `time` units after the candidate's launch began (0: none).
+// Every candidate runs one tick at least.
+struct SliceLimits {
+    std::uint32_t ticks = UINT32_MAX;
+    std::uint64_t time = 0u;
+
+    __host__ __device__ bool Any() const {
+        return ticks != UINT32_MAX || time != 0u;
+    }
+};
+
+// Words the GPU copies to and the host reads after an event (page-locked).
+class PinnedWords {
+public:
+    PinnedWords() = default;
+    ~PinnedWords() { Reset(); }
+    PinnedWords(const PinnedWords &) = delete;
+    PinnedWords &operator=(const PinnedWords &) = delete;
+
+    bool Allocate(std::size_t count) {
+        Reset();
+        if (hipHostMalloc(reinterpret_cast<void **>(&words_),
+                           count * sizeof(*words_)) != hipSuccess) {
+            words_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+    std::uint32_t *Get() const { return words_; }
+
+private:
+    void Reset() {
+        if (words_ != nullptr) {
+            hipHostFree(words_);
+            words_ = nullptr;
+        }
+    }
+    std::uint32_t *words_ = nullptr;
+};
+
+// Runs a launch in slices until no candidate runs any more: each slice runs
+// every candidate on within `limits`, at most two are queued at once so the
+// GPU never waits for the host, and each is measured. A slice zeroes its
+// running word, which candidates still running set and the host reads once
+// the slice is done. launch(resumed, limits, running) queues one; cancel()
+// is asked while waiting and, once it says so, a slice of no tick records
+// the cancellation and no further one is queued.
+//
+// A time limit is each candidate's: `scale` (kept from batch to batch)
+// stretches it so that a slice that ran to it takes about `milliseconds`
+// (the GPU may run fewer of the launch's blocks at once than it reports).
+class SlicedLaunch {
+public:
+    static constexpr std::uint32_t kSlots = 3u;
+
+    template <typename Launch, typename Cancel>
+    hipError_t Run(
+            const SliceLimits &base,
+            double milliseconds,
+            double &scale,
+            std::uint32_t *runningDevice,
+            std::uint32_t *runningHost,
+            Launch &&launch,
+            Cancel &&cancel) {
+        base_ = base;
+        milliseconds_ = milliseconds;
+        scale_ = &scale;
+        hipError_t error = Queue(launch, false, Limits(), runningDevice, runningHost);
+        while (error == hipSuccess) {
+            if (queued_ == kDepth) {
+                error = WaitOldest(cancel);
+                if (error != hipSuccess || over_) {
+                    break;
+                }
+                if (cancelled_) {
+                    SliceLimits none;
+                    none.ticks = 0u;
+                    error = Queue(launch, true, none, runningDevice, runningHost);
+                    break;
+                }
+            }
+            error = Queue(launch, true, Limits(), runningDevice, runningHost);
+        }
+        return error;
+    }
+
+    // After the batch (every slice done): the slices still unmeasured.
+    void Finish() {
+        while (queued_ != 0u) {
+            Measure();
+        }
+    }
+
+    std::uint32_t Launches() const { return launches_; }
+    double LongestMilliseconds() const { return longest_; }
+
+private:
+    static constexpr std::uint32_t kDepth = 2u;
+    struct Slice {
+        Event started;
+        Event finished;
+        std::uint32_t slot = 0u;
+        bool timed = false;
+    };
+
+    SliceLimits Limits() const {
+        SliceLimits limits = base_;
+        if (limits.time != 0u) {
+            limits.time = std::max<std::uint64_t>(
+                    1u, static_cast<std::uint64_t>(
+                                static_cast<double>(base_.time) * *scale_));
+        }
+        return limits;
+    }
+
+    template <typename Launch>
+    hipError_t Queue(Launch &launch, bool resumed, const SliceLimits &limits,
+                      std::uint32_t *runningDevice, std::uint32_t *runningHost) {
+        const std::uint32_t slot = (first_ + queued_) % kSlots;
+        Slice &slice = slices_[slot];
+        if (!slice.started.Valid() || !slice.finished.Valid()) {
+            return hipErrorOutOfMemory;
+        }
+        hipEventRecord(slice.started.Get());
+        hipError_t error = hipMemsetAsync(runningDevice + slot, 0, sizeof(*runningDevice));
+        if (error == hipSuccess) {
+            error = launch(resumed, limits, runningDevice + slot);
+        }
+        if (error == hipSuccess) {
+            error = hipMemcpyAsync(runningHost + slot, runningDevice + slot,
+                                    sizeof(*runningHost), hipMemcpyDeviceToHost);
+        }
+        if (error != hipSuccess) {
+            return error;
+        }
+        hipEventRecord(slice.finished.Get());
+        slice.slot = slot;
+        slice.timed = limits.time != 0u;
+        runningHost_ = runningHost;
+        ++queued_;
+        ++launches_;
+        return hipSuccess;
+    }
+
+    template <typename Cancel>
+    hipError_t WaitOldest(Cancel &cancel) {
+        const Slice &slice = slices_[first_];
+        hipError_t error;
+        while ((error = hipEventQuery(slice.finished.Get())) ==
+               hipErrorNotReady) {
+            if (!cancelled_ && cancel()) {
+                cancelled_ = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (error != hipSuccess) {
+            return error;
+        }
+        const bool ranOut = runningHost_[slice.slot] != 0u;
+        if (!ranOut) {
+            over_ = true;
+        }
+        Measure(ranOut && slice.timed);
+        return hipSuccess;
+    }
+
+    // timed: the slice ran to its time limit (candidates still ran after it)
+    void Measure(bool timed = false) {
+        Slice &slice = slices_[first_];
+        float milliseconds = 0.0f;
+        if (hipEventElapsedTime(&milliseconds, slice.started.Get(),
+                                 slice.finished.Get()) == hipSuccess) {
+            longest_ = std::max(longest_, static_cast<double>(milliseconds));
+            if (timed && milliseconds > 0.0f) {
+                // (a step at a time: the next slice is queued already)
+                const double step = std::clamp(
+                        milliseconds_ / milliseconds, 0.7, 1.4);
+                *scale_ = std::clamp(*scale_ * step, 1.0 / 64.0, 4.0);
+            }
+        }
+        first_ = (first_ + 1u) % kSlots;
+        --queued_;
+    }
+
+    std::array<Slice, kSlots> slices_;
+    SliceLimits base_;
+    double milliseconds_ = 0.0;
+    double *scale_ = nullptr;
+    std::uint32_t *runningHost_ = nullptr;
+    std::uint32_t first_ = 0u;
+    std::uint32_t queued_ = 0u;
+    std::uint32_t launches_ = 0u;
+    double longest_ = 0.0;
+    bool cancelled_ = false;
+    bool over_ = false;
+};
+
 bool CanonicalBaselineInputs(
         const std::vector<HipSearchInputEvent> &inputs,
         std::int64_t mutableFromTimeMs) {
@@ -3269,6 +3467,180 @@ __global__ void EncodeSearchCandidateEditsKernel(
     }
 }
 
+// A candidate's tick loop between two launches of a sliced simulation (each
+// launch runs every candidate on from where it stopped, for a limited time,
+// so that no launch holds the GPU long: the display shares it). Word 0 says
+// whether the candidate is over; the loop's values follow, its next tick
+// first, word w of a slot at words[w * stride + slot] (neighbouring
+// candidates' words side by side).
+template <bool Saving>
+class ResumeRecord {
+public:
+    __device__ ResumeRecord(
+            std::uint32_t *words, std::uint32_t stride, std::uint32_t slot)
+        : words_(words), stride_(stride), slot_(slot) {}
+
+    template <typename T>
+    __device__ void Transfer(T &value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        unsigned char *bytes = reinterpret_cast<unsigned char *>(&value);
+        constexpr std::uint32_t FullWords =
+                static_cast<std::uint32_t>(sizeof(T) / 4u);
+        for (std::uint32_t index = 0u; index < FullWords; ++index) {
+            TransferBytes(bytes + 4u * index, 4u);
+        }
+        if constexpr (sizeof(T) % 4u != 0u) {
+            TransferBytes(bytes + 4u * FullWords, sizeof(T) % 4u);
+        }
+    }
+
+private:
+    __device__ void TransferBytes(unsigned char *bytes, std::uint32_t count) {
+        std::uint32_t &word =
+                words_[static_cast<std::size_t>(next_++) * stride_ + slot_];
+        if constexpr (Saving) {
+            std::uint32_t value = 0u;
+            memcpy(&value, bytes, count);
+            word = value;
+        } else {
+            const std::uint32_t value = word;
+            memcpy(bytes, &value, count);
+        }
+    }
+
+    std::uint32_t *words_;
+    std::uint32_t stride_;
+    std::uint32_t slot_;
+    std::uint32_t next_ = 1u;
+};
+
+// The device's timer, for a slice's time limit: %globaltimer (ns) on NVIDIA,
+// the constant-rate wall clock on AMD (hipDeviceAttributeWallClockRate).
+__device__ __forceinline__ std::uint64_t SliceTimer() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return static_cast<std::uint64_t>(wall_clock64());
+#else
+    std::uint64_t time;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(time));
+    return time;
+#endif
+}
+
+template <typename T>
+constexpr std::uint32_t ResumeWords() {
+    return static_cast<std::uint32_t>((sizeof(T) + 3u) / 4u);
+}
+
+// The parts of a candidate's state its later ticks read: all of it but the
+// entries of its stunt events and replacement overflow (a search only appends
+// stunt events and keeps no candidate's state; the overflow is the winner
+// capture's).
+template <typename Record>
+__device__ void TransferSearchState(
+        Record &record, HipCandidatePhysicsState &state) {
+    record.Transfer(state);
+}
+
+template <typename Record>
+__device__ void TransferSearchState(
+        Record &record, HipCandidateState &state) {
+    record.Transfer(static_cast<HipCandidatePhysicsState &>(state));
+    record.Transfer(state.vehiclePassthrough);
+    record.Transfer(state.stunts);
+    record.Transfer(state.stuntEvents.count);
+    record.Transfer(state.collisionReplacementOverflow.count);
+}
+
+template <typename State>
+constexpr std::uint32_t SearchStateResumeWords() {
+    if constexpr (std::is_same_v<State, HipCandidateState>) {
+        return ResumeWords<HipCandidatePhysicsState>() +
+                ResumeWords<HipVehiclePassthroughState>() +
+                ResumeWords<HipStuntState>() + 2u;
+    } else {
+        return ResumeWords<State>();
+    }
+}
+
+static_assert(std::is_trivially_copyable_v<CandidateInputCursor>);
+
+// SimulateSearchCandidatesKernel's tick loop: the state, then the rest in
+// this order (TransferSimulationLoop).
+template <typename State>
+constexpr std::uint32_t SimulationResumeWords() {
+    return 1u + SearchStateResumeWords<State>() +
+            ResumeWords<hip::collision::HipCollisionSearchScratch>() +
+            ResumeWords<CandidateInputCursor>() +
+            ResumeWords<HipSearchInputEvent>() +
+            ResumeWords<DeviceControlState>() +
+            ResumeWords<DeviceSample>() + 3u;
+}
+
+template <typename Record, typename State>
+__device__ void TransferSimulationLoop(
+        Record &record,
+        std::uint32_t &tickIndex,
+        State &state,
+        hip::collision::HipCollisionSearchScratch &scratch,
+        CandidateInputCursor &inputCursor,
+        HipSearchInputEvent &nextEvent,
+        bool &hasNextEvent,
+        DeviceControlState &controlState,
+        DeviceSample &localBest,
+        std::uint32_t &evaluationIndex,
+        bool &evaluatorReported) {
+    record.Transfer(tickIndex);
+    TransferSearchState(record, state);
+    record.Transfer(scratch);
+    record.Transfer(inputCursor);
+    record.Transfer(nextEvent);
+    record.Transfer(controlState);
+    record.Transfer(localBest);
+    record.Transfer(evaluationIndex);
+    std::uint32_t flags =
+            (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
+    record.Transfer(flags);
+    hasNextEvent = (flags & 1u) != 0u;
+    evaluatorReported = (flags & 2u) != 0u;
+}
+
+// CaptureSearchWinnerStateKernel's: its state is the captured one.
+constexpr std::uint32_t CaptureResumeWords() {
+    return 1u +
+            ResumeWords<hip::collision::HipCollisionSearchScratch>() +
+            ResumeWords<CandidateInputCursor>() +
+            ResumeWords<HipSearchInputEvent>() +
+            ResumeWords<DeviceControlState>() + 2u;
+}
+
+template <typename Record>
+__device__ void TransferCaptureLoop(
+        Record &record,
+        std::uint32_t &tickIndex,
+        hip::collision::HipCollisionSearchScratch &scratch,
+        CandidateInputCursor &inputCursor,
+        HipSearchInputEvent &nextEvent,
+        bool &hasNextEvent,
+        DeviceControlState &controlState) {
+    record.Transfer(tickIndex);
+    record.Transfer(scratch);
+    record.Transfer(inputCursor);
+    record.Transfer(nextEvent);
+    record.Transfer(controlState);
+    std::uint32_t flags = hasNextEvent ? 1u : 0u;
+    record.Transfer(flags);
+    hasNextEvent = flags != 0u;
+}
+
+// A candidate's state before it is made: from the branch, or for a resumed
+// candidate from its record alone (not copying the branch's first: with
+// stunts, its 48 KB of stunt events).
+template <typename State>
+union SearchStateStorage {
+    __device__ SearchStateStorage() {}
+    State value;
+};
+
 template <typename State, bool SimulateStunts>
 __device__ State LoadSearchState(
         const HipCandidateState *branchState) {
@@ -3341,10 +3713,22 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         std::uint16_t *__restrict__ responseOrderScratch,
         std::uint32_t scratchStride,
         std::uint32_t shapeCapacity,
-        const std::uint32_t *__restrict__ cancellation) {
+        const std::uint32_t *__restrict__ cancellation,
+        bool resumed,
+        SliceLimits limits,
+        std::uint32_t *__restrict__ running,
+        std::uint32_t *__restrict__ resumeWords) {
+    const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount || !activeCandidates[slot]) {
+        return;
+    }
+    // a slice runs the candidate within its limits; one after the first
+    // resumes it where the one before left it (and sets *running while it
+    // is not over)
+    const bool sliced = resumed || limits.Any();
+    if (resumed && resumeWords[slot] != 0u) {
         return;
     }
     const std::uint64_t candidateId = firstCandidateId + slot;
@@ -3361,7 +3745,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
             sparseMutationPipeline, candidateEdits,
             sparseCandidateEvents, eventCount, slot, candidateCount);
     HipSearchInputEvent nextEvent{};
-    bool hasNextEvent =
+    bool hasNextEvent = !resumed &&
             eventCount != 0u && inputCursor.Next(&nextEvent);
     const HipSearchEvaluatorConfiguration &configuredEvaluator =
             *evaluator;
@@ -3370,16 +3754,24 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
             configuredEvaluator.kind ==
                     HipSearchEvaluatorKind::FinishTime &&
             incumbent.preciseFinish;
-    if (!ValidPackedInputs(sceneData, configurationData) ||
-        branchState->schemaVersion != HipCandidateState::SchemaVersion) {
+    if (!resumed &&
+        (!ValidPackedInputs(sceneData, configurationData) ||
+         branchState->schemaVersion != HipCandidateState::SchemaVersion)) {
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
+        if (sliced) {
+            resumeWords[slot] = 1u;
+        }
         return;
     }
 
-    State state =
-            LoadSearchState<State, SimulateStunts>(branchState);
-    state.candidateId = static_cast<std::uint32_t>(candidateId);
+    SearchStateStorage<State> stateStorage;
+    State &state = stateStorage.value;
+    if (!resumed) {
+        new (&state) State(
+                LoadSearchState<State, SimulateStunts>(branchState));
+        state.candidateId = static_cast<std::uint32_t>(candidateId);
+    }
     hip::collision::HipCollisionSearchScratch candidateScratch{
             0u,
             0u,
@@ -3403,11 +3795,37 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     const bool maximize = MaximizesScore(configuredEvaluator.kind, configuredEvaluator.optionFlags);
     DeviceSample localBest;
     std::uint32_t evaluationIndex = 0u;
-    if (finishCheckpointTicks != nullptr) {
+    std::uint32_t tickIndex = 0u;
+    if (resumed) {
+        ResumeRecord<false> record(resumeWords, scratchStride, slot);
+        TransferSimulationLoop(
+                record, tickIndex, state, candidateScratch, inputCursor,
+                nextEvent, hasNextEvent, controlState, localBest,
+                evaluationIndex, evaluatorReported);
+        if (*reinterpret_cast<volatile const std::uint32_t *>(
+                    cancellation) != 0u) {
+            statuses[slot] = DeviceCandidateStatus::Cancelled;
+            candidateBestSamples[slot + 1u] = localBest;
+            resumeWords[slot] = 1u;
+            return;
+        }
+    } else if (finishCheckpointTicks != nullptr) {
         finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     }
-    for (std::uint32_t tickIndex = 0u;
-         tickIndex < timelineTickCount; ++tickIndex) {
+    // (over, unless this slice ends with it still running)
+    if (sliced) {
+        resumeWords[slot] = 1u;
+    }
+    bool paused = false;
+    for (std::uint32_t ran = 0u; tickIndex < timelineTickCount;
+         ++tickIndex, ++ran) {
+        if (sliced && ran != 0u &&
+            (ran >= limits.ticks ||
+             (limits.time != 0u &&
+              SliceTimer() - started >= limits.time))) {
+            paused = true;
+            break;
+        }
         if ((tickIndex & 63u) == 0u &&
             *reinterpret_cast<volatile const std::uint32_t *>(
                     cancellation) != 0u) {
@@ -3640,6 +4058,16 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 return;
             }
         }
+    }
+    if (paused) {
+        ResumeRecord<true> record(resumeWords, scratchStride, slot);
+        TransferSimulationLoop(
+                record, tickIndex, state, candidateScratch, inputCursor,
+                nextEvent, hasNextEvent, controlState, localBest,
+                evaluationIndex, evaluatorReported);
+        resumeWords[slot] = 0u;
+        *running = 1u;
+        return;
     }
     candidateBestSamples[slot + 1u] = localBest;
 }
@@ -3936,13 +4364,24 @@ __global__ void CaptureSearchWinnerStateKernel(
         std::uint16_t *responseOrderScratch,
         std::uint32_t scratchStride,
         std::uint32_t shapeCapacity,
-        HipCandidateState *capturedWinnerState) {
+        HipCandidateState *capturedWinnerState,
+        bool resumed,
+        SliceLimits limits,
+        std::uint32_t *running,
+        std::uint32_t *resumeWords) {
+    const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     if (blockIdx.x != 0u || threadIdx.x != 0u) {
         return;
     }
     const DeviceSample winner = *reducedBest;
     if (!winner.valid ||
         winner.candidateSlot == InvalidCandidateSlot) {
+        return;
+    }
+    // the winner's run in slices as SimulateSearchCandidatesKernel's;
+    // between two, its state is the captured one
+    const bool sliced = resumed || limits.Any();
+    if (resumed && resumeWords[0] != 0u) {
         return;
     }
     const std::uint32_t slot = winner.candidateSlot;
@@ -3959,7 +4398,7 @@ __global__ void CaptureSearchWinnerStateKernel(
             sparseMutationPipeline, candidateEdits,
             sparseCandidateEvents, eventCount, slot, candidateCount);
     HipSearchInputEvent nextEvent{};
-    bool hasNextEvent =
+    bool hasNextEvent = !resumed &&
             eventCount != 0u && inputCursor.Next(&nextEvent);
     const std::uint32_t evaluationStartTick =
             static_cast<std::uint32_t>(
@@ -3987,12 +4426,39 @@ __global__ void CaptureSearchWinnerStateKernel(
             shapeCapacity};
     candidateScratch.responseOrderStorage =
             responseOrderScratch;
-    HipCandidateState state = *branchState;
+    // (one copy: a conditional of the two states copies one more)
+    const HipCandidateState *startState =
+            resumed ? capturedWinnerState : branchState;
+    HipCandidateState state = *startState;
     state.candidateId =
             static_cast<std::uint32_t>(winner.candidateId);
     DeviceControlState controlState = *mutableBoundaryControls;
-    for (std::uint32_t tickIndex = 0u;
-         tickIndex <= targetTick; ++tickIndex) {
+    std::uint32_t tickIndex = 0u;
+    if (resumed) {
+        ResumeRecord<false> record(resumeWords, 1u, 0u);
+        TransferCaptureLoop(
+                record, tickIndex, candidateScratch, inputCursor,
+                nextEvent, hasNextEvent, controlState);
+    }
+    // (over, unless this slice ends before the winner's tick)
+    if (sliced) {
+        resumeWords[0] = 1u;
+    }
+    for (std::uint32_t ran = 0u; tickIndex <= targetTick;
+         ++tickIndex, ++ran) {
+        if (sliced && ran != 0u &&
+            (ran >= limits.ticks ||
+             (limits.time != 0u &&
+              SliceTimer() - started >= limits.time))) {
+            *capturedWinnerState = state;
+            ResumeRecord<true> record(resumeWords, 1u, 0u);
+            TransferCaptureLoop(
+                    record, tickIndex, candidateScratch, inputCursor,
+                    nextEvent, hasNextEvent, controlState);
+            resumeWords[0] = 0u;
+            *running = 1u;
+            return;
+        }
         const std::int64_t publicTime =
                 branchTimeMs +
                 static_cast<std::int64_t>(tickIndex + 1u) *
@@ -4284,6 +4750,18 @@ struct HipSearchExecutor::Impl {
             meshRangeScratch;
     DeviceAllocation<std::uint32_t> meshCellScratch;
     DeviceAllocation<std::uint16_t> responseOrderScratch;
+    // Sliced launches (launchMilliseconds, launchTicksForTesting): each
+    // candidate's tick loop between two slices, and the winner capture's.
+    DeviceAllocation<std::uint32_t> simulationResume;
+    DeviceAllocation<std::uint32_t> captureResume;
+    // a slice's running word (SlicedLaunch), and the host's copy
+    DeviceAllocation<std::uint32_t> sliceRunning;
+    PinnedWords sliceRunningHost;
+    // SliceTimer's units in a millisecond, and SlicedLaunch's scales of the
+    // simulation's and the capture's time limits
+    double timerTicksPerMillisecond = 1.0e6;
+    double simulationTimeScale = 1.0;
+    double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
     DeviceAllocation<HipCandidateState> globalBestState;
@@ -4338,6 +4816,9 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(meshRangeScratch);
         ADD_BYTES(meshCellScratch);
         ADD_BYTES(responseOrderScratch);
+        ADD_BYTES(simulationResume);
+        ADD_BYTES(captureResume);
+        ADD_BYTES(sliceRunning);
         ADD_BYTES(cancellation);
         ADD_BYTES(globalBestSample);
         ADD_BYTES(globalBestState);
@@ -4503,13 +4984,57 @@ struct HipSearchExecutor::Impl {
                         configuration.maximumEventCount)};
     }
 
+    // The candidates' states carry stunts (HipCandidateState).
+    bool SimulatesStunts() const {
+        return configuration.branchState.stuntsEnabled &&
+                configuration.evaluator.kind !=
+                        HipSearchEvaluatorKind::FinishTime;
+    }
+
+    bool Sliced() const {
+        return configuration.launchMilliseconds > 0.0 ||
+                configuration.launchTicksForTesting != 0u;
+    }
+
+    // A slice's limits for a launch of this many blocks: the launch time
+    // shared by the rounds of blocks the GPU runs one after the other.
+    SliceLimits Limits(std::uint32_t blocks) const {
+        SliceLimits limits;
+        if (configuration.launchTicksForTesting != 0u) {
+            limits.ticks = configuration.launchTicksForTesting;
+            return limits;
+        }
+        const std::uint64_t resident = std::max<std::uint64_t>(
+                1u,
+                static_cast<std::uint64_t>(
+                        simulationKernelMetrics.activeBlocksPerMultiprocessor) *
+                        multiprocessorCount);
+        const std::uint64_t rounds = (blocks + resident - 1u) / resident;
+        limits.time = std::max<std::uint64_t>(
+                1u,
+                static_cast<std::uint64_t>(
+                        configuration.launchMilliseconds *
+                        timerTicksPerMillisecond /
+                        static_cast<double>(std::max<std::uint64_t>(1u, rounds))));
+        return limits;
+    }
+
+    // The words of simulationResume for a batch of this many candidates.
+    std::size_t SimulationResumeSlots(std::size_t candidates) const {
+        if (!Sliced()) {
+            return 0u;
+        }
+        return candidates *
+                (SimulatesStunts()
+                         ? SimulationResumeWords<HipCandidateState>()
+                         : SimulationResumeWords<HipCandidatePhysicsState>());
+    }
+
     template <
             HipHandlingSpecialization Handling,
             bool EightOrderedEllipsoids>
     const void *SimulationKernel() const {
-        if (configuration.branchState.stuntsEnabled &&
-            configuration.evaluator.kind !=
-                    HipSearchEvaluatorKind::FinishTime) {
+        if (SimulatesStunts()) {
             return reinterpret_cast<const void *>(
                     SimulateSearchCandidatesKernel<
                             HipCandidateState,
@@ -4603,6 +5128,20 @@ struct HipSearchExecutor::Impl {
         multiprocessorCount =
                 static_cast<std::uint32_t>(
                         properties.multiProcessorCount);
+#if defined(__HIP_PLATFORM_AMD__)
+        // (wall_clock64's rate, kHz)
+        int wallClockRate = 0;
+        if (hipDeviceGetAttribute(&wallClockRate,
+                                  hipDeviceAttributeWallClockRate,
+                                  device) != hipSuccess ||
+            wallClockRate <= 0) {
+            if (diagnostic != nullptr) {
+                *diagnostic = "querying the HIP wall clock's rate failed";
+            }
+            return false;
+        }
+        timerTicksPerMillisecond = static_cast<double>(wallClockRate);
+#endif
         return LoadSimulationKernelMetrics(
                 SelectedSimulationKernel(),
                 properties,
@@ -4745,6 +5284,7 @@ struct HipSearchExecutor::Impl {
                 nextMeshRangeScratch;
         DeviceAllocation<std::uint32_t> nextMeshCellScratch;
         DeviceAllocation<std::uint16_t> nextResponseOrderScratch;
+        DeviceAllocation<std::uint32_t> nextSimulationResume;
         if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
             !nextFinishRefinements.Allocate(
                     configuration.evaluator.kind ==
@@ -4797,7 +5337,9 @@ struct HipSearchExecutor::Impl {
             !nextSurfaceHitScratch.Allocate(surfaceHitSlots) ||
             !nextMeshRangeScratch.Allocate(meshRangeSlots) ||
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
-            !nextResponseOrderScratch.Allocate(collisionSlots)) {
+            !nextResponseOrderScratch.Allocate(collisionSlots) ||
+            !nextSimulationResume.Allocate(
+                    SimulationResumeSlots(candidates))) {
             static_cast<void>(hipGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
@@ -4863,6 +5405,7 @@ struct HipSearchExecutor::Impl {
         meshCellScratch = std::move(nextMeshCellScratch);
         responseOrderScratch =
                 std::move(nextResponseOrderScratch);
+        simulationResume = std::move(nextSimulationResume);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
         if (diagnostic != nullptr) {
@@ -5184,7 +5727,10 @@ struct HipSearchExecutor::Impl {
                         .count();
         result.evaluationCurrentTimeSeconds = currentTimeSeconds;
         const void *simulationKernel = SelectedSimulationKernel();
-        const hipError_t simulationLaunch = LaunchRuntimeKernel(
+        const auto launchSimulation = [&](bool resumed,
+                                          const SliceLimits &limits,
+                                          std::uint32_t *running) {
+            return LaunchRuntimeKernel(
                 simulationKernel,
                 simulationBlocks,
                 configuration.deviceScene,
@@ -5239,11 +5785,40 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::uint32_t>(
                         configuration.maximumBatchSize),
                 collisionShapeCount,
-                cancellation.Get());
+                cancellation.Get(),
+                resumed,
+                limits,
+                running,
+                simulationResume.Get());
+        };
+        // (asked while waiting for a slice; the kernels read the flag)
+        const auto cancelRequested = [&]() {
+            if (!cancelled && cancellationRequested) {
+                try {
+                    cancelled = cancellationRequested();
+                } catch (...) {
+                    cancelled = true;
+                }
+                if (cancelled) {
+                    *cancellation.Host() = 1u;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
+            }
+            return cancelled;
+        };
+        SlicedLaunch simulationSlices;
+        const hipError_t simulationLaunch = Sliced()
+                ? simulationSlices.Run(
+                          Limits(simulationBlocks),
+                          configuration.launchMilliseconds,
+                          simulationTimeScale, sliceRunning.Get(),
+                          sliceRunningHost.Get(), launchSimulation,
+                          cancelRequested)
+                : launchSimulation(false, SliceLimits{}, nullptr);
         if (simulationLaunch != hipSuccess) {
             result.status = HipSearchStatus::DeviceFailure;
             result.diagnostic = HipFailure(
-                    "launching HIP simulation kernel",
+                    "running HIP simulation kernel",
                     simulationLaunch);
             return result;
         }
@@ -5340,51 +5915,75 @@ struct HipSearchExecutor::Impl {
             return result;
         }
         hipEventRecord(winnerReduced.Get());
+        SlicedLaunch captureSlices;
         if (configuration.captureBestState) {
-            CaptureSearchWinnerStateKernel<<<1u, 1u>>>(
-                    configuration.deviceScene,
-                    configuration.deviceStaticConfiguration,
-                    branchState.Get(),
-                    mutableBoundaryControls.Get(),
-                    baselineTicks.Get(),
-                    reducedBest.Get(),
-                    configuration.evaluator.kind ==
-                                    HipSearchEvaluatorKind::FinishTime
-                            ? finishRefinements.Get()
-                            : nullptr,
-                    configuration.tickDurationMs,
-                    configuration.prestartDurationMs,
-                    configuration.branchTimeMs,
-                    mutableFromTimeMs,
-                    configuration.evaluationStartTimeMs,
-                    static_cast<std::uint32_t>(
-                            configuration.maximumEventCount),
-                    baselineInputs.Get(),
-                    static_cast<std::uint32_t>(
-                            configuration.baselineInputs.size()),
-                    candidateEvents.Get(),
-                    candidateInputValues.Get(),
-                    compactInputOffsets.Get(),
-                    compactInputCount,
-                    compactRandomSteeringPipeline,
-                    compactEditPipeline,
-                    sparseMutationPipeline,
-                    CandidateEdits(candidateCount),
-                    SparseCandidateEvents(candidateCount),
-                    candidateCount,
-                    eventCounts.Get(),
-                    statuses.Get(),
-                    collisionScratch.Get(),
-                    shapeCollisionScratch.Get(),
-                    shapeWorldScratch.Get(),
-                    movingBoundsScratch.Get(),
-                    surfaceHitScratch.Get(),
-                    meshRangeScratch.Get(),
-                    meshCellScratch.Get(),
-                    responseOrderScratch.Get(),
-                    configuration.maximumBatchSize,
-                    collisionShapeCount,
-                    capturedWinnerState.Get());
+            const auto launchCapture = [&](bool resumed,
+                                           const SliceLimits &limits,
+                                           std::uint32_t *running) {
+                CaptureSearchWinnerStateKernel<<<1u, 1u>>>(
+                        configuration.deviceScene,
+                        configuration.deviceStaticConfiguration,
+                        branchState.Get(),
+                        mutableBoundaryControls.Get(),
+                        baselineTicks.Get(),
+                        reducedBest.Get(),
+                        configuration.evaluator.kind ==
+                                        HipSearchEvaluatorKind::FinishTime
+                                ? finishRefinements.Get()
+                                : nullptr,
+                        configuration.tickDurationMs,
+                        configuration.prestartDurationMs,
+                        configuration.branchTimeMs,
+                        mutableFromTimeMs,
+                        configuration.evaluationStartTimeMs,
+                        static_cast<std::uint32_t>(
+                                configuration.maximumEventCount),
+                        baselineInputs.Get(),
+                        static_cast<std::uint32_t>(
+                                configuration.baselineInputs.size()),
+                        candidateEvents.Get(),
+                        candidateInputValues.Get(),
+                        compactInputOffsets.Get(),
+                        compactInputCount,
+                        compactRandomSteeringPipeline,
+                        compactEditPipeline,
+                        sparseMutationPipeline,
+                        CandidateEdits(candidateCount),
+                        SparseCandidateEvents(candidateCount),
+                        candidateCount,
+                        eventCounts.Get(),
+                        statuses.Get(),
+                        collisionScratch.Get(),
+                        shapeCollisionScratch.Get(),
+                        shapeWorldScratch.Get(),
+                        movingBoundsScratch.Get(),
+                        surfaceHitScratch.Get(),
+                        meshRangeScratch.Get(),
+                        meshCellScratch.Get(),
+                        responseOrderScratch.Get(),
+                        configuration.maximumBatchSize,
+                        collisionShapeCount,
+                        capturedWinnerState.Get(),
+                        resumed,
+                        limits,
+                        running,
+                        captureResume.Get());
+                return hipGetLastError();
+            };
+            // (the winner's whole run, whether or not the search stops)
+            error = Sliced()
+                    ? captureSlices.Run(
+                              Limits(1u), configuration.launchMilliseconds,
+                              captureTimeScale, sliceRunning.Get(),
+                              sliceRunningHost.Get(), launchCapture,
+                              [] { return false; })
+                    : launchCapture(false, SliceLimits{}, nullptr);
+            if (error != hipSuccess) {
+                result.status = HipSearchStatus::DeviceFailure;
+                result.diagnostic = HipFailure(
+                        "running HIP winner capture", error);
+                return result;
+            }
         }
         hipEventRecord(winnerStateCaptured.Get());
         FinalizeSearchBatchKernel<<<1u, 1u>>>(
@@ -5432,18 +6031,7 @@ struct HipSearchExecutor::Impl {
         hipEventRecord(finished.Get());
         while ((error = hipEventQuery(finished.Get())) ==
                hipErrorNotReady) {
-            if (!cancelled && cancellationRequested) {
-                try {
-                    cancelled = cancellationRequested();
-                } catch (...) {
-                    cancelled = true;
-                }
-                if (cancelled) {
-                    *cancellation.Host() = 1u;
-                    std::atomic_thread_fence(
-                            std::memory_order_seq_cst);
-                }
-            }
+            cancelRequested();
             std::this_thread::sleep_for(
                     std::chrono::milliseconds(1));
         }
@@ -5494,6 +6082,20 @@ struct HipSearchExecutor::Impl {
                 winnerStateCaptured.Get(),
                 finished.Get());
         result.finalizationKernelMilliseconds = milliseconds;
+        simulationSlices.Finish();
+        captureSlices.Finish();
+        result.simulationLaunches =
+                Sliced() ? simulationSlices.Launches() : 1u;
+        result.longestLaunchMilliseconds = std::max(
+                {result.scoreInitializationKernelMilliseconds +
+                         result.mutationKernelMilliseconds,
+                 Sliced() ? simulationSlices.LongestMilliseconds()
+                          : result.simulationKernelMilliseconds,
+                 result.finishRefinementKernelMilliseconds,
+                 result.winnerReductionKernelMilliseconds,
+                 Sliced() ? captureSlices.LongestMilliseconds()
+                          : result.winnerStateCaptureKernelMilliseconds,
+                 result.finalizationKernelMilliseconds});
         result.simulationThreadsPerBlock = SimulationBlockSize;
         result.simulationRegistersPerThread =
                 simulationMetrics->registersPerThread;
@@ -5515,6 +6117,20 @@ struct HipSearchExecutor::Impl {
             return result;
         }
         result.deviceToHostBytes += sizeof(hostSummary);
+        // (a GPU the driver reset may answer with anything)
+        if (static_cast<std::uint32_t>(hostSummary.status) >
+                    static_cast<std::uint32_t>(
+                            HipSearchStatus::UnsupportedPhysicsTransition) ||
+            hostSummary.evaluatedCandidateCount > candidateCount ||
+            hostSummary.globalEventCount > configuration.maximumEventCount) {
+            result.status = HipSearchStatus::DeviceFailure;
+            result.diagnostic =
+                    "the GPU's batch result is invalid (status " +
+                    std::to_string(static_cast<std::uint32_t>(
+                            hostSummary.status)) +
+                    "): its driver probably reset it";
+            return result;
+        }
         result.status = hostSummary.status;
         result.evaluatedCandidateCount =
                 hostSummary.evaluatedCandidateCount;
@@ -6266,6 +6882,14 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->meshRangeScratch.Allocate(meshRangeSlots) ||
             !impl->meshCellScratch.Allocate(meshCellSlots) ||
             !impl->responseOrderScratch.Allocate(collisionSlots) ||
+            !impl->simulationResume.Allocate(
+                    impl->SimulationResumeSlots(candidates)) ||
+            !impl->captureResume.Allocate(
+                    impl->Sliced() ? CaptureResumeWords() : 0u) ||
+            !impl->sliceRunning.Allocate(
+                    impl->Sliced() ? SlicedLaunch::kSlots : 0u) ||
+            (impl->Sliced() &&
+             !impl->sliceRunningHost.Allocate(SlicedLaunch::kSlots)) ||
             !impl->cancellation.Allocate() ||
             !impl->globalBestSample.Allocate(1u) ||
             !impl->globalBestState.Allocate(1u) ||

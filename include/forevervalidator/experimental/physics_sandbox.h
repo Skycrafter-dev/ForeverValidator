@@ -764,6 +764,14 @@ struct PhysicsSandboxCudaSearchConfiguration {
     // Set to search on the CPU with the twin engine (the sandbox must be
     // optimized-CPU); unset keeps the sandbox's GPU backend.
     std::optional<PhysicsSandboxTwinSearchOptions> twin;
+    // CUDA/HIP: about how long one GPU launch may run (ms; 0: one launch
+    // runs every candidate's whole timeline). Each launch then runs the
+    // candidates on until that long has passed and the next resumes them,
+    // with the same results: a display sharing the GPU waits for a launch to
+    // end, and a driver resets a GPU that one holds too long (Windows: 2 s).
+    double launchMilliseconds = 0.0;
+    // For tests: every launch runs the candidates this many ticks instead.
+    std::uint32_t launchTicksForTesting = 0u;
 };
 
 // An opaque in-process runtime clone. States are not serializable and are not
@@ -805,6 +813,11 @@ struct PhysicsSandboxCudaSearchMetrics {
     double winnerReductionKernelMilliseconds = 0.0;
     double winnerStateCaptureKernelMilliseconds = 0.0;
     double finalizationKernelMilliseconds = 0.0;
+    // The simulation's launches (slices, launchMilliseconds) and the batch's
+    // longest launch (ms; the whole batch's kernels when the backend does not
+    // measure them one by one).
+    std::uint32_t simulationLaunches = 0u;
+    double longestLaunchMilliseconds = 0.0;
     // Around walls: times the batch ran again after filling the corners it
     // needed (its time includes those runs and fills).
     std::uint32_t aroundWallsReruns = 0u;

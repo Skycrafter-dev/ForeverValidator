@@ -216,6 +216,12 @@ cmake --build build/gpu
 Never build with `-ffast-math` or FMA contraction: exact results depend on
 exact float arithmetic.
 
+A GPU that also shows the desktop waits for each launch to end before it draws
+(AMD on Windows), and Windows resets one that a launch holds about 2 s. With a
+search session's `launchMilliseconds`, each CUDA/HIP launch runs the
+candidates on until about that long has passed and the next resumes them where
+they stopped, with the same results as one launch.
+
 ### Windows
 
 The [release](https://github.com/Skycrafter-dev/ForeverValidator/releases)

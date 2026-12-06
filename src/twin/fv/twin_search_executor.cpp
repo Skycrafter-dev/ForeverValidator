@@ -2277,7 +2277,8 @@ private:
     };
     struct GpuTimes {
         std::uint64_t prepare = 0u, fill = 0u, wait = 0u, results = 0u;
-        double kernelMs = 0.0;
+        double kernelMs = 0.0, longestKernelMs = 0.0;
+        std::uint32_t launches = 0u;
         std::uint64_t ticks = 0u, substeps = 0u;
         std::uint64_t laneTicks = 0u;   // trace: warps x 32 lanes x their longest job's ticks
         unsigned long long clk[8] = {};
@@ -2360,6 +2361,8 @@ private:
         if (results == nullptr && !jobs.empty()) throw std::runtime_error(error);
         const std::uint64_t f1 = Tsc();
         t.kernelMs += st.kernelMs;
+        t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
+        ++t.launches;
         for (int c = 0; c < 8; ++c) t.clk[c] += st.clk[c];
         if (trace_ && results != nullptr) {   // lane use: ticks run / warps x 32 x their longest job
             for (std::size_t w = 0; w < jobs.size(); w += 32u) {
@@ -2589,6 +2592,8 @@ private:
         }
         const std::uint64_t a2 = Tsc();
         w0.times.physics += static_cast<std::uint64_t>(times.kernelMs * tscPerMs_);
+        longestLaunchMs_ = std::max(longestLaunchMs_, times.longestKernelMs);
+        launches_ += times.launches;
         if (trace_) {
             std::size_t jobs = 0u;
             for (const auto &l : b.jobs) jobs += l.size();
@@ -2641,7 +2646,8 @@ private:
     }
     struct DevTimes {
         std::uint64_t submit = 0u, wait = 0u, results = 0u;
-        double kernelMs = 0.0, genMs = 0.0, outMs = 0.0;
+        double kernelMs = 0.0, longestKernelMs = 0.0, genMs = 0.0, outMs = 0.0;
+        std::uint32_t launches = 0u;
         std::uint64_t ticks = 0u, substeps = 0u, physics = 0u, jobs = 0u;
         unsigned long long clk[8] = {};
     };
@@ -2692,6 +2698,8 @@ private:
             if (!gpu_->Wait(set, &st, &error)) throw std::runtime_error(error);
             b.waited = true;
             t.kernelMs += st.kernelMs;
+            t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
+            ++t.launches;
             t.ticks += st.ticks;
             t.substeps += st.substeps;
             t.physics += gpuGen_->PhysicsSlots(set);
@@ -3140,6 +3148,8 @@ private:
         }
         const std::uint64_t a2 = Tsc();
         w0.times.physics += static_cast<std::uint64_t>(times.kernelMs * tscPerMs_);
+        longestLaunchMs_ = std::max(longestLaunchMs_, times.longestKernelMs);
+        launches_ += times.launches;
         if (trace_) {
             std::fprintf(stderr,
                          "twin gpu batch (device): %u slots in %u chunks%s%s (groups of %u next), %llu physics, %llu jobs (%zu again on the CPU), %.3f ms "
@@ -3253,6 +3263,8 @@ private:
             devRun_.e0 = Tsc();   // trace: Execute's start
 #endif
             metrics_ = TwinSearchHostMetrics{};
+            longestLaunchMs_ = 0.0;
+            launches_ = 0u;
             metrics_.threads = threads_;
             metrics_.verificationBackend = verifierBackend_;
             result.evaluationCurrentTimeSeconds =
@@ -3415,6 +3427,9 @@ private:
             metrics_.selectionMilliseconds += Ms(a0, Clock::now());
             metrics_.wallMilliseconds = Ms(w0, Clock::now());
             result.kernelMilliseconds = metrics_.wallMilliseconds;
+            // (GPU: its launches and the longest; CPU: none)
+            result.simulationLaunches = launches_;
+            result.longestLaunchMilliseconds = longestLaunchMs_;
             result.simulationKernelMilliseconds = metrics_.physicsMilliseconds;
             result.mutationKernelMilliseconds = metrics_.generationMilliseconds;
             result.winnerKernelMilliseconds = metrics_.selectionMilliseconds;
@@ -3595,6 +3610,8 @@ private:
     bool globalBestStateValid_ = false;
     std::uint64_t bestControlCursor_ = 0u;
     TwinSearchHostMetrics metrics_;
+    double longestLaunchMs_ = 0.0;   // the batch's GPU launches and the longest one
+    std::uint32_t launches_ = 0u;
     std::string setupTimes_;            // Create's stages and their times (SetupTimes)
     Clock::time_point setupMark_{};
 };

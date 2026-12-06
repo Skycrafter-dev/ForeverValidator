@@ -81,6 +81,8 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.useLegacyMutationPipelineForTesting =
             source.useLegacyMutationPipelineForTesting;
     result.captureBestState = source.captureBestState;
+    result.launchMilliseconds = source.launchMilliseconds;
+    result.launchTicksForTesting = source.launchTicksForTesting;
     if (source.incumbent) {
         result.incumbent = BitCopy<HipSearchIncumbent>(*source.incumbent);
     }
@@ -145,6 +147,9 @@ CudaSearchBatchExecution ToCudaResult(
             source.winnerStateCaptureKernelMilliseconds;
     result.finalizationKernelMilliseconds =
             source.finalizationKernelMilliseconds;
+    result.simulationLaunches = source.simulationLaunches;
+    result.longestLaunchMilliseconds = source.longestLaunchMilliseconds;
+    result.aroundWallsReruns = source.aroundWallsReruns;
     result.simulationThreadsPerBlock = source.simulationThreadsPerBlock;
     result.simulationRegistersPerThread = source.simulationRegistersPerThread;
     result.simulationLocalBytesPerThread =

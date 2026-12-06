@@ -3508,7 +3508,7 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                                                   UnsupportedConfiguration
                         ? PhysicsSandboxErrorCode::InvalidRequest
                         : PhysicsSandboxErrorCode::SimulationFailed;
-        std::string diagnostic = "CUDA search batch failed";
+        std::string diagnostic = "GPU search batch failed";
         if (!execution.diagnostic.empty()) {
             diagnostic += ": " + execution.diagnostic;
         }
@@ -3562,6 +3562,11 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
             execution.winnerStateCaptureKernelMilliseconds;
     result.metrics.finalizationKernelMilliseconds =
             execution.finalizationKernelMilliseconds;
+    result.metrics.simulationLaunches = execution.simulationLaunches;
+    result.metrics.longestLaunchMilliseconds =
+            execution.longestLaunchMilliseconds > 0.0
+            ? execution.longestLaunchMilliseconds
+            : execution.kernelMilliseconds;
     result.metrics.aroundWallsReruns = execution.aroundWallsReruns;
     result.metrics.simulationThreadsPerBlock =
             execution.simulationThreadsPerBlock;
@@ -3903,6 +3908,8 @@ PromotePhysicsSandboxCudaSearchSession(
             (useTwin &&
              sandbox.impl_->options.backend != SimulationBackend::OptimizedCpu) ||
             configuration.maximumBatchSize == 0u ||
+            !(configuration.launchMilliseconds >= 0.0) ||
+            !std::isfinite(configuration.launchMilliseconds) ||
             configuration.modifiers.empty()) {
             return PhysicsSandboxResult<
                     PhysicsSandboxCudaSearchSession>::Failure(
@@ -4036,6 +4043,9 @@ PromotePhysicsSandboxCudaSearchSession(
         internal.useLegacyMutationPipelineForTesting =
                 configuration.useLegacyMutationPipelineForTesting;
         internal.captureBestState = configuration.captureBestState;
+        internal.launchMilliseconds = configuration.launchMilliseconds;
+        internal.launchTicksForTesting =
+                configuration.launchTicksForTesting;
         if (configuration.incumbent) {
             if (configuration.incumbent->mutationCount >
                         std::numeric_limits<std::uint32_t>::max() ||
