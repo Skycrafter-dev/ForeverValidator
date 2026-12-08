@@ -15,6 +15,12 @@ struct OptimizedCpuEllipsoidMeshPacketLane {
     CGmCollisionBuffer *collisionBuffer = nullptr;
 };
 
+// The instructions the eight-lane collision packets run on: AVX2, AVX (no
+// AVX2: Sandy Bridge, Ivy Bridge, Bulldozer), SSE2 (every x86-64 processor),
+// or none (the lanes one at a time). Each gives the same results bit for bit.
+// FOREVERVALIDATOR_CPU=avx | sse2 | scalar asks for a lower one (tests).
+enum class OptimizedCpuPacketIsa { Scalar, Sse2, Avx, Avx2 };
+OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept;
 bool OptimizedCpuEllipsoidMeshPacketAvailable(void) noexcept;
 bool GmCollision_EllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
         const OptimizedCpuEllipsoidMeshPacketLane *lanes,

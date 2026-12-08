@@ -1,8 +1,12 @@
 #include "validation/planning/search_event_capacity.h"
 #include "simulation/backends/gpu_memory_budget.h"
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
+#include <string>
 
 using namespace forevervalidator::experimental;
 
@@ -21,6 +25,25 @@ int main() {
     check(!GpuAllocationFitsBudget(7 * gib, 8 * gib, 8 * gib), "GPU headroom consumed");
     check(!GpuAllocationFitsBudget(UINT64_MAX, UINT64_MAX, UINT64_MAX), "GPU byte arithmetic overflowed");
     check(!GpuAllocationFitsBudget(1, 0, 8 * gib), "missing GPU budget accepted");
+    {
+        // the card's own count (amdgpu's sysfs files, by PCI bus id)
+        using forevervalidator::simulation::CardFreeMemoryBytes;
+        const auto devices = std::filesystem::temp_directory_path() /
+                ("fv-card-memory-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(devices / "0000:03:00.0");
+        std::ofstream(devices / "0000:03:00.0/mem_info_vram_total") << 16 * gib << '\n';
+        std::ofstream(devices / "0000:03:00.0/mem_info_vram_used") << 6 * gib << '\n';
+        check(CardFreeMemoryBytes("0000:03:00.0", devices.string()) == 10 * gib,
+              "the card's free memory was misread");
+        std::filesystem::create_directories(devices / "0000:0a:00.0");
+        std::ofstream(devices / "0000:0a:00.0/mem_info_vram_total") << 8 * gib << '\n';
+        std::ofstream(devices / "0000:0a:00.0/mem_info_vram_used") << 3 * gib << '\n';
+        check(CardFreeMemoryBytes("0000:0A:00.0", devices.string()) == 5 * gib,
+              "a bus id in capitals missed the card's files");
+        check(!CardFreeMemoryBytes("0000:04:00.0", devices.string()),
+              "a card without the driver's count had one");
+        std::filesystem::remove_all(devices);
+    }
     const std::vector<PhysicsSandboxCudaModifier> noGrowth{
         PhysicsSandboxCudaRandomSteeringModifier{}, PhysicsSandboxCudaInputDeletionModifier{}};
     for (const auto baseline : {limit - 1, limit, limit + 1, std::numeric_limits<std::size_t>::max()}) {

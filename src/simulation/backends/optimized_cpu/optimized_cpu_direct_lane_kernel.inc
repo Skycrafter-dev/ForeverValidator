@@ -1,0 +1,192 @@
+// The direct-lane star's eight traversal lanes at once, for one instruction
+// set: included by optimized_cpu_cached_collision_detection.cpp once per set,
+// in a namespace of its own, after the set's operations (V8F, V8_add_ps...)
+// and FV_PACKET_INLINE / FV_DIRECT_LANE_TARGET (its function attributes).
+// Every set computes the same lanes bit for bit.
+
+FV_PACKET_INLINE V8F DirectLaneDot3(
+        V8F x,
+        V8F y,
+        V8F z,
+        float coefficientX,
+        float coefficientY,
+        float coefficientZ) noexcept {
+    const V8F xy = V8_add_ps(
+            V8_mul_ps(V8_set1_ps(coefficientX), x),
+            V8_mul_ps(V8_set1_ps(coefficientY), y));
+    return V8_add_ps(
+            xy,
+            V8_mul_ps(V8_set1_ps(coefficientZ), z));
+}
+
+FV_PACKET_INLINE V8F DirectLaneAbsoluteBroadcast(float value) noexcept {
+    return V8_and_ps(
+            V8_set1_ps(value),
+            V8_castsi256_ps(V8_set1_epi32(0x7fffffff)));
+}
+
+FV_PACKET_INLINE V8F DirectLaneAbsoluteDot3(
+        V8F x,
+        V8F y,
+        V8F z,
+        float coefficientX,
+        float coefficientY,
+        float coefficientZ) noexcept {
+    const V8F xy = V8_add_ps(
+            V8_mul_ps(DirectLaneAbsoluteBroadcast(coefficientX), x),
+            V8_mul_ps(DirectLaneAbsoluteBroadcast(coefficientY), y));
+    return V8_add_ps(
+            xy,
+            V8_mul_ps(
+                    DirectLaneAbsoluteBroadcast(coefficientZ), z));
+}
+
+FV_PACKET_INLINE V8I DirectLaneBoundedValueMask(V8F values) noexcept {
+    const V8I magnitude = V8_and_si256(
+            V8_castps_si256(values),
+            V8_set1_epi32(0x7fffffff));
+    const V8I exponent = V8_srli_epi32(magnitude, 23);
+    const V8I zero = V8_cmpeq_epi32(
+            magnitude, V8_setzero_si256());
+    const V8I atLeastMinimum = V8_cmpgt_epi32(
+            exponent, V8_set1_epi32(66));
+    const V8I atMostMaximum = V8_cmpgt_epi32(
+            V8_set1_epi32(188), exponent);
+    return V8_or_si256(
+            zero,
+            V8_and_si256(atLeastMinimum, atMostMaximum));
+}
+
+FV_PACKET_INLINE bool DirectLaneBoxValuesAreBounded(
+        V8F centerX,
+        V8F centerY,
+        V8F centerZ,
+        V8F halfX,
+        V8F halfY,
+        V8F halfZ) noexcept {
+    V8I bounded = DirectLaneBoundedValueMask(centerX);
+    bounded = V8_and_si256(
+            bounded, DirectLaneBoundedValueMask(centerY));
+    bounded = V8_and_si256(
+            bounded, DirectLaneBoundedValueMask(centerZ));
+    bounded = V8_and_si256(
+            bounded, DirectLaneBoundedValueMask(halfX));
+    bounded = V8_and_si256(
+            bounded, DirectLaneBoundedValueMask(halfY));
+    bounded = V8_and_si256(
+            bounded, DirectLaneBoundedValueMask(halfZ));
+    return V8_movemask_epi8(bounded) == -1;
+}
+
+FV_DIRECT_LANE_TARGET
+std::size_t CollectDirectLaneStarTraversalLanesPacked(
+        const GmIso4 &rootLocation,
+        const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
+        EllipsoidPacketTraversalLanes *lanes) {
+    const auto *planNodes = movingPlan.NodeData();
+    const auto *planLanes = movingPlan.LaneData();
+    alignas(32) float sourceCenterX[EllipsoidPacketWidth];
+    alignas(32) float sourceCenterY[EllipsoidPacketWidth];
+    alignas(32) float sourceCenterZ[EllipsoidPacketWidth];
+    alignas(32) float sourceHalfX[EllipsoidPacketWidth];
+    alignas(32) float sourceHalfY[EllipsoidPacketWidth];
+    alignas(32) float sourceHalfZ[EllipsoidPacketWidth];
+    for (std::size_t laneIndex = 0u;
+         laneIndex < EllipsoidPacketWidth;
+         ++laneIndex) {
+        const GmBoxAligned &source = planLanes[laneIndex].tree->Box();
+        sourceCenterX[laneIndex] = source.center.x;
+        sourceCenterY[laneIndex] = source.center.y;
+        sourceCenterZ[laneIndex] = source.center.z;
+        sourceHalfX[laneIndex] = source.halfExtents.x;
+        sourceHalfY[laneIndex] = source.halfExtents.y;
+        sourceHalfZ[laneIndex] = source.halfExtents.z;
+    }
+
+    const V8F centerX = V8_load_ps(sourceCenterX);
+    const V8F centerY = V8_load_ps(sourceCenterY);
+    const V8F centerZ = V8_load_ps(sourceCenterZ);
+    const V8F halfX = V8_load_ps(sourceHalfX);
+    const V8F halfY = V8_load_ps(sourceHalfY);
+    const V8F halfZ = V8_load_ps(sourceHalfZ);
+    if (!DirectLaneBoxValuesAreBounded(
+                centerX,
+                centerY,
+                centerZ,
+                halfX,
+                halfY,
+                halfZ)) {
+        return 0u;
+    }
+    const GmMat3 &rotation = rootLocation.rotation;
+
+    V8F transformedCenterX = DirectLaneDot3(
+            centerX, centerY, centerZ,
+            rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x);
+    V8F transformedCenterY = DirectLaneDot3(
+            centerX, centerY, centerZ,
+            rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y);
+    V8F transformedCenterZ = DirectLaneDot3(
+            centerX, centerY, centerZ,
+            rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
+    transformedCenterX = V8_add_ps(
+            transformedCenterX,
+            V8_set1_ps(rootLocation.translation.x));
+    transformedCenterY = V8_add_ps(
+            transformedCenterY,
+            V8_set1_ps(rootLocation.translation.y));
+    transformedCenterZ = V8_add_ps(
+            transformedCenterZ,
+            V8_set1_ps(rootLocation.translation.z));
+    const V8F transformedHalfX = DirectLaneAbsoluteDot3(
+            halfX, halfY, halfZ,
+            rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x);
+    const V8F transformedHalfY = DirectLaneAbsoluteDot3(
+            halfX, halfY, halfZ,
+            rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y);
+    const V8F transformedHalfZ = DirectLaneAbsoluteDot3(
+            halfX, halfY, halfZ,
+            rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
+
+    V8_store_ps(sourceCenterX, transformedCenterX);
+    V8_store_ps(sourceCenterY, transformedCenterY);
+    V8_store_ps(sourceCenterZ, transformedCenterZ);
+    V8_store_ps(sourceHalfX, transformedHalfX);
+    V8_store_ps(sourceHalfY, transformedHalfY);
+    V8_store_ps(sourceHalfZ, transformedHalfZ);
+
+    for (std::size_t laneIndex = 0u;
+         laneIndex < EllipsoidPacketWidth;
+         ++laneIndex) {
+        const OptimizedCpuMovingEllipsoidPacketPlan::Lane &planLane =
+                planLanes[laneIndex];
+        const OptimizedCpuMovingEllipsoidPacketPlan::Node &node =
+                planNodes[laneIndex + 1u];
+        GmIso4 location = node.usesLocalTransform
+                ? node.tree->LocalIso()
+                : rootLocation;
+        if (node.usesLocalTransform) {
+            location.Mult(rootLocation);
+        }
+        const GmBoxAligned bounds = {
+            {
+                sourceCenterX[laneIndex],
+                sourceCenterY[laneIndex],
+                sourceCenterZ[laneIndex],
+            },
+            {
+                sourceHalfX[laneIndex],
+                sourceHalfY[laneIndex],
+                sourceHalfZ[laneIndex],
+            },
+        };
+        lanes->ConstructAt(
+                laneIndex,
+                planLane.tree,
+                planLane.surface,
+                location,
+                bounds,
+                planLane.temporalSlotOrdinal);
+    }
+    return EllipsoidPacketWidth;
+}

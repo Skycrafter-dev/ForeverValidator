@@ -1,0 +1,44 @@
+// Eight-lane packet operations on two SSE2 registers each (every x86-64
+// processor), for a kernel included after it: each operation the AVX form
+// does, lane by lane, with the same results.
+// optimized_cpu_packet_simd_undef.inc undoes it.
+
+#define V8F fv_packet_sse2::F8
+#define V8I fv_packet_sse2::I8
+
+#define V8_add_ps fv_packet_sse2::add_ps
+#define V8_sub_ps fv_packet_sse2::sub_ps
+#define V8_mul_ps fv_packet_sse2::mul_ps
+#define V8_div_ps fv_packet_sse2::div_ps
+#define V8_sqrt_ps fv_packet_sse2::sqrt_ps
+#define V8_min_ps fv_packet_sse2::min_ps
+#define V8_max_ps fv_packet_sse2::max_ps
+#define V8_and_ps fv_packet_sse2::and_ps
+#define V8_andnot_ps fv_packet_sse2::andnot_ps
+#define V8_or_ps fv_packet_sse2::or_ps
+#define V8_xor_ps fv_packet_sse2::xor_ps
+#define V8_set1_ps fv_packet_sse2::set1_ps
+#define V8_setzero_ps fv_packet_sse2::setzero_ps
+#define V8_load_ps fv_packet_sse2::load_ps
+#define V8_store_ps fv_packet_sse2::store_ps
+#define V8_blendv_ps fv_packet_sse2::blendv_ps
+#define V8_movemask_ps fv_packet_sse2::movemask_ps
+#define V8_cmp_ps(a, b, predicate) fv_packet_sse2::cmp_ps<predicate>(a, b)
+#define V8_permute_ps(a, control) fv_packet_sse2::permute_ps<control>(a)
+#define V8_permute2f128_ps(a, b, control) fv_packet_sse2::permute2f128_ps<control>(a, b)
+#define V8_castps256_ps128 fv_packet_sse2::castps256_ps128
+#define V8_castps_si256 fv_packet_sse2::castps_si256
+#define V8_castsi256_ps fv_packet_sse2::castsi256_ps
+#define V8_set1_epi32 fv_packet_sse2::set1_epi32
+#define V8_setr_epi32 fv_packet_sse2::setr_epi32
+#define V8_setzero_si256 fv_packet_sse2::setzero_si256
+#define V8_and_si256 fv_packet_sse2::and_si256
+#define V8_andnot_si256 fv_packet_sse2::andnot_si256
+#define V8_or_si256 fv_packet_sse2::or_si256
+#define V8_cmpeq_epi32 fv_packet_sse2::cmpeq_epi32
+#define V8_cmpgt_epi32 fv_packet_sse2::cmpgt_epi32
+#define V8_srli_epi32(a, count) fv_packet_sse2::srli_epi32<count>(a)
+#define V8_srai_epi32(a, count) fv_packet_sse2::srai_epi32<count>(a)
+#define V8_movemask_epi8 fv_packet_sse2::movemask_epi8
+#define V4_cmp_ps(a, b, predicate) fv_packet_sse2::cmp4_ps<predicate>(a, b)
+#define V4_blend_ps(a, b, control) fv_packet_sse2::blend4_ps<control>(a, b)

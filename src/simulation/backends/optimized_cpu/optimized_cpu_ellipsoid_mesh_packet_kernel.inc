@@ -1,0 +1,967 @@
+// The eight-lane ellipsoid / mesh collision packet, for one instruction set:
+// included by optimized_cpu_ellipsoid_mesh_packet.cpp once per set, in a
+// namespace of its own, after the set's operations (V8F, V8_add_ps...:
+// optimized_cpu_packet_simd_avx.inc or _sse2.inc) and FV_PACKET_TARGET /
+// FV_PACKET_INLINE (its function attributes). Every set computes the same
+// lanes bit for bit.
+
+struct Vec3x8 {
+    V8F x;
+    V8F y;
+    V8F z;
+};
+
+struct Mat3x8 {
+    V8F xx, xy, xz;
+    V8F yx, yy, yz;
+    V8F zx, zy, zz;
+};
+
+struct Iso3x8 {
+    Mat3x8 rotation;
+    Vec3x8 translation;
+};
+
+struct Boxx8 {
+    Vec3x8 center;
+    Vec3x8 halfExtents;
+};
+
+FV_PACKET_INLINE V8F Load(const std::array<float, PacketWidth> &values) {
+    return V8_load_ps(values.data());
+}
+
+FV_PACKET_INLINE V8F MaskForBits(std::uint32_t bits) {
+    const V8I bitValues = V8_setr_epi32(
+            0x01, 0x02, 0x04, 0x08,
+            0x10, 0x20, 0x40, 0x80);
+    const V8I selected = V8_and_si256(
+            V8_set1_epi32(static_cast<int>(bits)), bitValues);
+    return V8_castsi256_ps(
+            V8_cmpeq_epi32(selected, bitValues));
+}
+
+FV_PACKET_INLINE std::uint32_t Bits(V8F mask) {
+    return static_cast<std::uint32_t>(V8_movemask_ps(mask));
+}
+
+FV_PACKET_INLINE V8F And(V8F left, V8F right) {
+    return V8_and_ps(left, right);
+}
+
+FV_PACKET_INLINE V8F AndNot(V8F left, V8F right) {
+    return V8_andnot_ps(left, right);
+}
+
+FV_PACKET_INLINE V8F Or(V8F left, V8F right) {
+    return V8_or_ps(left, right);
+}
+
+FV_PACKET_INLINE V8F Select(V8F mask, V8F yes, V8F no) {
+    return V8_blendv_ps(no, yes, mask);
+}
+
+FV_PACKET_INLINE V8F Abs(V8F value) {
+    return V8_andnot_ps(V8_set1_ps(-0.0f), value);
+}
+
+FV_PACKET_INLINE V8F Dot(const Vec3x8 &left, const Vec3x8 &right) {
+    const V8F xy = V8_add_ps(
+            V8_mul_ps(left.x, right.x),
+            V8_mul_ps(left.y, right.y));
+    return V8_add_ps(xy, V8_mul_ps(left.z, right.z));
+}
+
+FV_PACKET_INLINE Vec3x8 Add(const Vec3x8 &left, const Vec3x8 &right) {
+    return {
+        V8_add_ps(left.x, right.x),
+        V8_add_ps(left.y, right.y),
+        V8_add_ps(left.z, right.z),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Subtract(const Vec3x8 &left,
+                               const Vec3x8 &right) {
+    return {
+        V8_sub_ps(left.x, right.x),
+        V8_sub_ps(left.y, right.y),
+        V8_sub_ps(left.z, right.z),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Scale(const Vec3x8 &value, V8F scale) {
+    return {
+        V8_mul_ps(value.x, scale),
+        V8_mul_ps(value.y, scale),
+        V8_mul_ps(value.z, scale),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Negate(const Vec3x8 &value) {
+    const V8F sign = V8_set1_ps(-0.0f);
+    return {
+        V8_xor_ps(value.x, sign),
+        V8_xor_ps(value.y, sign),
+        V8_xor_ps(value.z, sign),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Cross(const Vec3x8 &left, const Vec3x8 &right) {
+    return {
+        V8_sub_ps(V8_mul_ps(left.y, right.z),
+                      V8_mul_ps(left.z, right.y)),
+        V8_sub_ps(V8_mul_ps(left.z, right.x),
+                      V8_mul_ps(left.x, right.z)),
+        V8_sub_ps(V8_mul_ps(left.x, right.y),
+                      V8_mul_ps(left.y, right.x)),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Broadcast(const GmVec3 &value) {
+    return {
+        V8_set1_ps(value.x),
+        V8_set1_ps(value.y),
+        V8_set1_ps(value.z),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 ZeroVector(void) {
+    const V8F zero = V8_setzero_ps();
+    return {zero, zero, zero};
+}
+
+FV_PACKET_INLINE Vec3x8 TransformDirection(const Mat3x8 &matrix,
+                                         const Vec3x8 &value) {
+    return {
+        V8_add_ps(
+                V8_add_ps(V8_mul_ps(matrix.xx, value.x),
+                              V8_mul_ps(matrix.xy, value.y)),
+                V8_mul_ps(matrix.xz, value.z)),
+        V8_add_ps(
+                V8_add_ps(V8_mul_ps(matrix.yx, value.x),
+                              V8_mul_ps(matrix.yy, value.y)),
+                V8_mul_ps(matrix.yz, value.z)),
+        V8_add_ps(
+                V8_add_ps(V8_mul_ps(matrix.zx, value.x),
+                              V8_mul_ps(matrix.zy, value.y)),
+                V8_mul_ps(matrix.zz, value.z)),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 TransformPoint(const Iso3x8 &transform,
+                                     const Vec3x8 &value) {
+    return Add(TransformDirection(transform.rotation, value),
+               transform.translation);
+}
+
+FV_PACKET_INLINE Vec3x8 Normalize(const Vec3x8 &value,
+                                V8F activeMask) {
+    const V8F lengthSquared = Dot(value, value);
+    const V8F normalizeMask = And(
+            activeMask,
+            V8_cmp_ps(
+                    V8_set1_ps(
+                            PhysicsTolerance::SurfaceDirectionLengthSquared),
+                    lengthSquared,
+                    _CMP_LT_OQ));
+    const V8F safeLengthSquared = Select(
+            normalizeMask, lengthSquared, V8_set1_ps(1.0f));
+    const V8F inverseLength = V8_div_ps(
+            V8_set1_ps(1.0f), V8_sqrt_ps(safeLengthSquared));
+    const Vec3x8 normalized = Scale(value, inverseLength);
+    return {
+        Select(normalizeMask, normalized.x, value.x),
+        Select(normalizeMask, normalized.y, value.y),
+        Select(normalizeMask, normalized.z, value.z),
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 LoadIso(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared) {
+    return {
+        {
+            Load(prepared.worldXx.values),
+            Load(prepared.worldXy.values),
+            Load(prepared.worldXz.values),
+            Load(prepared.worldYx.values),
+            Load(prepared.worldYy.values),
+            Load(prepared.worldYz.values),
+            Load(prepared.worldZx.values),
+            Load(prepared.worldZy.values),
+            Load(prepared.worldZz.values),
+        },
+        {
+            Load(prepared.worldTx.values),
+            Load(prepared.worldTy.values),
+            Load(prepared.worldTz.values),
+        },
+    };
+}
+
+FV_PACKET_INLINE void Store(V8F value,
+                          std::array<float, PacketWidth> *output) {
+    V8_store_ps(output->data(), value);
+}
+
+FV_PACKET_INLINE void Store(const Vec3x8 &value,
+                          std::array<float, PacketWidth> *x,
+                          std::array<float, PacketWidth> *y,
+                          std::array<float, PacketWidth> *z) {
+    Store(value.x, x);
+    Store(value.y, y);
+    Store(value.z, z);
+}
+
+FV_PACKET_INLINE Iso3x8 BroadcastIso(const GmIso4 &transform) {
+    return {
+        {
+            V8_set1_ps(transform.rotation.basisX.x),
+            V8_set1_ps(transform.rotation.basisY.x),
+            V8_set1_ps(transform.rotation.basisZ.x),
+            V8_set1_ps(transform.rotation.basisX.y),
+            V8_set1_ps(transform.rotation.basisY.y),
+            V8_set1_ps(transform.rotation.basisZ.y),
+            V8_set1_ps(transform.rotation.basisX.z),
+            V8_set1_ps(transform.rotation.basisY.z),
+            V8_set1_ps(transform.rotation.basisZ.z),
+        },
+        {
+            V8_set1_ps(transform.translation.x),
+            V8_set1_ps(transform.translation.y),
+            V8_set1_ps(transform.translation.z),
+        },
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 Compose(const Iso3x8 &first,
+                              const Iso3x8 &second) {
+    const Vec3x8 basisX = TransformDirection(
+            second.rotation,
+            {first.rotation.xx, first.rotation.yx, first.rotation.zx});
+    const Vec3x8 basisY = TransformDirection(
+            second.rotation,
+            {first.rotation.xy, first.rotation.yy, first.rotation.zy});
+    const Vec3x8 basisZ = TransformDirection(
+            second.rotation,
+            {first.rotation.xz, first.rotation.yz, first.rotation.zz});
+    return {
+        {
+            basisX.x, basisY.x, basisZ.x,
+            basisX.y, basisY.y, basisZ.y,
+            basisX.z, basisY.z, basisZ.z,
+        },
+        TransformPoint(second, first.translation),
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 Inverse(const Iso3x8 &transform) {
+    const Mat3x8 inverseRotation = {
+        transform.rotation.xx,
+        transform.rotation.yx,
+        transform.rotation.zx,
+        transform.rotation.xy,
+        transform.rotation.yy,
+        transform.rotation.zy,
+        transform.rotation.xz,
+        transform.rotation.yz,
+        transform.rotation.zz,
+    };
+    return {
+        inverseRotation,
+        TransformDirection(inverseRotation, Negate(transform.translation)),
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 DiagonalTransform(const Vec3x8 &scale) {
+    const V8F zero = V8_setzero_ps();
+    return {
+        {
+            scale.x, zero, zero,
+            zero, scale.y, zero,
+            zero, zero, scale.z,
+        },
+        {zero, zero, zero},
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 ScaleRows(const Iso3x8 &transform,
+                                const Vec3x8 &rowScale) {
+    Iso3x8 result = transform;
+    result.rotation.xx = V8_mul_ps(rowScale.x, transform.rotation.xx);
+    result.rotation.xy = V8_mul_ps(transform.rotation.xy, rowScale.x);
+    result.rotation.xz = V8_mul_ps(rowScale.x, transform.rotation.xz);
+    result.translation.x =
+            V8_mul_ps(transform.translation.x, rowScale.x);
+
+    result.rotation.yx = V8_mul_ps(rowScale.y, transform.rotation.yx);
+    result.rotation.yy = V8_mul_ps(transform.rotation.yy, rowScale.y);
+    result.rotation.yz = V8_mul_ps(rowScale.y, transform.rotation.yz);
+    result.translation.y =
+            V8_mul_ps(transform.translation.y, rowScale.y);
+
+    result.rotation.zx = V8_mul_ps(rowScale.z, transform.rotation.zx);
+    result.rotation.zy = V8_mul_ps(transform.rotation.zy, rowScale.z);
+    result.rotation.zz = V8_mul_ps(rowScale.z, transform.rotation.zz);
+    result.translation.z =
+            V8_mul_ps(transform.translation.z, rowScale.z);
+    return result;
+}
+
+FV_PACKET_INLINE Boxx8 TransformEllipsoidBox(
+        const Iso3x8 &transform,
+        const Vec3x8 &radii) {
+    const Mat3x8 absoluteRotation = {
+        Abs(transform.rotation.xx),
+        Abs(transform.rotation.xy),
+        Abs(transform.rotation.xz),
+        Abs(transform.rotation.yx),
+        Abs(transform.rotation.yy),
+        Abs(transform.rotation.yz),
+        Abs(transform.rotation.zx),
+        Abs(transform.rotation.zy),
+        Abs(transform.rotation.zz),
+    };
+    return {
+        TransformPoint(transform, ZeroVector()),
+        TransformDirection(absoluteRotation, radii),
+    };
+}
+
+FV_PACKET_INLINE V8F BoundsMask(const Boxx8 &queries,
+                                 const GmBoxAligned &candidate,
+                                 V8F activeMask) {
+    const V8F rejectZ = V8_cmp_ps(
+            V8_add_ps(V8_set1_ps(candidate.halfExtents.z),
+                          queries.halfExtents.z),
+            Abs(V8_sub_ps(V8_set1_ps(candidate.center.z),
+                              queries.center.z)),
+            _CMP_LT_OQ);
+    const V8F rejectY = V8_cmp_ps(
+            V8_add_ps(V8_set1_ps(candidate.halfExtents.y),
+                          queries.halfExtents.y),
+            Abs(V8_sub_ps(V8_set1_ps(candidate.center.y),
+                              queries.center.y)),
+            _CMP_LT_OQ);
+    const V8F rejectX = V8_cmp_ps(
+            V8_add_ps(V8_set1_ps(candidate.halfExtents.x),
+                          queries.halfExtents.x),
+            Abs(V8_sub_ps(V8_set1_ps(candidate.center.x),
+                              queries.center.x)),
+            _CMP_LT_OQ);
+    return AndNot(Or(Or(rejectZ, rejectY), rejectX), activeMask);
+}
+
+struct PacketGroupQueryBounds {
+    __m128 minimumCenter;
+    __m128 maximumCenter;
+    __m128 maximumHalfExtents;
+};
+
+FV_PACKET_INLINE V8I InvalidPacketGroupFloatLanes(
+        V8F values,
+        bool rejectNegative) {
+    const V8I bits = V8_castps_si256(values);
+    const V8I magnitude = V8_and_si256(
+            bits, V8_set1_epi32(0x7fffffffu));
+    const V8I exponent = V8_srli_epi32(magnitude, 23u);
+    const V8I zero = V8_cmpeq_epi32(
+            magnitude, V8_setzero_si256());
+    const V8I belowMinimum = V8_cmpgt_epi32(
+            V8_set1_epi32(67), exponent);
+    const V8I aboveMaximum = V8_cmpgt_epi32(
+            exponent, V8_set1_epi32(187));
+    V8I invalid = V8_andnot_si256(
+            zero, V8_or_si256(belowMinimum, aboveMaximum));
+    if (rejectNegative) {
+        invalid = V8_or_si256(
+                invalid, V8_srai_epi32(bits, 31u));
+    }
+    return invalid;
+}
+
+FV_PACKET_INLINE float HorizontalMinimum(V8F values) {
+    values = V8_min_ps(
+            values, V8_permute2f128_ps(values, values, 0x01));
+    values = V8_min_ps(
+            values,
+            V8_permute_ps(values, _MM_SHUFFLE(1, 0, 3, 2)));
+    values = V8_min_ps(
+            values,
+            V8_permute_ps(values, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtss_f32(V8_castps256_ps128(values));
+}
+
+FV_PACKET_INLINE float HorizontalMaximum(V8F values) {
+    values = V8_max_ps(
+            values, V8_permute2f128_ps(values, values, 0x01));
+    values = V8_max_ps(
+            values,
+            V8_permute_ps(values, _MM_SHUFFLE(1, 0, 3, 2)));
+    values = V8_max_ps(
+            values,
+            V8_permute_ps(values, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtss_f32(V8_castps256_ps128(values));
+}
+
+FV_PACKET_TARGET bool BuildPacketGroupQueryBounds(
+        const Boxx8 &queries,
+        std::uint32_t activeMask,
+        PacketGroupQueryBounds *result) noexcept {
+    if (result == nullptr || activeMask == 0u) {
+        return false;
+    }
+    const V8F laneMask = MaskForBits(activeMask);
+    V8I invalid = InvalidPacketGroupFloatLanes(
+            queries.center.x, false);
+    invalid = V8_or_si256(
+            invalid,
+            InvalidPacketGroupFloatLanes(queries.center.y, false));
+    invalid = V8_or_si256(
+            invalid,
+            InvalidPacketGroupFloatLanes(queries.center.z, false));
+    invalid = V8_or_si256(
+            invalid,
+            InvalidPacketGroupFloatLanes(queries.halfExtents.x, true));
+    invalid = V8_or_si256(
+            invalid,
+            InvalidPacketGroupFloatLanes(queries.halfExtents.y, true));
+    invalid = V8_or_si256(
+            invalid,
+            InvalidPacketGroupFloatLanes(queries.halfExtents.z, true));
+    invalid = V8_and_si256(invalid, V8_castps_si256(laneMask));
+    if (V8_movemask_ps(V8_castsi256_ps(invalid)) != 0) {
+        return false;
+    }
+
+    const V8F positiveInfinity =
+            V8_set1_ps(std::numeric_limits<float>::infinity());
+    const V8F negativeInfinity =
+            V8_set1_ps(-std::numeric_limits<float>::infinity());
+    const V8F zero = V8_setzero_ps();
+    result->minimumCenter = _mm_set_ps(
+            0.0f,
+            HorizontalMinimum(V8_blendv_ps(
+                    positiveInfinity, queries.center.z, laneMask)),
+            HorizontalMinimum(V8_blendv_ps(
+                    positiveInfinity, queries.center.y, laneMask)),
+            HorizontalMinimum(V8_blendv_ps(
+                    positiveInfinity, queries.center.x, laneMask)));
+    result->maximumCenter = _mm_set_ps(
+            0.0f,
+            HorizontalMaximum(V8_blendv_ps(
+                    negativeInfinity, queries.center.z, laneMask)),
+            HorizontalMaximum(V8_blendv_ps(
+                    negativeInfinity, queries.center.y, laneMask)),
+            HorizontalMaximum(V8_blendv_ps(
+                    negativeInfinity, queries.center.x, laneMask)));
+    result->maximumHalfExtents = _mm_set_ps(
+            0.0f,
+            HorizontalMaximum(V8_blendv_ps(
+                    zero, queries.halfExtents.z, laneMask)),
+            HorizontalMaximum(V8_blendv_ps(
+                    zero, queries.halfExtents.y, laneMask)),
+            HorizontalMaximum(V8_blendv_ps(
+                    zero, queries.halfExtents.x, laneMask)));
+    return true;
+}
+
+FV_PACKET_INLINE bool PacketGroupRejectsAll(
+        const PacketGroupQueryBounds &queries,
+        const OptimizedCpuStaticMeshPacketGroup &group) {
+    const __m128 groupMinimumCenter =
+            _mm_loadu_ps(&group.minimumCenter.x);
+    const __m128 groupMaximumCenter =
+            _mm_loadu_ps(&group.maximumCenter.x);
+    __m128 groupMaximumHalfExtents;
+    std::memcpy(
+            &groupMaximumHalfExtents,
+            &group.maximumHalfExtents.x,
+            sizeof(groupMaximumHalfExtents));
+    groupMaximumHalfExtents = V4_blend_ps(
+            groupMaximumHalfExtents, _mm_setzero_ps(), 0x8);
+    const __m128 reach = _mm_add_ps(
+            groupMaximumHalfExtents, queries.maximumHalfExtents);
+    const __m128 rejectLeft = V4_cmp_ps(
+            reach,
+            _mm_sub_ps(groupMinimumCenter, queries.maximumCenter),
+            _CMP_LT_OQ);
+    const __m128 rejectRight = V4_cmp_ps(
+            reach,
+            _mm_sub_ps(queries.minimumCenter, groupMaximumCenter),
+            _CMP_LT_OQ);
+    return (_mm_movemask_ps(_mm_or_ps(rejectLeft, rejectRight)) & 0x7) != 0;
+}
+
+struct PacketExecution {
+    const OptimizedCpuPreparedEllipsoidMeshPacket &setup;
+    Iso3x8 meshToUnit;
+    Iso3x8 meshToEllipsoid;
+    Vec3x8 radii;
+    Vec3x8 inverseRadii;
+    const GmIso4 *meshWorldSource = nullptr;
+    Boxx8 meshBounds;
+    V8F packetMask;
+    Iso3x8 contactToWorld{};
+    Iso3x8 normalToWorld{};
+    bool outputTransformsReady = false;
+    std::uint32_t hitMask = 0u;
+
+    FV_PACKET_INLINE void EnsureOutputTransforms(void) {
+        if (outputTransformsReady) {
+            return;
+        }
+        const Iso3x8 ellipsoidToMesh = Inverse(meshToEllipsoid);
+        const Iso3x8 meshWorld = BroadcastIso(*meshWorldSource);
+        contactToWorld = Compose(
+                Compose(DiagonalTransform(radii), ellipsoidToMesh),
+                meshWorld);
+        normalToWorld = Compose(
+                Compose(DiagonalTransform(inverseRadii), ellipsoidToMesh),
+                meshWorld);
+        outputTransformsReady = true;
+    }
+
+    FV_PACKET_INLINE void Emit(
+            V8F mask,
+            const Vec3x8 &normalUnit,
+            const Vec3x8 &separationUnit,
+            const Vec3x8 &contactUnit,
+            const Vec3x8 &extraUnit,
+            GmLocalMaterialIndex triangleMaterial,
+            bool primary) {
+        const std::uint32_t bits = Bits(mask);
+        if (bits == 0u) {
+            return;
+        }
+        EnsureOutputTransforms();
+
+        const Vec3x8 contactWorld =
+                TransformPoint(contactToWorld, contactUnit);
+        Vec3x8 normalWorld =
+                TransformDirection(normalToWorld.rotation, normalUnit);
+        normalWorld = Normalize(normalWorld, mask);
+        const Vec3x8 separationWorld =
+                TransformDirection(contactToWorld.rotation, separationUnit);
+
+        alignas(32) std::array<float, PacketWidth> nx{}, ny{}, nz{};
+        alignas(32) std::array<float, PacketWidth> sx{}, sy{}, sz{};
+        alignas(32) std::array<float, PacketWidth> cx{}, cy{}, cz{};
+        alignas(32) std::array<float, PacketWidth> ex{}, ey{}, ez{};
+        Store(normalWorld, &nx, &ny, &nz);
+        Store(separationWorld, &sx, &sy, &sz);
+        Store(contactWorld, &cx, &cy, &cz);
+        Store(extraUnit, &ex, &ey, &ez);
+
+        for (std::size_t lane = 0u; lane < PacketWidth; ++lane) {
+            if ((bits & (1u << lane)) == 0u) {
+                continue;
+            }
+            GmCollision &collision = setup.buffers[lane]->AddCollision();
+            collision.impulseNormal = {nx[lane], ny[lane], nz[lane]};
+            collision.separation = {sx[lane], sy[lane], sz[lane]};
+            collision.contactPoint = {cx[lane], cy[lane], cz[lane]};
+            collision.localMaterialA = setup.materials[lane];
+            collision.localMaterialB = triangleMaterial;
+            collision.sphereMergePrimary = primary;
+            collision.extraNegated = {ex[lane], ey[lane], ez[lane]};
+        }
+        hitMask |= bits;
+    }
+
+    FV_PACKET_INLINE void EmitFeature(
+            V8F terminalMask,
+            const Vec3x8 &featurePoint,
+            V8F minimumDistanceSquared,
+            bool requireRadiusContainment,
+            const Vec3x8 &triangleNormal,
+            GmLocalMaterialIndex triangleMaterial) {
+        if (Bits(terminalMask) == 0u) {
+            return;
+        }
+        const Vec3x8 featureToCenter =
+                Subtract(ZeroVector(), featurePoint);
+        const V8F distanceSquared =
+                Dot(featureToCenter, featureToCenter);
+        V8F invalid = V8_cmp_ps(
+                minimumDistanceSquared, distanceSquared, _CMP_NLT_UQ);
+        if (requireRadiusContainment) {
+            invalid = Or(
+                    invalid,
+                    V8_cmp_ps(
+                            V8_set1_ps(1.0f),
+                            distanceSquared,
+                            _CMP_LT_OQ));
+        }
+        const V8F valid = AndNot(invalid, terminalMask);
+        if (Bits(valid) == 0u) {
+            return;
+        }
+
+        const V8F safeDistanceSquared =
+                Select(valid, distanceSquared, V8_set1_ps(1.0f));
+        const V8F distance = V8_sqrt_ps(safeDistanceSquared);
+        const V8F inverseDistance =
+                V8_div_ps(V8_set1_ps(1.0f), distance);
+        const Vec3x8 normal = Scale(featureToCenter, inverseDistance);
+        const V8F penetrationScale = V8_mul_ps(
+                V8_sub_ps(distance, V8_set1_ps(1.0f)),
+                inverseDistance);
+        const Vec3x8 penetration =
+                Scale(featureToCenter, penetrationScale);
+        const V8F separationAlongNormal =
+                Dot(penetration, triangleNormal);
+        const Vec3x8 separation =
+                Scale(triangleNormal, separationAlongNormal);
+        Emit(valid,
+             normal,
+             separation,
+             featurePoint,
+             triangleNormal,
+             triangleMaterial,
+             false);
+    }
+
+    FV_PACKET_INLINE void EmitEndpoint(
+            V8F terminalMask,
+            const Vec3x8 &featurePoint,
+            V8F minimumDistance,
+            const Vec3x8 &triangleNormal,
+            GmLocalMaterialIndex triangleMaterial) {
+        if (Bits(terminalMask) == 0u) {
+            return;
+        }
+        const Vec3x8 featureToCenter =
+                Subtract(ZeroVector(), featurePoint);
+        const V8F distanceSquared =
+                Dot(featureToCenter, featureToCenter);
+        const V8F safeDistanceSquared =
+                Select(terminalMask, distanceSquared, V8_set1_ps(1.0f));
+        const V8F distance = V8_sqrt_ps(safeDistanceSquared);
+        const V8F invalid = Or(
+                V8_cmp_ps(
+                        V8_set1_ps(1.0f), distance, _CMP_LT_OQ),
+                V8_cmp_ps(
+                        minimumDistance, distance, _CMP_NLT_UQ));
+        const V8F valid = AndNot(invalid, terminalMask);
+        if (Bits(valid) == 0u) {
+            return;
+        }
+
+        const V8F safeDistance =
+                Select(valid, distance, V8_set1_ps(1.0f));
+        const V8F endpointDistance = V8_sqrt_ps(safeDistance);
+        const V8F inverseEndpointDistance =
+                V8_div_ps(V8_set1_ps(1.0f), endpointDistance);
+        const Vec3x8 normal =
+                Scale(featureToCenter, inverseEndpointDistance);
+        const V8F penetrationScale = V8_mul_ps(
+                V8_sub_ps(endpointDistance, V8_set1_ps(1.0f)),
+                inverseEndpointDistance);
+        const Vec3x8 penetration =
+                Scale(featureToCenter, penetrationScale);
+        const V8F separationAlongNormal =
+                Dot(penetration, triangleNormal);
+        const Vec3x8 separation =
+                Scale(triangleNormal, separationAlongNormal);
+        Emit(valid,
+             normal,
+             separation,
+             featurePoint,
+             triangleNormal,
+             triangleMaterial,
+             false);
+    }
+
+    FV_PACKET_INLINE void CollideTriangle(
+            const OptimizedCpuStaticMeshTriangleData &triangle,
+            V8F candidateMask) {
+        if (Bits(candidateMask) == 0u) {
+            return;
+        }
+
+        const Vec3x8 vertex0 = TransformPoint(
+                meshToUnit, Broadcast(triangle.vertices[0u]));
+        const Vec3x8 vertex1 = TransformPoint(
+                meshToUnit, Broadcast(triangle.vertices[1u]));
+        const Vec3x8 vertex2 = TransformPoint(
+                meshToUnit, Broadcast(triangle.vertices[2u]));
+        const Vec3x8 edge01 = Subtract(vertex1, vertex0);
+        const Vec3x8 edge02 = Subtract(vertex2, vertex0);
+
+        Vec3x8 triangleNormal = {
+            V8_sub_ps(V8_mul_ps(edge02.z, edge01.y),
+                          V8_mul_ps(edge02.y, edge01.z)),
+            V8_sub_ps(V8_mul_ps(edge01.z, edge02.x),
+                          V8_mul_ps(edge02.z, edge01.x)),
+            V8_sub_ps(V8_mul_ps(edge01.x, edge02.y),
+                          V8_mul_ps(edge02.x, edge01.y)),
+        };
+        const V8F normalLengthSquared = V8_add_ps(
+                V8_add_ps(
+                        V8_mul_ps(triangleNormal.y, triangleNormal.y),
+                        V8_mul_ps(triangleNormal.x, triangleNormal.x)),
+                V8_mul_ps(triangleNormal.z, triangleNormal.z));
+        const V8F usableNormal = And(
+                candidateMask,
+                V8_cmp_ps(
+                        V8_set1_ps(
+                                PhysicsTolerance::SurfaceDirectionLengthSquared),
+                        normalLengthSquared,
+                        _CMP_LT_OQ));
+        if (Bits(usableNormal) == 0u) {
+            return;
+        }
+        const V8F safeNormalLengthSquared = Select(
+                usableNormal, normalLengthSquared, V8_set1_ps(1.0f));
+        const V8F inverseNormalLength = V8_div_ps(
+                V8_set1_ps(1.0f),
+                V8_sqrt_ps(safeNormalLengthSquared));
+        triangleNormal = Scale(triangleNormal, inverseNormalLength);
+
+        const V8F planeDistance = Dot(
+                Subtract(ZeroVector(), vertex0), triangleNormal);
+        const V8F planeReject = Or(
+                V8_cmp_ps(V8_set1_ps(1.0f),
+                              planeDistance,
+                              _CMP_LT_OQ),
+                V8_cmp_ps(planeDistance,
+                              V8_setzero_ps(),
+                              _CMP_LT_OQ));
+        V8F remaining = AndNot(planeReject, usableNormal);
+        if (Bits(remaining) == 0u) {
+            return;
+        }
+
+        const V8F safeRadicand = Select(
+                remaining,
+                V8_sub_ps(
+                        V8_set1_ps(1.0f),
+                        V8_mul_ps(planeDistance, planeDistance)),
+                V8_setzero_ps());
+        const V8F edgeReach = V8_sqrt_ps(safeRadicand);
+        const Vec3x8 projectedPoint = Add(
+                ZeroVector(),
+                Scale(
+                        triangleNormal,
+                        V8_xor_ps(
+                                planeDistance,
+                                V8_set1_ps(-0.0f))));
+
+        const Vec3x8 vertices[3u] = {vertex0, vertex1, vertex2};
+        for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
+            if (Bits(remaining) == 0u) {
+                break;
+            }
+            const std::size_t nextIndex = edgeIndex == 2u ? 0u : edgeIndex + 1u;
+            const Vec3x8 edgeStart = vertices[edgeIndex];
+            const Vec3x8 edgeEnd = vertices[nextIndex];
+            Vec3x8 edgeDirection = Subtract(edgeEnd, edgeStart);
+            edgeDirection = Normalize(edgeDirection, remaining);
+            const Vec3x8 edgeNormal =
+                    Cross(edgeDirection, triangleNormal);
+            const V8F edgeDistance = Dot(
+                    Subtract(projectedPoint, edgeStart), edgeNormal);
+
+            const V8F rejected = And(
+                    remaining,
+                    V8_cmp_ps(edgeReach, edgeDistance, _CMP_LT_OQ));
+            remaining = AndNot(rejected, remaining);
+            const V8F outside = And(
+                    remaining,
+                    V8_cmp_ps(V8_setzero_ps(),
+                                  edgeDistance,
+                                  _CMP_LT_OQ));
+            if (Bits(outside) == 0u) {
+                continue;
+            }
+
+            const V8F alongFromStart = Dot(
+                    Subtract(projectedPoint, edgeStart), edgeDirection);
+            const V8F startFeature = And(
+                    outside,
+                    V8_cmp_ps(alongFromStart,
+                                  V8_setzero_ps(),
+                                  _CMP_LT_OQ));
+            EmitFeature(
+                    startFeature,
+                    edgeStart,
+                    V8_set1_ps(
+                            PhysicsTolerance::SurfaceDirectionLengthSquared),
+                    true,
+                    triangleNormal,
+                    triangle.material);
+
+            const V8F afterStart = AndNot(startFeature, outside);
+            const V8F alongFromEnd = Dot(
+                    Subtract(projectedPoint, edgeEnd), edgeDirection);
+            const V8F edgeFeature = And(
+                    afterStart,
+                    V8_cmp_ps(V8_setzero_ps(),
+                                  alongFromEnd,
+                                  _CMP_NLT_UQ));
+            const Vec3x8 featurePoint = Add(
+                    projectedPoint,
+                    Scale(
+                            edgeNormal,
+                            V8_xor_ps(
+                                    edgeDistance,
+                                    V8_set1_ps(-0.0f))));
+            EmitFeature(
+                    edgeFeature,
+                    featurePoint,
+                    V8_set1_ps(PhysicsTolerance::CollisionDistance),
+                    false,
+                    triangleNormal,
+                    triangle.material);
+
+            const V8F endpoint = AndNot(edgeFeature, afterStart);
+            EmitEndpoint(
+                    endpoint,
+                    edgeEnd,
+                    V8_set1_ps(
+                            PhysicsTolerance::SurfaceDirectionLengthSquared),
+                    triangleNormal,
+                    triangle.material);
+            remaining = AndNot(outside, remaining);
+        }
+
+        const V8F face = And(
+                remaining,
+                V8_cmp_ps(V8_setzero_ps(),
+                              planeDistance,
+                              _CMP_LT_OQ));
+        Emit(face,
+             triangleNormal,
+             Scale(
+                     triangleNormal,
+                     V8_sub_ps(
+                             planeDistance, V8_set1_ps(1.0f))),
+             projectedPoint,
+             triangleNormal,
+             triangle.material,
+             true);
+    }
+};
+
+FV_PACKET_TARGET bool RunPacket(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup,
+        std::uint32_t activeMask,
+        const GmIso4 &meshIso,
+        const GmIso4 &meshInverse,
+        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
+        const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy,
+        std::uint32_t *hitMask) noexcept {
+    if (hierarchy.packetCells == nullptr ||
+        hierarchy.count == 0u ||
+        hierarchy.maximumTraversalDepth > PacketTraversalCapacity) {
+        return false;
+    }
+    const Iso3x8 ellipsoidWorld = LoadIso(setup);
+    const Vec3x8 radii = {
+        Load(setup.radiiX.values),
+        Load(setup.radiiY.values),
+        Load(setup.radiiZ.values),
+    };
+    const Vec3x8 inverseRadii = {
+        Load(setup.inverseRadiiX.values),
+        Load(setup.inverseRadiiY.values),
+        Load(setup.inverseRadiiZ.values),
+    };
+    const Iso3x8 ellipsoidToMesh =
+            Compose(ellipsoidWorld, BroadcastIso(meshInverse));
+    const Boxx8 meshBounds =
+            TransformEllipsoidBox(ellipsoidToMesh, radii);
+    const Iso3x8 meshToEllipsoid = Inverse(ellipsoidToMesh);
+    PacketGroupQueryBounds packetGroupQueries;
+    constexpr unsigned int MxcsrControlMask = 0xffc0u;
+    constexpr unsigned int DeterministicMxcsrControl = 0x1f80u;
+    const unsigned int mxcsr = _mm_getcsr();
+    // The conservative group arithmetic can add only FE_INEXACT for certified
+    // operands. Run it only when that sticky status is already set and the
+    // default rounding/denormal controls are active; otherwise preserve the
+    // authoritative per-cell path without executing extra floating work.
+    const bool usePacketGroups =
+            hierarchy.packetGroups != nullptr &&
+            hierarchy.packetGroupCount != 0u &&
+            (mxcsr & MxcsrControlMask) == DeterministicMxcsrControl &&
+            (mxcsr & _MM_EXCEPT_INEXACT) != 0u &&
+            BuildPacketGroupQueryBounds(
+                    meshBounds, activeMask, &packetGroupQueries);
+    const std::uint16_t packetGroupOrdinalMask = usePacketGroups
+            ? std::numeric_limits<std::uint16_t>::max()
+            : 0u;
+    PacketExecution execution{
+        setup,
+        ScaleRows(meshToEllipsoid, inverseRadii),
+        meshToEllipsoid,
+        radii,
+        inverseRadii,
+        &meshIso,
+        meshBounds,
+        MaskForBits(activeMask),
+        {},
+        {},
+        false,
+        0u,
+    };
+
+    struct alignas(32) TraversalMask {
+        V8F value;
+    };
+    // The sidecar certifies each cell's DFS depth. Branch masks are written at
+    // their certified depth before any descendant reads them, eliminating the
+    // runtime subtree-end stack and pop loop.
+    std::array<TraversalMask, PacketTraversalCapacity> traversalMasks;
+
+    // The sidecar's topology certificate guarantees that every subtree skip
+    // remains within this contiguous descriptor range.
+    const OptimizedCpuStaticMeshPacketCell *cell = hierarchy.packetCells;
+    const OptimizedCpuStaticMeshPacketCell *const cellEnd =
+            cell + hierarchy.count;
+    while (cell != cellEnd) {
+        const std::size_t traversalDepth = cell->depth;
+        const std::uint16_t packetGroupOrdinal =
+                cell->packetGroupOrdinal & packetGroupOrdinalMask;
+        if (packetGroupOrdinal != 0u) {
+            const std::size_t groupIndex =
+                    static_cast<std::size_t>(packetGroupOrdinal - 1u);
+            const OptimizedCpuStaticMeshPacketGroup &group =
+                    hierarchy.packetGroups[groupIndex];
+            if (PacketGroupRejectsAll(packetGroupQueries, group)) {
+                cell += group.subtreeEntryCount;
+                continue;
+            }
+        }
+        const V8F parentMask = traversalDepth == 0u
+                ? execution.packetMask
+                : traversalMasks[traversalDepth - 1u].value;
+        V8F laneMask = BoundsMask(
+                execution.meshBounds,
+                cell->bounds,
+                parentMask);
+        std::uint32_t laneBits = Bits(laneMask);
+        if (laneBits == 0u) {
+            cell += cell->subtreeEntryCount;
+            continue;
+        }
+        if (!cell->ContainsTriangle()) {
+            if (traversalDepth == traversalMasks.size()) {
+                return false;
+            }
+            traversalMasks[traversalDepth].value = laneMask;
+            ++cell;
+            continue;
+        }
+
+        const u32 triangleIndex = cell->triangleIndex;
+        ++cell;
+        const OptimizedCpuStaticMeshTriangleData &triangle =
+                triangles.TriangleAt(triangleIndex);
+        // BoundsMask and every parent mask use canonical all-zero/all-one
+        // lanes, so converting through movemask and rebuilding the vector is
+        // redundant. Preserve the exact mask produced by the bounds test.
+        execution.CollideTriangle(triangle, laneMask);
+    }
+    *hitMask = execution.hitMask;
+    return true;
+}

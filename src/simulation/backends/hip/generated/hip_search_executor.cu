@@ -129,6 +129,19 @@ void RefuseAllocation(const char *what, std::size_t bytes, std::size_t available
     lastAllocationRefusal = text;
 }
 
+// hipMemGetInfo's free memory, or the card's own count when lower (HIP's
+// leaves out what graphics hold: gpu_memory_budget.h).
+std::size_t CardFreeMemory(std::size_t available) {
+    int device = 0;
+    char busId[32] = {};
+    if (hipGetDevice(&device) != hipSuccess ||
+        hipDeviceGetPCIBusId(busId, static_cast<int>(sizeof(busId)), device) != hipSuccess) {
+        return available;
+    }
+    const std::optional<std::uint64_t> card = CardFreeMemoryBytes(busId);
+    return card && *card < available ? static_cast<std::size_t>(*card) : available;
+}
+
 template<typename T>
 class DeviceAllocation {
 public:
@@ -159,6 +172,7 @@ public:
         }
         std::size_t available = 0, total = 0;
         const hipError_t info = hipMemGetInfo(&available, &total);
+        if (info == hipSuccess) available = CardFreeMemory(available);
         if (info != hipSuccess ||
             !GpuAllocationFitsBudget(count * sizeof(T), available, total)) {
             RefuseAllocation("device memory", count * sizeof(T), available, total, info);

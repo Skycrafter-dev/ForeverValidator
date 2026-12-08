@@ -1,10 +1,34 @@
 #ifndef FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #define FOREVERVALIDATOR_GPU_MEMORY_BUDGET_H
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <fstream>
 #include <limits>
+#include <optional>
+#include <string>
 
 namespace forevervalidator::simulation {
+// The card's own count of its free memory, where its driver gives one (Linux
+// amdgpu, by the card's PCI bus id). HIP's free memory leaves out what
+// graphics hold (the desktop, a game, a browser): a batch sized by it alone
+// can overfill the card, and the card then runs searches many times slower.
+inline std::optional<std::uint64_t> CardFreeMemoryBytes(
+        std::string pciBusId, const std::string &devices = "/sys/bus/pci/devices") {
+    for (char &c : pciBusId) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto read = [&](const char *name) -> std::optional<std::uint64_t> {
+        std::ifstream file(devices + "/" + pciBusId + "/" + name);
+        std::uint64_t value = 0;
+        if (!(file >> value)) return std::nullopt;
+        return value;
+    };
+    const auto total = read("mem_info_vram_total");
+    const auto used = read("mem_info_vram_used");
+    if (!total || !used || *used > *total) return std::nullopt;
+    return *total - *used;
+}
+
+
 inline bool GpuAllocationFitsBudget(std::uint64_t bytes, std::uint64_t available,
                                     std::uint64_t total) {
     if (total == 0 || available > total) return false;

@@ -96,96 +96,6 @@ using EllipsoidPacketTraversalLanes = UninitializedObjectArray<
         EllipsoidPacketTraversalLane,
         EllipsoidPacketWidth>;
 
-#if defined(__i386__) || defined(__x86_64__)
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), always_inline))
-#endif
-inline __m256 DirectLaneDot3(
-        __m256 x,
-        __m256 y,
-        __m256 z,
-        float coefficientX,
-        float coefficientY,
-        float coefficientZ) noexcept {
-    const __m256 xy = _mm256_add_ps(
-            _mm256_mul_ps(_mm256_set1_ps(coefficientX), x),
-            _mm256_mul_ps(_mm256_set1_ps(coefficientY), y));
-    return _mm256_add_ps(
-            xy,
-            _mm256_mul_ps(_mm256_set1_ps(coefficientZ), z));
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), always_inline))
-#endif
-inline __m256 DirectLaneAbsoluteBroadcast(float value) noexcept {
-    return _mm256_and_ps(
-            _mm256_set1_ps(value),
-            _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)));
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), always_inline))
-#endif
-inline __m256 DirectLaneAbsoluteDot3(
-        __m256 x,
-        __m256 y,
-        __m256 z,
-        float coefficientX,
-        float coefficientY,
-        float coefficientZ) noexcept {
-    const __m256 xy = _mm256_add_ps(
-            _mm256_mul_ps(DirectLaneAbsoluteBroadcast(coefficientX), x),
-            _mm256_mul_ps(DirectLaneAbsoluteBroadcast(coefficientY), y));
-    return _mm256_add_ps(
-            xy,
-            _mm256_mul_ps(
-                    DirectLaneAbsoluteBroadcast(coefficientZ), z));
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), always_inline))
-#endif
-inline __m256i DirectLaneBoundedValueMask(__m256 values) noexcept {
-    const __m256i magnitude = _mm256_and_si256(
-            _mm256_castps_si256(values),
-            _mm256_set1_epi32(0x7fffffff));
-    const __m256i exponent = _mm256_srli_epi32(magnitude, 23);
-    const __m256i zero = _mm256_cmpeq_epi32(
-            magnitude, _mm256_setzero_si256());
-    const __m256i atLeastMinimum = _mm256_cmpgt_epi32(
-            exponent, _mm256_set1_epi32(66));
-    const __m256i atMostMaximum = _mm256_cmpgt_epi32(
-            _mm256_set1_epi32(188), exponent);
-    return _mm256_or_si256(
-            zero,
-            _mm256_and_si256(atLeastMinimum, atMostMaximum));
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), always_inline))
-#endif
-inline bool DirectLaneBoxValuesAreBounded(
-        __m256 centerX,
-        __m256 centerY,
-        __m256 centerZ,
-        __m256 halfX,
-        __m256 halfY,
-        __m256 halfZ) noexcept {
-    __m256i bounded = DirectLaneBoundedValueMask(centerX);
-    bounded = _mm256_and_si256(
-            bounded, DirectLaneBoundedValueMask(centerY));
-    bounded = _mm256_and_si256(
-            bounded, DirectLaneBoundedValueMask(centerZ));
-    bounded = _mm256_and_si256(
-            bounded, DirectLaneBoundedValueMask(halfX));
-    bounded = _mm256_and_si256(
-            bounded, DirectLaneBoundedValueMask(halfY));
-    bounded = _mm256_and_si256(
-            bounded, DirectLaneBoundedValueMask(halfZ));
-    return _mm256_movemask_epi8(bounded) == -1;
-}
-#endif
 
 bool CollectEllipsoidPacketTraversalLanes(
         const GmIso4 &parentIso,
@@ -292,124 +202,73 @@ inline void PopulateCertifiedPacketLane(
     prepared.buffers[laneIndex] = buffer;
 }
 
-#if defined(__i386__) || defined(__x86_64__)
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+#define FV_DIRECT_LANE_PACKET 1
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd.h"
+
+// The direct-lane star's lanes once per instruction set (the processor picks
+// one: OptimizedCpuPacketIsaInUse).
+namespace direct_lane_avx2 {
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((hot, noinline, target("avx2"),
-               optimize("no-inline-functions,no-unroll-loops")))
-#elif defined(__clang__)
-__attribute__((hot, noinline, target("avx2")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2"), optimize("no-inline-functions,no-unroll-loops")))
+#else
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2")))
 #endif
-std::size_t CollectDirectLaneStarTraversalLanesAvx2(
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_INLINE
+#undef FV_DIRECT_LANE_TARGET
+}  // namespace direct_lane_avx2
+
+namespace direct_lane_avx {
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
+#if defined(__GNUC__) && !defined(__clang__)
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx"), optimize("no-inline-functions,no-unroll-loops")))
+#else
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx")))
+#endif
+#define FV_PACKET_AVX_INTEGERS
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_AVX_INTEGERS
+#undef FV_PACKET_INLINE
+#undef FV_DIRECT_LANE_TARGET
+}  // namespace direct_lane_avx
+
+namespace direct_lane_sse2 {
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
+#if defined(__GNUC__) && !defined(__clang__)
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("sse2"), optimize("no-inline-functions,no-unroll-loops")))
+#else
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("sse2")))
+#endif
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_INLINE
+#undef FV_DIRECT_LANE_TARGET
+}  // namespace direct_lane_sse2
+
+std::size_t CollectDirectLaneStarTraversalLanesPacked(
         const GmIso4 &rootLocation,
         const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
         EllipsoidPacketTraversalLanes *lanes) {
-    const auto *planNodes = movingPlan.NodeData();
-    const auto *planLanes = movingPlan.LaneData();
-    alignas(32) float sourceCenterX[EllipsoidPacketWidth];
-    alignas(32) float sourceCenterY[EllipsoidPacketWidth];
-    alignas(32) float sourceCenterZ[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfX[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfY[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfZ[EllipsoidPacketWidth];
-    for (std::size_t laneIndex = 0u;
-         laneIndex < EllipsoidPacketWidth;
-         ++laneIndex) {
-        const GmBoxAligned &source = planLanes[laneIndex].tree->Box();
-        sourceCenterX[laneIndex] = source.center.x;
-        sourceCenterY[laneIndex] = source.center.y;
-        sourceCenterZ[laneIndex] = source.center.z;
-        sourceHalfX[laneIndex] = source.halfExtents.x;
-        sourceHalfY[laneIndex] = source.halfExtents.y;
-        sourceHalfZ[laneIndex] = source.halfExtents.z;
+    switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx2:
+        return direct_lane_avx2::CollectDirectLaneStarTraversalLanesPacked(rootLocation, movingPlan, lanes);
+    case OptimizedCpuPacketIsa::Avx:
+        return direct_lane_avx::CollectDirectLaneStarTraversalLanesPacked(rootLocation, movingPlan, lanes);
+    case OptimizedCpuPacketIsa::Sse2:
+    case OptimizedCpuPacketIsa::Scalar:
+        break;
     }
-
-    const __m256 centerX = _mm256_load_ps(sourceCenterX);
-    const __m256 centerY = _mm256_load_ps(sourceCenterY);
-    const __m256 centerZ = _mm256_load_ps(sourceCenterZ);
-    const __m256 halfX = _mm256_load_ps(sourceHalfX);
-    const __m256 halfY = _mm256_load_ps(sourceHalfY);
-    const __m256 halfZ = _mm256_load_ps(sourceHalfZ);
-    if (!DirectLaneBoxValuesAreBounded(
-                centerX,
-                centerY,
-                centerZ,
-                halfX,
-                halfY,
-                halfZ)) {
-        return 0u;
-    }
-    const GmMat3 &rotation = rootLocation.rotation;
-
-    __m256 transformedCenterX = DirectLaneDot3(
-            centerX, centerY, centerZ,
-            rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x);
-    __m256 transformedCenterY = DirectLaneDot3(
-            centerX, centerY, centerZ,
-            rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y);
-    __m256 transformedCenterZ = DirectLaneDot3(
-            centerX, centerY, centerZ,
-            rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
-    transformedCenterX = _mm256_add_ps(
-            transformedCenterX,
-            _mm256_set1_ps(rootLocation.translation.x));
-    transformedCenterY = _mm256_add_ps(
-            transformedCenterY,
-            _mm256_set1_ps(rootLocation.translation.y));
-    transformedCenterZ = _mm256_add_ps(
-            transformedCenterZ,
-            _mm256_set1_ps(rootLocation.translation.z));
-    const __m256 transformedHalfX = DirectLaneAbsoluteDot3(
-            halfX, halfY, halfZ,
-            rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x);
-    const __m256 transformedHalfY = DirectLaneAbsoluteDot3(
-            halfX, halfY, halfZ,
-            rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y);
-    const __m256 transformedHalfZ = DirectLaneAbsoluteDot3(
-            halfX, halfY, halfZ,
-            rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
-
-    _mm256_store_ps(sourceCenterX, transformedCenterX);
-    _mm256_store_ps(sourceCenterY, transformedCenterY);
-    _mm256_store_ps(sourceCenterZ, transformedCenterZ);
-    _mm256_store_ps(sourceHalfX, transformedHalfX);
-    _mm256_store_ps(sourceHalfY, transformedHalfY);
-    _mm256_store_ps(sourceHalfZ, transformedHalfZ);
-
-    for (std::size_t laneIndex = 0u;
-         laneIndex < EllipsoidPacketWidth;
-         ++laneIndex) {
-        const OptimizedCpuMovingEllipsoidPacketPlan::Lane &planLane =
-                planLanes[laneIndex];
-        const OptimizedCpuMovingEllipsoidPacketPlan::Node &node =
-                planNodes[laneIndex + 1u];
-        GmIso4 location = node.usesLocalTransform
-                ? node.tree->LocalIso()
-                : rootLocation;
-        if (node.usesLocalTransform) {
-            location.Mult(rootLocation);
-        }
-        const GmBoxAligned bounds = {
-            {
-                sourceCenterX[laneIndex],
-                sourceCenterY[laneIndex],
-                sourceCenterZ[laneIndex],
-            },
-            {
-                sourceHalfX[laneIndex],
-                sourceHalfY[laneIndex],
-                sourceHalfZ[laneIndex],
-            },
-        };
-        lanes->ConstructAt(
-                laneIndex,
-                planLane.tree,
-                planLane.surface,
-                location,
-                bounds,
-                planLane.temporalSlotOrdinal);
-    }
-    return EllipsoidPacketWidth;
+    return direct_lane_sse2::CollectDirectLaneStarTraversalLanesPacked(rootLocation, movingPlan, lanes);
 }
+#else
+#define FV_DIRECT_LANE_PACKET 0
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -435,10 +294,10 @@ std::size_t CollectDirectLaneStarTraversalLanes(
     }
 
     const std::size_t laneCount = movingPlan.LaneCount();
-#if defined(__i386__) || defined(__x86_64__)
+#if FV_DIRECT_LANE_PACKET
     if (boundsArithmeticIsBounded &&
         laneCount == EllipsoidPacketWidth) {
-        return CollectDirectLaneStarTraversalLanesAvx2(
+        return CollectDirectLaneStarTraversalLanesPacked(
                 rootLocation, movingPlan, lanes);
     }
 #else
