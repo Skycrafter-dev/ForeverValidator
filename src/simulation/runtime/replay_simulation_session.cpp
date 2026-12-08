@@ -2120,6 +2120,7 @@ ReplaySimulationSession::CurrentState() const {
     result.turningRate = condition.turningRate;
     result.turboType = condition.turboType;
     result.turboBoostFactor = condition.turboBoostFactor;
+    result.burnoutPhase = condition.burnoutPhase;
     result.wheelContact = condition.wheelGroundContact;
     result.wheelSliding = condition.wheelSliding;
     result.wheelSurface = condition.wheelSurface;

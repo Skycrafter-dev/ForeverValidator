@@ -2182,6 +2182,10 @@ __device__ DeviceConditionValue ConditionSource(
         return {static_cast<double>(state.race.progress.requiredCheckpointCount)};
     case HipSearchConditionValue::MapLaps:
         return {static_cast<double>(state.race.progress.requiredLapCount)};
+    case HipSearchConditionValue::Burnout:
+        return {state.vehicle.gearedDrive.burnoutPhase != CSceneVehicleCarBurnoutPhase_Inactive ? 1.0 : 0.0};
+    case HipSearchConditionValue::BurnoutPhase:
+        return {static_cast<double>(state.vehicle.gearedDrive.burnoutPhase)};
     default: break;
     }
     const std::uint32_t raw = static_cast<std::uint32_t>(source);
@@ -2359,6 +2363,10 @@ __device__ bool UpdateScriptedSample(
                   : -fabs(values[i] - objective.target);
         if (!isfinite(scores[i])) return false;
     }
+    // the time is when the first objective reached its best
+    if (!sample->valid || scores[0] > sample->objectiveScores[0]) {
+        sample->timeMs = currentTimeMs;
+    }
     for (std::uint32_t i = 0u;
          i < evaluator.scriptedObjectiveCount; ++i) {
         if (!sample->valid ||
@@ -2371,7 +2379,6 @@ __device__ bool UpdateScriptedSample(
     sample->scriptedObjectiveCount =
             evaluator.scriptedObjectiveCount;
     sample->score = sample->objectiveScores[0];
-    sample->timeMs = currentTimeMs;
     return true;
 }
 

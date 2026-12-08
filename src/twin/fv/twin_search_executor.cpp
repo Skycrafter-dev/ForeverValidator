@@ -446,6 +446,7 @@ public:
         vehicle.turbo.type = static_cast<decltype(vehicle.turbo.type)>(s.trbType);
         vehicle.turbo.type2Phase = static_cast<decltype(vehicle.turbo.type2Phase)>(s.trbPhase);
         vehicle.turbo.impulseScale = s.trbScale;
+        vehicle.gearedDrive.burnoutPhase = static_cast<decltype(vehicle.gearedDrive.burnoutPhase)>(s.brnPhase);
         ReplayRaceProgress &race = state.race.progress;
         race.checkpointCount = s.cpCount;
         race.currentLapCheckpointCount = s.lapCpCount;

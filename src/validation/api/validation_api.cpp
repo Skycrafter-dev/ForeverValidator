@@ -1878,6 +1878,7 @@ struct PhysicsSandbox::Impl {
         view.car.turningRate = state->turningRate;
         view.car.turboType = state->turboType;
         view.car.turboBoostFactor = state->turboBoostFactor;
+        view.car.burnoutPhase = state->burnoutPhase;
         view.car.wheelSliding = state->wheelSliding;
         view.car.wheelSurface = state->wheelSurface;
         view.accelerate = state->controls.lowSpeedGateA;

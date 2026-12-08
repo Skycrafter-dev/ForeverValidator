@@ -150,6 +150,10 @@ enum class CudaSearchConditionValue : std::uint32_t {
     RaceTime,
     MapCheckpoints,
     MapLaps,
+    // 1 during a burnout, any phase; the phase (0 none, 1 spinning, 2 donut,
+    // 3 fading out).
+    Burnout,
+    BurnoutPhase,
 };
 
 struct CudaSearchConditionInstruction {

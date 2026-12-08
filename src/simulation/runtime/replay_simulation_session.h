@@ -62,6 +62,7 @@ struct ReplaySimulationStateView {
     float turningRate = 0.0f;
     std::uint32_t turboType = 0u;
     float turboBoostFactor = 0.0f;
+    std::uint32_t burnoutPhase = 0u;
     std::array<bool, 4> wheelSliding{{false, false, false, false}};
     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
     std::vector<ReplayAcceptedCheckpointEvent> acceptedCheckpointEvents;

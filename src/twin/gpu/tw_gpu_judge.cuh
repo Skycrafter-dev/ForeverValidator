@@ -38,6 +38,7 @@ struct CHmsStateDyna {
 namespace CSceneVehicleCar {
 enum ETurboType { ETurboType_Inactive = 0, ETurboType_Direct = 1, ETurboType_Roulette = 2 };
 }
+enum CSceneVehicleCarBurnoutPhase : std::uint32_t { CSceneVehicleCarBurnoutPhase_Inactive = 0u };
 enum class EChallengePlayMode : std::uint32_t { Race = 0u, Platform = 1u, Puzzle = 2u, Crazy = 3u, Shortcut = 4u, Stunts = 5u };
 struct ReplayRaceProgress {
     std::uint32_t checkpointCount, finishCount, lastPrepareTimeMs, lastAcceptedBlockId, currentLapCheckpointCount,
@@ -84,6 +85,9 @@ struct Vehicle {
         CSceneVehicleCar::ETurboType type;
         float type2Phase, impulseScale;
     } turbo;
+    struct {
+        CSceneVehicleCarBurnoutPhase burnoutPhase;
+    } gearedDrive;
 };
 struct CudaCandidatePhysicsState {
     struct {
@@ -185,6 +189,7 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     state.vehicle.turbo.type = static_cast<CSceneVehicleCar::ETurboType>(s.trbType);
     state.vehicle.turbo.type2Phase = s.trbPhase;
     state.vehicle.turbo.impulseScale = s.trbScale;
+    state.vehicle.gearedDrive.burnoutPhase = static_cast<CSceneVehicleCarBurnoutPhase>(s.brnPhase);
     state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
     state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
     state.race.replayPlayMode = c.playMode;

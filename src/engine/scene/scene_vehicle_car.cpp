@@ -331,6 +331,7 @@ CSceneVehicleCar::SConditionState CSceneVehicleCar::ConditionState(void) const {
   result.turboBoostFactor = turbo.type == ETurboType_Roulette
       ? GetRouletteCurrentBoostFactor()
       : turbo.impulseScale;
+  result.burnoutPhase = static_cast<u32>(gearedDrive.burnoutPhase);
   const std::size_t count = std::min<std::size_t>(wheels.size(), 4u);
   for (std::size_t index = 0u; index < count; ++index) {
     const SSimulationWheel::SRealTimeState &wheel =

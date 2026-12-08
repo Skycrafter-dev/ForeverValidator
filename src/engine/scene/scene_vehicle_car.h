@@ -62,6 +62,7 @@ public:
     float turningRate = 0.0f;
     u32 turboType = 0u;
     float turboBoostFactor = 0.0f;
+    u32 burnoutPhase = 0u;
     std::array<bool, 4> wheelGroundContact{{false, false, false, false}};
     std::array<bool, 4> wheelSliding{{false, false, false, false}};
     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};

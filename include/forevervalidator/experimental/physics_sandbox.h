@@ -143,6 +143,8 @@ struct PhysicsSandboxCarState {
     float turningRate = 0.0f;
     std::uint32_t turboType = 0u;
     float turboBoostFactor = 0.0f;
+    // 0 none, 1 spinning, 2 donut, 3 fading out.
+    std::uint32_t burnoutPhase = 0u;
     std::array<bool, 4> wheelSliding{{false, false, false, false}};
     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
 };
@@ -691,6 +693,10 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     RaceTime,
     MapCheckpoints,
     MapLaps,
+    // 1 during a burnout, any phase; the phase (0 none, 1 spinning, 2 donut,
+    // 3 fading out).
+    Burnout,
+    BurnoutPhase,
 };
 
 struct PhysicsSandboxCudaConditionInstruction {
