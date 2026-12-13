@@ -145,9 +145,12 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/hip_backend.cpp")
     set_source_files_properties(${FOREVERVALIDATOR_HIP_DEVICE_SOURCES}
         PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(src/simulation/backends/hip/hip_device_choice.cu
+        PROPERTIES LANGUAGE HIP)
     target_sources(forevervalidator_core PRIVATE
         ${FOREVERVALIDATOR_HIP_DEVICE_SOURCES}
         ${FOREVERVALIDATOR_HIP_HOST_SOURCES}
+        src/simulation/backends/hip/hip_device_choice.cu
         src/simulation/backends/hip/hip_state_bridge.cpp)
     target_include_directories(forevervalidator_core PRIVATE
         "${FOREVERVALIDATOR_HIP_INCLUDE_DIR}")

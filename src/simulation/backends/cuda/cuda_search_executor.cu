@@ -5361,7 +5361,8 @@ struct CudaSearchExecutor::Impl {
             static_cast<void>(cudaGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
-                        "CUDA could not reserve a larger batch within memory headroom or allocator limits; reduce parallel samples or use Optimized CPU";
+                        "CUDA could not reserve a larger batch within memory headroom or allocator limits (" +
+                        lastAllocationRefusal + "); reduce parallel samples or use Optimized CPU";
             }
             return false;
         }
@@ -6917,7 +6918,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->globalBestMutationCount.Allocate(1u) ||
             !impl->summary.Allocate(1u)) {
             if (diagnostic != nullptr) {
-                *diagnostic = "CUDA resident search allocation rejected by memory headroom or allocator limits (" +
+                *diagnostic = std::string(kGpuMemoryShortfall) +
+                        "CUDA resident search allocation rejected by memory headroom or allocator limits (" +
                         lastAllocationRefusal + "); reduce input density or use Optimized CPU";
             }
             return {};
@@ -6938,7 +6940,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                         error != cudaSuccess
                         ? CudaFailure(
                                   "sizing CUDA winner reduction", error)
-                        : "CUDA winner reduction allocation failed";
+                        : std::string(kGpuMemoryShortfall) + "CUDA winner reduction allocation failed";
             }
             return {};
         }

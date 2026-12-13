@@ -5364,13 +5364,14 @@ struct HipSearchExecutor::Impl {
             static_cast<void>(hipGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
-                        "HIP could not reserve a larger batch within memory headroom or allocator limits; reduce parallel samples or use Optimized CPU";
+                        "HIP could not reserve a larger batch within memory headroom or allocator limits (" +
+                        lastAllocationRefusal + "); reduce parallel samples or use Optimized CPU";
             }
             return false;
         }
 
         std::size_t reductionBytes = 0u;
-        const hipError_t error = hipcub::DeviceReduce::Reduce(
+        const hipError_t error = HipDeviceReduce::Reduce(
                 nullptr, reductionBytes,
                 nextCandidateBestSamples.Get(), reducedBest.Get(),
                 winnerSlots,
@@ -5921,7 +5922,7 @@ struct HipSearchExecutor::Impl {
                     reducedBest.Get());
             error = hipGetLastError();
         } else {
-            error = hipcub::DeviceReduce::Reduce(
+            error = HipDeviceReduce::Reduce(
                     reductionTemporary.Get(), temporaryBytes,
                     candidateBestSamples.Get(), reducedBest.Get(),
                     winnerCount,
@@ -6920,13 +6921,14 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->globalBestMutationCount.Allocate(1u) ||
             !impl->summary.Allocate(1u)) {
             if (diagnostic != nullptr) {
-                *diagnostic = "HIP resident search allocation rejected by memory headroom or allocator limits (" +
+                *diagnostic = std::string(kGpuMemoryShortfall) +
+                        "HIP resident search allocation rejected by memory headroom or allocator limits (" +
                         lastAllocationRefusal + "); reduce input density or use Optimized CPU";
             }
             return {};
         }
         std::size_t reductionBytes = 0u;
-        hipError_t error = hipcub::DeviceReduce::Reduce(
+        hipError_t error = HipDeviceReduce::Reduce(
                 nullptr, reductionBytes,
                 impl->candidateBestSamples.Get(),
                 impl->reducedBest.Get(),
@@ -6941,7 +6943,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                         error != hipSuccess
                         ? HipFailure(
                                   "sizing HIP winner reduction", error)
-                        : "HIP winner reduction allocation failed";
+                        : std::string(kGpuMemoryShortfall) + "HIP winner reduction allocation failed";
             }
             return {};
         }

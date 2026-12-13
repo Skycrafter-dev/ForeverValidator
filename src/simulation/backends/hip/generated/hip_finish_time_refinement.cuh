@@ -47,13 +47,16 @@ __device__ inline physics::Status ProbeFinishSubstep(
     }
     dynamics::PreCollision<CompactReplacements>(
             candidate.body, scratch, dt);
+    // Every surface, not only triggers: the contacts are merged together, so
+    // a wall touched with the finish (a bug finish) can change which trigger
+    // contacts remain, as on the CPU.
     const collision::Status collisionStatus =
             collision::Detect<
                     TrackCollisionDiagnostics,
                     TrustedInputs,
                     EightOrderedEllipsoids,
                     WarpCoherentAcceleration,
-                    true>(
+                    false>(
                     scene, configuration, candidate, scratch);
     if (collisionStatus != collision::Status::Success) {
         return static_cast<physics::Status>(

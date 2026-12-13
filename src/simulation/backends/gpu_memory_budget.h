@@ -28,6 +28,10 @@ inline std::optional<std::uint64_t> CardFreeMemoryBytes(
     return *total - *used;
 }
 
+// How a GPU search's diagnostic begins when the card's memory held too little
+// for its batch (a smaller one may fit): the sandbox reports it as an
+// allocation failure.
+inline constexpr char kGpuMemoryShortfall[] = "not enough GPU memory: ";
 
 inline bool GpuAllocationFitsBudget(std::uint64_t bytes, std::uint64_t available,
                                     std::uint64_t total) {

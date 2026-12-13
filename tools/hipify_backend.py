@@ -45,6 +45,8 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
         "#include <cub/device/device_reduce.cuh>",
         '#include "simulation/backends/hip/hip_reduce_adapter.h"',
     )
+    # the adapter's reduction (hipCUB's dispatches by chip name)
+    output = output.replace("hipcub::DeviceReduce::Reduce(", "HipDeviceReduce::Reduce(")
     output = output.replace("__CUDACC__", "__HIPCC__")
     if source.name == "cuda_backend.cu":
         output = replace_once(

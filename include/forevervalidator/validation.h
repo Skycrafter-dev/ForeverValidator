@@ -159,6 +159,11 @@ struct HipBackendDiagnostics {
 
 HipBackendDiagnostics QueryHipBackendDiagnostics() noexcept;
 
+// Runs the calling thread's HIP work on the strongest graphics card (most
+// compute units): HIP's own first card can be the integrated graphics. Call it
+// on each thread before its HIP work; nothing without HIP.
+void UseStrongestHipDevice() noexcept;
+
 enum class TwinBackendStatus : std::uint8_t {
     NotCompiled,         // built without -DFOREVERVALIDATOR_BUILD_TWIN=ON
     StepNotImplemented,  // compiled, but the twin tick kernel is still a stub

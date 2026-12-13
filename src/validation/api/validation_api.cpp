@@ -24,6 +24,7 @@
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
+#include "simulation/backends/gpu_memory_budget.h"
 #include "simulation/backends/simulation_backend.h"
 #include "simulation/backends/twin/twin_backend.h"
 #if FOREVERVALIDATOR_HAS_HIP
@@ -4298,12 +4299,14 @@ PromotePhysicsSandboxCudaSearchSession(
         }
         if (configuration.condition) {
             if (configuration.condition->instructions.empty() ||
-                configuration.condition->instructions.size() > 256u) {
+                configuration.condition->instructions.size() > 2048u) {
+                // (kept in a device allocation of its own length; ForeverTAS
+                // allows 2048: a shape's distance takes ~100 per corner)
                 return PhysicsSandboxResult<
                         PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(
                                 PhysicsSandboxErrorCode::InvalidRequest,
-                                "CUDA condition program must contain between 1 and 256 instructions"));
+                                "CUDA condition program must contain between 1 and 2048 instructions"));
             }
             simulation::CudaSearchConditionConfiguration condition;
             condition.lastImprovementTimeSeconds =
@@ -4404,10 +4407,13 @@ PromotePhysicsSandboxCudaSearchSession(
             && !hipExecutor
 #endif
         ) {
+            // (the card's memory held too little: a smaller batch may fit)
+            const bool memory = diagnostic.rfind(simulation::kGpuMemoryShortfall, 0) == 0;
             return PhysicsSandboxResult<
                     PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(
-                            PhysicsSandboxErrorCode::SimulationFailed,
+                            memory ? PhysicsSandboxErrorCode::AllocationFailed
+                                   : PhysicsSandboxErrorCode::SimulationFailed,
                             diagnostic.empty()
                                     ? (useTwin
                                        ? "twin search session creation failed"
@@ -5250,5 +5256,9 @@ Result<ReplayBatchReport> ValidateReplayBatch(
                 "unexpected replay batch validation failure"));
     }
 }
+
+#if !FOREVERVALIDATOR_HAS_HIP
+void UseStrongestHipDevice() noexcept {}
+#endif
 
 }  // namespace forevervalidator
