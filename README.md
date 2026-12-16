@@ -1,3 +1,5 @@
+# ForeverValidator: TrackMania United Forever physics engine and replay validator
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
   <img src=".github/readme/hero-light.svg" alt="ForeverValidator: the TrackMania United Forever physics engine. A C15-Speed run stepped tick by tick with AdvanceTicks, drawn over the map's contours" width="100%">
@@ -5,14 +7,18 @@
 
 [![Release](https://img.shields.io/github/v/release/Skycrafter-dev/ForeverValidator?style=flat-square&color=141a22)](https://github.com/Skycrafter-dev/ForeverValidator/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-141a22?style=flat-square)](LICENSE)
+[![Website](https://img.shields.io/badge/website-forevervalidator-141a22?style=flat-square)](https://skycrafter-dev.github.io/ForeverValidator/)
 
-ForeverValidator is the physics of TrackMania United Forever as a C++17
-engine. Load any map from your own game install, drive it with inputs, step it
-one 10 ms tick at a time and read the car's exact state, the same as the game
+ForeverValidator is the physics of TrackMania United Forever (TMUF) as a
+C++17 engine. Load any map from your own game install, drive it with inputs,
+step it one 10 ms tick at a time and read the car's exact state, the same as the game
 down to the last bit. All seven environments, every car, every game mode. Save
 and rewind the whole simulation, change the inputs, or run thousands of copies
 at once on the GPU.
-Replay validation, the command-line tool, is built on top of it.
+Replay validation, the command-line tool, is built on top of it: it checks
+that a `.Replay.Gbx` file's inputs really drive the car to the recorded finish
+time. [ForeverTAS](https://github.com/Skycrafter-dev/ForeverTAS), a TAS tool for
+TrackMania Forever, runs its searches on ForeverValidator.
 
 ## Run the simulation
 
@@ -96,6 +102,8 @@ The JSON report goes to standard output; exit status 0 means valid.
 You need the `Packs` directory of a complete **United** Forever install
 (`packlist.dat` plus the Alpine, Speed, Rally, Island, Coast, Bay, Stadium,
 Game and Resource packs). Nations Forever isn't enough: it only has Stadium.
+Nations Forever (TMNF) replays are Stadium replays and validate the same way
+with United game files.
 No game files are included in this repository.
 
 ## Supported content
