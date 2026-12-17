@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForeverValidator : moteur physique et validateur de replays TrackMania Forever</title>
+<meta name="description" content="La physique de TrackMania United Forever en C++17, exacte au bit près. Validez des replays TMUF et TMNF, simulez une map tick par tick, rembobinez et cherchez des inputs sur le GPU.">
+<link rel="canonical" href="https://skycrafter-dev.github.io/ForeverValidator/fr/">
+<link rel="alternate" hreflang="en" href="https://skycrafter-dev.github.io/ForeverValidator/">
+<link rel="alternate" hreflang="fr" href="https://skycrafter-dev.github.io/ForeverValidator/fr/">
+<link rel="alternate" hreflang="x-default" href="https://skycrafter-dev.github.io/ForeverValidator/">
+<meta name="google-site-verification" content="hrZ-U2vjCGQKPbZCP7o5zkC91E7-O7A-GIcoqYfcyNk">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<meta property="og:locale" content="fr_FR">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ForeverValidator">
+<meta property="og:title" content="ForeverValidator : moteur physique et validateur de replays TrackMania Forever">
+<meta property="og:description" content="La physique de TrackMania United Forever en C++17, exacte au bit près. Validez des replays TMUF et TMNF, simulez une map tick par tick, rembobinez et cherchez des inputs sur le GPU.">
+<meta property="og:url" content="https://skycrafter-dev.github.io/ForeverValidator/fr/">
+<meta property="og:image" content="https://skycrafter-dev.github.io/ForeverValidator/og.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebPage",
+  "name": "ForeverValidator : moteur physique et validateur de replays TrackMania Forever",
+  "description": "La physique de TrackMania United Forever en C++17, exacte au bit près. Validez des replays TMUF et TMNF, simulez une map tick par tick, rembobinez et cherchez des inputs sur le GPU.",
+  "url": "https://skycrafter-dev.github.io/ForeverValidator/fr/",
+  "inLanguage": "fr",
+  "isPartOf": {
+    "@type": "WebSite",
+    "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+  },
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "ForeverValidator",
+    "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+  }
+}
+</script>
+<style>
+:root{--bg:#fff;--fg:#141a22;--mute:#5b6573;--line:#e3e7ee;--code:#f4f6f9;--accent:#3b6ff5}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6ebf2;--mute:#8b95a3;--line:#252c37;--code:#161b22;--accent:#5b8cff}}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav{max-width:960px;margin:auto;padding:.7rem 1.25rem;display:flex;gap:1.2rem;align-items:center;flex-wrap:wrap;font-size:.95rem}
+nav a{color:var(--fg);text-decoration:none}
+nav a:hover{color:var(--accent)}
+nav .brand{font-weight:700;margin-right:auto}
+main{max-width:960px;margin:auto;padding:0 1.25rem 3rem}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:2.5rem 0 .4rem;letter-spacing:-.02em}
+h1 span{display:block;font-size:.45em;font-weight:500;color:var(--mute);letter-spacing:0;margin-top:.5rem}
+h2{font-size:1.6rem;margin:3rem 0 .6rem;letter-spacing:-.01em}
+h3{font-size:1.15rem;margin:1.8rem 0 .4rem}
+.lead{font-size:1.15rem}
+main p,main ol,main ul{max-width:48rem}
+.buttons{display:flex;gap:.8rem;flex-wrap:wrap;margin:1.4rem 0 2rem}
+.btn{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+img{max-width:100%;height:auto;display:block}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:.9rem;margin-top:.4rem}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto;font-size:.88rem;line-height:1.5}
+code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:.92em}
+p code,li code,td code{background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.95rem;margin:1rem 0}
+th,td{border-bottom:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+ol,ul{padding-left:1.3rem}
+details{border-bottom:1px solid var(--line);padding:.7rem 0}
+summary{cursor:pointer;font-weight:600}
+details p{margin:.5rem 0 0}
+@media (max-width:700px){nav{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;gap:1rem}}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:.9rem}
+footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href="./">ForeverValidator</a>
+    <a href="validation-replays/">Valider des replays</a>
+    <a href="api-cpp/">API C++</a>
+    <a href="replays-tmnf/">Nations Forever</a>
+    <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a>
+    <a href="../" hreflang="en">English</a>
+  </nav>
+</header>
+<main id="top">
+  <h1>ForeverValidator <span>Moteur physique et validateur de replays pour TrackMania United Forever</span></h1>
+  <p class="lead">ForeverValidator, c'est la physique de TrackMania United Forever (TMUF) sous forme de moteur C++17. Chargez n'importe quelle map depuis votre installation du jeu, pilotez-la avec des inputs, avancez d'un tick de 10&nbsp;ms à la fois et lisez l'état exact de la voiture, identique au jeu jusqu'au dernier bit.</p>
+  <p>Les sept environnements, toutes les voitures, tous les modes de jeu. Sauvegardez et rembobinez toute la simulation, changez les inputs, ou lancez des milliers de copies en même temps sur le GPU. L'outil en ligne de commande vérifie que les inputs d'un replay mènent bien la voiture au temps enregistré, pour les replays de TrackMania United Forever comme de Nations Forever (TMNF).</p>
+  <div class="buttons">
+    <a class="btn primary" href="https://github.com/Skycrafter-dev/ForeverValidator/releases/latest">Télécharger pour Windows et Linux</a>
+    <a class="btn" href="https://github.com/Skycrafter-dev/ForeverValidator">Code source sur GitHub</a>
+  </div>
+  <figure>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../hero-dark.svg">
+      <img src="../hero-light.svg" width="1280" height="640" fetchpriority="high" alt="ForeverValidator simule un TAS de C15-Speed tick par tick : 2 758 ticks, 27,58 secondes, une arrivée identique au jeu, tracée sur les courbes de niveau de la map">
+    </picture>
+    <figcaption>Un run de C15-Speed simulé avec <code>AdvanceTicks</code>, un repère par seconde, sur le maillage de collision de la map.</figcaption>
+  </figure>
+
+  <h2 id="validate">Valider un replay TrackMania</h2>
+  <ol>
+    <li>Téléchargez <code>forevervalidator</code> pour Linux ou Windows depuis la <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases/latest">dernière version</a>.</li>
+    <li>Indiquez-lui le dossier <code>Packs</code> de votre installation de TrackMania United Forever et un replay :</li>
+  </ol>
+<pre><code>forevervalidator --pak-dir "/chemin/vers/TmUnitedForever/Packs" run.Replay.Gbx</code></pre>
+  <p>Le rapport JSON s'affiche sur la sortie standard. Le code de sortie 0 veut dire valide, 1 invalide ; un autre code veut dire que le replay n'a pas pu être lu, que les fichiers du jeu n'ont pas pu être chargés ou que la simulation n'a pas pu tourner.</p>
+  <p>Pour vérifier tout un dossier, avec un rapport par replay :</p>
+<pre><code>forevervalidator --pak-dir "/chemin/vers/Packs" --out-dir resultats/ replays/</code></pre>
+  <p>Le rapport donne l'environnement, la voiture, le mode, l'origine du replay, si ses inputs correspondent à son ghost, le résultat attendu et le résultat simulé, l'écart maximal et le premier point de divergence.</p>
+  <h3>Replays TAS</h3>
+  <p>Les replays faits avec des inputs scriptés (TAS) sont reconnus à leur horloge d'inputs. Ils sont quand même comparés à leur ghost, mais signalés comme <code>scripted_replay</code> et jamais comme valides pour la compétition.</p>
+  <p>Le <a href="validation-replays/">guide de validation des replays</a> explique chaque option et chaque champ du rapport.</p>
+
+  <h2 id="simulate">Simuler la physique de TrackMania Forever en C++</h2>
+<pre><code>#include &lt;forevervalidator/experimental/physics_sandbox.h&gt;
+#include &lt;forevervalidator/native.h&gt;
+
+using namespace forevervalidator;
+using namespace forevervalidator::experimental;
+
+int main() {
+    auto packs = OpenInstalledPackDirectory("/chemin/vers/TmUnitedForever/Packs");
+    auto sandbox = CreatePhysicsSandbox(std::move(packs).Value(), {});
+    auto replay = ReadNativeReplayFile("run.Replay.Gbx", {"run.Replay.Gbx"});
+
+    auto &amp;sim = sandbox.Value();
+    auto state = sim.LoadReplay(
+            {replay.Value().data(), replay.Value().size()}, {"run.Replay.Gbx"});
+    auto start = sim.CaptureState();                // sauvegarde toute la simulation
+
+    while (!state.Value().raceCompleted) {
+        state = sim.AdvanceTicks(1);                // un tick = 10 ms
+        const auto &amp;car = state.Value().car;        // position, rotation, vitesse, roues...
+    }
+
+    state = sim.RestoreState(start.Value());        // retour au départ
+}</code></pre>
+  <ul>
+    <li><code>ReplaceInputs</code> remplace toute la chronologie d'inputs ; <code>ReplaceInputWindow</code> seulement une plage de temps.</li>
+    <li><code>LoadScenario</code> part d'une map <code>.Challenge.Gbx</code> seule au lieu d'un replay.</li>
+    <li><code>ReadScene</code> donne les triangles de collision de la map et les formes de collision de la voiture ; <code>ReadRenderScene</code> ses maillages et matériaux.</li>
+    <li><code>ClonePhysicsSandbox</code> et <code>AdvancePhysicsSandboxes</code> font tourner plusieurs simulations côte à côte ; <code>CreatePhysicsSandboxCudaSearchSession</code> essaie des lots entiers de variations d'inputs sur un GPU NVIDIA et renvoie la meilleure.</li>
+  </ul>
+  <p>Les sauvegardes ne copient pas les données de collision fixes de la map, donc sauvegarder et restaurer coûte peu. La bibliothèque de validation (<code>ValidateReplay</code>, <code>ValidateReplayBatch</code>) fonctionne de la même façon et chaque appel renvoie un <code>Result</code> typé. La <a href="api-cpp/">page de l'API C++</a> liste tous les appels.</p>
+  <p><a href="https://skycrafter-dev.github.io/ForeverTAS/fr/">ForeverTAS</a>, un outil de TAS pour TrackMania Forever, fait ses recherches avec ForeverValidator.</p>
+
+  <h2 id="speed">Vitesse</h2>
+  <figure>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../speed-dark.svg">
+      <img src="../speed-light.svg" width="1280" height="500" loading="lazy" alt="Ticks simulés par seconde : reference 26k et CPU optimisé 98k sur un cœur, 848k sur 6 cœurs, aperçu du moteur jumeau 32M à 251M sur une RTX 5060">
+    </picture>
+  </figure>
+  <p>Tous les backends exacts donnent des résultats identiques. Les chiffres CPU sont la médiane sur 10 replays de la campagne Stadium, sur un Ryzen 5 9600X. La recherche <code>cuda</code> essaie jusqu'à 173k runs candidats par seconde sur une RTX 5060. Le moteur jumeau est une deuxième implémentation de la même physique, écrite pour la vitesse de recherche ; il n'est pas encore sorti, et chaque nouveau meilleur run qu'il trouve est revérifié par le moteur exact.</p>
+
+  <h2 id="support">Environnements, voitures et modes</h2>
+  <div class="wrap"><table>
+    <thead><tr><th>Environnement</th><th>Snow</th><th>Desert</th><th>Rally</th><th>Island</th><th>Coast</th><th>Bay</th><th>Stadium</th></tr></thead>
+    <tbody><tr><th>Voiture</th><td>SnowCar</td><td>DesertCar</td><td>RallyCar</td><td>IslandCar</td><td>CoastCar</td><td>BayCar</td><td>StadiumCar</td></tr></tbody>
+  </table></div>
+  <p>N'importe quelle voiture sur n'importe quel environnement (les 49 combinaisons), lue dans le replay. Modes Race, Platform, Puzzle et Stunts, y compris les maps à raccourcis et à plusieurs tours. Les scores de Stunts sont simulés, pas recopiés du replay. TMUnlimiter, les voitures et les physiques personnalisées ne sont pas pris en charge.</p>
+  <p>Les backends GPU (CUDA, HIP pour AMD, Vulkan) couvrent Stadium avec la StadiumCar dans les quatre modes ; tout le reste tourne sur les backends CPU.</p>
+
+  <h2 id="build">Compiler depuis les sources</h2>
+  <p>Sous Linux, il faut GNU Make, un compilateur C++17 et les fichiers de développement de zlib et d'OpenSSL libcrypto :</p>
+<pre><code>make -j"$(nproc)"</code></pre>
+  <p>Sous Windows, lancez <code>.\build-windows.bat</code> dans PowerShell depuis le dépôt : il télécharge des outils fixés et vérifiés par somme de contrôle, puis écrit <code>dist\forevervalidator.exe</code>, sans droits administrateur ni compilateur. L'image Docker et les builds CMake pour les backends CUDA, HIP et Vulkan sont décrits dans le <a href="https://github.com/Skycrafter-dev/ForeverValidator#building">README</a>.</p>
+
+  <h2 id="faq">Questions</h2>
+  <details>
+    <summary>Faut-il avoir le jeu ?</summary>
+    <p>Oui. ForeverValidator lit les maps et les voitures dans le dossier <code>Packs</code> d'une installation complète de TrackMania United Forever (<code>packlist.dat</code> et les packs Alpine, Speed, Rally, Island, Coast, Bay, Stadium, Game et Resource). Aucun fichier du jeu n'est fourni.</p>
+  </details>
+  <details>
+    <summary>Est-ce qu'il vérifie les replays de TrackMania Nations Forever ?</summary>
+    <p>Oui. Les replays de Nations Forever sont des replays Stadium et se valident de la même façon. Les fichiers du jeu doivent quand même venir d'une installation de United : Nations Forever n'a que Stadium. Plus de détails sur les <a href="replays-tmnf/">replays de Nations Forever</a>.</p>
+  </details>
+  <details>
+    <summary>À quel point est-il exact ?</summary>
+    <p>Les backends exacts reproduisent l'état de la voiture du jeu bit pour bit à chaque tick : un replay valide finit exactement avec le temps enregistré.</p>
+  </details>
+  <details>
+    <summary>Peut-il distinguer un TAS d'un vrai run ?</summary>
+    <p>Il reconnaît les replays faits avec des inputs scriptés à leur horloge d'inputs et les signale comme <code>scripted_replay</code>, jamais comme valides pour la compétition.</p>
+  </details>
+  <details>
+    <summary>Est-ce gratuit ?</summary>
+    <p>Oui, sous licence MIT. Gardez la mention de copyright si vous réutilisez le code.</p>
+  </details>
+</main>
+<footer>
+  <div>ForeverValidator · licence MIT · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Versions</a> · <a href="https://skycrafter-dev.github.io/ForeverTAS/fr/">ForeverTAS</a>. Sans lien avec Nadeo ni Ubisoft.</div>
+</footer>
+</body>
+</html>

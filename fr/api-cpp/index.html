@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>La physique de TrackMania Forever en C++ : API PhysicsSandbox | ForeverValidator</title>
+<meta name="description" content="Utilisez l'API C++17 de ForeverValidator pour charger des maps et replays de TrackMania United Forever, avancer tick par tick, sauvegarder, rembobiner et lancer des recherches GPU.">
+<link rel="canonical" href="https://skycrafter-dev.github.io/ForeverValidator/fr/api-cpp/">
+<link rel="alternate" hreflang="en" href="https://skycrafter-dev.github.io/ForeverValidator/cpp-api/">
+<link rel="alternate" hreflang="fr" href="https://skycrafter-dev.github.io/ForeverValidator/fr/api-cpp/">
+<link rel="alternate" hreflang="x-default" href="https://skycrafter-dev.github.io/ForeverValidator/cpp-api/">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+<meta property="og:locale" content="fr_FR">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="ForeverValidator">
+<meta property="og:title" content="La physique de TrackMania Forever en C++ : API PhysicsSandbox | ForeverValidator">
+<meta property="og:description" content="Utilisez l'API C++17 de ForeverValidator pour charger des maps et replays de TrackMania United Forever, avancer tick par tick, sauvegarder, rembobiner et lancer des recherches GPU.">
+<meta property="og:url" content="https://skycrafter-dev.github.io/ForeverValidator/fr/api-cpp/">
+<meta property="og:image" content="https://skycrafter-dev.github.io/ForeverValidator/og.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebPage",
+  "name": "La physique de TrackMania Forever en C++ : API PhysicsSandbox | ForeverValidator",
+  "description": "Utilisez l'API C++17 de ForeverValidator pour charger des maps et replays de TrackMania United Forever, avancer tick par tick, sauvegarder, rembobiner et lancer des recherches GPU.",
+  "url": "https://skycrafter-dev.github.io/ForeverValidator/fr/api-cpp/",
+  "inLanguage": "fr",
+  "isPartOf": {
+    "@type": "WebSite",
+    "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+  },
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "ForeverValidator",
+    "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+  }
+}
+</script>
+<style>
+:root{--bg:#fff;--fg:#141a22;--mute:#5b6573;--line:#e3e7ee;--code:#f4f6f9;--accent:#3b6ff5}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6ebf2;--mute:#8b95a3;--line:#252c37;--code:#161b22;--accent:#5b8cff}}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav{max-width:960px;margin:auto;padding:.7rem 1.25rem;display:flex;gap:1.2rem;align-items:center;flex-wrap:wrap;font-size:.95rem}
+nav a{color:var(--fg);text-decoration:none}
+nav a:hover{color:var(--accent)}
+nav .brand{font-weight:700;margin-right:auto}
+main{max-width:960px;margin:auto;padding:0 1.25rem 3rem}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:2.5rem 0 .4rem;letter-spacing:-.02em}
+h1 span{display:block;font-size:.45em;font-weight:500;color:var(--mute);letter-spacing:0;margin-top:.5rem}
+h2{font-size:1.6rem;margin:3rem 0 .6rem;letter-spacing:-.01em}
+h3{font-size:1.15rem;margin:1.8rem 0 .4rem}
+.lead{font-size:1.15rem}
+main p,main ol,main ul{max-width:48rem}
+.buttons{display:flex;gap:.8rem;flex-wrap:wrap;margin:1.4rem 0 2rem}
+.btn{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+img{max-width:100%;height:auto;display:block}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:.9rem;margin-top:.4rem}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto;font-size:.88rem;line-height:1.5}
+code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:.92em}
+p code,li code,td code{background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.95rem;margin:1rem 0}
+th,td{border-bottom:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+ol,ul{padding-left:1.3rem}
+details{border-bottom:1px solid var(--line);padding:.7rem 0}
+summary{cursor:pointer;font-weight:600}
+details p{margin:.5rem 0 0}
+@media (max-width:700px){nav{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;gap:1rem}}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:.9rem}
+footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href="../">ForeverValidator</a>
+    <a href="../validation-replays/">Valider des replays</a>
+    <a href="../api-cpp/">API C++</a>
+    <a href="../replays-tmnf/">Nations Forever</a>
+    <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a>
+    <a href="../../cpp-api/" hreflang="en">English</a>
+  </nav>
+</header>
+<main>
+  <h1>API C++ <span>Charger des maps, avancer la physique, rembobiner et valider depuis votre code</span></h1>
+  <p class="lead">ForeverValidator est d'abord une bibliothèque C++17. Le validateur en ligne de commande n'est qu'un petit programme par-dessus ; vos propres outils peuvent charger des maps et des replays de TrackMania United Forever, piloter la voiture tick par tick, rembobiner et valider des replays sans lancer d'autre programme.</p>
+
+  <h2>Bibliothèques</h2>
+<pre><code>libforevervalidator_core.a    validation et simulation
+libforevervalidator_json.a    rapports JSON
+libforevervalidator_native.a  fichiers et dossiers de packs</code></pre>
+  <p>Chaque appel renvoie un <code>Result&lt;T&gt;</code> typé, qui contient soit la valeur, soit l'erreur. Les données viennent d'une installation du jeu (<code>OpenInstalledPackDirectory</code>) ou de la mémoire (<code>AssetProvider</code>, <code>CreateAssetSource</code>).</p>
+
+  <h2>Avancer la physique : PhysicsSandbox</h2>
+<pre><code>#include &lt;forevervalidator/experimental/physics_sandbox.h&gt;
+#include &lt;forevervalidator/native.h&gt;
+
+using namespace forevervalidator;
+using namespace forevervalidator::experimental;
+
+int main() {
+    auto packs = OpenInstalledPackDirectory("/chemin/vers/TmUnitedForever/Packs");
+    auto sandbox = CreatePhysicsSandbox(std::move(packs).Value(), {});
+    auto replay = ReadNativeReplayFile("run.Replay.Gbx", {"run.Replay.Gbx"});
+
+    auto &amp;sim = sandbox.Value();
+    auto state = sim.LoadReplay(
+            {replay.Value().data(), replay.Value().size()}, {"run.Replay.Gbx"});
+    auto start = sim.CaptureState();                // sauvegarde toute la simulation
+
+    while (!state.Value().raceCompleted) {
+        state = sim.AdvanceTicks(1);                // un tick = 10 ms
+        const auto &amp;car = state.Value().car;        // position, rotation, vitesse, roues...
+    }
+
+    state = sim.RestoreState(start.Value());        // retour au départ
+}</code></pre>
+  <p>Les vérifications d'erreurs sont omises ci-dessus. Un tick dure 10&nbsp;ms de jeu, et l'état après chaque tick est celui du jeu, bit pour bit.</p>
+  <div class="wrap"><table>
+    <thead><tr><th>Appel</th><th>Effet</th></tr></thead>
+    <tbody>
+      <tr><td><code>LoadReplay</code></td><td>part d'un replay : sa map, sa voiture et ses inputs</td></tr>
+      <tr><td><code>LoadScenario</code></td><td>part d'une map <code>.Challenge.Gbx</code> seule, avec <code>PhysicsSandboxTimelineMode::Canonical</code> et une durée maximale</td></tr>
+      <tr><td><code>AdvanceTicks</code></td><td>simule un nombre de ticks et renvoie l'état de la voiture</td></tr>
+      <tr><td><code>CaptureState</code>, <code>RestoreState</code></td><td>sauvegardent et rembobinent toute la simulation ; les sauvegardes ne copient pas les données de collision fixes de la map, elles coûtent donc peu</td></tr>
+      <tr><td><code>ReplaceInputs</code>, <code>ReplaceInputWindow</code></td><td>remplacent toute la chronologie d'inputs, ou seulement une plage de temps</td></tr>
+      <tr><td><code>ReadScene</code></td><td>les triangles de collision de la map et les formes de collision de la voiture</td></tr>
+      <tr><td><code>ReadRenderScene</code></td><td>les maillages et matériaux de la map</td></tr>
+      <tr><td><code>ClonePhysicsSandbox</code>, <code>AdvancePhysicsSandboxes</code></td><td>font tourner plusieurs simulations côte à côte</td></tr>
+      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>essaie des lots entiers de variations d'inputs sur un GPU NVIDIA (Stadium) et renvoie la meilleure</td></tr>
+    </tbody>
+  </table></div>
+  <p>L'en-tête est <code>&lt;forevervalidator/experimental/physics_sandbox.h&gt;</code> ; cette API peut encore changer.</p>
+
+  <h2>Valider des replays</h2>
+<pre><code>#include &lt;forevervalidator/native.h&gt;
+#include &lt;forevervalidator/validation.h&gt;
+
+using namespace forevervalidator;
+
+void validateOneReplay() {
+    auto source = OpenInstalledPackDirectory("/chemin/vers/TmUnitedForever/Packs");
+    if (!source) {
+        return; // Voir source.Error().
+    }
+
+    auto context = CreateValidationContext(std::move(source).Value());
+    auto replay = ReadNativeReplayFile("run.Replay.Gbx", {"run.Replay.Gbx"});
+    if (!context || !replay) {
+        return;
+    }
+
+    auto report = ValidateReplay(
+        context.Value(),
+        {replay.Value().data(), replay.Value().size()},
+        {"run.Replay.Gbx"});
+}</code></pre>
+  <p>Un contexte garde en cache les packs et les voitures : réutilisez-le pour des replays de n'importe quel environnement. <code>ValidationOptions::backend</code> choisit le backend à chaque appel ; <code>ValidateReplayBatch</code> traite une liste ordonnée de replays et garde un rapport ou une erreur pour chacun.</p>
+
+  <h2>Backends</h2>
+  <div class="wrap"><table>
+    <thead><tr><th>Backend</th><th>Tourne sur</th><th>Contenu</th></tr></thead>
+    <tbody>
+      <tr><td><code>reference</code></td><td>CPU</td><td>tout</td></tr>
+      <tr><td><code>optimized-cpu</code>, <code>speculative-ticking</code>, <code>batched</code></td><td>CPU</td><td>tout</td></tr>
+      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0 ou plus (7.5 pour le noyau de recherche rapide)</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
+      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
+      <tr><td>Vulkan</td><td>tout GPU Vulkan</td><td>Stadium, StadiumCar, les quatre modes</td></tr>
+    </tbody>
+  </table></div>
+  <p>Tous les backends exacts donnent des résultats identiques. Ne compilez jamais avec <code>-ffast-math</code> ni contraction FMA : l'exactitude dépend d'une arithmétique flottante exacte.</p>
+
+  <h2>Compiler</h2>
+<pre><code># Linux : GNU Make, un compilateur C++17, zlib et OpenSSL libcrypto
+make -j"$(nproc)"
+
+# Backends GPU avec CMake
+cmake -S . -B build/gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFOREVERVALIDATOR_ENABLE_CUDA=ON
+cmake --build build/gpu</code></pre>
+  <p>Sous Windows, <code>.\build-windows.bat</code> dans PowerShell suffit, sans compilateur ni droits administrateur. Le <a href="https://github.com/Skycrafter-dev/ForeverValidator#building">README</a> détaille toutes les options, la compilation croisée et Docker.</p>
+  <p><a href="https://skycrafter-dev.github.io/ForeverTAS/fr/">ForeverTAS</a>, un outil de TAS pour TrackMania Forever, est construit sur cette API.</p>
+</main>
+<footer>
+  <div>ForeverValidator · licence MIT · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Versions</a> · <a href="https://skycrafter-dev.github.io/ForeverTAS/fr/">ForeverTAS</a>. Sans lien avec Nadeo ni Ubisoft.</div>
+</footer>
+</body>
+</html>
