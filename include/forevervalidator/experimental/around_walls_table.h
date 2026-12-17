@@ -708,9 +708,7 @@ FV_AROUND_WALLS_HD inline Path PathTo(const unsigned char *bytes, double x, doub
         const Corner &corner = corners[around[c]];
         if (corner.direct == kCornerUnfilled) MarkMissed(bytes, around[c]);
         direct |= corner.direct == 1u;
-        if (floorCount == 0) {
-            for (int n = 0; n < kCornerNodes; ++n) add(corner.nodes[n]);
-        }
+        for (int n = 0; n < kCornerNodes; ++n) add(corner.nodes[n]);
     }
     for (int f = 0; f < floorCount; ++f) {
         const Corner &corner = corners[floorPoints[f]];

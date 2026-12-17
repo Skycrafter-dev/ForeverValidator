@@ -174,7 +174,19 @@ struct CHmsDyna {
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
     void RestoreRuntimeClone(RuntimeClone clone) noexcept;
 
+    // Told after each DoPreCollisionDynamic: that (sub)step's contacts are
+    // then looked for where it moved the body. Not part of the simulated
+    // state.
+    struct ContactCheckObserver {
+        virtual void OnContactCheck() = 0;
+
+    protected:
+        ~ContactCheckObserver() = default;
+    };
+    void SetContactCheckObserver(ContactCheckObserver *observer) { contactCheckObserver_ = observer; }
+
 private:
+    ContactCheckObserver *contactCheckObserver_ = nullptr;
     std::optional<float> maxAngularSpeed;
     CHmsDynaParams dynaParams{};
     CHmsStateDyna tempState{};

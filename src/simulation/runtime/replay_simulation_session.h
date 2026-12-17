@@ -66,6 +66,12 @@ struct ReplaySimulationStateView {
     std::array<bool, 4> wheelSliding{{false, false, false, false}};
     std::array<std::uint16_t, 4> wheelSurface{{0u, 0u, 0u, 0u}};
     std::vector<ReplayAcceptedCheckpointEvent> acceptedCheckpointEvents;
+    // Each contact check of the tick: the car's collision shapes' world
+    // poses, contactCheckShapeCount a check (SetRecordContactChecks).
+    std::vector<GmIso4> contactCheckShapes;
+    std::size_t contactCheckShapeCount = 0u;
+    std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
+    std::array<ReplaySimulationRuntime::WheelShape, 4> wheelShapes{};
     std::array<std::uint32_t, 32> passedCheckpointSlots{};
 };
 
@@ -84,6 +90,8 @@ struct ReplayStaticCollisionTriangle {
     GmVec3 c{};
     // EPlugSurfaceMaterialId, or 0xff where the surface names none.
     std::uint8_t material = 0xffu;
+    // part of a block's helper (StaticScenePurpose::Helper)
+    bool helper = false;
 };
 
 // A checkpoint or finish trigger surface (see
@@ -173,6 +181,8 @@ public:
             std::size_t begin,
             std::size_t count);
     std::optional<ReplaySimulationStateView> CurrentState() const;
+    // Each tick's contact check poses in CurrentState (CPU backends).
+    void SetRecordContactChecks(bool record);
     std::optional<float> IntersectStaticSegment(
             const GmVec3 &start, const GmVec3 &delta) const;
     std::optional<OptimizedCpuStaticSceneFingerprint>

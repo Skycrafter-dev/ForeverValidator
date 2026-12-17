@@ -18,6 +18,13 @@ enum class Status : std::uint32_t {
     CollisionFailureBase = 200u,
 };
 
+// Told at each contact check: each substep, once PreCollision has moved the
+// body to where its contacts are then looked for (the CPU's
+// CHmsDyna::ContactCheckObserver).
+struct NoContactCheckObserver {
+    __device__ void operator()(const HipCandidatePhysicsState &) const {}
+};
+
 template <
         bool ReuseWheelPassInvariants = false,
         HipHandlingSpecialization Handling =
@@ -45,13 +52,15 @@ template <
         bool WarpCoherentAcceleration = false,
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
-        typename Scratch = collision::HipCollisionScratch>
+        typename Scratch = collision::HipCollisionScratch,
+        typename ContactCheckObserver = NoContactCheckObserver>
 __device__ inline Status CollisionSubstep(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
         float dt,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const ContactCheckObserver &observer = {}) {
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
@@ -65,6 +74,7 @@ __device__ inline Status CollisionSubstep(
     }
     dynamics::PreCollision<CompactReplacements>(
             candidate.body, scratch, dt);
+    observer(candidate);
     collision::Status collisionStatus =
             collision::Detect<
                     TrackCollisionDiagnostics,
@@ -101,12 +111,14 @@ template <
         bool WriteOutputSnapshots = true,
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
-        typename Scratch = collision::HipCollisionScratch>
+        typename Scratch = collision::HipCollisionScratch,
+        typename ContactCheckObserver = NoContactCheckObserver>
 __device__ inline Status Step(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const ContactCheckObserver &observer = {}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -149,7 +161,7 @@ __device__ inline Status Step(
                                 WarpCoherentAcceleration,
                                 Handling>(
                                 scene, configuration, candidate,
-                                split, scratch);
+                                split, scratch, observer);
                 if (status != Status::Success) return status;
                 remaining -= split;
             }
@@ -164,7 +176,7 @@ __device__ inline Status Step(
                         WarpCoherentAcceleration,
                         Handling>(
                         scene, configuration, candidate,
-                        remaining, scratch);
+                        remaining, scratch, observer);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }

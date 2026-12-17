@@ -93,6 +93,27 @@ public:
     std::optional<forevervalidator::FinishTimeEstimate> FinishTime() const;
     std::optional<std::uint32_t> StuntsScore() const;
     ReplayDynaFrameState CurrentFrame() const;
+    // At each contact check of the last tick (each substep, once its
+    // pre-collision move put the car where its contacts are looked for):
+    // the world pose of each of the car's collision shapes (the collision
+    // model's archive order), ContactCheckShapeCount a check; while asked.
+    void SetRecordContactChecks(bool record);
+    const std::vector<GmIso4> &ContactCheckShapes() const;
+    // The car's body at each of those checks (its dynamics' pose).
+    struct ContactCheckBody {
+        GmQuat rotation{};
+        GmVec3 position{};
+    };
+    const std::vector<ContactCheckBody> &ContactCheckBodies() const;
+    std::size_t ContactCheckShapeCount() const;
+    // Each wheel's collision shape: its surface's pose on the body (its
+    // suspension's), and its radii (a sphere's radius on all three); radii 0
+    // for a wheel it lacks.
+    struct WheelShape {
+        GmIso4 pose{};
+        GmVec3 radii{};
+    };
+    std::array<WheelShape, 4> CurrentWheelShapes() const;
     ReplayVehicleControlState CurrentControls() const;
     ReplayRaceCameraVehicleState CurrentRaceCameraState() const;
     // The fraction along start..start+delta of the first static collision

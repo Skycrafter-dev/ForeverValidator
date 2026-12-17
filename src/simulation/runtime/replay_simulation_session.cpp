@@ -240,7 +240,11 @@ bool BuildStaticCollisionTriangles(
             CPlugSolid *solid = model.Prototype().SourceSolid();
             CPlugTree *tree = solid != nullptr ? solid->CollisionTree() : nullptr;
             if (tree != nullptr) {
+                const std::size_t first = triangles.size();
                 AppendTree(triangles, *tree, model.WorldIso());
+                if (model.Purpose() == StaticScenePurpose::Helper) {
+                    for (std::size_t index = first; index < triangles.size(); ++index) triangles[index].helper = true;
+                }
             }
         }
     } catch (const std::bad_alloc &) {
@@ -975,6 +979,7 @@ struct ReplaySimulationSession::Impl {
     std::string twinDiagnostic;
     ReplayMapScene mapScene;
     ReplaySimulationInstance instance;
+    bool recordContactChecks = false;
     std::shared_ptr<const std::vector<ReplayStaticCollisionTriangle>>
             staticCollisionTriangles;
     std::shared_ptr<const std::vector<ReplayCheckpointTriggerSurface>>
@@ -1789,6 +1794,7 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
 
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
             impl->instance.race, impl->backend);
+    impl->instance.runtime->SetRecordContactChecks(impl->recordContactChecks);
     result.result = impl->instance.runtime->Start(
             simulationDefinition,
             impl->mapScene,
@@ -1946,6 +1952,7 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
     }
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
             impl->instance.race, impl->backend);
+    impl->instance.runtime->SetRecordContactChecks(impl->recordContactChecks);
     const ReplaySimulationRunResult result = impl->instance.runtime->Start(
             simulationDefinition,
             impl->mapScene,
@@ -2069,6 +2076,11 @@ std::optional<float> ReplaySimulationSession::IntersectStaticSegment(
             : std::nullopt;
 }
 
+void ReplaySimulationSession::SetRecordContactChecks(bool record) {
+    impl->recordContactChecks = record;
+    if (impl->instance.runtime) impl->instance.runtime->SetRecordContactChecks(record);
+}
+
 std::optional<ReplaySimulationStateView>
 ReplaySimulationSession::CurrentState() const {
     if (!impl->instance.runtime) {
@@ -2085,6 +2097,12 @@ ReplaySimulationSession::CurrentState() const {
         impl->instance.race.PassedCheckpointSlotBits(
                 result.passedCheckpointSlots.data(),
                 result.passedCheckpointSlots.size());
+        result.wheelShapes = impl->instance.runtime->CurrentWheelShapes();
+    }
+    if (impl->recordContactChecks) {
+        result.contactCheckShapes = impl->instance.runtime->ContactCheckShapes();
+        result.contactCheckShapeCount = impl->instance.runtime->ContactCheckShapeCount();
+        result.contactCheckBodies = impl->instance.runtime->ContactCheckBodies();
     }
     result.finishTimeMs = impl->instance.runtime->FinishTimeMs();
     result.finishTime = impl->instance.runtime->FinishTime();

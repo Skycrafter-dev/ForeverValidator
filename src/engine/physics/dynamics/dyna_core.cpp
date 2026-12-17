@@ -368,6 +368,9 @@ void CHmsDyna::DoPreCollisionDynamic(float dt) {
     CopyDynaState(srcCopy, dyna->currentState);
     dyna->IntegrateStep(srcCopy, dyna->currentState, dt);
     dyna->ClearCollisionReplacements();
+    if (dyna->contactCheckObserver_ != nullptr) {
+        dyna->contactCheckObserver_->OnContactCheck();
+    }
 }
 
 void CHmsDyna::AddImpulse(

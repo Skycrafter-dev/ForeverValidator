@@ -397,6 +397,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     std::uint64_t finishLowerNs = 0u;
     PreviousTick previous;
     Remember(s, previous);
+    fvjudge::RememberValues(c, s, previous);
     for (std::uint32_t k = 0; k < job.ticks; ++k) {
         const bool completedBefore = s.raceCompleted != 0u;
         RunTickSession(P, s, controls[job.controls + k], contacts, finishStart, &substeps, &lost, clocks ? clk : nullptr);
@@ -412,6 +413,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
             Remember(s, previous);
+            fvjudge::RememberValues(c, s, previous);
         } else {
             const View v{s.pos, s.vel, s.quat, s.raceCompleted != 0u, s.tickMs, finished, finishLowerNs};
             verdict = OnTick(c, job.firstTick + k, v, r.judge, pt, r);
@@ -524,7 +526,10 @@ struct LaneJobs {
         r.poseCount = 0u;
         r.poseOverflow = 0u;
         pt = PoseTrack{0.0, false};
-        if (c->targets != 0u) Remember(starts[job.start], previous);
+        if (c->targets != 0u) {
+            Remember(starts[job.start], previous);
+            fvjudge::RememberValues(*c, starts[job.start], previous);
+        }
         firstTick = job.firstTick;
         verdict = kJudgeContinue;
         finished = false;
@@ -540,6 +545,7 @@ struct LaneJobs {
             verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
             Remember(s, previous);
+            fvjudge::RememberValues(*c, s, previous);
         } else {
             const View v{s.pos, s.vel, s.quat, s.raceCompleted != 0u, s.tickMs, finished, finishLowerNs};
             verdict = OnTick(*c, firstTick + t, v, r.judge, pt, r);

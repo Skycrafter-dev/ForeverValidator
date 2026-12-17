@@ -40,6 +40,7 @@ struct JudgeConfig {                 // per batch
     std::uint32_t optionFlags = 0u;
     double values[16] = {};   // CudaSearchEvaluatorConfiguration::values
     std::int64_t branchTimeMs = 0, tickDurationMs = 10, evaluationStartTimeMs = 0, prestartDurationMs = 0;
+    std::int64_t evaluationEndTimeMs = 0;   // (past it, only the conditions' windowed rules)
     std::uint32_t maximize = 0u;
     std::uint32_t incumbentPrecise = 0u;    // the batch's incumbent (FinishTime pruning)
     double incumbentTimeMs = 0.0;
@@ -61,6 +62,7 @@ struct JudgeConfig {                 // per batch
 struct PreviousTick {
     float position[3], velocity[3], angular[3], quat[4];
     std::uint32_t counters[4];   // lap checkpoints, checkpoint events, laps, finishes
+    double values[8];   // the values the programs read as the previous tick's (CudaSearchMaximumPreviousValues)
 };
 constexpr std::size_t kScriptedDoubles = 32u;   // a job's objective scores then metric values (16 each)
 // A candidate's judge without its identity (TickJudge: best sample, reported, evaluation index) and the previous
@@ -68,8 +70,9 @@ constexpr std::size_t kScriptedDoubles = 32u;   // a job's objective scores then
 struct JudgeState {
     double score = 0.0, timeMs = 0.0, detail0 = 0.0, detail1 = 0.0;
     std::uint32_t evaluationTick = 0u, evaluationIndex = 0u;
-    std::uint8_t valid = 0u, preciseFinish = 0u, reported = 0u, pad = 0u;
+    std::uint8_t valid = 0u, preciseFinish = 0u, reported = 0u, targetDone = 0u;
     float previous[3] = {};
+    std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
 };
 enum JudgeVerdict : std::uint8_t { kJudgeContinue = 0u, kJudgeDone = 1u, kJudgeInvalid = 2u, kJudgeUnsupported = 3u };
 struct SearchJob {

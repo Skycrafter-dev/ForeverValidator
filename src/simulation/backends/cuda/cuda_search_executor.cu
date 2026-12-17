@@ -1,6 +1,7 @@
 
 #include "simulation/backends/cuda/cuda_search_executor.h"
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/ellipsoid_distance.h>
 #include "simulation/backends/gpu_memory_budget.h"
 
 #include <cuda_runtime.h>
@@ -2212,6 +2213,22 @@ __device__ DeviceConditionValue ConditionSource(
     return {};
 }
 
+// The values the programs read as the previous tick left them
+// (CudaSearchEvaluatorConfiguration::previousValues: car, wheel and input
+// values), from the state before the tick's step.
+__device__ void ReadPreviousValues(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaCandidatePhysicsState &state,
+        double *values) {
+    for (std::uint32_t index = 0u;
+         index < evaluator.previousValueCount &&
+         index < CudaSearchMaximumPreviousValues; ++index) {
+        values[index] = ConditionSource(
+                evaluator.previousValues[index], state, 0u, 0.0, 0.0,
+                0.0, 0.0).x;
+    }
+}
+
 struct DeviceExpressionResult {
     double value = 0.0;
     bool valid = false;
@@ -2225,7 +2242,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds,
         double currentTimeSeconds,
-        double raceTimeMs) {
+        double raceTimeMs,
+        const double *previous) {
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -2241,6 +2259,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         if (instruction.opcode == CudaSearchConditionOpcode::ConstantVector) {
             if (size >= 32u) return {};
             stack[size++] = {instruction.x, instruction.y, instruction.z, true};
+            continue;
+        }
+        if (instruction.opcode == CudaSearchConditionOpcode::Previous) {
+            // (read before the tick's step, at its place in x)
+            const std::uint32_t place = static_cast<std::uint32_t>(instruction.x);
+            if (size >= 32u || previous == nullptr ||
+                place >= CudaSearchMaximumPreviousValues) return {};
+            stack[size++] = {previous[place]};
             continue;
         }
         if (instruction.opcode == CudaSearchConditionOpcode::Scalar ||
@@ -2270,6 +2296,30 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             stack[size - 1u].x *= instruction.opcode ==
                     CudaSearchConditionOpcode::KilometersPerHour
                     ? 3.6 : 57.2957795130823208768;
+            continue;
+        }
+        if (instruction.opcode == CudaSearchConditionOpcode::WheelShapeDistance) {
+            // (the wheel's radii in x, y, z, put there by the search: none
+            // for a wheel without a shape)
+            const std::uint32_t wheel = static_cast<std::uint32_t>(instruction.value) -
+                    static_cast<std::uint32_t>(CudaSearchConditionValue::WheelShape0);
+            if (size == 0u || !stack[size - 1u].vector || wheel >= cuda::facts::WheelCount(state.vehicle) ||
+                !(instruction.x > 0.0)) return {};
+            const GmMat3 &rotation = state.body.current.rotation;
+            const GmVec3 &position = state.body.current.position;
+            const GmMat3 &turn = state.vehicle.wheels.values[wheel].currentPose.rotation;
+            const GmVec3 &shift = state.vehicle.wheels.values[wheel].currentPose.translation;
+            const float body[12] = {rotation.basisX.x, rotation.basisX.y, rotation.basisX.z,
+                                    rotation.basisY.x, rotation.basisY.y, rotation.basisY.z,
+                                    rotation.basisZ.x, rotation.basisZ.y, rotation.basisZ.z,
+                                    position.x, position.y, position.z};
+            const float onBody[12] = {turn.basisX.x, turn.basisX.y, turn.basisX.z,
+                                      turn.basisY.x, turn.basisY.y, turn.basisY.z,
+                                      turn.basisZ.x, turn.basisZ.y, turn.basisZ.z,
+                                      shift.x, shift.y, shift.z};
+            const DeviceConditionValue point = stack[size - 1u];
+            stack[size - 1u] = {forevervalidator::experimental::WheelShapeDistance(
+                    body, onBody, instruction.x, instruction.y, instruction.z, point.x, point.y, point.z)};
             continue;
         }
         if (instruction.opcode == CudaSearchConditionOpcode::Absolute ||
@@ -2322,12 +2372,59 @@ __device__ bool EvaluateCondition(
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds,
         double currentTimeSeconds,
-        double raceTimeMs) {
+        double raceTimeMs,
+        const double *previous) {
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
-            currentTimeSeconds, raceTimeMs);
+            currentTimeSeconds, raceTimeMs, previous);
     return result.valid && result.value != 0.0;
+}
+
+// The conditions' windowed rules on a tick at race time publicTime (always:
+// must hold on each tick of its window; once: on one of them, `met` keeping
+// which). False once the run can't meet them: an `always` rule fails, or a
+// `once` rule's window ends unmet.
+__device__ bool ConditionWindowsTick(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaSearchConditionInstruction *condition,
+        const CudaCandidatePhysicsState &state,
+        std::uint64_t iterationCount,
+        double lastImprovementTimeSeconds,
+        double lastRestartTimeSeconds,
+        double currentTimeSeconds,
+        std::int64_t publicTime,
+        std::uint32_t *met,
+        const double *previous) {
+    for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
+        const CudaSearchConditionWindow &window = evaluator.conditionWindows[index];
+        const std::uint32_t bit = 1u << index;
+        if (window.once != 0u && (*met & bit) != 0u) continue;
+        if (publicTime >= window.fromMs && publicTime <= window.toMs) {
+            const bool holds = EvaluateCondition(
+                    condition + window.first, window.count, state, iterationCount,
+                    lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds,
+                    static_cast<double>(publicTime), previous);
+            if (window.once != 0u) {
+                if (holds) *met |= bit;
+            } else if (!holds) {
+                return false;
+            }
+        } else if (window.once != 0u && publicTime > window.toMs) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// At a run's end: every `once` rule met.
+__device__ bool ConditionWindowsMet(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        std::uint32_t met) {
+    for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
+        if (evaluator.conditionWindows[index].once != 0u && (met & (1u << index)) == 0u) return false;
+    }
+    return true;
 }
 
 __device__ bool UpdateScriptedSample(
@@ -2338,7 +2435,8 @@ __device__ bool UpdateScriptedSample(
         double lastRestartTimeSeconds,
         double currentTimeSeconds,
         double currentTimeMs,
-        DeviceSample *sample) {
+        DeviceSample *sample,
+        const double *previous) {
     double values[16];
     double scores[16];
     for (std::uint32_t i = 0u;
@@ -2350,7 +2448,8 @@ __device__ bool UpdateScriptedSample(
                         objective.firstInstruction],
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
-                lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs);
+                lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
+                previous);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -2437,6 +2536,30 @@ __device__ inline Vec ClosestToOrigin(Vec a, Vec b, Vec c) {
     return Add(a, Add(Mul(ab, vb * denominator), Mul(ac, vc * denominator)));
 }
 
+// A triangle in a shape's unit-sphere space (corners moved into its frame and
+// scaled by its radii) against the sphere: the gap in metres, or minus how
+// deep they overlap (a touch the game did not count). As the game looks for
+// contacts, a shape only meets a triangle's front (corners counter-clockwise
+// seen from the centre): behind its plane, nothing (1e300)
+// (distance_target_evaluator.cpp's ShapeDistance in ForeverTAS).
+__device__ inline double UnitTriangleDistance(const Vec corners[3], const double *radii) {
+    const Vec normal = Cross(Sub(corners[1], corners[0]), Sub(corners[2], corners[0]));
+    if (Dot(corners[0], normal) > 0.0) return 1e300;
+    const Vec closest = ClosestToOrigin(corners[0], corners[1], corners[2]);
+    const double length = sqrt(Dot(closest, closest));
+    if (length > 1.0) {
+        const Vec gap = Sub(closest, Mul(closest, 1.0 / length));
+        const Vec metres{gap.x * radii[0], gap.y * radii[1], gap.z * radii[2]};
+        return sqrt(Dot(metres, metres));
+    }
+    const double normalLength = sqrt(Dot(normal, normal));
+    const Vec out = length > 1e-12 ? Mul(closest, 1.0 / length)
+            : normalLength > 0.0 ? Mul(normal, -1.0 / normalLength) : Vec{0.0, 1.0, 0.0};
+    const Vec depth = Sub(out, closest);
+    const Vec metres{depth.x * radii[0], depth.y * radii[1], depth.z * radii[2]};
+    return -sqrt(Dot(metres, metres));
+}
+
 // One trigger's triangles against the car's collision shapes, each shape a
 // unit sphere once the triangles are moved into its frame and scaled by its
 // radii (distance_target_evaluator.cpp in ForeverTAS).
@@ -2470,12 +2593,7 @@ __device__ inline double TriggerDistance(
                 corners[c] = {local.x * inverseRadii.x, local.y * inverseRadii.y,
                               local.z * inverseRadii.z};
             }
-            const Vec closest = ClosestToOrigin(corners[0], corners[1], corners[2]);
-            const double length = sqrt(Dot(closest, closest));
-            if (length <= 1.0) return 0.0;
-            const Vec gap = Sub(closest, Mul(closest, 1.0 / length));
-            const Vec metres{gap.x * shape[7], gap.y * shape[8], gap.z * shape[9]};
-            best = fmin(best, sqrt(Dot(metres, metres)));
+            best = fmin(best, UnitTriangleDistance(corners, shape + 7));
         }
     }
     return best;
@@ -2528,14 +2646,16 @@ __device__ inline double AroundDistance(const CudaSearchEvaluatorConfiguration &
 }
 
 // The closest the car is to the target's triggers: the slot's, or with any
-// slot the checkpoints not taken yet this lap (all once every one is).
-// Far from a trigger its box stands in.
-__device__ inline double CarDistance(
+// slot the checkpoints not taken yet this lap (all once every one is), each
+// trigger's straight distance from straightTo; around walls from the body
+// at p.
+template <typename StraightTo>
+__device__ inline double NearestTrigger(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCheckpointSlots &passed,
-        const GmVec3 &position,
-        const GmQuat &rotation) {
-    const Vec p{position.x, position.y, position.z};
+        const Vec &p,
+        const GmQuat &rotation,
+        const StraightTo &straightTo) {
     const bool anySlot = evaluator.values[0] == 0.0 && evaluator.values[3] < 0.0;
     bool anyOpen = false;
     for (std::uint32_t i = 0u; i < evaluator.distanceTriggerCount; ++i) {
@@ -2551,11 +2671,7 @@ __device__ inline double CarDistance(
             SlotPassed(passed, static_cast<std::uint32_t>(trigger[0]))) {
             continue;
         }
-        const double dx = fmax(fmax(trigger[3] - p.x, 0.0), p.x - trigger[6]);
-        const double dy = fmax(fmax(trigger[4] - p.y, 0.0), p.y - trigger[7]);
-        const double dz = fmax(fmax(trigger[5] - p.z, 0.0), p.z - trigger[8]);
-        const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - evaluator.values[6];
-        straight[i] = coarse > 4.0 ? coarse : TriggerDistance(evaluator, trigger, p, rotation);
+        straight[i] = straightTo(trigger);
         best = fmin(best, straight[i]);
     }
     if (evaluator.aroundWalls == nullptr) return best;
@@ -2576,6 +2692,23 @@ __device__ inline double CarDistance(
         straight[next] = 1e300;
     }
     return best;
+}
+
+// At the tick's end: the car's shapes car-local. Far from a trigger its box
+// stands in.
+__device__ inline double CarDistance(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaCheckpointSlots &passed,
+        const GmVec3 &position,
+        const GmQuat &rotation) {
+    const Vec p{position.x, position.y, position.z};
+    return NearestTrigger(evaluator, passed, p, rotation, [&](const double *trigger) {
+        const double dx = fmax(fmax(trigger[3] - p.x, 0.0), p.x - trigger[6]);
+        const double dy = fmax(fmax(trigger[4] - p.y, 0.0), p.y - trigger[7]);
+        const double dz = fmax(fmax(trigger[5] - p.z, 0.0), p.z - trigger[8]);
+        const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - evaluator.values[6];
+        return coarse > 4.0 ? coarse : TriggerDistance(evaluator, trigger, p, rotation);
+    });
 }
 
 // Checkpoints (and finishes) still to come before the target.
@@ -2602,7 +2735,8 @@ __device__ DeviceSample EvaluateState(
         double previousTimeMs,
         double currentTimeMs,
         std::uint32_t stuntsScore,
-        bool *reported) {
+        bool *reported,
+        const double *checkDistance = nullptr) {
     DeviceSample result;
     result.timeMs = currentTimeMs;
     const GmVec3 &position = state.body.current.position;
@@ -2747,10 +2881,17 @@ __device__ DeviceSample EvaluateState(
     }
     case CudaSearchEvaluatorKind::Distance: {
         // Reaching the target is handled with the checkpoint counters
-        // before this; here only the closest distance so far counts.
-        const double distance = fmax(distance_target::CarDistance(
-                evaluator, state.race.checkpointSlotsPassed, position,
-                state.body.current.rotationQuat), 0.0);
+        // before this; here only the closest distance so far counts:
+        // measured at the tick's contact checks (checkDistance) when it
+        // was, else at its end; below 0 overlapping without a touch the
+        // game counted.
+        const double distance = checkDistance != nullptr
+                ? *checkDistance
+                : distance_target::CarDistance(
+                          evaluator, state.race.checkpointSlotsPassed, position,
+                          state.body.current.rotationQuat);
+        // (no trigger face the car could meet from here: inside one)
+        if (distance >= 1e300) return result;
         result.score = 1e12 +
                 distance_target::EventsBeforeTarget(evaluator, state.race.progress) * 1e6 +
                 distance;
@@ -2909,6 +3050,89 @@ __host__ __device__ bool MaximizesScore(
             ((kind == CudaSearchEvaluatorKind::VolumeEntry ||
               kind == CudaSearchEvaluatorKind::CustomVolumeEntry) &&
              (optionFlags & CudaSearchEntrySpeed) != 0u);
+}
+
+// The Distance target at a contact check (ForeverTAS's DistanceAtCheck):
+// each of the car's collision shapes where this check placed it (the wheels
+// by their suspension and steering), the body as the dynamics moved it for
+// the way around walls.
+__device__ __noinline__ double DistanceAtCheck(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaCheckpointSlots &passed,
+        const CudaCandidatePhysicsState &candidate) {
+    using namespace distance_target;
+    const CudaVehicleCollisionShape *shapes =
+            cuda::tuning::Section<CudaVehicleCollisionShape>(
+                    configuration, configuration->collisionShapes);
+    const GmIso4 body = cuda::collision::detail::BodyPose(candidate.body);
+    const GmVec3 &position = candidate.body.current.position;
+    const Vec p{position.x, position.y, position.z};
+    const auto placed = [&](std::uint32_t s) {
+        return cuda::collision::detail::ShapeWorldPose(
+                evaluator.distanceShapeSources[s], shapes, candidate, body);
+    };
+    return NearestTrigger(evaluator, passed, p, candidate.body.current.rotationQuat,
+                          [&](const double *trigger) {
+        double coarse = 1e300;
+        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+            const GmVec3 &c = placed(s).translation;
+            const double dx = fmax(fmax(trigger[3] - c.x, 0.0), c.x - trigger[6]);
+            const double dy = fmax(fmax(trigger[4] - c.y, 0.0), c.y - trigger[7]);
+            const double dz = fmax(fmax(trigger[5] - c.z, 0.0), c.z - trigger[8]);
+            const double *shape = evaluator.distanceShapes[s];
+            coarse = fmin(coarse, sqrt(dx * dx + dy * dy + dz * dz) -
+                                          fmax(fmax(shape[7], shape[8]), shape[9]));
+        }
+        if (coarse > 4.0) return coarse;
+        double best = 1e300;
+        const std::uint32_t first = static_cast<std::uint32_t>(trigger[1]);
+        const std::uint32_t count = static_cast<std::uint32_t>(trigger[2]);
+        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+            const GmIso4 world = placed(s);
+            const double *shape = evaluator.distanceShapes[s];
+            const Vec axisX{world.rotation.basisX.x, world.rotation.basisX.y, world.rotation.basisX.z};
+            const Vec axisY{world.rotation.basisY.x, world.rotation.basisY.y, world.rotation.basisY.z};
+            const Vec axisZ{world.rotation.basisZ.x, world.rotation.basisZ.y, world.rotation.basisZ.z};
+            const Vec centre{world.translation.x, world.translation.y, world.translation.z};
+            const Vec inverseRadii{1.0 / shape[7], 1.0 / shape[8], 1.0 / shape[9]};
+            for (std::uint32_t t = first; t < first + count; ++t) {
+                const double *triangle = evaluator.distanceTriangles[t];
+                Vec corners[3];
+                for (int c = 0; c < 3; ++c) {
+                    const Vec d = Sub({triangle[c * 3], triangle[c * 3 + 1], triangle[c * 3 + 2]}, centre);
+                    corners[c] = {Dot(axisX, d) * inverseRadii.x, Dot(axisY, d) * inverseRadii.y,
+                                  Dot(axisZ, d) * inverseRadii.z};
+                }
+                best = fmin(best, UnitTriangleDistance(corners, shape + 7));
+            }
+        }
+        return best;
+    });
+}
+
+// The Distance target's nearest at each of a tick's contact checks, with the
+// slots taken before the tick (the kernel measures at the tick's end
+// instead when the tick takes one).
+struct DistanceCheckObserver {
+    const CudaSearchEvaluatorConfiguration *evaluator = nullptr;   // null: none
+    const CudaPackedStaticConfigurationHeader *configuration = nullptr;
+    const CudaCheckpointSlots *passed = nullptr;
+    double *nearest = nullptr;
+    std::uint32_t *checks = nullptr;
+
+    __device__ void operator()(const CudaCandidatePhysicsState &candidate) const {
+        if (evaluator == nullptr) return;
+        *nearest = fmin(*nearest, DistanceAtCheck(*evaluator, configuration, *passed, candidate));
+        ++*checks;
+    }
+};
+
+__device__ inline bool SameSlots(const CudaCheckpointSlots &a, const CudaCheckpointSlots &b) {
+    for (std::size_t word = 0u; word < CudaCheckpointSlots::WordCount; ++word) {
+        if (a.words[word] != b.words[word]) return false;
+    }
+    return true;
 }
 
 __global__ void SeedCandidateBestSamplesKernel(
@@ -3606,7 +3830,9 @@ __device__ void TransferSimulationLoop(
         DeviceControlState &controlState,
         DeviceSample &localBest,
         std::uint32_t &evaluationIndex,
-        bool &evaluatorReported) {
+        bool &evaluatorReported,
+        std::uint32_t &windowsMet,
+        bool &targetDone) {
     record.Transfer(tickIndex);
     TransferSearchState(record, state);
     record.Transfer(scratch);
@@ -3615,11 +3841,15 @@ __device__ void TransferSimulationLoop(
     record.Transfer(controlState);
     record.Transfer(localBest);
     record.Transfer(evaluationIndex);
+    // (with the conditions' windowed rules: the `once` ones met, bits 8 on)
     std::uint32_t flags =
-            (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
+            (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u) | (targetDone ? 4u : 0u) |
+            ((windowsMet & 0xffffu) << 8u);
     record.Transfer(flags);
     hasNextEvent = (flags & 1u) != 0u;
     evaluatorReported = (flags & 2u) != 0u;
+    targetDone = (flags & 4u) != 0u;
+    windowsMet = (flags >> 8u) & 0xffffu;
 }
 
 // CaptureSearchWinnerStateKernel's: its state is the captured one.
@@ -3814,12 +4044,19 @@ __global__ __launch_bounds__(
     DeviceSample localBest;
     std::uint32_t evaluationIndex = 0u;
     std::uint32_t tickIndex = 0u;
+    // The conditions' windowed rules: the `once` ones met so far; and
+    // whether the target has its result (the run then goes on only to judge
+    // them), and the evaluation's last tick (past it, only them).
+    std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
+    bool targetDone = false;
+    const std::int64_t evaluationEndTimeMs =
+            evaluationStartTimeMs + static_cast<std::int64_t>(evaluationTickCount - 1u) * tickDurationMs;
     if (resumed) {
         ResumeRecord<false> record(resumeWords, scratchStride, slot);
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
-                evaluationIndex, evaluatorReported);
+                evaluationIndex, evaluatorReported, windowsMet, targetDone);
         if (*reinterpret_cast<volatile const std::uint32_t *>(
                     cancellation) != 0u) {
             statuses[slot] = DeviceCandidateStatus::Cancelled;
@@ -3875,6 +4112,9 @@ __global__ __launch_bounds__(
         }
         const GmVec3 previousPosition = state.body.current.position;
         const GmVec3 previousVelocity = state.body.current.linearSpeed;
+        // the values the programs read as this tick's previous one
+        double previousValues[CudaSearchMaximumPreviousValues];
+        ReadPreviousValues(configuredEvaluator, state, previousValues);
         const CheckpointProgressBefore checkpointBefore{
                 state.race.progress.currentLapCheckpointCount,
                 state.race.progress.totalCheckpointEventCount,
@@ -3907,6 +4147,16 @@ __global__ __launch_bounds__(
                 }
             }
         }
+        // the Distance target: measured where the physics looks for contacts
+        double checkDistance = 1e300;
+        std::uint32_t checks = 0u;
+        const CudaCheckpointSlots slotsBeforeStep = state.race.checkpointSlotsPassed;
+        DistanceCheckObserver checkObserver;
+        if (configuredEvaluator.kind == CudaSearchEvaluatorKind::Distance) {
+            checkObserver = {&configuredEvaluator,
+                             static_cast<const CudaPackedStaticConfigurationHeader *>(configurationData),
+                             &slotsBeforeStep, &checkDistance, &checks};
+        }
         const cuda::physics::Status physicsStatus =
                 cuda::physics::Step<
                         false,
@@ -3922,7 +4172,11 @@ __global__ __launch_bounds__(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        state, candidateScratch);
+                        state, candidateScratch, checkObserver);
+        // (a tick that takes a checkpoint is measured at its end: which
+        // triggers count changed within it)
+        const double *atChecks = checks != 0u && SameSlots(slotsBeforeStep, state.race.checkpointSlotsPassed)
+                ? &checkDistance : nullptr;
         if (physicsStatus != cuda::physics::Status::Success) {
             statuses[slot] =
                     DeviceCandidateStatus::UnsupportedPhysicsTransition;
@@ -3941,6 +4195,23 @@ __global__ __launch_bounds__(
         }
         state.firstStep = false;
         ++state.controlCursor;
+        if (configuredEvaluator.conditionWindowCount != 0u) {
+            if (!ConditionWindowsTick(
+                        configuredEvaluator, condition, state,
+                        baseline ? 0u : candidateId + 1u,
+                        lastImprovementTimeSeconds, lastRestartTimeSeconds,
+                        currentTimeSeconds, publicTime, &windowsMet,
+                        previousValues)) {
+                // (it can't meet them any more: no score)
+                candidateBestSamples[slot + 1u] = DeviceSample{};
+                return;
+            }
+            if (targetDone || publicTime > evaluationEndTimeMs) {
+                if (publicTime >= configuredEvaluator.conditionWindowsEndMs) break;
+                if (state.race.progress.raceCompleted) break;
+                continue;
+            }
+        }
         if (publicTime < evaluationStartTimeMs) {
             continue;
         }
@@ -3950,7 +4221,7 @@ __global__ __launch_bounds__(
                     baseline ? 0u : candidateId + 1u,
                     lastImprovementTimeSeconds,
                     lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime))) {
+                    static_cast<double>(publicTime), previousValues)) {
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;
             continue;
@@ -3962,7 +4233,8 @@ __global__ __launch_bounds__(
                         baseline ? 0u : candidateId + 1u,
                         lastImprovementTimeSeconds,
                         lastRestartTimeSeconds, currentTimeSeconds,
-                        static_cast<double>(publicTime), &localBest)) {
+                        static_cast<double>(publicTime), &localBest,
+                        previousValues)) {
                 localBest.mutation = !baseline;
                 localBest.candidateId = candidateId;
                 localBest.candidateSlot = slot;
@@ -3998,6 +4270,11 @@ __global__ __launch_bounds__(
             if (StrictlyBetter(sample, localBest, maximize)) {
                 localBest = sample;
             }
+            if (configuredEvaluator.conditionWindowCount != 0u &&
+                publicTime < configuredEvaluator.conditionWindowsEndMs) {
+                targetDone = true;
+                continue;
+            }
             candidateBestSamples[slot + 1u] = localBest;
             return;
         }
@@ -4021,6 +4298,12 @@ __global__ __launch_bounds__(
                         evaluationIndex;
                 sample.mutation = !baseline;
                 sample.valid = true;
+                if (configuredEvaluator.conditionWindowCount != 0u &&
+                    publicTime < configuredEvaluator.conditionWindowsEndMs) {
+                    localBest = sample;
+                    targetDone = true;
+                    continue;
+                }
                 candidateBestSamples[slot + 1u] = sample;
                 return;
             }
@@ -4037,7 +4320,8 @@ __global__ __launch_bounds__(
                 static_cast<double>(publicTime - tickDurationMs),
                 static_cast<double>(publicTime),
                 stuntsScore,
-                &evaluatorReported);
+                &evaluatorReported,
+                atChecks);
         sample.candidateId = candidateId;
         sample.candidateSlot = slot;
         sample.evaluationTick = evaluationIndex;
@@ -4061,12 +4345,22 @@ __global__ __launch_bounds__(
                      CudaSearchEvaluatorKind::ConditionTimeEarliest ||
              configuredEvaluator.kind ==
                      CudaSearchEvaluatorKind::ConditionTimeLatest)) {
+            if (configuredEvaluator.conditionWindowCount != 0u &&
+                publicTime < configuredEvaluator.conditionWindowsEndMs) {
+                targetDone = true;
+                continue;
+            }
             candidateBestSamples[slot + 1u] = localBest;
             return;
         }
         if (configuredEvaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
             if (evaluatorReported) {
+                if (configuredEvaluator.conditionWindowCount != 0u &&
+                    publicTime < configuredEvaluator.conditionWindowsEndMs) {
+                    targetDone = true;
+                    continue;
+                }
                 candidateBestSamples[slot + 1u] = localBest;
                 return;
             }
@@ -4082,10 +4376,14 @@ __global__ __launch_bounds__(
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
-                evaluationIndex, evaluatorReported);
+                evaluationIndex, evaluatorReported, windowsMet, targetDone);
         resumeWords[slot] = 0u;
         *running = 1u;
         return;
+    }
+    if (configuredEvaluator.conditionWindowCount != 0u &&
+        !ConditionWindowsMet(configuredEvaluator, windowsMet)) {
+        localBest = DeviceSample{};
     }
     candidateBestSamples[slot + 1u] = localBest;
 }
@@ -5729,8 +6027,7 @@ struct CudaSearchExecutor::Impl {
                 &simulationKernelMetrics;
         const std::uint32_t conditionInstructionCount =
                 configuration.condition
-                ? static_cast<std::uint32_t>(
-                          configuration.condition->instructions.size())
+                ? configuration.condition->plainInstructionCount
                 : 0u;
         const double lastImprovementTimeSeconds =
                 configuration.condition

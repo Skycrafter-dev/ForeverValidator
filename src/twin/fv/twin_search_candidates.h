@@ -97,15 +97,26 @@ struct ProgramClock {
 
 // FV's CUDA EvaluateCondition, verbatim: the condition program on the state
 // (body.current, body.temporary = the previous tick, vehicle, race) at a race time.
+// `previous`: the values its Previous instructions read (ReadSearchPreviousValues on the previous tick's state).
 bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
-                             const ProgramClock &clock, double raceTimeMs);
+                             const ProgramClock &clock, double raceTimeMs, const double *previous);
+// FV's ReadPreviousValues: the values the programs read as the previous tick's, from this tick's state.
+void ReadSearchPreviousValues(const CudaSearchEvaluatorConfiguration &evaluator,
+                              const CudaCandidatePhysicsState &state, double *values);
+// The conditions' windowed rules (FV's ConditionWindowsTick, ConditionWindowsMet).
+bool SearchConditionWindowsTick(const CudaSearchEvaluatorConfiguration &evaluator,
+                                const CudaSearchConditionInstruction *condition,
+                                const CudaCandidatePhysicsState &state, std::uint64_t iteration,
+                                const ProgramClock &clock, std::int64_t publicTime, std::uint32_t *met,
+                                const double *previous);
+bool SearchConditionWindowsMet(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t met);
 
 // FV's CUDA UpdateScriptedSample, verbatim: each objective's best so far.
 bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluator,
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, double currentTimeMs,
-                                cuda_search_detail::DeviceSample *sample);
+                                cuda_search_detail::DeviceSample *sample, const double *previous);
 
 // The race counters before a tick (CheckpointProgressBefore).
 struct CheckpointCounters {

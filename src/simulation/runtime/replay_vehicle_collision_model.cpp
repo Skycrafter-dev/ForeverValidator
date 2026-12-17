@@ -73,6 +73,7 @@ bool ReplayVehicleCollisionModel::Build(
         const VehicleCollisionModelDefinition &definition) {
     tree.reset();
     shapes.fill(nullptr);
+    archiveShapes.clear();
     if (!definition.IsComplete()) {
         return false;
     }
@@ -109,9 +110,11 @@ bool ReplayVehicleCollisionModel::Build(
         }
         root->UpdateBoundingBox(0u);
         tree = std::move(root);
+        archiveShapes = std::move(builtShapes);
     } catch (const std::bad_alloc &) {
         tree.reset();
         shapes.fill(nullptr);
+        archiveShapes.clear();
         return false;
     }
     return true;

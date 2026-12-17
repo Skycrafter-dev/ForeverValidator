@@ -297,6 +297,9 @@ private:
 // from the stepped engine state each tick.
 struct EvaluationView {
     std::unique_ptr<CudaCandidatePhysicsState> state = std::make_unique<CudaCandidatePhysicsState>();
+    // the wheels' rest poses on the body (CudaSearchEvaluatorConfiguration's): the twin places them from its
+    // suspension
+    const float (*wheelRestPoses)[12] = nullptr;
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::uint32_t stuntsScore = 0u;
 };
@@ -348,6 +351,9 @@ public:
         view->state->vehicle.controls.lowSpeedGateA = state->controls.lowSpeedGateA;
         view->state->vehicle.controls.lowSpeedGateB = state->controls.lowSpeedGateB;
         view->state->vehicle.controls.steeringControl = state->controls.steering;
+        frame.rotation = state->frame.rotation;
+        view->state->vehicle.wheels.count = 4u;
+        for (std::size_t w = 0u; w < 4u; ++w) view->state->vehicle.wheels.values[w].currentPose = state->wheelShapes[w].pose;
         view->finish = state->finishTime;
         view->stuntsScore = state->stuntsScore.value_or(0u);
     }
@@ -439,6 +445,15 @@ public:
             wheel.contactPresent = s.contact[i] != 0u;
             wheel.slipping = s.slipping[i] != 0u;
             wheel.contactMaterial = static_cast<decltype(wheel.contactMaterial)>(s.surface[i]);
+            // the collision shape: at rest, lowered by the damper's absorb (FV's wheel update)
+            if (view->wheelRestPoses != nullptr) {
+                const float *rest = view->wheelRestPoses[i];
+                GmIso4 &pose = vehicle.wheels.values[i].currentPose;
+                pose.rotation.basisX = {rest[0], rest[1], rest[2]};
+                pose.rotation.basisY = {rest[3], rest[4], rest[5]};
+                pose.rotation.basisZ = {rest[6], rest[7], rest[8]};
+                pose.translation = {rest[9], rest[10] + -s.absorb[i], rest[11]};
+            }
         }
         vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
         vehicle.engine.gearIndex = s.gear;
@@ -732,6 +747,7 @@ public:
         }
         for (std::uint32_t t = 0; t < threads_; ++t) {
             auto worker = std::make_unique<Worker>(program_);
+            worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
@@ -1103,12 +1119,15 @@ private:
     }
 
     // The tick before the one judged, as the kernel keeps it: previousPosition, previousVelocity,
-    // checkpointBefore, and the body condition programs read as body.temporary.
+    // checkpointBefore, the body condition programs read as body.temporary, and the other values they read as the
+    // previous tick's (the kernel's previousValues).
     struct PreviousTick {
         float position[3] = {}, velocity[3] = {}, angular[3] = {}, quat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         twin_search::CheckpointCounters counters;
+        double values[CudaSearchMaximumPreviousValues] = {};
     };
-    static PreviousTick Previous(const CudaCandidatePhysicsState &state) {
+    static PreviousTick Previous(const CudaSearchEvaluatorConfiguration &evaluator,
+                                 const CudaCandidatePhysicsState &state) {
         const CHmsDyna::CHmsStateDyna &b = state.body.current;
         const ReplayRaceProgress &r = state.race.progress;
         PreviousTick p;
@@ -1117,6 +1136,7 @@ private:
         p.angular[0] = b.angularSpeed.x, p.angular[1] = b.angularSpeed.y, p.angular[2] = b.angularSpeed.z;
         p.quat[0] = b.rotationQuat.x, p.quat[1] = b.rotationQuat.y, p.quat[2] = b.rotationQuat.z, p.quat[3] = b.rotationQuat.w;
         p.counters = {r.currentLapCheckpointCount, r.totalCheckpointEventCount, r.completedLapCount, r.finishCount};
+        twin_search::ReadSearchPreviousValues(evaluator, state, p.values);
         return p;
     }
 
@@ -1124,8 +1144,9 @@ private:
     struct PrefixJudge {
         double score = 0.0, timeMs = 0.0, detail0 = 0.0, detail1 = 0.0;
         std::uint32_t evaluationTick = 0u, evaluationIndex = 0u;
-        std::uint8_t valid = 0u, preciseFinish = 0u, reported = 0u, pad = 0u;
+        std::uint8_t valid = 0u, preciseFinish = 0u, reported = 0u, targetDone = 0u;
         float previous[3] = {};
+        std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
         PreviousTick before;   // previous[] with the rest of the previous tick
         std::uint32_t objectiveCount = 0u;   // Scripted: each objective's best so far
         double objectiveScores[CudaSearchMaximumScriptedObjectives] = {};
@@ -1145,10 +1166,11 @@ private:
             const std::uint64_t prestartNs = static_cast<std::uint64_t>(e.config_.prestartDurationMs) * 1000000u;
             incumbentUpperNs_ =
                     incumbent.preciseFinish ? prestartNs + static_cast<std::uint64_t>(incumbent.score) : ~0ull;
+            windowsMet_ = e.config_.evaluator.conditionWindowsMetBefore;
         }
 
         // The state before the first tick this judge sees (the branch's, or a prefix's last).
-        void Start(const CudaCandidatePhysicsState &state) { before_ = Previous(state); }
+        void Start(const CudaCandidatePhysicsState &state) { before_ = Previous(e_.config_.evaluator, state); }
 
         // Tick index t (0 = the first tick after the branch) has been stepped; the view's state is the
         // judge's to complete (race constants, body.temporary).
@@ -1159,14 +1181,13 @@ private:
             progress.requiredCheckpointCount = e_.race_.requiredCheckpointCount;
             progress.requiredLapCount = e_.race_.requiredLapCount;
             state.race.replayPlayMode = e_.replayPlayMode_;
-            before_ = Previous(state);
+            before_ = Previous(e_.config_.evaluator, state);
             const CudaSearchExecutorConfiguration &c = e_.config_;
             const CudaSearchEvaluatorKind kind = c.evaluator.kind;
             const bool finishTime = kind == CudaSearchEvaluatorKind::FinishTime;
             const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
-            if (publicTime < c.evaluationStartTimeMs) return Verdict::Continue;
             const std::uint64_t iteration = baseline_ ? 0u : id_ + 1u;
-            if (c.condition) {
+            const auto setPrevious = [&] {
                 CHmsDyna::CHmsStateDyna &previous = state.body.temporary;
                 previous.position = {before.position[0], before.position[1], before.position[2]};
                 previous.linearSpeed = {before.velocity[0], before.velocity[1], before.velocity[2]};
@@ -1176,21 +1197,39 @@ private:
                 previous.rotationQuat.z = before.quat[2];
                 previous.rotationQuat.w = before.quat[3];
                 previous.rotation.Set(previous.rotationQuat);
+            };
+            // the conditions' windowed rules (the kernel's): on every tick,
+            // and once the target has its result only them, to their end
+            if (c.evaluator.conditionWindowCount != 0u) {
+                setPrevious();
+                if (!twin_search::SearchConditionWindowsTick(c.evaluator, c.condition->instructions.data(), state,
+                                                             iteration, e_.clock_, publicTime, &windowsMet_,
+                                                             before.values)) {
+                    return Invalidate();
+                }
+                if (targetDone_ || publicTime > c.evaluationEndTimeMs) {
+                    return publicTime >= c.evaluator.conditionWindowsEndMs || progress.raceCompleted ? Settle()
+                                                                                                    : Verdict::Continue;
+                }
+            }
+            if (publicTime < c.evaluationStartTimeMs) return Verdict::Continue;
+            if (c.condition) {
+                setPrevious();
                 if (!twin_search::EvaluateSearchCondition(c.condition->instructions.data(),
-                                                          static_cast<std::uint32_t>(c.condition->instructions.size()),
+                                                          c.condition->plainInstructionCount,
                                                           state, iteration, e_.clock_,
-                                                          static_cast<double>(publicTime))) {
+                                                          static_cast<double>(publicTime), before.values)) {
                     ++evaluationIndex_;
-                    return progress.raceCompleted ? Verdict::Done : Verdict::Continue;
+                    return progress.raceCompleted ? Settle() : Verdict::Continue;
                 }
             }
             if (kind == CudaSearchEvaluatorKind::Scripted) {
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
-                                                            static_cast<double>(publicTime), &best_)) {
+                                                            static_cast<double>(publicTime), &best_, before.values)) {
                     Identify(&best_, evaluationIndex_);
                 }
                 ++evaluationIndex_;
-                return progress.raceCompleted ? Verdict::Done : Verdict::Continue;
+                return progress.raceCompleted ? Settle() : Verdict::Continue;
             }
             if (kind == CudaSearchEvaluatorKind::Distance &&
                 twin_search::SearchDistanceTargetReached(c.evaluator, state, before.counters)) {
@@ -1200,7 +1239,7 @@ private:
                 sample.valid = true;
                 Identify(&sample, evaluationIndex_);
                 if (StrictlyBetter(sample, best_, e_.maximize_)) best_ = sample;
-                return Verdict::Done;
+                return TargetDone(publicTime);
             }
             if (kind == CudaSearchEvaluatorKind::CheckpointEvent) {
                 if (twin_search::SearchCheckpointEventAccepted(c.evaluator, state, before.counters)) {
@@ -1210,10 +1249,10 @@ private:
                     sample.valid = true;
                     Identify(&sample, evaluationIndex_);
                     best_ = sample;
-                    return Verdict::Done;
+                    return TargetDone(publicTime);
                 }
                 ++evaluationIndex_;
-                return progress.raceCompleted ? Verdict::Done : Verdict::Continue;
+                return progress.raceCompleted ? Settle() : Verdict::Continue;
             }
             if (finishTime && !reported_ && !progress.raceCompleted) {
                 // EvaluateState returns an invalid sample here: skip its
@@ -1251,10 +1290,10 @@ private:
                               kind == CudaSearchEvaluatorKind::CustomVolumeEntry ||
                               kind == CudaSearchEvaluatorKind::ConditionTimeEarliest ||
                               kind == CudaSearchEvaluatorKind::ConditionTimeLatest)) {
-                return Verdict::Done;
+                return TargetDone(publicTime);
             }
             if (finishTime) {
-                if (reported_) return Verdict::Done;
+                if (reported_) return TargetDone(publicTime);
                 if (incumbent_.preciseFinish && static_cast<double>(publicTime) >= incumbent_.timeMs) {
                     return Invalidate();
                 }
@@ -1262,7 +1301,13 @@ private:
             return Verdict::Continue;
         }
 
-        const DeviceSample &Best() const { return best_; }
+        // (a run that ended with the conditions' `once` rules unmet has none)
+        const DeviceSample &Best() const {
+            static const DeviceSample none{};
+            const auto &evaluator = e_.config_.evaluator;
+            return evaluator.conditionWindowCount != 0u && !twin_search::SearchConditionWindowsMet(evaluator, windowsMet_)
+                    ? none : best_;
+        }
         // Scripted on the device: the objectives (tw::gpu::kScriptedDoubles: scores, then metric values) out and back.
         void ExportObjectives(double *o) const {
             for (std::uint32_t i = 0u; i < CudaSearchMaximumScriptedObjectives; ++i) {
@@ -1296,6 +1341,8 @@ private:
             j->valid = best_.valid ? 1u : 0u;
             j->preciseFinish = best_.preciseFinish ? 1u : 0u;
             j->reported = reported_ ? 1u : 0u;
+            j->targetDone = targetDone_ ? 1u : 0u;
+            j->windowsMet = windowsMet_;
             for (int a = 0; a < 3; ++a) j->previous[a] = before_.position[a];
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 j->before = before_;
@@ -1309,6 +1356,8 @@ private:
         template <class J> void Import(const J &j) {
             reported_ = j.reported != 0u;
             evaluationIndex_ = j.evaluationIndex;
+            targetDone_ = j.targetDone != 0u;
+            windowsMet_ = j.windowsMet;
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 before_ = j.before;
             } else {
@@ -1350,6 +1399,23 @@ private:
             best_ = DeviceSample{};
             return Verdict::Invalid;
         }
+        // The run is over: its best stands if it met the conditions' windowed rules.
+        Verdict Settle() {
+            const auto &evaluator = e_.config_.evaluator;
+            if (evaluator.conditionWindowCount != 0u && !twin_search::SearchConditionWindowsMet(evaluator, windowsMet_)) {
+                best_ = DeviceSample{};
+            }
+            return Verdict::Done;
+        }
+        // The target has its result: with windowed rules still open, the run goes on to judge them.
+        Verdict TargetDone(std::int64_t publicTime) {
+            const auto &evaluator = e_.config_.evaluator;
+            if (evaluator.conditionWindowCount != 0u && publicTime < evaluator.conditionWindowsEndMs) {
+                targetDone_ = true;
+                return Verdict::Continue;
+            }
+            return Settle();
+        }
         const TwinSearchExecutorImpl &e_;
         std::uint64_t id_;
         std::uint32_t slot_;
@@ -1361,6 +1427,8 @@ private:
         bool reported_ = false;
         std::uint32_t evaluationIndex_ = 0u;
         PreviousTick before_;
+        std::uint32_t windowsMet_ = 0u;
+        bool targetDone_ = false;
     };
 
     // One slot of the batch path (phases in the header comment).
@@ -1714,6 +1782,7 @@ private:
         prefix_.reserve(n);
         TickJudge judge(*this, 0u, 0u, baseline, 0u, incumbent);
         EvaluationView view;
+        view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2107,6 +2176,7 @@ private:
         DeviceSample none{};
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
         EvaluationView view;
+        view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         tw::gpu::JudgeState initial;
         fresh.Start(*view.state);
@@ -2245,6 +2315,7 @@ private:
         jc.branchTimeMs = config_.branchTimeMs;
         jc.tickDurationMs = config_.tickDurationMs;
         jc.evaluationStartTimeMs = config_.evaluationStartTimeMs;
+        jc.evaluationEndTimeMs = config_.evaluationEndTimeMs;
         jc.prestartDurationMs = config_.prestartDurationMs;
         jc.maximize = maximize_ ? 1u : 0u;
         jc.incumbentPrecise = incumbent.preciseFinish ? 1u : 0u;
@@ -2254,7 +2325,8 @@ private:
                                                       : ~0ull;
         if (gpuTargets_) {
             jc.targets = 1u;
-            jc.conditionCount = config_.condition ? static_cast<std::uint32_t>(config_.condition->instructions.size()) : 0u;
+            // (the plain rules; the windowed rules' programs follow them)
+            jc.conditionCount = config_.condition ? config_.condition->plainInstructionCount : 0u;
             jc.requiredCheckpoints = race_.requiredCheckpointCount;
             jc.requiredLaps = race_.requiredLapCount;
             jc.playMode = replayPlayMode_;
@@ -2588,6 +2660,7 @@ private:
             j.evaluationTick = orig.best.evaluationTick;
             j.valid = 1u;
             j.preciseFinish = orig.best.preciseFinish ? 1u : 0u;
+            j.windowsMet = ~0u;   // (orig's best stands: it met the conditions' windowed rules)
             sw.judge->Import(j);
             r.best = sw.judge->Best();
         }
@@ -2670,6 +2743,8 @@ private:
             j.valid = p.valid;
             j.preciseFinish = p.preciseFinish;
             j.reported = p.reported;
+            j.targetDone = p.targetDone;
+            j.windowsMet = p.windowsMet;
             for (int a = 0; a < 3; ++a) j.previous[a] = p.previous[a];
         }
         const std::uint8_t stopStatus = prefixStopVerdict_ == TickJudge::Verdict::Unsupported ? 3u : 0u;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/ellipsoid_distance.h>
 
 #include "simulation/backends/cuda/cuda_candidate_events.cuh"
 #include "simulation/backends/cuda/cuda_custom_volume.cuh"
@@ -66,17 +67,36 @@ cuda_search_detail::DeviceSample EvaluateSearchState(const CudaSearchEvaluatorCo
 
 bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
-                             const ProgramClock &clock, double raceTimeMs) {
+                             const ProgramClock &clock, double raceTimeMs, const double *previous) {
     return extracted::EvaluateCondition(instructions, count, state, iteration, clock.lastImprovementSeconds,
-                                        clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs);
+                                        clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs, previous);
+}
+
+void ReadSearchPreviousValues(const CudaSearchEvaluatorConfiguration &evaluator,
+                              const CudaCandidatePhysicsState &state, double *values) {
+    extracted::ReadPreviousValues(evaluator, state, values);
+}
+
+bool SearchConditionWindowsTick(const CudaSearchEvaluatorConfiguration &evaluator,
+                                const CudaSearchConditionInstruction *condition,
+                                const CudaCandidatePhysicsState &state, std::uint64_t iteration,
+                                const ProgramClock &clock, std::int64_t publicTime, std::uint32_t *met,
+                                const double *previous) {
+    return extracted::ConditionWindowsTick(evaluator, condition, state, iteration, clock.lastImprovementSeconds,
+                                           clock.lastRestartSeconds, clock.currentSeconds, publicTime, met, previous);
+}
+
+bool SearchConditionWindowsMet(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t met) {
+    return extracted::ConditionWindowsMet(evaluator, met);
 }
 
 bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluator,
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, double currentTimeMs,
-                                cuda_search_detail::DeviceSample *sample) {
+                                cuda_search_detail::DeviceSample *sample, const double *previous) {
     return extracted::UpdateScriptedSample(evaluator, state, iteration, clock.lastImprovementSeconds,
-                                           clock.lastRestartSeconds, clock.currentSeconds, currentTimeMs, sample);
+                                           clock.lastRestartSeconds, clock.currentSeconds, currentTimeMs, sample,
+                                           previous);
 }
 
 bool SearchCheckpointEventAccepted(const CudaSearchEvaluatorConfiguration &evaluator,

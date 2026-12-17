@@ -94,6 +94,12 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     Round,
     Minimum,
     Maximum,
+    // (PhysicsSandboxCudaConditionOpcode::WheelShapeDistance)
+    WheelShapeDistance,
+    // (PhysicsSandboxCudaConditionOpcode::Previous) the search puts the
+    // value's place among CudaSearchEvaluatorConfiguration::previousValues
+    // in x
+    Previous,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {
@@ -154,7 +160,25 @@ enum class CudaSearchConditionValue : std::uint32_t {
     // 3 fading out).
     Burnout,
     BurnoutPhase,
+    WheelShape0,
+    WheelShape1,
+    WheelShape2,
+    WheelShape3,
 };
+
+// A condition rule over a stretch of the race (PhysicsSandboxCudaConditionWindow):
+// its program is the condition's instructions from `first`, `count` of them.
+struct CudaSearchConditionWindow {
+    std::uint32_t once = 0u;
+    std::uint32_t first = 0u;
+    std::uint32_t count = 0u;
+    std::int64_t fromMs = 0;
+    std::int64_t toMs = 0;
+};
+
+inline constexpr std::uint32_t CudaSearchMaximumConditionWindows = 16u;
+// (PhysicsSandboxCudaMaximumPreviousValues)
+inline constexpr std::uint32_t CudaSearchMaximumPreviousValues = 8u;
 
 struct CudaSearchConditionInstruction {
     CudaSearchConditionOpcode opcode = CudaSearchConditionOpcode::Constant;
@@ -205,6 +229,9 @@ struct CudaSearchEvaluatorConfiguration {
     double distanceTriggers[CudaSearchMaximumDistanceTriggers][9]{};
     double distanceTriangles[CudaSearchMaximumDistanceTriangles][9]{};
     double distanceShapes[CudaSearchMaximumDistanceShapes][10]{};
+    // each of those shapes' index in the vehicle's collision shapes
+    // (archive order): where a contact check placed it
+    std::uint32_t distanceShapeSources[CudaSearchMaximumDistanceShapes]{};
     // Distance around walls: the tables (device memory, set when uploaded;
     // null measures straight), each trigger's byte offset into them, and
     // the car's body sphere (car-local centre, radius) the tables were
@@ -213,10 +240,28 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint64_t aroundWallsOffsets[CudaSearchMaximumDistanceTriggers]{};
     double bodyCenter[3]{};
     double bodyRadius = 0.0;
+    // The wheels' rest poses on the body (basis X, Y, Z, translation), for
+    // the twin: it places a wheel's collision shape from its suspension
+    // (WheelShapeDistance).
+    float wheelShapeRestPoses[4][12]{};
+    // The conditions' windowed rules (always/once, ConditionWindowsTick), the
+    // `once` ones the base met before the first simulated tick, and the last
+    // window's end (the run is followed that far).
+    CudaSearchConditionWindow conditionWindows[CudaSearchMaximumConditionWindows]{};
+    std::uint32_t conditionWindowCount = 0u;
+    std::uint32_t conditionWindowsMetBefore = 0u;
+    std::int64_t conditionWindowsEndMs = 0;
+    // The values the programs read as the previous tick left them (the
+    // Previous instructions'): read before each tick's step
+    // (ReadPreviousValues).
+    std::uint32_t previousValueCount = 0u;
+    CudaSearchConditionValue previousValues[CudaSearchMaximumPreviousValues]{};
 };
 
 struct CudaSearchConditionConfiguration {
+    // the plain rules, then each windowed rule's program
     std::vector<CudaSearchConditionInstruction> instructions;
+    std::uint32_t plainInstructionCount = 0u;
     double lastImprovementTimeSeconds = 0.0;
     double lastRestartTimeSeconds = 0.0;
 };

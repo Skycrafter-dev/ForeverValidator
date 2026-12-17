@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/physics/geometry/gm_surface.h"
 #include "format/assets/replay_asset_repository.h"
 #include "format/pack/default_vehicle_pack_archive.h"
 #include "format/pack/installed/installed_pack_key_catalog.h"
@@ -1372,7 +1373,8 @@ PhysicsSandboxSceneView BuildSandboxScene(
                 ToPublicVector(triangle.a),
                 ToPublicVector(triangle.b),
                 ToPublicVector(triangle.c),
-                triangle.material});
+                triangle.material,
+                triangle.helper});
     }
 
     for (const ReplayCheckpointTriggerSurface &surface :
@@ -1395,6 +1397,7 @@ PhysicsSandboxSceneView BuildSandboxScene(
     std::vector<GmIso4> absolutePoses;
     absolutePoses.reserve(shapes.size());
     scene.carEllipsoids.reserve(shapes.size());
+    scene.engineRevsMaximum = definition.vehicle.tuning.gearedDrive.input.engineInputMaximum;
     for (const VehicleCollisionShapeEntry &entry : shapes) {
         GmIso4 absolutePose = entry.shape.localPose;
         if (entry.parentShapeIndex.has_value()) {
@@ -1417,6 +1420,16 @@ PhysicsSandboxSceneView BuildSandboxScene(
                 {std::fabs(halfExtents.x),
                  std::fabs(halfExtents.y),
                  std::fabs(halfExtents.z)}});
+    }
+    // the wheels' (FillWheelShapes' order)
+    const auto &wheels = definition.vehicle.wheels.wheels;
+    for (std::size_t wheel = 0u; wheel < scene.carWheelShapes.size() && wheel < wheels.size(); ++wheel) {
+        for (std::size_t index = 0u; index < shapes.size(); ++index) {
+            if (shapes[index].wheelRole.has_value() && *shapes[index].wheelRole == wheels[wheel].collisionRole) {
+                scene.carWheelShapes[wheel] = static_cast<std::int32_t>(index);
+                break;
+            }
+        }
     }
     return scene;
 }
@@ -1897,6 +1910,36 @@ struct PhysicsSandbox::Impl {
             view.acceptedCheckpointEvents.push_back({event.checkpointSlot, event.checkpointIndex,
                     event.lap, event.eventIndex, view.tick, view.timeMs, event.finish});
         }
+        view.body = {ToPublicVector(state->frame.rotation.basisX), ToPublicVector(state->frame.rotation.basisY),
+                     ToPublicVector(state->frame.rotation.basisZ), ToPublicVector(state->frame.position)};
+        for (std::size_t wheel = 0u; wheel < view.wheelShapes.size(); ++wheel) {
+            const auto &shape = state->wheelShapes[wheel];
+            view.wheelShapes[wheel] = {{ToPublicVector(shape.pose.rotation.basisX),
+                                        ToPublicVector(shape.pose.rotation.basisY),
+                                        ToPublicVector(shape.pose.rotation.basisZ),
+                                        ToPublicVector(shape.pose.translation)},
+                                       ToPublicVector(shape.radii)};
+        }
+        const std::size_t shapeCount = state->contactCheckShapeCount;
+        view.contactChecks.resize(state->contactCheckBodies.size());
+        for (std::size_t check = 0u; check < view.contactChecks.size(); ++check) {
+            PhysicsSandboxContactCheck &out = view.contactChecks[check];
+            const auto &placed = state->contactCheckBodies[check];
+            out.position = ToPublicVector(placed.position);
+            out.rotationX = placed.rotation.x;
+            out.rotationY = placed.rotation.y;
+            out.rotationZ = placed.rotation.z;
+            out.rotationW = placed.rotation.w;
+            out.shapes.reserve(shapeCount);
+            for (std::size_t shape = 0u; shape < shapeCount &&
+                 (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {
+                const GmIso4 &iso = state->contactCheckShapes[check * shapeCount + shape];
+                out.shapes.push_back({ToPublicVector(iso.rotation.basisX),
+                                      ToPublicVector(iso.rotation.basisY),
+                                      ToPublicVector(iso.rotation.basisZ),
+                                      ToPublicVector(iso.translation)});
+            }
+        }
         if (state->finishTime.has_value()) {
             const std::uint64_t prestartNs =
                     static_cast<std::uint64_t>(
@@ -2166,6 +2209,79 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
             source);
 }
 
+// The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
+// sphere's radius on all three) into the programs' instructions, and the
+// wheels' rest poses for the twin. Whether a program measures to one.
+bool FillWheelShapes(const ReplaySimulationDefinition &definition,
+                     simulation::CudaSearchEvaluatorConfiguration *evaluator,
+                     std::vector<simulation::CudaSearchConditionInstruction> *condition) {
+    const auto &wheels = definition.vehicle.wheels.wheels;
+    std::array<GmVec3, 4> radii{};
+    for (std::size_t wheel = 0u; wheel < radii.size() && wheel < wheels.size(); ++wheel) {
+        const GmIso4 &rest = wheels[wheel].restSurfacePose;
+        const GmVec3 *const parts[4] = {&rest.rotation.basisX, &rest.rotation.basisY, &rest.rotation.basisZ,
+                                        &rest.translation};
+        for (int part = 0; part < 4; ++part) {
+            evaluator->wheelShapeRestPoses[wheel][3 * part] = parts[part]->x;
+            evaluator->wheelShapeRestPoses[wheel][3 * part + 1] = parts[part]->y;
+            evaluator->wheelShapeRestPoses[wheel][3 * part + 2] = parts[part]->z;
+        }
+        for (const VehicleCollisionShapeEntry &entry : definition.vehicle.collisionModel.ShapesInArchiveOrder()) {
+            if (!entry.wheelRole.has_value() || *entry.wheelRole != wheels[wheel].collisionRole) continue;
+            const GmVec3 &half = entry.shape.localBounds.halfExtents;
+            if (entry.shape.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere)) {
+                radii[wheel] = {std::fabs(half.y), std::fabs(half.y), std::fabs(half.y)};
+            } else if (entry.shape.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) {
+                radii[wheel] = {std::fabs(half.x), std::fabs(half.y), std::fabs(half.z)};
+            }
+            break;
+        }
+    }
+    bool used = false;
+    const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
+        if (instruction.opcode != simulation::CudaSearchConditionOpcode::WheelShapeDistance) return;
+        used = true;
+        const std::uint32_t wheel = static_cast<std::uint32_t>(instruction.value) -
+                static_cast<std::uint32_t>(simulation::CudaSearchConditionValue::WheelShape0);
+        const GmVec3 shape = wheel < radii.size() ? radii[wheel] : GmVec3{};
+        instruction.x = shape.x;
+        instruction.y = shape.y;
+        instruction.z = shape.z;
+    };
+    if (condition != nullptr) {
+        for (auto &instruction : *condition) put(instruction);
+    }
+    for (auto &instruction : evaluator->scriptedInstructions) put(instruction);
+    return used;
+}
+
+// The values the programs read as the previous tick's (Previous
+// instructions): each different one gets a place among the evaluator's
+// previousValues, put in its instructions' x. False when there are more
+// than the GPU keeps.
+bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
+                        std::vector<simulation::CudaSearchConditionInstruction> *condition) {
+    bool fits = true;
+    const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
+        if (instruction.opcode != simulation::CudaSearchConditionOpcode::Previous) return;
+        std::uint32_t place = 0u;
+        while (place < evaluator->previousValueCount && evaluator->previousValues[place] != instruction.value) ++place;
+        if (place == evaluator->previousValueCount) {
+            if (place == simulation::CudaSearchMaximumPreviousValues) {
+                fits = false;
+                return;
+            }
+            evaluator->previousValues[evaluator->previousValueCount++] = instruction.value;
+        }
+        instruction.x = static_cast<double>(place);
+    };
+    if (condition != nullptr) {
+        for (auto &instruction : *condition) put(instruction);
+    }
+    for (auto &instruction : evaluator->scriptedInstructions) put(instruction);
+    return fits;
+}
+
 // The Distance evaluator's triggers, their triangles and the car shapes,
 // from the loaded map. False when the target is missing or too large for
 // the GPU.
@@ -2241,6 +2357,8 @@ bool FillDistanceGeometry(
             *error = "the car has too many collision shapes for the GPU";
             return false;
         }
+        configuration->distanceShapeSources[shapes] =
+                static_cast<std::uint32_t>(&ellipsoid - scene.carEllipsoids.data());
         double *shape = configuration->distanceShapes[shapes++];
         shape[0] = ellipsoid.position.x;
         shape[1] = ellipsoid.position.y;
@@ -2654,6 +2772,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         definition.Value().optimizedCpuStadiumSpecializationsEnabled =
                 route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
         session->ActivateStaticScene();
+        session->SetRecordContactChecks(impl_->options.recordContactChecks);
 
         std::vector<PhysicsSandboxInputEvent> inputs;
         if (impl_->options.timelineMode ==
@@ -3103,6 +3222,12 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
     }
 }
 
+void PhysicsSandbox::SetRecordContactChecks(bool record) noexcept {
+    if (!impl_) return;
+    impl_->options.recordContactChecks = record;
+    if (impl_->session) impl_->session->SetRecordContactChecks(record);
+}
+
 PhysicsSandboxResult<PhysicsSandboxStateView>
 PhysicsSandbox::SetSimulationHorizonMs(
         std::uint32_t simulationHorizonMs) noexcept {
@@ -3428,6 +3553,7 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
                     SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
                                  "prepared sandbox scene could not be cloned"));
         }
+        session->SetRecordContactChecks(source.impl_->options.recordContactChecks);
 
         auto impl = std::make_unique<PhysicsSandbox::Impl>(
                 source.impl_->validationState.provider,
@@ -3958,9 +4084,18 @@ PromotePhysicsSandboxCudaSearchSession(
                             "CUDA search times are invalid or unaligned"));
         }
 
+        // (the conditions' windowed rules: the runs followed to the last
+        // window's end, within the simulation)
+        std::int64_t simulatedEndMs = configuration.evaluationEndTimeMs;
+        if (configuration.condition) {
+            for (const PhysicsSandboxCudaConditionWindow &window : configuration.condition->windows) {
+                const std::int64_t end = (window.toMs + tickDurationMs - 1) / tickDurationMs * tickDurationMs;
+                simulatedEndMs = std::max(simulatedEndMs, std::min<std::int64_t>(
+                        end, static_cast<std::int64_t>(current.Value().durationMs) / tickDurationMs * tickDurationMs));
+            }
+        }
         const std::uint64_t endRaceTicks =
-                static_cast<std::uint64_t>(
-                        configuration.evaluationEndTimeMs) /
+                static_cast<std::uint64_t>(simulatedEndMs) /
                 tickDurationMs;
         if (endRaceTicks >
                     std::numeric_limits<std::size_t>::max() -
@@ -4298,8 +4433,14 @@ PromotePhysicsSandboxCudaSearchSession(
             }
         }
         if (configuration.condition) {
-            if (configuration.condition->instructions.empty() ||
-                configuration.condition->instructions.size() > 2048u) {
+            const PhysicsSandboxCudaConditionProgram &program = *configuration.condition;
+            bool windowsFit = program.windows.size() <= simulation::CudaSearchMaximumConditionWindows;
+            for (const PhysicsSandboxCudaConditionWindow &window : program.windows) {
+                windowsFit &= !window.instructions.empty() && window.instructions.size() <= 2048u &&
+                        window.fromMs <= window.toMs;
+            }
+            if ((program.instructions.empty() && program.windows.empty()) ||
+                program.instructions.size() > 2048u || !windowsFit) {
                 // (kept in a device allocation of its own length; ForeverTAS
                 // allows 2048: a shape's distance takes ~100 per corner)
                 return PhysicsSandboxResult<
@@ -4308,25 +4449,67 @@ PromotePhysicsSandboxCudaSearchSession(
                                 PhysicsSandboxErrorCode::InvalidRequest,
                                 "CUDA condition program must contain between 1 and 2048 instructions"));
             }
+            if (!program.windows.empty() && useVulkan) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "always and once condition rules are not available on Vulkan"));
+            }
             simulation::CudaSearchConditionConfiguration condition;
             condition.lastImprovementTimeSeconds =
-                    configuration.condition->lastImprovementTimeSeconds;
+                    program.lastImprovementTimeSeconds;
             condition.lastRestartTimeSeconds =
-                    configuration.condition->lastRestartTimeSeconds;
-            condition.instructions.reserve(
-                    configuration.condition->instructions.size());
-            for (const PhysicsSandboxCudaConditionInstruction &instruction :
-                 configuration.condition->instructions) {
-                condition.instructions.push_back({
-                        static_cast<simulation::CudaSearchConditionOpcode>(
-                                instruction.opcode),
-                        static_cast<simulation::CudaSearchConditionValue>(
-                                instruction.value),
-                        instruction.x,
-                        instruction.y,
-                        instruction.z});
+                    program.lastRestartTimeSeconds;
+            const auto append = [&condition](const std::vector<PhysicsSandboxCudaConditionInstruction> &instructions) {
+                for (const PhysicsSandboxCudaConditionInstruction &instruction : instructions) {
+                    condition.instructions.push_back({
+                            static_cast<simulation::CudaSearchConditionOpcode>(
+                                    instruction.opcode),
+                            static_cast<simulation::CudaSearchConditionValue>(
+                                    instruction.value),
+                            instruction.x,
+                            instruction.y,
+                            instruction.z});
+                }
+            };
+            append(program.instructions);
+            condition.plainInstructionCount = static_cast<std::uint32_t>(program.instructions.size());
+            // each windowed rule's program after the plain rules
+            internal.evaluator.conditionWindowCount = static_cast<std::uint32_t>(program.windows.size());
+            internal.evaluator.conditionWindowsMetBefore = program.windowsMetBefore;
+            // (windows end at the simulation's end, as the CPU follows them)
+            const std::int64_t simulatedLastMs = static_cast<std::int64_t>(internal.baselineTicks.size()) *
+                            static_cast<std::int64_t>(tickDurationMs) + internal.branchTimeMs;
+            for (std::size_t index = 0u; index < program.windows.size(); ++index) {
+                const PhysicsSandboxCudaConditionWindow &window = program.windows[index];
+                const std::int64_t toMs = std::min(window.toMs, simulatedLastMs);
+                internal.evaluator.conditionWindows[index] = {
+                        window.once ? 1u : 0u, static_cast<std::uint32_t>(condition.instructions.size()),
+                        static_cast<std::uint32_t>(window.instructions.size()), window.fromMs, toMs};
+                internal.evaluator.conditionWindowsEndMs =
+                        std::max(internal.evaluator.conditionWindowsEndMs, toMs);
+                append(window.instructions);
             }
             internal.condition = std::move(condition);
+        }
+        if (FillWheelShapes(source.definition, &internal.evaluator,
+                            internal.condition ? &internal.condition->instructions : nullptr) &&
+            useVulkan) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                "distances to the wheels' geometry are not available on Vulkan"));
+        }
+        if (!FillPreviousValues(&internal.evaluator,
+                                internal.condition ? &internal.condition->instructions : nullptr)) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                "a search on a graphics card reads at most " +
+                                        std::to_string(simulation::CudaSearchMaximumPreviousValues) +
+                                        " different car.prev values (besides its position, speed and angles)"));
+        }
+        if (internal.evaluator.previousValueCount != 0u && useVulkan) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                "car.prev values other than the position, speed and angles are not available on Vulkan"));
         }
 
         std::string diagnostic;

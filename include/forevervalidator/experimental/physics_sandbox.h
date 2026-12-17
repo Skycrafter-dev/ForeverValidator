@@ -68,6 +68,9 @@ struct PhysicsSandboxOptions {
     // Canonical mode: the race's validation seed (a replay records one; a
     // standalone challenge has 0). Unset keeps the scenario's own.
     std::optional<std::uint32_t> validationSeed;
+    // Each tick's state lists the car's pose at the tick's contact checks
+    // (PhysicsSandboxStateView::contactChecks; CPU backends).
+    bool recordContactChecks = false;
 };
 
 enum class PhysicsSandboxInputAction : std::uint8_t {
@@ -156,6 +159,9 @@ struct PhysicsSandboxCollisionTriangle {
     // The surface material (EPlugSurfaceMaterialId, 28 = NotCollidable);
     // kPhysicsSandboxUnknownMaterial where the surface names none.
     std::uint8_t material = 0xffu;
+    // Part of a block's helper: what the map editor shows of a block (a
+    // checkpoint's arrow and frame), never shown in a race.
+    bool helper = false;
 };
 
 inline constexpr std::uint8_t kPhysicsSandboxUnknownMaterial = 0xffu;
@@ -186,6 +192,15 @@ struct PhysicsSandboxTransform {
     Vector3 basisY{0.0f, 1.0f, 0.0f};
     Vector3 basisZ{0.0f, 0.0f, 1.0f};
     Vector3 translation{};
+};
+
+// A wheel's collision shape: its pose on the car's body (its suspension's),
+// an ellipsoid centred on the translation with its radii along the basis
+// vectors (a sphere's radius on all three); radii 0 for a wheel the car
+// doesn't have. experimental/ellipsoid_distance.h measures to it.
+struct PhysicsSandboxWheelShape {
+    PhysicsSandboxTransform onBody{};
+    Vector3 radii{};
 };
 
 enum class PhysicsSandboxScenePurpose : std::uint8_t {
@@ -352,8 +367,14 @@ struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxCollisionTriangle> collisionTriangles;
     // Car-local: the car's collision shapes at rest.
     std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
+    // Which of them is each wheel's (front left, front right, rear left,
+    // rear right; -1 none).
+    std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
     std::vector<PhysicsSandboxCheckpointTrigger> checkpointTriggers;
     PhysicsSandboxRaceRules raceRules;
+    // The car's engine at full revs: the most PhysicsSandboxCarState::rpm
+    // reaches (its tuning's engine input maximum).
+    float engineRevsMaximum = 0.0f;
 };
 
 struct PhysicsSandboxAcceptedCheckpointEvent {
@@ -364,6 +385,20 @@ struct PhysicsSandboxAcceptedCheckpointEvent {
     std::uint64_t tick = 0u;
     std::uint64_t timeMs = 0u;
     bool finish = false;
+};
+
+// Where one contact check looked for the car: its body (as
+// PhysicsSandboxCarState's pose) and each of its collision shapes
+// (PhysicsSandboxSceneView::carEllipsoids, in that order) in world space,
+// the wheels where their suspension and steering had them. A shape's
+// ellipsoid is centred on its transform's translation.
+struct PhysicsSandboxContactCheck {
+    Vector3 position{};
+    float rotationX = 0.0f;
+    float rotationY = 0.0f;
+    float rotationZ = 0.0f;
+    float rotationW = 1.0f;
+    std::vector<PhysicsSandboxTransform> shapes;
 };
 
 struct PhysicsSandboxStateView {
@@ -393,6 +428,16 @@ struct PhysicsSandboxStateView {
     // Accepted CPU checkpoint/finish events from the latest tick only. GPU
     // backends do not expose this journal; AdvanceTicks(n) exposes the last tick.
     std::vector<PhysicsSandboxAcceptedCheckpointEvent> acceptedCheckpointEvents;
+    // With PhysicsSandboxOptions::recordContactChecks, the latest tick's
+    // contact checks: at each (sub)step the physics moves the car ahead,
+    // then looks for its contacts (triggers included) there, then responds.
+    // The state's pose is the tick's end, where none was looked for.
+    std::vector<PhysicsSandboxContactCheck> contactChecks;
+    // At the tick's end: the car's body (its rotation as the physics holds
+    // it, its position) and the wheels' collision shapes on it (front left,
+    // front right, rear left, rear right). CPU backends.
+    PhysicsSandboxTransform body{};
+    std::array<PhysicsSandboxWheelShape, 4> wheelShapes{};
 };
 
 struct PhysicsSandboxCudaModifierWindow {
@@ -637,7 +682,20 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     Round,
     Minimum,
     Maximum,
+    // The point on top of the stack (a vector) replaced by its distance to
+    // the collision shape of the wheel the instruction's value names
+    // (WheelShape0..3), where the car is (experimental/ellipsoid_distance.h:
+    // below 0 inside it). No value without that wheel. The search puts the
+    // car's radii for it in x, y, z.
+    WheelShapeDistance,
+    // The value the instruction names (one number: a car, wheel or input
+    // value; the body's have their Previous* values) as the previous tick
+    // left it. On a GPU a search reads at most
+    // PhysicsSandboxCudaMaximumPreviousValues different ones.
+    Previous,
 };
+
+inline constexpr std::uint32_t PhysicsSandboxCudaMaximumPreviousValues = 8u;
 
 enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     Position,
@@ -697,6 +755,12 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     // 3 fading out).
     Burnout,
     BurnoutPhase,
+    // The wheels' collision shapes (front left, front right, rear left,
+    // rear right), for WheelShapeDistance only.
+    WheelShape0,
+    WheelShape1,
+    WheelShape2,
+    WheelShape3,
 };
 
 struct PhysicsSandboxCudaConditionInstruction {
@@ -709,10 +773,28 @@ struct PhysicsSandboxCudaConditionInstruction {
     double z = 0.0;
 };
 
+// A rule over a stretch of the race (ForeverTAS's `always 2-4.5:` and
+// `once 2-4.5:`), checked on every tick whose race time is in fromMs..toMs
+// (both included): `always` must hold on each of them, `once` on at least
+// one. A run that fails one has no score.
+struct PhysicsSandboxCudaConditionWindow {
+    bool once = false;
+    std::int64_t fromMs = 0;
+    std::int64_t toMs = 0;
+    std::vector<PhysicsSandboxCudaConditionInstruction> instructions;
+};
+
+inline constexpr std::size_t PhysicsSandboxCudaMaximumConditionWindows = 16u;
+
 struct PhysicsSandboxCudaConditionProgram {
     std::vector<PhysicsSandboxCudaConditionInstruction> instructions;
     double lastImprovementTimeSeconds = 0.0;
     double lastRestartTimeSeconds = 0.0;
+    std::vector<PhysicsSandboxCudaConditionWindow> windows;
+    // The base run's ticks before the first one a search simulates: the
+    // `once` rules they met (bits by index). (An `always` rule they fail
+    // leaves nothing to search.)
+    std::uint32_t windowsMetBefore = 0u;
 };
 
 struct PhysicsSandboxCudaMutationSegment {
@@ -907,6 +989,9 @@ public:
             std::vector<PhysicsSandboxInputEvent> events) noexcept;
     PhysicsSandboxResult<PhysicsSandboxStateView> SetSimulationHorizonMs(
             std::uint32_t simulationHorizonMs) noexcept;
+    // PhysicsSandboxOptions::recordContactChecks, from the next tick on
+    // (copies made with Clone inherit it).
+    void SetRecordContactChecks(bool record) noexcept;
     PhysicsSandboxResult<PhysicsSandboxStateView> AdvanceTicks(
             std::uint32_t count) noexcept;
     PhysicsSandboxResult<PhysicsSandboxState> CaptureState() const noexcept;

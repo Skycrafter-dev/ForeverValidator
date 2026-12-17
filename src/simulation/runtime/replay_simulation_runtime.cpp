@@ -4,10 +4,13 @@
 #include "simulation/backends/cuda/cuda_backend.h"
 #include "simulation/backends/cuda/cuda_vehicle_cpu_reference.h"
 #include "simulation/runtime/replay_finish_time_estimator.h"
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <utility>
 
+#include "engine/physics/geometry/gm_surface.h"
+#include "engine/rendering/plug_tree.h"
 #include "engine/physics/dynamics/hms_item.h"
 #include "engine/physics/collision/gm_collision_buffer.h"
 #include "simulation/backends/simulation_backend.h"
@@ -317,7 +320,8 @@ ReplayStuntSimulationState BuildReplayStuntSimulationState(
     return state;
 }
 
-struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver {
+struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
+                                        CHmsDyna::ContactCheckObserver {
     struct Snapshot {
         RuntimeClone runtime;
         CTrackManiaRace::RuntimeClone race;
@@ -350,6 +354,42 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver {
     bool staticSceneReady = false;
     bool firstStep = true;
     bool stuntsEnabled = false;
+    bool recordContactChecks = false;
+    std::vector<GmIso4> contactCheckShapes;
+    std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
+
+    // A tick's contact checks, logged afresh while asked (let go once the
+    // step is done).
+    void BeginContactChecks() {
+        contactCheckShapes.clear();
+        contactCheckBodies.clear();
+        if (recordContactChecks) body.Dyna().SetContactCheckObserver(this);
+    }
+
+    // Each shape where the contact search finds it: its tree's location
+    // composed down from the car's corpus, as the search composes it.
+    void OnContactCheck() override {
+        const std::vector<CPlugTree *> &shapes = vehicle.CollisionModel().ShapesInArchiveOrder();
+        contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
+                                      body.Dyna().CurrentState().position});
+        const std::size_t first = contactCheckShapes.size();
+        GmIso4 identity;
+        identity.SetIdentity();
+        contactCheckShapes.resize(first + shapes.size(), identity);
+        const CPlugTree *root = body.Corpus().CollisionTree();
+        if (root == nullptr) return;
+        const auto visit = [&](const auto &self, const CPlugTree &tree, const GmIso4 &parent) -> void {
+            GmIso4 iso;
+            tree.ComposeCollisionIso(parent, iso);
+            for (std::size_t index = 0u; index < shapes.size(); ++index) {
+                if (shapes[index] == &tree) contactCheckShapes[first + index] = iso;
+            }
+            for (u32 child = 0u; child < tree.GetChildCount(); ++child) {
+                if (const CPlugTree *next = tree.GetChild(child)) self(self, *next, iso);
+            }
+        };
+        visit(visit, *root, *body.Corpus().LocationIso());
+    }
     Phase phase = Phase::Detached;
     forevervalidator::simulation::OptimizedCpuVehicleForceContext
             optimizedCpuVehicleForces;
@@ -536,7 +576,9 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         }
     }
 
+    state.BeginContactChecks();
     state.world.Step();
+    state.body.Dyna().SetContactCheckObserver(nullptr);
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
     if (state.stuntsEnabled) {
@@ -607,6 +649,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         }
     }
 
+    state.BeginContactChecks();
     if (state.optimizedCpuStaticTransforms != nullptr &&
         state.optimizedCpuStaticTransforms->IsCertifiedFor(
                 state.world.CollisionZone())) {
@@ -615,6 +658,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     } else {
         state.world.StepOptimizedCpu();
     }
+    state.body.Dyna().SetContactCheckObserver(nullptr);
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
     if (state.stuntsEnabled) {
@@ -705,6 +749,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
                         OptimizedCpuBinary32MathPath::X86Sse2,
                 enabledComputeForcesCallback);
     }
+    state.BeginContactChecks();
     if (state.optimizedCpuStaticTransforms != nullptr &&
         state.optimizedCpuStaticTransforms->IsCertifiedFor(
                 state.world.CollisionZone())) {
@@ -715,6 +760,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.world.StepOptimizedCpuNativeBinary32(
                 state.optimizedCpuVehicleForces);
     }
+    state.body.Dyna().SetContactCheckObserver(nullptr);
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
     if (state.stuntsEnabled) {
@@ -978,6 +1024,48 @@ bool ReplaySimulationRuntime::StepPhysicsKernelReferenceForTesting(
     state.world.StepOptimizedCpuNativeBinary32(
             state.optimizedCpuVehicleForces);
     return true;
+}
+
+void ReplaySimulationRuntime::SetRecordContactChecks(bool record) {
+    state_->recordContactChecks = record;
+    state_->contactCheckShapes.clear();
+    state_->contactCheckBodies.clear();
+}
+
+const std::vector<ReplaySimulationRuntime::ContactCheckBody> &
+ReplaySimulationRuntime::ContactCheckBodies() const {
+    return state_->contactCheckBodies;
+}
+
+const std::vector<GmIso4> &ReplaySimulationRuntime::ContactCheckShapes() const {
+    return state_->contactCheckShapes;
+}
+
+std::size_t ReplaySimulationRuntime::ContactCheckShapeCount() const {
+    return state_->vehicle.CollisionModel().ShapesInArchiveOrder().size();
+}
+
+std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::CurrentWheelShapes() const {
+    std::array<WheelShape, 4> result{};
+    CSceneVehicleCar &car = state_->vehicle.Car();
+    const std::size_t wheelCount = std::min<std::size_t>(car.WheelGetCount(), 4u);
+    for (std::size_t index = 0u; index < wheelCount; ++index) {
+        const CSceneVehicleCar::SSimulationWheel &wheel = car.WheelAt(static_cast<u32>(index));
+        const CPlugTree *tree = wheel.surfaceHandler.Tree();
+        const CPlugSurface *surface = tree != nullptr ? tree->Surface() : nullptr;
+        const GmSurf *geometry = surface != nullptr ? surface->Geometry() : nullptr;
+        if (const auto *sphere = dynamic_cast<const GmSurfSphere *>(geometry)) {
+            const float radius = std::fabs(sphere->radius);
+            result[index].radii = GmVec3{radius, radius, radius};
+        } else if (const auto *ellipsoid = dynamic_cast<const GmSurfEllipsoid *>(geometry)) {
+            result[index].radii = GmVec3{std::fabs(ellipsoid->radii.x), std::fabs(ellipsoid->radii.y),
+                                         std::fabs(ellipsoid->radii.z)};
+        } else {
+            continue;
+        }
+        result[index].pose = wheel.surfaceHandler.CurrentPose();
+    }
+    return result;
 }
 
 ReplayDynaFrameState ReplaySimulationRuntime::CurrentFrame() const {

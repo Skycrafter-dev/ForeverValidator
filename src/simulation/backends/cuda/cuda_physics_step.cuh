@@ -16,6 +16,13 @@ enum class Status : std::uint32_t {
     CollisionFailureBase = 200u,
 };
 
+// Told at each contact check: each substep, once PreCollision has moved the
+// body to where its contacts are then looked for (the CPU's
+// CHmsDyna::ContactCheckObserver).
+struct NoContactCheckObserver {
+    __device__ void operator()(const CudaCandidatePhysicsState &) const {}
+};
+
 template <
         bool ReuseWheelPassInvariants = false,
         CudaHandlingSpecialization Handling =
@@ -43,13 +50,15 @@ template <
         bool WarpCoherentAcceleration = false,
         CudaHandlingSpecialization Handling =
                 CudaHandlingSpecialization::Generic,
-        typename Scratch = collision::CudaCollisionScratch>
+        typename Scratch = collision::CudaCollisionScratch,
+        typename ContactCheckObserver = NoContactCheckObserver>
 __device__ inline Status CollisionSubstep(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaCandidatePhysicsState &candidate,
         float dt,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const ContactCheckObserver &observer = {}) {
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
@@ -63,6 +72,7 @@ __device__ inline Status CollisionSubstep(
     }
     dynamics::PreCollision<CompactReplacements>(
             candidate.body, scratch, dt);
+    observer(candidate);
     collision::Status collisionStatus =
             collision::Detect<
                     TrackCollisionDiagnostics,
@@ -99,12 +109,14 @@ template <
         bool WriteOutputSnapshots = true,
         CudaHandlingSpecialization Handling =
                 CudaHandlingSpecialization::Generic,
-        typename Scratch = collision::CudaCollisionScratch>
+        typename Scratch = collision::CudaCollisionScratch,
+        typename ContactCheckObserver = NoContactCheckObserver>
 __device__ inline Status Step(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const ContactCheckObserver &observer = {}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -147,7 +159,7 @@ __device__ inline Status Step(
                                 WarpCoherentAcceleration,
                                 Handling>(
                                 scene, configuration, candidate,
-                                split, scratch);
+                                split, scratch, observer);
                 if (status != Status::Success) return status;
                 remaining -= split;
             }
@@ -162,7 +174,7 @@ __device__ inline Status Step(
                         WarpCoherentAcceleration,
                         Handling>(
                         scene, configuration, candidate,
-                        remaining, scratch);
+                        remaining, scratch, observer);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }

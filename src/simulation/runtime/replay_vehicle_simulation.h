@@ -22,6 +22,7 @@ enum class ReplayVehiclePreparationResult {
 
 class ReplayVehicleSimulation {
 public:
+    const ReplayVehicleCollisionModel &CollisionModel() const { return collisionModel_; }
     struct RuntimeClone {
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
