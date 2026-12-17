@@ -101,13 +101,10 @@ footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
 <body>
 <header>
   <nav aria-label="Main">
-    <a class="brand" href="#top">ForeverValidator</a>
-    <a href="#validate">Validate a replay</a>
-    <a href="#simulate">Simulate</a>
-    <a href="#speed">Speed</a>
-    <a href="#support">Supported content</a>
-    <a href="#build">Build</a>
-    <a href="#faq">FAQ</a>
+    <a class="brand" href="./">ForeverValidator</a>
+    <a href="replay-validation/">Validate replays</a>
+    <a href="cpp-api/">C++ API</a>
+    <a href="tmnf-replays/">Nations Forever</a>
     <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a>
   </nav>
 </header>
@@ -139,6 +136,7 @@ footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
   <p>The report has the environment, car, mode, where the replay came from, whether its inputs match its ghost, the expected and simulated results, the maximum deviation and the first divergence.</p>
   <h3>TAS replays</h3>
   <p>Replays made with scripted inputs (TAS) are detected from their input clock. They are still checked against their ghost, but reported as <code>scripted_replay</code> and never as valid for competition.</p>
+  <p>The <a href="replay-validation/">replay validation guide</a> explains every option and field of the report.</p>
 
   <h2 id="simulate">Simulate TrackMania Forever physics in C++</h2>
 <pre><code>#include &lt;forevervalidator/experimental/physics_sandbox.h&gt;
@@ -170,8 +168,8 @@ int main() {
     <li><code>ReadScene</code> gives you the map's collision triangles and the car's collision shapes; <code>ReadRenderScene</code> its meshes and materials.</li>
     <li><code>ClonePhysicsSandbox</code> and <code>AdvancePhysicsSandboxes</code> run many simulations side by side; <code>CreatePhysicsSandboxCudaSearchSession</code> runs whole batches of input variations on an NVIDIA GPU and returns the best.</li>
   </ul>
-  <p>Snapshots don't copy the map's static collision data, so saving and restoring is cheap. The validation library (<code>ValidateReplay</code>, <code>ValidateReplayBatch</code>) works the same way and returns a typed <code>Result</code> from every call.</p>
-  <p><a href="https://github.com/Skycrafter-dev/ForeverTAS">ForeverTAS</a>, a TAS tool for TrackMania Forever, runs its searches on ForeverValidator.</p>
+  <p>Snapshots don't copy the map's static collision data, so saving and restoring is cheap. The validation library (<code>ValidateReplay</code>, <code>ValidateReplayBatch</code>) works the same way and returns a typed <code>Result</code> from every call. The <a href="cpp-api/">C++ API page</a> lists every call.</p>
+  <p><a href="https://skycrafter-dev.github.io/ForeverTAS/">ForeverTAS</a>, a TAS tool for TrackMania Forever, runs its searches on ForeverValidator.</p>
 
   <h2 id="speed">Speed</h2>
   <figure>
@@ -202,7 +200,7 @@ int main() {
   </details>
   <details>
     <summary>Does it check TrackMania Nations Forever replays?</summary>
-    <p>Yes. Nations Forever replays are Stadium replays and validate the same way. The game files still have to come from a United install: Nations Forever only has Stadium.</p>
+    <p>Yes. Nations Forever replays are Stadium replays and validate the same way. The game files still have to come from a United install: Nations Forever only has Stadium. More on <a href="tmnf-replays/">Nations Forever replays</a>.</p>
   </details>
   <details>
     <summary>How exact is it?</summary>
@@ -218,7 +216,7 @@ int main() {
   </details>
 </main>
 <footer>
-  <div>ForeverValidator · MIT license · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Releases</a> · <a href="https://github.com/Skycrafter-dev/ForeverTAS">ForeverTAS</a>. Not affiliated with Nadeo or Ubisoft.</div>
+  <div>ForeverValidator · MIT license · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Releases</a> · <a href="https://skycrafter-dev.github.io/ForeverTAS/">ForeverTAS</a>. Not affiliated with Nadeo or Ubisoft.</div>
 </footer>
 </body>
 </html>

@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrackMania Forever physics in C++: PhysicsSandbox API | ForeverValidator</title>
+<meta name="description" content="Use ForeverValidator's C++17 API to load TrackMania United Forever maps and replays, step the car tick by tick, save and rewind states, and run GPU searches.">
+<link rel="canonical" href="https://skycrafter-dev.github.io/ForeverValidator/cpp-api/">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="ForeverValidator">
+<meta property="og:title" content="TrackMania Forever physics in C++: PhysicsSandbox API | ForeverValidator">
+<meta property="og:description" content="Use ForeverValidator's C++17 API to load TrackMania United Forever maps and replays, step the car tick by tick, save and rewind states, and run GPU searches.">
+<meta property="og:url" content="https://skycrafter-dev.github.io/ForeverValidator/cpp-api/">
+<meta property="og:image" content="https://skycrafter-dev.github.io/ForeverValidator/og.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": "TrackMania Forever physics in C++: PhysicsSandbox API | ForeverValidator",
+      "description": "Use ForeverValidator's C++17 API to load TrackMania United Forever maps and replays, step the car tick by tick, save and rewind states, and run GPU searches.",
+      "url": "https://skycrafter-dev.github.io/ForeverValidator/cpp-api/",
+      "image": "https://skycrafter-dev.github.io/ForeverValidator/og.jpg",
+      "inLanguage": "en",
+      "dateModified": "2026-12-17",
+      "author": {
+        "@type": "Person",
+        "name": "Skycrafter",
+        "url": "https://github.com/Skycrafter-dev"
+      },
+      "about": {
+        "@type": "SoftwareApplication",
+        "name": "ForeverValidator",
+        "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+      }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "ForeverValidator",
+          "item": "https://skycrafter-dev.github.io/ForeverValidator/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "C++ API",
+          "item": "https://skycrafter-dev.github.io/ForeverValidator/cpp-api/"
+        }
+      ]
+    }
+  ]
+}
+</script>
+<style>
+:root{--bg:#fff;--fg:#141a22;--mute:#5b6573;--line:#e3e7ee;--code:#f4f6f9;--accent:#3b6ff5}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6ebf2;--mute:#8b95a3;--line:#252c37;--code:#161b22;--accent:#5b8cff}}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav{max-width:960px;margin:auto;padding:.7rem 1.25rem;display:flex;gap:1.2rem;align-items:center;flex-wrap:wrap;font-size:.95rem}
+nav a{color:var(--fg);text-decoration:none}
+nav a:hover{color:var(--accent)}
+nav .brand{font-weight:700;margin-right:auto}
+main{max-width:960px;margin:auto;padding:0 1.25rem 3rem}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:2.5rem 0 .4rem;letter-spacing:-.02em}
+h1 span{display:block;font-size:.45em;font-weight:500;color:var(--mute);letter-spacing:0;margin-top:.5rem}
+h2{font-size:1.6rem;margin:3rem 0 .6rem;letter-spacing:-.01em}
+h3{font-size:1.15rem;margin:1.8rem 0 .4rem}
+.lead{font-size:1.15rem}
+main p,main ol,main ul{max-width:48rem}
+.buttons{display:flex;gap:.8rem;flex-wrap:wrap;margin:1.4rem 0 2rem}
+.btn{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+img{max-width:100%;height:auto;display:block}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:.9rem;margin-top:.4rem}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto;font-size:.88rem;line-height:1.5}
+code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:.92em}
+p code,li code,td code{background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.95rem;margin:1rem 0}
+th,td{border-bottom:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+ol,ul{padding-left:1.3rem}
+details{border-bottom:1px solid var(--line);padding:.7rem 0}
+summary{cursor:pointer;font-weight:600}
+details p{margin:.5rem 0 0}
+@media (max-width:700px){nav{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;gap:1rem}}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:.9rem}
+footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href=".././">ForeverValidator</a>
+    <a href="../replay-validation/">Validate replays</a>
+    <a href="../cpp-api/">C++ API</a>
+    <a href="../tmnf-replays/">Nations Forever</a>
+    <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a>
+  </nav>
+</header>
+<main>
+  <h1>C++ API <span>Load maps, step the physics, rewind and validate from your own code</span></h1>
+  <p class="lead">ForeverValidator is a C++17 library first. The command-line validator is a small program on top of it; your own tools can load TrackMania United Forever maps and replays, drive the car tick by tick, rewind, and validate replays in-process.</p>
+
+  <h2>Libraries</h2>
+<pre><code>libforevervalidator_core.a    validation and simulation
+libforevervalidator_json.a    JSON reports
+libforevervalidator_native.a  files and pack directories</code></pre>
+  <p>Every call returns a typed <code>Result&lt;T&gt;</code> that holds either the value or the error. Assets come from a game install (<code>OpenInstalledPackDirectory</code>) or from memory (<code>AssetProvider</code>, <code>CreateAssetSource</code>).</p>
+
+  <h2>Step the physics: PhysicsSandbox</h2>
+<pre><code>#include &lt;forevervalidator/experimental/physics_sandbox.h&gt;
+#include &lt;forevervalidator/native.h&gt;
+
+using namespace forevervalidator;
+using namespace forevervalidator::experimental;
+
+int main() {
+    auto packs = OpenInstalledPackDirectory("/path/to/TmUnitedForever/Packs");
+    auto sandbox = CreatePhysicsSandbox(std::move(packs).Value(), {});
+    auto replay = ReadNativeReplayFile("run.Replay.Gbx", {"run.Replay.Gbx"});
+
+    auto &amp;sim = sandbox.Value();
+    auto state = sim.LoadReplay(
+            {replay.Value().data(), replay.Value().size()}, {"run.Replay.Gbx"});
+    auto start = sim.CaptureState();                // save the whole simulation
+
+    while (!state.Value().raceCompleted) {
+        state = sim.AdvanceTicks(1);                // one tick = 10 ms
+        const auto &amp;car = state.Value().car;        // position, rotation, speed, wheels...
+    }
+
+    state = sim.RestoreState(start.Value());        // rewind to the start
+}</code></pre>
+  <p>Error checks are left out above. A tick is 10&nbsp;ms of game time, and the state after each tick is the game's state bit for bit.</p>
+  <div class="wrap"><table>
+    <thead><tr><th>Call</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><code>LoadReplay</code></td><td>starts from a replay: its map, car and inputs</td></tr>
+      <tr><td><code>LoadScenario</code></td><td>starts from a bare <code>.Challenge.Gbx</code> map, with <code>PhysicsSandboxTimelineMode::Canonical</code> and a time horizon</td></tr>
+      <tr><td><code>AdvanceTicks</code></td><td>simulates a number of ticks and returns the car's state</td></tr>
+      <tr><td><code>CaptureState</code>, <code>RestoreState</code></td><td>save and rewind the whole simulation; snapshots don't copy the map's static collision data, so they are cheap</td></tr>
+      <tr><td><code>ReplaceInputs</code>, <code>ReplaceInputWindow</code></td><td>swap the whole input timeline, or only a time range</td></tr>
+      <tr><td><code>ReadScene</code></td><td>the map's collision triangles and the car's collision shapes</td></tr>
+      <tr><td><code>ReadRenderScene</code></td><td>the map's meshes and materials</td></tr>
+      <tr><td><code>ClonePhysicsSandbox</code>, <code>AdvancePhysicsSandboxes</code></td><td>run many simulations side by side</td></tr>
+      <tr><td><code>CreatePhysicsSandboxCudaSearchSession</code></td><td>runs whole batches of input variations on an NVIDIA GPU (Stadium) and returns the best</td></tr>
+    </tbody>
+  </table></div>
+  <p>The header is <code>&lt;forevervalidator/experimental/physics_sandbox.h&gt;</code>; this API can still change.</p>
+
+  <h2>Validate replays</h2>
+<pre><code>#include &lt;forevervalidator/native.h&gt;
+#include &lt;forevervalidator/validation.h&gt;
+
+using namespace forevervalidator;
+
+void validateOneReplay() {
+    auto source = OpenInstalledPackDirectory("/path/to/TmUnitedForever/Packs");
+    if (!source) {
+        return; // Inspect source.Error().
+    }
+
+    auto context = CreateValidationContext(std::move(source).Value());
+    auto replay = ReadNativeReplayFile("run.Replay.Gbx", {"run.Replay.Gbx"});
+    if (!context || !replay) {
+        return;
+    }
+
+    auto report = ValidateReplay(
+        context.Value(),
+        {replay.Value().data(), replay.Value().size()},
+        {"run.Replay.Gbx"});
+}</code></pre>
+  <p>A context caches pack and car data, so reuse it across replays from any environment. <code>ValidationOptions::backend</code> picks the backend per call; <code>ValidateReplayBatch</code> runs an ordered list of replays and keeps a report or error for each one.</p>
+
+  <h2>Backends</h2>
+  <div class="wrap"><table>
+    <thead><tr><th>Backend</th><th>Runs on</th><th>Content</th></tr></thead>
+    <tbody>
+      <tr><td><code>reference</code></td><td>CPU</td><td>everything</td></tr>
+      <tr><td><code>optimized-cpu</code>, <code>speculative-ticking</code>, <code>batched</code></td><td>CPU</td><td>everything</td></tr>
+      <tr><td>CUDA</td><td>NVIDIA, compute capability 5.0+ (7.5 for the fast search kernel)</td><td>Stadium, StadiumCar, all four modes</td></tr>
+      <tr><td>HIP</td><td>AMD (ROCm/HIP)</td><td>Stadium, StadiumCar, all four modes</td></tr>
+      <tr><td>Vulkan</td><td>any Vulkan GPU</td><td>Stadium, StadiumCar, all four modes</td></tr>
+    </tbody>
+  </table></div>
+  <p>All exact backends give identical results. Never build with <code>-ffast-math</code> or FMA contraction: exact results depend on exact float arithmetic.</p>
+
+  <h2>Build</h2>
+<pre><code># Linux: GNU Make, a C++17 compiler, zlib and OpenSSL libcrypto
+make -j"$(nproc)"
+
+# GPU backends with CMake
+cmake -S . -B build/gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFOREVERVALIDATOR_ENABLE_CUDA=ON
+cmake --build build/gpu</code></pre>
+  <p>Windows builds with <code>.\build-windows.bat</code> in PowerShell, with no compiler or admin rights needed. The <a href="https://github.com/Skycrafter-dev/ForeverValidator#building">README</a> has every option, cross-building and Docker.</p>
+  <p><a href="https://skycrafter-dev.github.io/ForeverTAS/">ForeverTAS</a>, a TAS tool for TrackMania Forever, is built on this API.</p>
+
+</main>
+<footer>
+  <div>ForeverValidator · MIT license · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Releases</a> · <a href="https://skycrafter-dev.github.io/ForeverTAS/">ForeverTAS</a>. Not affiliated with Nadeo or Ubisoft.</div>
+</footer>
+</body>
+</html>

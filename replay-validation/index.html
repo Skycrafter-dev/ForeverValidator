@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Validate TrackMania Forever replays (TMUF and TMNF) | ForeverValidator</title>
+<meta name="description" content="Check that a TrackMania United or Nations Forever .Replay.Gbx is real: ForeverValidator replays its inputs on the game's exact physics and reports the finish time and any divergence as JSON.">
+<link rel="canonical" href="https://skycrafter-dev.github.io/ForeverValidator/replay-validation/">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="ForeverValidator">
+<meta property="og:title" content="Validate TrackMania Forever replays (TMUF and TMNF) | ForeverValidator">
+<meta property="og:description" content="Check that a TrackMania United or Nations Forever .Replay.Gbx is real: ForeverValidator replays its inputs on the game's exact physics and reports the finish time and any divergence as JSON.">
+<meta property="og:url" content="https://skycrafter-dev.github.io/ForeverValidator/replay-validation/">
+<meta property="og:image" content="https://skycrafter-dev.github.io/ForeverValidator/og.jpg">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": "Validate TrackMania Forever replays (TMUF and TMNF) | ForeverValidator",
+      "description": "Check that a TrackMania United or Nations Forever .Replay.Gbx is real: ForeverValidator replays its inputs on the game's exact physics and reports the finish time and any divergence as JSON.",
+      "url": "https://skycrafter-dev.github.io/ForeverValidator/replay-validation/",
+      "image": "https://skycrafter-dev.github.io/ForeverValidator/og.jpg",
+      "inLanguage": "en",
+      "dateModified": "2026-12-17",
+      "author": {
+        "@type": "Person",
+        "name": "Skycrafter",
+        "url": "https://github.com/Skycrafter-dev"
+      },
+      "about": {
+        "@type": "SoftwareApplication",
+        "name": "ForeverValidator",
+        "url": "https://skycrafter-dev.github.io/ForeverValidator/"
+      }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "ForeverValidator",
+          "item": "https://skycrafter-dev.github.io/ForeverValidator/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Validate replays",
+          "item": "https://skycrafter-dev.github.io/ForeverValidator/replay-validation/"
+        }
+      ]
+    }
+  ]
+}
+</script>
+<style>
+:root{--bg:#fff;--fg:#141a22;--mute:#5b6573;--line:#e3e7ee;--code:#f4f6f9;--accent:#3b6ff5}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6ebf2;--mute:#8b95a3;--line:#252c37;--code:#161b22;--accent:#5b8cff}}
+*{box-sizing:border-box}
+html{scroll-padding-top:4rem}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav{max-width:960px;margin:auto;padding:.7rem 1.25rem;display:flex;gap:1.2rem;align-items:center;flex-wrap:wrap;font-size:.95rem}
+nav a{color:var(--fg);text-decoration:none}
+nav a:hover{color:var(--accent)}
+nav .brand{font-weight:700;margin-right:auto}
+main{max-width:960px;margin:auto;padding:0 1.25rem 3rem}
+h1{font-size:clamp(2rem,5vw,3rem);line-height:1.1;margin:2.5rem 0 .4rem;letter-spacing:-.02em}
+h1 span{display:block;font-size:.45em;font-weight:500;color:var(--mute);letter-spacing:0;margin-top:.5rem}
+h2{font-size:1.6rem;margin:3rem 0 .6rem;letter-spacing:-.01em}
+h3{font-size:1.15rem;margin:1.8rem 0 .4rem}
+.lead{font-size:1.15rem}
+main p,main ol,main ul{max-width:48rem}
+.buttons{display:flex;gap:.8rem;flex-wrap:wrap;margin:1.4rem 0 2rem}
+.btn{display:inline-block;padding:.6rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid var(--line);color:var(--fg)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+img{max-width:100%;height:auto;display:block}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:.9rem;margin-top:.4rem}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:1rem;overflow-x:auto;font-size:.88rem;line-height:1.5}
+code{font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-size:.92em}
+p code,li code,td code{background:var(--code);padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:.95rem;margin:1rem 0}
+th,td{border-bottom:1px solid var(--line);padding:.45rem .6rem;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+ol,ul{padding-left:1.3rem}
+details{border-bottom:1px solid var(--line);padding:.7rem 0}
+summary{cursor:pointer;font-weight:600}
+details p{margin:.5rem 0 0}
+@media (max-width:700px){nav{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;gap:1rem}}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:.9rem}
+footer div{max-width:960px;margin:auto;padding:1.5rem 1.25rem}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href=".././">ForeverValidator</a>
+    <a href="../replay-validation/">Validate replays</a>
+    <a href="../cpp-api/">C++ API</a>
+    <a href="../tmnf-replays/">Nations Forever</a>
+    <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a>
+  </nav>
+</header>
+<main>
+  <h1>Validate TrackMania replays <span>Check TMUF and TMNF .Replay.Gbx files with the game's exact physics</span></h1>
+  <p class="lead">A TrackMania replay stores two things: the inputs the player pressed and a ghost, the car's recorded positions along the run. ForeverValidator drives the car with those inputs on the game's exact physics, then checks that the simulated car follows the ghost and finishes with the recorded time.</p>
+  <p>A valid replay reproduces its ghost and finish time to the last bit. If its inputs don't, the report says so and shows where the run first diverged.</p>
+
+  <h2>What you need</h2>
+  <ul>
+    <li><code>forevervalidator</code> for Linux or Windows from the <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases/latest">latest release</a>, or <a href="https://github.com/Skycrafter-dev/ForeverValidator#building">built from source</a>.</li>
+    <li>The <code>Packs</code> folder of a complete TrackMania United Forever install: <code>packlist.dat</code> plus the Alpine, Speed, Rally, Island, Coast, Bay, Stadium, Game and Resource packs. No game files come with ForeverValidator.</li>
+  </ul>
+
+  <h2>Check one replay</h2>
+<pre><code>forevervalidator --pak-dir "/path/to/TmUnitedForever/Packs" run.Replay.Gbx</code></pre>
+  <p>On Windows the path usually looks like <code>"C:\Program Files (x86)\TmUnitedForever\Packs"</code>. The JSON report goes to standard output; <code>--out report.json</code> writes it to a file instead.</p>
+
+  <h2>Check a whole folder</h2>
+<pre><code>forevervalidator --pak-dir "/path/to/Packs" --out-dir results/ replays/</code></pre>
+  <p>Every replay in <code>replays/</code> gets its own JSON file in <code>results/</code>. You can pass several folders and files at once.</p>
+
+  <h2>Exit status</h2>
+  <div class="wrap"><table>
+    <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>0</code></td><td>the replay is valid</td></tr>
+      <tr><td><code>1</code></td><td>the replay is invalid</td></tr>
+      <tr><td>another code</td><td>the replay couldn't be decoded, the game files couldn't be loaded or the simulation couldn't run</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>Reading the report</h2>
+  <p>A shortened report for a valid Stadium replay:</p>
+<pre><code>{
+  "schema": "forevervalidator-result-v1",
+  "replay": "run.Replay.Gbx",
+  "valid": true,
+  "status": "valid",
+  "max_deviation": 0,
+  "first_divergence": null,
+  "replay_file_metadata": {
+    "map_environment": "Stadium",
+    "vehicle_model": "StadiumCar",
+    "play_mode": "Race",
+    "replay_provenance": "Unmarked",
+    "expected_race_time_ms": 5620
+  },
+  "simulation_outcome": {
+    "race_completed": true,
+    "race_time_ms": 5620,
+    "respawn_count": 0
+  }
+}</code></pre>
+  <div class="wrap"><table>
+    <thead><tr><th>Field</th><th>What it says</th></tr></thead>
+    <tbody>
+      <tr><td><code>valid</code>, <code>status</code></td><td>the verdict</td></tr>
+      <tr><td><code>expected_race_time_ms</code></td><td>the finish time stored in the replay</td></tr>
+      <tr><td><code>simulation_outcome.race_time_ms</code></td><td>the finish time the inputs actually give</td></tr>
+      <tr><td><code>max_deviation</code></td><td>how far the simulated car got from the ghost</td></tr>
+      <tr><td><code>first_divergence</code></td><td>where the simulation first left the ghost, if it did</td></tr>
+      <tr><td><code>map_environment</code>, <code>vehicle_model</code>, <code>play_mode</code></td><td>what was driven, read from the replay</td></tr>
+      <tr><td><code>replay_provenance</code></td><td>where the replay came from</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>TAS and scripted replays</h2>
+  <p>Replays made with scripted inputs (TAS) are detected from their input clock. They are still checked against their ghost, but reported as <code>scripted_replay</code> and never as valid for competition. The command line also prints the classification to standard error.</p>
+
+  <h2>More options</h2>
+  <p>The current source adds these options. They come with the next release; the v2.1.0 download has <code>--out</code> and <code>--out-dir</code> only.</p>
+  <div class="wrap"><table>
+    <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><code>--backend NAME</code></td><td><code>reference</code> (default for one replay), <code>optimized-cpu</code>, <code>speculative-ticking</code>, <code>batched</code> (default for several), <code>cuda</code></td></tr>
+      <tr><td><code>--batch-size N</code></td><td>replays loaded and submitted together (default 10)</td></tr>
+      <tr><td><code>--requested-samples N</code></td><td>compare only N evenly spread ghost samples; the whole run is still simulated</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2>With Docker</h2>
+<pre><code>docker build -t forevervalidator .
+
+docker run --rm \
+  -v "/path/to/TmUnitedForever/Packs:/packs:ro" \
+  -v "/path/to/replays:/replays:ro" \
+  -v "/path/to/results:/results" \
+  forevervalidator --pak-dir /packs --out-dir /results /replays</code></pre>
+  <p>The container runs as a non-root user: make <code>/results</code> writable for it, or add <code>--user "$(id -u):$(id -g)"</code>.</p>
+
+  <h2>From your own program</h2>
+  <p>The same check is a library call; see the <a href="../cpp-api/">C++ API</a>. Nations Forever replays work the same way, see <a href="../tmnf-replays/">Nations Forever replays</a>.</p>
+
+</main>
+<footer>
+  <div>ForeverValidator · MIT license · <a href="https://github.com/Skycrafter-dev/ForeverValidator">GitHub</a> · <a href="https://github.com/Skycrafter-dev/ForeverValidator/releases">Releases</a> · <a href="https://skycrafter-dev.github.io/ForeverTAS/">ForeverTAS</a>. Not affiliated with Nadeo or Ubisoft.</div>
+</footer>
+</body>
+</html>
