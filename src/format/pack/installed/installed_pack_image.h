@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,12 @@ public:
     static InstalledPackImage Take(std::vector<std::byte> &&bytes) {
         return InstalledPackImage(std::make_shared<const Storage>(std::move(bytes)));
     }
+
+    // Intern only bytes which the caller has fetched and successfully opened
+    // using its own provider and catalog. Readers and their caches stay local.
+    static InstalledPackImage ShareVerified(InstalledPackImage input,
+                                            std::string_view packName,
+                                            const std::vector<std::byte> &catalog);
 
     // Compatibility for callers which retain ownership of their input.
     static InstalledPackImage Copy(const void *source, std::size_t size) {

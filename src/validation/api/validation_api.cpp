@@ -953,6 +953,10 @@ Result<CachedInstalledPack *> PrepareInstalledPack(
             error.relatedAsset = identifier;
             return Result<CachedInstalledPack *>::Failure(std::move(error));
         }
+        // The provider read and its own catalog check must both succeed first.
+        // Share only the immutable payload, never the reader or parsed state.
+        cached->image = InstalledPackImage::ShareVerified(
+                std::move(cached->image), packName, context.packlistBytes);
         CachedInstalledPack *result = cached.get();
         context.installedPacks.push_back(std::move(cached));
         return Result<CachedInstalledPack *>::Success(result);

@@ -583,9 +583,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-camera-pack
              COMMAND forevervalidator-race-camera-pack-tests)
 
+    find_package(Threads REQUIRED)
+    add_executable(forevervalidator-pack-sharing-tests tests/installed_pack_sharing_tests.cpp)
+    target_include_directories(forevervalidator-pack-sharing-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-pack-sharing-tests PRIVATE forevervalidator_core Threads::Threads)
+    forevervalidator_configure_target(forevervalidator-pack-sharing-tests)
+    add_test(NAME forevervalidator-pack-sharing COMMAND forevervalidator-pack-sharing-tests)
+
+    add_executable(forevervalidator-pack-provider-isolation-tests tests/installed_pack_provider_isolation_tests.cpp)
+    target_link_libraries(forevervalidator-pack-provider-isolation-tests PRIVATE forevervalidator_native)
+    forevervalidator_configure_target(forevervalidator-pack-provider-isolation-tests)
+    add_test(NAME forevervalidator-pack-provider-isolation COMMAND forevervalidator-pack-provider-isolation-tests)
+    set_tests_properties(forevervalidator-pack-provider-isolation PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
-    find_package(Threads REQUIRED)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE
         forevervalidator_native
         forevervalidator_core
