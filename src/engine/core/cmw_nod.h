@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,10 @@ struct CMwNod {
     unsigned long MwAddRef(void);
     unsigned long MwForceRef(unsigned long forcedRefCount);
     unsigned long MwRelease(void);
+    // A nod shared by the whole process for its lifetime (the default surface
+    // materials every loaded map uses, from any thread): counting references
+    // on it never changes or frees it. Call once, before it is shared.
+    void MwMakeProcessLifetime(void);
     void DependantSendMwIsKilled(void);
     void MwAddDependant(CMwNod *dependant) const;
     void MwSubDependant(CMwNod *dependant) const;
@@ -32,7 +37,10 @@ struct CMwNod {
 private:
     friend struct CSystemFids;
 
-    u32 refCount = 0u;
+    // Atomic: a copied sandbox shares its source's map nods, and both run on
+    // their own threads.
+    std::atomic<u32> refCount{0u};
+    bool processLifetime = false;
     unsigned long fidsTravelInfo = 0ul;
     mutable std::vector<CMwNod *> dependants;
 };

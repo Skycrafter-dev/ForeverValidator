@@ -27,8 +27,10 @@ class DeterministicRandomSequence {
     std::uint32_t state = 1u;
 };
 
+// Per thread, like the rest of a simulation's ambient state: maps loading or
+// races running on other threads at the same time never draw from it.
 DeterministicRandomSequence &GameRandomSequence(void) {
-    static DeterministicRandomSequence sequence;
+    static thread_local DeterministicRandomSequence sequence;
     return sequence;
 }
 

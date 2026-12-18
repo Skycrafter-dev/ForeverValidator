@@ -9,22 +9,37 @@ void CMwNod::OnNodLoaded(void) {
 }
 
 unsigned long CMwNod::MwAddRef(void) {
-    refCount++;
-    return refCount;
+    if (processLifetime) {
+        return 1u;
+    }
+    return refCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
 }
 
 unsigned long CMwNod::MwForceRef(unsigned long forcedRefCount) {
-    const unsigned long previousRefCount = refCount;
-    refCount = forcedRefCount;
-    return previousRefCount;
+    if (processLifetime) {
+        return 1u;
+    }
+    return refCount.exchange(static_cast<u32>(forcedRefCount),
+                             std::memory_order_acq_rel);
+}
+
+void CMwNod::MwMakeProcessLifetime(void) {
+    processLifetime = true;
 }
 
 unsigned long CMwNod::MwRelease(void) {
-    if (refCount == 0u) {
-        return 0u;
+    if (processLifetime) {
+        return 1u;
     }
-
-    const unsigned long newRefCount = --refCount;
+    u32 count = refCount.load(std::memory_order_relaxed);
+    do {
+        if (count == 0u) {
+            return 0u;
+        }
+    } while (!refCount.compare_exchange_weak(count, count - 1u,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed));
+    const unsigned long newRefCount = count - 1u;
     if (newRefCount != 0u) {
         return newRefCount;
     }

@@ -4,7 +4,7 @@
 #include "engine/resources/system_pack_desc.h"
 #include "engine/resources/system_pack_manager.h"
 #include "engine/game/game_ctn_catalog.h"
-CGameApp *CGameApp::s_TheGame = nullptr;
+thread_local CGameApp *CGameApp::s_TheGame = nullptr;
 
 CGameProcess::CGameProcess(void) = default;
 CGameProcess::~CGameProcess(void) = default;

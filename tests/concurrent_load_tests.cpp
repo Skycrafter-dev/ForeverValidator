@@ -1,0 +1,185 @@
+// Concurrent first map loads (ForeverTAS loads maps on its search threads and in its race view at
+// the same time). Many threads create a sandbox, load a replay and run it at once, from a fresh
+// process (the shared default materials are first created during these loads); every run must
+// equal the same replay run alone afterwards, bit for bit. Also run under ThreadSanitizer, with
+// TSAN_OPTIONS=suppressions=tests/concurrent_load_tsan.supp (OpenSSL's own one-time init only).
+// Then copies of one loaded map (ClonePhysicsSandbox) run on other threads while the original runs.
+// FOREVERVALIDATOR_TEST_PACKS=<Packs folder> FOREVERVALIDATOR_TEST_REPLAYS=<a.Replay.Gbx>[:<b>...];
+// without them the test is skipped (77).
+#include <forevervalidator/experimental/physics_sandbox.h>
+#include <forevervalidator/native.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace forevervalidator;
+using namespace forevervalidator::experimental;
+
+constexpr std::uint32_t kTicks = 200u;     // 2 s of each race
+constexpr std::uint32_t kStep = 50u;       // a fingerprint every 0.5 s
+constexpr unsigned kThreads = 4u;
+constexpr unsigned kRounds = 1u;
+
+struct Run {
+    bool ok = false;
+    std::string problem;
+    std::vector<PhysicsSandboxTransform> bodies;
+    std::vector<std::uint32_t> checkpoints;
+};
+
+bool Same(const Run &a, const Run &b) {
+    if (a.ok != b.ok || a.bodies.size() != b.bodies.size() || a.checkpoints != b.checkpoints) return false;
+    for (std::size_t i = 0; i < a.bodies.size(); ++i)
+        if (std::memcmp(&a.bodies[i], &b.bodies[i], sizeof(PhysicsSandboxTransform)) != 0) return false;
+    return true;
+}
+
+Run RunReplay(const std::string &packs, const AssetBytes &replay) {
+    Run run;
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) { run.problem = "packs: " + source.Error().diagnostic; return run; }
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), {});
+    if (!created) { run.problem = "sandbox: " + created.Error().diagnostic; return run; }
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = "concurrent-load";
+    auto loaded = sandbox.LoadReplay({replay.data(), replay.size()}, identity);
+    if (!loaded) { run.problem = "replay: " + loaded.Error().diagnostic; return run; }
+    for (std::uint32_t t = 0; t < kTicks; t += kStep) {
+        auto state = sandbox.AdvanceTicks(kStep);
+        if (!state) { run.problem = "advance: " + state.Error().diagnostic; return run; }
+        run.bodies.push_back(state.Value().body);
+        run.checkpoints.push_back(state.Value().checkpointsCollected);
+        if (state.Value().raceCompleted) break;
+    }
+    run.ok = true;
+    return run;
+}
+
+void Advance(PhysicsSandbox &sandbox, Run &run) {
+    for (std::uint32_t t = 0; t < kTicks; t += kStep) {
+        auto state = sandbox.AdvanceTicks(kStep);
+        if (!state) { run.problem = "advance: " + state.Error().diagnostic; return; }
+        run.bodies.push_back(state.Value().body);
+        run.checkpoints.push_back(state.Value().checkpointsCollected);
+        if (state.Value().raceCompleted) break;
+    }
+    run.ok = true;
+}
+
+// ForeverTAS copies the map its race view loaded into a search (ClonePhysicsSandbox): the copies
+// share the source's map, and run on other threads while the source runs on its own.
+bool CopiesOnOtherThreads(const std::string &packs, const AssetBytes &replay) {
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) { std::cerr << "packs: " << source.Error().diagnostic << '\n'; return false; }
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) { std::cerr << "sandbox: " << created.Error().diagnostic << '\n'; return false; }
+    PhysicsSandbox original = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = "concurrent-copy";
+    if (!original.LoadReplay({replay.data(), replay.size()}, identity)) { std::cerr << "copy replay\n"; return false; }
+    auto start = original.CaptureState();
+    if (!start) { std::cerr << "capture\n"; return false; }
+    Run alone;
+    Advance(original, alone);
+    if (!alone.ok || !original.RestoreState(start.Value())) { std::cerr << "original: " << alone.problem << '\n'; return false; }
+    std::vector<Run> copies(kThreads);
+    std::vector<std::optional<PhysicsSandbox>> made(kThreads);
+    for (unsigned i = 0; i < kThreads; ++i) {
+        auto copy = ClonePhysicsSandbox(original);
+        if (!copy) { std::cerr << "clone: " << copy.Error().diagnostic << '\n'; return false; }
+        made[i].emplace(std::move(copy).Value());
+    }
+    Run again;
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i < kThreads; ++i)
+        threads.emplace_back([&, i] { Advance(*made[i], copies[i]); made[i].reset(); });
+    Advance(original, again);
+    for (std::thread &t : threads) t.join();
+    bool okay = Same(again, alone);
+    for (unsigned i = 0; i < kThreads; ++i)
+        if (!Same(copies[i], alone)) { std::cerr << "copy " << i << " differs from the original run alone\n"; okay = false; }
+    return okay;
+}
+
+std::vector<std::string> Split(const std::string &list) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= list.size()) {
+        const std::size_t end = list.find(':', start);
+        const std::string item = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!item.empty()) out.push_back(item);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return out;
+}
+
+}  // namespace
+
+int main() {
+    const char *packsEnv = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
+    const char *replaysEnv = std::getenv("FOREVERVALIDATOR_TEST_REPLAYS");
+    if (packsEnv == nullptr || replaysEnv == nullptr) {
+        std::cout << "skipped: FOREVERVALIDATOR_TEST_PACKS / FOREVERVALIDATOR_TEST_REPLAYS not set\n";
+        return 77;
+    }
+    const std::string packs = packsEnv;
+    std::vector<AssetBytes> replays;
+    for (const std::string &path : Split(replaysEnv)) {
+        auto bytes = ReadNativeReplayFile(path);
+        if (!bytes) { std::cerr << "cannot read " << path << '\n'; return 1; }
+        replays.push_back(std::move(bytes).Value());
+    }
+    if (replays.empty()) { std::cerr << "no replays\n"; return 1; }
+
+    std::vector<std::vector<Run>> rounds(kRounds, std::vector<Run>(kThreads));
+    for (unsigned round = 0; round < kRounds; ++round) {
+        std::mutex mutex;
+        std::condition_variable go;
+        unsigned waiting = 0u;
+        std::vector<std::thread> threads;
+        for (unsigned i = 0; i < kThreads; ++i) {
+            threads.emplace_back([&, i] {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (++waiting == kThreads) go.notify_all();
+                    else go.wait(lock, [&] { return waiting == kThreads; });
+                }
+                rounds[round][i] = RunReplay(packs, replays[i % replays.size()]);
+            });
+        }
+        for (std::thread &t : threads) t.join();
+    }
+
+    bool okay = true;
+    for (std::size_t r = 0; r < replays.size(); ++r) {
+        const Run alone = RunReplay(packs, replays[r]);
+        if (!alone.ok) { std::cerr << "replay " << r << " alone: " << alone.problem << '\n'; return 1; }
+        for (unsigned round = 0; round < kRounds; ++round)
+            for (unsigned i = r; i < kThreads; i += static_cast<unsigned>(replays.size())) {
+                const Run &run = rounds[round][i];
+                if (!Same(run, alone)) {
+                    std::cerr << "round " << round << " thread " << i << " (replay " << r << ") differs from the run alone"
+                              << (run.ok ? "" : ": " + run.problem) << '\n';
+                    okay = false;
+                }
+            }
+    }
+    if (!CopiesOnOtherThreads(packs, replays[0])) okay = false;
+    std::cout << (okay ? "PASS" : "FAIL") << ": " << kRounds << " rounds of " << kThreads << " concurrent loads of "
+              << replays.size() << " replays, each equal to its run alone\n";
+    return okay ? 0 : 1;
+}

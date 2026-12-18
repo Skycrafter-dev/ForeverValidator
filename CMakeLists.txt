@@ -575,6 +575,18 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-camera-pack
              COMMAND forevervalidator-race-camera-pack-tests)
 
+    add_executable(forevervalidator-concurrent-load-tests
+        tests/concurrent_load_tests.cpp)
+    find_package(Threads REQUIRED)
+    target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core
+        Threads::Threads)
+    forevervalidator_configure_target(forevervalidator-concurrent-load-tests)
+    add_test(NAME forevervalidator-concurrent-load
+             COMMAND forevervalidator-concurrent-load-tests)
+    set_tests_properties(forevervalidator-concurrent-load PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-finish-time-tests
         tests/replay_finish_time_estimator_tests.cpp)
     target_include_directories(forevervalidator-finish-time-tests PRIVATE

@@ -4,15 +4,23 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include <mutex>
 #include <new>
 
 namespace {
 
 constexpr unsigned long ReusableCapacityLimit = 0x100000ul;
 
-std::vector<std::unique_ptr<CClassicBufferMemory>> &BufferMemoryPool(void) {
-    static std::vector<std::unique_ptr<CClassicBufferMemory>> buffers;
-    return buffers;
+// Shared by every thread that reads archives; never destroyed, so buffers freed
+// by objects that outlive it at process exit still have somewhere to go.
+struct BufferPool {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<CClassicBufferMemory>> buffers;
+};
+
+BufferPool &BufferMemoryPool(void) {
+    static BufferPool *const pool = new BufferPool();
+    return *pool;
 }
 
 }  // namespace
@@ -22,8 +30,11 @@ CClassicBufferMemory::CClassicBufferMemory(void) = default;
 CClassicBufferMemory::~CClassicBufferMemory(void) = default;
 
 CClassicBufferMemory *sBufferMemoryGetNew(void) {
-    auto &pool = BufferMemoryPool();
+    BufferPool &shared = BufferMemoryPool();
+    std::unique_lock<std::mutex> lock(shared.mutex);
+    auto &pool = shared.buffers;
     if (pool.empty()) {
+        lock.unlock();
         try {
             return std::make_unique<CClassicBufferMemory>().release();
         } catch (const std::bad_alloc &) {
@@ -38,7 +49,9 @@ CClassicBufferMemory *sBufferMemoryGetNew(void) {
 }
 
 void sBufferMemoryDeleteAll(void) {
-    BufferMemoryPool().clear();
+    BufferPool &shared = BufferMemoryPool();
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    shared.buffers.clear();
 }
 
 void sBufferMemoryFree(CClassicBufferMemory *&memoryBuffer) {
@@ -49,7 +62,9 @@ void sBufferMemoryFree(CClassicBufferMemory *&memoryBuffer) {
     }
 
     owned->PrepareForPoolReuse();
-    BufferMemoryPool().push_back(std::move(owned));
+    BufferPool &shared = BufferMemoryPool();
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    shared.buffers.push_back(std::move(owned));
 }
 
 CClassicBufferMemory::CClassicBufferMemory(

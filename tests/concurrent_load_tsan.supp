@@ -1,0 +1,3 @@
+# OpenSSL initializes its digest providers once, thread-safely, inside libcrypto, which is not
+# built with ThreadSanitizer: TSan cannot see that synchronization (EVP_md5 from Md5String).
+called_from_lib:libcrypto.so

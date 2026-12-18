@@ -19,7 +19,7 @@ private:
 };
 
 struct CGameApp : CGameProcess {
-    static CGameApp *s_TheGame;
+    static thread_local CGameApp *s_TheGame;  // this thread's
 
     CGameApp(void);
     ~CGameApp(void) override;
