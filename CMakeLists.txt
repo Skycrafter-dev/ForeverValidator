@@ -603,6 +603,8 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core
         Threads::Threads)
     forevervalidator_configure_target(forevervalidator-concurrent-load-tests)
+    # (reads the game's random sequence after a load: an internal header)
+    target_include_directories(forevervalidator-concurrent-load-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME forevervalidator-concurrent-load
              COMMAND forevervalidator-concurrent-load-tests)
     set_tests_properties(forevervalidator-concurrent-load PROPERTIES SKIP_RETURN_CODE 77)

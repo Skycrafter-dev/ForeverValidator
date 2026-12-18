@@ -4,10 +4,13 @@
 // equal the same replay run alone afterwards, bit for bit. Also run under ThreadSanitizer, with
 // TSAN_OPTIONS=suppressions=tests/concurrent_load_tsan.supp (OpenSSL's own one-time init only).
 // Then copies of one loaded map (ClonePhysicsSandbox) run on other threads while the original runs.
+// And a map loaded again on a thread that loaded other maps before equals its first load.
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder> FOREVERVALIDATOR_TEST_REPLAYS=<a.Replay.Gbx>[:<b>...];
 // without them the test is skipped (77).
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
+
+#include "engine/game/game_random_sequence.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -114,6 +117,53 @@ bool CopiesOnOtherThreads(const std::string &packs, const AssetBytes &replay) {
     return okay;
 }
 
+// A thread that loaded other maps before (a search thread, the race view's) builds the same map as a fresh one:
+// block variants come from the game's random sequence, started where a validation starts it at every load.
+// The game's random sequence right after a load: where the map's block variants left it. Equal for equal
+// starts (the same blocks were drawn), so a load that started elsewhere shows here even if its car missed them.
+std::uint32_t SequenceAfterLoad(const std::string &packs, const AssetBytes &replay) {
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return 0u;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), {});
+    if (!created) return 0u;
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = "variants";
+    if (!sandbox.LoadReplay({replay.data(), replay.size()}, identity)) return 0u;
+    return tmnf::simulation::CaptureGameRandomState();
+}
+
+bool LoadsAfterOtherLoads(const std::string &packs, const std::vector<AssetBytes> &replays) {
+    const std::uint32_t drawnFirst = SequenceAfterLoad(packs, replays[0]);
+    const Run first = RunReplay(packs, replays[0]);
+    if (!first.ok) { std::cerr << "first load: " << first.problem << '\n'; return false; }
+    for (int i = 0; i < 3; ++i)
+        for (const AssetBytes &other : replays) RunReplay(packs, other);  // draws from the sequence on this thread
+    const Run again = RunReplay(packs, replays[0]);
+    Run elsewhere;
+    std::thread worker([&] {
+        for (const AssetBytes &other : replays) RunReplay(packs, other);
+        elsewhere = RunReplay(packs, replays[0]);
+    });
+    worker.join();
+    const std::uint32_t drawnAgain = SequenceAfterLoad(packs, replays[0]);
+    std::uint32_t drawnElsewhere = 0u;
+    std::thread other([&] {
+        for (const AssetBytes &map : replays) SequenceAfterLoad(packs, map);
+        drawnElsewhere = SequenceAfterLoad(packs, replays[0]);
+    });
+    other.join();
+    bool okay = true;
+    if (drawnFirst == 0u || drawnAgain != drawnFirst || drawnElsewhere != drawnFirst) {
+        std::cerr << "block variants depend on what the thread loaded before (sequence after the load: first "
+                  << drawnFirst << ", again " << drawnAgain << ", on another thread " << drawnElsewhere << ")\n";
+        okay = false;
+    }
+    if (!Same(again, first)) { std::cerr << "the same map loaded again on the same thread differs\n"; okay = false; }
+    if (!Same(elsewhere, first)) { std::cerr << "the same map loaded on a thread that loaded others differs\n"; okay = false; }
+    return okay;
+}
+
 std::vector<std::string> Split(const std::string &list) {
     std::vector<std::string> out;
     std::size_t start = 0;
@@ -179,6 +229,7 @@ int main() {
             }
     }
     if (!CopiesOnOtherThreads(packs, replays[0])) okay = false;
+    if (!LoadsAfterOtherLoads(packs, replays)) okay = false;
     std::cout << (okay ? "PASS" : "FAIL") << ": " << kRounds << " rounds of " << kThreads << " concurrent loads of "
               << replays.size() << " replays, each equal to its run alone\n";
     return okay ? 0 : 1;
