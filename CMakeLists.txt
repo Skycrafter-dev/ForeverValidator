@@ -564,6 +564,14 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-native-race-camera
              COMMAND forevervalidator-native-race-camera-tests)
 
+    add_executable(forevervalidator-pack-image-tests tests/installed_pack_image_tests.cpp)
+    target_include_directories(forevervalidator-pack-image-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-pack-image-tests PRIVATE forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-pack-image-tests)
+    add_test(NAME forevervalidator-pack-image COMMAND forevervalidator-pack-image-tests)
+    add_test(NAME forevervalidator-pack-image-installed COMMAND forevervalidator-pack-image-tests installed)
+    set_tests_properties(forevervalidator-pack-image-installed PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-race-camera-pack-tests
         tests/race_camera_pack_tests.cpp)
     target_include_directories(forevervalidator-race-camera-pack-tests PRIVATE

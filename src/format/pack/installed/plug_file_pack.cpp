@@ -286,7 +286,7 @@ int CPlugFilePackLoadHeadersReader::ReadString(std::string *out) {
 void CPlugFilePack::FreeLoadedPack() {
     folders.clear();
     files.clear();
-    bytes.Clear();
+    bytes = {};
     key = {};
     dataStart = 0u;
     packName_.clear();
@@ -387,6 +387,13 @@ int CPlugFilePack::LoadHeadersFromMemory() {
                    expectedDigest, computedDigest, sizeof(expectedDigest)) == 0;
 }
 
+static bool HasInstalledPackHeader(const void *data, std::size_t count) {
+    return data != nullptr && count >= 20u && count <= UINT32_MAX &&
+           std::memcmp(data, "NadeoPak", 8u) == 0 &&
+           TmnfFormat::ArchiveBinary::ReadU32LE(
+                   static_cast<const unsigned char *>(data) + 8u) == 3u;
+}
+
 int CPlugFilePack::OpenFromMemory(
         const void *pakBytes,
         size_t pakByteCount,
@@ -423,17 +430,30 @@ int CPlugFilePack::OpenFromMemory(
         size_t pakByteCount,
         const InstalledPackKeyCatalog &keyCatalog,
         const char *packName) {
+    if (!HasInstalledPackHeader(pakBytes, pakByteCount)) {
+        FreeLoadedPack();
+        return 0;
+    }
+    try {
+        return OpenFromImage(InstalledPackImage::Copy(pakBytes, pakByteCount), keyCatalog, packName);
+    } catch (const std::bad_alloc &) {
+        FreeLoadedPack();
+        return 0;
+    }
+}
+
+int CPlugFilePack::OpenFromImage(
+        InstalledPackImage image,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName) {
     FreeLoadedPack();
-    if (pakBytes == nullptr || pakByteCount < 20u ||
-        std::memcmp(pakBytes, "NadeoPak", 8u) != 0 ||
-        TmnfFormat::ArchiveBinary::ReadU32LE(
-                static_cast<const unsigned char *>(pakBytes) + 8u) != 3u) {
+    if (!HasInstalledPackHeader(image.Data(), image.Size())) {
         return 0;
     }
     const InstalledPackKeyEntry *entry = keyCatalog.Find(packName);
+    bytes = std::move(image);
     if (entry == nullptr ||
         !ComputeKey(entry->keyString.c_str(), key) ||
-        !bytes.Append(pakBytes, pakByteCount) ||
         !LoadHeadersFromMemory()) {
         FreeLoadedPack();
         return 0;

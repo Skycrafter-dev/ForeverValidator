@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "format/pack/installed/byte_buffer.h"
+#include "format/pack/installed/installed_pack_image.h"
 #include "engine/core/engine_types.h"
 
 class InstalledPackKeyCatalog;
@@ -47,7 +48,7 @@ struct CPlugFileFidContainer_SFileDesc {
 
 // Installed-pack reader with owned archive bytes and format-local path routing.
 struct CPlugFilePack {
-    ByteBuffer bytes;
+    InstalledPackImage bytes;
     SNat128 key;
     u32 dataStart = 0u;
     std::vector<CPlugFilePackFolderDesc> folders;
@@ -95,6 +96,9 @@ public:
             std::size_t pakByteCount,
             const InstalledPackKeyCatalog &keyCatalog,
             const char *packName);
+    int OpenFromImage(InstalledPackImage image,
+                      const InstalledPackKeyCatalog &keyCatalog,
+                      const char *packName);
     void FreeLoadedPack();
     int FolderPathRecursive(
             u32 folderIndex, char *out, std::size_t outSize) const;

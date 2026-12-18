@@ -83,7 +83,7 @@ struct LoadedDecorationSize {
 }  // namespace
 
 struct InstalledPackAssetRepository::Impl {
-    std::vector<std::byte> pakBytes;
+    InstalledPackImage image;
     std::vector<std::byte> packlistBytes;
     InstalledPackKeyCatalog keyCatalog;
     bool hasKeyCatalog = false;
@@ -153,6 +153,19 @@ std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
     }
 }
 
+std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
+        InstalledPackImage image,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName) {
+    try {
+        auto repository = std::make_unique<InstalledPackAssetRepository>();
+        if (!repository->Configure(std::move(image), keyCatalog, packName)) return {};
+        return repository;
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+}
+
 bool InstalledPackAssetRepository::Configure(
         const std::byte *pakBytes,
         std::size_t pakByteCount,
@@ -178,7 +191,7 @@ bool InstalledPackAssetRepository::Configure(
     }
     try {
         auto next = std::make_unique<Impl>();
-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
+        next->image = InstalledPackImage::Copy(pakBytes, pakByteCount);
         next->packlistBytes.assign(
                 packlistBytes, packlistBytes + packlistByteCount);
         next->packName = packName;
@@ -202,8 +215,23 @@ bool InstalledPackAssetRepository::Configure(
         return false;
     }
     try {
+        return Configure(InstalledPackImage::Copy(pakBytes, pakByteCount), keyCatalog, packName);
+    } catch (const std::bad_alloc &) {
+        Clear();
+        return false;
+    }
+}
+
+bool InstalledPackAssetRepository::Configure(
+        InstalledPackImage image, const InstalledPackKeyCatalog &keyCatalog, const char *packName) {
+    if (image.Size() == 0u || packName == nullptr || *packName == '\0' ||
+        keyCatalog.Find(packName) == nullptr) {
+        Clear();
+        return false;
+    }
+    try {
         auto next = std::make_unique<Impl>();
-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
+        next->image = std::move(image);
         next->keyCatalog = keyCatalog;
         next->hasKeyCatalog = true;
         next->packName = packName;
@@ -220,7 +248,7 @@ void InstalledPackAssetRepository::Clear() {
 }
 
 bool InstalledPackAssetRepository::IsConfigured() const {
-    return impl_ != nullptr && !impl_->pakBytes.empty() &&
+    return impl_ != nullptr && impl_->image.Size() != 0u &&
            (impl_->hasKeyCatalog || !impl_->packlistBytes.empty()) &&
            !impl_->packName.empty();
 }
@@ -232,19 +260,14 @@ bool InstalledPackAssetRepository::EnsurePack() {
     if (impl_->packReady) {
         return true;
     }
-    const int opened = impl_->hasKeyCatalog
-            ? impl_->pack.OpenFromMemory(
-                    impl_->pakBytes.data(),
-                    impl_->pakBytes.size(),
-                    impl_->keyCatalog,
-                    impl_->packName.c_str())
-            : impl_->pack.OpenFromMemory(
-                    impl_->pakBytes.data(),
-                    impl_->pakBytes.size(),
-                    impl_->packlistBytes.data(),
-                    impl_->packlistBytes.size(),
-                    impl_->packName.c_str());
-    if (!opened) {
+    InstalledPackKeyCatalog parsed;
+    if (!impl_->hasKeyCatalog && !parsed.LoadFromMemory(impl_->packlistBytes.data(),
+                                                        impl_->packlistBytes.size())) {
+        return false;
+    }
+    if (!impl_->pack.OpenFromImage(impl_->image,
+                                   impl_->hasKeyCatalog ? impl_->keyCatalog : parsed,
+                                   impl_->packName.c_str())) {
         return false;
     }
     impl_->packReady = true;

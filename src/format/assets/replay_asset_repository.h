@@ -9,6 +9,7 @@
 struct CGameCtnReplayMapInput;
 class ReplaySceneBlockPlacements;
 class InstalledPackKeyCatalog;
+class InstalledPackImage;
 
 // Runtime-facing access to the assets needed to construct one replay scene.
 // Installed-pack decoding stays behind this interface in src/format.
@@ -48,5 +49,10 @@ std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
 std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
         const std::byte *pakBytes,
         std::size_t pakByteCount,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName);
+
+std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
+        InstalledPackImage image,
         const InstalledPackKeyCatalog &keyCatalog,
         const char *packName);

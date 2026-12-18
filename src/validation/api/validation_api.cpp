@@ -47,7 +47,7 @@ namespace {
 
 struct CachedInstalledPack {
     std::string packName;
-    AssetBytes bytes;
+    InstalledPackImage image;
 };
 
 struct CachedPackAssets {
@@ -937,11 +937,10 @@ Result<CachedInstalledPack *> PrepareInstalledPack(
         }
         auto cached = std::make_unique<CachedInstalledPack>();
         cached->packName = packNameText;
-        cached->bytes = std::move(loaded).Value();
+        cached->image = InstalledPackImage::Take(std::move(loaded).Value());
         CPlugFilePack probe;
-        if (!probe.OpenFromMemory(
-                    cached->bytes.data(),
-                    cached->bytes.size(),
+        if (!probe.OpenFromImage(
+                    cached->image,
                     *keyResult.Value(),
                     cached->packName.c_str())) {
             ValidationError error = MakeError(
@@ -985,8 +984,7 @@ Result<CachedPackAssets *> PreparePackAssets(
         auto cached = std::make_unique<CachedPackAssets>();
         cached->packName = pack.packName;
         cached->repository = OpenReplayAssetRepository(
-                pack.bytes.data(),
-                pack.bytes.size(),
+                pack.image,
                 *context.packKeys,
                 pack.packName.c_str());
         if (!cached->repository) {
@@ -1031,9 +1029,8 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
     try {
         CachedInstalledPack &installed = *packResult.Value();
         CPlugFilePack pack;
-        if (!pack.OpenFromMemory(
-                    installed.bytes.data(),
-                    installed.bytes.size(),
+        if (!pack.OpenFromImage(
+                    installed.image,
                     *context.packKeys,
                     installed.packName.c_str())) {
             ValidationError error = MakeError(

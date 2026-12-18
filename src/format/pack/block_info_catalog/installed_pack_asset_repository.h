@@ -31,6 +31,9 @@ public:
                    std::size_t pakByteCount,
                    const InstalledPackKeyCatalog &keyCatalog,
                    const char *packName);
+    bool Configure(InstalledPackImage image,
+                   const InstalledPackKeyCatalog &keyCatalog,
+                   const char *packName);
     void Clear();
     bool IsConfigured() const;
 
