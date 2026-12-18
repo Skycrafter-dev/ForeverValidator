@@ -22,6 +22,7 @@
 #include "format/pack/replay_vehicle_source_bundle.h"
 #include "format/replay/replay_file.h"
 #include "format/static_solid/default_vehicle_solid_archive.h"
+#include "engine/game/game_random_sequence.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
@@ -2738,6 +2739,11 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
 
         auto session = std::make_unique<ReplaySimulationSession>(
                 impl_->options.backend);
+        // The game's random sequence picks block variants while the map is
+        // built: every load starts it where a validation starts it, so a map
+        // gets the same blocks on any thread (race view, search threads) and
+        // in any process, whatever was loaded there before.
+        tmnf::simulation::ResetGameRandomSequence();
         CGameCtnReplayChallengeMapPreload preload;
         const ReplayChallengePreloadResult preloadResult = preload.Preload(
                 replay.MapInput(),
