@@ -1664,7 +1664,9 @@ struct PhysicsSandbox::Impl {
     ReplayAssetRoute route{};
     ReplayIdentity identity{};
     std::uint64_t scenarioFingerprint = 0u;
-    PhysicsSandboxSceneView scene{};
+    // Published only after load. Clones can share its map-space description;
+    // ReadScene still returns an independently owned, mutable copy to callers.
+    std::shared_ptr<const PhysicsSandboxSceneView> scene;
     PhysicsSandboxRenderSceneHandle renderScene;
     std::size_t cursor = 0u;
     std::size_t prestartTicks = 0u;
@@ -2837,6 +2839,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                             PhysicsSandboxErrorCode::MapLoadingFailed,
                             "sandbox visual scene could not be built"));
         }
+        auto publishedScene = std::make_shared<const PhysicsSandboxSceneView>(std::move(scene));
         impl_->session = std::move(session);
         impl_->definition = std::move(definition).Value();
         impl_->inputMetadata = replay.InputTimeline().Metadata();
@@ -2871,7 +2874,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         impl_->route = route;
         impl_->identity = identity;
         impl_->scenarioFingerprint = Fingerprint(replayBytes);
-        impl_->scene = std::move(scene);
+        impl_->scene = std::move(publishedScene);
         impl_->renderScene = std::move(renderScene);
         impl_->inputs = SandboxInputStorage::Full(std::move(inputs));
         impl_->prestartTicks =
@@ -3450,7 +3453,7 @@ PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()
                                  "sandbox has no loaded scene"));
         }
         return PhysicsSandboxResult<PhysicsSandboxSceneView>::Success(
-                impl_->scene);
+                *impl_->scene);
     } catch (const std::bad_alloc &) {
         return PhysicsSandboxResult<PhysicsSandboxSceneView>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::AllocationFailed,

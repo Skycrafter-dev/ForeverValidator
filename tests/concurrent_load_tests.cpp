@@ -164,6 +164,36 @@ bool LoadsAfterOtherLoads(const std::string &packs, const std::vector<AssetBytes
     return okay;
 }
 
+// The scene remains valid when the originating sandbox dies, and edits to a
+// public ReadScene result must never affect later reads or another clone.
+bool DetachedScene(const std::string &packs, const AssetBytes &replay) {
+    std::optional<PhysicsSandbox> copy;
+    std::size_t count = 0;
+    {
+        auto assets = OpenInstalledPackDirectory(packs);
+        if (!assets) return false;
+        PhysicsSandboxOptions options;
+        options.backend = SimulationBackend::OptimizedCpu;
+        auto origin = CreatePhysicsSandbox(std::move(assets).Value(), options);
+        if (!origin || !origin.Value().LoadReplay({replay.data(), replay.size()}, {"scene-lifetime"})) return false;
+        auto visible = origin.Value().ReadScene();
+        if (!visible || visible.Value().collisionTriangles.empty()) return false;
+        count = visible.Value().collisionTriangles.size();
+        auto clone = ClonePhysicsSandbox(origin.Value());
+        if (!clone) return false;
+        copy.emplace(std::move(clone).Value());
+        // This is caller-owned and may be changed after cloning.
+        visible.Value().collisionTriangles.clear();
+        auto again = origin.Value().ReadScene();
+        if (!again || again.Value().collisionTriangles.size() != count) return false;
+    }
+    auto stillHere = copy->ReadScene();
+    if (!stillHere || stillHere.Value().collisionTriangles.size() != count) return false;
+    stillHere.Value().collisionTriangles.clear();
+    auto reread = copy->ReadScene();
+    return reread && reread.Value().collisionTriangles.size() == count;
+}
+
 std::vector<std::string> Split(const std::string &list) {
     std::vector<std::string> out;
     std::size_t start = 0;
@@ -232,5 +262,9 @@ int main() {
     if (!LoadsAfterOtherLoads(packs, replays)) okay = false;
     std::cout << (okay ? "PASS" : "FAIL") << ": " << kRounds << " rounds of " << kThreads << " concurrent loads of "
               << replays.size() << " replays, each equal to its run alone\n";
+    if (!DetachedScene(packs, replays.front())) {
+        std::cerr << "clone did not retain its own readable scene after source destruction\n";
+        return 1;
+    }
     return okay ? 0 : 1;
 }
