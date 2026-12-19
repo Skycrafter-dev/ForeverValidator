@@ -40,11 +40,16 @@ def object_files(root, mode):
         return [(p, "tw_math_audit") for p in root.rglob("tw_math_audit.cpp.*")
                 if p.suffix.lower() in {".o", ".obj"}]
     result = []
+    missing = []
     for library in LIBRARIES:
         folder = root / "CMakeFiles" / (library + ".dir")
-        if folder.is_dir():
-            result.extend((p, library) for p in folder.rglob("*")
-                          if p.is_file() and p.suffix.lower() in {".o", ".obj"})
+        objects = [(p, library) for p in folder.rglob("*")
+                   if p.is_file() and p.suffix.lower() in {".o", ".obj"}]
+        if not objects:
+            missing.append(library)
+        result.extend(objects)
+    if missing:
+        raise ValueError("no compiled objects for required twin target(s): " + ", ".join(missing))
     result.extend((p, "tw_isa") for p in root.glob("tw_isa_*")
                   if p.is_file() and p.suffix.lower() in {".o", ".obj"})
     return result

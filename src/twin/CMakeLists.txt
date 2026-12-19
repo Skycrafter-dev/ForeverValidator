@@ -440,7 +440,9 @@ if(TW_FP_STRICT)
 endif()
 # The FMA audit: no FMA / rcp / rsqrt instruction in any twin object (gate); libm calls are listed.
 add_test(NAME tw_object_audit COMMAND "${Python3_EXECUTABLE}" "${TW_GATE}" objects ${TW_AUDIT_ARGS})
-list(APPEND TW_QUICK_TESTS tw_object_audit)
+add_test(NAME tw_audit_discovery COMMAND "${Python3_EXECUTABLE}"
+         "${TW_REPO_ROOT}/tests/twin/ci/test_gate_discovery.py")
+list(APPEND TW_QUICK_TESTS tw_object_audit tw_audit_discovery)
 set_tests_properties(${TW_QUICK_TESTS} PROPERTIES LABELS "twin;quick" TIMEOUT 60)
 # The engine suite skips (exit 77) while TwinStep is a stub.
 set_tests_properties(tw_golden_engine PROPERTIES SKIP_RETURN_CODE 77)
