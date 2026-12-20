@@ -57,6 +57,8 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.smoothWeights = source.smoothWeights;
     result.evaluator = BitCopy<HipSearchEvaluatorConfiguration>(
             source.evaluator);
+    result.aroundWallsTables = source.aroundWallsTables;
+    result.aroundWallsFilled = source.aroundWallsFilled;
     if (source.condition) {
         HipSearchConditionConfiguration condition;
         condition.plainInstructionCount =
