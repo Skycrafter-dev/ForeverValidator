@@ -59,6 +59,8 @@ HipSearchExecutorConfiguration ToHipConfiguration(
             source.evaluator);
     if (source.condition) {
         HipSearchConditionConfiguration condition;
+        condition.plainInstructionCount =
+                source.condition->plainInstructionCount;
         condition.lastImprovementTimeSeconds =
                 source.condition->lastImprovementTimeSeconds;
         condition.lastRestartTimeSeconds =

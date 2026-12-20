@@ -705,6 +705,31 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                 ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
         endif()
 
+        # CPU only: the HIP search configuration carries the CUDA one's
+        # condition, its plain-rule count included
+        add_executable(forevervalidator-hip-state-bridge-tests
+            tests/hip_state_bridge_tests.cpp)
+        target_include_directories(
+            forevervalidator-hip-state-bridge-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${FOREVERVALIDATOR_HIP_INCLUDE_DIR}")
+        if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
+            target_compile_definitions(
+                forevervalidator-hip-state-bridge-tests PRIVATE
+                __HIP_PLATFORM_NVIDIA__=1)
+        else()
+            target_compile_definitions(
+                forevervalidator-hip-state-bridge-tests PRIVATE
+                __HIP_PLATFORM_AMD__=1)
+        endif()
+        target_link_libraries(
+            forevervalidator-hip-state-bridge-tests PRIVATE
+            forevervalidator_core)
+        forevervalidator_configure_target(
+            forevervalidator-hip-state-bridge-tests)
+        add_test(NAME forevervalidator-hip-state-bridge
+            COMMAND forevervalidator-hip-state-bridge-tests)
+
         add_executable(forevervalidator-hip-timeline-tests
             tests/generated/hip_timeline_executor_tests.cpp)
         target_include_directories(
