@@ -13,6 +13,7 @@
 
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/tmi_car_angles.h>
 
 #include "tw_gpu_session.h"
 #include "tw_race.h"
@@ -112,6 +113,12 @@ __device__ inline std::uint32_t WheelCount(const Vehicle &vehicle) { return vehi
 struct CudaPackedSceneHeader {};
 // The twin's progress names the slot of the tick's last accepted passage in lastAcceptedBlockId.
 __device__ inline std::uint32_t CheckpointSlotOfBlock(const CudaPackedSceneHeader *, std::uint32_t slot) { return slot; }
+// The evaluator's TMInterface angle source (FV header, the same host/device function).
+namespace experimental {
+using ::forevervalidator::experimental::GameCarAngles;
+using ::forevervalidator::experimental::GameCarAnglesFromRotation;
+}  // namespace experimental
+
 namespace experimental::around_walls {
 using ::forevervalidator::experimental::around_walls::Path;
 // The query with a corner it needs not filled yet: marked for the host (as PathTo marks it) and answered without the
