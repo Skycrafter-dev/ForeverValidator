@@ -67,41 +67,68 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool AnalogGasWins(
            (state.gasTime == digitalTime && !state.accelerate && !state.brake);
 }
 
-// Restore only changed channel groups, before the following simulation tick.
-// Distinct timestamps preserve analog/digital priority without replacing any
-// baseline input event at the next tick.
+// The last digital pedal edges between the priority-restoration slot and
+// the following simulation tick can already restore one or both switches.
+struct FollowingPedalEdges {
+    int accelerate = -1;
+    int brake = -1;
+
+    FOREVERVALIDATOR_SEGMENT_HD void Apply(const HipSearchInputEvent& event) {
+        if (event.action == 1u) accelerate = IsActiveSwitch(event);
+        else if (event.action == 3u) brake = IsActiveSwitch(event);
+    }
+};
+
+// Mixed analog/digital priority still needs two distinct sub-tick slots.
+// Pure digital pedals instead restore only missing switches on the next tick.
 FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
         const HipSearchInputEvent* baseline, std::uint32_t baselineCount,
         HipSearchInputEvent* events, std::uint32_t* eventCount,
         std::uint32_t capacity, DeviceControlState initial,
-        std::int64_t endTimeMs) {
+        std::int64_t endTimeMs, std::uint32_t tickDurationMs) {
     DeviceControlState expected = initial;
     DeviceControlState actual = initial;
+    const auto priorityEndTime = endTimeMs + 2;
+    const auto nextTickTime = endTimeMs + tickDurationMs;
+    FollowingPedalEdges expectedEdges, actualEdges;
     // The boundary snapshot can include an analog pedal from before the
     // retained input suffix. Otherwise obey the baseline's input kinds:
     // restoring keyboard pedals must not create an analog Gas event.
     bool baselineHasAnalogGas = initial.gasTime != 0 || initial.gasValue != 0;
     for (std::uint32_t index = 0u; index < baselineCount; ++index) {
-        baselineHasAnalogGas |= baseline[index].action == 2u;  // Gas
-        if (baseline[index].timeMs <= endTimeMs + 2)
-            ApplyControlEvent(expected, baseline[index]);
+        const auto& event = baseline[index];
+        baselineHasAnalogGas |= event.action == 2u;  // Gas
+        if (event.timeMs <= priorityEndTime) ApplyControlEvent(expected, event);
+        else if (event.timeMs <= nextTickTime) expectedEdges.Apply(event);
     }
     for (std::uint32_t index = 0u; index < *eventCount; ++index) {
-        if (events[index].timeMs <= endTimeMs + 2)
-            ApplyControlEvent(actual, events[index]);
+        const auto& event = events[index];
+        if (event.timeMs <= priorityEndTime) ApplyControlEvent(actual, event);
+        else if (event.timeMs <= nextTickTime) actualEdges.Apply(event);
     }
     const bool steerChanged =
             expected.steerValue != actual.steerValue ||
             expected.steerLeft != actual.steerLeft ||
             expected.steerRight != actual.steerRight ||
             AnalogSteeringWins(expected) != AnalogSteeringWins(actual);
-    const bool digitalPedalsChanged = expected.accelerate != actual.accelerate ||
-                                      expected.brake != actual.brake;
-    const bool gasChanged = digitalPedalsChanged || (baselineHasAnalogGas &&
-            (expected.gasValue != actual.gasValue ||
-             AnalogGasWins(expected) != AnalogGasWins(actual)));
+    const bool restoreMixedPedals = baselineHasAnalogGas &&
+            (expected.accelerate != actual.accelerate ||
+             expected.brake != actual.brake ||
+             expected.gasValue != actual.gasValue ||
+             AnalogGasWins(expected) != AnalogGasWins(actual));
+    const bool nextAccelerate = expectedEdges.accelerate >= 0
+            ? expectedEdges.accelerate != 0 : expected.accelerate;
+    const bool nextBrake = expectedEdges.brake >= 0
+            ? expectedEdges.brake != 0 : expected.brake;
+    const bool restoreAccelerate = !baselineHasAnalogGas &&
+            nextAccelerate != (actualEdges.accelerate >= 0
+                    ? actualEdges.accelerate != 0 : actual.accelerate);
+    const bool restoreBrake = !baselineHasAnalogGas &&
+            nextBrake != (actualEdges.brake >= 0
+                    ? actualEdges.brake != 0 : actual.brake);
     const std::uint32_t growth = (steerChanged ? 3u : 0u) +
-                                 (gasChanged ? (baselineHasAnalogGas ? 3u : 2u) : 0u);
+                                 (restoreMixedPedals ? 3u : 0u) +
+                                 restoreAccelerate + restoreBrake;
     if (growth > capacity - *eventCount) return false;
     if (steerChanged) {
         const auto analogTime = static_cast<std::int32_t>(
@@ -114,18 +141,22 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
         events[(*eventCount)++] = {digitalTime, 6u, 1u,
                                    expected.steerRight ? 1 : 0};
     }
-    if (gasChanged) {
-        auto digitalTime = static_cast<std::int32_t>(endTimeMs + 2);
-        if (baselineHasAnalogGas) {
-            const bool analogWins = AnalogGasWins(expected);
-            const auto analogTime = static_cast<std::int32_t>(
-                    endTimeMs + (analogWins ? 2 : 1));
-            if (analogWins) --digitalTime;
-            events[(*eventCount)++] = {analogTime, 2u, 2u, expected.gasValue};
-        }
+    if (restoreMixedPedals) {
+        const bool analogWins = AnalogGasWins(expected);
+        const auto analogTime = static_cast<std::int32_t>(
+                endTimeMs + (analogWins ? 2 : 1));
+        const auto digitalTime = static_cast<std::int32_t>(
+                endTimeMs + (analogWins ? 1 : 2));
+        events[(*eventCount)++] = {analogTime, 2u, 2u, expected.gasValue};
         events[(*eventCount)++] = {digitalTime, 1u, 1u,
                                    expected.accelerate ? 1 : 0};
         events[(*eventCount)++] = {digitalTime, 3u, 1u, expected.brake ? 1 : 0};
+    } else {
+        const auto digitalTime = static_cast<std::int32_t>(nextTickTime);
+        if (restoreAccelerate)
+            events[(*eventCount)++] = {digitalTime, 1u, 1u, nextAccelerate ? 1 : 0};
+        if (restoreBrake)
+            events[(*eventCount)++] = {digitalTime, 3u, 1u, nextBrake ? 1 : 0};
     }
     return true;
 }

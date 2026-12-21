@@ -4153,7 +4153,7 @@ PromotePhysicsSandboxCudaSearchSession(
                 source.inputs->Materialize();
         const auto lateBegin = search_limits::SearchInputBaselineEnd(
                 allSourceInputs, source.simulationHorizonMs,
-                configuration.mutationSegments);
+                configuration.mutationSegments, tickDurationMs);
         const std::vector<PhysicsSandboxInputEvent> sourceInputs(
                 allSourceInputs.begin(), lateBegin);
         std::size_t maximumEventCount = 0u;

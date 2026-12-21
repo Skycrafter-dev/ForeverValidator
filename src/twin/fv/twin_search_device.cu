@@ -870,7 +870,7 @@ __device__ std::uint32_t GenerateOne(const GenParams &P, std::uint64_t candidate
                 const std::int64_t end = P.segments[segmentIndex].maximumTimeMs;
                 if (!selection.Contains(P.segments, end + P.tickDurationMs) &&
                     !cuda_search_detail::RestoreSegmentControls(base, baseCount, events, &eventCount, capacity, P.boundary,
-                                                                end)) {
+                                                                end, P.tickDurationMs)) {
                     *status = 2u;
                     return eventCount;
                 }

@@ -3674,7 +3674,7 @@ __global__ void GenerateSearchCandidatesKernel(
                     !hip_search_detail::RestoreSegmentControls(
                             baselineInputs, baselineInputCount, events,
                             &eventCount, eventCapacity,
-                            *mutableBoundaryControls, end)) {
+                            *mutableBoundaryControls, end, tickDurationMs)) {
                     statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
                     activeCandidates[slot] = false;
                     eventCounts[slot] = eventCount;

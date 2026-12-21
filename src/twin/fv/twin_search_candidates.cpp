@@ -275,7 +275,7 @@ void CandidateGenerator::Generate(std::uint64_t candidateId, bool baseline, Gene
                 const std::int64_t end = p.segments[segmentIndex].maximumTimeMs;
                 if (!selection.Contains(p.segments.data(), end + p.tickDurationMs) &&
                     !cuda_search_detail::RestoreSegmentControls(base, baseCount, events, &eventCount, capacity,
-                                                                p.mutableBoundaryControls, end)) {
+                                                                p.mutableBoundaryControls, end, p.tickDurationMs)) {
                     capacityExceeded(eventCount);
                     return;
                 }

@@ -11,15 +11,17 @@ namespace forevervalidator::experimental::search_limits {
 inline std::vector<PhysicsSandboxInputEvent>::const_iterator SearchInputBaselineEnd(
         const std::vector<PhysicsSandboxInputEvent> &inputs,
         std::int64_t simulationHorizonMs,
-        const std::vector<PhysicsSandboxCudaMutationSegment> &segments) {
+        const std::vector<PhysicsSandboxCudaMutationSegment> &segments,
+        std::uint32_t tickDurationMs) {
     std::int64_t endTimeMs = simulationHorizonMs;
+    // Keep existing pedal edges visible through the on-tick digital reset,
+    // as well as the two-millisecond analog/digital priority slots.
+    const auto restorationMs = std::max<std::int64_t>(2, tickDurationMs);
     for (const auto &segment : segments) {
-        // RestoreSegmentControls uses the next two milliseconds to restore
-        // analog/digital priority. Keep existing resets visible on promotion.
         const auto restorationEnd = segment.maximumTimeMs >
-                        std::numeric_limits<std::int64_t>::max() - 2
+                        std::numeric_limits<std::int64_t>::max() - restorationMs
                 ? std::numeric_limits<std::int64_t>::max()
-                : segment.maximumTimeMs + 2;
+                : segment.maximumTimeMs + restorationMs;
         endTimeMs = std::max(endTimeMs, restorationEnd);
     }
     return std::upper_bound(
