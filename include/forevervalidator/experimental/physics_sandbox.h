@@ -490,6 +490,8 @@ struct PhysicsSandboxCudaInputInsertionModifier {
     AnalogInputState steeringAbsoluteMaximum = kAnalogInputMaximum;
     AnalogInputState steeringOffsetMinimum = 0;
     AnalogInputState steeringOffsetMaximum = 0;
+    // Whole-tick lower bound; zero preserves the legacy hold draws.
+    std::int64_t steeringMinimumHoldMs = 0;
 };
 
 struct PhysicsSandboxCudaDeletionChannel {

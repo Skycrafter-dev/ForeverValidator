@@ -2323,11 +2323,6 @@ def rewrite_executor_slang(text: str) -> str:
         "randomTime()",
         "RandomModifierTime(modifier, tickDurationMs, random)",
     )
-    text = text.replace(
-        "randomHold(\n                                        modifier.steering.maximumHoldMs)",
-        "RandomModifierHold(modifier.steering.maximumHoldMs, "
-        "tickDurationMs, random)",
-    )
     insertion = text.index("        let insertSwitch =")
     insertion_end = text.index("        if (!insertSwitch", insertion)
     text = text[:insertion] + text[insertion_end:]

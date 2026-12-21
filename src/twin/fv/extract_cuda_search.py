@@ -53,6 +53,7 @@ ENTITIES = (
     "AnalogEvent",
     "SwitchEvent",
     "CollectEligible",
+    "DrawSteeringInsertionHold",
     "ApplyModifier",
     "ContainsVolume",
     "SegmentEntry",

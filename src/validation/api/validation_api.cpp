@@ -2175,6 +2175,7 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
                                              PhysicsSandboxCudaInputInsertionModifier>) {
                     result.kind = simulation::CudaSearchModifierKind::
                             InputInsertion;
+                    result.timeParameterMs = modifier.steeringMinimumHoldMs;
                     const auto channel = [](const auto &value) {
                         return simulation::CudaSearchChannel{
                                 value.enabled ? 1u : 0u,
@@ -4273,6 +4274,24 @@ PromotePhysicsSandboxCudaSearchSession(
                 });
         for (const PhysicsSandboxCudaModifier &modifier :
              configuration.modifiers) {
+            if (const auto *insertion = std::get_if<PhysicsSandboxCudaInputInsertionModifier>(
+                        &modifier)) {
+                const auto shortest = insertion->steeringMinimumHoldMs;
+                if (shortest < 0 ||
+                    shortest % tickDurationMs != 0 ||
+                    (shortest > 0 && shortest > insertion->steering.maximumHoldMs)) {
+                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                        "invalid steering insertion hold range"));
+                }
+                // The checked-in Vulkan generation shader predates this hold
+                // mode. Do not start a search that would ignore the minimum.
+                if (useVulkan && shortest > 0 && insertion->steering.enabled) {
+                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                        "minimum steering insertion hold is not available on Vulkan yet"));
+                }
+            }
             simulation::CudaSearchModifierConfiguration converted =
                     CudaModifier(modifier);
             if (pruneRedundantAnalogInsertions &&

@@ -1116,6 +1116,32 @@ __device__ std::uint32_t CollectEligible(
             modifier.optionFlags, sortedByTime);
 }
 
+// Both the dense and sparse insertion paths draw the same two clocks.
+__device__ void DrawSteeringInsertionHold(
+        const HipSearchModifierConfiguration &modifier,
+        std::uint32_t tickDurationMs,
+        DeviceMt19937 &random,
+        std::int64_t *start,
+        std::int64_t *end) {
+    const std::int64_t minimumHold = modifier.timeParameterMs;
+    const std::int64_t passEnd = modifier.window.maximumTimeMs;
+    *start = random.UniformS64(
+                     modifier.window.minimumTimeMs / tickDurationMs,
+                     (passEnd - minimumHold) / tickDurationMs) * tickDurationMs;
+    const std::int64_t maximumHold = modifier.steering.maximumHoldMs;
+    if (maximumHold <= 0) {
+        *end = *start;
+        return;
+    }
+    const std::int64_t remaining = passEnd - *start;
+    // At zero, draw from the old full range, then clip to the window.
+    const std::int64_t drawLimit = minimumHold == 0 || maximumHold <= remaining
+            ? maximumHold : remaining;
+    const std::int64_t hold = random.UniformS64(
+            minimumHold / tickDurationMs, drawLimit / tickDurationMs) * tickDurationMs;
+    *end = *start + (hold <= remaining ? hold : remaining);
+}
+
 __device__ bool ApplyModifier(
         const HipSearchModifierConfiguration &modifier,
         std::uint32_t passIndex,
@@ -1357,18 +1383,16 @@ __device__ bool ApplyModifier(
                                       0, maximum / tickDurationMs) *
                               tickDurationMs;
         };
-        if (modifier.steering.enabled != 0u) {
+        if (modifier.steering.enabled != 0u &&
+            modifier.timeParameterMs <=
+                    modifier.window.maximumTimeMs - modifier.window.minimumTimeMs) {
             const std::uint32_t count = random.UniformU32(
                     modifier.steering.minimumCount,
                     modifier.steering.maximumCount);
             for (std::uint32_t index = 0u; index < count; ++index) {
-                const std::int64_t start = randomTime();
-                std::int64_t end =
-                        start + randomHold(
-                                        modifier.steering.maximumHoldMs);
-                if (end > modifier.window.maximumTimeMs) {
-                    end = modifier.window.maximumTimeMs;
-                }
+                std::int64_t start;
+                std::int64_t end;
+                DrawSteeringInsertionHold(modifier, tickDurationMs, random, &start, &end);
                 const std::int32_t previous =
                         modifier_ops::RemoveActionRangeAndReadState(
                                 events, eventCount, 4u, 2u,
@@ -1791,19 +1815,17 @@ __device__ bool ApplySparseModifier(
                               tickDurationMs;
         };
         std::uint32_t steeringOperationCount = 0u;
-        if (modifier.steering.enabled != 0u) {
+        if (modifier.steering.enabled != 0u &&
+            modifier.timeParameterMs <=
+                    modifier.window.maximumTimeMs - modifier.window.minimumTimeMs) {
             steeringOperationCount = random.UniformU32(
                     modifier.steering.minimumCount,
                     modifier.steering.maximumCount);
             for (std::uint32_t index = 0u;
                  index < steeringOperationCount; ++index) {
-                const std::int64_t start = randomTime();
-                std::int64_t end =
-                        start + randomHold(
-                                        modifier.steering.maximumHoldMs);
-                if (end > modifier.window.maximumTimeMs) {
-                    end = modifier.window.maximumTimeMs;
-                }
+                std::int64_t start;
+                std::int64_t end;
+                DrawSteeringInsertionHold(modifier, tickDurationMs, random, &start, &end);
                 const std::int32_t previous =
                         candidate->InsertionBatchChannelStateAt(
                                 snapshotCount, operationTimes,
