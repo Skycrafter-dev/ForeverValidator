@@ -2227,7 +2227,7 @@ private:
         const CudaSearchEvaluatorKind kind = config_.evaluator.kind;
         // the device's hand-written judge: velocity, point, pose, volume entry, stunt points, finish time; the rest with FV's
         // evaluator code (tw_gpu_judge.cuh), on the host-built jobs
-        gpuTargets_ = fullState_ || (config_.evaluator.optionFlags & CudaSearchEntrySpeed) != 0u ||
+        gpuTargets_ = fullState_ || (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);

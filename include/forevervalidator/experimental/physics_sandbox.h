@@ -547,6 +547,8 @@ struct PhysicsSandboxCudaVolumeEntryEvaluator {
     PhysicsSandboxCudaVector3 maximum{};
     // Scores the speed at entry (higher is better) instead of its time.
     bool entrySpeed = false;
+    // -1 keeps the time/speed measure. 0..100 selects weighted trigger entry.
+    std::int32_t speedWeightPercent = -1;
 };
 
 // A simple polygon extruded along the selected plane's positive normal.
@@ -558,6 +560,8 @@ struct PhysicsSandboxCudaCustomVolumeEntryEvaluator {
     double depth = 1.0;
     std::vector<PhysicsSandboxCudaVector3> polygon;
     bool entrySpeed = false;
+    // -1 keeps the time/speed measure. 0..100 selects weighted trigger entry.
+    std::int32_t speedWeightPercent = -1;
 };
 
 // Distance from the car's collision shapes to a checkpoint or the finish,

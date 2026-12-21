@@ -206,6 +206,7 @@ inline constexpr std::uint32_t HipSearchMaximumDistanceTriggers = 128u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t HipSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t HipSearchEntrySpeed = 0x100u;
+inline constexpr std::uint32_t HipSearchVolumeBlend = 0x200u;
 
 struct HipSearchScriptedObjective {
     std::uint32_t kind = 0u;

@@ -2857,42 +2857,67 @@ __device__ DeviceSample EvaluateState(
         result.valid = true;
         break;
     }
-    case HipSearchEvaluatorKind::VolumeEntry:
-        if (*reported || ContainsVolume(evaluator, previousPosition)) {
-            return result;
-        } else {
-            double fraction = 0.0;
-            if (!SegmentEntry(
-                        evaluator, previousPosition, position,
-                        &fraction)) {
-                return result;
+    case HipSearchEvaluatorKind::VolumeEntry: {
+        if (*reported || ContainsVolume(evaluator, previousPosition)) return result;
+        namespace blend = forevervalidator::experimental::trigger_blend;
+        const bool blended = (evaluator.optionFlags & HipSearchVolumeBlend) != 0u;
+        double fraction = 0.0;
+        if (!SegmentEntry(evaluator, previousPosition, position, &fraction)) {
+            if (blended) {
+                const double distanceSquared = blend::BoxDistanceSquared(
+                        position.x, position.y, position.z, evaluator.values, evaluator.values + 3u);
+                if (distanceSquared < 1e300) {
+                    result.score = -distanceSquared;
+                    result.detail0 = sqrt(distanceSquared);
+                    result.valid = true;
+                }
             }
-            *reported = true;
-            result.timeMs = previousTimeMs +
-                    fraction * (currentTimeMs - previousTimeMs);
-            result.score = (evaluator.optionFlags & HipSearchEntrySpeed) != 0u
-                    ? EntrySpeed(previousVelocity,
-                                 state.body.current.linearSpeed, fraction)
-                    : result.timeMs;
-            result.valid = true;
+            return result;
         }
+        *reported = true;
+        result.timeMs = previousTimeMs + fraction * (currentTimeMs - previousTimeMs);
+        if (blended || (evaluator.optionFlags & HipSearchEntrySpeed) != 0u) {
+            const double speed = EntrySpeed(previousVelocity, state.body.current.linearSpeed, fraction);
+            result.score = blended ? blend::EntryScore(static_cast<int>(evaluator.values[6]),
+                                                        result.timeMs, speed) : speed;
+            if (blended) result.detail1 = speed;
+        } else {
+            result.score = result.timeMs;
+        }
+        result.valid = true;
         break;
+    }
     case HipSearchEvaluatorKind::CustomVolumeEntry: {
         using namespace hip::custom_volume;
+        namespace blend = forevervalidator::experimental::trigger_blend;
         if (*reported || Contains(evaluator, Project(evaluator,
-                    previousPosition.x, previousPosition.y, previousPosition.z))) {
-            return result;
-        }
+                    previousPosition.x, previousPosition.y, previousPosition.z))) return result;
+        const bool blended = (evaluator.optionFlags & HipSearchVolumeBlend) != 0u;
         double fraction = 0.0;
         if (!hip::custom_volume::SegmentEntry(evaluator,
                     previousPosition.x, previousPosition.y, previousPosition.z,
-                    position.x, position.y, position.z, &fraction)) return result;
+                    position.x, position.y, position.z, &fraction)) {
+            if (blended) {
+                const double distanceSquared = DistanceSquared(evaluator,
+                        Project(evaluator, position.x, position.y, position.z));
+                if (distanceSquared < 1e300) {
+                    result.score = -distanceSquared;
+                    result.detail0 = sqrt(distanceSquared);
+                    result.valid = true;
+                }
+            }
+            return result;
+        }
         *reported = true;
         result.timeMs = previousTimeMs + fraction * (currentTimeMs - previousTimeMs);
-        result.score = (evaluator.optionFlags & HipSearchEntrySpeed) != 0u
-                ? EntrySpeed(previousVelocity, state.body.current.linearSpeed,
-                             fraction)
-                : result.timeMs;
+        if (blended || (evaluator.optionFlags & HipSearchEntrySpeed) != 0u) {
+            const double speed = EntrySpeed(previousVelocity, state.body.current.linearSpeed, fraction);
+            result.score = blended ? blend::EntryScore(static_cast<int>(evaluator.values[6]),
+                                                        result.timeMs, speed) : speed;
+            if (blended) result.detail1 = speed;
+        } else {
+            result.score = result.timeMs;
+        }
         result.valid = true;
         break;
     }
@@ -3066,7 +3091,7 @@ __host__ __device__ bool MaximizesScore(
             kind == HipSearchEvaluatorKind::ConditionTimeLatest ||
             ((kind == HipSearchEvaluatorKind::VolumeEntry ||
               kind == HipSearchEvaluatorKind::CustomVolumeEntry) &&
-             (optionFlags & HipSearchEntrySpeed) != 0u);
+             (optionFlags & (HipSearchEntrySpeed | HipSearchVolumeBlend)) != 0u);
 }
 
 // The Distance target at a contact check (ForeverTAS's DistanceAtCheck):

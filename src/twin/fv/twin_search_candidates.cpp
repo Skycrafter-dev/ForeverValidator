@@ -11,6 +11,7 @@
 
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/trigger_blend.h>
 
 #include "simulation/backends/cuda/cuda_candidate_events.cuh"
 #include "simulation/backends/cuda/cuda_custom_volume.cuh"

@@ -2482,6 +2482,10 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.optionFlags = evaluator.entrySpeed
                             ? simulation::CudaSearchEntrySpeed
                             : 0u;
+                    if (evaluator.speedWeightPercent >= 0) {
+                        result.optionFlags |= simulation::CudaSearchVolumeBlend;
+                        result.values[6] = evaluator.speedWeightPercent;
+                    }
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaCustomVolumeEntryEvaluator>) {
@@ -2495,6 +2499,10 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[1] = evaluator.origin.y;
                     result.values[2] = evaluator.origin.z;
                     result.values[3] = evaluator.depth;
+                    if (evaluator.speedWeightPercent >= 0) {
+                        result.optionFlags |= simulation::CudaSearchVolumeBlend;
+                        result.values[6] = evaluator.speedWeightPercent;
+                    }
                     result.customVolumeVertexCount = static_cast<std::uint32_t>(evaluator.polygon.size());
                     for (std::size_t i = 0u; i < evaluator.polygon.size(); ++i) {
                         result.customVolumeVertices[i][0] = evaluator.polygon[i].x;
@@ -4362,6 +4370,20 @@ PromotePhysicsSandboxCudaSearchSession(
                                     "scripted GPU incumbent objective count differs"));
             }
         }
+        const bool validTriggerWeight = std::visit([](const auto &evaluator) {
+            using T = std::decay_t<decltype(evaluator)>;
+            if constexpr (std::is_same_v<T, PhysicsSandboxCudaVolumeEntryEvaluator> ||
+                          std::is_same_v<T, PhysicsSandboxCudaCustomVolumeEntryEvaluator>) {
+                return evaluator.speedWeightPercent >= -1 && evaluator.speedWeightPercent <= 100 &&
+                        (evaluator.speedWeightPercent < 0 || !evaluator.entrySpeed);
+            }
+            return true;
+        }, configuration.evaluator);
+        if (!validTriggerWeight) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                "trigger weight needs one percentage between 0 and 100"));
+        }
         FillCudaEvaluator(configuration.evaluator, internal.evaluator);
         // The Vulkan shaders are generated from the CUDA sources and have not
         // been regenerated for these options yet.
@@ -4380,7 +4402,7 @@ PromotePhysicsSandboxCudaSearchSession(
             } else if (const auto *volume = std::get_if<
                                PhysicsSandboxCudaVolumeEntryEvaluator>(
                                        &configuration.evaluator)) {
-                unsupported = volume->entrySpeed;
+                unsupported = volume->entrySpeed || volume->speedWeightPercent >= 0;
             }
             if (unsupported) {
                 return PhysicsSandboxResult<

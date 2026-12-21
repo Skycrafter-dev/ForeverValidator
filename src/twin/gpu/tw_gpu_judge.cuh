@@ -13,6 +13,7 @@
 
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/trigger_blend.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 
 #include "tw_gpu_session.h"
