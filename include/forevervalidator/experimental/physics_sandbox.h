@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/input_state.h>
 #include <forevervalidator/validation.h>
 
@@ -542,6 +543,10 @@ struct PhysicsSandboxCudaPoseEvaluator {
     // World x, y, z; then yaw, pitch, roll (a rotation vector in the
     // target's axes). 1 counts an axis fully.
     std::array<double, 6> axisWeights{{1.0, 1.0, 1.0, 1.0, 1.0, 1.0}};
+    // By default every tick is ranked only by weighted pose error.
+    pose_secondary::Mode secondaryMode = pose_secondary::Mode::Off;
+    double secondaryTolerance = 0.0;
+    PhysicsSandboxCudaVector3 secondaryPoint{};
 };
 
 struct PhysicsSandboxCudaVolumeEntryEvaluator {

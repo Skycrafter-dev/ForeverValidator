@@ -50,6 +50,7 @@
 //
 // Compiled into forevervalidator_core when -DFOREVERVALIDATOR_BUILD_TWIN=ON.
 #include "simulation/backends/twin/twin_backend.h"
+#include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
@@ -2241,7 +2242,13 @@ private:
         const CudaSearchEvaluatorKind kind = config_.evaluator.kind;
         // the device's hand-written judge: velocity, point, pose, volume entry, stunt points, finish time; the rest with FV's
         // evaluator code (tw_gpu_judge.cuh), on the host-built jobs
-        gpuTargets_ = fullState_ || (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
+        // The old fast Pose judge only returns near-best pose snapshots.
+        // The qualified secondary needs the complete per-tick device judge
+        // (including velocity) and exactly the same ordering as CUDA/HIP.
+        const bool poseSecondary = kind == CudaSearchEvaluatorKind::Pose &&
+                (config_.evaluator.optionFlags & experimental::pose_secondary::kModeMask) != 0u;
+        gpuTargets_ = fullState_ || poseSecondary ||
+                      (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);

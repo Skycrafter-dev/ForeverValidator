@@ -6,6 +6,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
+#include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include "simulation/backends/gpu_memory_budget.h"
 
@@ -2853,6 +2854,18 @@ __device__ DeviceSample EvaluateState(
         result.score =
                 (1.0 - evaluator.values[7]) * positionError +
                 evaluator.values[7] * rotationError;
+        namespace secondary = forevervalidator::experimental::pose_secondary;
+        const auto mode = secondary::FromFlags(evaluator.optionFlags);
+        if (secondary::Qualifies(mode, result.score, evaluator.values[14])) {
+            const GmVec3 &velocity = state.body.current.linearSpeed;
+            secondary::Vector point{};
+            if (mode == secondary::Mode::Point)
+                point = {evaluator.poseSecondaryPoint[0], evaluator.poseSecondaryPoint[1],
+                         evaluator.poseSecondaryPoint[2]};
+            result.score = secondary::Rank(mode, secondary::Metric(
+                    mode, currentTimeMs, {position.x, position.y, position.z},
+                    {velocity.x, velocity.y, velocity.z}, point));
+        }
         result.detail0 = positionError;
         result.detail1 = rotationError;
         result.valid = true;

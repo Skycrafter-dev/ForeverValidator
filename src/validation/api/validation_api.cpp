@@ -2474,6 +2474,13 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     for (std::size_t axis = 0u; axis < 6u; ++axis) {
                         result.values[8u + axis] = evaluator.axisWeights[axis];
                     }
+                    result.optionFlags = pose_secondary::Flags(evaluator.secondaryMode);
+                    result.values[14] = evaluator.secondaryTolerance;
+                    if (evaluator.secondaryMode == pose_secondary::Mode::Point) {
+                        result.poseSecondaryPoint[0] = evaluator.secondaryPoint.x;
+                        result.poseSecondaryPoint[1] = evaluator.secondaryPoint.y;
+                        result.poseSecondaryPoint[2] = evaluator.secondaryPoint.z;
+                    }
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaVolumeEntryEvaluator>) {
@@ -4400,6 +4407,27 @@ PromotePhysicsSandboxCudaSearchSession(
                                     "invalid sustained velocity settings"));
             }
         }
+        if (const auto *pose = std::get_if<PhysicsSandboxCudaPoseEvaluator>(
+                    &configuration.evaluator)) {
+            using pose_secondary::Mode;
+            const auto mode = pose->secondaryMode;
+            const auto coordinateValid = [](double coordinate) {
+                // Very large finite coordinates can otherwise overflow the
+                // squared distance used by the device.
+                return std::abs(coordinate) <= 1e30;
+            };
+            if ((mode != Mode::Off && mode != Mode::Speed && mode != Mode::Time &&
+                 mode != Mode::Point) ||
+                (mode != Mode::Off && (!std::isfinite(pose->secondaryTolerance) ||
+                                       pose->secondaryTolerance < 0.0)) ||
+                (mode == Mode::Point && (!coordinateValid(pose->secondaryPoint.x) ||
+                                        !coordinateValid(pose->secondaryPoint.y) ||
+                                        !coordinateValid(pose->secondaryPoint.z)))) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "invalid pose secondary objective"));
+            }
+        }
         FillCudaEvaluator(configuration.evaluator, internal.evaluator);
         // The Vulkan shaders are generated from the CUDA sources and have not
         // been regenerated for these options yet.
@@ -4412,6 +4440,7 @@ PromotePhysicsSandboxCudaSearchSession(
             } else if (const auto *pose = std::get_if<
                                PhysicsSandboxCudaPoseEvaluator>(
                                        &configuration.evaluator)) {
+                unsupported = pose->secondaryMode != pose_secondary::Mode::Off;
                 for (const double weight : pose->axisWeights) {
                     unsupported |= weight != 1.0;
                 }

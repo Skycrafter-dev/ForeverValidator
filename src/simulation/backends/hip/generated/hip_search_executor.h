@@ -220,7 +220,8 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t optionFlags = 0u;
     // Velocity: direction 0-2, minimum alignment 3, point 4-6, hold ticks 7, allowed drop fraction 8.
     // Pose: position 0-2, rotation 3-6, rotation weight 7, axis weights
-    // 8-13. Distance: the CheckpointEvent selectors 0-5, car radius 6.
+    // 8-13, optional weighted pose tolerance 14. Distance: the
+    // CheckpointEvent selectors 0-5, car radius 6.
     double values[16]{};
     std::uint32_t scriptedObjectiveCount = 0u;
     HipSearchScriptedObjective
@@ -248,7 +249,10 @@ struct HipSearchEvaluatorConfiguration {
     // built for.
     const unsigned char *aroundWalls = nullptr;
     std::uint64_t aroundWallsOffsets[HipSearchMaximumDistanceTriggers]{};
-    double bodyCenter[3]{};
+    union {
+        double bodyCenter[3]{};      // Distance around walls.
+        double poseSecondaryPoint[3];  // Pose qualifier with Point selected.
+    };
     double bodyRadius = 0.0;
     // The wheels' rest poses on the body (basis X, Y, Z, translation), for
     // the twin: it places a wheel's collision shape from its suspension
