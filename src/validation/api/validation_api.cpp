@@ -1,6 +1,7 @@
 #include <forevervalidator/validation.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
+#include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
 #include <cmath>
@@ -2444,6 +2445,11 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[4] = evaluator.point.x;
                     result.values[5] = evaluator.point.y;
                     result.values[6] = evaluator.point.z;
+                    if (evaluator.holdTicks > 1u) {
+                        result.optionFlags |= kVelocityHoldOptionFlag;
+                        result.values[7] = static_cast<double>(evaluator.holdTicks);
+                        result.values[8] = evaluator.holdAllowedDrop;
+                    }
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaPointEvaluator>) {
@@ -4384,6 +4390,16 @@ PromotePhysicsSandboxCudaSearchSession(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                 "trigger weight needs one percentage between 0 and 100"));
         }
+        if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(
+                    &configuration.evaluator)) {
+            if (velocity->holdTicks < 1u || velocity->holdTicks > kMaxVelocityHoldTicks ||
+                !std::isfinite(velocity->holdAllowedDrop) || velocity->holdAllowedDrop < 0.0 ||
+                velocity->holdAllowedDrop > 1.0) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "invalid sustained velocity settings"));
+            }
+        }
         FillCudaEvaluator(configuration.evaluator, internal.evaluator);
         // The Vulkan shaders are generated from the CUDA sources and have not
         // been regenerated for these options yet.
@@ -4392,7 +4408,7 @@ PromotePhysicsSandboxCudaSearchSession(
             if (const auto *velocity = std::get_if<
                         PhysicsSandboxCudaVelocityEvaluator>(
                                 &configuration.evaluator)) {
-                unsupported = velocity->towardsPoint;
+                unsupported = velocity->towardsPoint || velocity->holdTicks > 1u;
             } else if (const auto *pose = std::get_if<
                                PhysicsSandboxCudaPoseEvaluator>(
                                        &configuration.evaluator)) {

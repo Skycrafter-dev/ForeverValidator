@@ -6,6 +6,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
+#include <forevervalidator/experimental/velocity_hold.h>
 #include "simulation/backends/gpu_memory_budget.h"
 
 #include <hip/hip_runtime.h>
@@ -3857,7 +3858,7 @@ constexpr std::uint32_t SimulationResumeWords() {
             ResumeWords<CandidateInputCursor>() +
             ResumeWords<HipSearchInputEvent>() +
             ResumeWords<DeviceControlState>() +
-            ResumeWords<DeviceSample>() + 3u;
+            ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 3u;
 }
 
 template <typename Record, typename State>
@@ -3874,7 +3875,8 @@ __device__ void TransferSimulationLoop(
         std::uint32_t &evaluationIndex,
         bool &evaluatorReported,
         std::uint32_t &windowsMet,
-        bool &targetDone) {
+        bool &targetDone,
+        experimental::VelocityHold &velocityHold) {
     record.Transfer(tickIndex);
     TransferSearchState(record, state);
     record.Transfer(scratch);
@@ -3882,6 +3884,7 @@ __device__ void TransferSimulationLoop(
     record.Transfer(nextEvent);
     record.Transfer(controlState);
     record.Transfer(localBest);
+    record.Transfer(velocityHold);
     record.Transfer(evaluationIndex);
     // (with the conditions' windowed rules: the `once` ones met, bits 8 on)
     std::uint32_t flags =
@@ -4091,6 +4094,10 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     // them), and the evaluation's last tick (past it, only them).
     std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
     bool targetDone = false;
+    experimental::VelocityHold velocityHold;
+    const bool holdVelocity =
+            configuredEvaluator.kind == HipSearchEvaluatorKind::Velocity &&
+            (configuredEvaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
     const std::int64_t evaluationEndTimeMs =
             evaluationStartTimeMs + static_cast<std::int64_t>(evaluationTickCount - 1u) * tickDurationMs;
     if (resumed) {
@@ -4098,7 +4105,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
-                evaluationIndex, evaluatorReported, windowsMet, targetDone);
+                evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
         if (*reinterpret_cast<volatile const std::uint32_t *>(
                     cancellation) != 0u) {
             statuses[slot] = DeviceCandidateStatus::Cancelled;
@@ -4364,6 +4371,11 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 stuntsScore,
                 &evaluatorReported,
                 atChecks);
+        if (holdVelocity && sample.valid) {
+            sample.valid = velocityHold.Observe(
+                    tickIndex, static_cast<std::uint32_t>(configuredEvaluator.values[7]),
+                    configuredEvaluator.values[8], sample.score);
+        }
         sample.candidateId = candidateId;
         sample.candidateSlot = slot;
         sample.evaluationTick = evaluationIndex;
@@ -4418,7 +4430,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
-                evaluationIndex, evaluatorReported, windowsMet, targetDone);
+                evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
         resumeWords[slot] = 0u;
         *running = 1u;
         return;

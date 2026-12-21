@@ -285,6 +285,11 @@ __device__ std::uint8_t OnTick(const JudgeConfig &c, std::uint32_t t, const View
     Sample s = EvaluateState(c, v, j.previous, static_cast<double>(publicTime - c.tickDurationMs), static_cast<double>(publicTime),
                              &reported);
     j.reported = reported ? 1u : 0u;
+    if (kind == JudgeKind::Velocity && s.valid &&
+        (c.optionFlags & ::forevervalidator::experimental::kVelocityHoldOptionFlag) != 0u) {
+        s.valid = j.velocityHold.Observe(t, static_cast<std::uint32_t>(c.values[7]),
+                                         c.values[8], s.score);
+    }
     bool precise = false;
     if (finishTime && reported && s.valid) {
         const std::uint64_t prestartNs = static_cast<std::uint64_t>(c.prestartDurationMs) * 1000000u;

@@ -357,6 +357,11 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
                                         static_cast<double>(publicTime - c.tickDurationMs), static_cast<double>(publicTime),
                                         0u, &reported);
     j.reported = reported ? 1u : 0u;
+    if (kind == CudaSearchEvaluatorKind::Velocity && sample.valid &&
+        (e.optionFlags & ::forevervalidator::experimental::kVelocityHoldOptionFlag) != 0u) {
+        sample.valid = j.velocityHold.Observe(t, static_cast<std::uint32_t>(e.values[7]),
+                                              e.values[8], sample.score);
+    }
     if (finishTime && reported && sample.valid) {
         const std::uint64_t prestartNs = static_cast<std::uint64_t>(c.prestartDurationMs) * 1000000u;
         const double coarseLowerMs = sample.timeMs - static_cast<double>(c.prestartDurationMs) - static_cast<double>(c.tickDurationMs);

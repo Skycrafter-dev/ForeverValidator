@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 
+#include <forevervalidator/experimental/velocity_hold.h>
+
 #include "tw_state.h"
 
 namespace tw::model {
@@ -73,6 +75,7 @@ struct JudgeState {
     std::uint8_t valid = 0u, preciseFinish = 0u, reported = 0u, targetDone = 0u;
     float previous[3] = {};
     std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
+    ::forevervalidator::experimental::VelocityHold velocityHold;
 };
 enum JudgeVerdict : std::uint8_t { kJudgeContinue = 0u, kJudgeDone = 1u, kJudgeInvalid = 2u, kJudgeUnsupported = 3u };
 struct SearchJob {

@@ -524,6 +524,8 @@ struct PhysicsSandboxCudaVelocityEvaluator {
     // The direction from the car towards point, every tick, instead.
     bool towardsPoint = false;
     PhysicsSandboxCudaVector3 point{};
+    std::uint32_t holdTicks = 1u;
+    double holdAllowedDrop = 0.0;  // fraction of the first tick's magnitude
 };
 
 struct PhysicsSandboxCudaPointEvaluator {

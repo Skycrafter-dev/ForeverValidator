@@ -50,6 +50,7 @@
 //
 // Compiled into forevervalidator_core when -DFOREVERVALIDATOR_BUILD_TWIN=ON.
 #include "simulation/backends/twin/twin_backend.h"
+#include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1148,6 +1149,7 @@ private:
         float previous[3] = {};
         std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
         PreviousTick before;   // previous[] with the rest of the previous tick
+        experimental::VelocityHold velocityHold;
         std::uint32_t objectiveCount = 0u;   // Scripted: each objective's best so far
         double objectiveScores[CudaSearchMaximumScriptedObjectives] = {};
         double metricValues[CudaSearchMaximumScriptedObjectives] = {};
@@ -1268,6 +1270,11 @@ private:
                     {before.velocity[0], before.velocity[1], before.velocity[2]},
                     static_cast<double>(publicTime - c.tickDurationMs), static_cast<double>(publicTime),
                     view.stuntsScore, &reported_);
+            if (kind == CudaSearchEvaluatorKind::Velocity && sample.valid &&
+                (c.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+                sample.valid = velocityHold_.Observe(t, static_cast<std::uint32_t>(c.evaluator.values[7]),
+                                                     c.evaluator.values[8], sample.score);
+            }
             Identify(&sample, evaluationIndex_);
             if (finishTime && reported_ && sample.valid) {
                 // RefineSearchFinishTimesKernel: the precise finish (the
@@ -1343,6 +1350,9 @@ private:
             j->reported = reported_ ? 1u : 0u;
             j->targetDone = targetDone_ ? 1u : 0u;
             j->windowsMet = windowsMet_;
+            if ((e_.config_.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+                j->velocityHold = velocityHold_;
+            }
             for (int a = 0; a < 3; ++a) j->previous[a] = before_.position[a];
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 j->before = before_;
@@ -1358,6 +1368,9 @@ private:
             evaluationIndex_ = j.evaluationIndex;
             targetDone_ = j.targetDone != 0u;
             windowsMet_ = j.windowsMet;
+            if ((e_.config_.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+                velocityHold_ = j.velocityHold;
+            }
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 before_ = j.before;
             } else {
@@ -1428,6 +1441,7 @@ private:
         std::uint32_t evaluationIndex_ = 0u;
         PreviousTick before_;
         std::uint32_t windowsMet_ = 0u;
+        experimental::VelocityHold velocityHold_;
         bool targetDone_ = false;
     };
 
@@ -2745,6 +2759,9 @@ private:
             j.reported = p.reported;
             j.targetDone = p.targetDone;
             j.windowsMet = p.windowsMet;
+            if ((jc.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+                j.velocityHold = p.velocityHold;
+            }
             for (int a = 0; a < 3; ++a) j.previous[a] = p.previous[a];
         }
         const std::uint8_t stopStatus = prefixStopVerdict_ == TickJudge::Verdict::Unsupported ? 3u : 0u;

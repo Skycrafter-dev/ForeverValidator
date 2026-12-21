@@ -218,7 +218,7 @@ struct HipSearchScriptedObjective {
 struct HipSearchEvaluatorConfiguration {
     HipSearchEvaluatorKind kind = HipSearchEvaluatorKind::FinishTime;
     std::uint32_t optionFlags = 0u;
-    // Velocity: direction 0-2, minimum alignment 3, point 4-6.
+    // Velocity: direction 0-2, minimum alignment 3, point 4-6, hold ticks 7, allowed drop fraction 8.
     // Pose: position 0-2, rotation 3-6, rotation weight 7, axis weights
     // 8-13. Distance: the CheckpointEvent selectors 0-5, car radius 6.
     double values[16]{};
