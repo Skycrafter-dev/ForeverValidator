@@ -5,6 +5,7 @@
 #include "simulation/backends/hip/hip_search_arch_adapter.h"
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/tmi_car_angles.h>
 #include "simulation/backends/gpu_memory_budget.h"
 
 #include <hip/hip_runtime.h>
@@ -2140,6 +2141,19 @@ __device__ DeviceConditionValue ConditionSource(
     case HipSearchConditionValue::PreviousYaw: return {ConditionAngles(previous.rotationQuat).x};
     case HipSearchConditionValue::PreviousPitch: return {ConditionAngles(previous.rotationQuat).y};
     case HipSearchConditionValue::PreviousRoll: return {ConditionAngles(previous.rotationQuat).z};
+    case HipSearchConditionValue::TmiYaw:
+    case HipSearchConditionValue::TmiPitch:
+    case HipSearchConditionValue::TmiRoll:
+    case HipSearchConditionValue::PreviousTmiYaw:
+    case HipSearchConditionValue::PreviousTmiPitch:
+    case HipSearchConditionValue::PreviousTmiRoll: {
+        const bool last = source >= HipSearchConditionValue::PreviousTmiYaw;
+        const auto angle = static_cast<unsigned>(source) -
+                static_cast<unsigned>(last ? HipSearchConditionValue::PreviousTmiYaw : HipSearchConditionValue::TmiYaw);
+        const auto &q = last ? previous.rotationQuat : current.rotationQuat;
+        const auto value = experimental::GameCarAnglesFromRotation(q.x, q.y, q.z, q.w);
+        return {angle == 0 ? value.yaw : angle == 1 ? value.pitch : value.roll};
+    }
     case HipSearchConditionValue::Speed: return {ConditionLength(current.linearSpeed)};
     case HipSearchConditionValue::PreviousSpeed: return {ConditionLength(previous.linearSpeed)};
     case HipSearchConditionValue::LocalSpeed: return {ConditionLength(currentLocal)};
