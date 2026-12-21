@@ -79,9 +79,71 @@ static void PromotedBoundaryInputs() {
     }
 }
 
+static void DigitalPedalRestoration() {
+    const auto at = [](const CudaSearchInputEvent *events, std::uint32_t count,
+                       std::int32_t time, DeviceControlState state = {}) {
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            if (events[i].timeMs <= time) ApplyControlEvent(state, events[i]);
+        }
+        return ControlsFromState(state);
+    };
+    for (int original = 0; original < 4; ++original) {
+        for (int changed = 0; changed < 4; ++changed) {
+            if (original == changed) continue;
+            const CudaSearchInputEvent baseline[] = {
+                {10, 1u, 1u, original & 1},
+                {10, 3u, 1u, (original >> 1) & 1},
+                {23, 3u, 1u, 1},
+                {30, 1u, 1u, 0},
+            };
+            CudaSearchInputEvent candidate[12] = {
+                baseline[0], baseline[1],
+                {20, 1u, 1u, changed & 1},
+                {20, 3u, 1u, (changed >> 1) & 1},
+                baseline[2], baseline[3],
+            }, scratch[12]{};
+            std::uint32_t count = 6;
+            // Deliberately reserve room for the two digital pedal events only.
+            if (!RestoreSegmentControls(baseline, 4, candidate, &count, 8, {}, 20))
+                throw std::runtime_error("digital restoration wanted space for a synthetic Gas event");
+            if (std::any_of(candidate, candidate + count, [](auto event) { return event.action == 2u; }))
+                throw std::runtime_error("digital-only baseline generated a Gas event");
+            count = cuda::candidate_events::NormalizeSuffix(candidate, count, scratch);
+            const auto inside = at(candidate, count, 20);
+            Require(inside.lowSpeedGateA == static_cast<float>(changed & 1));
+            Require(inside.lowSpeedGateB == static_cast<float>((changed >> 1) & 1));
+            for (const int time : {22, 23, 30, 40}) {
+                const auto expected = at(baseline, 4, time);
+                const auto actual = at(candidate, count, time);
+                Require(expected.lowSpeedGateA == actual.lowSpeedGateA &&
+                        expected.lowSpeedGateB == actual.lowSpeedGateB);
+            }
+        }
+    }
+
+    // A clipped search suffix can have a real analog pedal in the seed
+    // state, even though its visible baseline vector contains no Gas.
+    DeviceControlState initial{};
+    initial.gasTime = 5;
+    initial.gasValue = -50000;
+    const CudaSearchInputEvent baseline[]{{30, 3u, 1u, 1}};
+    CudaSearchInputEvent candidate[8]{{20, 1u, 1u, 0}, baseline[0]}, scratch[8]{};
+    std::uint32_t count = 2;
+    Require(RestoreSegmentControls(baseline, 1, candidate, &count, 8, initial, 20));
+    Require(std::any_of(candidate, candidate + count, [](auto event) {
+        return event.action == 2u && event.value == -50000;
+    }));
+    count = cuda::candidate_events::NormalizeSuffix(candidate, count, scratch);
+    const auto expected = at(baseline, 1, 23, initial);
+    const auto actual = at(candidate, count, 23, initial);
+    Require(expected.lowSpeedGateA == actual.lowSpeedGateA &&
+            expected.lowSpeedGateB == actual.lowSpeedGateB);
+}
+
 int main() {
     try {
         PromotedBoundaryInputs();
+        DigitalPedalRestoration();
         bool varied = false;
         for (std::uint32_t count = 1u; count <= 32u; ++count) {
             for (std::uint32_t changed = 1u; changed <= count; ++changed) {

@@ -76,7 +76,12 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
         std::int64_t endTimeMs) {
     DeviceControlState expected = initial;
     DeviceControlState actual = initial;
+    // The boundary snapshot can include an analog pedal from before the
+    // retained input suffix. Otherwise obey the baseline's input kinds:
+    // restoring keyboard pedals must not create an analog Gas event.
+    bool baselineHasAnalogGas = initial.gasTime != 0 || initial.gasValue != 0;
     for (std::uint32_t index = 0u; index < baselineCount; ++index) {
+        baselineHasAnalogGas |= baseline[index].action == 2u;  // Gas
         if (baseline[index].timeMs <= endTimeMs + 2)
             ApplyControlEvent(expected, baseline[index]);
     }
@@ -89,13 +94,13 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
             expected.steerLeft != actual.steerLeft ||
             expected.steerRight != actual.steerRight ||
             AnalogSteeringWins(expected) != AnalogSteeringWins(actual);
-    const bool gasChanged = expected.gasValue != actual.gasValue ||
-                            expected.accelerate != actual.accelerate ||
-                            expected.brake != actual.brake ||
-                            AnalogGasWins(expected) != AnalogGasWins(actual);
-    const std::uint32_t growth =
-            3u * (static_cast<std::uint32_t>(steerChanged) +
-                  static_cast<std::uint32_t>(gasChanged));
+    const bool digitalPedalsChanged = expected.accelerate != actual.accelerate ||
+                                      expected.brake != actual.brake;
+    const bool gasChanged = digitalPedalsChanged || (baselineHasAnalogGas &&
+            (expected.gasValue != actual.gasValue ||
+             AnalogGasWins(expected) != AnalogGasWins(actual)));
+    const std::uint32_t growth = (steerChanged ? 3u : 0u) +
+                                 (gasChanged ? (baselineHasAnalogGas ? 3u : 2u) : 0u);
     if (growth > capacity - *eventCount) return false;
     if (steerChanged) {
         const auto analogTime = static_cast<std::int32_t>(
@@ -109,11 +114,14 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
                                    expected.steerRight ? 1 : 0};
     }
     if (gasChanged) {
-        const auto analogTime = static_cast<std::int32_t>(
-                endTimeMs + (AnalogGasWins(expected) ? 2 : 1));
-        const auto digitalTime = static_cast<std::int32_t>(
-                endTimeMs + (AnalogGasWins(expected) ? 1 : 2));
-        events[(*eventCount)++] = {analogTime, 2u, 2u, expected.gasValue};
+        auto digitalTime = static_cast<std::int32_t>(endTimeMs + 2);
+        if (baselineHasAnalogGas) {
+            const bool analogWins = AnalogGasWins(expected);
+            const auto analogTime = static_cast<std::int32_t>(
+                    endTimeMs + (analogWins ? 2 : 1));
+            if (analogWins) --digitalTime;
+            events[(*eventCount)++] = {analogTime, 2u, 2u, expected.gasValue};
+        }
         events[(*eventCount)++] = {digitalTime, 1u, 1u,
                                    expected.accelerate ? 1 : 0};
         events[(*eventCount)++] = {digitalTime, 3u, 1u, expected.brake ? 1 : 0};
