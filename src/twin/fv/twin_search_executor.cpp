@@ -1274,7 +1274,8 @@ private:
             if (kind == CudaSearchEvaluatorKind::Velocity && sample.valid &&
                 (c.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 sample.valid = velocityHold_.Observe(t, static_cast<std::uint32_t>(c.evaluator.values[7]),
-                                                     c.evaluator.values[8], sample.score);
+                                                     c.evaluator.values[8], sample.score,
+                                                     static_cast<std::uint32_t>(c.evaluator.values[9]));
             }
             Identify(&sample, evaluationIndex_);
             if (finishTime && reported_ && sample.valid) {

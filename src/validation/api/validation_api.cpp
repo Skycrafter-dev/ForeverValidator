@@ -2446,10 +2446,13 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[4] = evaluator.point.x;
                     result.values[5] = evaluator.point.y;
                     result.values[6] = evaluator.point.z;
-                    if (evaluator.holdTicks > 1u) {
+                    const auto alignmentTicks = evaluator.alignmentEnabled
+                            ? evaluator.alignmentHoldTicks : 1u;
+                    if (evaluator.holdTicks > 1u || alignmentTicks > 1u) {
                         result.optionFlags |= kVelocityHoldOptionFlag;
                         result.values[7] = static_cast<double>(evaluator.holdTicks);
                         result.values[8] = evaluator.holdAllowedDrop;
+                        result.values[9] = static_cast<double>(alignmentTicks);
                     }
                 } else if constexpr (std::is_same_v<
                                              T,
@@ -4419,11 +4422,12 @@ PromotePhysicsSandboxCudaSearchSession(
         if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(
                     &configuration.evaluator)) {
             if (velocity->holdTicks < 1u || velocity->holdTicks > kMaxVelocityHoldTicks ||
+                velocity->alignmentHoldTicks < 1u || velocity->alignmentHoldTicks > kMaxVelocityHoldTicks ||
                 !std::isfinite(velocity->holdAllowedDrop) || velocity->holdAllowedDrop < 0.0 ||
                 velocity->holdAllowedDrop > 1.0) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                    "invalid sustained velocity settings"));
+                                    "invalid velocity speed or direction hold settings"));
             }
         }
         if (const auto *pose = std::get_if<PhysicsSandboxCudaPoseEvaluator>(
@@ -4455,7 +4459,8 @@ PromotePhysicsSandboxCudaSearchSession(
             if (const auto *velocity = std::get_if<
                         PhysicsSandboxCudaVelocityEvaluator>(
                                 &configuration.evaluator)) {
-                unsupported = velocity->towardsPoint || velocity->holdTicks > 1u;
+                unsupported = velocity->towardsPoint || velocity->holdTicks > 1u ||
+                              (velocity->alignmentEnabled && velocity->alignmentHoldTicks > 1u);
             } else if (const auto *pose = std::get_if<
                                PhysicsSandboxCudaPoseEvaluator>(
                                        &configuration.evaluator)) {
