@@ -874,6 +874,15 @@ public:
                 source.options.verifyWinners || recorder_ != nullptr || checkBranching_) {
                 return fail("not the same search");
             }
+            if (config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow &&
+                (configuration.pathReference != config_.pathReference ||
+                 configuration.pathSettings.startMs != config_.pathSettings.startMs ||
+                 configuration.pathSettings.finishByMs != config_.pathSettings.finishByMs ||
+                 configuration.pathSettings.tickMs != config_.pathSettings.tickMs ||
+                 configuration.pathSettings.band != config_.pathSettings.band ||
+                 configuration.pathSettings.corridorM != config_.pathSettings.corridorM)) {
+                return fail("changed Path reference or window");
+            }
             const std::uint32_t evaluationTicks = static_cast<std::uint32_t>(
                     (configuration.evaluationEndTimeMs - configuration.evaluationStartTimeMs) / configuration.tickDurationMs + 1);
             if (configuration.evaluationEndTimeMs < configuration.evaluationStartTimeMs || configuration.baselineTicks.empty() ||
@@ -1874,12 +1883,22 @@ private:
     // state (without identity) after every tick until its first verdict other than Continue. A candidate's judge
     // after its first t ticks is that state with the candidate's identity (the samples depend on the trajectory
     // only; within a candidate the event count never decides), so PrepareSlot takes it instead of judging again.
+    std::size_t PathPrefixLimit() const {
+        if (config_.evaluator.kind != CudaSearchEvaluatorKind::PathFollow)
+            return std::numeric_limits<std::size_t>::max();
+        // Keep shared physics snapshots strictly before the first scoring
+        // tick. PrefixJudge has no chronological Path frontier to export.
+        const auto first = (config_.evaluationStartTimeMs - config_.branchTimeMs) /
+                config_.tickDurationMs;
+        return static_cast<std::size_t>(std::max<std::int64_t>(0, first - 1));
+    }
+
     void BuildPrefix(bool baseline, const DeviceSample &incumbent) {
         prefix_.clear();
         prefixStop_ = std::numeric_limits<std::uint32_t>::max();
         prefixStopVerdict_ = TickJudge::Verdict::Continue;
         if (snapControls_.empty() || perCandidatePrefix_) return;
-        const std::size_t n = std::min(snapControls_.size(), snapStates_.size());
+        const std::size_t n = std::min({snapControls_.size(), snapStates_.size(), PathPrefixLimit()});
         prefix_.reserve(n);
         TickJudge judge(*this, 0u, 0u, baseline, 0u, incumbent);
         EvaluationView view;
@@ -1932,7 +1951,7 @@ private:
         std::uint32_t firstChange = 0u;
         if (!snapControls_.empty()) {
             const std::uint32_t same = static_cast<std::uint32_t>(
-                    std::min<std::size_t>({sw->controls.size(), snapControls_.size(), snapStates_.size()}));
+                    std::min({sw->controls.size(), snapControls_.size(), snapStates_.size(), PathPrefixLimit()}));
             while (firstChange < same && sw->controls[firstChange] == snapControls_[firstChange]) ++firstChange;
         }
         // the shared prefix's judge: the batch's baseline judge after tick firstChange - 1 (BuildPrefix), or where
@@ -2324,12 +2343,15 @@ private:
 
     bool InitGpu(std::string *diagnostic) {
         const char *engine = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_ENGINE");
-        if (engine != nullptr && std::strcmp(engine, "cpu") == 0) return true;   // the CPU twin even when asked for the GPU
-        if (!source_.options.gpu && (engine == nullptr || std::strcmp(engine, "gpu") != 0)) return true;
-        if (config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow) {
-            if (diagnostic) *diagnostic = "twin search: the device Path judge is not available";
-            return false;
+        const bool path = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
+        if (engine != nullptr && std::strcmp(engine, "cpu") == 0) {
+            if (path && source_.options.gpu) {
+                if (diagnostic) *diagnostic = "twin search: the device Path request was overridden to CPU";
+                return false;
+            }
+            return true; // other evaluators retain their deliberate CPU override
         }
+        if (!source_.options.gpu && (engine == nullptr || std::strcmp(engine, "gpu") != 0)) return true;
 #if FOREVERVALIDATOR_TWIN_GPU
         auto fail = [&](std::string message) {
             if (diagnostic) *diagnostic = "twin search (gpu): " + message;
@@ -2350,6 +2372,7 @@ private:
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);
         const char *schedule = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SCHEDULE");
         if (gpuTargets_ && (perCandidatePrefix_ || (schedule != nullptr && std::strcmp(schedule, "tick") == 0))) {
+            if (path) return fail("native Path follow needs the grouped lane schedule");
             // programs that read the candidate's iteration (no shared prefix), or the tick schedule (no tick events)
             std::fprintf(stderr, "twin search (gpu): this target runs on the CPU twin\n");
             return true;
@@ -2389,6 +2412,12 @@ private:
                 return fail(error);
             }
         }
+        if (path) {
+            if (!config_.pathReference || !gpu_->SetPath(config_.pathReference->View(), config_.pathSettings, &error)) {
+                gpu_.reset();
+                return fail(error.empty() ? "missing native Path reference" : error);
+            }
+        }
         if (const char *order = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER"); order != nullptr && std::strcmp(order, "length") == 0) {
             gpuLexOrder_ = false;
         }
@@ -2408,6 +2437,11 @@ private:
         }
         if (const char *chunk = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK"); chunk != nullptr && *chunk != '\0') {
             gpuChunk_ = static_cast<std::uint32_t>(std::strtoul(chunk, nullptr, 10));
+        }
+        if (path) {
+            const auto upper = static_cast<std::uint32_t>(gpu_->MaximumPathJobs());
+            if (upper == 0u) return fail("Path workspace cannot fit one lane");
+            gpuChunk_ = gpuChunk_ == 0u ? upper : std::min(gpuChunk_, upper);
         }
         // the per-candidate host work on the device (twin_search_device.cu; FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN=host: on the
         // session's threads, as round 1)

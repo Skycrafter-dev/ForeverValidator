@@ -4642,11 +4642,10 @@ PromotePhysicsSandboxCudaSearchSession(
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest, why));
             };
-            // Whole contiguous frontier in the exact local device lanes
-            // and CPU Twin. Do not use a sparse or replayed judge on Twin GPU.
-            if (useVulkan || (useTwin && (configuration.twin->gpu ||
-                    configuration.twin->debugDelegateToOptimizedCpu))) {
-                return failPath("native Path follow needs exact CUDA/HIP or CPU Twin");
+            // No sparse or delegated judge: every engine must deliver its
+            // own consecutive native ticks to the Path frontier.
+            if (useVulkan || (useTwin && configuration.twin->debugDelegateToOptimizedCpu)) {
+                return failPath("native Path follow requires local exact CUDA/HIP or native Twin");
             }
             if (configuration.condition || !configuration.mutationSegments.empty() ||
                 configuration.orderedAdmission || !configuration.scoringReadFields.empty()) {

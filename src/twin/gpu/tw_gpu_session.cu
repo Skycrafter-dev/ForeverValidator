@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "tw_gpu_packs.cuh"
 #include "tw_gpu_session.h"
 #include "tw_gpu_util.cuh"
+#include "../../simulation/backends/gpu_memory_budget.h"
 // tw_gpu_tick.cuh defines RunSubstep out of line (__noinline__ without inline): a second translation unit that
 // includes it collides with tw_gpu_queue.cu's at the device link, so this one's copies get their own names.
 #define RunSubstep RunSubstepSession
@@ -382,6 +384,31 @@ __device__ __forceinline__ void Remember(const model::TwinState &s, PreviousTick
     p.counters[3] = s.finishCount;
 }
 
+namespace path_follow = ::forevervalidator::experimental::search_path;
+
+__device__ __noinline__ std::uint8_t OnPathTick(const JudgeConfig &c, std::uint32_t job,
+                                                std::uint32_t tick, const model::TwinState &s,
+                                                JudgeState &j) {
+    const auto timeMs = c.branchTimeMs + static_cast<std::int64_t>(tick + 1u) * c.tickDurationMs;
+    if (timeMs < c.pathSettings.startMs) return kJudgeContinue;
+    auto &judge = c.pathJudges[job];
+    const auto off = static_cast<std::size_t>(job) * c.pathCapacity;
+    const path_follow::Workspace workspace{{c.pathFrontiers + 2u*off,
+            c.pathFrontiers + 2u*off + c.pathCapacity}, c.pathQueue + off, c.pathCapacity};
+    const auto sample = path_follow::Advance(c.pathReference, c.pathSettings, workspace, judge,
+            timeMs, {s.pos[0],s.pos[1],s.pos[2]}, s.raceCompleted != 0u);
+    if (sample.valid) {
+        j.valid = 1u;
+        j.score = sample.score;
+        j.timeMs = static_cast<double>(sample.timeMs);
+        j.detail0 = sample.progressM;
+        j.detail1 = sample.worstErrorM;
+        j.evaluationTick = j.evaluationIndex;
+    }
+    ++j.evaluationIndex;
+    return judge.done ? (sample.valid ? kJudgeDone : kJudgeInvalid) : kJudgeContinue;
+}
+
 __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, std::uint32_t n, const model::TwinState *starts,
                              const std::uint32_t *controls, SearchResult *results, KernelStats *stats, bool clocks) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -392,6 +419,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     model::TwinState finishStart;
     SearchResult r;
     r.judge = job.judge;
+    if (c.pathJudges != nullptr) c.pathJudges[i] = {};
     r.poseCount = 0u;
     r.poseOverflow = 0u;
     PoseTrack pt{0.0, false};
@@ -415,7 +443,9 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             finished = true;
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
-        if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
+        if (c.pathJudges != nullptr) {
+            verdict = OnPathTick(c, i, job.firstTick + k, s, r.judge);
+        } else if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
             verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, job.iteration, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
             Remember(s, previous);
@@ -532,7 +562,10 @@ struct LaneJobs {
         r.poseCount = 0u;
         r.poseOverflow = 0u;
         pt = PoseTrack{0.0, false};
-        if (c->targets != 0u) {
+        if (c->pathJudges != nullptr) {
+            c->pathJudges[j] = {};
+            previous = {};
+        } else if (c->targets != 0u) {
             Remember(starts[job.start], previous);
             fvjudge::RememberValues(*c, starts[job.start], previous);
         }
@@ -547,7 +580,9 @@ struct LaneJobs {
             finished = true;
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
-        if (c->targets != 0u) {
+        if (c->pathJudges != nullptr) {
+            verdict = OnPathTick(*c, j, firstTick + t, s, r.judge);
+        } else if (c->targets != 0u) {
             verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
             Remember(s, previous);
@@ -626,6 +661,8 @@ struct Pinned {
 struct JobSet {
     Pinned hJobs, hControls, hResults;
     Grow dJobs, dControls, dResults;
+    DevBuffer pathJudges, pathFrontiers, pathQueue;
+    std::size_t pathJobs = 0u;
     Pinned hScripted;   // Scripted: the jobs' objectives for the next Submit (scriptedJobs of them), then its results
     Grow dScripted;
     std::size_t scriptedJobs = 0u;
@@ -665,6 +702,9 @@ struct SearchEngine::Dev {
     const model::TwinState *Starts() const { return static_cast<const model::TwinState *>(starts[startsAt].ptr); }
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer evaluator, condition, tables;   // SetTargets
+    DevBuffer pathPoints, pathArcs;            // SetPath
+    path_follow::Reference pathReference{};
+    path_follow::Settings pathSettings{};
     JobSet sets[kMaxSets];
     int used = 2;                          // SetSets
     unsigned long long tailLastEnd = 0u;   // FOREVERVALIDATOR_TWIN_GPU_TAIL: the last batch's kernel end (globaltimer)
@@ -753,7 +793,9 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
     return true;
 }
 
-std::size_t SearchEngine::WorldBytes() const { return dev_ ? dev_->collision.Bytes() : 0u; }
+std::size_t SearchEngine::WorldBytes() const {
+    return dev_ ? dev_->collision.Bytes() + dev_->pathPoints.bytes + dev_->pathArcs.bytes : 0u;
+}
 
 namespace {
 // FOREVERVALIDATOR_TWIN_GPU_SCHEDULE: lanes (default, the lockstep lane runner) | tick (one job a thread, RunTick)
@@ -916,14 +958,61 @@ std::size_t SearchEngine::SetBytes() const {
     const JobSet &js = dev_->sets[0];
     return js.space.tickStart.bytes + js.space.end.bytes + js.space.finishStart.bytes + js.space.park.bytes + js.space.next.bytes +
            js.dResults.b.bytes + js.dJobs.b.bytes +
-           js.dControls.b.bytes + js.tail.bytes;
+           js.dControls.b.bytes + js.tail.bytes + js.pathJudges.bytes + js.pathFrontiers.bytes + js.pathQueue.bytes;
+}
+
+bool SearchEngine::SetPath(path_follow::Reference reference, path_follow::Settings settings, std::string *error) {
+    if (!dev_ || dev_->pathReference.count != 0u || !reference.points || !reference.arcs ||
+        reference.count < 2u || reference.count > path_follow::kMaxPoints ||
+        path_follow::ProjectionCapacity(settings.band) == 0u) {
+        if (error) *error = "Twin GPU Path reference is invalid or already set";
+        return false;
+    }
+    auto &d = *dev_;
+    if (!d.pathPoints.Put(reference.points, reference.count * sizeof(path_follow::Position), error) ||
+        !d.pathArcs.Put(reference.arcs, reference.count * sizeof(double), error)) return false;
+    d.pathSettings = settings;
+    d.pathReference = {static_cast<const path_follow::Position *>(d.pathPoints.ptr),
+                       static_cast<const double *>(d.pathArcs.ptr), reference.exit, reference.count};
+    return true;
+}
+
+std::size_t SearchEngine::MaximumPathJobs() const {
+    if (!dev_ || dev_->pathReference.count == 0u) return std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t byteBudget = 32u * 1024u * 1024u;
+    const auto cap = path_follow::ProjectionCapacity(dev_->pathSettings.band);
+    const auto laneBytes = sizeof(path_follow::Judge) +
+            cap * (2u * sizeof(path_follow::Projection) + sizeof(std::uint16_t));
+    return byteBudget / (dev_->used * laneBytes);
 }
 
 bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *error) {
     jobs = std::max<std::size_t>(jobs, 1u);
     controls = std::max<std::size_t>(controls, 1u);
+    if (jobs > MaximumPathJobs()) {
+        if (error) *error = "Twin GPU Path working-set cap";
+        return false;
+    }
     for (int set = 0; set < dev_->used; ++set) {
         JobSet &js = dev_->sets[set];
+        if (dev_->pathReference.count != 0u && jobs > js.pathJobs) {
+            const auto cap = path_follow::ProjectionCapacity(dev_->pathSettings.band);
+            const auto judgesBytes = jobs * sizeof(path_follow::Judge);
+            const auto frontierBytes = 2u * jobs * cap * sizeof(path_follow::Projection);
+            const auto queueBytes = jobs * cap * sizeof(std::uint16_t);
+            std::size_t free = 0, total = 0;
+            if (!Check(cudaMemGetInfo(&free, &total), "Twin Path memory headroom", error) ||
+                !::forevervalidator::simulation::GpuAllocationFitsBudget(judgesBytes + frontierBytes + queueBytes,
+                                                                         free, total)) {
+                if (error && error->empty()) *error = "Twin GPU Path allocation exceeds device memory headroom";
+                return false;
+            }
+            js.pathJobs = 0u; // a partial allocation must not leave a usable capacity
+            if (!js.pathJudges.Alloc(judgesBytes, error) ||
+                !js.pathFrontiers.Alloc(frontierBytes, error) ||
+                !js.pathQueue.Alloc(queueBytes, error)) return false;
+            js.pathJobs = jobs;
+        }
         // the lanes only grow (as ReserveJobs): a smaller batch (the session's baseline, one slot) does not shrink them, so the
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
@@ -972,6 +1061,18 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         !Check(cudaMemsetAsync(js.stats.ptr, 0, sizeof(KernelStats), js.stream), "stats", error))
         return false;
     JudgeConfig config = given;
+    if (d.pathReference.count != 0u) {
+        if (n > js.pathJobs) {
+            if (error) *error = "Twin GPU Path batch exceeds its reserved job slots";
+            return false;
+        }
+        config.pathReference = d.pathReference;
+        config.pathSettings = d.pathSettings;
+        config.pathCapacity = path_follow::ProjectionCapacity(d.pathSettings.band);
+        config.pathJudges = static_cast<path_follow::Judge *>(js.pathJudges.ptr);
+        config.pathFrontiers = static_cast<path_follow::Projection *>(js.pathFrontiers.ptr);
+        config.pathQueue = static_cast<std::uint16_t *>(js.pathQueue.ptr);
+    }
     if (config.targets != 0u) {
         config.evaluator = d.evaluator.ptr;
         config.condition = d.condition.ptr;

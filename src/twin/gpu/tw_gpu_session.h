@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include <forevervalidator/experimental/native_search_path.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 
 #include "tw_state.h"
@@ -65,6 +66,14 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    // Path storage is keyed by job, never by its scheduler lane: parked
+    // jobs can resume in a different lane with their frontier intact.
+    ::forevervalidator::experimental::search_path::Reference pathReference;
+    ::forevervalidator::experimental::search_path::Settings pathSettings;
+    ::forevervalidator::experimental::search_path::Judge *pathJudges = nullptr;
+    ::forevervalidator::experimental::search_path::Projection *pathFrontiers = nullptr;
+    std::uint16_t *pathQueue = nullptr;
+    std::uint32_t pathCapacity = 0u;
     // Capture-only probe of a known winner, never part of ordinary judging.
     std::uint32_t scoringTick = UINT32_MAX;
     std::uint32_t scoringCount = 0u;
@@ -155,6 +164,10 @@ public:
     std::size_t TargetBytes() const;   // sizeof the evaluator configuration the device reads
     bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField, const unsigned char *tables,
                     std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
+    // Before reserving any job sets, upload one immutable Path reference.
+    bool SetPath(::forevervalidator::experimental::search_path::Reference reference,
+                 ::forevervalidator::experimental::search_path::Settings settings, std::string *error);
+    std::size_t MaximumPathJobs() const;
     // After draining the batch, replay one winning GPU job to its scored
     // tick and read its native condition fields, without rejudging it.
     bool CaptureScoringReadings(const JudgeConfig &config, const SearchJob &job,
