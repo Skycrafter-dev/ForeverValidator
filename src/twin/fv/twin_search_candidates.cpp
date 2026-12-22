@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/trigger_blend.h>
@@ -70,11 +71,12 @@ cuda_search_detail::DeviceSample EvaluateSearchState(const CudaSearchEvaluatorCo
                                     stuntsScore, reported);
 }
 
-bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
+bool EvaluateSearchCondition(const CudaSearchEvaluatorConfiguration &evaluator,
+                             const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                              const ProgramClock &clock, double raceTimeMs, const double *previous) {
     return extracted::EvaluateCondition(instructions, count, state, iteration, clock.lastImprovementSeconds,
-                                        clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs, previous);
+                                        clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs, previous, &evaluator);
 }
 
 CudaSearchScoringReading ReadScoringField(

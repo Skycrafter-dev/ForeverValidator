@@ -4,6 +4,7 @@
 #include "simulation/backends/hip/generated/hip_search_executor.h"
 #include "simulation/backends/hip/hip_search_arch_adapter.h"
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
@@ -2268,6 +2269,59 @@ __device__ void ReadPreviousValues(
     }
 }
 
+// Matches the CPU ConditionProgram's current-state collision distance.
+// Unlike the ordinary Distance target, this uses neither a coarse far-field
+// value nor a route proxy. Moving wheels are the native judge's current poses.
+__device__ __noinline__ double CarTriggerDistanceAtState(
+        const HipSearchEvaluatorConfiguration &evaluator,
+        const HipCandidatePhysicsState &state, double selector) {
+    namespace metric = ::forevervalidator::experimental::car_trigger_distance;
+    const auto asVec = [](const GmVec3 &value) -> metric::Vec { return {value.x, value.y, value.z}; };
+    const auto &body = state.body.current;
+    const metric::Vec position = asVec(body.position);
+    const auto &q = body.rotationQuat;
+    const metric::Quat rotation{q.x, q.y, q.z, q.w};
+    double best = DBL_MAX;
+    for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
+        const double *trigger = evaluator.distanceTriggers[i];
+        // The table tags finish as -1; the script requests it as -2.
+        if (selector == -2.0 ? trigger[0] != -1.0
+                : selector == -1.0 ? trigger[0] < 0.0 : trigger[0] != selector) continue;
+        const auto first = static_cast<std::uint32_t>(trigger[1]);
+        const auto count = static_cast<std::uint32_t>(trigger[2]);
+        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+            const double *shape = evaluator.distanceShapes[s];
+            const metric::Vec radii{shape[7], shape[8], shape[9]};
+            const auto wheel = evaluator.distanceShapeWheels[s];
+            metric::Pose pose{};
+            if (wheel >= 0) {
+                if (static_cast<std::uint32_t>(wheel) >= hip::facts::WheelCount(state.vehicle))
+                    return DBL_MAX;
+                const auto &local = state.vehicle.wheels.values[wheel].currentPose;
+                pose = metric::WheelPose(position, rotation, asVec(local.translation),
+                                         asVec(local.rotation.basisX), asVec(local.rotation.basisY),
+                                         asVec(local.rotation.basisZ), radii);
+            } else {
+                pose = metric::BodyPose(position, rotation, {shape[0], shape[1], shape[2]},
+                                        {shape[3], shape[4], shape[5], shape[6]}, radii);
+            }
+            const auto &c = pose.center;
+            const double dx = fmax(fmax(trigger[3] - c.x, 0.0), c.x - trigger[6]);
+            const double dy = fmax(fmax(trigger[4] - c.y, 0.0), c.y - trigger[7]);
+            const double dz = fmax(fmax(trigger[5] - c.z, 0.0), c.z - trigger[8]);
+            const double radius = fmax(fmax(radii.x, radii.y), radii.z);
+            if (sqrt(dx * dx + dy * dy + dz * dz) - radius >= best) continue;
+            for (std::uint32_t t = first; t < first + count; ++t) {
+                const double *triangle = evaluator.distanceTriangles[t];
+                const double distance = metric::Measure(pose, {triangle[0], triangle[1], triangle[2]},
+                        {triangle[3], triangle[4], triangle[5]}, {triangle[6], triangle[7], triangle[8]});
+                if (distance < best) best = distance;
+            }
+        }
+    }
+    return best;
+}
+
 struct DeviceExpressionResult {
     double value = 0.0;
     bool valid = false;
@@ -2282,7 +2336,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         double lastRestartTimeSeconds,
         double currentTimeSeconds,
         double raceTimeMs,
-        const double *previous) {
+        const double *previous,
+        const HipSearchEvaluatorConfiguration *geometry) {
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -2298,6 +2353,13 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         if (instruction.opcode == HipSearchConditionOpcode::ConstantVector) {
             if (size >= 32u) return {};
             stack[size++] = {instruction.x, instruction.y, instruction.z, true};
+            continue;
+        }
+        if (instruction.opcode == HipSearchConditionOpcode::CarTriggerDistance) {
+            if (size >= 32u || geometry == nullptr) return {};
+            const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x);
+            if (distance == DBL_MAX || !isfinite(distance)) return {};
+            stack[size++] = {distance};
             continue;
         }
         if (instruction.opcode == HipSearchConditionOpcode::Previous) {
@@ -2412,11 +2474,12 @@ __device__ bool EvaluateCondition(
         double lastRestartTimeSeconds,
         double currentTimeSeconds,
         double raceTimeMs,
-        const double *previous) {
+        const double *previous,
+        const HipSearchEvaluatorConfiguration *geometry) {
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
-            currentTimeSeconds, raceTimeMs, previous);
+            currentTimeSeconds, raceTimeMs, previous, geometry);
     return result.valid && result.value != 0.0;
 }
 
@@ -2443,7 +2506,7 @@ __device__ bool ConditionWindowsTick(
             const bool holds = EvaluateCondition(
                     condition + window.first, window.count, state, iterationCount,
                     lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime), previous);
+                    static_cast<double>(publicTime), previous, &evaluator);
             if (window.once != 0u) {
                 if (holds) *met |= bit;
             } else if (!holds) {
@@ -2488,7 +2551,7 @@ __device__ bool UpdateScriptedSample(
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
                 lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
-                previous);
+                previous, &evaluator);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -4320,7 +4383,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                     baseline ? 0u : candidateId + 1u,
                     lastImprovementTimeSeconds,
                     lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime), previousValues)) {
+                    static_cast<double>(publicTime), previousValues, &configuredEvaluator)) {
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;
             continue;

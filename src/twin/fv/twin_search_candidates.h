@@ -98,7 +98,8 @@ struct ProgramClock {
 // FV's CUDA EvaluateCondition, verbatim: the condition program on the state
 // (body.current, body.temporary = the previous tick, vehicle, race) at a race time.
 // `previous`: the values its Previous instructions read (ReadSearchPreviousValues on the previous tick's state).
-bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
+bool EvaluateSearchCondition(const CudaSearchEvaluatorConfiguration &evaluator,
+                             const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                              const ProgramClock &clock, double raceTimeMs, const double *previous);
 CudaSearchScoringReading ReadScoringField(

@@ -64,6 +64,7 @@ ENTITIES = (
     "ConditionAngles",
     "ConditionSource",
     "ReadPreviousValues",
+    "CarTriggerDistanceAtState",
     "struct DeviceExpressionResult",
     "EvaluateExpression",
     "EvaluateCondition",

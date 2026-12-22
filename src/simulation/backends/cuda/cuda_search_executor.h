@@ -101,6 +101,9 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     // value's place among CudaSearchEvaluatorConfiguration::previousValues
     // in x
     Previous,
+    // Push the current car's signed collision-shape distance. x is -2
+    // (finish), -1 (nearest checkpoint), or the zero-based checkpoint slot.
+    CarTriggerDistance,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {
@@ -233,7 +236,7 @@ struct CudaSearchEvaluatorConfiguration {
     // triangle, triangle count, box min xyz, box max xyz), their triangles
     // (a, b, c) in world space, and the car's collision shapes, car-local
     // (centre, rotation x y z w, radii).
-    std::uint32_t distanceTriggerCount = 0u;
+    std::uint32_t distanceTriggerCount = 0u;  // prefix for the ordinary Distance target
     std::uint32_t distanceTriangleCount = 0u;
     std::uint32_t distanceShapeCount = 0u;
     double distanceTriggers[CudaSearchMaximumDistanceTriggers][9]{};
@@ -269,6 +272,9 @@ struct CudaSearchEvaluatorConfiguration {
     // (ReadPreviousValues).
     std::uint32_t previousValueCount = 0u;
     CudaSearchConditionValue previousValues[CudaSearchMaximumPreviousValues]{};
+    // Append these host/device-only extensions after the Vulkan layout.
+    std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
+    std::int32_t distanceShapeWheels[CudaSearchMaximumDistanceShapes]{}; // -1 for chassis
 };
 
 struct CudaSearchConditionConfiguration {

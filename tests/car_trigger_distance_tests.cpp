@@ -40,5 +40,18 @@ int main() {
     const double edge = UnitTriangleDistance({2, -3, 1}, {2, 3, 1}, {5, 0, 1}, {1, 1, 1});
     Check(std::abs(edge - (std::sqrt(5.0) - 1.0)) < 1e-14,
           "edge region selects the actual closest point on the edge");
-    std::cout << "signed car-trigger geometry: face, depth, contact, winding, corner and edge passed\n";
+    namespace distance = forevervalidator::experimental::car_trigger_distance;
+    const distance::Quat turned{0, 0, std::sqrt(0.5), std::sqrt(0.5)};
+    const Vec a{-3, 1.5, -3}, b{3, 1.5, -3}, c{0, 1.5, 3};
+    const auto body = distance::BodyPose({}, turned, {}, {}, {0.2, 0.3, 0.4});
+    const auto lifted = distance::WheelPose({}, turned, {1.15, 0, 0},
+                                            {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0.4, 0.3, 0.2});
+    const auto compressed = distance::WheelPose({}, turned, {1.05, 0, 0},
+                                                {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0.4, 0.3, 0.2});
+    Check(std::abs(distance::Measure(body, a, b, c) - 1.3) < 1e-14,
+          "rotated chassis radius did not follow body orientation");
+    Check(std::abs(distance::Measure(lifted, a, b, c) + 0.05) < 1e-14 &&
+          std::abs(distance::Measure(compressed, a, b, c) - 0.05) < 1e-14,
+          "moving wheel contact did not cross the plane while the chassis stayed away");
+    std::cout << "signed trigger geometry: face, depth, contact, winding, corner, edge and moving pose passed\n";
 }

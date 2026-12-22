@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include <forevervalidator/experimental/around_walls_table.h>
+#include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/trigger_blend.h>
@@ -316,7 +317,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     if (c.conditionCount != 0u &&
         !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, iteration,
-                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values)) {
+                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values, &e)) {
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
     }

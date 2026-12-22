@@ -2299,70 +2299,54 @@ bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
     return fits;
 }
 
-// The Distance evaluator's triggers, their triangles and the car shapes,
-// from the loaded map. False when the target is missing or too large for
-// the GPU.
-bool FillDistanceGeometry(
-        const ReplaySimulationSession &session,
-        const ReplaySimulationDefinition &definition,
+// The ordinary Distance target keeps its selected triggers as a prefix.
+// Explicit car-to-trigger expressions may append surfaces without changing
+// that prefix or its around-walls table indexing.
+bool AppendDistanceTrigger(
+        const ReplayCheckpointTriggerSurface &surface,
         simulation::CudaSearchEvaluatorConfiguration *configuration,
-        std::string *error) {
-    const bool finish = configuration->values[0] != 0.0;
-    const bool anySlot = configuration->values[3] < 0.0;
-    const auto slot = static_cast<std::uint32_t>(
-            anySlot ? 0.0 : configuration->values[3]);
-    std::uint32_t triggers = 0u;
-    std::uint32_t count = 0u;
-    for (const ReplayCheckpointTriggerSurface &surface :
-         session.CheckpointTriggerSurfaces()) {
-        const bool finishLine = surface.role !=
-                PhysicsSandboxCheckpointTriggerRole::Checkpoint;
-        if (finish != finishLine ||
-            (!finish && !anySlot && surface.checkpointSlot != slot)) {
-            continue;
-        }
-        if (triggers == simulation::CudaSearchMaximumDistanceTriggers) {
-            *error = "the target has too many triggers for the GPU";
-            return false;
-        }
-        double *trigger = configuration->distanceTriggers[triggers++];
-        trigger[0] = finishLine ? -1.0 : static_cast<double>(surface.checkpointSlot);
-        trigger[1] = count;
-        double minimum[3] = {1e300, 1e300, 1e300};
-        double maximum[3] = {-1e300, -1e300, -1e300};
-        for (const ReplayStaticCollisionTriangle &triangle :
-             surface.triangles) {
-            if (count == simulation::CudaSearchMaximumDistanceTriangles) {
-                *error = "the target's triggers have too many triangles for the GPU";
-                return false;
-            }
-            const GmVec3 *corners[3] = {&triangle.a, &triangle.b, &triangle.c};
-            for (std::size_t corner = 0u; corner < 3u; ++corner) {
-                const double point[3] = {corners[corner]->x, corners[corner]->y,
-                                         corners[corner]->z};
-                for (std::size_t axis = 0u; axis < 3u; ++axis) {
-                    configuration->distanceTriangles[count][corner * 3u + axis] =
-                            point[axis];
-                    minimum[axis] = std::min(minimum[axis], point[axis]);
-                    maximum[axis] = std::max(maximum[axis], point[axis]);
-                }
-            }
-            ++count;
-        }
-        trigger[2] = count - trigger[1];
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            trigger[3u + axis] = minimum[axis];
-            trigger[6u + axis] = maximum[axis];
-        }
-    }
-    if (count == 0u) {
-        *error = finish ? "this map has no finish"
-                        : "this map has no checkpoint at that map slot";
+        std::uint32_t &triggers, std::uint32_t &count, std::string *error) {
+    const bool finishLine = surface.role != PhysicsSandboxCheckpointTriggerRole::Checkpoint;
+    if (triggers == simulation::CudaSearchMaximumDistanceTriggers) {
+        *error = "the target has too many triggers for the GPU";
         return false;
     }
-    configuration->distanceTriggerCount = triggers;
-    configuration->distanceTriangleCount = count;
-    const PhysicsSandboxSceneView scene = BuildSandboxScene(session, definition);
+    double *trigger = configuration->distanceTriggers[triggers++];
+    trigger[0] = finishLine ? -1.0 : static_cast<double>(surface.checkpointSlot);
+    trigger[1] = count;
+    double minimum[3] = {1e300, 1e300, 1e300};
+    double maximum[3] = {-1e300, -1e300, -1e300};
+    for (const ReplayStaticCollisionTriangle &triangle :
+         surface.triangles) {
+        if (count == simulation::CudaSearchMaximumDistanceTriangles) {
+            *error = "the target's triggers have too many triangles for the GPU";
+            return false;
+        }
+        const GmVec3 *corners[3] = {&triangle.a, &triangle.b, &triangle.c};
+        for (std::size_t corner = 0u; corner < 3u; ++corner) {
+            const double point[3] = {corners[corner]->x, corners[corner]->y,
+                                     corners[corner]->z};
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                configuration->distanceTriangles[count][corner * 3u + axis] =
+                        point[axis];
+                minimum[axis] = std::min(minimum[axis], point[axis]);
+                maximum[axis] = std::max(maximum[axis], point[axis]);
+            }
+        }
+        ++count;
+    }
+    trigger[2] = count - trigger[1];
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        trigger[3u + axis] = minimum[axis];
+        trigger[6u + axis] = maximum[axis];
+    }
+    return true;
+}
+
+bool FillDistanceShapes(
+        const PhysicsSandboxSceneView &scene,
+        simulation::CudaSearchEvaluatorConfiguration *configuration,
+        double *bodyBoundRadius, std::string *error) {
     double radius = 0.0;
     std::uint32_t shapes = 0u;
     for (const PhysicsSandboxEllipsoid &ellipsoid : scene.carEllipsoids) {
@@ -2376,6 +2360,10 @@ bool FillDistanceGeometry(
         }
         configuration->distanceShapeSources[shapes] =
                 static_cast<std::uint32_t>(&ellipsoid - scene.carEllipsoids.data());
+        const auto shapeIndex = static_cast<std::int32_t>(configuration->distanceShapeSources[shapes]);
+        const auto wheel = std::find(scene.carWheelShapes.begin(), scene.carWheelShapes.end(), shapeIndex);
+        configuration->distanceShapeWheels[shapes] = wheel == scene.carWheelShapes.end()
+                ? -1 : static_cast<std::int32_t>(wheel - scene.carWheelShapes.begin());
         double *shape = configuration->distanceShapes[shapes++];
         shape[0] = ellipsoid.position.x;
         shape[1] = ellipsoid.position.y;
@@ -2393,11 +2381,48 @@ bool FillDistanceGeometry(
                                   std::max({shape[7], shape[8], shape[9]}));
     }
     configuration->distanceShapeCount = shapes;
+    *bodyBoundRadius = radius;
+    return true;
+}
+
+bool DistanceTargetSelects(
+        const ReplayCheckpointTriggerSurface &surface,
+        const simulation::CudaSearchEvaluatorConfiguration &configuration) {
+    const bool finish = configuration.values[0] != 0.0;
+    const bool anySlot = configuration.values[3] < 0.0;
+    const auto slot = static_cast<std::uint32_t>(anySlot ? 0.0 : configuration.values[3]);
+    const bool finishLine = surface.role != PhysicsSandboxCheckpointTriggerRole::Checkpoint;
+    return finish == finishLine && (finish || anySlot || surface.checkpointSlot == slot);
+}
+
+// The Distance evaluator's triggers, their triangles and the car shapes,
+// from the loaded map. False when the target is missing or too large.
+bool FillDistanceGeometry(
+        const ReplaySimulationSession &session,
+        const ReplaySimulationDefinition &definition,
+        simulation::CudaSearchEvaluatorConfiguration *configuration,
+        std::string *error) {
+    const bool finish = configuration->values[0] != 0.0;
+    std::uint32_t triggers = 0u;
+    std::uint32_t count = 0u;
+    for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
+        if (DistanceTargetSelects(surface, *configuration) &&
+            !AppendDistanceTrigger(surface, configuration, triggers, count, error)) return false;
+    }
+    if (count == 0u) {
+        *error = finish ? "this map has no finish" : "this map has no checkpoint at that map slot";
+        return false;
+    }
+    configuration->distanceTriggerCount = triggers;
+    configuration->distanceTriangleCount = count;
+    const PhysicsSandboxSceneView scene = BuildSandboxScene(session, definition);
+    double radius = 0.0;
+    if (!FillDistanceShapes(scene, configuration, &radius, error)) return false;
     // The body sphere around walls: at the centre of the shapes' box, as
     // wide as its smallest half size (ForeverTAS's MakeCarShape).
     double low[3] = {1e300, 1e300, 1e300};
     double high[3] = {-1e300, -1e300, -1e300};
-    for (std::uint32_t s = 0u; s < shapes; ++s) {
+    for (std::uint32_t s = 0u; s < configuration->distanceShapeCount; ++s) {
         const double *shape = configuration->distanceShapes[s];
         const double qx = shape[3], qy = shape[4], qz = shape[5], qw = shape[6];
         const auto rotate = [&](double vx, double vy, double vz, double *out) {
@@ -2419,7 +2444,7 @@ bool FillDistanceGeometry(
             high[axis] = std::max(high[axis], shape[axis] + half);
         }
     }
-    if (shapes != 0u) {
+    if (configuration->distanceShapeCount != 0u) {
         configuration->bodyRadius = 1e300;
         for (std::size_t axis = 0u; axis < 3u; ++axis) {
             configuration->bodyCenter[axis] = (low[axis] + high[axis]) * 0.5;
@@ -2428,6 +2453,74 @@ bool FillDistanceGeometry(
         }
     }
     configuration->values[6] = radius;
+    return true;
+}
+
+bool FillCarTriggerExpressions(
+        const ReplaySimulationSession &session,
+        const ReplaySimulationDefinition &definition,
+        simulation::CudaSearchEvaluatorConfiguration *evaluator,
+        const std::vector<simulation::CudaSearchConditionInstruction> *conditions,
+        bool useVulkan, std::string *error) {
+    using Opcode = simulation::CudaSearchConditionOpcode;
+    std::vector<std::int32_t> selectors;
+    const auto scan = [&](const auto &instructions) {
+        for (const auto &instruction : instructions) {
+            if (instruction.opcode != Opcode::CarTriggerDistance) continue;
+            const double slot = instruction.x;
+            if (!std::isfinite(slot) || std::trunc(slot) != slot || slot < -2.0 ||
+                slot > static_cast<double>(std::numeric_limits<std::int32_t>::max())) return false;
+            const auto checked = static_cast<std::int32_t>(slot);
+            if (std::find(selectors.begin(), selectors.end(), checked) == selectors.end())
+                selectors.push_back(checked);
+        }
+        return true;
+    };
+    if ((conditions && !scan(*conditions)) || !scan(evaluator->scriptedInstructions)) {
+        *error = "invalid car-to-trigger selector";
+        return false;
+    }
+    if (selectors.empty()) return true;
+    if (useVulkan) {
+        *error = "car-to-trigger collision distance is not available on Vulkan";
+        return false;
+    }
+    std::uint32_t triggers = evaluator->distanceTriggerCount;
+    std::uint32_t count = evaluator->distanceTriangleCount;
+    std::vector<bool> found(selectors.size(), false);
+    for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
+        if (surface.triangles.empty()) continue;
+        const bool finish = surface.role != PhysicsSandboxCheckpointTriggerRole::Checkpoint;
+        bool wanted = false;
+        for (std::size_t i = 0u; i < selectors.size(); ++i) {
+            const auto selector = selectors[i];
+            if (finish ? selector == -2
+                       : selector == -1 || (selector >= 0 &&
+                                            static_cast<std::uint32_t>(selector) == surface.checkpointSlot)) {
+                wanted = true;
+                found[i] = true;
+            }
+        }
+        const bool alreadyBound = evaluator->kind == simulation::CudaSearchEvaluatorKind::Distance &&
+                DistanceTargetSelects(surface, *evaluator);
+        if (wanted && !alreadyBound &&
+            !AppendDistanceTrigger(surface, evaluator, triggers, count, error)) return false;
+    }
+    if (std::find(found.begin(), found.end(), false) != found.end()) {
+        *error = "the map does not have collision geometry for a requested car-to-trigger distance";
+        return false;
+    }
+    if (evaluator->distanceShapeCount == 0u) {
+        const auto scene = BuildSandboxScene(session, definition);
+        double unusedRadius = 0.0;
+        if (!FillDistanceShapes(scene, evaluator, &unusedRadius, error)) return false;
+    }
+    if (evaluator->distanceShapeCount == 0u) {
+        *error = "the car does not have collision shapes for a car-to-trigger distance";
+        return false;
+    }
+    evaluator->carTriggerExpressionCount = triggers;
+    evaluator->distanceTriangleCount = count;
     return true;
 }
 
@@ -4680,6 +4773,15 @@ PromotePhysicsSandboxCudaSearchSession(
                 append(window.instructions);
             }
             internal.condition = std::move(condition);
+        }
+        {
+            std::string geometryError;
+            if (!FillCarTriggerExpressions(*source.session, source.definition, &internal.evaluator,
+                                           internal.condition ? &internal.condition->instructions : nullptr,
+                                           useVulkan, &geometryError)) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest, geometryError));
+            }
         }
         if (FillWheelShapes(source.definition, &internal.evaluator,
                             internal.condition ? &internal.condition->instructions : nullptr) &&

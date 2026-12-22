@@ -1247,7 +1247,7 @@ private:
             if (publicTime < c.evaluationStartTimeMs) return Verdict::Continue;
             if (c.condition) {
                 setPrevious();
-                if (!twin_search::EvaluateSearchCondition(c.condition->instructions.data(),
+                if (!twin_search::EvaluateSearchCondition(c.evaluator, c.condition->instructions.data(),
                                                           c.condition->plainInstructionCount,
                                                           state, iteration, e_.clock_,
                                                           static_cast<double>(publicTime), before.values)) {

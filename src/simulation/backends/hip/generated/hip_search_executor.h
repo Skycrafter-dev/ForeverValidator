@@ -103,6 +103,9 @@ enum class HipSearchConditionOpcode : std::uint32_t {
     // value's place among HipSearchEvaluatorConfiguration::previousValues
     // in x
     Previous,
+    // Push the current car's signed collision-shape distance. x is -2
+    // (finish), -1 (nearest checkpoint), or the zero-based checkpoint slot.
+    CarTriggerDistance,
 };
 
 enum class HipSearchConditionValue : std::uint32_t {
@@ -235,7 +238,7 @@ struct HipSearchEvaluatorConfiguration {
     // triangle, triangle count, box min xyz, box max xyz), their triangles
     // (a, b, c) in world space, and the car's collision shapes, car-local
     // (centre, rotation x y z w, radii).
-    std::uint32_t distanceTriggerCount = 0u;
+    std::uint32_t distanceTriggerCount = 0u;  // prefix for the ordinary Distance target
     std::uint32_t distanceTriangleCount = 0u;
     std::uint32_t distanceShapeCount = 0u;
     double distanceTriggers[HipSearchMaximumDistanceTriggers][9]{};
@@ -271,6 +274,9 @@ struct HipSearchEvaluatorConfiguration {
     // (ReadPreviousValues).
     std::uint32_t previousValueCount = 0u;
     HipSearchConditionValue previousValues[HipSearchMaximumPreviousValues]{};
+    // Append these host/device-only extensions after the Vulkan layout.
+    std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
+    std::int32_t distanceShapeWheels[HipSearchMaximumDistanceShapes]{}; // -1 for chassis
 };
 
 struct HipSearchConditionConfiguration {

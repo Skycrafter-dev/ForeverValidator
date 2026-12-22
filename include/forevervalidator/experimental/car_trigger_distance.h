@@ -88,6 +88,67 @@ FV_TRIGGER_DISTANCE_HD inline double UnitTriangleDistance(Vec a, Vec b, Vec c, V
     return -sqrt(Dot(depth, depth));
 }
 
+struct Quat {
+    double x = 0.0, y = 0.0, z = 0.0, w = 1.0;
+};
+
+FV_TRIGGER_DISTANCE_HD inline Quat Multiply(Quat a, Quat b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+FV_TRIGGER_DISTANCE_HD inline Vec Rotate(Quat q, Vec v) {
+    const Vec axis{q.x, q.y, q.z};
+    const Vec t = Cross(axis, v) * 2.0;
+    return v + t * q.w + Cross(axis, t);
+}
+
+struct Pose {
+    Vec center;
+    Vec radii;
+    Vec inverseRadii;
+    Quat inverseRotation;  // static shape orientation
+    Vec axisX, axisY, axisZ;  // world axes from a native wheel's current transform
+    bool movingWheel = false;
+};
+
+FV_TRIGGER_DISTANCE_HD inline Pose BodyPose(
+        Vec position, Quat rotation, Vec localCenter, Quat localRotation, Vec radii) {
+    const Quat world = Multiply(rotation, localRotation);
+    return {position + Rotate(rotation, localCenter), radii,
+            {1.0 / radii.x, 1.0 / radii.y, 1.0 / radii.z},
+            {-world.x, -world.y, -world.z, world.w}, {}, {}, {}, false};
+}
+
+FV_TRIGGER_DISTANCE_HD inline Pose WheelPose(
+        Vec position, Quat rotation, Vec localCenter,
+        Vec localAxisX, Vec localAxisY, Vec localAxisZ, Vec radii) {
+    Pose pose{};
+    pose.center = position + Rotate(rotation, localCenter);
+    pose.radii = radii;
+    pose.axisX = Rotate(rotation, localAxisX);
+    pose.axisY = Rotate(rotation, localAxisY);
+    pose.axisZ = Rotate(rotation, localAxisZ);
+    pose.movingWheel = true;
+    return pose;
+}
+
+FV_TRIGGER_DISTANCE_HD inline Vec IntoUnitSpace(const Pose &pose, Vec vertex) {
+    const Vec offset = vertex - pose.center;
+    return pose.movingWheel
+            ? Vec{Dot(pose.axisX, offset) / pose.radii.x,
+                  Dot(pose.axisY, offset) / pose.radii.y,
+                  Dot(pose.axisZ, offset) / pose.radii.z}
+            : Scale(Rotate(pose.inverseRotation, offset), pose.inverseRadii);
+}
+
+FV_TRIGGER_DISTANCE_HD inline double Measure(const Pose &pose, Vec a, Vec b, Vec c) {
+    return UnitTriangleDistance(IntoUnitSpace(pose, a), IntoUnitSpace(pose, b),
+                                IntoUnitSpace(pose, c), pose.radii);
+}
+
 }  // namespace forevervalidator::experimental::car_trigger_distance
 
 #undef FV_TRIGGER_DISTANCE_HD
