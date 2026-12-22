@@ -2631,6 +2631,10 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     }
                 } else if constexpr (std::is_same_v<
                                              T,
+                                             PhysicsSandboxCudaPathFollowEvaluator>) {
+                    result.kind = simulation::CudaSearchEvaluatorKind::PathFollow;
+                } else if constexpr (std::is_same_v<
+                                             T,
                                              PhysicsSandboxCudaDistanceEvaluator>) {
                     // The geometry comes from the session; see
                     // FillDistanceGeometry.
@@ -4632,6 +4636,36 @@ PromotePhysicsSandboxCudaSearchSession(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                     "invalid pose secondary objective"));
             }
+        }
+        if (const auto *path = std::get_if<PhysicsSandboxCudaPathFollowEvaluator>(&configuration.evaluator)) {
+            const auto failPath = [](const char *why) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest, why));
+            };
+            // Until the device lane owns the whole chronological frontier,
+            // explicitly refuse it instead of dispatching a CPU rerun.
+            if (!useTwin || configuration.twin->gpu ||
+                configuration.twin->debugDelegateToOptimizedCpu) {
+                return failPath("native Path follow is available only on local CPU Twin");
+            }
+            if (configuration.condition || !configuration.mutationSegments.empty() ||
+                configuration.orderedAdmission || !configuration.scoringReadFields.empty()) {
+                return failPath("Path follow needs contiguous native ticks and Basic search");
+            }
+            if (!path->reference || path->reference->StartMs() != internal.evaluationStartTimeMs ||
+                path->reference->TickMs() != tickDurationMs ||
+                path->reference->SampledThroughMs() > internal.evaluationEndTimeMs ||
+                path->phaseLimitMs < tickDurationMs || path->phaseLimitMs > 3000u ||
+                path->phaseLimitMs % tickDurationMs != 0u ||
+                !std::isfinite(path->corridorM) || path->corridorM < 0.01 || path->corridorM > 25.0) {
+                return failPath("invalid native Path window, reference or corridor");
+            }
+            internal.pathReference = path->reference;
+            const auto trimmedEnd = path->reference->StartMs() +
+                    static_cast<std::int64_t>(path->reference->Ticks()) * tickDurationMs;
+            internal.pathSettings = {internal.evaluationStartTimeMs,
+                    std::min(internal.evaluationEndTimeMs, trimmedEnd + path->phaseLimitMs),
+                    tickDurationMs, path->phaseLimitMs / tickDurationMs, path->corridorM};
         }
         FillCudaEvaluator(configuration.evaluator, internal.evaluator);
         // The Vulkan shaders are generated from the CUDA sources and have not
