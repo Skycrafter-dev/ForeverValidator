@@ -416,7 +416,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
         if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
-            verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, r.judge,
+            verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, job.iteration, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
             Remember(s, previous);
             fvjudge::RememberValues(c, s, previous);
@@ -548,7 +548,7 @@ struct LaneJobs {
             finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
         }
         if (c->targets != 0u) {
-            verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, r.judge,
+            verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
             Remember(s, previous);
             fvjudge::RememberValues(*c, s, previous);
@@ -1041,6 +1041,56 @@ bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes,
     const void *device = tableBytes != 0u ? d.tables.ptr : nullptr;
     std::memcpy(copy.data() + tablesField, &device, sizeof device);
     return d.evaluator.Put(copy.data(), evaluatorBytes, error) && d.condition.Put(condition, conditionBytes, error);
+}
+
+bool SearchEngine::CaptureScoringReadings(
+        const JudgeConfig &given, const SearchJob &job,
+        const std::uint32_t *controls, std::size_t controlCount,
+        const std::vector<std::uint32_t> &fields,
+        std::vector<ScoringReading> *readings, std::string *error) {
+    if (!dev_ || !readings || !controls || controlCount == 0u ||
+        controlCount != job.ticks || fields.empty() || fields.size() > 64u ||
+        static_cast<std::uint64_t>(job.firstTick) + job.ticks - 1u > UINT32_MAX)
+        return *error = "invalid Twin scoring read probe", false;
+    constexpr int set = 0;
+    DevBuffer deviceFields, deviceReadings;
+    const std::vector<ScoringReading> untouched(fields.size());
+    const auto bytes = fields.size() * sizeof(ScoringReading);
+    if (!deviceFields.Put(fields.data(), fields.size() * sizeof(fields[0]), error) ||
+        !deviceReadings.Put(untouched.data(), bytes, error))
+        return false;
+    SearchJob *placed = Jobs(set, 1u, error);
+    std::uint32_t *placedControls = Controls(set, controlCount, error);
+    if (!placed || !placedControls) return false;
+    *placed = job;
+    placed->controls = 0u;
+    std::memcpy(placedControls, controls, controlCount * sizeof(controls[0]));
+    JudgeConfig config = given;
+    config.targets = 1u;
+    config.scoringTick = job.firstTick + job.ticks - 1u;
+    config.scoringCount = static_cast<std::uint32_t>(fields.size());
+    config.scoringFields = static_cast<const std::uint32_t *>(deviceFields.ptr);
+    config.scoringReadings = static_cast<ScoringReading *>(deviceReadings.ptr);
+    if (!Submit(set, config, 1u, controlCount, error)) return false;
+    SearchStats stats;
+    const SearchResult *result = Collect(set, &stats, error);
+    if (!result) return false;
+    if (result->lost || result->verdict != kJudgeDone || result->ticks != controlCount)
+        return *error = "Twin GPU scoring tick did not reproduce", false;
+    readings->resize(fields.size());
+    if (!Check(cudaMemcpy(readings->data(), deviceReadings.ptr, bytes, cudaMemcpyDeviceToHost),
+               "reading Twin scoring values", error)) return false;
+    for (std::size_t i = 0u; i < fields.size(); ++i)
+        if ((*readings)[i].source != fields[i])
+            return *error = "Twin GPU did not capture the requested scoring field", false;
+    return true;
+}
+
+bool SearchEngine::UpdateConditionConstants(const void *condition, std::size_t bytes, std::string *error) {
+    if (!dev_ || !condition || bytes == 0u || bytes > dev_->condition.bytes)
+        return *error = "SearchEngine: condition update out of range", false;
+    return Check(cudaMemcpy(dev_->condition.ptr, condition, bytes, cudaMemcpyHostToDevice),
+                 "updating Twin condition constants", error);
 }
 
 bool SearchEngine::ReadTables(unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error) {

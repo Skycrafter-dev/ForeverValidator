@@ -40,6 +40,7 @@
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
 #include "simulation/backends/cuda/cuda_search_segments.cuh"
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
+#include "simulation/backends/ordered_search_admission.h"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
 
@@ -107,6 +108,7 @@ namespace sparse_events = cuda::sparse_candidate_events;
 
 struct DeviceBatchSummary {
     CudaSearchStatus status = CudaSearchStatus::Success;
+    std::uint32_t admittedCandidateCount = 0u;
     std::uint32_t evaluatedCandidateCount = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -3231,6 +3233,23 @@ __global__ void SelectScriptedWinnerKernel(
     *winner = incumbent;
 }
 
+// Score all lanes against the frozen reference but publish only the first
+// real improvement. The caller must rejudge the suffix with the new reference.
+__global__ void SelectOrderedWinnerKernel(
+        const DeviceSample *samples, std::uint32_t candidateCount,
+        bool maximize, bool scripted, DeviceSample *winner) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    const DeviceSample incumbent = samples[0];
+    for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
+        const DeviceSample &candidate = samples[slot + 1u];
+        if (ordered_search_admission::Improves(candidate, incumbent, maximize, scripted)) {
+            *winner = candidate;
+            return;
+        }
+    }
+    *winner = incumbent;
+}
+
 __global__ void GenerateSearchCandidatesKernel(
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -4764,6 +4783,9 @@ __global__ void CaptureSearchWinnerStateKernel(
         std::uint32_t scratchStride,
         std::uint32_t shapeCapacity,
         CudaCandidateState *capturedWinnerState,
+        const CudaSearchConditionValue *scoringFields,
+        std::uint32_t scoringFieldCount,
+        CudaSearchScoringReading *scoringReadings,
         bool resumed,
         SliceLimits limits,
         std::uint32_t *running,
@@ -4936,6 +4958,14 @@ __global__ void CaptureSearchWinnerStateKernel(
                 finishTime.estimatedNs};
     }
     *capturedWinnerState = state;
+    for (std::uint32_t i = 0u; i < scoringFieldCount; ++i) {
+        const auto source = scoringFields[i];
+        // The API admits only current car fields, so no search-clock or
+        // prior-tick arguments influence the captured value.
+        const DeviceConditionValue value =
+                ConditionSource(source, state, 0u, 0.0, 0.0, 0.0, 0.0);
+        scoringReadings[i] = {source, value.x, value.y, value.z, value.vector};
+    }
 }
 
 __global__ void FinalizeSearchBatchKernel(
@@ -4963,6 +4993,7 @@ __global__ void FinalizeSearchBatchKernel(
         bool maximize,
         bool scripted,
         bool baseline,
+        bool orderedAdmission,
         bool captureBestState,
         DeviceSample *globalBestSample,
         CudaCandidateState *globalBestState,
@@ -4974,6 +5005,10 @@ __global__ void FinalizeSearchBatchKernel(
         return;
     }
     DeviceBatchSummary result;
+    const DeviceSample winner = *reducedBest;
+    const bool orderedWinner = orderedAdmission && !baseline &&
+            winner.valid && winner.candidateSlot < candidateCount;
+    result.admittedCandidateCount = orderedWinner ? winner.candidateSlot + 1u : candidateCount;
     for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
         if (statuses[slot] == DeviceCandidateStatus::Cancelled) {
             result.status = CudaSearchStatus::Cancelled;
@@ -4993,7 +5028,9 @@ __global__ void FinalizeSearchBatchKernel(
     }
 
     DeviceSample incumbent = candidateBestSamples[0];
-    if (!baseline) {
+    if (orderedAdmission && !baseline) {
+        result.mutationImprovementCount = orderedWinner ? 1u : 0u;
+    } else if (!baseline) {
         for (std::uint32_t slot = 0u;
              slot < candidateCount; ++slot) {
             const DeviceSample sample =
@@ -5007,9 +5044,8 @@ __global__ void FinalizeSearchBatchKernel(
         }
     }
 
-    const DeviceSample winner = *reducedBest;
     if (winner.valid &&
-        winner.candidateSlot != InvalidCandidateSlot) {
+        winner.candidateSlot < candidateCount) {
         const std::uint32_t slot = winner.candidateSlot;
         const DeviceSample candidateBest =
                 candidateBestSamples[slot + 1u];
@@ -5112,7 +5148,10 @@ struct CudaSearchExecutor::Impl {
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<CudaSearchConditionInstruction> condition;
+    bool conditionHealthy = true;
     DeviceAllocation<CudaCandidateState> capturedWinnerState;
+    DeviceAllocation<CudaSearchConditionValue> scoringReadFields;
+    DeviceAllocation<CudaSearchScoringReading> scoringReadings;
     DeviceAllocation<DeviceSample> candidateBestSamples;
     DeviceAllocation<cuda::finish::Refinement> finishRefinements;
     DeviceAllocation<CudaCandidatePhysicsState> finishCheckpointStates;
@@ -5183,6 +5222,8 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(aroundWallsTables);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
+        ADD_BYTES(scoringReadFields);
+        ADD_BYTES(scoringReadings);
         ADD_BYTES(candidateBestSamples);
         ADD_BYTES(finishRefinements);
         ADD_BYTES(finishCheckpointStates);
@@ -5955,6 +5996,11 @@ struct CudaSearchExecutor::Impl {
         CudaSearchBatchExecution result;
         result.firstCandidateId = firstCandidateId;
         result.candidateCount = candidateCount;
+        if (!conditionHealthy) {
+            result.status = CudaSearchStatus::DeviceFailure;
+            result.diagnostic = "CUDA condition table is unavailable after a failed upload";
+            return result;
+        }
         result.residentDeviceBytes = residentBytes;
         const std::size_t aliasedEditBytes =
                 editStorageAliasesTemporary
@@ -6292,7 +6338,14 @@ struct CudaSearchExecutor::Impl {
         }
         cudaEventRecord(finishRefined.Get());
         std::size_t temporaryBytes = reductionTemporary.Bytes();
-        if (configuration.evaluator.kind ==
+        if (configuration.orderedAdmission && !baseline) {
+            SelectOrderedWinnerKernel<<<1u, 1u>>>(
+                    candidateBestSamples.Get(), candidateCount,
+                    MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
+                    configuration.evaluator.kind == CudaSearchEvaluatorKind::Scripted,
+                    reducedBest.Get());
+            error = cudaGetLastError();
+        } else if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, 1u>>>(
                     candidateBestSamples.Get(), candidateCount,
@@ -6315,7 +6368,7 @@ struct CudaSearchExecutor::Impl {
         }
         cudaEventRecord(winnerReduced.Get());
         SlicedLaunch captureSlices;
-        if (configuration.captureBestState) {
+        if (configuration.captureBestState || !configuration.scoringReadFields.empty()) {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
                                            std::uint32_t *running) {
@@ -6363,6 +6416,9 @@ struct CudaSearchExecutor::Impl {
                         configuration.maximumBatchSize,
                         collisionShapeCount,
                         capturedWinnerState.Get(),
+                        scoringReadFields.Get(),
+                        static_cast<std::uint32_t>(configuration.scoringReadFields.size()),
+                        scoringReadings.Get(),
                         resumed,
                         limits,
                         running,
@@ -6413,6 +6469,7 @@ struct CudaSearchExecutor::Impl {
                 configuration.evaluator.kind ==
                         CudaSearchEvaluatorKind::Scripted,
                 baseline,
+                configuration.orderedAdmission,
                 configuration.captureBestState,
                 globalBestSample.Get(),
                 globalBestState.Get(),
@@ -6520,6 +6577,8 @@ struct CudaSearchExecutor::Impl {
         if (static_cast<std::uint32_t>(hostSummary.status) >
                     static_cast<std::uint32_t>(
                             CudaSearchStatus::UnsupportedPhysicsTransition) ||
+            hostSummary.admittedCandidateCount == 0u ||
+            hostSummary.admittedCandidateCount > candidateCount ||
             hostSummary.evaluatedCandidateCount > candidateCount ||
             hostSummary.globalEventCount > configuration.maximumEventCount) {
             result.status = CudaSearchStatus::DeviceFailure;
@@ -6531,6 +6590,7 @@ struct CudaSearchExecutor::Impl {
             return result;
         }
         result.status = hostSummary.status;
+        result.admittedCandidateCount = hostSummary.admittedCandidateCount;
         result.evaluatedCandidateCount =
                 hostSummary.evaluatedCandidateCount;
         result.evaluatorCalls = hostSummary.evaluatorCalls;
@@ -6562,6 +6622,20 @@ struct CudaSearchExecutor::Impl {
                 result.diagnostic =
                         CudaFailure("copying CUDA winning state", error);
                 return result;
+            }
+            if (hostSummary.bestChanged &&
+                result.status == CudaSearchStatus::Success &&
+                !configuration.scoringReadFields.empty()) {
+                result.best.scoringReadings.resize(configuration.scoringReadFields.size());
+                error = cudaMemcpy(
+                        result.best.scoringReadings.data(), scoringReadings.Get(),
+                        scoringReadings.Bytes(), cudaMemcpyDeviceToHost);
+                if (error != cudaSuccess) {
+                    result.status = CudaSearchStatus::DeviceFailure;
+                    result.diagnostic = CudaFailure("copying CUDA scoring fields", error);
+                    return result;
+                }
+                result.deviceToHostBytes += scoringReadings.Bytes();
             }
             result.best.score = bestSample.score;
             result.best.evaluationTick = bestSample.evaluationTick;
@@ -6651,6 +6725,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                     configuration.baselineInputs.size() ||
             configuration.maximumEventCount > UINT32_MAX ||
             configuration.baselineTicks.empty() ||
+            configuration.scoringReadFields.size() > 64u ||
             configuration.modifiers.empty() ||
             configuration.branchTimeMs < 0 ||
             configuration.branchTimeMs >
@@ -7221,6 +7296,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                             ? preparedConfiguration.condition->instructions.size()
                             : 0u) ||
             !impl->capturedWinnerState.Allocate(1u) ||
+            !impl->scoringReadFields.Allocate(preparedConfiguration.scoringReadFields.size()) ||
+            !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
@@ -7369,6 +7446,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         }
         impl->initialUploadBytes +=
                 sizeof(inputPartition.mutableBoundaryControls);
+        UPLOAD(impl->scoringReadFields, preparedConfiguration.scoringReadFields,
+               "uploading CUDA scoring field identifiers");
         UPLOAD(impl->baselineTicks,
                preparedConfiguration.baselineTicks,
                "uploading CUDA baseline ticks");
@@ -7609,6 +7688,31 @@ bool CudaSearchExecutor::UpdateChangedSegmentCount(
     }
     impl_->configuration.changedSegmentCount = changedSegmentCount;
     return true;
+}
+
+bool CudaSearchExecutor::UpdateConditionConstants(
+        const std::vector<SearchConditionConstantUpdate> &updates) noexcept {
+    if (!impl_ || !impl_->configuration.orderedAdmission ||
+        !impl_->configuration.condition || !impl_->conditionHealthy) return false;
+    if (updates.empty()) return true;
+    try {
+        auto &program = *impl_->configuration.condition;
+        std::vector<CudaSearchConditionInstruction> staged;
+        if (!StageSearchConditionConstants(program.instructions,
+                                          program.plainInstructionCount, updates,
+                                          CudaSearchConditionOpcode::Constant,
+                                          CudaSearchConditionOpcode::ConstantVector, &staged))
+            return false;
+        if (cudaMemcpy(impl_->condition.Get(), staged.data(),
+                       staged.size() * sizeof(staged[0]), cudaMemcpyHostToDevice) != cudaSuccess) {
+            impl_->conditionHealthy = false;
+            return false;
+        }
+        program.instructions.swap(staged);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool CudaSearchExecutor::UpdateConditionTimes(

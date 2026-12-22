@@ -86,6 +86,11 @@ bool CudaSearchExecutor::UpdateChangedSegmentCount(std::uint32_t) noexcept {
     return false;
 }
 
+bool CudaSearchExecutor::UpdateConditionConstants(
+        const std::vector<SearchConditionConstantUpdate> &) noexcept {
+    return false;
+}
+
 bool CudaSearchExecutor::UpdateConditionTimes(double, double) noexcept {
     return false;
 }

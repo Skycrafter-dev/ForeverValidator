@@ -127,6 +127,8 @@ public:
                                       std::string *diagnostic) noexcept = 0;
     virtual std::uint32_t BatchCapacity() const noexcept = 0;
     virtual bool UpdateChangedSegmentCount(std::uint32_t count) noexcept = 0;
+    virtual bool UpdateConditionConstants(
+            const std::vector<SearchConditionConstantUpdate> &updates) noexcept = 0;
     virtual bool UpdateConditionTimes(double lastImprovementTimeSeconds,
                                       double lastRestartTimeSeconds) noexcept = 0;
     virtual const TwinSearchHostMetrics &LastMetrics() const noexcept = 0;

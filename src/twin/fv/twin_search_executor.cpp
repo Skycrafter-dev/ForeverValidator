@@ -85,6 +85,7 @@
 
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
+#include "simulation/backends/ordered_search_admission.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_session.h"
@@ -201,6 +202,7 @@ struct SlotResult {
     std::uint32_t mutationCount = 0u;
     std::vector<CudaSearchInputEvent> events;
     DeviceSample best{};
+    std::optional<std::uint32_t> gpuScoringStart;
 };
 
 struct StageTimes {  // time-stamp counter ticks
@@ -1038,6 +1040,32 @@ public:
         ++programVersion_;
         return true;
     }
+    bool UpdateConditionConstants(const std::vector<SearchConditionConstantUpdate> &updates) noexcept override {
+        if (!config_.orderedAdmission || !config_.condition || !conditionHealthy_) return false;
+        if (updates.empty()) return true;
+        try {
+            auto &program = *config_.condition;
+            std::vector<CudaSearchConditionInstruction> staged;
+            if (!StageSearchConditionConstants(program.instructions,
+                                              program.plainInstructionCount, updates,
+                                              CudaSearchConditionOpcode::Constant,
+                                              CudaSearchConditionOpcode::ConstantVector, &staged))
+                return false;
+#if FOREVERVALIDATOR_TWIN_GPU
+            if (gpu_) {
+                std::string error;
+                if (!gpu_->UpdateConditionConstants(staged.data(), staged.size() * sizeof(staged[0]), &error)) {
+                    conditionHealthy_ = false;
+                    return false;
+                }
+            }
+#endif
+            program.instructions.swap(staged);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
     bool UpdateConditionTimes(double lastImprovementTimeSeconds, double lastRestartTimeSeconds) noexcept override {
         if (!config_.condition || !std::isfinite(lastImprovementTimeSeconds) || !std::isfinite(lastRestartTimeSeconds)) {
             return false;
@@ -1163,9 +1191,10 @@ private:
         enum class Verdict { Continue, Done, Invalid, Unsupported };
 
         TickJudge(const TwinSearchExecutorImpl &e, std::uint64_t candidateId, std::uint32_t slot, bool baseline,
-                  std::uint32_t eventCount, const DeviceSample &incumbent)
+                  std::uint32_t eventCount, const DeviceSample &incumbent,
+                  std::vector<CudaSearchScoringReading> *scoringReadings = nullptr)
             : e_(e), id_(candidateId), slot_(slot), baseline_(baseline), eventCount_(eventCount),
-              incumbent_(incumbent) {
+              incumbent_(incumbent), scoringReadings_(scoringReadings) {
             const std::uint64_t prestartNs = static_cast<std::uint64_t>(e.config_.prestartDurationMs) * 1000000u;
             incumbentUpperNs_ =
                     incumbent.preciseFinish ? prestartNs + static_cast<std::uint64_t>(incumbent.score) : ~0ull;
@@ -1230,6 +1259,7 @@ private:
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
                                                             static_cast<double>(publicTime), &best_, before.values)) {
                     Identify(&best_, evaluationIndex_);
+                    RememberScoringReadings(state);
                 }
                 ++evaluationIndex_;
                 return progress.raceCompleted ? Settle() : Verdict::Continue;
@@ -1241,7 +1271,10 @@ private:
                 sample.timeMs = static_cast<double>(publicTime);
                 sample.valid = true;
                 Identify(&sample, evaluationIndex_);
-                if (StrictlyBetter(sample, best_, e_.maximize_)) best_ = sample;
+                if (StrictlyBetter(sample, best_, e_.maximize_)) {
+                    best_ = sample;
+                    RememberScoringReadings(state);
+                }
                 return TargetDone(publicTime);
             }
             if (kind == CudaSearchEvaluatorKind::CheckpointEvent) {
@@ -1252,6 +1285,7 @@ private:
                     sample.valid = true;
                     Identify(&sample, evaluationIndex_);
                     best_ = sample;
+                    RememberScoringReadings(state);
                     return TargetDone(publicTime);
                 }
                 ++evaluationIndex_;
@@ -1293,7 +1327,10 @@ private:
                 sample.timeMs = sample.score / 1000000.0;
                 sample.preciseFinish = true;
             }
-            if (StrictlyBetter(sample, best_, e_.maximize_)) best_ = sample;
+            if (StrictlyBetter(sample, best_, e_.maximize_)) {
+                best_ = sample;
+                RememberScoringReadings(state);
+            }
             ++evaluationIndex_;
             if (reported_ && (kind == CudaSearchEvaluatorKind::VolumeEntry ||
                               kind == CudaSearchEvaluatorKind::CustomVolumeEntry ||
@@ -1402,6 +1439,13 @@ private:
         }
 
     private:
+        void RememberScoringReadings(const CudaCandidatePhysicsState &state) {
+            if (!scoringReadings_) return;
+            scoringReadings_->clear();
+            scoringReadings_->reserve(e_.config_.scoringReadFields.size());
+            for (const auto field : e_.config_.scoringReadFields)
+                scoringReadings_->push_back(twin_search::ReadScoringField(field, state));
+        }
         void Identify(DeviceSample *sample, std::uint32_t evaluationTick) const {
             sample->candidateId = id_;
             sample->candidateSlot = slot_;
@@ -1437,6 +1481,7 @@ private:
         bool baseline_;
         std::uint32_t eventCount_;
         DeviceSample incumbent_;
+        std::vector<CudaSearchScoringReading> *scoringReadings_;
         std::uint64_t incumbentUpperNs_ = ~0ull;
         DeviceSample best_{};
         bool reported_ = false;
@@ -1699,8 +1744,9 @@ private:
 
     SlotStatus SimulateTwinOnce(Worker &w, std::uint64_t candidateId, std::uint32_t slot, bool baseline,
                                 std::uint32_t eventCount, const DeviceSample &incumbent, bool shared, DeviceSample *out,
-                                std::uint32_t *firstOut) {
-        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent);
+                                std::uint32_t *firstOut,
+                                std::vector<CudaSearchScoringReading> *scoringReadings = nullptr) {
+        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings);
         const std::uint32_t tickCount = static_cast<std::uint32_t>(w.ticks.size());
         w.controls.resize(tickCount);
         for (std::uint32_t t = 0; t < tickCount; ++t) w.controls[t] = TwinPhysics::ToTwinControl(w.ticks[t]);
@@ -1899,7 +1945,7 @@ private:
         for (std::uint32_t slot = lo; slot < hi; ++slot) {
             SlotWork &sw = work[slot];
             if (!sw.physics) continue;
-            if (dedupe_) {
+            if (dedupe_ && config_.scoringReadFields.empty()) {
                 std::uint64_t h = 1469598103934665603ull ^ sw.first;
                 for (std::size_t t = sw.first; t < sw.controls.size(); ++t) {
                     h ^= sw.controls[t];
@@ -2248,7 +2294,7 @@ private:
         // (including velocity) and exactly the same ordering as CUDA/HIP.
         const bool poseSecondary = kind == CudaSearchEvaluatorKind::Pose &&
                 (config_.evaluator.optionFlags & experimental::pose_secondary::kModeMask) != 0u;
-        gpuTargets_ = fullState_ || poseSecondary ||
+        gpuTargets_ = fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
                       (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
@@ -2432,6 +2478,9 @@ private:
                     j.controls = offset[i];
                     j.ticks = static_cast<std::uint32_t>(sw.controls.size()) - sw.first;
                     j.firstTick = sw.first;
+                    const std::uint64_t id = b.first + jobs[i];
+                    j.iteration = config_.orderedAdmission && !baseline
+                            ? id + (id != std::numeric_limits<std::uint64_t>::max()) : 0u;
                     sw.judge->Export(&j.judge);
                     if (objectives != nullptr) sw.judge->ExportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
                     std::memcpy(dc + offset[i], sw.controls.data() + sw.first, sizeof(std::uint32_t) * j.ticks);
@@ -2506,6 +2555,13 @@ private:
                     }
                     out.best = sw.judge->Best();
                     out.status = r.verdict == tw::gpu::kJudgeUnsupported ? SlotStatus::Unsupported : SlotStatus::Success;
+                    const auto firstEvaluationTick = static_cast<std::uint64_t>(
+                            (config_.evaluationStartTimeMs - config_.branchTimeMs) / config_.tickDurationMs - 1);
+                    if (!config_.scoringReadFields.empty() && !pose && out.best.valid &&
+                        out.status == SlotStatus::Success &&
+                        firstEvaluationTick + out.best.evaluationTick >= sw.first) {
+                        out.gpuScoringStart = sw.first;
+                    }
                 }
                 w.times.ticks += ticks;
             })) {
@@ -2895,7 +2951,8 @@ private:
             const char *value = std::getenv("FOREVERVALIDATOR_TWIN_KEEP_AHEAD");
             return value == nullptr || std::strcmp(value, "0") != 0;
         }();
-        if (!keeps || !gpuGen_ || devAhead_.empty() || config_.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ||
+        if (!keeps || next.orderedAdmission || config_.orderedAdmission ||
+            !gpuGen_ || devAhead_.empty() || config_.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ||
             config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ||
             next.evaluationStartTimeMs != config_.evaluationStartTimeMs || next.evaluationEndTimeMs != config_.evaluationEndTimeMs) {
             return false;
@@ -3351,6 +3408,12 @@ private:
         CudaSearchBatchExecution result;
         result.firstCandidateId = first;
         result.candidateCount = count;
+        result.admittedCandidateCount = count;
+        if (!conditionHealthy_) {
+            result.status = CudaSearchStatus::DeviceFailure;
+            result.diagnostic = "Twin condition table is unavailable after a failed upload";
+            return result;
+        }
         try {
             if ((!baseline && !baselineEvaluated_) || count == 0u || count > config_.maximumBatchSize) {
                 result.status = CudaSearchStatus::InvalidArgument;
@@ -3390,11 +3453,13 @@ private:
             // them overlaps the device's generation instead of preceding it)
             std::optional<KeptBatch> kept;
             if (kept_) {   // a batch kept across a promotion: for these ids only
-                if (!baseline && kept_->first == first && kept_->slots.size() == count) kept = std::move(kept_);
+                if (!config_.orderedAdmission && !baseline &&
+                    kept_->first == first && kept_->slots.size() == count) kept = std::move(kept_);
                 kept_.reset();
             }
             const bool devEarly =
-                    twinWorld_ && gpu_ && gpuGen_ && !baseline && !recording && !checkBranching_ && DevEarly(count);
+                    twinWorld_ && gpu_ && gpuGen_ && !config_.orderedAdmission &&
+                    !baseline && !recording && !checkBranching_ && DevEarly(count);
             if (devEarly && !kept) DevTake(first, count, incumbent, cancel, nullptr);
 #else
             constexpr bool devEarly = false;
@@ -3451,7 +3516,9 @@ private:
             const bool scripted = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted;
             const DeviceSample *walk = &incumbent;
             const DeviceSample *pick = &incumbent;
-            for (const SlotResult &s : slots) {
+            const bool ordered = config_.orderedAdmission && !baseline;
+            for (std::uint32_t slot = 0u; slot < count; ++slot) {
+                const SlotResult &s = slots[slot];
                 if (s.status == SlotStatus::Cancelled) result.status = CudaSearchStatus::Cancelled;
                 else if (s.status == SlotStatus::CapacityExceeded) result.status = CudaSearchStatus::CapacityExceeded;
                 else if (s.status == SlotStatus::Unsupported)
@@ -3461,6 +3528,15 @@ private:
                     result.evaluatorCalls += evaluationTickCount_;
                 }
                 result.totalMutationCount += s.mutationCount;
+                if (ordered) {
+                    if (pick == &incumbent &&
+                        ordered_search_admission::Improves(s.best, incumbent, maximize_, scripted)) {
+                        pick = &s.best;
+                        result.admittedCandidateCount = slot + 1u;
+                        result.mutationImprovementCount = 1u;
+                    }
+                    continue;
+                }
                 if (scripted) {   // SelectScriptedWinnerKernel: the first to dominate the incumbent so far
                     if (StrictlyDominates(s.best, *walk)) {
                         if (!baseline) ++result.mutationImprovementCount;
@@ -3476,12 +3552,83 @@ private:
                 if (BetterPicksRight(*pick, s.best, maximize_)) pick = &s.best;
             }
             const DeviceSample winner = *pick;
-            if (winner.valid && winner.candidateSlot != InvalidCandidateSlot && slots[winner.candidateSlot].best.valid) {
+            std::vector<CudaSearchScoringReading> scoringReadings;
+            if (winner.valid && winner.candidateSlot < count && slots[winner.candidateSlot].best.valid) {
                 SlotResult &s = slots[winner.candidateSlot];
                 if (eventsOmitted_ && s.events.empty()) {   // the device path keeps no events: the winner's again
                     twin_search::GeneratedCandidate again;
                     workers_[0]->generator.Generate(first + winner.candidateSlot, baseline, &again);
                     s.events = std::move(again.events);
+                }
+                if (!config_.scoringReadFields.empty() && result.status == CudaSearchStatus::Success) {
+                    if (!twinWorld_) throw std::runtime_error("native Twin scoring reads require Twin physics");
+                    const auto r0 = Clock::now();
+                    Worker &worker = *workers_[0];
+                    BuildTicks(s.events, &worker.ticks);
+#if FOREVERVALIDATOR_TWIN_GPU
+                    if (s.gpuScoringStart) {
+                        // This slot was scored on the device, not on the
+                        // host prefix or a requested CPU fallback. Reuse
+                        // the identical start state and controls there.
+                        const auto firstEvaluationTick = static_cast<std::uint64_t>(
+                                (config_.evaluationStartTimeMs - config_.branchTimeMs) / config_.tickDurationMs - 1);
+                        const std::uint64_t scoredTick = firstEvaluationTick + winner.evaluationTick;
+                        const std::uint32_t from = *s.gpuScoringStart;
+                        if (!gpu_ || scoredTick < from || scoredTick >= worker.ticks.size())
+                            throw std::runtime_error("invalid Twin GPU scoring tick");
+                        const auto ticks = static_cast<std::uint32_t>(scoredTick - from + 1u);
+                        std::vector<std::uint32_t> controls;
+                        controls.reserve(ticks);
+                        for (std::uint64_t t = from; t <= scoredTick; ++t)
+                            controls.push_back(TwinPhysics::ToTwinControl(worker.ticks[t]));
+                        std::vector<std::uint32_t> fields;
+                        fields.reserve(config_.scoringReadFields.size());
+                        for (const auto field : config_.scoringReadFields)
+                            fields.push_back(static_cast<std::uint32_t>(field));
+                        std::vector<tw::gpu::ScoringReading> captured;
+                        tw::gpu::SearchJob job;
+                        job.start = from;
+                        job.firstTick = from;
+                        job.ticks = ticks;
+                        std::string error;
+                        if (!gpu_->CaptureScoringReadings(GpuJudgeConfig(incumbent), job,
+                                                          controls.data(), controls.size(),
+                                                          fields, &captured, &error))
+                            throw std::runtime_error(error);
+                        scoringReadings.reserve(captured.size());
+                        for (const auto &read : captured) {
+                            scoringReadings.push_back({static_cast<CudaSearchConditionValue>(read.source),
+                                                       read.x, read.y, read.z, read.vector});
+                        }
+                        if (trace_) std::fprintf(stderr, "twin gpu native scoring snapshot: candidate %llu at tick %llu\n",
+                                static_cast<unsigned long long>(winner.candidateId),
+                                static_cast<unsigned long long>(scoredTick));
+                    } else
+#endif
+                    {
+                        // Host-prefix and CPU-fallback samples were judged
+                        // on CPU Twin. Replay on that judge, not FV exact.
+                        DeviceSample repeated{};
+                        std::uint32_t replayFirst = 0u;
+                        const SlotStatus replay = SimulateTwinOnce(
+                                worker, winner.candidateId, winner.candidateSlot, baseline,
+                                static_cast<std::uint32_t>(s.events.size()), incumbent, false,
+                                &repeated, &replayFirst, &scoringReadings);
+                        if (replay != SlotStatus::Success || !repeated.valid ||
+                            repeated.score != winner.score || repeated.timeMs != winner.timeMs ||
+                            repeated.evaluationTick != winner.evaluationTick ||
+                            repeated.scriptedObjectiveCount != winner.scriptedObjectiveCount ||
+                            !std::equal(repeated.objectiveScores,
+                                        repeated.objectiveScores + repeated.scriptedObjectiveCount,
+                                        winner.objectiveScores) ||
+                            !std::equal(repeated.metricValues,
+                                        repeated.metricValues + repeated.scriptedObjectiveCount,
+                                        winner.metricValues) ||
+                            scoringReadings.size() != config_.scoringReadFields.size()) {
+                            throw std::runtime_error("the native Twin scoring state did not reproduce");
+                        }
+                    }
+                    metrics_.verificationMilliseconds += Ms(r0, Clock::now());
                 }
                 globalBest_ = s.best;
                 globalBestEvents_ = s.events;
@@ -3496,6 +3643,7 @@ private:
             const auto a0 = Clock::now();
             if (globalBest_.valid) {
                 CudaSearchBest &best = result.best;
+                best.scoringReadings = std::move(scoringReadings);
                 best.valid = true;
                 best.mutation = globalBest_.mutation;
                 best.stateCaptured = config_.captureBestState && globalBestStateValid_;
@@ -3640,6 +3788,7 @@ private:
     std::vector<PrefixJudge> prefix_;                  // BuildPrefix: the baseline's judge after every tick
     std::uint32_t prefixStop_ = std::numeric_limits<std::uint32_t>::max();
     TickJudge::Verdict prefixStopVerdict_ = TickJudge::Verdict::Continue;
+    bool conditionHealthy_ = true;
     std::uint32_t gpuChunk_ = 131072u;  // FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK (0: the whole batch at once)
     bool gpuLexOrder_ = true;           // FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER=length: longest first only
     bool gpuAhead_ = true;              // run the next batch ahead (FOREVERVALIDATOR_TWIN_SEARCH_GPU_AHEAD=0: not)

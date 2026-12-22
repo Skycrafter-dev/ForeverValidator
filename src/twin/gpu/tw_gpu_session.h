@@ -3,6 +3,7 @@
 #ifndef TW_GPU_SESSION_H
 #define TW_GPU_SESSION_H
 
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,12 @@ struct HostWorld;
 // not the host's libm): the device keeps the ticks whose Pose score is within a margin of its best, and the host
 // re-judges those (exact). FV-free: the evaluator kind is CudaSearchEvaluatorKind's value.
 enum class JudgeKind : std::uint32_t { Velocity = 0u, Point = 1u, Pose = 2u, VolumeEntry = 3u, StuntPoints = 4u, FinishTime = 5u };
+struct ScoringReading {
+    std::uint32_t source = UINT32_MAX;
+    double x = 0.0, y = 0.0, z = 0.0;
+    bool vector = false;
+};
+
 struct JudgeConfig {                 // per batch
     std::uint32_t kind = 0u;         // JudgeKind
     std::uint32_t optionFlags = 0u;
@@ -58,6 +65,11 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    // Capture-only probe of a known winner, never part of ordinary judging.
+    std::uint32_t scoringTick = UINT32_MAX;
+    std::uint32_t scoringCount = 0u;
+    const std::uint32_t *scoringFields = nullptr;
+    ScoringReading *scoringReadings = nullptr;
 };
 // The tick before the judged one: its body and race counters (the targets' previous position, velocity, body.temporary
 // and CheckpointProgressBefore).
@@ -83,6 +95,7 @@ struct SearchJob {
     std::uint32_t controls = 0u;   // first control in the batch's control array
     std::uint32_t ticks = 0u;      // at most this many ticks
     std::uint32_t firstTick = 0u;  // the job's first tick in the session's timeline (TickJudge's t)
+    std::uint64_t iteration = 0u;  // 0 for baseline, candidate ID + 1 in an ordered search
     JudgeState judge;              // after the shared prefix
 };
 constexpr int kPoseNear = 6;
@@ -142,6 +155,14 @@ public:
     std::size_t TargetBytes() const;   // sizeof the evaluator configuration the device reads
     bool SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField, const unsigned char *tables,
                     std::size_t tableBytes, const void *condition, std::size_t conditionBytes, std::string *error);
+    // After draining the batch, replay one winning GPU job to its scored
+    // tick and read its native condition fields, without rejudging it.
+    bool CaptureScoringReadings(const JudgeConfig &config, const SearchJob &job,
+                                const std::uint32_t *controls, std::size_t controlCount,
+                                const std::vector<std::uint32_t> &fields,
+                                std::vector<ScoringReading> *readings, std::string *error);
+    // Update an existing condition table after completing all jobs.
+    bool UpdateConditionConstants(const void *condition, std::size_t bytes, std::string *error);
     // The device copy of the tables: read (the bits queries marked missed) and written back (corners filled on the host).
     bool ReadTables(unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error);
     bool WriteTables(const unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error);

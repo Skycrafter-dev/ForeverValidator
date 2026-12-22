@@ -43,6 +43,7 @@
 #include "simulation/backends/hip/generated/hip_search_branch_state.cuh"
 #include "simulation/backends/hip/generated/hip_search_segments.cuh"
 #include "simulation/backends/hip/generated/hip_search_winner_selection.cuh"
+#include "simulation/backends/ordered_search_admission.h"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
 
@@ -110,6 +111,7 @@ namespace sparse_events = hip::sparse_candidate_events;
 
 struct DeviceBatchSummary {
     HipSearchStatus status = HipSearchStatus::Success;
+    std::uint32_t admittedCandidateCount = 0u;
     std::uint32_t evaluatedCandidateCount = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -3234,6 +3236,23 @@ __global__ void SelectScriptedWinnerKernel(
     *winner = incumbent;
 }
 
+// Score all lanes against the frozen reference but publish only the first
+// real improvement. The caller must rejudge the suffix with the new reference.
+__global__ void SelectOrderedWinnerKernel(
+        const DeviceSample *samples, std::uint32_t candidateCount,
+        bool maximize, bool scripted, DeviceSample *winner) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    const DeviceSample incumbent = samples[0];
+    for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
+        const DeviceSample &candidate = samples[slot + 1u];
+        if (ordered_search_admission::Improves(candidate, incumbent, maximize, scripted)) {
+            *winner = candidate;
+            return;
+        }
+    }
+    *winner = incumbent;
+}
+
 __global__ void GenerateSearchCandidatesKernel(
         const HipSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
@@ -4767,6 +4786,9 @@ __global__ void CaptureSearchWinnerStateKernel(
         std::uint32_t scratchStride,
         std::uint32_t shapeCapacity,
         HipCandidateState *capturedWinnerState,
+        const HipSearchConditionValue *scoringFields,
+        std::uint32_t scoringFieldCount,
+        HipSearchScoringReading *scoringReadings,
         bool resumed,
         SliceLimits limits,
         std::uint32_t *running,
@@ -4939,6 +4961,14 @@ __global__ void CaptureSearchWinnerStateKernel(
                 finishTime.estimatedNs};
     }
     *capturedWinnerState = state;
+    for (std::uint32_t i = 0u; i < scoringFieldCount; ++i) {
+        const auto source = scoringFields[i];
+        // The API admits only current car fields, so no search-clock or
+        // prior-tick arguments influence the captured value.
+        const DeviceConditionValue value =
+                ConditionSource(source, state, 0u, 0.0, 0.0, 0.0, 0.0);
+        scoringReadings[i] = {source, value.x, value.y, value.z, value.vector};
+    }
 }
 
 __global__ void FinalizeSearchBatchKernel(
@@ -4966,6 +4996,7 @@ __global__ void FinalizeSearchBatchKernel(
         bool maximize,
         bool scripted,
         bool baseline,
+        bool orderedAdmission,
         bool captureBestState,
         DeviceSample *globalBestSample,
         HipCandidateState *globalBestState,
@@ -4977,6 +5008,10 @@ __global__ void FinalizeSearchBatchKernel(
         return;
     }
     DeviceBatchSummary result;
+    const DeviceSample winner = *reducedBest;
+    const bool orderedWinner = orderedAdmission && !baseline &&
+            winner.valid && winner.candidateSlot < candidateCount;
+    result.admittedCandidateCount = orderedWinner ? winner.candidateSlot + 1u : candidateCount;
     for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
         if (statuses[slot] == DeviceCandidateStatus::Cancelled) {
             result.status = HipSearchStatus::Cancelled;
@@ -4996,7 +5031,9 @@ __global__ void FinalizeSearchBatchKernel(
     }
 
     DeviceSample incumbent = candidateBestSamples[0];
-    if (!baseline) {
+    if (orderedAdmission && !baseline) {
+        result.mutationImprovementCount = orderedWinner ? 1u : 0u;
+    } else if (!baseline) {
         for (std::uint32_t slot = 0u;
              slot < candidateCount; ++slot) {
             const DeviceSample sample =
@@ -5010,9 +5047,8 @@ __global__ void FinalizeSearchBatchKernel(
         }
     }
 
-    const DeviceSample winner = *reducedBest;
     if (winner.valid &&
-        winner.candidateSlot != InvalidCandidateSlot) {
+        winner.candidateSlot < candidateCount) {
         const std::uint32_t slot = winner.candidateSlot;
         const DeviceSample candidateBest =
                 candidateBestSamples[slot + 1u];
@@ -5115,7 +5151,10 @@ struct HipSearchExecutor::Impl {
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<HipSearchConditionInstruction> condition;
+    bool conditionHealthy = true;
     DeviceAllocation<HipCandidateState> capturedWinnerState;
+    DeviceAllocation<HipSearchConditionValue> scoringReadFields;
+    DeviceAllocation<HipSearchScoringReading> scoringReadings;
     DeviceAllocation<DeviceSample> candidateBestSamples;
     DeviceAllocation<hip::finish::Refinement> finishRefinements;
     DeviceAllocation<HipCandidatePhysicsState> finishCheckpointStates;
@@ -5186,6 +5225,8 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(aroundWallsTables);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
+        ADD_BYTES(scoringReadFields);
+        ADD_BYTES(scoringReadings);
         ADD_BYTES(candidateBestSamples);
         ADD_BYTES(finishRefinements);
         ADD_BYTES(finishCheckpointStates);
@@ -5958,6 +5999,11 @@ struct HipSearchExecutor::Impl {
         HipSearchBatchExecution result;
         result.firstCandidateId = firstCandidateId;
         result.candidateCount = candidateCount;
+        if (!conditionHealthy) {
+            result.status = HipSearchStatus::DeviceFailure;
+            result.diagnostic = "HIP condition table is unavailable after a failed upload";
+            return result;
+        }
         result.residentDeviceBytes = residentBytes;
         const std::size_t aliasedEditBytes =
                 editStorageAliasesTemporary
@@ -6295,7 +6341,14 @@ struct HipSearchExecutor::Impl {
         }
         hipEventRecord(finishRefined.Get());
         std::size_t temporaryBytes = reductionTemporary.Bytes();
-        if (configuration.evaluator.kind ==
+        if (configuration.orderedAdmission && !baseline) {
+            SelectOrderedWinnerKernel<<<1u, 1u>>>(
+                    candidateBestSamples.Get(), candidateCount,
+                    MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
+                    configuration.evaluator.kind == HipSearchEvaluatorKind::Scripted,
+                    reducedBest.Get());
+            error = hipGetLastError();
+        } else if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, 1u>>>(
                     candidateBestSamples.Get(), candidateCount,
@@ -6318,7 +6371,7 @@ struct HipSearchExecutor::Impl {
         }
         hipEventRecord(winnerReduced.Get());
         SlicedLaunch captureSlices;
-        if (configuration.captureBestState) {
+        if (configuration.captureBestState || !configuration.scoringReadFields.empty()) {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
                                            std::uint32_t *running) {
@@ -6366,6 +6419,9 @@ struct HipSearchExecutor::Impl {
                         configuration.maximumBatchSize,
                         collisionShapeCount,
                         capturedWinnerState.Get(),
+                        scoringReadFields.Get(),
+                        static_cast<std::uint32_t>(configuration.scoringReadFields.size()),
+                        scoringReadings.Get(),
                         resumed,
                         limits,
                         running,
@@ -6416,6 +6472,7 @@ struct HipSearchExecutor::Impl {
                 configuration.evaluator.kind ==
                         HipSearchEvaluatorKind::Scripted,
                 baseline,
+                configuration.orderedAdmission,
                 configuration.captureBestState,
                 globalBestSample.Get(),
                 globalBestState.Get(),
@@ -6523,6 +6580,8 @@ struct HipSearchExecutor::Impl {
         if (static_cast<std::uint32_t>(hostSummary.status) >
                     static_cast<std::uint32_t>(
                             HipSearchStatus::UnsupportedPhysicsTransition) ||
+            hostSummary.admittedCandidateCount == 0u ||
+            hostSummary.admittedCandidateCount > candidateCount ||
             hostSummary.evaluatedCandidateCount > candidateCount ||
             hostSummary.globalEventCount > configuration.maximumEventCount) {
             result.status = HipSearchStatus::DeviceFailure;
@@ -6534,6 +6593,7 @@ struct HipSearchExecutor::Impl {
             return result;
         }
         result.status = hostSummary.status;
+        result.admittedCandidateCount = hostSummary.admittedCandidateCount;
         result.evaluatedCandidateCount =
                 hostSummary.evaluatedCandidateCount;
         result.evaluatorCalls = hostSummary.evaluatorCalls;
@@ -6565,6 +6625,20 @@ struct HipSearchExecutor::Impl {
                 result.diagnostic =
                         HipFailure("copying HIP winning state", error);
                 return result;
+            }
+            if (hostSummary.bestChanged &&
+                result.status == HipSearchStatus::Success &&
+                !configuration.scoringReadFields.empty()) {
+                result.best.scoringReadings.resize(configuration.scoringReadFields.size());
+                error = hipMemcpy(
+                        result.best.scoringReadings.data(), scoringReadings.Get(),
+                        scoringReadings.Bytes(), hipMemcpyDeviceToHost);
+                if (error != hipSuccess) {
+                    result.status = HipSearchStatus::DeviceFailure;
+                    result.diagnostic = HipFailure("copying HIP scoring fields", error);
+                    return result;
+                }
+                result.deviceToHostBytes += scoringReadings.Bytes();
             }
             result.best.score = bestSample.score;
             result.best.evaluationTick = bestSample.evaluationTick;
@@ -6654,6 +6728,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                     configuration.baselineInputs.size() ||
             configuration.maximumEventCount > UINT32_MAX ||
             configuration.baselineTicks.empty() ||
+            configuration.scoringReadFields.size() > 64u ||
             configuration.modifiers.empty() ||
             configuration.branchTimeMs < 0 ||
             configuration.branchTimeMs >
@@ -7224,6 +7299,8 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                             ? preparedConfiguration.condition->instructions.size()
                             : 0u) ||
             !impl->capturedWinnerState.Allocate(1u) ||
+            !impl->scoringReadFields.Allocate(preparedConfiguration.scoringReadFields.size()) ||
+            !impl->scoringReadings.Allocate(preparedConfiguration.scoringReadFields.size()) ||
             !impl->candidateBestSamples.Allocate(winnerSampleSlots) ||
             !impl->finishRefinements.Allocate(
                     preparedConfiguration.evaluator.kind ==
@@ -7372,6 +7449,8 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
         impl->initialUploadBytes +=
                 sizeof(inputPartition.mutableBoundaryControls);
+        UPLOAD(impl->scoringReadFields, preparedConfiguration.scoringReadFields,
+               "uploading HIP scoring field identifiers");
         UPLOAD(impl->baselineTicks,
                preparedConfiguration.baselineTicks,
                "uploading HIP baseline ticks");
@@ -7612,6 +7691,31 @@ bool HipSearchExecutor::UpdateChangedSegmentCount(
     }
     impl_->configuration.changedSegmentCount = changedSegmentCount;
     return true;
+}
+
+bool HipSearchExecutor::UpdateConditionConstants(
+        const std::vector<SearchConditionConstantUpdate> &updates) noexcept {
+    if (!impl_ || !impl_->configuration.orderedAdmission ||
+        !impl_->configuration.condition || !impl_->conditionHealthy) return false;
+    if (updates.empty()) return true;
+    try {
+        auto &program = *impl_->configuration.condition;
+        std::vector<HipSearchConditionInstruction> staged;
+        if (!StageSearchConditionConstants(program.instructions,
+                                          program.plainInstructionCount, updates,
+                                          HipSearchConditionOpcode::Constant,
+                                          HipSearchConditionOpcode::ConstantVector, &staged))
+            return false;
+        if (hipMemcpy(impl_->condition.Get(), staged.data(),
+                       staged.size() * sizeof(staged[0]), hipMemcpyHostToDevice) != hipSuccess) {
+            impl_->conditionHealthy = false;
+            return false;
+        }
+        program.instructions.swap(staged);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool HipSearchExecutor::UpdateConditionTimes(

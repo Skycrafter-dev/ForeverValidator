@@ -76,6 +76,12 @@ bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions,
                                         clock.lastRestartSeconds, clock.currentSeconds, raceTimeMs, previous);
 }
 
+CudaSearchScoringReading ReadScoringField(
+        CudaSearchConditionValue field, const CudaCandidatePhysicsState &state) {
+    const auto value = extracted::ConditionSource(field, state, 0u, 0.0, 0.0, 0.0, 0.0);
+    return {field, value.x, value.y, value.z, value.vector};
+}
+
 void ReadSearchPreviousValues(const CudaSearchEvaluatorConfiguration &evaluator,
                               const CudaCandidatePhysicsState &state, double *values) {
     extracted::ReadPreviousValues(evaluator, state, values);

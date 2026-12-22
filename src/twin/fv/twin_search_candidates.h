@@ -101,6 +101,9 @@ struct ProgramClock {
 bool EvaluateSearchCondition(const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                              const ProgramClock &clock, double raceTimeMs, const double *previous);
+CudaSearchScoringReading ReadScoringField(
+        CudaSearchConditionValue field, const CudaCandidatePhysicsState &state);
+
 // FV's ReadPreviousValues: the values the programs read as the previous tick's, from this tick's state.
 void ReadSearchPreviousValues(const CudaSearchEvaluatorConfiguration &evaluator,
                               const CudaCandidatePhysicsState &state, double *values);

@@ -13,6 +13,7 @@
 
 #include "simulation/backends/hip/generated/hip_state_layout.h"
 #include "simulation/backends/hip/generated/hip_timeline_executor.h"
+#include "simulation/backends/search_condition_constants.h"
 
 namespace forevervalidator::simulation {
 
@@ -342,6 +343,8 @@ struct HipSearchExecutorConfiguration {
     double launchMilliseconds = 0.0;
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
+    bool orderedAdmission = false;
+    std::vector<HipSearchConditionValue> scoringReadFields;
 };
 
 enum class HipSearchStatus : std::uint32_t {
@@ -352,6 +355,14 @@ enum class HipSearchStatus : std::uint32_t {
     Cancelled,
     DeviceFailure,
     UnsupportedPhysicsTransition,
+};
+
+struct HipSearchScoringReading {
+    HipSearchConditionValue source = HipSearchConditionValue::Speed;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    bool vector = false;
 };
 
 struct HipSearchBest {
@@ -367,6 +378,7 @@ struct HipSearchBest {
     double detail1 = 0.0;
     HipCandidateState state{};
     std::vector<HipSearchInputEvent> inputs;
+    std::vector<HipSearchScoringReading> scoringReadings;
     std::uint32_t scriptedObjectiveCount = 0u;
     double objectiveScores[HipSearchMaximumScriptedObjectives]{};
     double metricValues[HipSearchMaximumScriptedObjectives]{};
@@ -377,6 +389,7 @@ struct HipSearchBatchExecution {
     std::uint64_t firstCandidateId = 0u;
     double evaluationCurrentTimeSeconds = 0.0;
     std::uint32_t candidateCount = 0u;
+    std::uint32_t admittedCandidateCount = 0u;
     std::uint32_t evaluatedCandidateCount = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -446,6 +459,8 @@ public:
     bool ReserveBatchCapacity(
             std::uint32_t candidateCount,
             std::string *diagnostic) noexcept;
+    bool UpdateConditionConstants(
+            const std::vector<SearchConditionConstantUpdate> &updates) noexcept;
     bool UpdateConditionTimes(
             double lastImprovementTimeSeconds,
             double lastRestartTimeSeconds) noexcept;

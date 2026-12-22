@@ -85,6 +85,10 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.useLegacyMutationPipelineForTesting =
             source.useLegacyMutationPipelineForTesting;
     result.captureBestState = source.captureBestState;
+    result.orderedAdmission = source.orderedAdmission;
+    result.scoringReadFields.reserve(source.scoringReadFields.size());
+    for (const auto field : source.scoringReadFields)
+        result.scoringReadFields.push_back(static_cast<HipSearchConditionValue>(field));
     result.launchMilliseconds = source.launchMilliseconds;
     result.launchTicksForTesting = source.launchTicksForTesting;
     if (source.incumbent) {
@@ -101,12 +105,19 @@ CudaSearchBatchExecution ToCudaResult(
     result.evaluationCurrentTimeSeconds =
             source.evaluationCurrentTimeSeconds;
     result.candidateCount = source.candidateCount;
+    result.admittedCandidateCount = source.admittedCandidateCount;
     result.evaluatedCandidateCount = source.evaluatedCandidateCount;
     result.evaluatorCalls = source.evaluatorCalls;
     result.totalMutationCount = source.totalMutationCount;
     result.mutationImprovementCount = source.mutationImprovementCount;
     result.bestChanged = source.bestChanged;
     result.best.valid = source.best.valid;
+    result.best.scoringReadings.reserve(source.best.scoringReadings.size());
+    for (const auto &reading : source.best.scoringReadings) {
+        result.best.scoringReadings.push_back({
+                static_cast<CudaSearchConditionValue>(reading.source),
+                reading.x, reading.y, reading.z, reading.vector});
+    }
     result.best.mutation = source.best.mutation;
     result.best.stateCaptured = source.best.stateCaptured;
     result.best.candidateId = source.best.candidateId;

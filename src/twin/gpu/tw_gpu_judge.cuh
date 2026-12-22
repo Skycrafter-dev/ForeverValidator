@@ -276,10 +276,22 @@ __device__ inline void RememberValues(const JudgeConfig &c, const model::TwinSta
 // values (2 x CudaSearchMaximumScriptedObjectives doubles).
 __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t t, const model::TwinState &s,
                                              std::uint32_t control, const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
-                                             std::uint64_t finishLowerNs, JudgeState &j, double *scripted) {
+                                             std::uint64_t finishLowerNs, std::uint64_t iteration,
+                                             JudgeState &j, double *scripted) {
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
     const CudaSearchEvaluatorKind kind = e.kind;
     const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
+    if (c.scoringCount != 0u) {
+        if (t != c.scoringTick) return kJudgeContinue;
+        CudaCandidatePhysicsState state;
+        ReadState(s, previous, cpLastSlot, c, state);
+        for (std::uint32_t i = 0u; i < c.scoringCount; ++i) {
+            const auto field = static_cast<CudaSearchConditionValue>(c.scoringFields[i]);
+            const auto value = ConditionSource(field, state, 0u, 0.0, 0.0, 0.0, 0.0);
+            c.scoringReadings[i] = {c.scoringFields[i], value.x, value.y, value.z, value.vector};
+        }
+        return kJudgeDone;
+    }
     if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u) return kJudgeContinue;
     CudaCandidatePhysicsState state;
     ReadState(s, previous, cpLastSlot, c, state);
@@ -292,7 +304,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     // the conditions' windowed rules (the kernel's): on every tick, and once
     // the target has its result only them, to their end
     if (e.conditionWindowCount != 0u) {
-        if (!ConditionWindowsTick(e, static_cast<const CudaSearchConditionInstruction *>(c.condition), state, 0u,
+        if (!ConditionWindowsTick(e, static_cast<const CudaSearchConditionInstruction *>(c.condition), state, iteration,
                                   c.clock[0], c.clock[1], c.clock[2], publicTime, &j.windowsMet, previous.values)) {
             return Invalid(j);
         }
@@ -302,7 +314,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     }
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     if (c.conditionCount != 0u &&
-        !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, 0u,
+        !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, iteration,
                            c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values)) {
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
@@ -316,7 +328,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
             sample.objectiveScores[i] = scripted[i];
             sample.metricValues[i] = scripted[CudaSearchMaximumScriptedObjectives + i];
         }
-        if (UpdateScriptedSample(e, state, 0u, c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), &sample,
+        if (UpdateScriptedSample(e, state, iteration, c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), &sample,
                                  previous.values)) {
             SetBest(j, sample, j.evaluationIndex);
             for (std::uint32_t i = 0u; i < e.scriptedObjectiveCount; ++i) {

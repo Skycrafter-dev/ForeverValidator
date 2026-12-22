@@ -11,6 +11,7 @@
 
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/backends/cuda/cuda_timeline_executor.h"
+#include "simulation/backends/search_condition_constants.h"
 
 namespace forevervalidator::simulation {
 
@@ -340,6 +341,8 @@ struct CudaSearchExecutorConfiguration {
     double launchMilliseconds = 0.0;
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
+    bool orderedAdmission = false;
+    std::vector<CudaSearchConditionValue> scoringReadFields;
 };
 
 enum class CudaSearchStatus : std::uint32_t {
@@ -350,6 +353,14 @@ enum class CudaSearchStatus : std::uint32_t {
     Cancelled,
     DeviceFailure,
     UnsupportedPhysicsTransition,
+};
+
+struct CudaSearchScoringReading {
+    CudaSearchConditionValue source = CudaSearchConditionValue::Speed;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    bool vector = false;
 };
 
 struct CudaSearchBest {
@@ -365,6 +376,7 @@ struct CudaSearchBest {
     double detail1 = 0.0;
     CudaCandidateState state{};
     std::vector<CudaSearchInputEvent> inputs;
+    std::vector<CudaSearchScoringReading> scoringReadings;
     std::uint32_t scriptedObjectiveCount = 0u;
     double objectiveScores[CudaSearchMaximumScriptedObjectives]{};
     double metricValues[CudaSearchMaximumScriptedObjectives]{};
@@ -375,6 +387,7 @@ struct CudaSearchBatchExecution {
     std::uint64_t firstCandidateId = 0u;
     double evaluationCurrentTimeSeconds = 0.0;
     std::uint32_t candidateCount = 0u;
+    std::uint32_t admittedCandidateCount = 0u;
     std::uint32_t evaluatedCandidateCount = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -444,6 +457,8 @@ public:
     bool ReserveBatchCapacity(
             std::uint32_t candidateCount,
             std::string *diagnostic) noexcept;
+    bool UpdateConditionConstants(
+            const std::vector<SearchConditionConstantUpdate> &updates) noexcept;
     bool UpdateConditionTimes(
             double lastImprovementTimeSeconds,
             double lastRestartTimeSeconds) noexcept;

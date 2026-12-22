@@ -786,6 +786,21 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     PreviousTmiRoll,
 };
 
+// Exact native condition values at a newly accepted scoring tick. The
+// underlying engine reads its own values, including derived angular fields.
+struct PhysicsSandboxCudaScoringReading {
+    PhysicsSandboxCudaConditionValue source = PhysicsSandboxCudaConditionValue::Speed;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    bool vector = false;
+};
+
+struct PhysicsSandboxCudaConditionConstantUpdate {
+    std::uint32_t instruction = 0u;
+    double x = 0.0, y = 0.0, z = 0.0;
+};
+
 struct PhysicsSandboxCudaConditionInstruction {
     PhysicsSandboxCudaConditionOpcode opcode =
             PhysicsSandboxCudaConditionOpcode::Constant;
@@ -883,6 +898,12 @@ struct PhysicsSandboxCudaSearchConfiguration {
     double launchMilliseconds = 0.0;
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
+    // Accept the first improving candidate in ID order. Any remaining IDs
+    // are speculative and must be submitted again after updating the judge.
+    bool orderedAdmission = false;
+    // Current car fields only (no clocks, previous-tick values or geometry).
+    // Empty disables capture. The result uses the same order as this request.
+    std::vector<PhysicsSandboxCudaConditionValue> scoringReadFields;
 };
 
 // An opaque in-process runtime clone. States are not serializable and are not
@@ -959,6 +980,9 @@ struct PhysicsSandboxCudaSearchBatch {
     std::uint64_t firstCandidateId = 0u;
     double evaluationCurrentTimeSeconds = 0.0;
     std::uint32_t candidateCount = 0u;
+    // The logical prefix consumed by the judge. Evaluated candidates and
+    // evaluator calls also account for physical work done on a stale suffix.
+    std::uint32_t admittedCandidateCount = 0u;
     std::uint32_t evaluatedCandidateCount = 0u;
     std::uint64_t evaluatorCalls = 0u;
     std::uint64_t totalMutationCount = 0u;
@@ -981,6 +1005,8 @@ struct PhysicsSandboxCudaSearchBatch {
     std::vector<PhysicsSandboxInputEvent> bestInputs;
     std::optional<PhysicsSandboxState> bestSnapshot;
     PhysicsSandboxCudaSearchMetrics metrics{};
+    // Present on a new winner only, including the initial baseline.
+    std::vector<PhysicsSandboxCudaScoringReading> bestScoringReadings;
 };
 
 class PhysicsSandbox {
@@ -1090,6 +1116,11 @@ public:
             const std::function<bool()> &cancellationRequested) noexcept;
     PhysicsSandboxResult<std::uint32_t> ReserveBatchCapacity(
             std::uint32_t candidateCount) noexcept;
+    // Between completed batches, replace selected ordinary rule constants
+    // without changing opcode shape. Indices must be unique and ascending.
+    // Only an ordered-admission session permits this update.
+    PhysicsSandboxResult<bool> UpdateConditionConstants(
+            const std::vector<PhysicsSandboxCudaConditionConstantUpdate> &updates) noexcept;
     PhysicsSandboxResult<bool> UpdateConditionTimes(
             double lastImprovementTimeSeconds,
             double lastRestartTimeSeconds) noexcept;

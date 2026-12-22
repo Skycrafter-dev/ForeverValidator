@@ -2094,6 +2094,15 @@ struct PhysicsSandboxCudaSearchSession::Impl {
         return !vulkanExecutor && executor->UpdateChangedSegmentCount(count);
     }
 
+    bool UpdateConditionConstants(
+            const std::vector<simulation::SearchConditionConstantUpdate> &updates) noexcept {
+        if (twinExecutor) return twinExecutor->UpdateConditionConstants(updates);
+#if FOREVERVALIDATOR_HAS_HIP
+        if (hipExecutor) return hipExecutor->UpdateConditionConstants(updates);
+#endif
+        return !vulkanExecutor && executor && executor->UpdateConditionConstants(updates);
+    }
+
     bool UpdateConditionTimes(
             double lastImprovementTimeSeconds,
             double lastRestartTimeSeconds) noexcept {
@@ -3687,6 +3696,8 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     result.evaluationCurrentTimeSeconds =
             execution.evaluationCurrentTimeSeconds;
     result.candidateCount = execution.candidateCount;
+    result.admittedCandidateCount = execution.admittedCandidateCount != 0u
+            ? execution.admittedCandidateCount : execution.candidateCount;
     result.evaluatedCandidateCount =
             execution.evaluatedCandidateCount;
     result.evaluatorCalls = execution.evaluatorCalls;
@@ -3697,6 +3708,12 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
             execution.status == simulation::CudaSearchStatus::Cancelled;
     result.bestChanged = execution.bestChanged;
     result.bestValid = execution.best.valid;
+    result.bestScoringReadings.reserve(execution.best.scoringReadings.size());
+    for (const auto &reading : execution.best.scoringReadings) {
+        result.bestScoringReadings.push_back({
+                static_cast<PhysicsSandboxCudaConditionValue>(reading.source),
+                reading.x, reading.y, reading.z, reading.vector});
+    }
     result.metrics.residentDeviceBytes =
             execution.residentDeviceBytes;
     result.metrics.reservationBytesPerCandidate = execution.reservationBytesPerCandidate;
@@ -4025,6 +4042,27 @@ std::string PhysicsSandboxCudaSearchSession::SetupTimes() const {
 }
 
 PhysicsSandboxResult<bool>
+PhysicsSandboxCudaSearchSession::UpdateConditionConstants(
+        const std::vector<PhysicsSandboxCudaConditionConstantUpdate> &updates) noexcept {
+    if (!impl_ || !impl_->HasExecutor()) {
+        return PhysicsSandboxResult<bool>::Failure(SearchError(
+                PhysicsSandboxErrorCode::InvalidSandbox, "CUDA search session is invalid"));
+    }
+    try {
+        std::vector<simulation::SearchConditionConstantUpdate> native;
+        native.reserve(updates.size());
+        for (const auto &update : updates)
+            native.push_back({update.instruction, update.x, update.y, update.z});
+        if (impl_->UpdateConditionConstants(native)) return PhysicsSandboxResult<bool>::Success(true);
+        return PhysicsSandboxResult<bool>::Failure(SearchError(
+                PhysicsSandboxErrorCode::InvalidRequest, "GPU condition constant update rejected"));
+    } catch (...) {
+        return PhysicsSandboxResult<bool>::Failure(SearchError(
+                PhysicsSandboxErrorCode::SimulationFailed, "GPU condition constant update failed"));
+    }
+}
+
+PhysicsSandboxResult<bool>
 PhysicsSandboxCudaSearchSession::UpdateConditionTimes(
         double lastImprovementTimeSeconds,
         double lastRestartTimeSeconds) noexcept {
@@ -4087,10 +4125,42 @@ PromotePhysicsSandboxCudaSearchSession(
                 source.options.backend == SimulationBackend::Vulkan;
         const bool useHip = !useTwin &&
                 source.options.backend == SimulationBackend::Hip;
+        if (useVulkan && configuration.orderedAdmission) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                "Vulkan does not support ordered search admission"));
+        }
         if (useVulkan && !configuration.mutationSegments.empty()) {
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                             "Vulkan does not support segmented GPU mutation"));
+        }
+        if (!configuration.scoringReadFields.empty()) {
+            using Field = PhysicsSandboxCudaConditionValue;
+            const auto supported = [](Field field) {
+                switch (field) {
+                case Field::Position: case Field::Velocity: case Field::LocalVelocity:
+                case Field::AngularVelocity: case Field::Yaw: case Field::Pitch: case Field::Roll:
+                case Field::Speed: case Field::LocalSpeed:
+                case Field::FreeWheeling: case Field::LateralContact: case Field::Sliding:
+                case Field::Gear: case Field::Rpm: case Field::TurningRate:
+                case Field::TurboType: case Field::TurboBoostFactor:
+                case Field::CheckpointCount: case Field::CompletedLaps:
+                case Field::Burnout: case Field::BurnoutPhase:
+                case Field::TmiYaw: case Field::TmiPitch: case Field::TmiRoll:
+                    return true;
+                default:
+                    return field >= Field::WheelGroundContact0 && field <= Field::WheelSurface3;
+                }
+            };
+            if (useVulkan || (useTwin && configuration.twin->debugDelegateToOptimizedCpu) ||
+                configuration.scoringReadFields.size() > 64u ||
+                !std::all_of(configuration.scoringReadFields.begin(),
+                             configuration.scoringReadFields.end(), supported)) {
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "native scoring reads need an available engine and valid current car fields"));
+            }
         }
         const std::uint32_t tickDurationMs =
                 source.options.tickDurationMs;
@@ -4217,6 +4287,11 @@ PromotePhysicsSandboxCudaSearchSession(
         internal.useLegacyMutationPipelineForTesting =
                 configuration.useLegacyMutationPipelineForTesting;
         internal.captureBestState = configuration.captureBestState;
+        internal.orderedAdmission = configuration.orderedAdmission;
+        internal.scoringReadFields.reserve(configuration.scoringReadFields.size());
+        for (const auto field : configuration.scoringReadFields) {
+            internal.scoringReadFields.push_back(static_cast<simulation::CudaSearchConditionValue>(field));
+        }
         internal.launchMilliseconds = configuration.launchMilliseconds;
         internal.launchTicksForTesting =
                 configuration.launchTicksForTesting;

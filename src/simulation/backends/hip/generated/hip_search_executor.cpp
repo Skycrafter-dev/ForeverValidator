@@ -87,6 +87,11 @@ bool HipSearchExecutor::UpdateChangedSegmentCount(std::uint32_t) noexcept {
     return false;
 }
 
+bool HipSearchExecutor::UpdateConditionConstants(
+        const std::vector<SearchConditionConstantUpdate> &) noexcept {
+    return false;
+}
+
 bool HipSearchExecutor::UpdateConditionTimes(double, double) noexcept {
     return false;
 }

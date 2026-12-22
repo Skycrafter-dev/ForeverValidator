@@ -644,6 +644,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-state-layout
              COMMAND forevervalidator-cuda-state-layout-tests)
 
+    add_executable(forevervalidator-ordered-search-admission-tests
+        tests/ordered_search_admission_tests.cpp)
+    target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME forevervalidator-ordered-search-admission
+        COMMAND forevervalidator-ordered-search-admission-tests)
+
     add_executable(forevervalidator-cuda-candidate-events-tests
         tests/cuda_candidate_events_tests.cpp)
     target_include_directories(
