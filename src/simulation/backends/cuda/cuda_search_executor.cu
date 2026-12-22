@@ -2312,6 +2312,9 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                 const double *triangle = evaluator.distanceTriangles[t];
                 const double distance = metric::Measure(pose, {triangle[0], triangle[1], triangle[2]},
                         {triangle[3], triangle[4], triangle[5]}, {triangle[6], triangle[7], triangle[8]});
+                // The public expression measures clearance: touching and
+                // penetration both mean zero, not a negative depth.
+                if (isfinite(distance) && distance <= 0.0) return 0.0;
                 if (distance < best) best = distance;
             }
         }

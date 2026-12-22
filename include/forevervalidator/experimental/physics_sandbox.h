@@ -709,7 +709,7 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     // left it. On a GPU a search reads at most
     // PhysicsSandboxCudaMaximumPreviousValues different ones.
     Previous,
-    // Push the current car's signed collision-shape distance. x is -2
+    // Push the current car's collision-shape clearance (overlap is zero). x is -2
     // (finish), -1 (nearest checkpoint), or the zero-based checkpoint slot.
     CarTriggerDistance,
 };
