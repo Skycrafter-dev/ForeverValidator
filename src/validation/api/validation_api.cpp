@@ -1,3 +1,4 @@
+#include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/validation.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -2195,7 +2196,8 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
                     result.secondaryAnalogMaximum =
                             modifier.steeringOffsetMaximum;
                     result.optionFlags =
-                            modifier.steeringOffset ? 1u : 0u;
+                            (modifier.steeringOffset ? 1u : 0u) |
+                            (modifier.steeringKeyboardMask << keyboard_steering::kInsertionOptionShift);
                 } else {
                     result.kind = simulation::CudaSearchModifierKind::
                             InputDeletion;
@@ -4279,6 +4281,18 @@ PromotePhysicsSandboxCudaSearchSession(
              configuration.modifiers) {
             if (const auto *insertion = std::get_if<PhysicsSandboxCudaInputInsertionModifier>(
                         &modifier)) {
+                const auto keyboard = insertion->steeringKeyboardMask;
+                if (keyboard > keyboard_steering::kAllDirections || (keyboard != 0u && insertion->steeringOffset)) {
+                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                        "invalid keyboard steering directions"));
+                }
+                if (useVulkan && keyboard != 0u && insertion->steering.enabled &&
+                    insertion->steering.maximumCount != 0u) {
+                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                        "keyboard steering is not available on Vulkan"));
+                }
                 const auto shortest = insertion->steeringMinimumHoldMs;
                 if (shortest < 0 ||
                     shortest % tickDurationMs != 0 ||
