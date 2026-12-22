@@ -2123,6 +2123,12 @@ private:
                     tick.raceCompleted = s.raceCompleted != 0u;
                     tick.finished = ev.finished;
                     tick.finishLowerNs = ev.finishLowerNs;
+                    // A small batch uses the single-lane stepper, but its
+                    // judge still needs the full post-step state when asked.
+                    // As with the wide runner, only the immediate callback
+                    // reads this pointer; full-state jobs are not deduped.
+                    tick.cpLastSlot = ev.cpLastSlot;
+                    tick.state = fullState_ ? &s : nullptr;
                     const std::uint64_t e0 = Tsc();
                     const bool go = JudgeTick(sw, w, tick);
                     c.evaluationTsc += Tsc() - e0;
