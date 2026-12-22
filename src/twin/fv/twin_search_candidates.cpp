@@ -2,6 +2,7 @@
 #include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 #include "twin_search_candidates.h"
+#include "tw_search_angle.h"
 
 #include <algorithm>
 #include <cmath>

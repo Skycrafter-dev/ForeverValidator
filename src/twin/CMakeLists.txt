@@ -400,6 +400,7 @@ tw_configure(tw_golden_hash)
 add_test(NAME tw_math_canary COMMAND tw_math_tests canary)
 add_test(NAME tw_math_identity COMMAND tw_math_tests identity)
 add_test(NAME tw_math_atan2 COMMAND tw_math_tests atan2 30000000)
+add_test(NAME tw_math_search_angle COMMAND tw_math_tests search-angle)
 add_test(NAME tw_math_equal_sin_small COMMAND tw_math_tests equal sin sincos_small.sin -0.785 0.785)
 add_test(NAME tw_math_equal_cos_small COMMAND tw_math_tests equal cos sincos_small.cos -0.785 0.785)
 add_test(NAME tw_math_equal_asin_small COMMAND tw_math_tests equal asin asin_small -0.5 0.5)
@@ -428,7 +429,7 @@ add_test(NAME tw_world_pack COMMAND tw_world_pack_test)
 add_test(NAME tw_repeat_components COMMAND "${Python3_EXECUTABLE}" "${TW_GATE}" repeat $<TARGET_FILE:tw_golden_hash> run components)
 add_test(NAME tw_repeat_isa COMMAND "${Python3_EXECUTABLE}" "${TW_GATE}" repeat $<TARGET_FILE:tw_golden_hash> run isa)
 add_test(NAME tw_golden_engine COMMAND tw_golden_hash check engine)
-set(TW_QUICK_TESTS tw_math_canary tw_math_identity tw_math_atan2 tw_math_equal_sin_small
+set(TW_QUICK_TESTS tw_math_canary tw_math_identity tw_math_atan2 tw_math_search_angle tw_math_equal_sin_small
     tw_math_equal_cos_small tw_math_equal_asin_small tw_math_audit tw_model_m1 tw_race tw_world_pack
     tw_repeat_components tw_repeat_isa tw_golden_engine)
 if(TW_FP_STRICT)

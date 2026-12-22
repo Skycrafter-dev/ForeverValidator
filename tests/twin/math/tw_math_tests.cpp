@@ -7,6 +7,7 @@
 //                                        width compared to scalar, exact functions checked
 //                                        against their reference
 //   tw_math_tests accuracy <fn> <lo> <hi>  every float in [lo, hi]: max ulp error vs double libm
+//   tw_math_tests search-angle           native Twin binary64 yaw regression
 //   tw_math_tests atan2 <samples>        atan2 accuracy: random pairs, unit circle, axes
 //   tw_math_tests equal <fnA> <fnB> <lo> <hi>  bitwise equality of two functions on [lo, hi]
 //   tw_math_tests list                   function names
@@ -18,12 +19,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "tw_fpenv.h"
 #include "tw_math.h"
+#include "tw_search_angle.h"
 
 namespace twm = tw::math;
 
@@ -857,9 +860,34 @@ int cmd_atan2(std::uint64_t samples) {
 
 }  // namespace
 
+static int SearchAngleRegression() {
+    // The audited primary A12 keyboard mask-5 scoring tick. The two
+    // platform routines previously chose adjacent binary64 yaw values.
+    const double yaw = twm::SearchAtan2(0x1.fcdcd549432cfp-1, 0x1.c2b4711c01b3p-4);
+    if (yaw != 0x1.75e5663aee19cp+0 ||
+        std::abs(yaw - 1.57079632679) != 0x1.c3a4f094f558p-4) {
+        std::fprintf(stderr, "Twin condition yaw regression: %a\\n", yaw);
+        return 1;
+    }
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double p4 = 0x1.921fb54442d18p-1;
+    const auto signedZero = twm::SearchAtan2(-0.0, 1.0);
+    if (signedZero != 0.0 || !std::signbit(signedZero) ||
+        twm::SearchAtan2(0.0, -0.0) != 4*p4 ||
+        twm::SearchAtan2(inf, 0.0) != 2*p4 ||
+        twm::SearchAtan2(inf, inf) != p4 ||
+        twm::SearchAtan2(-inf,-inf) != -3*p4 ||
+        !std::isnan(twm::SearchAtan2(nan, 1.0))) {
+        std::fprintf(stderr, "Twin condition yaw axis or special-case regression\\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s canary|identity|exhaustive <fn>|accuracy <fn> <lo> <hi>|atan2 <n>|equal <a> <b> <lo> <hi>|list\n",
+        std::fprintf(stderr, "usage: %s canary|identity|exhaustive <fn>|accuracy <fn> <lo> <hi>|search-angle|atan2 <n>|equal <a> <b> <lo> <hi>|list\n",
                      argv[0]);
         return 2;
     }
@@ -873,6 +901,7 @@ int main(int argc, char **argv) {
     if (cmd == "exhaustive" && argc >= 3) return cmd_exhaustive(argv[2]);
     if (cmd == "accuracy" && argc >= 5)
         return cmd_accuracy(argv[2], std::strtof(argv[3], nullptr), std::strtof(argv[4], nullptr));
+    if (cmd == "search-angle") return SearchAngleRegression();
     if (cmd == "atan2" && argc >= 3) return cmd_atan2(std::strtoull(argv[2], nullptr, 10));
     if (cmd == "equal" && argc >= 6)
         return cmd_equal(argv[2], argv[3], std::strtof(argv[4], nullptr), std::strtof(argv[5], nullptr));

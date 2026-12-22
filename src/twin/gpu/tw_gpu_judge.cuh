@@ -19,6 +19,7 @@
 
 #include "tw_gpu_session.h"
 #include "tw_race.h"
+#include "tw_search_angle.h"
 
 namespace tw::gpu::fvjudge {
 
