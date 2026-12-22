@@ -4058,6 +4058,32 @@ __device__ State LoadSearchState(
     }
 }
 
+namespace path_follow = experimental::search_path;
+
+// Path-specific scratch lives outside the common resume record, and
+// remains at a stable lane index across all watchdog slices in a batch.
+struct CudaPathBuffers {
+    path_follow::Reference reference{};
+    path_follow::Settings settings{};
+    path_follow::Judge *judges = nullptr;
+    path_follow::Projection *frontiers = nullptr;
+    std::uint16_t *queue = nullptr;
+    std::uint32_t capacity = 0u;
+
+    __device__ path_follow::Workspace Lane(std::uint32_t slot) const {
+        const auto first = static_cast<std::size_t>(slot) * capacity;
+        return {{frontiers + 2u*first, frontiers + 2u*first + capacity},
+                queue + first, capacity};
+    }
+};
+
+__device__ __noinline__ path_follow::Sample StepCudaPath(
+        const CudaPathBuffers &path, std::uint32_t slot, std::int64_t timeMs,
+        const GmVec3 &position, bool raceCompleted) {
+    return path_follow::Advance(path.reference, path.settings, path.Lane(slot), path.judges[slot],
+                                timeMs, {position.x,position.y,position.z}, raceCompleted);
+}
+
 template <
         typename State,
         bool SimulateStunts,
@@ -4123,7 +4149,8 @@ __global__ __launch_bounds__(
         bool resumed,
         SliceLimits limits,
         std::uint32_t *__restrict__ running,
-        std::uint32_t *__restrict__ resumeWords) {
+        std::uint32_t *__restrict__ resumeWords,
+        CudaPathBuffers path) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
@@ -4155,6 +4182,15 @@ __global__ __launch_bounds__(
             eventCount != 0u && inputCursor.Next(&nextEvent);
     const CudaSearchEvaluatorConfiguration &configuredEvaluator =
             *evaluator;
+    const bool pathFollow = configuredEvaluator.kind == CudaSearchEvaluatorKind::PathFollow;
+    if (pathFollow) {
+        if (path.judges == nullptr || path.frontiers == nullptr ||
+            path.queue == nullptr || path.capacity == 0u) {
+            statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
+            return;
+        }
+        if (!resumed) path.judges[slot] = {};
+    }
     const DeviceSample incumbent = candidateBestSamples[0];
     const bool pruneFinishTime =
             configuredEvaluator.kind ==
@@ -4375,6 +4411,28 @@ __global__ __launch_bounds__(
             }
         }
         if (publicTime < evaluationStartTimeMs) {
+            continue;
+        }
+        if (pathFollow) {
+            const GmVec3 &p = state.body.current.position;
+            auto &judge = path.judges[slot];
+            const auto outcome = StepCudaPath(path, slot, publicTime, p, state.race.progress.raceCompleted);
+            if (outcome.valid) {
+                localBest.score = outcome.score;
+                localBest.timeMs = static_cast<double>(outcome.timeMs);
+                localBest.detail0 = outcome.progressM;
+                localBest.detail1 = outcome.worstErrorM;
+                localBest.candidateId = candidateId;
+                localBest.candidateSlot = slot;
+                localBest.evaluationTick = evaluationIndex;
+                localBest.eventCount = eventCount;
+                localBest.logicalOrder = 1u + static_cast<std::uint64_t>(slot) *
+                        evaluationTickCount + evaluationIndex;
+                localBest.valid = true;
+                localBest.mutation = !baseline;
+            }
+            ++evaluationIndex;
+            if (judge.done) break;
             continue;
         }
         if (conditionInstructionCount != 0u &&
@@ -5058,6 +5116,7 @@ __global__ void FinalizeSearchBatchKernel(
         std::uint32_t evaluationTickCount,
         bool maximize,
         bool scripted,
+        bool pathFollow,
         bool baseline,
         bool orderedAdmission,
         bool captureBestState,
@@ -5103,7 +5162,7 @@ __global__ void FinalizeSearchBatchKernel(
                     candidateBestSamples[slot + 1u];
             if (scripted
                         ? StrictlyDominates(sample, incumbent)
-                        : StrictlyBetter(sample, incumbent, maximize)) {
+                        : StrictlyBetter(sample, incumbent, maximize, pathFollow)) {
                 ++result.mutationImprovementCount;
                 incumbent = sample;
             }
@@ -5211,6 +5270,49 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<double> smoothWeights;
     DeviceAllocation<CudaSearchEvaluatorConfiguration> evaluator;
     DeviceAllocation<unsigned char> aroundWallsTables;
+    DeviceAllocation<path_follow::Position> pathPoints;
+    DeviceAllocation<double> pathArcs;
+
+    struct PathScratch {
+        constexpr static std::uint64_t byteBudget = 32u * 1024u * 1024u;
+        DeviceAllocation<path_follow::Judge> judges;
+        DeviceAllocation<path_follow::Projection> frontiers;
+        DeviceAllocation<std::uint16_t> queue;
+
+        bool Allocate(std::size_t candidates, std::uint32_t band) {
+            const auto cap = path_follow::ProjectionCapacity(band);
+            if (cap == 0u) return false;
+            const auto laneBytes = sizeof(path_follow::Judge) +
+                    cap * (2u * sizeof(path_follow::Projection) + sizeof(std::uint16_t));
+            if (candidates == 0u || candidates > byteBudget / laneBytes) {
+                lastAllocationRefusal = "Path follow working-set limit";
+                return false;
+            }
+            return judges.Allocate(candidates) && frontiers.Allocate(2u*candidates*cap) &&
+                    queue.Allocate(candidates*cap);
+        }
+        std::uint64_t Bytes() const {
+            return judges.Bytes() + frontiers.Bytes() + queue.Bytes();
+        }
+    };
+    PathScratch pathScratch;
+
+    bool PathFollow() const {
+        return configuration.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
+    }
+
+    bool MaximizesCandidate() const {
+        return PathFollow() || MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags);
+    }
+
+    CudaPathBuffers PathView() const {
+        if (!PathFollow() || !configuration.pathReference) return {};
+        const auto view = configuration.pathReference->View();
+        return {{pathPoints.Get(), pathArcs.Get(), view.exit, view.count},
+                configuration.pathSettings, pathScratch.judges.Get(),
+                pathScratch.frontiers.Get(), pathScratch.queue.Get(),
+                path_follow::ProjectionCapacity(configuration.pathSettings.band)};
+    }
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<CudaSearchConditionInstruction> condition;
@@ -5286,6 +5388,9 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(smoothWeights);
         ADD_BYTES(evaluator);
         ADD_BYTES(aroundWallsTables);
+        ADD_BYTES(pathPoints);
+        ADD_BYTES(pathArcs);
+        ADD_BYTES(pathScratch);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
         ADD_BYTES(scoringReadFields);
@@ -5750,6 +5855,13 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::size_t>(meshRangeSlots64);
         const std::size_t meshCellSlots =
                 static_cast<std::size_t>(meshCellSlots64);
+        PathScratch nextPathScratch;
+        if (PathFollow() && !nextPathScratch.Allocate(candidates, configuration.pathSettings.band)) {
+            if (diagnostic != nullptr)
+                *diagnostic = std::string(kGpuMemoryShortfall) + "Cannot grow native Path workspace (" +
+                        lastAllocationRefusal + "); reduce parallel samples";
+            return false;
+        }
         DeviceAllocation<DeviceSample> nextCandidateBestSamples;
         DeviceAllocation<cuda::finish::Refinement>
                 nextFinishRefinements;
@@ -5861,7 +5973,7 @@ struct CudaSearchExecutor::Impl {
                 nextCandidateBestSamples.Get(), reducedBest.Get(),
                 winnerSlots,
                 BetterSample{
-                        MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
+                        MaximizesCandidate(), PathFollow()},
                 DeviceSample{});
         if (error != cudaSuccess ||
             !nextReductionTemporary.Allocate(reductionBytes)) {
@@ -5913,6 +6025,7 @@ struct CudaSearchExecutor::Impl {
         responseOrderScratch =
                 std::move(nextResponseOrderScratch);
         simulationResume = std::move(nextSimulationResume);
+        pathScratch = std::move(nextPathScratch);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
         if (diagnostic != nullptr) {
@@ -6300,7 +6413,8 @@ struct CudaSearchExecutor::Impl {
                 resumed,
                 limits,
                 running,
-                simulationResume.Get());
+                simulationResume.Get(),
+                PathView());
         };
         // (asked while waiting for a slice; the kernels read the flag)
         const auto cancelRequested = [&]() {
@@ -6423,7 +6537,7 @@ struct CudaSearchExecutor::Impl {
                     candidateBestSamples.Get(), reducedBest.Get(),
                     winnerCount,
                     BetterSample{
-                            MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
+                            MaximizesCandidate(), PathFollow()},
                     DeviceSample{});
         }
         if (error != cudaSuccess) {
@@ -6531,9 +6645,10 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
                 evaluationTickCount,
-                MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
+                MaximizesCandidate(),
                 configuration.evaluator.kind ==
                         CudaSearchEvaluatorKind::Scripted,
+                PathFollow(),
                 baseline,
                 configuration.orderedAdmission,
                 configuration.captureBestState,
@@ -7340,6 +7455,30 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 impl->editStorageBytes <=
                         eventSlots *
                                 sizeof(CudaSearchInputEvent);
+        if (impl->PathFollow()) {
+            if (!preparedConfiguration.pathReference) {
+                if (diagnostic != nullptr) *diagnostic = "CUDA Path has no validated reference";
+                return {};
+            }
+            const auto view = preparedConfiguration.pathReference->View();
+            if (!impl->pathScratch.Allocate(candidates, preparedConfiguration.pathSettings.band) ||
+                !impl->pathPoints.Allocate(view.count) || !impl->pathArcs.Allocate(view.count)) {
+                if (diagnostic != nullptr)
+                    *diagnostic = std::string(kGpuMemoryShortfall) + "CUDA Path workspace allocation failed (" +
+                            lastAllocationRefusal + "); reduce parallel samples";
+                return {};
+            }
+            cudaError_t copied = cudaMemcpy(impl->pathPoints.Get(), view.points,
+                    impl->pathPoints.Bytes(), cudaMemcpyHostToDevice);
+            if (copied == cudaSuccess)
+                copied = cudaMemcpy(impl->pathArcs.Get(), view.arcs,
+                        impl->pathArcs.Bytes(), cudaMemcpyHostToDevice);
+            if (copied != cudaSuccess) {
+                if (diagnostic != nullptr) *diagnostic = CudaFailure("uploading CUDA Path reference", copied);
+                return {};
+            }
+            impl->initialUploadBytes += impl->pathPoints.Bytes() + impl->pathArcs.Bytes();
+        }
         if (!impl->shapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
             !impl->branchState.Allocate(1u) ||
@@ -7454,7 +7593,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 impl->reducedBest.Get(),
                 winnerSampleSlots,
                 BetterSample{
-                        MaximizesScore(preparedConfiguration.evaluator.kind, preparedConfiguration.evaluator.optionFlags)},
+                        impl->MaximizesCandidate(), impl->PathFollow()},
                 DeviceSample{});
         if (error != cudaSuccess ||
             !impl->reductionTemporary.Allocate(reductionBytes)) {

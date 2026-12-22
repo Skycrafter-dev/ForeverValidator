@@ -662,7 +662,8 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_executable(forevervalidator-native-search-path-tests
         tests/native_search_path_tests.cpp)
     target_include_directories(forevervalidator-native-search-path-tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(forevervalidator-native-search-path-tests)
     add_test(NAME forevervalidator-native-search-path
         COMMAND forevervalidator-native-search-path-tests)

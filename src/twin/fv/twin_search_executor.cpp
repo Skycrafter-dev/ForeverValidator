@@ -3599,11 +3599,8 @@ private:
                     pick = walk;
                     continue;
                 }
-                const bool better = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow &&
-                        s.best.valid && walk->valid && s.best.score == walk->score &&
-                        s.best.detail1 != walk->detail1
-                        ? s.best.detail1 < walk->detail1 : StrictlyBetter(s.best, *walk, maximize_);
-                if (!baseline && better) {
+                if (!baseline && StrictlyBetter(s.best, *walk, maximize_,
+                        config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow)) {
                     ++result.mutationImprovementCount;
                     walk = &s.best;
                 }

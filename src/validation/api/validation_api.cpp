@@ -4642,11 +4642,11 @@ PromotePhysicsSandboxCudaSearchSession(
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest, why));
             };
-            // Until the device lane owns the whole chronological frontier,
-            // explicitly refuse it instead of dispatching a CPU rerun.
-            if (!useTwin || configuration.twin->gpu ||
-                configuration.twin->debugDelegateToOptimizedCpu) {
-                return failPath("native Path follow is available only on local CPU Twin");
+            // Whole contiguous frontier in the exact local device lanes
+            // and CPU Twin. Do not use a sparse or replayed judge on Twin GPU.
+            if (useVulkan || (useTwin && (configuration.twin->gpu ||
+                    configuration.twin->debugDelegateToOptimizedCpu))) {
+                return failPath("native Path follow needs exact CUDA/HIP or CPU Twin");
             }
             if (configuration.condition || !configuration.mutationSegments.empty() ||
                 configuration.orderedAdmission || !configuration.scoringReadFields.empty()) {

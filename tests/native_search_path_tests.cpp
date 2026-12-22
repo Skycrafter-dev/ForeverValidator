@@ -1,4 +1,5 @@
 #include <forevervalidator/experimental/native_search_path.h>
+#include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
 
 #include <array>
 #include <cstdio>
@@ -39,6 +40,26 @@ bool NormalAndReusedBuffer() {
     return true;
 }
 
+bool NativeOrdering() {
+    namespace win = forevervalidator::simulation::cuda_search_detail;
+    win::DeviceSample a{}, b{};
+    a.valid = b.valid = true;
+    a.score = b.score = 1.01;
+    a.detail1 = 0.02;
+    b.detail1 = 0.03;
+    a.eventCount = 40;
+    b.eventCount = 20;
+    a.candidateId = 1;
+    b.candidateId = 2;
+    const win::BetterSample pathOrder{true, true};
+    const win::BetterSample legacyOrder{true};
+    if (pathOrder(a, b).candidateId != 1 || legacyOrder(a, b).candidateId != 2 ||
+        !win::StrictlyBetter(a, b, true, true) || win::StrictlyBetter(a, b, true) ||
+        win::StrictlyBetter(b, a, true, true)) return false;
+    b.score = 1.02;
+    return pathOrder(a, b).candidateId == 2 && win::StrictlyBetter(b, a, true, true);
+}
+
 bool GapsAndMissingScratchFailClosed() {
     Arena arena;
     for (const auto next : {10, 30}) {
@@ -58,7 +79,7 @@ int main() {
     static_assert(path::ProjectionCapacity(0u) == 0u);
     static_assert(path::ProjectionCapacity(300u) == 604u);
     static_assert(path::ProjectionCapacity(301u) == 0u);
-    if (!NormalAndReusedBuffer() || !GapsAndMissingScratchFailClosed()) {
+    if (!NormalAndReusedBuffer() || !GapsAndMissingScratchFailClosed() || !NativeOrdering()) {
         std::fprintf(stderr, "The native Path judge did not preserve timing or bounded lane state.\n");
         return 1;
     }

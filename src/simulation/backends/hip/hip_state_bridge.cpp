@@ -59,6 +59,8 @@ HipSearchExecutorConfiguration ToHipConfiguration(
             source.evaluator);
     result.aroundWallsTables = source.aroundWallsTables;
     result.aroundWallsFilled = source.aroundWallsFilled;
+    result.pathReference = source.pathReference;
+    result.pathSettings = source.pathSettings;
     if (source.condition) {
         HipSearchConditionConfiguration condition;
         condition.plainInstructionCount =
