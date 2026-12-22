@@ -651,6 +651,14 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-ordered-search-admission
         COMMAND forevervalidator-ordered-search-admission-tests)
 
+    add_executable(forevervalidator-car-trigger-distance-tests
+        tests/car_trigger_distance_tests.cpp)
+    target_include_directories(forevervalidator-car-trigger-distance-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    forevervalidator_configure_target(forevervalidator-car-trigger-distance-tests)
+    add_test(NAME forevervalidator-car-trigger-distance
+        COMMAND forevervalidator-car-trigger-distance-tests)
+
     add_executable(forevervalidator-cuda-candidate-events-tests
         tests/cuda_candidate_events_tests.cpp)
     target_include_directories(
