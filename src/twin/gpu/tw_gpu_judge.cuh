@@ -16,6 +16,7 @@
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/trigger_blend.h>
+#include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 
 #include "tw_gpu_session.h"
@@ -119,6 +120,7 @@ struct CudaPackedSceneHeader {};
 __device__ inline std::uint32_t CheckpointSlotOfBlock(const CudaPackedSceneHeader *, std::uint32_t slot) { return slot; }
 // The evaluator's TMInterface angle source (FV header, the same host/device function).
 namespace experimental {
+using ::forevervalidator::experimental::ProjectBodyAngularVelocity;
 using ::forevervalidator::experimental::GameCarAngles;
 using ::forevervalidator::experimental::GameCarAnglesFromRotation;
 }  // namespace experimental

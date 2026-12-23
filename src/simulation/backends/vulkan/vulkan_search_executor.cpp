@@ -1193,6 +1193,17 @@ std::unique_ptr<VulkanSearchExecutor> VulkanSearchExecutor::Create(
             if (diagnostic) *diagnostic = "Vulkan search does not support TMInterface angle conditions or targets";
             return {};
         }
+        const auto bodyAngular = [](const CudaSearchConditionInstruction &instruction) {
+            return instruction.value == CudaSearchConditionValue::BodyAngularVelocity ||
+                   instruction.value == CudaSearchConditionValue::PreviousBodyAngularVelocity;
+        };
+        // Vulkan's separate experimental shader does not implement these fields.
+        if ((configuration.condition && std::any_of(configuration.condition->instructions.begin(),
+                                                    configuration.condition->instructions.end(), bodyAngular)) ||
+            std::any_of(std::begin(script), std::end(script), bodyAngular)) {
+            if (diagnostic) *diagnostic = "Vulkan search does not support car-local angular velocity";
+            return {};
+        }
         if (!scene.Ready() || !staticConfiguration.Ready() ||
             configuration.maximumBatchSize == 0u ||
             configuration.tickDurationMs == 0u ||

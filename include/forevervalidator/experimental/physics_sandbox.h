@@ -801,6 +801,9 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     PreviousTmiYaw,
     PreviousTmiPitch,
     PreviousTmiRoll,
+    // Append only: shared native/room wire IDs for world angular speed in body axes.
+    BodyAngularVelocity,
+    PreviousBodyAngularVelocity,
 };
 
 // Exact native condition values at a newly accepted scoring tick. The

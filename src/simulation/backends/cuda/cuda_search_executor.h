@@ -181,6 +181,9 @@ enum class CudaSearchConditionValue : std::uint32_t {
     PreviousTmiYaw,
     PreviousTmiPitch,
     PreviousTmiRoll,
+    // Append only: shared native/room wire IDs for world angular speed in body axes.
+    BodyAngularVelocity,
+    PreviousBodyAngularVelocity,
 };
 
 // A condition rule over a stretch of the race (PhysicsSandboxCudaConditionWindow):

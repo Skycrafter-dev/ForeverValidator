@@ -7,6 +7,7 @@
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/keyboard_steering_choice.h>
+#include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
@@ -2159,6 +2160,12 @@ __device__ DeviceConditionValue ConditionSource(
     case HipSearchConditionValue::PreviousLocalVelocity: return vector(previousLocal);
     case HipSearchConditionValue::AngularVelocity: return vector(current.angularSpeed);
     case HipSearchConditionValue::PreviousAngularVelocity: return vector(previous.angularSpeed);
+    case HipSearchConditionValue::BodyAngularVelocity:
+    case HipSearchConditionValue::PreviousBodyAngularVelocity: {
+        const auto &body = source == HipSearchConditionValue::BodyAngularVelocity ? current : previous;
+        const auto bodyRate = experimental::ProjectBodyAngularVelocity(body.rotation, body.angularSpeed);
+        return {bodyRate.pitch, bodyRate.yaw, bodyRate.roll, true};
+    }
     case HipSearchConditionValue::Yaw: return {ConditionAngles(current.rotationQuat).x};
     case HipSearchConditionValue::Pitch: return {ConditionAngles(current.rotationQuat).y};
     case HipSearchConditionValue::Roll: return {ConditionAngles(current.rotationQuat).z};

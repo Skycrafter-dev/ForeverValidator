@@ -3936,6 +3936,8 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     view.car.position = ToPublicVector(frame.position);
     view.car.linearSpeed = ToPublicVector(frame.linearSpeed);
     view.car.angularSpeed = ToPublicVector(frame.angularSpeed);
+    view.body = {ToPublicVector(frame.rotation.basisX), ToPublicVector(frame.rotation.basisY),
+                 ToPublicVector(frame.rotation.basisZ), ToPublicVector(frame.position)};
     view.car.force = ToPublicVector(frame.force);
     view.car.torque = ToPublicVector(frame.torque);
     view.accelerate = best.state.vehicle.controls.lowSpeedGateA;
@@ -4252,7 +4254,7 @@ PromotePhysicsSandboxCudaSearchSession(
             const auto supported = [](Field field) {
                 switch (field) {
                 case Field::Position: case Field::Velocity: case Field::LocalVelocity:
-                case Field::AngularVelocity: case Field::Yaw: case Field::Pitch: case Field::Roll:
+                case Field::AngularVelocity: case Field::BodyAngularVelocity: case Field::Yaw: case Field::Pitch: case Field::Roll:
                 case Field::Speed: case Field::LocalSpeed:
                 case Field::FreeWheeling: case Field::LateralContact: case Field::Sliding:
                 case Field::Gear: case Field::Rpm: case Field::TurningRate:
