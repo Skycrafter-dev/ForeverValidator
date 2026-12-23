@@ -38,7 +38,7 @@ struct TemporalScalarHistory {
     FV_SCALAR_TICKS_INLINE void Clear() {
         last_ = 0;
         for (std::uint32_t c = 0; c < kTemporalScalarChannels; ++c) known_[c] = 0u;
-        period_ = head_ = active_ = 0u;
+        period_ = head_ = active_ = unused_ = 0u;
     }
 
     FV_SCALAR_TICKS_INLINE void Begin(std::int64_t ms, std::uint32_t tickMs, std::uint32_t channels) {
