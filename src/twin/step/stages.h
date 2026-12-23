@@ -94,6 +94,7 @@ struct TickContext {
     bool finishPassage = false;          // a finish passage was accepted this tick (lap end or race end)
     std::uint32_t wheelContacts = 0u;    // this tick's response counters (FV AfterContacts: fr.has_*_contact)
     std::uint32_t bodyContacts = 0u;
+    float bodyNormalSum[3] = {};        // committed tick only; car axes before feedback negation
     std::uint32_t respawned = 0u;
     bool finished = false;               // race completed this tick
     std::uint32_t finishTickMs = 0u;

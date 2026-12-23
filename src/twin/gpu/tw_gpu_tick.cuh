@@ -101,7 +101,8 @@ __device__ __forceinline__ void RunSubstep(const DevPacks &P, model::TwinState &
 
 // RunTick: `contacts` and `finishStart` are the thread's scratch; *substeps counts the substeps run.
 __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint32_t control, GpuContacts &contacts,
-                               model::TwinState &finishStart, std::uint32_t *substeps, std::uint32_t *lost, unsigned long long *clk) {
+                               model::TwinState &finishStart, std::uint32_t *substeps, std::uint32_t *lost, unsigned long long *clk,
+                               model::RespTick *stuntContacts = nullptr, race::TwRaceEvents *stuntEvents = nullptr) {
     const long long b0 = clock64();
     race::TwRaceEvents raceEv;
     race::TwRaceEventsClear(raceEv);
@@ -136,6 +137,8 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
         elapsed += static_cast<double>(h);
         ++*substeps;
     });
+    if (stuntContacts != nullptr) *stuntContacts = respTick;
+    if (stuntEvents != nullptr) *stuntEvents = raceEv;
     if (raceEv.raceCompleted == 0u || !found) return;
     // TickEnd (R4.2): the completing substep again from its start, fresh stage state, shortened steps
     auto probe = [&](float partial) {

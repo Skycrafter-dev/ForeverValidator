@@ -80,6 +80,7 @@ TW_STEP_NOINLINE Status StepKernel(const Model &m, model::TwinState &state, Cont
         events->finishPassage = t.finishPassage;
         events->wheelContacts = t.wheelContacts;
         events->bodyContacts = t.bodyContacts;
+        for (int axis = 0; axis < 3; ++axis) events->bodyNormalSum[axis] = t.bodyNormalSum[axis];
         if (t.finished && !events->finished) {
             events->finished = true;
             events->finishTickMs = t.finishTickMs;

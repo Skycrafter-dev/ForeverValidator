@@ -28,6 +28,13 @@
 #include "tw_gpu_session.h"
 #include "tw_gpu_util.cuh"
 #include "../../simulation/backends/gpu_memory_budget.h"
+#include "../../simulation/runtime/replay_stunt_sidecar.h"
+#include "../common/twin_stunt_tick.h"
+#if defined(__HIPCC__)
+#include "../../simulation/backends/hip/generated/hip_exact_math.cuh"
+#else
+#include "../../simulation/backends/cuda/cuda_exact_math.cuh"
+#endif
 // tw_gpu_tick.cuh defines RunSubstep out of line (__noinline__ without inline): a second translation unit that
 // includes it collides with tw_gpu_queue.cu's at the device link, so this one's copies get their own names.
 #define RunSubstep RunSubstepSession
@@ -385,6 +392,36 @@ __device__ __forceinline__ void Remember(const model::TwinState &s, PreviousTick
 }
 
 namespace path_follow = ::forevervalidator::experimental::search_path;
+namespace stunt_judge = ::forevervalidator::simulation::stunts;
+namespace stunt_input = ::tw::stunts;
+#if defined(__HIPCC__)
+namespace stunt_math = ::forevervalidator::simulation::hip::exact;
+#else
+namespace stunt_math = ::forevervalidator::simulation::cuda::exact;
+#endif
+struct StuntMath {
+    __device__ static float Divide(float a,float b) { return stunt_math::Divide(a,b); }
+    __device__ static float Sqrt(float a) { return stunt_math::Sqrt(a); }
+    __device__ static float Atan2(float y,float x) { return stunt_math::Atan2(y,x); }
+};
+
+__device__ __noinline__ std::uint8_t OnStuntTick(const JudgeConfig &c, std::uint32_t job,
+        std::uint32_t t, std::uint32_t controlIndex, const model::TwinState &s,
+        const model::RespTick &contacts, const race::TwRaceEvents &ev,
+        std::uint32_t control, const PreviousTick &previous, bool finished, std::uint64_t finishLowerNs,
+        std::uint64_t iteration, JudgeState &judge) {
+    auto &sidecar = c.stuntJobs[job];
+    const auto &inputs = c.stuntControls[controlIndex];
+    if (s.tickMs != inputs.tickTimeMs) return kJudgeUnsupported;
+    const stunt_input::TickContacts hit{contacts.wheelContacts, contacts.bodyContacts,
+            {contacts.bodyNormalSum[0], contacts.bodyNormalSum[1], contacts.bodyNormalSum[2]}, ev.respawned};
+    const auto sample = stunt_input::MakeSample<StuntMath>(s, hit, inputs);
+    if (stunt_judge::Advance<StuntMath>(sidecar, sample, hit.executedRespawns) != stunt_judge::Status::Success)
+        return kJudgeUnsupported;
+    return fvjudge::OnTickTargets(c, t, s, control, previous, ev.cpLastSlot, finished, finishLowerNs,
+            iteration, judge, c.scripted != nullptr ? c.scripted + kScriptedDoubles * job : nullptr,
+            sidecar.score.stuntsScore, sample.finishRace);
+}
 
 __device__ __noinline__ std::uint8_t OnPathTick(const JudgeConfig &c, std::uint32_t job,
                                                 std::uint32_t tick, const model::TwinState &s,
@@ -420,6 +457,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     SearchResult r;
     r.judge = job.judge;
     if (c.pathJudges != nullptr) c.pathJudges[i] = {};
+    if (c.stuntJobs != nullptr) c.stuntJobs[i] = *c.stuntSeed;
     r.poseCount = 0u;
     r.poseOverflow = 0u;
     PoseTrack pt{0.0, false};
@@ -434,7 +472,10 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     fvjudge::RememberValues(c, s, previous);
     for (std::uint32_t k = 0; k < job.ticks; ++k) {
         const bool completedBefore = s.raceCompleted != 0u;
-        RunTickSession(P, s, controls[job.controls + k], contacts, finishStart, &substeps, &lost, clocks ? clk : nullptr);
+        model::RespTick stuntContacts{};
+        race::TwRaceEvents stuntEvents{};
+        RunTickSession(P, s, controls[job.controls + k], contacts, finishStart, &substeps, &lost, clocks ? clk : nullptr,
+                       c.stuntJobs != nullptr ? &stuntContacts : nullptr, c.stuntJobs != nullptr ? &stuntEvents : nullptr);
         const long long j0 = clocks ? clock64() : 0;
         ++ran;
         // step::StepKernel's sticky Events::finished: the tick in which the race completed (raceCompleted only goes
@@ -445,6 +486,11 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
         }
         if (c.pathJudges != nullptr) {
             verdict = OnPathTick(c, i, job.firstTick + k, s, r.judge);
+        } else if (c.stuntJobs != nullptr) {
+            verdict = OnStuntTick(c, i, job.firstTick + k, job.controls + k, s, stuntContacts,
+                    stuntEvents, controls[job.controls + k], previous, finished, finishLowerNs, job.iteration, r.judge);
+            Remember(s, previous);
+            fvjudge::RememberValues(c, s, previous);
         } else if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
             verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, job.iteration, r.judge,
                                              c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
@@ -562,6 +608,7 @@ struct LaneJobs {
         r.poseCount = 0u;
         r.poseOverflow = 0u;
         pt = PoseTrack{0.0, false};
+        if (c->stuntJobs != nullptr) c->stuntJobs[j] = *c->stuntSeed;
         if (c->pathJudges != nullptr) {
             c->pathJudges[j] = {};
             previous = {};
@@ -574,7 +621,8 @@ struct LaneJobs {
         finished = false;
         finishLowerNs = 0u;
     }
-    __device__ bool Tick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev) {
+    __device__ bool Tick(std::uint32_t j, std::uint32_t t, model::TwinState &s,
+                         const race::TwRaceEvents &ev, const model::RespTick &contacts) {
         if (t == 0u) Begin(j);
         if (!finished && ev.raceCompleted != 0u) {   // TickContext::finished = the tick's raceEv.raceCompleted
             finished = true;
@@ -582,6 +630,12 @@ struct LaneJobs {
         }
         if (c->pathJudges != nullptr) {
             verdict = OnPathTick(*c, j, firstTick + t, s, r.judge);
+        } else if (c->stuntJobs != nullptr) {
+            const auto index = jobs[j].controls + t;
+            verdict = OnStuntTick(*c, j, firstTick + t, index, s, contacts, ev,
+                    controls[index], previous, finished, finishLowerNs, jobs[j].iteration, r.judge);
+            Remember(s, previous);
+            fvjudge::RememberValues(*c, s, previous);
         } else if (c->targets != 0u) {
             verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
                                              c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
@@ -663,6 +717,9 @@ struct JobSet {
     Grow dJobs, dControls, dResults;
     DevBuffer pathJudges, pathFrontiers, pathQueue;
     std::size_t pathJobs = 0u;
+    DevBuffer stuntJobs, stuntControls;
+    Pinned hStuntControls;
+    std::size_t stuntControlCount = 0u; // host staging count, set by StuntControls
     Pinned hScripted;   // Scripted: the jobs' objectives for the next Submit (scriptedJobs of them), then its results
     Grow dScripted;
     std::size_t scriptedJobs = 0u;
@@ -703,6 +760,7 @@ struct SearchEngine::Dev {
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer evaluator, condition, tables;   // SetTargets
     DevBuffer pathPoints, pathArcs;            // SetPath
+    DevBuffer stuntSeed;                      // SetStuntSeed (immutable in flight)
     path_follow::Reference pathReference{};
     path_follow::Settings pathSettings{};
     JobSet sets[kMaxSets];
@@ -794,7 +852,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
 }
 
 std::size_t SearchEngine::WorldBytes() const {
-    return dev_ ? dev_->collision.Bytes() + dev_->pathPoints.bytes + dev_->pathArcs.bytes : 0u;
+    return dev_ ? dev_->collision.Bytes() + dev_->pathPoints.bytes + dev_->pathArcs.bytes + dev_->stuntSeed.bytes : 0u;
 }
 
 namespace {
@@ -958,11 +1016,12 @@ std::size_t SearchEngine::SetBytes() const {
     const JobSet &js = dev_->sets[0];
     return js.space.tickStart.bytes + js.space.end.bytes + js.space.finishStart.bytes + js.space.park.bytes + js.space.next.bytes +
            js.dResults.b.bytes + js.dJobs.b.bytes +
-           js.dControls.b.bytes + js.tail.bytes + js.pathJudges.bytes + js.pathFrontiers.bytes + js.pathQueue.bytes;
+           js.dControls.b.bytes + js.tail.bytes + js.pathJudges.bytes + js.pathFrontiers.bytes + js.pathQueue.bytes +
+           js.stuntJobs.bytes + js.stuntControls.bytes;
 }
 
 bool SearchEngine::SetPath(path_follow::Reference reference, path_follow::Settings settings, std::string *error) {
-    if (!dev_ || dev_->pathReference.count != 0u || !reference.points || !reference.arcs ||
+    if (!dev_ || dev_->pathReference.count != 0u || dev_->stuntSeed.bytes != 0u || !reference.points || !reference.arcs ||
         reference.count < 2u || reference.count > path_follow::kMaxPoints ||
         path_follow::ProjectionCapacity(settings.band) == 0u) {
         if (error) *error = "Twin GPU Path reference is invalid or already set";
@@ -984,6 +1043,24 @@ std::size_t SearchEngine::MaximumPathJobs() const {
     const auto laneBytes = sizeof(path_follow::Judge) +
             cap * (2u * sizeof(path_follow::Projection) + sizeof(std::uint16_t));
     return byteBudget / (dev_->used * laneBytes);
+}
+
+bool SearchEngine::SetStuntSeed(const stunt_judge::CandidateSidecar &seed, std::string *error) {
+    if (!dev_ || dev_->pathReference.count != 0u || dev_->stuntSeed.bytes != 0u || !seed.ready) {
+        if (error) *error = "Twin GPU Stunts seed is invalid or already set";
+        return false;
+    }
+    return dev_->stuntSeed.Put(&seed, sizeof(seed), error);
+}
+
+constexpr std::size_t kStuntScratchBudget = 32u * 1024u * 1024u;
+
+std::size_t SearchEngine::MaximumStuntJobs(std::size_t ticksPerJob) const {
+    if (!dev_ || dev_->stuntSeed.bytes == 0u) return std::numeric_limits<std::size_t>::max();
+    const auto bytes = kStuntScratchBudget / dev_->used;
+    if (ticksPerJob > (bytes - sizeof(stunt_judge::CandidateSidecar)) / sizeof(stunt_input::TickInputs))
+        return 0u;
+    return bytes / (sizeof(stunt_judge::CandidateSidecar) + ticksPerJob * sizeof(stunt_input::TickInputs));
 }
 
 bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *error) {
@@ -1013,6 +1090,34 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
                 !js.pathQueue.Alloc(queueBytes, error)) return false;
             js.pathJobs = jobs;
         }
+        if (dev_->stuntSeed.bytes != 0u) {
+            const auto budget = kStuntScratchBudget / dev_->used;
+            if (jobs > budget / sizeof(stunt_judge::CandidateSidecar) ||
+                controls > budget / sizeof(stunt_input::TickInputs)) {
+                if (error) *error = "Twin GPU Stunts working-set cap";
+                return false;
+            }
+            const auto judgeBytes = std::max(js.stuntJobs.bytes, jobs * sizeof(stunt_judge::CandidateSidecar));
+            const auto controlBytes = std::max(js.stuntControls.bytes, controls * sizeof(stunt_input::TickInputs));
+            if (judgeBytes + controlBytes > budget) {
+                if (error) *error = "Twin GPU Stunts working-set cap";
+                return false;
+            }
+            const bool newJobs = judgeBytes > js.stuntJobs.bytes;
+            const bool newControls = controlBytes > js.stuntControls.bytes;
+            if (newJobs || newControls) {
+                std::size_t free = 0, total = 0;
+                if (!Check(cudaMemGetInfo(&free, &total), "Twin Stunts memory headroom", error) ||
+                    !::forevervalidator::simulation::GpuAllocationFitsBudget(
+                        (newJobs ? judgeBytes : 0u) + (newControls ? controlBytes : 0u), free, total)) {
+                    if (error && error->empty()) *error = "Twin GPU Stunts allocation exceeds device memory headroom";
+                    return false;
+                }
+                if ((newJobs && !js.stuntJobs.Alloc(judgeBytes, error)) ||
+                    (newControls && !js.stuntControls.Alloc(controlBytes, error)) ||
+                    !js.hStuntControls.Fit(controlBytes, error)) return false;
+            }
+        }
         // the lanes only grow (as ReserveJobs): a smaller batch (the session's baseline, one slot) does not shrink them, so the
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
@@ -1041,6 +1146,17 @@ std::uint32_t *SearchEngine::Controls(int set, std::size_t count, std::string *e
                                                                                               : nullptr;
 }
 
+stunt_input::TickInputs *SearchEngine::StuntControls(int set, std::size_t count, std::string *error) {
+    auto &js = dev_->sets[set];
+    if (count > js.stuntControls.bytes / sizeof(stunt_input::TickInputs) ||
+        js.hStuntControls.p == nullptr) {
+        if (error) *error = "Twin GPU Stunts controls exceed their reservation";
+        return nullptr;
+    }
+    js.stuntControlCount = count;
+    return static_cast<stunt_input::TickInputs *>(js.hStuntControls.p);
+}
+
 bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std::size_t controlCount, std::string *error, int after) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
@@ -1061,6 +1177,22 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         !Check(cudaMemsetAsync(js.stats.ptr, 0, sizeof(KernelStats), js.stream), "stats", error))
         return false;
     JudgeConfig config = given;
+    if (d.stuntSeed.bytes != 0u && config.scoringCount == 0u) {
+        if (config.targets == 0u || n > js.stuntJobs.bytes / sizeof(stunt_judge::CandidateSidecar) ||
+            controlCount != js.stuntControlCount ||
+            controlCount > js.stuntControls.bytes / sizeof(stunt_input::TickInputs)) {
+            if (error) *error = "Twin GPU Stunts cannot submit without matching reserved job controls";
+            return false;
+        }
+        if (controlCount != 0u &&
+            !Check(cudaMemcpyAsync(js.stuntControls.ptr, js.hStuntControls.p,
+                    sizeof(stunt_input::TickInputs) * controlCount, cudaMemcpyHostToDevice, js.stream),
+                    "Stunts controls H2D", error)) return false;
+        js.stuntControlCount = 0u;
+        config.stuntSeed = static_cast<const stunt_judge::CandidateSidecar *>(d.stuntSeed.ptr);
+        config.stuntJobs = static_cast<stunt_judge::CandidateSidecar *>(js.stuntJobs.ptr);
+        config.stuntControls = static_cast<const stunt_input::TickInputs *>(js.stuntControls.ptr);
+    }
     if (d.pathReference.count != 0u) {
         if (n > js.pathJobs) {
             if (error) *error = "Twin GPU Path batch exceeds its reserved job slots";

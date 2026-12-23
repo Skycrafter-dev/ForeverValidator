@@ -87,7 +87,8 @@ struct QueueJobs {
         differ = 0u;
     }
     __device__ void Load(std::uint32_t, const ParkSlot &s) { differ = __ldcg(s.at(0)).x; }
-    __device__ bool Tick(std::uint32_t p, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &) {
+    __device__ bool Tick(std::uint32_t p, std::uint32_t t, model::TwinState &s,
+                         const race::TwRaceEvents &, const model::RespTick &) {
         if (after == nullptr) return true;
         const model::TwinState &a = after[cands[Cand(p)].firstTick + t];
         if (!SameState(s, a)) {

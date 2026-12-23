@@ -92,9 +92,72 @@ bool Same(const sim::twin_search::GeneratedCandidate &a, const sim::twin_search:
     return Hash(1469598103934665603ull, a) == Hash(1469598103934665603ull, b);
 }
 
+void CheckStuntExpressions() {
+    using Opcode = sim::CudaSearchConditionOpcode;
+    sim::CudaCandidatePhysicsState state{};
+    sim::CudaSearchEvaluatorConfiguration evaluation{};
+    const sim::twin_search::ProgramClock clock;
+    sim::CudaSearchConditionInstruction instructions[5]{};
+    instructions[0].opcode = Opcode::StuntPoints;
+    instructions[1].opcode = Opcode::Constant;
+    instructions[1].x = 0.0;
+    instructions[2].opcode = Opcode::Equal;
+    const auto test = [&](std::uint32_t count, std::int64_t points) {
+        return sim::twin_search::EvaluateSearchCondition(evaluation, instructions, count,
+                state, 0u, clock, 6000.0, nullptr, points);
+    };
+    Check(test(3u, 0), "real zero Stunts points satisfy equality");
+    Check(!test(3u, -1), "missing Stunts points are not zero");
+    instructions[2].opcode = Opcode::NotEqual;
+    Check(test(3u, 31), "nonzero Stunts points reach the judge");
+    Check(!test(3u, -1), "missing Stunts points cannot satisfy inequality");
+    instructions[3].opcode = Opcode::Constant;
+    instructions[3].x = 1.0;
+    instructions[4].opcode = Opcode::LogicalOr;
+    Check(!test(5u, -1), "missing Stunts points cannot be rescued by later arithmetic");
+
+    evaluation.conditionWindowCount = 1u;
+    evaluation.conditionWindows[0] = {1u, 0u, 3u, 5990, 6000};
+    std::uint32_t met = 0u;
+    Check(sim::twin_search::SearchConditionWindowsTick(
+            evaluation, instructions, state, 0u, clock, 6000, &met, nullptr, -1) && met == 0u &&
+          !sim::twin_search::SearchConditionWindowsMet(evaluation, met),
+          "missing Stunts points don't set the once rule or satisfy settlement");
+    Check(sim::twin_search::SearchConditionWindowsTick(
+            evaluation, instructions, state, 0u, clock, 6000, &met, nullptr, 31) && met == 1u,
+          "actual points meet a once rule");
+    evaluation.conditionWindows[0].once = 0u;
+    met = 0u;
+    Check(!sim::twin_search::SearchConditionWindowsTick(
+            evaluation, instructions, state, 0u, clock, 6000, &met, nullptr, -1),
+          "missing Stunts points disqualify an always rule");
+    Check(sim::twin_search::SearchConditionWindowsTick(
+            evaluation, instructions, state, 0u, clock, 6000, &met, nullptr, 31),
+          "actual points pass an always rule");
+
+    evaluation.scriptedObjectiveCount = 1u;
+    auto &objective = evaluation.scriptedObjectives[0];
+    objective.kind = 1u; // maximization
+    objective.firstInstruction = 0u;
+    objective.instructionCount = 3u;
+    evaluation.scriptedInstructions[0].opcode = Opcode::StuntPoints;
+    evaluation.scriptedInstructions[1].opcode = Opcode::Constant;
+    evaluation.scriptedInstructions[1].x = 2.0;
+    evaluation.scriptedInstructions[2].opcode = Opcode::Multiply;
+    sim::cuda_search_detail::DeviceSample sample{};
+    Check(!sim::twin_search::UpdateScriptedSearchSample(
+            evaluation, state, 0u, clock, 6000.0, &sample, nullptr, -1),
+          "missing Stunts points cannot rank a scripted objective");
+    Check(sim::twin_search::UpdateScriptedSearchSample(
+            evaluation, state, 0u, clock, 6000.0, &sample, nullptr, 31) &&
+          sample.metricValues[0] == 62.0 && sample.objectiveScores[0] == 62.0,
+          "scripted objective consumes actual Stunts arithmetic");
+}
+
 }  // namespace
 
 int main() {
+    CheckStuntExpressions();
     std::string diagnostic;
     sim::twin_search::MutationProgram program;
     Check(sim::twin_search::PrepareMutationProgram(MakeConfiguration(), &program, &diagnostic), "prepare");

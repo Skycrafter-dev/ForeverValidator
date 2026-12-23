@@ -659,6 +659,17 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-car-trigger-distance
         COMMAND forevervalidator-car-trigger-distance-tests)
 
+    add_executable(forevervalidator-replay-stunt-judge-tests
+        tests/replay_stunt_judge_tests.cpp)
+    target_include_directories(forevervalidator-replay-stunt-judge-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-replay-stunt-judge-tests PRIVATE
+        forevervalidator_native)
+    forevervalidator_configure_target(forevervalidator-replay-stunt-judge-tests)
+    add_test(NAME forevervalidator-replay-stunt-judge
+        COMMAND forevervalidator-replay-stunt-judge-tests)
+
     add_executable(forevervalidator-native-search-path-tests
         tests/native_search_path_tests.cpp)
     target_include_directories(forevervalidator-native-search-path-tests PRIVATE

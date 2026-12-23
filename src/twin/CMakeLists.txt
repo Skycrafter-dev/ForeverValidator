@@ -261,7 +261,8 @@ if(FOREVERVALIDATOR_BUILD_TWIN_GPU)
         VERBATIM)
     add_custom_target(tw_judge_extract DEPENDS "${TW_JUDGE_EXTRACT}")
     add_dependencies(tw_gpu tw_judge_extract)
-    target_include_directories(tw_gpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated" "${TW_REPO_ROOT}/include")
+    target_include_directories(tw_gpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src")
 endif()
 
 # ---- runtime ISA dispatch (isa/tw_isa.h) -----------------------------------------------
@@ -565,6 +566,13 @@ target_include_directories(forevervalidator-twin-search-tests PRIVATE
 target_link_libraries(forevervalidator-twin-search-tests PRIVATE forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-search-tests)
 add_test(NAME forevervalidator-twin-search COMMAND forevervalidator-twin-search-tests)
+
+add_executable(forevervalidator-twin-stunt-packet-tests "${TW_REPO_ROOT}/tests/twin_stunt_packet_tests.cpp")
+target_include_directories(forevervalidator-twin-stunt-packet-tests PRIVATE
+    "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-stunt-packet-tests PRIVATE forevervalidator_native)
+forevervalidator_configure_target(forevervalidator-twin-stunt-packet-tests)
+add_test(NAME forevervalidator-twin-stunt-packet COMMAND forevervalidator-twin-stunt-packet-tests)
 
 # Session creation from an FV-loaded replay up to the first twin tick (needs
 # the game packs and replays: run by hand, or set both cache variables to

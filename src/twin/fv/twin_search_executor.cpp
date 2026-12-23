@@ -87,7 +87,10 @@
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
 #include "simulation/backends/ordered_search_admission.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
+#include "engine/core/binary32_math.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
+#include "simulation/runtime/replay_stunt_sidecar.h"
+#include "twin/common/twin_stunt_tick.h"
 #include "simulation/runtime/replay_simulation_session.h"
 #include "import.h"
 #include "twin_api_internal.h"
@@ -305,7 +308,7 @@ struct EvaluationView {
     // suspension
     const float (*wheelRestPoses)[12] = nullptr;
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
-    std::uint32_t stuntsScore = 0u;
+    std::optional<std::uint32_t> stuntsScore;
 };
 
 // The engine a candidate runs on.
@@ -359,7 +362,7 @@ public:
         view->state->vehicle.wheels.count = 4u;
         for (std::size_t w = 0u; w < 4u; ++w) view->state->vehicle.wheels.values[w].currentPose = state->wheelShapes[w].pose;
         view->finish = state->finishTime;
-        view->stuntsScore = state->stuntsScore.value_or(0u);
+        view->stuntsScore = state->stuntsScore;
     }
     ReplaySimulationSession &Session() { return *session_; }
 
@@ -397,6 +400,7 @@ public:
     }
     static void ReadState(const experimental::twin::TwinState &state, const experimental::twin::TwinEvents *events,
                           EvaluationView *view) {
+        view->stuntsScore.reset();
         // Direct field reads (offsets from the generated state layout); the
         // golden-name lookup of TwinReadField costs ~300 ns per tick here.
         using Fields = tw::model::detail::TwinStateFields;
@@ -483,6 +487,7 @@ public:
     }
     // The same fields from the batch runner's per-tick view (tw_isa.h BatchTick): the same bits.
     static void ReadTick(const tw::isa::BatchTick &t, EvaluationView *view) {
+        view->stuntsScore.reset();
         CHmsDyna::CHmsStateDyna &frame = view->state->body.current;
         frame.position = {t.pos[0], t.pos[1], t.pos[2]};
         frame.linearSpeed = {t.vel[0], t.vel[1], t.vel[2]};
@@ -524,6 +529,80 @@ private:
     experimental::twin::TwinState start_;
     experimental::twin::TwinState state_{};
     std::uint32_t control_ = 0u;   // the last tick's control word
+};
+
+static tw::stunts::TickInputs ToStuntInputs(const ReplayControlTick &tick,
+        const ReplayStuntInputState &controls) {
+    tw::stunts::TickInputs inputs;
+    inputs.tickTimeMs = tick.timeMs;
+    inputs.periodMs = tick.periodMs;
+    inputs.raceStart = tick.actions.resetAtRaceStart;
+    inputs.recordedFinish = tick.actions.finishRace;
+    for (std::uint32_t i = 0u; i < 6u; ++i)
+        inputs.inputLastChangeTimeMs[i] = controls.lastChangeTimeMs[i];
+    return inputs;
+}
+
+struct CpuStuntMath {
+    static float Divide(float a,float b) { return a/b; }
+    static float Sqrt(float a) { return CIsqrt(a); }
+    static float Atan2(float y,float x) { return CIatan2(y,x); }
+};
+
+// Stunts pairs native physics with the optional chronological judge. Use
+// one independent native candidate per worker: the ordinary lane batch's
+// physics-only snapshots and duplicate test don't preserve Stunts controls
+// or score history. Ordinary Race candidates still use that fast batch.
+class TwinStuntPhysics final : public CandidatePhysics {
+public:
+    TwinStuntPhysics(std::shared_ptr<const experimental::twin::TwinWorld> world,
+            const tw::model::TwinState &start, const stunts::CandidateSidecar &seed)
+        : world_(std::move(world)), start_(start), seed_(seed),
+          cache_(experimental::twin::internal::NewCollisionCache(world_->Internal())) {}
+    bool Begin(std::string *) override {
+        state_ = start_;
+        score_ = seed_;
+        events_ = {};
+        recordedFinish_ = false;
+        control_ = 0u;
+        return true;
+    }
+    bool Step(const ReplayControlTick &tick) override {
+        control_ = TwinPhysics::ToTwinControl(tick);
+        const std::uint32_t requested = tick.actions.respawnAtCheckpointCount;
+        events_ = {};
+        const auto count = experimental::twin::internal::StepTicks(world_->Internal(), state_,
+                &control_, 1u, tw::step::StopRule{false}, &events_, &requested, cache_.get());
+        if (count != 1u || events_.status != tw::step::Status::Ok || state_.tickMs != tick.timeMs)
+            return false;
+        const auto inputs = ToStuntInputs(tick, tick.stuntsInput);
+        recordedFinish_ = inputs.recordedFinish;
+        const tw::stunts::TickContacts contacts{events_.wheelContacts, events_.bodyContacts,
+                {events_.bodyNormalSum[0], events_.bodyNormalSum[1], events_.bodyNormalSum[2]}, events_.respawns};
+        return stunts::Advance<CpuStuntMath>(score_,
+                tw::stunts::MakeSample<CpuStuntMath>(state_, contacts, inputs), contacts.executedRespawns)
+                == stunts::Status::Success;
+    }
+    void Read(EvaluationView *view) override {
+        experimental::twin::TwinEvents tick{};
+        tick.cpLastSlot = events_.cpLastSlot;
+        tick.finished = events_.finished;
+        tick.finishLowerNs = events_.finishLowerNs;
+        TwinPhysics::ReadState(experimental::twin::internal::FromModel(state_), &tick, view);
+        TwinPhysics::ReadControl(control_, view);
+        if (recordedFinish_) view->state->race.progress.raceCompleted = true;
+        view->stuntsScore = score_.score.stuntsScore;
+    }
+private:
+    std::shared_ptr<const experimental::twin::TwinWorld> world_;
+    tw::model::TwinState start_;
+    tw::model::TwinState state_{};
+    stunts::CandidateSidecar seed_;
+    stunts::CandidateSidecar score_{};
+    tw::step::Events events_{};
+    experimental::twin::internal::CollisionCachePtr cache_;
+    std::uint32_t control_ = 0u;
+    bool recordedFinish_ = false;
 };
 
 // FOREVERVALIDATOR_TWIN_SEARCH_RECORD (format at the top of this file).
@@ -736,7 +815,21 @@ public:
             twinBranch_ = experimental::twin::internal::FromModel(start);
             std::uint32_t branchTickMs = 0u;
             std::memcpy(&branchTickMs, twinBranch_.bytes + offsetof(tw::model::detail::TwinStateFields, tickMs), 4u);
-            recorder_ = SearchRecorder::FromEnvironment(source_.replayName, branchTickMs, nullptr);
+            if (branch_->race.replayStuntsEnabled) {
+                if (branch_->race.replayPlayMode != EChallengePlayMode::Stunts ||
+                    branchTickMs > UINT32_MAX - config_.tickDurationMs)
+                    return fail("invalid Stunts branch clock or mode");
+                replayPlayMode_ = static_cast<std::uint32_t>(EChallengePlayMode::Stunts);
+                CudaRaceState encoded{};
+                if (EncodeCudaRaceState(branch_->race, &encoded) != CudaStateConversionResult::Success)
+                    return fail("Stunts branch score could not be encoded");
+                stuntsBranch_ = std::make_unique<stunts::CandidateSidecar>();
+                if (!stunts::Resume(*stuntsBranch_, encoded.stunts, encoded.stuntEvents.count,
+                                    branchTickMs + config_.tickDurationMs, config_.tickDurationMs))
+                    return fail("Stunts branch has incompatible score chronology");
+            } else {
+                recorder_ = SearchRecorder::FromEnvironment(source_.replayName, branchTickMs, nullptr);
+            }
             const char *check = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_CHECK");
             checkBranching_ = check != nullptr && std::strcmp(check, "1") == 0;
             threads_ = source_.options.threads != 0u
@@ -757,6 +850,9 @@ public:
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
                 worker->physics = std::move(physics);
+            } else if (stuntsBranch_) {
+                worker->physics = std::make_unique<TwinStuntPhysics>(twinWorld_,
+                        experimental::twin::internal::ToModel(twinBranch_), *stuntsBranch_);
             } else if (!InitTwinRunner(*worker, diagnostic)) {
                 return false;
             }
@@ -772,17 +868,18 @@ public:
             if (lanes_ != 16 && lanes_ != 8) lanes_ = 1;
             // Path only uses per-worker Path scratch here, not the general
             // lane batch's per-slot PrefixJudge with no frontier ownership.
-            batchPath_ = kind != CudaSearchEvaluatorKind::PathFollow &&
+            batchPath_ = !stuntsBranch_ && kind != CudaSearchEvaluatorKind::PathFollow &&
                     lanes_ > 1 && twinWorld_->Internal().isa != nullptr;
             const char *dedupe = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_DEDUPE");
             // (a duplicate replays its original's ticks, which carry no full state)
-            dedupe_ = !fullState_ && (dedupe == nullptr || std::strcmp(dedupe, "0") != 0);
+            dedupe_ = !stuntsBranch_ && !fullState_ && (dedupe == nullptr || std::strcmp(dedupe, "0") != 0);
             const char *order = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_ORDER");
             longestFirst_ = order == nullptr || std::strcmp(order, "slot") != 0;
             const char *laneMin = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_LANE_MIN");
             if (laneMin != nullptr && *laneMin != '\0') laneMin_ = std::max(1, std::atoi(laneMin));
         }
-        if (!delegate_ && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic)) return false;
+        if (!delegate_ && !stuntsBranch_ && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic))
+            return false;
         if (!delegate_) ReportFirstChanges("first");
         SetupStage("snapshots");
         if (!delegate_ && !InitGpu(diagnostic)) return false;
@@ -943,7 +1040,8 @@ public:
             snapStates_.clear();
             snapEvents_.clear();
             const auto t2 = Clock::now();
-            if (source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic)) return false;
+            if (!stuntsBranch_ && source_.options.branchAtFirstChange && !BuildSnapshots(diagnostic))
+                return false;
             ReportFirstChanges("promoted");
             const auto t3 = Clock::now();
             auto tGen = t3;
@@ -1159,8 +1257,10 @@ private:
     // BuildTicks' controls straight to TwinControl (the batch path: no ReplayControlTick copies; the
     // same control state machine, ControlsFromState and the timeline's actions, so the same words).
     void BuildTwinControls(const std::vector<CudaSearchInputEvent> &events,
-                           std::vector<experimental::twin::TwinControl> *out) const {
+                           std::vector<experimental::twin::TwinControl> *out,
+                           std::vector<tw::stunts::TickInputs> *stuntInputs = nullptr) const {
         out->resize(timelineTickCount_);
+        if (stuntInputs != nullptr) stuntInputs->resize(timelineTickCount_);
         DeviceControlState control = program_.mutableBoundaryControls;
         std::size_t next = 0u;
         for (std::uint32_t t = 0u; t < timelineTickCount_; ++t) {
@@ -1171,8 +1271,10 @@ private:
                 ApplyControlEvent(control, events[next], program_.mutableFromTimeMs);
                 ++next;
             }
-            (*out)[t] = TwinPhysics::ToTwinControl(ControlsFromState(control),
-                                                   source_.timeline[source_.branchCursor + t].actions);
+            const auto &tick = source_.timeline[source_.branchCursor + t];
+            (*out)[t] = TwinPhysics::ToTwinControl(ControlsFromState(control), tick.actions);
+            if (stuntInputs != nullptr)
+                (*stuntInputs)[t] = ToStuntInputs(tick, StuntsFromState(control, config_.prestartDurationMs));
         }
     }
 
@@ -1248,6 +1350,8 @@ private:
             const bool finishTime = kind == CudaSearchEvaluatorKind::FinishTime;
             const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
             const std::uint64_t iteration = baseline_ ? 0u : id_ + 1u;
+            const std::int64_t stuntPoints = view.stuntsScore
+                    ? static_cast<std::int64_t>(*view.stuntsScore) : -1;
             const auto setPrevious = [&] {
                 CHmsDyna::CHmsStateDyna &previous = state.body.temporary;
                 previous.position = {before.position[0], before.position[1], before.position[2]};
@@ -1265,7 +1369,7 @@ private:
                 setPrevious();
                 if (!twin_search::SearchConditionWindowsTick(c.evaluator, c.condition->instructions.data(), state,
                                                              iteration, e_.clock_, publicTime, &windowsMet_,
-                                                             before.values)) {
+                                                             before.values, stuntPoints)) {
                     return Invalidate();
                 }
                 if (targetDone_ || publicTime > c.evaluationEndTimeMs) {
@@ -1296,7 +1400,7 @@ private:
                 if (!twin_search::EvaluateSearchCondition(c.evaluator, c.condition->instructions.data(),
                                                           c.condition->plainInstructionCount,
                                                           state, iteration, e_.clock_,
-                                                          static_cast<double>(publicTime), before.values)) {
+                                                          static_cast<double>(publicTime), before.values, stuntPoints)) {
                     ++evaluationIndex_;
                     return progress.raceCompleted ? Settle() : Verdict::Continue;
                 }
@@ -1305,7 +1409,8 @@ private:
                 const bool hadWinner = best_.valid;
                 const double previousBestTimeMs = best_.timeMs;
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
-                                                            static_cast<double>(publicTime), &best_, before.values)) {
+                                                            static_cast<double>(publicTime), &best_, before.values,
+                                                            stuntPoints)) {
                     const bool primaryImproved = !hadWinner || best_.timeMs != previousBestTimeMs;
                     Identify(&best_, primaryImproved ? evaluationIndex_ : best_.evaluationTick);
                     if (primaryImproved) RememberScoringReadings(state);
@@ -1353,7 +1458,7 @@ private:
                     state, {before.position[0], before.position[1], before.position[2]},
                     {before.velocity[0], before.velocity[1], before.velocity[2]},
                     static_cast<double>(publicTime - c.tickDurationMs), static_cast<double>(publicTime),
-                    view.stuntsScore, &reported_);
+                    view.stuntsScore.value_or(0u), &reported_);
             if (kind == CudaSearchEvaluatorKind::Velocity && sample.valid &&
                 (c.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 sample.valid = velocityHold_.Observe(t, static_cast<std::uint32_t>(c.evaluator.values[7]),
@@ -1546,6 +1651,7 @@ private:
     // One slot of the batch path (phases in the header comment).
     struct SlotWork {
         std::vector<experimental::twin::TwinControl> controls;   // every tick's control
+        std::vector<tw::stunts::TickInputs> stuntInputs;          // Stunts-only; freed after device staging
         std::optional<TickJudge> judge;
         std::uint32_t first = 0u;        // first changed tick: the runner starts there
         bool physics = false;            // the runner simulates it (or its original)
@@ -1885,8 +1991,9 @@ private:
         BuildTicks(r->events, &w.ticks);
         w.times.evaluation += Tsc() - g1;
         const std::uint32_t eventCount = static_cast<std::uint32_t>(r->events.size());
-        r->status = twinWorld_ ? SimulateTwin(w, id, slot, baseline, eventCount, incumbent, &r->best)
-                               : Simulate(w, id, slot, baseline, eventCount, incumbent, cancel, &r->best);
+        r->status = twinWorld_ && !stuntsBranch_
+                ? SimulateTwin(w, id, slot, baseline, eventCount, incumbent, &r->best)
+                : Simulate(w, id, slot, baseline, eventCount, incumbent, cancel, &r->best);
     }
 
     // ---- the batch path ------------------------------------------------------------------------
@@ -1952,7 +2059,7 @@ private:
         const std::uint64_t g1 = Tsc();
         w.times.generation += g1 - g0;
         if (!r->active) return;
-        BuildTwinControls(r->events, &sw->controls);
+        BuildTwinControls(r->events, &sw->controls, stuntsBranch_ ? &sw->stuntInputs : nullptr);
         const std::uint32_t eventCount = static_cast<std::uint32_t>(r->events.size());
         sw->judge.emplace(*this, id, slot, baseline, eventCount, incumbent);
         TickJudge &judge = *sw->judge;
@@ -2356,8 +2463,8 @@ private:
         const char *engine = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_ENGINE");
         const bool path = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
         if (engine != nullptr && std::strcmp(engine, "cpu") == 0) {
-            if (path && source_.options.gpu) {
-                if (diagnostic) *diagnostic = "twin search: the device Path request was overridden to CPU";
+            if ((path || stuntsBranch_) && source_.options.gpu) {
+                if (diagnostic) *diagnostic = "twin search: the selected native device route was overridden to CPU";
                 return false;
             }
             return true; // other evaluators retain their deliberate CPU override
@@ -2376,13 +2483,14 @@ private:
         // (including velocity) and exactly the same ordering as CUDA/HIP.
         const bool poseSecondary = kind == CudaSearchEvaluatorKind::Pose &&
                 (config_.evaluator.optionFlags & experimental::pose_secondary::kModeMask) != 0u;
-        gpuTargets_ = fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
+        gpuTargets_ = stuntsBranch_ || fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
                       (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);
         const char *schedule = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SCHEDULE");
-        if (gpuTargets_ && (perCandidatePrefix_ || (schedule != nullptr && std::strcmp(schedule, "tick") == 0))) {
+        if (gpuTargets_ && !stuntsBranch_ &&
+            (perCandidatePrefix_ || (schedule != nullptr && std::strcmp(schedule, "tick") == 0))) {
             if (path) return fail("native Path follow needs the grouped lane schedule");
             // programs that read the candidate's iteration (no shared prefix), or the tick schedule (no tick events)
             std::fprintf(stderr, "twin search (gpu): this target runs on the CPU twin\n");
@@ -2422,6 +2530,10 @@ private:
                 gpu_.reset();
                 return fail(error);
             }
+        }
+        if (stuntsBranch_ && !gpu_->SetStuntSeed(*stuntsBranch_, &error)) {
+            gpu_.reset();
+            return fail(error);
         }
         if (path) {
             if (!config_.pathReference || !gpu_->SetPath(config_.pathReference->View(), config_.pathSettings, &error)) {
@@ -2558,6 +2670,9 @@ private:
         tw::gpu::SearchJob *dj = gpu_->Jobs(set, jobs.size(), &error);
         std::uint32_t *dc = gpu_->Controls(set, offset.back(), &error);
         if (dj == nullptr || dc == nullptr) throw std::runtime_error(error);
+        tw::stunts::TickInputs *dp = nullptr;
+        if (stuntsBranch_ && (dp = gpu_->StuntControls(set, offset.back(), &error)) == nullptr)
+            throw std::runtime_error(error);
         double *objectives = nullptr;   // scripted: each job's objectives after its prefix
         if (gpuTargets_ && config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted &&
             (objectives = gpu_->Scripted(set, jobs.size(), &error)) == nullptr) {
@@ -2578,6 +2693,13 @@ private:
                     sw.judge->Export(&j.judge);
                     if (objectives != nullptr) sw.judge->ExportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
                     std::memcpy(dc + offset[i], sw.controls.data() + sw.first, sizeof(std::uint32_t) * j.ticks);
+                    if (dp != nullptr) {
+                        if (j.firstTick != 0u || sw.stuntInputs.size() != sw.controls.size())
+                            throw std::runtime_error("Twin GPU Stunts job lacks its chronological prefix");
+                        std::memcpy(dp + offset[i], sw.stuntInputs.data(),
+                                    sizeof(tw::stunts::TickInputs) * j.ticks);
+                        std::vector<tw::stunts::TickInputs>().swap(sw.stuntInputs);
+                    }
                 }
             })) {
             throw std::bad_alloc();
@@ -2742,7 +2864,12 @@ private:
         std::string error;
         BuildPrefix(baseline, incumbent);
         const tw::gpu::JudgeConfig jc = GpuJudgeConfig(incumbent);
-        const std::uint32_t chunk = gpuChunk_ == 0u ? std::max(1u, count) : gpuChunk_;
+        std::uint32_t chunk = gpuChunk_ == 0u ? std::max(1u, count) : gpuChunk_;
+        if (stuntsBranch_) {
+            const auto upper = gpu_->MaximumStuntJobs(timelineTickCount_);
+            if (upper == 0u) throw std::runtime_error("Twin GPU Stunts workspace cannot admit one candidate");
+            chunk = static_cast<std::uint32_t>(std::min<std::size_t>(chunk, upper));
+        }
         const std::uint32_t chunks = (count + chunk - 1u) / chunk;
         std::vector<std::vector<std::uint32_t>> reruns(threads_);
         GpuTimes times;
@@ -3890,6 +4017,7 @@ private:
     // Twin mode (not delegate): the world and the imported branch state.
     std::shared_ptr<const experimental::twin::TwinWorld> twinWorld_;
     experimental::twin::TwinState twinBranch_{};
+    std::unique_ptr<stunts::CandidateSidecar> stuntsBranch_;
     // branchAtFirstChange: the baseline's controls, and its state and events after every tick.
     std::vector<experimental::twin::TwinControl> snapControls_;
     std::vector<experimental::twin::TwinState> snapStates_;

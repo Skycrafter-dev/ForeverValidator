@@ -14,6 +14,9 @@
 
 #include "tw_state.h"
 
+namespace forevervalidator::simulation::stunts { struct CandidateSidecar; }
+namespace tw::stunts { struct TickInputs; }
+
 namespace tw::model {
 struct CarForceConsts;
 struct WaterZone;
@@ -74,6 +77,11 @@ struct JudgeConfig {                 // per batch
     ::forevervalidator::experimental::search_path::Projection *pathFrontiers = nullptr;
     std::uint16_t *pathQueue = nullptr;
     std::uint32_t pathCapacity = 0u;
+    // Native Stunts: seed and metadata for this submission, one mutable
+    // sidecar per job (not per physical lane).
+    const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
+    ::forevervalidator::simulation::stunts::CandidateSidecar *stuntJobs = nullptr;
+    const ::tw::stunts::TickInputs *stuntControls = nullptr;
     // Capture-only probe of a known winner, never part of ordinary judging.
     std::uint32_t scoringTick = UINT32_MAX;
     std::uint32_t scoringCount = 0u;
@@ -168,6 +176,10 @@ public:
     bool SetPath(::forevervalidator::experimental::search_path::Reference reference,
                  ::forevervalidator::experimental::search_path::Settings settings, std::string *error);
     std::size_t MaximumPathJobs() const;
+    bool SetStuntSeed(const ::forevervalidator::simulation::stunts::CandidateSidecar &seed,
+                      std::string *error);
+    std::size_t MaximumStuntJobs(std::size_t ticksPerJob) const;
+    ::tw::stunts::TickInputs *StuntControls(int set, std::size_t count, std::string *error);
     // After draining the batch, replay one winning GPU job to its scored
     // tick and read its native condition fields, without rejudging it.
     bool CaptureScoringReadings(const JudgeConfig &config, const SearchJob &job,

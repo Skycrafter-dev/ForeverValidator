@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "twin_world_build.h"
 #include "validation/api/physics_sandbox_twin_test_access.h"
 
 namespace forevervalidator::experimental::twin {
@@ -107,9 +108,9 @@ std::vector<PhysicsSandboxInputEvent> WindowEvents(const std::vector<Controls> &
 class Bridge final : public TwinBridge {
 public:
     Bridge(PhysicsSandbox box, std::shared_ptr<const TwinWorld> world, PhysicsSandboxState branch, TwinState start, std::int64_t branchMs,
-           std::vector<PhysicsSandboxInputEvent> past)
+           std::vector<PhysicsSandboxInputEvent> past, bool stunts)
         : box_(std::move(box)), world_(std::move(world)), branch_(std::move(branch)), start_(start), branchMs_(branchMs),
-          past_(std::move(past)) {
+          past_(std::move(past)), stunts_(stunts) {
         for (const auto &e : past_)
             if (e.timeMs == branchMs_) atBranch_.push_back(e);
     }
@@ -164,6 +165,25 @@ private:
         if (n == 0u) return R::Failure(BridgeError("the twin made no tick"));
         TwinBridgeResult result;
         result.ticks = n;
+        if (stunts_) {
+            // Different source events can produce identical packed controls
+            // while changing a Stunts master-jump bonus. Do not synthesize
+            // input events or use the position-only correction in this lane.
+            // Certify exactly the candidate's canonical replay input stream.
+            if (!box_.RestoreState(start)) return R::Failure(BridgeError("restoring Stunts branch"));
+            auto exactInputs = box_.ReadInputs();
+            if (!exactInputs) return R::Failure(std::move(exactInputs).Error());
+            result.inputs = std::move(exactInputs).Value();
+            for (std::uint32_t t = 0u; t < n; ++t) {
+                if (options.cancelled && options.cancelled()) return R::Failure(BridgeError("cancelled"));
+                auto view = box_.AdvanceTicks(1u);
+                if (!view) return R::Failure(std::move(view).Error());
+                result.finalDriftMeters = Gap(view.Value().car, target[t]);
+                result.maxDriftMeters = std::max(result.maxDriftMeters, result.finalDriftMeters);
+            }
+            result.passOneMaxDriftMeters = result.maxDriftMeters;
+            return R::Success(std::move(result));
+        }
         // pass 1
         std::vector<PhysicsSandboxCarState> passOne;
         double finalGap1 = 0.0;
@@ -335,6 +355,7 @@ private:
     std::int64_t branchMs_;
     std::vector<PhysicsSandboxInputEvent> past_;       // the branch's own events up to the branch time
     std::vector<PhysicsSandboxInputEvent> atBranch_;   // those at the branch time (the tick ending there read them)
+    bool stunts_ = false;
 };
 
 }  // namespace
@@ -344,24 +365,44 @@ PhysicsSandboxResult<std::unique_ptr<TwinBridge>> CreateTwinBridge(const Physics
     try {
         if (loaded.Backend() != SimulationBackend::OptimizedCpu)
             return R::Failure(BridgeError("the sandbox must run on optimized_cpu (FV's exact CPU physics)"));
-        auto clone = ClonePhysicsSandbox(loaded);
-        if (!clone) return R::Failure(std::move(clone).Error());
-        auto world = CompileTwinWorld(loaded);
-        if (!world) return R::Failure(std::move(world).Error());
-        auto branch = loaded.CaptureState();
-        if (!branch) return R::Failure(std::move(branch).Error());
-        auto start = TwinImportState(*world.Value(), branch.Value());
-        if (!start) return R::Failure(std::move(start).Error());
         auto view = loaded.ReadState();
         if (!view) return R::Failure(std::move(view).Error());
+        const bool stunts = view.Value().playMode == PlayMode::Stunts &&
+                view.Value().mapEnvironment == MapEnvironment::Stadium &&
+                view.Value().vehicleModel == VehicleModel::StadiumCar &&
+                view.Value().stuntsScore.has_value();
+        auto clone = ClonePhysicsSandbox(loaded);
+        if (!clone) return R::Failure(std::move(clone).Error());
+        std::shared_ptr<const TwinWorld> world;
+        if (stunts) {
+            // Compile the actual Stunts map's physical model for search
+            // verification only. Standalone replay validation and the
+            // generic Twin timeline keep their existing scope guards.
+            std::string diagnostic;
+            tw::fv::TwinWorldLabel label;
+            auto map = loaded.ReadMapName();
+            if (!map) return R::Failure(std::move(map).Error());
+            label.mapName = std::move(map).Value();
+            world = tw::fv::BuildTwinWorldFromSandbox(loaded, TwinPolicy::FvSubsteps,
+                    TwinCollision::Noise, label, &diagnostic);
+            if (!world) return R::Failure(BridgeError("Stunts world: " + diagnostic));
+        } else {
+            auto compiled = CompileTwinWorld(loaded);
+            if (!compiled) return R::Failure(std::move(compiled).Error());
+            world = std::move(compiled).Value();
+        }
+        auto branch = loaded.CaptureState();
+        if (!branch) return R::Failure(std::move(branch).Error());
+        auto start = TwinImportState(*world, branch.Value());
+        if (!start) return R::Failure(std::move(start).Error());
         auto inputs = loaded.ReadInputs();
         if (!inputs) return R::Failure(std::move(inputs).Error());
         const std::int64_t branchMs = static_cast<std::int64_t>(view.Value().timeMs);
         std::vector<PhysicsSandboxInputEvent> past;
         for (const auto &e : inputs.Value())
             if (e.timeMs <= branchMs) past.push_back(e);
-        return R::Success(std::make_unique<Bridge>(std::move(clone).Value(), std::move(world).Value(), std::move(branch).Value(),
-                                                   start.Value(), branchMs, std::move(past)));
+        return R::Success(std::make_unique<Bridge>(std::move(clone).Value(), std::move(world), std::move(branch).Value(),
+                                                   start.Value(), branchMs, std::move(past), stunts));
     } catch (const std::bad_alloc &) {
         return R::Failure(BridgeError("allocation failed"));
     } catch (...) {

@@ -8,7 +8,8 @@
 // Jobs (a template parameter, the engine's API for a search, docs/twin/gpu.md "Lane runner"):
 //   std::uint32_t count;                                                   jobs in the batch
 //   __device__ JobRef Job(std::uint32_t j) const;                          world, start state, controls, ticks
-//   __device__ bool Tick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev);
+//   __device__ bool Tick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev,
+//                        const model::RespTick &contacts);
 //       after tick t of job j (TickEnd done): the state, which the hook may read or replace, and the tick's race
 //       events; false stops the job
 //   __device__ void Done(std::uint32_t j, std::uint32_t ticks, const LaneCounts &c);
@@ -267,7 +268,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         beginTick();
     };
     auto endTick = [&]() {   // the tick is over (TickEnd done): the hook, then the next tick or job
-        const bool go = jobs.Tick(L.job, L.t, s, raceEv);
+        const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
         if (go && L.t < L.ticks) {
             beginTick();

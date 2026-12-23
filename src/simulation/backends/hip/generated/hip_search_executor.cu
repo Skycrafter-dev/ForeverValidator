@@ -2340,7 +2340,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         double currentTimeSeconds,
         double raceTimeMs,
         const double *previous,
-        const HipSearchEvaluatorConfiguration *geometry) {
+        const HipSearchEvaluatorConfiguration *geometry,
+        std::int64_t stuntPoints = -1) {
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -2363,6 +2364,13 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             const double distance = CarTriggerDistanceAtState(*geometry, state, instruction.x);
             if (distance == DBL_MAX || !isfinite(distance)) return {};
             stack[size++] = {distance};
+            continue;
+        }
+        if (instruction.opcode == HipSearchConditionOpcode::StuntPoints) {
+            // Abort the expression on missing data, before any arithmetic,
+            // negation or comparison can turn it into a valid tick.
+            if (size >= 32u || stuntPoints < 0) return {};
+            stack[size++] = {static_cast<double>(stuntPoints)};
             continue;
         }
         if (instruction.opcode == HipSearchConditionOpcode::Previous) {
@@ -2478,11 +2486,12 @@ __device__ bool EvaluateCondition(
         double currentTimeSeconds,
         double raceTimeMs,
         const double *previous,
-        const HipSearchEvaluatorConfiguration *geometry) {
+        const HipSearchEvaluatorConfiguration *geometry,
+        std::int64_t stuntPoints = -1) {
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
-            currentTimeSeconds, raceTimeMs, previous, geometry);
+            currentTimeSeconds, raceTimeMs, previous, geometry, stuntPoints);
     return result.valid && result.value != 0.0;
 }
 
@@ -2500,7 +2509,8 @@ __device__ bool ConditionWindowsTick(
         double currentTimeSeconds,
         std::int64_t publicTime,
         std::uint32_t *met,
-        const double *previous) {
+        const double *previous,
+        std::int64_t stuntPoints = -1) {
     for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
         const HipSearchConditionWindow &window = evaluator.conditionWindows[index];
         const std::uint32_t bit = 1u << index;
@@ -2509,7 +2519,7 @@ __device__ bool ConditionWindowsTick(
             const bool holds = EvaluateCondition(
                     condition + window.first, window.count, state, iterationCount,
                     lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime), previous, &evaluator);
+                    static_cast<double>(publicTime), previous, &evaluator, stuntPoints);
             if (window.once != 0u) {
                 if (holds) *met |= bit;
             } else if (!holds) {
@@ -2541,7 +2551,8 @@ __device__ bool UpdateScriptedSample(
         double currentTimeSeconds,
         double currentTimeMs,
         DeviceSample *sample,
-        const double *previous) {
+        const double *previous,
+        std::int64_t stuntPoints = -1) {
     double values[16];
     double scores[16];
     for (std::uint32_t i = 0u;
@@ -2554,7 +2565,7 @@ __device__ bool UpdateScriptedSample(
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
                 lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
-                previous, &evaluator);
+                previous, &evaluator, stuntPoints);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -4396,13 +4407,18 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         }
         state.firstStep = false;
         ++state.controlCursor;
+        std::int64_t stuntPoints = -1;
+        if constexpr (SimulateStunts) {
+            if (state.stunts.replayStuntsEnabled)
+                stuntPoints = state.stunts.stuntsScore;
+        }
         if (configuredEvaluator.conditionWindowCount != 0u) {
             if (!ConditionWindowsTick(
                         configuredEvaluator, condition, state,
                         baseline ? 0u : candidateId + 1u,
                         lastImprovementTimeSeconds, lastRestartTimeSeconds,
                         currentTimeSeconds, publicTime, &windowsMet,
-                        previousValues)) {
+                        previousValues, stuntPoints)) {
                 // (it can't meet them any more: no score)
                 candidateBestSamples[slot + 1u] = DeviceSample{};
                 return;
@@ -4444,7 +4460,8 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                     baseline ? 0u : candidateId + 1u,
                     lastImprovementTimeSeconds,
                     lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime), previousValues, &configuredEvaluator)) {
+                    static_cast<double>(publicTime), previousValues, &configuredEvaluator,
+                    stuntPoints)) {
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;
             continue;
@@ -4459,7 +4476,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         lastImprovementTimeSeconds,
                         lastRestartTimeSeconds, currentTimeSeconds,
                         static_cast<double>(publicTime), &localBest,
-                        previousValues)) {
+                        previousValues, stuntPoints)) {
                 localBest.mutation = !baseline;
                 localBest.candidateId = candidateId;
                 localBest.candidateSlot = slot;
@@ -5605,9 +5622,13 @@ struct HipSearchExecutor::Impl {
 
     // The candidates' states carry stunts (HipCandidateState).
     bool SimulatesStunts() const {
-        return configuration.branchState.stuntsEnabled &&
-                configuration.evaluator.kind !=
-                        HipSearchEvaluatorKind::FinishTime;
+        if (!configuration.branchState.stuntsEnabled) return false;
+        if (configuration.evaluator.kind != HipSearchEvaluatorKind::FinishTime) return true;
+        if (!configuration.condition) return false;
+        return std::any_of(configuration.condition->instructions.begin(),
+                configuration.condition->instructions.end(), [](const auto &instruction) {
+                    return instruction.opcode == HipSearchConditionOpcode::StuntPoints;
+                });
     }
 
     bool Sliced() const {

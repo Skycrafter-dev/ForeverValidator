@@ -279,7 +279,9 @@ __device__ inline void RememberValues(const JudgeConfig &c, const model::TwinSta
 __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t t, const model::TwinState &s,
                                              std::uint32_t control, const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
                                              std::uint64_t finishLowerNs, std::uint64_t iteration,
-                                             JudgeState &j, double *scripted) {
+                                             JudgeState &j, double *scripted,
+                                             std::int64_t stuntPoints = -1,
+                                             bool recordedStuntFinish = false) {
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
     const CudaSearchEvaluatorKind kind = e.kind;
     const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
@@ -302,12 +304,14 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     state.vehicle.controls.lowSpeedGateA = inputs.gas;
     state.vehicle.controls.lowSpeedGateB = inputs.brake;
     state.vehicle.controls.steeringControl = inputs.steer;
+    if (recordedStuntFinish) state.race.progress.raceCompleted = true;
     const bool completed = state.race.progress.raceCompleted;
     // the conditions' windowed rules (the kernel's): on every tick, and once
     // the target has its result only them, to their end
     if (e.conditionWindowCount != 0u) {
         if (!ConditionWindowsTick(e, static_cast<const CudaSearchConditionInstruction *>(c.condition), state, iteration,
-                                  c.clock[0], c.clock[1], c.clock[2], publicTime, &j.windowsMet, previous.values)) {
+                                  c.clock[0], c.clock[1], c.clock[2], publicTime, &j.windowsMet, previous.values,
+                                  stuntPoints)) {
             return Invalid(j);
         }
         if (j.targetDone != 0u || publicTime > c.evaluationEndTimeMs) {
@@ -317,7 +321,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     if (c.conditionCount != 0u &&
         !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, iteration,
-                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values, &e)) {
+                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values, &e, stuntPoints)) {
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
     }
@@ -333,7 +337,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
             sample.metricValues[i] = scripted[CudaSearchMaximumScriptedObjectives + i];
         }
         if (UpdateScriptedSample(e, state, iteration, c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), &sample,
-                                 previous.values)) {
+                                 previous.values, stuntPoints)) {
             const auto tick = !j.valid || sample.timeMs != j.timeMs
                     ? j.evaluationIndex : j.evaluationTick;
             SetBest(j, sample, tick);
@@ -374,7 +378,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     }
     DeviceSample sample = EvaluateState(e, state, state.body.temporary.position, state.body.temporary.linearSpeed,
                                         static_cast<double>(publicTime - c.tickDurationMs), static_cast<double>(publicTime),
-                                        0u, &reported);
+                                        stuntPoints < 0 ? 0u : static_cast<std::uint32_t>(stuntPoints), &reported);
     j.reported = reported ? 1u : 0u;
     if (kind == CudaSearchEvaluatorKind::Velocity && sample.valid &&
         (e.optionFlags & ::forevervalidator::experimental::kVelocityHoldOptionFlag) != 0u) {

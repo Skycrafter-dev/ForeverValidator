@@ -101,7 +101,8 @@ struct ProgramClock {
 bool EvaluateSearchCondition(const CudaSearchEvaluatorConfiguration &evaluator,
                              const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
-                             const ProgramClock &clock, double raceTimeMs, const double *previous);
+                             const ProgramClock &clock, double raceTimeMs, const double *previous,
+                             std::int64_t stuntPoints = -1);
 CudaSearchScoringReading ReadScoringField(
         CudaSearchConditionValue field, const CudaCandidatePhysicsState &state);
 
@@ -113,14 +114,15 @@ bool SearchConditionWindowsTick(const CudaSearchEvaluatorConfiguration &evaluato
                                 const CudaSearchConditionInstruction *condition,
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, std::int64_t publicTime, std::uint32_t *met,
-                                const double *previous);
+                                const double *previous, std::int64_t stuntPoints = -1);
 bool SearchConditionWindowsMet(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t met);
 
 // FV's CUDA UpdateScriptedSample, verbatim: each objective's best so far.
 bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluator,
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, double currentTimeMs,
-                                cuda_search_detail::DeviceSample *sample, const double *previous);
+                                cuda_search_detail::DeviceSample *sample, const double *previous,
+                                std::int64_t stuntPoints = -1);
 
 // The race counters before a tick (CheckpointProgressBefore).
 struct CheckpointCounters {

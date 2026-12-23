@@ -232,6 +232,7 @@ struct TwinStages {
         t.cpLastSlot = raceEv.cpLastSlot;
         t.wheelContacts = respTick.wheelContacts;
         t.bodyContacts = respTick.bodyContacts;
+        for (int axis = 0; axis < 3; ++axis) t.bodyNormalSum[axis] = respTick.bodyNormalSum[axis];
         t.finishPassage = raceEv.finish != 0u;
         t.finished = raceEv.raceCompleted != 0u;
         if (!t.finished || !finish.found) return;

@@ -107,6 +107,9 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     // Push the current car's signed collision-shape distance. x is -2
     // (finish), -1 (nearest checkpoint), or the zero-based checkpoint slot.
     CarTriggerDistance,
+    // Live points after the current Stunts tick. Invalid (not zero) on
+    // other map modes and where the judge has no native Stunts sample.
+    StuntPoints,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {

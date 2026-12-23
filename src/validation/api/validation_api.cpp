@@ -4222,6 +4222,26 @@ PromotePhysicsSandboxCudaSearchSession(
                 source.options.backend == SimulationBackend::Vulkan;
         const bool useHip = !useTwin &&
                 source.options.backend == SimulationBackend::Hip;
+        if (useVulkan) {
+            const auto wantsPoints = [](const auto &instructions) {
+                return std::any_of(instructions.begin(), instructions.end(), [](const auto &instruction) {
+                    return instruction.opcode == PhysicsSandboxCudaConditionOpcode::StuntPoints;
+                });
+            };
+            bool usesStunts = configuration.condition &&
+                    (wantsPoints(configuration.condition->instructions) ||
+                     std::any_of(configuration.condition->windows.begin(),
+                                 configuration.condition->windows.end(),
+                                 [&](const auto &window) { return wantsPoints(window.instructions); }));
+            if (const auto *script = std::get_if<PhysicsSandboxCudaScriptedEvaluator>(&configuration.evaluator)) {
+                usesStunts |= std::any_of(script->objectives.begin(), script->objectives.end(),
+                        [&](const auto &objective) { return wantsPoints(objective.instructions); });
+            }
+            if (usesStunts)
+                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                        SearchError(PhysicsSandboxErrorCode::InvalidRequest,
+                                    "Vulkan does not support Stunts points in search expressions"));
+        }
         if (useVulkan && configuration.orderedAdmission) {
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,

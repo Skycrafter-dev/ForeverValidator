@@ -94,6 +94,7 @@ struct Events {
                                              // (TwRaceEvents::cpLastSlot; 0xFFFFFFFF = none)
     std::uint32_t wheelContacts = 0u;  // the last tick's wheel / body contact counts (RespTick; FV's
     std::uint32_t bodyContacts = 0u;   // AfterContacts snapshot: fr.has_wheel_contact / fr.has_body_contact)
+    float bodyNormalSum[3] = {};        // last committed tick's car-frame accumulator
     bool finishPassage = false;        // the last tick accepted a finish passage (lap end or race end;
                                        // TwRaceEvents::finish), unlike `finished` (race completed)
 };
