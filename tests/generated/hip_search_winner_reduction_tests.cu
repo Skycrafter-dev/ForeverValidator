@@ -14,7 +14,10 @@ using forevervalidator::simulation::hip_search_detail::DeviceSample;
 using forevervalidator::simulation::hip_search_detail::InvalidCandidateSlot;
 using forevervalidator::simulation::hip_search_detail::StrictlyBetter;
 
-static_assert(sizeof(DeviceSample) == 64u);
+// The record a GPU search keeps per candidate. It has carried the scripted objectives (16 scores, 16 metrics)
+// since the GPU judges Custom targets: 328 bytes, the layout the Vulkan backend mirrors
+// (vulkan_search_executor.cpp). No kernel or host copy relies on a smaller record.
+static_assert(sizeof(DeviceSample) == 328u);
 
 struct History {
     DeviceSample incumbent;
