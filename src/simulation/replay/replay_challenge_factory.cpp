@@ -59,6 +59,9 @@ bool InitializeConstructedChallengeZoneGrid(
         if (block == nullptr || block->GetType() > EBlockType::Frontier) {
             continue;
         }
+        if (!challenge.ContainsColumn(block->BaseCoord())) {
+            return false;
+        }
         (void)challenge.CheckTerrainBlock(block.get());
         CGameCtnZone *realZone =
                 collection.GetZoneFromLandBlockInfo(block->BlockInfoRef());
@@ -514,6 +517,8 @@ bool BuildReplayChallenge(
                 return false;
             }
             missingBlocks++;
+            // Field units name their block by its place in the map's list.
+            authored.push_back(nullptr);
             continue;
         }
         CGameCtnBlock *block = CreateConstructedBlock(
@@ -597,7 +602,8 @@ bool BuildReplayChallenge(
         return false;
     }
     construction.SetCounts(
-            static_cast<u32>(authored.size()) - rejectedAuthored,
+            static_cast<u32>(authored.size()) - missingBlocks -
+                    rejectedAuthored,
             static_cast<u32>(automaticBase.size()) - rejectedAutomaticBase,
             0u,
             missingBlocks);

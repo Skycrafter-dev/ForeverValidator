@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 
 #include <forevervalidator/validation.h>
@@ -7,7 +8,9 @@
 namespace forevervalidator::native_detail {
 
 struct InstalledPackRoot {
-    std::string canonicalPath;
+    // (a path, not text: on Windows path::string() has no way to say a letter
+    // the system code page lacks, and throws)
+    std::filesystem::path canonicalPath;
 };
 
 Result<InstalledPackRoot> ResolveInstalledPackRoot(

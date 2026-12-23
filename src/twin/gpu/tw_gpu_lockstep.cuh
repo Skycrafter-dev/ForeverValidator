@@ -41,6 +41,7 @@
 #include "tw_gpu_tick.cuh"
 #include "tw_gpu_util.cuh"
 #include "tw_gpu_arch.cuh"
+#include "tw_gpu_capacity.h"
 
 namespace tw::gpu::dev {
 
@@ -553,11 +554,13 @@ struct LaneSpace {
         if (most < want) want = most;
         threads = threadsPerBlock;
         blocks = static_cast<std::uint32_t>((want + threads - 1u) / threads);
-        lanes = blocks * threads;
-        if (lanes == 0u) return true;
-        const std::size_t bytes = sizeof(model::TwinState) * lanes;
-        return (tickStart.bytes == bytes || tickStart.Alloc(bytes, error)) && (end.bytes == bytes || end.Alloc(bytes, error)) &&
-               (finishStart.bytes == bytes || finishStart.Alloc(bytes, error)) && (next.bytes != 0u || next.Alloc(16u, error));
+        const std::uint32_t all = blocks * threads;
+        const std::size_t bytes = sizeof(model::TwinState) * all;
+        return GrowCapacity(lanes, all, [&] {
+            return all == 0u ||
+                   ((tickStart.bytes == bytes || tickStart.Alloc(bytes, error)) && (end.bytes == bytes || end.Alloc(bytes, error)) &&
+                    (finishStart.bytes == bytes || finishStart.Alloc(bytes, error)) && (next.bytes != 0u || next.Alloc(16u, error)));
+        });
     }
     // Parking with `quantum` ticks (0: none) and a `margin` in ticks for up to `jobs` jobs, the hook's words `hookQuads` (after
     // Prepare).
@@ -571,11 +574,12 @@ struct LaneSpace {
         if (q == 0u || jobs == 0u) return true;
         if (maxRounds < 0xFFFFu) jobs = std::min<std::size_t>(jobs, static_cast<std::size_t>(maxRounds) * lanes);   // no parking past it
         if (jobs > cap) {
-            cap = static_cast<std::uint32_t>((jobs + 31u) / 32u * 32u);
-            qcap = cap / 32u + 2u;   // a group is in at most one ring at a time
-            if (!park.Alloc(sizeof(uint4) * (static_cast<std::size_t>(dev::lockstep::kQuads + 1 + hookQuads) * cap), error) ||
-                !next.Alloc(RingBytes(), error))
-                return false;
+            const std::uint32_t rows = static_cast<std::uint32_t>((jobs + 31u) / 32u * 32u);
+            qcap = rows / 32u + 2u;   // a group is in at most one ring at a time
+            return GrowCapacity(cap, rows, [&] {
+                return park.Alloc(sizeof(uint4) * (static_cast<std::size_t>(dev::lockstep::kQuads + 1 + hookQuads) * rows), error) &&
+                       next.Alloc(RingBytes(), error);
+            });
         }
         return true;
     }

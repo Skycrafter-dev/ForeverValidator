@@ -75,6 +75,15 @@ int BlockInfoParsedMobilCollection::RecordArchiveLocalRef(
     }
 }
 
+int BlockInfoParsedMobilCollection::CountExternalMobil() {
+    constexpr u32 MaximumExternalMobils = 0x4000u;
+    if (externalMobilCount >= MaximumExternalMobils) {
+        return 0;
+    }
+    ++externalMobilCount;
+    return 1;
+}
+
 u32 BlockInfoParsedMobilCollection::Count() const {
     return static_cast<u32>(mobils.size());
 }

@@ -36,6 +36,12 @@ ECardinalDir CGameCtnReplayMapInputBlock::Direction() const {
     return direction;
 }
 
+void CGameCtnReplayMapInputBlock::NormalizeDirection() {
+    if (direction > ECardinalDir::East) {
+        direction = ECardinalDir::North;
+    }
+}
+
 const GmNat3 &CGameCtnReplayMapInputBlock::Coordinate() const {
     return coordinate;
 }
@@ -68,6 +74,9 @@ bool CGameCtnReplayMapInput::Create(
         CGameCtnReplayMapInput *out) {
     if (out == nullptr) {
         return false;
+    }
+    for (CGameCtnReplayMapInputBlock &block : mapBlocks) {
+        block.NormalizeDirection();
     }
     try {
         CGameCtnReplayMapInput input;
@@ -171,9 +180,21 @@ bool ReplayMapAuthoredCoordinatesFit(
     return true;
 }
 
+bool ReplayMapSizeIsSupported(const GmNat3 &mapSize) {
+    constexpr std::uint64_t MaximumColumns = 0x40000u;
+    constexpr std::uint64_t MaximumCells = 0x08000000u;
+    const std::uint64_t columns =
+            static_cast<std::uint64_t>(mapSize.x) * mapSize.z;
+    return columns <= MaximumColumns &&
+           (columns == 0u || mapSize.y <= MaximumCells / columns);
+}
+
 bool ReplayDecorationSizeMatchesMap(
         const CGameCtnReplayMapInput &mapInput,
         const GmNat3 &decorationSize) {
+    if (!ReplayMapSizeIsSupported(decorationSize)) {
+        return false;
+    }
     const GmNat3 &serializedSize = mapInput.Size();
     return (serializedSize.x == decorationSize.x &&
             serializedSize.y == decorationSize.y &&

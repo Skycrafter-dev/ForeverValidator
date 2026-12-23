@@ -767,6 +767,12 @@ private:
         return 1;
       }
       const std::size_t sourceCount = gearSpeedRatio->values.size();
+      // The engine shifts through gears 0 to 5 whatever the arrays hold.
+      constexpr std::size_t engineGearCount = 6u;
+      if (sourceCount < engineGearCount) {
+        fprintf(stderr, "M6 archive float buffers hold too few gears\n");
+        return 3;
+      }
       if (upshiftThreshold->values.size() != sourceCount ||
           downshiftThreshold->values.size() != sourceCount ||
           rpmWanted->values.size() != sourceCount) {

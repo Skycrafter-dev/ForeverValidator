@@ -27,6 +27,8 @@
 #include "format/static_solid/static_solid_external_node_paths.h"
 #include "format/archive/tmnf_archive_ids.h"
 static constexpr size_t StaticSolidArchiveSharedNameCacheCapacity = 128u;
+// Each nested node is a level of the parser's own recursion.
+static constexpr u32 StaticSolidArchiveMaximumNodeDepth = 128u;
 
 namespace {
 
@@ -90,6 +92,7 @@ private:
             ArchiveNodeReference::Invalid();
     u32 currentArchiveClassId = 0u;
     u32 archiveNodeCountLimit = 0u;
+    u32 archiveNodeDepth = 0u;
     SceneDescriptorFolderPaths externalFolders;
     CGameCtnReplayStaticSolidArchiveNodeGraph archiveNodeGraph;
     CGameCtnReplayStaticSolidArchiveFeedback feedback;
@@ -112,7 +115,13 @@ private:
             CGameCtnReplayStaticSolidDescriptorDependencyQueue *dependencyQueue) const;
     int SkipOrBreakUnknownChunk(u32 classId, u32 chunkId, int *breakArchiveOut);
     int ParseEmbeddedNodeArchive(u32 classId);
+    int ParseEmbeddedNodeArchiveBody(u32 classId);
     int ParseNodeArchiveInternal(
+            ArchiveNodeReference nodeRef,
+            u32 classId,
+            int nested,
+            int applyFeedback);
+    int ParseNodeArchiveBody(
             ArchiveNodeReference nodeRef,
             u32 classId,
             int nested,
@@ -276,6 +285,16 @@ int StaticSolidArchiveStream::SkipOrBreakUnknownChunk(
 }
 
 int StaticSolidArchiveStream::ParseEmbeddedNodeArchive(u32 classId) {
+    if (archiveNodeDepth >= StaticSolidArchiveMaximumNodeDepth) {
+        return 0;
+    }
+    ++archiveNodeDepth;
+    const int parsed = ParseEmbeddedNodeArchiveBody(classId);
+    --archiveNodeDepth;
+    return parsed;
+}
+
+int StaticSolidArchiveStream::ParseEmbeddedNodeArchiveBody(u32 classId) {
     // Embedded motion commands start directly with their node body: nested
     // class feedback followed by the command's chunk-mask stream.
     if (!ApplyFeedback(classId, 1)) {
@@ -360,6 +379,21 @@ int StaticSolidArchiveStream::ParseChunkPayload(u32 classId, u32 chunkId) {
 }
 
 int StaticSolidArchiveStream::ParseNodeArchiveInternal(
+        ArchiveNodeReference nodeRef,
+        u32 classId,
+        int nested,
+        int applyFeedback) {
+    if (archiveNodeDepth >= StaticSolidArchiveMaximumNodeDepth) {
+        return 0;
+    }
+    ++archiveNodeDepth;
+    const int parsed =
+            ParseNodeArchiveBody(nodeRef, classId, nested, applyFeedback);
+    --archiveNodeDepth;
+    return parsed;
+}
+
+int StaticSolidArchiveStream::ParseNodeArchiveBody(
         ArchiveNodeReference nodeRef,
         u32 classId,
         int nested,
@@ -511,6 +545,7 @@ int StaticSolidArchiveStream::OpenDecodedPayload(
     currentArchiveNode = ArchiveNodeReference::Invalid();
     currentArchiveClassId = 0u;
     archiveNodeCountLimit = 0u;
+    archiveNodeDepth = 0u;
     materialStore = store;
     archiveModels = archiveModelsIn;
     payload = selectedPayload;
@@ -537,6 +572,7 @@ int StaticSolidArchiveStream::OpenEncryptedFeedbackPayload(
     currentArchiveNode = ArchiveNodeReference::Invalid();
     currentArchiveClassId = 0u;
     archiveNodeCountLimit = 0u;
+    archiveNodeDepth = 0u;
     materialStore = store;
     archiveModels = archiveModelsIn;
     payload = selectedPayload;

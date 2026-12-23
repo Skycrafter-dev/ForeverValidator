@@ -101,6 +101,9 @@ public:
     int RecordArchiveLocalRef(u32 archiveNodeIndex,
                               const BlockInfoParsedMobilSlot &slot,
                               bool hasInlineSceneMobil);
+    // Counts one more external mobil read for this descriptor; 0 past the
+    // limit.
+    int CountExternalMobil();
     u32 Count() const;
     const BlockInfoParsedMobil *ModelAt(u32 index) const;
     const std::vector<BlockInfoParsedMobilAlias> &ArchiveLocalAliases() const;
@@ -131,4 +134,5 @@ private:
     std::vector<BlockInfoParsedMobil> mobils;
     std::vector<ArchiveLocalNode> archiveLocalNodes;
     std::vector<BlockInfoParsedMobilAlias> archiveLocalAliases;
+    u32 externalMobilCount = 0u;
 };

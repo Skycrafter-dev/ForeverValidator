@@ -1,6 +1,7 @@
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -258,6 +259,59 @@ bool BuildAccelerationRecurse(
     return true;
 }
 
+// The group's fixed corpora whose item is not static (the Stadium's flags).
+// The CPU keeps them out of the group's static tree and tests them as pairs,
+// before that tree: here each is a branch over its surfaces, in the order
+// they were flattened, ahead of the static root.
+bool AppendPairCorpora(
+        CudaHostScene &scene,
+        const CudaSceneBuildLimits &limits,
+        std::uint32_t group) {
+    for (std::uint32_t index = 0u; index < scene.surfaces.size();) {
+        const std::uint32_t actorIndex =
+                scene.surfaces[index].actorIndex;
+        const CHmsItem::Properties &item =
+                scene.actors[actorIndex].itemProperties;
+        const bool pair = !item.collisionStatic &&
+                static_cast<std::uint32_t>(item.collisionGroup) ==
+                        group;
+        std::vector<std::uint32_t> surfaces;
+        for (; index < scene.surfaces.size() &&
+               scene.surfaces[index].actorIndex == actorIndex;
+             ++index) {
+            if (pair && scene.surfaces[index].
+                                allowsStaticCollisionRecordAppend) {
+                surfaces.push_back(index);
+            }
+        }
+        if (surfaces.empty()) continue;
+        GmBoxAligned bounds =
+                AccelerationSpanBounds(scene, surfaces);
+        // Rounded outwards: only the surfaces' own boxes decide.
+        const auto outwards = [](float center, float extent) {
+            return extent + 1.0e-6f * (std::fabs(center) + extent);
+        };
+        bounds.halfExtents = {
+                outwards(bounds.center.x, bounds.halfExtents.x),
+                outwards(bounds.center.y, bounds.halfExtents.y),
+                outwards(bounds.center.z, bounds.halfExtents.z),
+        };
+        std::uint32_t branch = 0u;
+        if (!AppendAccelerationBranch(
+                    scene, bounds, limits, &branch)) {
+            return false;
+        }
+        for (std::uint32_t surface : surfaces) {
+            if (!AppendAccelerationLeaf(scene, surface, limits)) {
+                return false;
+            }
+        }
+        scene.accelerationCells[branch].subtreeEntryCount =
+                static_cast<std::uint32_t>(surfaces.size()) + 1u;
+    }
+    return true;
+}
+
 bool BuildAcceleration(
         CudaHostScene &scene,
         const CudaSceneBuildLimits &limits) {
@@ -281,6 +335,7 @@ bool BuildAcceleration(
                 scene.accelerationGroups[group - 1u];
         range.firstCell = static_cast<std::uint32_t>(
                 scene.accelerationCells.size());
+        if (!AppendPairCorpora(scene, limits, group)) return false;
         std::uint32_t root = 0u;
         if (!AppendAccelerationBranch(
                     scene, {}, limits, &root)) {

@@ -10,6 +10,14 @@
 #include "format/static_solid/static_solid_archive_identity.h"
 class CGameCtnReplayStaticSolidArchiveNode;
 
+enum class StaticSolidTreeConnection {
+    Connected,
+    // The child already has a parent, or there is no such tree or slot.
+    Ignored,
+    // The child contains the parent, or the tree gets too deep to walk.
+    Invalid,
+};
+
 class StaticSolidTreeStorage {
 public:
     ~StaticSolidTreeStorage() = default;
@@ -18,7 +26,8 @@ public:
     int ConstructTree(u32 treeIndex,
                       const CGameCtnReplayStaticSolidArchiveNode &node);
     int AllocateChildren(u32 treeIndex, u32 childCount);
-    int ConnectChild(u32 parentTreeIndex, u32 childTreeIndex);
+    StaticSolidTreeConnection ConnectChild(
+            u32 parentTreeIndex, u32 childTreeIndex);
 
     CPlugTree *TreeAt(u32 index);
     CPlugTree *TreeForNode(
@@ -36,6 +45,10 @@ private:
         int Construct(const CGameCtnReplayStaticSolidArchiveNode &node);
         CGameCtnReplayStaticSolidArchiveNodeIdentity Node() const;
         std::unique_ptr<CPlugTree> TakeOwnership();
+
+        // Levels of trees below this one, and the tree it hangs from.
+        u32 height = 0u;
+        TreeRecord *parent = nullptr;
 
     private:
         std::unique_ptr<CPlugTree> owner;

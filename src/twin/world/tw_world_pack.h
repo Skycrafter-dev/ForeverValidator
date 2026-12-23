@@ -136,7 +136,8 @@ constexpr std::uint8_t kInstMirrored = 1u << 2;      // determinant -1
 // The actor is a non-static corpus of a target group (Stadium: one "Generated"
 // environment object, ~5.8k triangles at y 193-229 m). FV's Reference
 // detection tests it through the moving-pair path, before the group's static
-// records; it is solid like any group-4 block. FV's CUDA scene omits it.
+// records; it is solid like any group-4 block. FV's CUDA scene has it ahead of the group's
+// static tree.
 constexpr std::uint8_t kInstMovingPair = 1u << 3;
 constexpr std::uint32_t kNoRecord = 0xFFFFFFFFu;
 

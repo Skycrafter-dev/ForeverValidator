@@ -187,6 +187,7 @@ static int blockinfo_descriptor_parse_external_mobil_solid_refs(
         u32 mobilIndex,
         const BlockInfoParsedHmsState *hmsState,
         BlockInfoParsedMobilCollection *models,
+        u32 nodeDepth,
         u32 requiredDescriptorClassId = 0u) {
     if (descriptorPath == nullptr || externalRefs == nullptr ||
         mobilRef == nullptr || !mobilRef->HasName() ||
@@ -215,6 +216,12 @@ static int blockinfo_descriptor_parse_external_mobil_solid_refs(
     }
     if (!SceneDescriptorFolderPaths::IsMobilDescriptorPath(plainMobilPath)) {
         return requiredDescriptorClassId == 0u;
+    }
+    // Mobils that refer back to each other never end, and mobils that each
+    // refer to many others multiply.
+    if (nodeDepth >= BlockInfoMaximumNodeDepth ||
+        !models->CountExternalMobil()) {
+        return 0;
     }
     if (!SceneDescriptorFolderPaths::HashMobilDescriptorPath(
                 plainMobilPath, hashedMobilPath, sizeof(hashedMobilPath))) {
@@ -254,6 +261,7 @@ static int blockinfo_descriptor_parse_external_mobil_solid_refs(
     mobilStream.byteCount = static_cast<u32>(mobilBytes.Size());
     mobilStream.offset = mobilExternalRefs.BodyOffsetForFormatParser();
     mobilStream.SetBlockInfoSourceRefs(&mobilExternalRefs);
+    mobilStream.nodeDepth = nodeDepth + 1u;
     /*
      * Mobil descriptors may reference several Stadium\Media\Solid assets. Only
      * the solid nested under the mobil's CHmsItem contributes to collision;
@@ -302,7 +310,8 @@ static int blockinfo_descriptor_parse_scene_link_ref_before_iso(
                     variantIndex,
                     mobilIndex,
                     nullptr,
-                    models)) {
+                    models,
+                    stream->nodeDepth)) {
             return 0;
         }
         if (models != nullptr) {
@@ -371,7 +380,8 @@ static int blockinfo_descriptor_parse_scene_link_inline_mobil_before_iso(
                                                               variantIndex,
                                                               mobilIndex,
                                                               nullptr,
-                                                              models)) {
+                                                              models,
+                                                              stream->nodeDepth)) {
         return 0;
     }
     u32 inlineMobilVersion = 0u;
@@ -596,6 +606,20 @@ static int blockinfo_descriptor_skip_or_parse_nod_ref_value(
         BlockInfoParsedMobilCollection *models,
         int *motionChangesLocationsOut = nullptr,
         int *collisionUsesInitialTransformOut = nullptr);
+
+static int blockinfo_descriptor_parse_inline_node(
+        BlockInfoSizeParseStream *stream,
+        ArchiveNodeReference sourceNode,
+        u32 classId,
+        const char *descriptorPath,
+        const BlockInfoDescriptorExternalRefs *externalRefs,
+        u32 selectorGroup,
+        u32 variantIndex,
+        u32 mobilIndex,
+        const BlockInfoParsedHmsState *hmsState,
+        BlockInfoParsedMobilCollection *models,
+        int *motionChangesLocationsOut,
+        int *collisionUsesInitialTransformOut);
 
 static int blockinfo_descriptor_is_solid_archive_boundary_word(u32 rawChunkId) {
     const u32 chunkId = TMNF_CPlugSolidCanonicalChunkIdFromArchiveWord(rawChunkId);
@@ -1181,7 +1205,8 @@ static int blockinfo_descriptor_skip_or_parse_nod_ref_value(
                     variantIndex,
                     mobilIndex,
                     hmsState,
-                    models);
+                    models,
+                    stream->nodeDepth);
         }
         if (purpose == BlockInfoDescriptorNodRefPurpose_PylonMobil) {
             return blockinfo_descriptor_parse_external_mobil_solid_refs(
@@ -1193,6 +1218,7 @@ static int blockinfo_descriptor_skip_or_parse_nod_ref_value(
                     mobilIndex,
                     hmsState,
                     models,
+                    stream->nodeDepth,
                     TMNF_CLASS_CSceneMobil);
         }
         if (purpose != BlockInfoDescriptorNodRefPurpose_Generic ||
@@ -1223,6 +1249,40 @@ static int blockinfo_descriptor_skip_or_parse_nod_ref_value(
     if (!stream->ReadU32(&classId)) {
         return 0;
     }
+    if (stream->nodeDepth >= BlockInfoMaximumNodeDepth) {
+        return 0;
+    }
+    ++stream->nodeDepth;
+    const int parsed = blockinfo_descriptor_parse_inline_node(
+            stream,
+            sourceNode,
+            classId,
+            descriptorPath,
+            externalRefs,
+            selectorGroup,
+            variantIndex,
+            mobilIndex,
+            hmsState,
+            models,
+            motionChangesLocationsOut,
+            collisionUsesInitialTransformOut);
+    --stream->nodeDepth;
+    return parsed;
+}
+
+static int blockinfo_descriptor_parse_inline_node(
+        BlockInfoSizeParseStream *stream,
+        ArchiveNodeReference sourceNode,
+        u32 classId,
+        const char *descriptorPath,
+        const BlockInfoDescriptorExternalRefs *externalRefs,
+        u32 selectorGroup,
+        u32 variantIndex,
+        u32 mobilIndex,
+        const BlockInfoParsedHmsState *hmsState,
+        BlockInfoParsedMobilCollection *models,
+        int *motionChangesLocationsOut,
+        int *collisionUsesInitialTransformOut) {
     switch (classId) {
     case TMNF_CLASS_CSceneMobil:
         return blockinfo_descriptor_parse_scene_mobil_archive(stream,

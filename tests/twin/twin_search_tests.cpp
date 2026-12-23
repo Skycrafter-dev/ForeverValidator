@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 #include "src/twin/fv/twin_search_candidates.h"
@@ -156,8 +157,19 @@ void CheckStuntExpressions() {
 
 }  // namespace
 
+// `iterations` in conditions and custom targets: what the device's jobs and the host's judge both take.
+void CheckProgramIteration() {
+    using sim::twin_search::ProgramIteration;
+    constexpr std::uint64_t last = std::numeric_limits<std::uint64_t>::max();
+    Check(ProgramIteration(0u, true) == 0u && ProgramIteration(41u, true) == 0u, "the baseline is iteration 0");
+    Check(ProgramIteration(0u, false) == 1u && ProgramIteration(41u, false) == 42u, "a candidate is its id + 1");
+    Check(ProgramIteration(last - 1u, false) == last && ProgramIteration(last, false) == last,
+          "the last candidate id does not wrap to the baseline's iteration");
+}
+
 int main() {
     CheckStuntExpressions();
+    CheckProgramIteration();
     std::string diagnostic;
     sim::twin_search::MutationProgram program;
     Check(sim::twin_search::PrepareMutationProgram(MakeConfiguration(), &program, &diagnostic), "prepare");

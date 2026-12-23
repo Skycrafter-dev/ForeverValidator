@@ -26,7 +26,7 @@
 namespace forevervalidator::experimental::around_walls {
 
 inline constexpr std::uint32_t kMagic = 0x41574454u;  // "TDWA"
-inline constexpr std::uint32_t kVersion = 2u;
+inline constexpr std::uint32_t kVersion = 3u;
 inline constexpr std::uint32_t kNone = 0xffffffffu;
 inline constexpr std::uint32_t kCornerUnfilled = 2u;  // Corner::direct
 
@@ -35,6 +35,8 @@ inline constexpr int kSightResolution = 4;
 inline constexpr int kSightTexels = 6 * kSightResolution * kSightResolution;
 inline constexpr double kSightUnit = 0.01;
 inline constexpr std::uint16_t kSightOpen = 0xffffu;
+// Floor points' voxels, and the corner grid's cells (Header::cell) where the
+// box is not too big for that many corners.
 inline constexpr double kGridCell = 2.0;
 inline constexpr int kOuterResolution = 24;
 inline constexpr int kBandCount = 13;
@@ -53,6 +55,7 @@ struct Header {
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     double radius = 0.0;
+    double cell = kGridCell;  // the corner grid's, in metres
     double boxMinimum[3]{};
     double boxMaximum[3]{};
     double center[3]{};
@@ -425,7 +428,7 @@ struct Table {
             int base[3];
             for (int axis = 0; axis < 3; ++axis) {
                 base[axis] = ClampInt(static_cast<int>((Axis(p, axis) - header->boxMinimum[axis]) /
-                                                       kGridCell),
+                                                       header->cell),
                                       0, cells[axis] - 1);
             }
             for (int c = 0; c < 8; ++c) {
@@ -546,7 +549,8 @@ struct Table {
             const int i = static_cast<int>(corner / layer);
             const int j = static_cast<int>(corner % layer / (cells[2] + 1));
             const int k = static_cast<int>(corner % (cells[2] + 1));
-            return Add(At(header->boxMinimum), V{i * kGridCell, j * kGridCell, k * kGridCell});
+            return Add(At(header->boxMinimum),
+                       V{i * header->cell, j * header->cell, k * header->cell});
         }
         std::uint64_t rest = corner - header->outerStart;
         const int band = static_cast<int>(rest % kBandCount);

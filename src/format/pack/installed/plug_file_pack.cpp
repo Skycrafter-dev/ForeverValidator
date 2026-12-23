@@ -92,6 +92,15 @@ int CPlugFileFidContainer_SFileDesc::IsCompressed() const {
     return (flags & CompressionFlagsMask) != 0u;
 }
 
+int CPlugFileFidContainer_SFileDesc::HasPlausibleSize() const {
+    // zlib expands a byte to about 1032 at best.
+    constexpr u32 MaximumInflatedByteCount = 0x10000000u;
+    constexpr u32 MaximumInflateExpansion = 1040u;
+    return !IsCompressed() ||
+           (uncompressedSize <= MaximumInflatedByteCount &&
+            uncompressedSize / MaximumInflateExpansion <= compressedSize);
+}
+
 int CPlugFileFidContainer_SFileDesc::IsPublicFile() const {
     return (flags & PublicFileFlag) != 0u;
 }
@@ -292,6 +301,21 @@ void CPlugFilePack::FreeLoadedPack() {
     packName_.clear();
 }
 
+// FolderPathRecursive walks a folder's parents: they must end, and soon.
+static bool FolderParentsEnd(const std::vector<CPlugFilePackFolderDesc> &folders) {
+    constexpr u32 MaximumFolderDepth = 64u;
+    for (const CPlugFilePackFolderDesc &folder : folders) {
+        u32 parent = folder.parent;
+        for (u32 depth = 0u; parent != 0xffffffffu; ++depth) {
+            if (depth >= MaximumFolderDepth) {
+                return false;
+            }
+            parent = folders[parent].parent;
+        }
+    }
+    return true;
+}
+
 int CPlugFilePack::LoadHeadersFromMemory() {
     if (bytes.Size() < 20u || bytes.Size() > UINT32_MAX) {
         return 0;
@@ -334,6 +358,9 @@ int CPlugFilePack::LoadHeadersFromMemory() {
             return 0;
         }
     }
+    if (!FolderParentsEnd(folders)) {
+        return 0;
+    }
     if (loadedFolderCount > 2u && folders[2].name.size() > 4u) {
         unsigned char utf16[8] = {0};
         for (u32 i = 0u; i < 4u; i++) {
@@ -361,6 +388,7 @@ int CPlugFilePack::LoadHeadersFromMemory() {
             !reader.ReadU32(&files[i].offsetRel) ||
             !reader.ReadU32(&files[i].classId) ||
             !reader.ReadU64(&files[i].flags) ||
+            !files[i].HasPlausibleSize() ||
             (files[i].folderIndex != 0xffffffffu &&
              files[i].folderIndex >= loadedFolderCount)) {
             return 0;

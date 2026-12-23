@@ -141,20 +141,17 @@ CGameCtnReplayStaticSolidArchiveNodeGraph::SolidModelFidLink::ModelFidNode()
     return modelFidNode;
 }
 
-void CGameCtnReplayStaticSolidArchiveNodeGraph::SceneMobilInternalRef::Install(
-        ArchiveNodeReference newMobilNode) {
-    mobilNode = newMobilNode;
-}
-
-ArchiveNodeReference
-CGameCtnReplayStaticSolidArchiveNodeGraph::SceneMobilInternalRef::MobilNode()
-        const {
-    return mobilNode;
+void CGameCtnReplayStaticSolidArchiveNodeGraph::SetNodeIndexLimit(
+        u32 limit) {
+    nodeIndexLimit = limit;
 }
 
 int CGameCtnReplayStaticSolidArchiveNodeGraph::EnsureNodeCapacity(u32 index) {
     if ((size_t)index < nodes.size()) {
         return 1;
+    }
+    if (index > nodeIndexLimit) {
+        return 0;
     }
     size_t next = !nodes.empty() ? nodes.size() : 64u;
     while (next <= index) {
@@ -284,50 +281,28 @@ int CGameCtnReplayStaticSolidArchiveNodeGraph::CopyExternalNodeRefs(
     return 1;
 }
 
-int CGameCtnReplayStaticSolidArchiveNodeGraph::EnsureSceneMobilRefCapacity(
-        u32 index) {
-    if ((size_t)index < sceneMobilInternalRefs.size()) {
-        return 1;
-    }
-    size_t next = !sceneMobilInternalRefs.empty()
-            ? sceneMobilInternalRefs.size()
-            : 16u;
-    while (next <= index) {
-        if (next > 0x80000000u) {
-            return 0;
-        }
-        next *= 2u;
-    }
-    try {
-        sceneMobilInternalRefs.resize(next);
-    } catch (const std::bad_alloc &) {
-        return 0;
-    }
-    return 1;
-}
-
 int CGameCtnReplayStaticSolidArchiveNodeGraph::RememberSceneMobilRef(
         SceneMobilInternalRefKey ref,
         ArchiveNodeReference mobilNode) {
     if (!ref.IsStoredRef()) {
         return 1;
     }
-    const u32 index = ref.StorageIndex();
-    if (!EnsureSceneMobilRefCapacity(index)) {
+    try {
+        sceneMobilInternalRefs.insert_or_assign(
+                ref.StorageIndex(), mobilNode);
+    } catch (const std::bad_alloc &) {
         return 0;
     }
-    sceneMobilInternalRefs[index].Install(mobilNode);
     return 1;
 }
 
 ArchiveNodeReference
 CGameCtnReplayStaticSolidArchiveNodeGraph::SceneMobilRefNode(
         SceneMobilInternalRefKey ref) const {
-    if (!ref.IsStoredRef() ||
-        (size_t)ref.StorageIndex() >= sceneMobilInternalRefs.size()) {
-        return ArchiveNodeReference::Invalid();
-    }
-    return sceneMobilInternalRefs[ref.StorageIndex()].MobilNode();
+    const auto found = sceneMobilInternalRefs.find(ref.StorageIndex());
+    return ref.IsStoredRef() && found != sceneMobilInternalRefs.end()
+            ? found->second
+            : ArchiveNodeReference::Invalid();
 }
 
 int CGameCtnReplayStaticSolidArchiveNodeGraph::RememberMobilSolidLink(

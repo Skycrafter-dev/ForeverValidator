@@ -1,11 +1,11 @@
 #include "format/static_solid/static_scene_asset_linker.h"
 #include <memory>
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "engine/core/ascii_case.h"
 #include "engine/game/game_ctn_block.h"
 #include "format/static_solid/static_scene_archive_loader.h"
 #include "engine/scene/replay_scene_placements.h"
@@ -234,9 +234,7 @@ bool AddArchiveSceneModels(
         std::string lowerPath = record.source.selectedDescriptorPath;
         std::transform(
                 lowerPath.begin(), lowerPath.end(), lowerPath.begin(),
-                [](unsigned char value) {
-                    return static_cast<char>(std::tolower(value));
-                });
+                AsciiToLower);
         StaticScenePurpose purpose = StaticScenePurpose::Environment;
         if (!record.source.sceneObjectId.empty()) {
             purpose = StaticScenePurpose::Generated;

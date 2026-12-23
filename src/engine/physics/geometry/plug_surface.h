@@ -74,6 +74,9 @@ struct CPlugSurface : CPlug {
     u32 MaterialCount(void) const;
     CPlugMaterial *MaterialAt(u32 localIndex) const;
     CPlugMaterial *SingleMaterial(void) const;
+    // Whether there is a geometry, and a material for each local material
+    // index it uses: collision reads both without checking.
+    bool HasMaterialsForGeometry(void) const;
     int AllowsStaticCollisionRecordAppend(void) const;
     int UsesSphereContactBuffer(void) const;
     void TranslateMeshVerticesAbove(float yThreshold, float yDelta);

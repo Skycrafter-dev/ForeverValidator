@@ -24,6 +24,10 @@ struct ArchiveLocalCMwIdTable {
     const ArchiveLocalCMwIdEntry *FindOneBased(u32 index) const;
 };
 
+// Limits how deep a descriptor's nodes nest, the external mobils they lead
+// to included: each level is a level of the parser's own recursion.
+constexpr u32 BlockInfoMaximumNodeDepth = 64u;
+
 struct BlockInfoSizeParseStream {
     const unsigned char *bytes;
     u32 byteCount;
@@ -33,6 +37,7 @@ struct BlockInfoSizeParseStream {
     u32 unresolvedUnitRefCount;
     ArchiveLocalCMwIdTable cmwIdTable;
     const BlockInfoDescriptorExternalRefs *blockInfoSourceRefs;
+    u32 nodeDepth;
 
     void SetBlockInfoSourceRefs(const BlockInfoDescriptorExternalRefs *refs);
     int ReadU32(u32 *valueOut);
@@ -64,6 +69,8 @@ struct BlockInfoSizeParseStream {
     int SkipMobilRefArray();
     int ParseUnitNode(u32 outOffset[3],
                       BlockInfoDescriptorUnitDefinition *unitOut);
+    int ParseUnitNodeBody(u32 outOffset[3],
+                          BlockInfoDescriptorUnitDefinition *unitOut);
     int SkipNodRef();
     int ReadUnitRef(u32 outOffset[3],
                     u32 *hasOffsetOut,

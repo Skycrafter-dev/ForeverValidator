@@ -4,12 +4,9 @@
 ECardinalDir CGameCtnUtils::AddDirs(
         ECardinalDir lhs,
         ECardinalDir rhs) {
-    std::uint32_t result = static_cast<std::uint32_t>(lhs) +
-            static_cast<std::uint32_t>(rhs);
-    if (result >= 4u) {
-        result -= 4u;
-    }
-    return static_cast<ECardinalDir>(result);
+    return static_cast<ECardinalDir>(
+            (static_cast<std::uint32_t>(lhs) +
+             static_cast<std::uint32_t>(rhs)) % 4u);
 }
 
 ECardinalDir CGameCtnUtils::SubDirs(

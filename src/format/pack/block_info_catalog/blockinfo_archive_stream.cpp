@@ -1052,6 +1052,18 @@ int BlockInfoSizeParseStream::SkipMobilRefArray() {
 int BlockInfoSizeParseStream::ParseUnitNode(
         u32 outOffset[3],
         BlockInfoDescriptorUnitDefinition *unitOut) {
+    if (nodeDepth >= BlockInfoMaximumNodeDepth) {
+        return 0;
+    }
+    ++nodeDepth;
+    const int parsed = ParseUnitNodeBody(outOffset, unitOut);
+    --nodeDepth;
+    return parsed;
+}
+
+int BlockInfoSizeParseStream::ParseUnitNodeBody(
+        u32 outOffset[3],
+        BlockInfoDescriptorUnitDefinition *unitOut) {
     if (outOffset == nullptr) {
         return 0;
     }

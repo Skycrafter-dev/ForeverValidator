@@ -1619,9 +1619,10 @@ __device__ inline void MergeShapeContacts(
 }
 
 // The CPU queues each moving shape's merged contacts when the shape first
-// collides and appends them after detection: by target group (1, 3, 4),
-// then traversal. Detection here goes shape by shape, so blocks of shapes
-// that first collided in a later group move behind the others. Contacts
+// collides and appends them after detection: by target group (1, 3, 4), in a
+// group its corpora that are not static before its static tree, then
+// traversal. Detection here goes shape by shape, so blocks of shapes that
+// first collided in a later pass move behind the others. Contacts
 // that compare equal for the response sort (a wheel on two coplanar
 // surfaces) keep this order, and the last one names the wheel's material.
 template <typename Scratch>
@@ -1636,10 +1637,12 @@ __device__ inline void OrderContactBlocks(
     std::uint32_t length[ContactBlockCapacity];
     bool ordered = true;
     for (std::uint32_t block = 0u; block < blocks.count; ++block) {
-        const std::uint32_t group = static_cast<std::uint32_t>(
-                actors[blocks.firstActor[block]].
-                        itemProperties.collisionGroup);
-        rank[block] = group == 1u ? 0u : group == 3u ? 1u : 2u;
+        const auto &item =
+                actors[blocks.firstActor[block]].itemProperties;
+        const std::uint32_t group =
+                static_cast<std::uint32_t>(item.collisionGroup);
+        rank[block] = (group == 1u ? 0u : group == 3u ? 2u : 4u) +
+                (item.collisionStatic ? 1u : 0u);
         length[block] = blocks.end[block] -
                 (block == 0u ? 0u : blocks.end[block - 1u]);
         if (block != 0u && rank[block - 1u] > rank[block]) {

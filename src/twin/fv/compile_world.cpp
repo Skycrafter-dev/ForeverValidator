@@ -261,7 +261,7 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
     // (a) FV's static records of the car's target groups (CUDA BuildAcceleration + cuda_collision TargetGroups);
     // (b) non-static corpora of a target group: FV's Reference detection tests them through the
     //     moving-pair path (DetectCollisionBetween, pair always enabled against the car), before the
-    //     group's static records. FV's CUDA scene leaves them out (collisionStatic is required there).
+    //     group's static records. FV's CUDA scene has them as branches ahead of the group's static tree.
     // 0: not in the set, 1: static record, 2: moving pair
     auto membership = [&](const CudaSceneSurface &s) -> int {
         const CudaSceneActor &actor = scene.actors[s.actorIndex];
@@ -516,6 +516,7 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
         for (std::uint32_t c = 0; c < range.cellCount; ++c) {
             const auto &cell = scene.accelerationCells[range.firstCell + c];
             if (cell.surfaceIndex == UINT32_MAX) continue;
+            if (cell.surfaceIndex < nSurfaces && membership(scene.surfaces[cell.surfaceIndex]) == 2) continue;  // (above)
             if (cell.surfaceIndex < nSurfaces && excludedSurface[cell.surfaceIndex]) {  // world enclosure left out
                 ++leaf;                                                                     // fvRecord keeps FV's rank
                 continue;

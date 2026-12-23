@@ -79,6 +79,16 @@ int main() {
     static_assert(path::ProjectionCapacity(0u) == 0u);
     static_assert(path::ProjectionCapacity(300u) == 604u);
     static_assert(path::ProjectionCapacity(301u) == 0u);
+    // the largest batch is the last one inside the budget
+    static_assert(path::MaximumBatchCandidates(0u) == 0u && path::MaximumBatchCandidates(301u) == 0u);
+    for (const std::uint32_t band : {1u, 60u, 300u}) {
+        const std::uint64_t most = path::MaximumBatchCandidates(band);
+        if (most == 0u || most * path::WorkingSetBytesPerCandidate(band) > path::kWorkingSetByteBudget ||
+            (most + 1u) * path::WorkingSetBytesPerCandidate(band) <= path::kWorkingSetByteBudget) {
+            std::fprintf(stderr, "The largest native Path batch does not match its memory budget.\n");
+            return 1;
+        }
+    }
     if (!NormalAndReusedBuffer() || !GapsAndMissingScratchFailClosed() || !NativeOrdering()) {
         std::fprintf(stderr, "The native Path judge did not preserve timing or bounded lane state.\n");
         return 1;

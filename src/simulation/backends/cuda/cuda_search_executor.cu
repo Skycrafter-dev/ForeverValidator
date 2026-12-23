@@ -8,6 +8,7 @@
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include "simulation/backends/gpu_memory_budget.h"
+#include "simulation/backends/run_on_threads.h"
 
 #include <cuda_runtime.h>
 #include <cub/device/device_reduce.cuh>
@@ -5296,7 +5297,6 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<double> pathArcs;
 
     struct PathScratch {
-        constexpr static std::uint64_t byteBudget = 32u * 1024u * 1024u;
         DeviceAllocation<path_follow::Judge> judges;
         DeviceAllocation<path_follow::Projection> frontiers;
         DeviceAllocation<std::uint16_t> queue;
@@ -5304,9 +5304,7 @@ struct CudaSearchExecutor::Impl {
         bool Allocate(std::size_t candidates, std::uint32_t band) {
             const auto cap = path_follow::ProjectionCapacity(band);
             if (cap == 0u) return false;
-            const auto laneBytes = sizeof(path_follow::Judge) +
-                    cap * (2u * sizeof(path_follow::Projection) + sizeof(std::uint16_t));
-            if (candidates == 0u || candidates > byteBudget / laneBytes) {
+            if (candidates == 0u || candidates > path_follow::MaximumBatchCandidates(band)) {
                 lastAllocationRefusal = "Path follow working-set limit";
                 return false;
             }
@@ -6106,12 +6104,9 @@ struct CudaSearchExecutor::Impl {
                     around_walls::FillCorner(host.data() + offset, missed[i]);
                 }
             };
-            const unsigned helpers = static_cast<unsigned>(std::min<std::size_t>(
-                    std::max(1u, std::thread::hardware_concurrency()) - 1u, missed.size() / 8u));
-            std::vector<std::thread> threads;
-            for (unsigned i = 0u; i < helpers; ++i) threads.emplace_back(fill);
-            fill();
-            for (std::thread &thread : threads) thread.join();
+            const std::size_t helpers = std::min<std::size_t>(
+                    std::max(1u, std::thread::hardware_concurrency()) - 1u, missed.size() / 8u);
+            RunOnThreads(helpers + 1u, [&](std::size_t) { fill(); });
             error = cudaMemcpy(device + header.corners, host.data() + offset + header.corners,
                                header.cornerCount * sizeof(around_walls::Corner),
                                cudaMemcpyHostToDevice);
@@ -6182,7 +6177,15 @@ struct CudaSearchExecutor::Impl {
                 return result;
             }
             std::string diagnostic;
-            const std::uint64_t filled = FillMissedAroundWallsCorners(&diagnostic);
+            std::uint64_t filled = 0u;
+            try {
+                filled = FillMissedAroundWallsCorners(&diagnostic);
+            } catch (...) {
+                // (the callers are noexcept. Not worded as the card's
+                // memory: a smaller batch would not help, and this one's
+                // best is not to be kept)
+                diagnostic = "filling the around-walls corners failed on the host";
+            }
             if (!diagnostic.empty()) {
                 result.status = CudaSearchStatus::DeviceFailure;
                 result.diagnostic = diagnostic;
@@ -6828,6 +6831,15 @@ struct CudaSearchExecutor::Impl {
                 result.status = CudaSearchStatus::DeviceFailure;
                 result.diagnostic =
                         CudaFailure("copying CUDA winning state", error);
+                return result;
+            }
+            if (bestSample.scriptedObjectiveCount >
+                CudaSearchMaximumScriptedObjectives) {
+                result.status = CudaSearchStatus::DeviceFailure;
+                result.diagnostic =
+                        "the GPU's best result is invalid (" +
+                        std::to_string(bestSample.scriptedObjectiveCount) +
+                        " objectives): its driver probably reset it";
                 return result;
             }
             if (hostSummary.bestChanged &&

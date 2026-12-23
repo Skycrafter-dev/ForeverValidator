@@ -195,7 +195,10 @@ public:
     void InitializeFieldUnitGrid(void);
     void ResetFieldUnitGrid(void);
     int ContainsCoord(GmNat3 coord) const;
+    bool ContainsColumn(const GmNat3 &coord) const;
     u32 GridIndex(u32 x, u32 z) const;
+    // nullptr outside the map or before the zone grid is initialized.
+    ChallengeZoneCell *ZoneCellAt(const GmNat3 &coord);
     u32 ColumnModifierFirstScanY(GmNat3 coord);
     CGameCtnBlockUnitInfo *BlockUnitInfoAtCoord(GmNat3 coord);
     CGameCtnBlockUnitInfo *FindColumnTerrainModifierUnit(GmNat3 coord);

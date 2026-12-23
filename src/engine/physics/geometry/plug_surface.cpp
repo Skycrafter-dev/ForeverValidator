@@ -117,6 +117,27 @@ CPlugMaterial *CPlugSurface::SingleMaterial(void) const {
     return materials.size() == 1u ? materials.front().Get() : nullptr;
 }
 
+bool CPlugSurface::HasMaterialsForGeometry(void) const {
+    const GmSurf *surface = Geometry();
+    if (surface == nullptr) {
+        return false;
+    }
+    const auto hasMaterial = [this](GmLocalMaterialIndex local) {
+        return local.Index() < materials.size() &&
+               materials[local.Index()].Get() != nullptr;
+    };
+    const auto *mesh = dynamic_cast<const GmSurfMesh *>(surface);
+    if (mesh == nullptr) {
+        return hasMaterial(surface->material);
+    }
+    for (u32 index = 0u; index < mesh->TriangleCount(); ++index) {
+        if (!hasMaterial(mesh->Triangle(index).material)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int CPlugSurface::AllowsStaticCollisionRecordAppend(void) const {
     // An invalid negative extent suppresses the record; NaN remains appendable.
     return !(0.0f > GeomBox().halfExtents.x);

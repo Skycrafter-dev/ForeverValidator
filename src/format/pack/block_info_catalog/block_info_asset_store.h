@@ -1,9 +1,9 @@
 #pragma once
 
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "engine/resources/catalog_asset_handle.h"
 #include "engine/core/cmw_nod.h"
@@ -38,6 +38,8 @@ private:
 
     CPlugFilePack &pack;
     StaticSolidArchiveReferenceCatalog &solidReferences;
-    std::vector<Asset> assets;
+    // Loading an asset registers the ones it refers to: a deque, so the
+    // asset being loaded stays where it is.
+    std::deque<Asset> assets;
     const char *lastLoadFailureReason = "none";
 };

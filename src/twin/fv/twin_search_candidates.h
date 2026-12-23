@@ -87,8 +87,14 @@ cuda_search_detail::DeviceSample EvaluateSearchState(const CudaSearchEvaluatorCo
                                                      double previousTimeMs, double currentTimeMs, std::uint32_t stuntsScore,
                                                      bool *reported);
 
+// The `iterations` value programs read: 0 for the baseline, candidate id + 1 otherwise (the last id keeps its own
+// number, it does not wrap to the baseline's). Every engine's judge takes it from here.
+constexpr std::uint64_t ProgramIteration(std::uint64_t candidateId, bool baseline) {
+    return baseline ? 0u : candidateId + (candidateId != ~std::uint64_t{0} ? 1u : 0u);
+}
+
 // The search loop's values that condition and scripted programs read (the
-// kernel's arguments; iteration = 0 for the baseline, candidate id + 1 else).
+// kernel's arguments; iteration = ProgramIteration).
 struct ProgramClock {
     double lastImprovementSeconds = 0.0;
     double lastRestartSeconds = 0.0;

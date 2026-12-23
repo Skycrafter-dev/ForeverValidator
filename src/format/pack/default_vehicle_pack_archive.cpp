@@ -2,6 +2,7 @@
 #include "format/materials/tga_image.h"
 #include "format/vehicle_tuning/vehicle_tuning_archive.h"
 #include <array>
+#include <cmath>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
@@ -158,6 +159,10 @@ static int skip_unknown_archive_chunk(
            archive.ReadU32(byteCount) && archive.Skip(byteCount);
 }
 
+static bool IsPositiveFinite(float value) {
+    return std::isfinite(value) && value > 0.0f;
+}
+
 static int parse_vehicle_material_chunks(
         TmnfFormat::ClassicArchiveReader &archive,
         VehicleMaterialDefinition *materialOut) {
@@ -190,6 +195,12 @@ static int parse_vehicle_material_chunks(
                 }
                 material.usesFakeContactTexture =
                         textureReference != UINT32_MAX;
+                // The engine divides by the periods to find a texel.
+                if (material.usesFakeContactTexture &&
+                    !(IsPositiveFinite(material.fakeContactPeriodX) &&
+                      IsPositiveFinite(material.fakeContactPeriodZ))) {
+                    return 0;
+                }
                 hasBitmapAndPeriod = true;
                 break;
             }

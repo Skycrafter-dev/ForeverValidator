@@ -117,6 +117,8 @@ struct HipHostScene {
     std::vector<GmVec3> vertices;
     std::vector<HipSceneTriangle> triangles;
     std::vector<HipSceneOctreeCell> octreeCells;
+    // Per collision group: a branch for each corpus that is not static (the
+    // CPU tests those as pairs, first), then the root of the static tree.
     std::array<HipSceneAccelerationRange, 5u> accelerationGroups{};
     std::vector<HipSceneAccelerationCell> accelerationCells;
 

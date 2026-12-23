@@ -39,7 +39,8 @@ public:
     int HasSolidRoots() const;
     u32 TreeCount() const;
 
-    void ApplyTreeSurfaceLinks(
+    // Fails when a tree's surface cannot be collided with.
+    bool ApplyTreeSurfaceLinks(
             const CGameCtnReplayStaticSolidArchiveTreeGraph &treeGraph,
             StaticSolidSurfaceAssembler &surfaces);
     void ApplyTreeSourceLinks(
@@ -85,7 +86,7 @@ private:
             CGameCtnReplayStaticSolidArchiveNodeIdentity tree) const {
         return trees.TreeIndexForNode(tree);
     }
-    void LinkTreeToSurface(
+    bool LinkTreeToSurface(
             CGameCtnReplayStaticSolidArchiveNodeIdentity tree,
             CGameCtnReplayStaticSolidArchiveNodeIdentity surface,
             StaticSolidSurfaceAssembler &surfaces);

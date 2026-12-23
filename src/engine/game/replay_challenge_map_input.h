@@ -56,6 +56,7 @@ public:
     const CGameCtnReplayMapIdentifier &Identifier() const;
     const CGameCtnReplayMapIdentifier &Collection() const;
     ECardinalDir Direction() const;
+    void NormalizeDirection();
     const GmNat3 &Coordinate() const;
     const BlockPlacementState &Placement() const;
 
@@ -70,6 +71,9 @@ private:
 
 struct CGameCtnReplayMapInput {
 public:
+    // Real maps hold blocks with a direction byte above 3 (TMUnlimiter's
+    // placeholder has 255): they become north, the direction the block
+    // rotations already take for them, so that no array is indexed by one.
     static bool Create(
             GmNat3 size,
             CGameCtnReplayMapIdentifier defaultCollection,
@@ -106,6 +110,10 @@ bool ReplayMapAuthoredCoordinatesFit(
         const CGameCtnReplayMapInput &mapInput,
         const GmNat3 &mapSize);
 
+// Whether the world build can lay out its per-column grids: the sizes come
+// from the file, and need no block to back them. TMUnlimiter maps reach 400
+// cells a side.
+bool ReplayMapSizeIsSupported(const GmNat3 &mapSize);
 bool ReplayDecorationSizeMatchesMap(
         const CGameCtnReplayMapInput &mapInput,
         const GmNat3 &decorationSize);

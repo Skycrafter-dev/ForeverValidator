@@ -86,7 +86,7 @@ Result<InstalledPackRoot> ResolveInstalledPackRoot(
                     "installed pack directory could not be resolved safely"));
         }
         return Result<InstalledPackRoot>::Success(
-                InstalledPackRoot{canonicalRoot.string()});
+                InstalledPackRoot{canonicalRoot});
     } catch (const std::bad_alloc &) {
         return Result<InstalledPackRoot>::Failure(AssetReadError(
                 ValidationErrorCode::AllocationFailed,
@@ -114,7 +114,7 @@ Result<AssetBytes> ReadInstalledPackAsset(
                     "asset identifier is not a portable relative identifier"));
         }
 
-        const std::filesystem::path canonicalRoot(root.canonicalPath);
+        const std::filesystem::path &canonicalRoot = root.canonicalPath;
         const std::filesystem::path relative =
                 std::filesystem::u8path(request.logicalIdentifier);
         if (relative.empty() || relative.is_absolute() ||

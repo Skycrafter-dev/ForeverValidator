@@ -38,6 +38,9 @@ struct CPlugFileFidContainer_SFileDesc {
     std::uint64_t flags = 0u;
 
     int IsCompressed() const;
+    // False when no zlib stream of compressedSize bytes can hold the declared
+    // uncompressedSize, which is allocated before inflating.
+    int HasPlausibleSize() const;
     int IsPublicFile() const;
     int ForceNoCrypt() const;
     int IsEncryptedPayload() const;

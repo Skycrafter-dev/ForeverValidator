@@ -324,6 +324,12 @@ int GbxBodyOffsetReader::TryParseWithReferences(
         if (byteCount - offset < 4u) {
             return 0;
         }
+        std::vector<bool> declaredNodes;
+        try {
+            declaredNodes.resize(static_cast<std::size_t>(numNodes) + 1u);
+        } catch (const std::bad_alloc &) {
+            return 0;
+        }
         references.ancestorLevel = ReadU32LE(bytes + offset);
         offset += 4u;
         GbxBodyOffsetReader reader;
@@ -357,10 +363,10 @@ int GbxBodyOffsetReader::TryParseWithReferences(
             const u32 nodeIndex = ReadU32LE(bytes + offset);
             offset += 4u;
             if (nodeIndex == 0u || nodeIndex == 0xffffffffu ||
-                nodeIndex > numNodes ||
-                references.IsExternalNode(nodeIndex)) {
+                nodeIndex > numNodes || declaredNodes[nodeIndex]) {
                 return 0;
             }
+            declaredNodes[nodeIndex] = true;
             try {
                 references.externalNodeIndices.push_back(nodeIndex);
             } catch (const std::bad_alloc &) {

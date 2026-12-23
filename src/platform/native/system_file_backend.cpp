@@ -322,7 +322,6 @@ bool CreateTemporaryFile(
         NativeFile &file,
         std::filesystem::path &temporaryPath) {
     const std::filesystem::path directory = target.parent_path();
-    const std::string baseName = target.filename().string();
     const std::string processId = std::to_string(
             static_cast<unsigned long>(
 #ifdef _WIN32
@@ -333,9 +332,10 @@ bool CreateTemporaryFile(
                     ));
     for (unsigned int attempt = 0u; attempt < 4096u; ++attempt) {
         const unsigned long long id = NextTemporaryFileId.fetch_add(1u);
-        const std::filesystem::path candidate = directory /
-                (baseName + ".Fbx." + processId + "." +
-                 std::to_string(id) + ".tmp");
+        // (added to the path itself: on Windows its text may not fit the
+        // system code page)
+        std::filesystem::path candidate = directory / target.filename();
+        candidate += ".Fbx." + processId + "." + std::to_string(id) + ".tmp";
         const NativeOpenResult result = file.CreateExclusive(candidate);
         if (result == NativeOpenResult::Opened) {
             temporaryPath = candidate;

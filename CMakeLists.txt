@@ -590,6 +590,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-pack-sharing-tests)
     add_test(NAME forevervalidator-pack-sharing COMMAND forevervalidator-pack-sharing-tests)
 
+    add_executable(forevervalidator-pack-folder-name-tests tests/installed_pack_folder_name_tests.cpp)
+    target_include_directories(forevervalidator-pack-folder-name-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-pack-folder-name-tests PRIVATE forevervalidator_native)
+    forevervalidator_configure_target(forevervalidator-pack-folder-name-tests)
+    add_test(NAME forevervalidator-pack-folder-name COMMAND forevervalidator-pack-folder-name-tests)
+
     add_executable(forevervalidator-pack-provider-isolation-tests tests/installed_pack_provider_isolation_tests.cpp)
     target_link_libraries(forevervalidator-pack-provider-isolation-tests PRIVATE forevervalidator_native)
     forevervalidator_configure_target(forevervalidator-pack-provider-isolation-tests)
@@ -644,6 +650,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-state-layout
              COMMAND forevervalidator-cuda-state-layout-tests)
 
+    add_executable(forevervalidator-cuda-scene-pair-corpora-tests
+        tests/cuda_scene_pair_corpora_tests.cpp)
+    target_include_directories(
+        forevervalidator-cuda-scene-pair-corpora-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-cuda-scene-pair-corpora-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-cuda-scene-pair-corpora-tests)
+    add_test(NAME forevervalidator-cuda-scene-pair-corpora
+             COMMAND forevervalidator-cuda-scene-pair-corpora-tests)
+
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
@@ -669,6 +688,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-replay-stunt-judge-tests)
     add_test(NAME forevervalidator-replay-stunt-judge
         COMMAND forevervalidator-replay-stunt-judge-tests)
+
+    add_executable(forevervalidator-backend-failure-tests
+        tests/backend_failure_tests.cpp)
+    target_include_directories(forevervalidator-backend-failure-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-backend-failure-tests PRIVATE
+        Threads::Threads)
+    forevervalidator_configure_target(forevervalidator-backend-failure-tests)
+    add_test(NAME forevervalidator-backend-failure
+        COMMAND forevervalidator-backend-failure-tests)
 
     add_executable(forevervalidator-native-search-path-tests
         tests/native_search_path_tests.cpp)
@@ -1092,6 +1121,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-replay-decoration-size
         COMMAND forevervalidator-replay-decoration-size-tests)
 
+    add_executable(forevervalidator-damaged-file-tests
+        tests/damaged_file_tests.cpp)
+    target_include_directories(forevervalidator-damaged-file-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-damaged-file-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-damaged-file-tests)
+    add_test(NAME forevervalidator-damaged-files
+        COMMAND forevervalidator-damaged-file-tests)
+
     add_executable(forevervalidator-replay-scene-unresolved-blocks-tests
         tests/replay_scene_unresolved_blocks_tests.cpp)
     target_include_directories(forevervalidator-replay-scene-unresolved-blocks-tests PRIVATE
@@ -1102,4 +1141,16 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator-replay-scene-unresolved-blocks-tests)
     add_test(NAME forevervalidator-replay-scene-unresolved-blocks
         COMMAND forevervalidator-replay-scene-unresolved-blocks-tests)
+
+    add_executable(forevervalidator-pack-path-locale-tests
+        tests/pack_path_locale_tests.cpp)
+    target_include_directories(forevervalidator-pack-path-locale-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-pack-path-locale-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-pack-path-locale-tests)
+    add_test(NAME forevervalidator-pack-path-locale
+        COMMAND forevervalidator-pack-path-locale-tests)
+    set_tests_properties(forevervalidator-pack-path-locale PROPERTIES
+        SKIP_RETURN_CODE 77)
 endif()

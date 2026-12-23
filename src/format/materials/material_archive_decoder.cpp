@@ -19,6 +19,7 @@ constexpr u32 CPlugMaterialCustomChunkFloats = 0x0903a00fu;
 constexpr u32 CPlugMaterialCustomChunkLegacySkip = 0x0903a011u;
 constexpr u32 MaxMaterialArchiveArrayCount = 0x100000u;
 constexpr u32 MaxMaterialArchiveStringBytes = 0x10000u;
+constexpr u32 MaxMaterialArchiveNodeDepth = 64u;
 
 u32 ReadU32(const unsigned char *bytes) {
     return static_cast<u32>(bytes[0]) |
@@ -59,6 +60,13 @@ public:
             internalNodesSeen_.resize(
                     static_cast<std::size_t>(references.nodeCount) + 1u,
                     0u);
+            externalNodes_.resize(internalNodesSeen_.size());
+            for (const GbxBodyExternalReference &reference :
+                 references.externalReferences) {
+                if (reference.nodeIndex < externalNodes_.size()) {
+                    externalNodes_[reference.nodeIndex] = true;
+                }
+            }
             ready_ = true;
         } catch (const std::bad_alloc &) {
             ready_ = false;
@@ -124,15 +132,20 @@ public:
     }
 
 private:
-    const GbxBodyExternalReference *ExternalReference(u32 nodeIndex) const;
+    bool IsExternalNode(u32 nodeIndex) const {
+        return nodeIndex < externalNodes_.size() && externalNodes_[nodeIndex];
+    }
     bool SkipFormatArray();
     bool SkipNodeReferenceArray();
+    bool SkipNodeArchive(u32 classId);
 
     const unsigned char *bytes_ = nullptr;
     u32 byteCount_ = 0u;
     u32 offset_ = 0u;
     const GbxBodyReferenceTable &references_;
     std::vector<unsigned char> internalNodesSeen_;
+    std::vector<bool> externalNodes_;
+    u32 nodeDepth_ = 0u;
     bool ready_ = false;
 };
 
@@ -177,17 +190,6 @@ bool MaterialArchiveIdState::SkipText(MaterialArchiveCursor &cursor) {
     return true;
 }
 
-const GbxBodyExternalReference *MaterialArchiveCursor::ExternalReference(
-        u32 nodeIndex) const {
-    for (const GbxBodyExternalReference &reference :
-         references_.externalReferences) {
-        if (reference.nodeIndex == nodeIndex) {
-            return &reference;
-        }
-    }
-    return nullptr;
-}
-
 bool MaterialArchiveCursor::SkipNodeReference(
         bool *isNullReference) {
     u32 nodeIndex = 0u;
@@ -204,7 +206,7 @@ bool MaterialArchiveCursor::SkipNodeReference(
     if (nodeIndex == 0u || nodeIndex > references_.nodeCount) {
         return false;
     }
-    if (ExternalReference(nodeIndex) != nullptr) {
+    if (IsExternalNode(nodeIndex)) {
         return true;
     }
     if (nodeIndex >= internalNodesSeen_.size()) {
@@ -214,10 +216,17 @@ bool MaterialArchiveCursor::SkipNodeReference(
         return true;
     }
     u32 classId = 0u;
-    if (!ReadWord(classId)) {
+    if (nodeDepth_ >= MaxMaterialArchiveNodeDepth || !ReadWord(classId)) {
         return false;
     }
     internalNodesSeen_[nodeIndex] = 1u;
+    ++nodeDepth_;
+    const bool skipped = SkipNodeArchive(classId);
+    --nodeDepth_;
+    return skipped;
+}
+
+bool MaterialArchiveCursor::SkipNodeArchive(u32 classId) {
     switch (classId) {
     case TMNF_CLASS_CPlugMaterialCustom:
         return SkipCPlugMaterialCustomArchive();
@@ -245,7 +254,7 @@ bool MaterialArchiveCursor::SkipFidReference() {
     return nodeIndex != 0u &&
            nodeIndex != ArchiveNodeReference::DeferredIndex &&
            nodeIndex <= references_.nodeCount &&
-           ExternalReference(nodeIndex) != nullptr;
+           IsExternalNode(nodeIndex);
 }
 
 bool MaterialArchiveCursor::SkipFormatArray() {

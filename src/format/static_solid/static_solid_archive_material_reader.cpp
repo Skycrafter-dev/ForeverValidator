@@ -194,8 +194,13 @@ int CPlugMaterialSurfaceFlagsArchivePayload::Read(
     if (byteStream == nullptr || !byteStream->ReadU32(&archiveFlags)) {
         return 0;
     }
-    surface_ = MaterialSurfaceDefinitionFormatAccess::FromArchiveFlags(
-            NormalizeMaterialSurfaceFlags(archiveFlags, chunkId_));
+    const std::optional<MaterialSurfaceDefinition> surface =
+            MaterialSurfaceDefinitionFormatAccess::FromArchiveFlags(
+                    NormalizeMaterialSurfaceFlags(archiveFlags, chunkId_));
+    if (!surface.has_value()) {
+        return 0;
+    }
+    surface_ = *surface;
     return 1;
 }
 

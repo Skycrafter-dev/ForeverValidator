@@ -122,6 +122,7 @@ int StaticSolidTreeAssembler::BuildTrees(
         }
     }
 
+    bool validTrees = true;
     treeGraph.ForEachChildLink([&](
             const CGameCtnReplayStaticSolidArchiveTreeChildLink &link) {
         const u32 parentTree = TreeIndexForNode(link.ParentTree());
@@ -129,11 +130,13 @@ int StaticSolidTreeAssembler::BuildTrees(
         if (parentTree == UINT32_MAX || childTree == UINT32_MAX) {
             return 1;
         }
-        if (!trees.ConnectChild(parentTree, childTree)) {
-            return 1;
-        }
-        return 1;
+        validTrees = trees.ConnectChild(parentTree, childTree) !=
+                StaticSolidTreeConnection::Invalid;
+        return validTrees ? 1 : 0;
     });
+    if (!validTrees) {
+        return 0;
+    }
 
     treeGraph.ForEachTreeState([&](
             const CGameCtnReplayStaticSolidArchiveTreeStateDefinition &state) {
@@ -219,17 +222,21 @@ void StaticSolidTreeAssembler::AttachSurface(
     }
 }
 
-void StaticSolidTreeAssembler::LinkTreeToSurface(
+bool StaticSolidTreeAssembler::LinkTreeToSurface(
         CGameCtnReplayStaticSolidArchiveNodeIdentity tree,
         CGameCtnReplayStaticSolidArchiveNodeIdentity surface,
         StaticSolidSurfaceAssembler &surfaces) {
     CPlugTree *treeObject = TreeForNode(tree);
     CPlugSurface *surfaceObject = surfaces.SurfaceForNode(surface);
     if (treeObject == nullptr || surfaceObject == nullptr) {
-        return;
+        return true;
+    }
+    if (!surfaceObject->HasMaterialsForGeometry()) {
+        return false;
     }
 
     AttachSurface(treeObject, surfaceObject);
+    return true;
 }
 
 void StaticSolidTreeAssembler::ApplyTreeSourceLink(
@@ -274,14 +281,16 @@ void StaticSolidTreeAssembler::ApplySolidTreeLink(
     tree->UpdateBoundingBox(0u);
 }
 
-void StaticSolidTreeAssembler::ApplyTreeSurfaceLinks(
+bool StaticSolidTreeAssembler::ApplyTreeSurfaceLinks(
         const CGameCtnReplayStaticSolidArchiveTreeGraph &treeGraph,
         StaticSolidSurfaceAssembler &surfaces) {
+    bool linked = true;
     treeGraph.ForEachTreeSurfaceLink([&](
             const CGameCtnReplayStaticSolidArchiveTreeSurfaceLink &link) {
-        LinkTreeToSurface(link.Tree(), link.Surface(), surfaces);
-        return 1;
+        linked = LinkTreeToSurface(link.Tree(), link.Surface(), surfaces);
+        return linked ? 1 : 0;
     });
+    return linked;
 }
 
 void StaticSolidTreeAssembler::ApplyTreeSourceLinks(

@@ -1,9 +1,10 @@
 #include "format/pack/installed/scene_descriptor_folder_paths.h"
-#include <ctype.h>
 #include <openssl/evp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <new>
+
+#include "engine/core/ascii_case.h"
 
 static size_t scene_descriptor_cstr_length(const char *text) {
     size_t length = 0u;
@@ -210,7 +211,7 @@ int SceneDescriptorFolderPaths::HashFileNameDescriptorPathWithBase(
         return 0;
     }
     for (size_t i = 0u; i < relativeLen; i++) {
-        lower[i] = (char)tolower((unsigned char)relative[i]);
+        lower[i] = AsciiToLower(relative[i]);
     }
     lower[relativeLen] = '\0';
 

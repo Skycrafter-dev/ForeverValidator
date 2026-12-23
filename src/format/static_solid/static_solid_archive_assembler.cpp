@@ -27,7 +27,10 @@ bool StaticSolidArchiveAssembler::Assemble(
         Clear();
         return false;
     }
-    trees_.ApplyTreeSurfaceLinks(trees, surfaces_);
+    if (!trees_.ApplyTreeSurfaceLinks(trees, surfaces_)) {
+        Clear();
+        return false;
+    }
     trees_.ApplyTreeSourceLinks(nodes, trees, surfaces_);
     if (!decorators_.MaterializeDecoratorTrees(
                 archive.DecoratorTrees(), payloads, trees_, surfaces_)) {

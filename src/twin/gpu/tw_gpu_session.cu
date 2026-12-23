@@ -43,6 +43,7 @@
 #include "tw_gpu_tick.cuh"
 #include "tw_gpu_lockstep.cuh"
 #include "tw_gpu_arch.cuh"
+#include "tw_gpu_capacity.h"
 #undef RunTick
 #undef RunSubstepK
 #undef RunSubstep
@@ -1121,12 +1122,11 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
         // the lanes only grow (as ReserveJobs): a smaller batch (the session's baseline, one slot) does not shrink them, so the
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
-        if (LaneSchedule() && jobs > js.prepared) {
-            if (!js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) ||
-                !js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error))
-                return false;
-            js.prepared = jobs;
-        }
+        if (LaneSchedule() && jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
+                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
+                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+            }))
+            return false;
         if (!js.hJobs.Fit(sizeof(SearchJob) * jobs, error) || !js.hControls.Fit(sizeof(std::uint32_t) * controls, error) ||
             !js.hResults.Fit(sizeof(SearchResult) * jobs, error) || !js.dJobs.Fit(sizeof(SearchJob) * jobs, error) ||
             !js.dControls.Fit(sizeof(std::uint32_t) * controls, error) || !js.dResults.Fit(sizeof(SearchResult) * jobs, error))
@@ -1359,12 +1359,11 @@ bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {
     jobs = std::max<std::size_t>(jobs, 1u);
     for (int set = 0; set < dev_->used; ++set) {
         JobSet &js = dev_->sets[set];
-        if (jobs > js.prepared) {
-            if (!js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) ||
-                !js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error))
-                return false;
-            js.prepared = jobs;
-        }
+        if (jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
+                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
+                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+            }))
+            return false;
         if (!js.dResults.Fit(sizeof(SearchResult) * jobs, error) || !FitTail(js, js.prepared, error)) return false;
     }
     return true;

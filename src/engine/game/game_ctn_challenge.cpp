@@ -1259,7 +1259,9 @@ CGameCtnZone *CGameCtnChallenge::ZoneForId(const CMwId &id) const {
 }
 
 CGameCtnZone *CGameCtnChallenge::RealZoneForBlock(CGameCtnBlock *block) const {
-    return collection->GetZoneFromLandBlockInfo(block->BlockInfoRef());
+    return block != nullptr
+            ? collection->GetZoneFromLandBlockInfo(block->BlockInfoRef())
+            : nullptr;
 }
 
 int CGameCtnChallenge::IsFrontierZoneAt(GmNat3 coord) {
@@ -1524,8 +1526,20 @@ int CGameCtnChallenge::ContainsCoord(GmNat3 coord) const {
            coord.z < mapDepth;
 }
 
+bool CGameCtnChallenge::ContainsColumn(const GmNat3 &coord) const {
+    return coord.x < mapWidth && coord.z < mapDepth;
+}
+
 uint32_t CGameCtnChallenge::GridIndex(uint32_t x, uint32_t z) const {
     return z + x * mapDepth;
+}
+
+ChallengeZoneCell *CGameCtnChallenge::ZoneCellAt(const GmNat3 &coord) {
+    if (!ContainsColumn(coord)) {
+        return nullptr;
+    }
+    const size_t index = GridIndex(coord.x, coord.z);
+    return index < zoneCells.size() ? &zoneCells[index] : nullptr;
 }
 
 uint32_t CGameCtnChallenge::ColumnModifierFirstScanY(
@@ -1676,14 +1690,17 @@ CGameCtnBlock *CGameCtnChallenge::GetBlockFromPlayField(GmNat3 coord) {
 
 
 const CMwId &CGameCtnChallenge::GetZoneId(GmNat3 coord) {
-    return zoneCells[GridIndex(coord.x, coord.z)].zoneId;
+    static const CMwId outside;
+    const ChallengeZoneCell *cell = ZoneCellAt(coord);
+    return cell != nullptr ? cell->zoneId : outside;
 }
 
 
 
 
 unsigned char CGameCtnChallenge::GetZoneHeight(GmNat3 coord) {
-    return zoneCells[GridIndex(coord.x, coord.z)].height;
+    const ChallengeZoneCell *cell = ZoneCellAt(coord);
+    return cell != nullptr ? cell->height : 0u;
 }
 
 
@@ -1691,8 +1708,9 @@ unsigned char CGameCtnChallenge::GetZoneHeight(GmNat3 coord) {
 void CGameCtnChallenge::SetZoneHeight(
         GmNat3 coord,
         unsigned long height) {
-    zoneCells[GridIndex(coord.x, coord.z)].height =
-            static_cast<uint8_t>(height);
+    if (ChallengeZoneCell *cell = ZoneCellAt(coord)) {
+        cell->height = static_cast<uint8_t>(height);
+    }
 }
 
 
@@ -1705,9 +1723,8 @@ CGameCtnZone *CGameCtnChallenge::GetZone(GmNat3 coord) {
 
 
 SZoneGenealogy *CGameCtnChallenge::GetZoneGenealogy(GmNat3 coord) {
-    std::optional<SZoneGenealogy> &genealogy =
-            zoneCells[GridIndex(coord.x, coord.z)].genealogy;
-    return genealogy ? &*genealogy : nullptr;
+    ChallengeZoneCell *cell = ZoneCellAt(coord);
+    return cell != nullptr && cell->genealogy ? &*cell->genealogy : nullptr;
 }
 
 
@@ -1721,7 +1738,9 @@ CGameCtnZone *CGameCtnChallenge::GetRealZone(GmNat3 coord) {
 
 
 const CMwId &CGameCtnChallenge::GetRealZoneId(GmNat3 coord) {
-    return GetRealZone(coord)->zoneId;
+    static const CMwId outside;
+    const CGameCtnZone *zone = GetRealZone(coord);
+    return zone != nullptr ? zone->zoneId : outside;
 }
 
 
@@ -1743,7 +1762,9 @@ CGameCtnFieldUnit *CGameCtnChallenge::CreateFieldUnit(
 void CGameCtnChallenge::SetZoneId(
         GmNat3 coord,
         const CMwId &id) {
-    zoneCells[GridIndex(coord.x, coord.z)].zoneId = id;
+    if (ChallengeZoneCell *cell = ZoneCellAt(coord)) {
+        cell->zoneId = id;
+    }
 }
 
 

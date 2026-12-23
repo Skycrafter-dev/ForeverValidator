@@ -1,8 +1,9 @@
 #include "engine/core/fast_string.h"
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #include <utility>
+
+#include "engine/core/ascii_case.h"
 
 namespace {
 
@@ -118,10 +119,10 @@ int CompareWidePrefixNoCase(
 int CompareAsciiNoCase(std::string_view left, std::string_view right) {
     const std::size_t commonLength = std::min(left.size(), right.size());
     for (std::size_t index = 0u; index < commonLength; ++index) {
-        const unsigned char leftChar = static_cast<unsigned char>(left[index]);
-        const unsigned char rightChar = static_cast<unsigned char>(right[index]);
-        const int foldedLeft = std::tolower(leftChar);
-        const int foldedRight = std::tolower(rightChar);
+        const unsigned char foldedLeft =
+                static_cast<unsigned char>(AsciiToLower(left[index]));
+        const unsigned char foldedRight =
+                static_cast<unsigned char>(AsciiToLower(right[index]));
         if (foldedLeft != foldedRight) {
             return foldedLeft < foldedRight ? -1 : 1;
         }

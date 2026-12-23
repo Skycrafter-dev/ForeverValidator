@@ -684,10 +684,11 @@ void CSceneVehicleCar::CreateFakeContacts() {
         worldSamplePoint.x, material->fakeContactPeriodX, image->Width());
     u32 pixelY = FakeContactTextureIndex(
         worldSamplePoint.z, material->fakeContactPeriodZ, image->Height());
-    const uint8_t pixel = *image->GetPixel(pixelX, pixelY);
-    if (pixel == 0) {
+    const uint8_t *texel = image->GetPixel(pixelX, pixelY);
+    if (texel == nullptr || *texel == 0) {
       continue;
     }
+    const uint8_t pixel = *texel;
 
     float fakeSpeed = FakeContactSpeedFromPixel(
         pixel, linearSpeed.z, material->fakeContactSpeedScale);

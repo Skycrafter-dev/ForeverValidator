@@ -1,5 +1,6 @@
 #include "format/static_solid/static_solid_tree_storage.h"
 #include "format/static_solid/static_solid_archive_graph.h"
+#include <algorithm>
 #include <new>
 CPlugTree *StaticSolidTreeStorage::
         TreeRecord::Tree() {
@@ -99,28 +100,45 @@ int StaticSolidTreeStorage::AllocateChildren(
             : 0;
 }
 
-int StaticSolidTreeStorage::ConnectChild(
+StaticSolidTreeConnection StaticSolidTreeStorage::ConnectChild(
         u32 parentTreeIndex,
         u32 childTreeIndex) {
+    constexpr u32 MaximumTreeDepth = 128u;
     if (parentTreeIndex >= childSlots.size() ||
         childTreeIndex >= trees.size() ||
         !childSlots[parentTreeIndex].CanConnectChild()) {
-        return 0;
+        return StaticSolidTreeConnection::Ignored;
     }
     CPlugTree *parent = TreeAt(parentTreeIndex);
     CPlugTree *child = TreeAt(childTreeIndex);
     if (parent == nullptr || child == nullptr ||
         child->ParentTree() != nullptr) {
-        return 0;
+        return StaticSolidTreeConnection::Ignored;
     }
-    std::unique_ptr<CPlugTree> childOwner =
-            trees[childTreeIndex].TakeOwnership();
+    TreeRecord &childRecord = trees[childTreeIndex];
+    u32 levels = childRecord.height + 1u;
+    for (const TreeRecord *ancestor = &trees[parentTreeIndex];
+         ancestor != nullptr;
+         ancestor = ancestor->parent) {
+        if (ancestor == &childRecord || levels >= MaximumTreeDepth) {
+            return StaticSolidTreeConnection::Invalid;
+        }
+        ++levels;
+    }
+    std::unique_ptr<CPlugTree> childOwner = childRecord.TakeOwnership();
     if (childOwner == nullptr) {
-        return 0;
+        return StaticSolidTreeConnection::Ignored;
     }
     parent->AddChild(childOwner.release());
+    childRecord.parent = &trees[parentTreeIndex];
+    u32 height = childRecord.height;
+    for (TreeRecord *ancestor = childRecord.parent; ancestor != nullptr;
+         ancestor = ancestor->parent) {
+        height = std::max(height + 1u, ancestor->height);
+        ancestor->height = height;
+    }
     childSlots[parentTreeIndex].RecordChild();
-    return 1;
+    return StaticSolidTreeConnection::Connected;
 }
 
 CPlugTree *StaticSolidTreeStorage::TreeAt(

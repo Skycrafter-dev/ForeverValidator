@@ -218,16 +218,14 @@ struct StageTimes {  // time-stamp counter ticks
 class WorkerPool {
 public:
     explicit WorkerPool(std::uint32_t threads) {
-        for (std::uint32_t t = 1u; t < threads; ++t) threads_.emplace_back([this, t] { Loop(t); });
-    }
-    ~WorkerPool() {
-        {
-            std::lock_guard<std::mutex> lock(m_);
-            stop_ = true;
+        try {
+            for (std::uint32_t t = 1u; t < threads; ++t) threads_.emplace_back([this, t] { Loop(t); });
+        } catch (...) {   // a thread the system did not start: the others end before the vector goes
+            Stop();
+            throw;
         }
-        wake_.notify_all();
-        for (auto &thread : threads_) thread.join();
     }
+    ~WorkerPool() { Stop(); }
     WorkerPool(const WorkerPool &) = delete;
     WorkerPool &operator=(const WorkerPool &) = delete;
 
@@ -263,6 +261,14 @@ public:
     }
 
 private:
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (auto &thread : threads_) thread.join();
+    }
     void Loop(std::uint32_t t) {
         std::uint64_t seen = 0u;
         for (;;) {
@@ -731,22 +737,26 @@ public:
         if (fullState_ && source_.options.debugDelegateToOptimizedCpu) {
             return fail("the FV delegate judges velocity, point, pose, volume, stunt and finish targets only");
         }
-        // programs that read the candidate's iteration judge every candidate's shared prefix again
-        const auto readsIteration = [](const CudaSearchConditionInstruction *instructions, std::size_t count) {
-            for (std::size_t i = 0; i < count; ++i) {
-                if ((instructions[i].opcode == CudaSearchConditionOpcode::Scalar ||
-                     instructions[i].opcode == CudaSearchConditionOpcode::Vector) &&
-                    instructions[i].value == CudaSearchConditionValue::Iterations) {
-                    return true;
+        const auto programsRead = [&](CudaSearchConditionValue value) {
+            const auto reads = [value](const CudaSearchConditionInstruction *instructions, std::size_t count) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    if ((instructions[i].opcode == CudaSearchConditionOpcode::Scalar ||
+                         instructions[i].opcode == CudaSearchConditionOpcode::Vector) &&
+                        instructions[i].value == value) {
+                        return true;
+                    }
                 }
-            }
-            return false;
+                return false;
+            };
+            return (config_.condition &&
+                    reads(config_.condition->instructions.data(), config_.condition->instructions.size())) ||
+                   (kind == CudaSearchEvaluatorKind::Scripted &&
+                    reads(config_.evaluator.scriptedInstructions, CudaSearchMaximumScriptedInstructions));
         };
-        perCandidatePrefix_ =
-                (config_.condition &&
-                 readsIteration(config_.condition->instructions.data(), config_.condition->instructions.size())) ||
-                (kind == CudaSearchEvaluatorKind::Scripted &&
-                 readsIteration(config_.evaluator.scriptedInstructions, CudaSearchMaximumScriptedInstructions));
+        // programs that read the candidate's iteration judge every candidate's shared prefix again
+        perCandidatePrefix_ = programsRead(CudaSearchConditionValue::Iterations);
+        readsRunTimes_ = programsRead(CudaSearchConditionValue::LastImprovementTime) ||
+                programsRead(CudaSearchConditionValue::LastRestartTime);
         if (kind == CudaSearchEvaluatorKind::Distance && !config_.aroundWallsTables.empty()) {
             // around walls on the host copy of the tables (EvaluateTick fills their corners)
             aroundWalls_ = config_.aroundWallsTables.data();
@@ -1008,11 +1018,7 @@ public:
                     KeepNextBatch(configuration);
                 }
                 DropAhead();
-                for (std::size_t k = 0; ahead_.valid && k < ahead_.jobs.size(); ++k) {
-                    tw::gpu::SearchStats st;
-                    gpu_->Collect(ahead_.sets[k], &st, &error);
-                }
-                ahead_ = GpuBatch{};
+                DropHostAhead();
             }
 #else
             constexpr bool overlap = false;
@@ -1164,6 +1170,7 @@ public:
                 return false;
 #if FOREVERVALIDATOR_TWIN_GPU
             if (gpu_) {
+                DropHostAhead();   // it reads the device's constants, and its attempts are the old reference's
                 std::string error;
                 if (!gpu_->UpdateConditionConstants(staged.data(), staged.size() * sizeof(staged[0]), &error)) {
                     conditionHealthy_ = false;
@@ -1181,6 +1188,13 @@ public:
         if (!config_.condition || !std::isfinite(lastImprovementTimeSeconds) || !std::isfinite(lastRestartTimeSeconds)) {
             return false;
         }
+#if FOREVERVALIDATOR_TWIN_GPU
+        if (gpu_ && readsRunTimes_ &&
+            (config_.condition->lastImprovementTimeSeconds != lastImprovementTimeSeconds ||
+             config_.condition->lastRestartTimeSeconds != lastRestartTimeSeconds)) {
+            DropHostAhead();   // judged with the old times
+        }
+#endif
         config_.condition->lastImprovementTimeSeconds = lastImprovementTimeSeconds;
         config_.condition->lastRestartTimeSeconds = lastRestartTimeSeconds;
         return true;
@@ -1349,7 +1363,7 @@ private:
             const CudaSearchEvaluatorKind kind = c.evaluator.kind;
             const bool finishTime = kind == CudaSearchEvaluatorKind::FinishTime;
             const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
-            const std::uint64_t iteration = baseline_ ? 0u : id_ + 1u;
+            const std::uint64_t iteration = twin_search::ProgramIteration(id_, baseline_);
             const std::int64_t stuntPoints = view.stuntsScore
                     ? static_cast<std::int64_t>(*view.stuntsScore) : -1;
             const auto setPrevious = [&] {
@@ -1670,8 +1684,9 @@ private:
     SlotStatus Simulate(Worker &w, std::uint64_t candidateId, std::uint32_t slot, bool baseline,
                         std::uint32_t eventCount, const DeviceSample &incumbent,
                         const std::function<bool()> &cancel, DeviceSample *out,
-                        VerifierCapture *capture = nullptr) {
-        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, nullptr, &w.pathScratch);
+                        VerifierCapture *capture = nullptr,
+                        std::vector<CudaSearchScoringReading> *scoringReadings = nullptr) {
+        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings, &w.pathScratch);
         std::string diagnostic;
         const std::uint64_t t0 = Tsc();
         if (!w.physics->Begin(&diagnostic)) return SlotStatus::Unsupported;
@@ -2558,6 +2573,9 @@ private:
         if (const char *group = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GROUP"); group != nullptr && *group != '\0') {
             gpuGroup_ = std::max(1u, std::min(16u, static_cast<std::uint32_t>(std::strtoul(group, nullptr, 10))));
         }
+        if (const char *rerun = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_RERUN"); rerun != nullptr && std::strcmp(rerun, "1") == 0) {
+            gpuRerunAll_ = true;
+        }
         if (const char *chunk = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK"); chunk != nullptr && *chunk != '\0') {
             gpuChunk_ = static_cast<std::uint32_t>(std::strtoul(chunk, nullptr, 10));
         }
@@ -2687,9 +2705,7 @@ private:
                     j.controls = offset[i];
                     j.ticks = static_cast<std::uint32_t>(sw.controls.size()) - sw.first;
                     j.firstTick = sw.first;
-                    const std::uint64_t id = b.first + jobs[i];
-                    j.iteration = config_.orderedAdmission && !baseline
-                            ? id + (id != std::numeric_limits<std::uint64_t>::max()) : 0u;
+                    j.iteration = twin_search::ProgramIteration(b.first + jobs[i], baseline);
                     sw.judge->Export(&j.judge);
                     if (objectives != nullptr) sw.judge->ExportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
                     std::memcpy(dc + offset[i], sw.controls.data() + sw.first, sizeof(std::uint32_t) * j.ticks);
@@ -2745,7 +2761,7 @@ private:
                     const tw::gpu::SearchResult &r = results[i];
                     SlotWork &sw = b.work[jobs[i]];
                     SlotResult &out = slots[jobs[i]];
-                    if (r.lost != 0u || r.poseOverflow != 0u) {   // not the CPU's run: again on the CPU
+                    if (r.lost != 0u || r.poseOverflow != 0u || gpuRerunAll_) {   // not the CPU's run: again on the CPU
                         reruns[th].push_back(jobs[i]);
                         continue;
                     }
@@ -2793,7 +2809,8 @@ private:
     // incumbent, i.e. not finish time): the next batch (the next ids, the same size) is prepared and submitted before
     // this one's results are taken, so the device never waits for the caller; the next RunBatch takes it if it asks
     // for exactly that batch with the same mutation program (else it is dropped). Its results are those of running
-    // it then: nothing it computes depends on what this batch changes.
+    // it then: what this batch's outcome changes for it (the conditions' constants and times, a promoted baseline)
+    // drops it first (DropHostAhead).
     void RunGpuBatch(std::uint64_t first, std::uint32_t count, bool baseline, const DeviceSample &incumbent,
                      const std::function<bool()> &cancel, std::vector<SlotResult> &slots) {
         RunGpuBatchOnce(first, count, baseline, incumbent, cancel, slots);
@@ -2881,13 +2898,10 @@ private:
                 b = std::move(ahead_);
                 slots.swap(b.slots);
                 tookAhead = true;
+                ahead_ = GpuBatch{};
             } else {
-                for (std::size_t k = 0; k < ahead_.jobs.size(); ++k) {   // drop it
-                    tw::gpu::SearchStats st;
-                    gpu_->Collect(ahead_.sets[k], &st, &error);
-                }
+                DropHostAhead();
             }
-            ahead_ = GpuBatch{};
         }
         if (!tookAhead) {
             if (!gpu_->Reserve(std::min(chunk, count), static_cast<std::size_t>(std::min(chunk, count)) * timelineTickCount_, &error)) {
@@ -2930,7 +2944,19 @@ private:
         std::vector<std::uint32_t> rerun;
         for (const auto &r : reruns) rerun.insert(rerun.end(), r.begin(), r.end());
         Worker &w0 = *workers_[0];
-        if (!rerun.empty()) {
+        if (!rerun.empty() && stuntsBranch_) {
+            // whole attempts on the session's threads: RunJobs' ticks carry no stunt points
+            std::atomic<std::size_t> next{0u};
+            if (!pool_->Run([&](std::uint32_t t) {
+                    for (std::size_t i = next++; i < rerun.size(); i = next++) {
+                        SlotResult &r = slots[rerun[i]];
+                        r = SlotResult{};
+                        RunSlot(*workers_[t], first, rerun[i], baseline, incumbent, cancel, &r);
+                    }
+                })) {
+                throw std::bad_alloc();
+            }
+        } else if (!rerun.empty()) {
             JobDeal deal(rerun, 1u);
             RunJobs(w0, 0u, 0u, slots, b.work, deal, 1, cancel);
         }
@@ -3282,6 +3308,17 @@ private:
         snapEvents_.swap(c.snapEvents);
         gpuGen_.swap(c.generation);
         for (auto &worker : workers_) worker->generator.Fit();
+    }
+
+    // The host path's batch run ahead (RunGpuBatchOnce), waited for and forgotten: before anything it was judged with, or
+    // the job set it runs on, changes.
+    void DropHostAhead() {
+        std::string error;
+        for (std::size_t k = 0; ahead_.valid && k < ahead_.jobs.size(); ++k) {
+            tw::gpu::SearchStats st;
+            gpu_->Collect(ahead_.sets[k], &st, &error);
+        }
+        ahead_ = GpuBatch{};
     }
 
     void DropAhead() {
@@ -3837,6 +3874,7 @@ private:
                         job.firstTick = from;
                         job.ticks = ticks;
                         std::string error;
+                        DropHostAhead();   // the probe takes one of the job sets
                         if (!gpu_->CaptureScoringReadings(GpuJudgeConfig(incumbent), job,
                                                           controls.data(), controls.size(),
                                                           fields, &captured, &error))
@@ -3856,10 +3894,14 @@ private:
                         // on CPU Twin. Replay on that judge, not FV exact.
                         DeviceSample repeated{};
                         std::uint32_t replayFirst = 0u;
-                        const SlotStatus replay = SimulateTwinOnce(
-                                worker, winner.candidateId, winner.candidateSlot, baseline,
-                                static_cast<std::uint32_t>(s.events.size()), incumbent, false,
-                                &repeated, &replayFirst, &scoringReadings);
+                        const auto eventCount = static_cast<std::uint32_t>(s.events.size());
+                        // (Stunts: the worker's own physics, the one with the stunt points; it has no batch runner)
+                        const SlotStatus replay = stuntsBranch_
+                                ? Simulate(worker, winner.candidateId, winner.candidateSlot, baseline, eventCount,
+                                           incumbent, std::function<bool()>(), &repeated, nullptr, &scoringReadings)
+                                : SimulateTwinOnce(worker, winner.candidateId, winner.candidateSlot, baseline,
+                                                   eventCount, incumbent, false, &repeated, &replayFirst,
+                                                   &scoringReadings);
                         if (replay != SlotStatus::Success || !repeated.valid ||
                             repeated.score != winner.score || repeated.timeMs != winner.timeMs ||
                             repeated.evaluationTick != winner.evaluationTick ||
@@ -4008,6 +4050,7 @@ private:
     std::uint32_t replayPlayMode_ = 0u;
     twin_search::ProgramClock clock_;
     bool fullState_ = false;            // the judge reads more than the body (TwinPhysics::ReadFull)
+    bool readsRunTimes_ = false;        // its programs read the last improvement's or restart's time
     bool perCandidatePrefix_ = false;   // its programs read the iteration: no prefix judged once for all
     bool gpuTargets_ = false;           // the GPU judges with FV's evaluator code (tw_gpu_judge.cuh)
     unsigned char *aroundWalls_ = nullptr;
@@ -4038,6 +4081,8 @@ private:
     bool conditionHealthy_ = true;
     std::uint32_t gpuChunk_ = 131072u;  // FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK (0: the whole batch at once)
     bool gpuLexOrder_ = true;           // FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER=length: longest first only
+    bool gpuRerunAll_ = false;          // check (FOREVERVALIDATOR_TWIN_SEARCH_GPU_RERUN=1): host-built jobs' device results are all
+                                        // taken as lost, so every attempt goes through the CPU rerun
     bool gpuAhead_ = true;              // run the next batch ahead (FOREVERVALIDATOR_TWIN_SEARCH_GPU_AHEAD=0: not)
     std::uint32_t gpuDepth_ = 1u;       // device path: groups run ahead (FOREVERVALIDATOR_TWIN_SEARCH_GPU_AHEAD=n; finish time: 1)
     std::uint32_t gpuGroup_ = 2u;       // device path: batches a kernel (FOREVERVALIDATOR_TWIN_SEARCH_GPU_GROUP; finish time: 1)

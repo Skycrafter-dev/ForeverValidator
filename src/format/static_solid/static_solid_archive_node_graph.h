@@ -4,6 +4,7 @@
 #include "engine/core/engine_types.h"
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "format/archive/hms_item_archive_state.h"
@@ -73,6 +74,8 @@ public:
         std::optional<HmsItemArchiveWords> hmsItemState;
     };
 
+    // The archive's declared node count: no node index lies above it.
+    void SetNodeIndexLimit(u32 limit);
     int EnsureNodeCapacity(u32 index);
     u32 NodeCount() const;
     int HasNode(ArchiveNodeReference nodeRef) const;
@@ -162,22 +165,12 @@ private:
                 ArchiveNodeReference::Invalid();
     };
 
-    class SceneMobilInternalRef {
-    public:
-        void Install(ArchiveNodeReference mobilNode);
-        ArchiveNodeReference MobilNode() const;
-
-    private:
-        ArchiveNodeReference mobilNode =
-                ArchiveNodeReference::Invalid();
-    };
-
     std::vector<Node> nodes;
-    std::vector<SceneMobilInternalRef> sceneMobilInternalRefs;
+    u32 nodeIndexLimit = UINT32_MAX;
+    // By archive word, which the archive chooses freely.
+    std::unordered_map<u32, ArchiveNodeReference> sceneMobilInternalRefs;
     std::vector<MobilSolidLink> mobilSolidLinks;
     std::vector<SolidModelFidLink> solidModelFidLinks;
-
-    int EnsureSceneMobilRefCapacity(u32 index);
 };
 
 #endif

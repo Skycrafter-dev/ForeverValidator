@@ -63,6 +63,8 @@ int CGameCtnReplayStaticSolidArchiveRootReader::ParseRefSection(
     if (numNodesOut != nullptr) {
         *numNodesOut = numNodes;
     }
+    // One more than the last index, as the first capacity below.
+    archiveNodeGraph->SetNodeIndexLimit(numNodes + 1u);
     if (!archiveNodeGraph->EnsureNodeCapacity(numNodes + 1u)) {
         return 0;
     }

@@ -1,4 +1,5 @@
 #include "format/replay/replay_file.h"
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -40,9 +41,18 @@ constexpr Nat32 ReplayGhostBufferChunk = 0x03093014u;
 constexpr Nat32 ReplayPostGhostChunk = 0x03093015u;
 constexpr Nat32 ReplayMaximumBodyChunks = 64u;
 
+// A race's body holds a few megabytes at most; LZO1X expands a byte to 255
+// at best, so a larger declared size cannot be true.
+constexpr std::size_t MaximumReplayBodyBytes = 0x08000000u;
+constexpr std::size_t MaximumGhostStateBytes = 0x08000000u;
+constexpr std::size_t MaximumLzoExpansion = 256u;
 constexpr std::size_t MaximumChallengeBodyBytes = 0x01000000u;
 constexpr std::size_t MaximumMapBlocks = 0x00020000u;
 constexpr std::size_t MaximumChallengeIds = 0x1000u;
+// Identifiers are repeated by reference (each block names its model), so
+// their length bounds what a small file can make the reader hold.
+constexpr Nat32 MaximumIdentifierBytes = 512u;
+constexpr Nat32 MaximumInputActions = 256u;
 constexpr std::size_t MaximumPuzzleStockEntries = 0x1000u;
 constexpr Nat32 NullArchiveNode = 0xffffffffu;
 constexpr Nat32 BlockVariantMask = 0x3fu;
@@ -219,6 +229,8 @@ ReplayFileReadError DecompressReplayBody(
     }
     const std::size_t compressedOffset = bodyBlock + 8u;
     if (uncompressedSize == 0u || compressedSize == 0u ||
+        uncompressedSize > MaximumReplayBodyBytes ||
+        uncompressedSize / MaximumLzoExpansion > compressedSize ||
         !file.Contains(compressedOffset, compressedSize)) {
         return ReplayFileReadError::InvalidContainer;
     }
@@ -362,10 +374,10 @@ public:
         return bytes_.ReadU32(offset_, out);
     }
 
-    bool ReadString(std::string *out) {
+    bool ReadString(std::string *out, Nat32 maximumLength = 0x00200000u) {
         Nat32 length = 0u;
         if (out == nullptr || !ReadU32(&length) ||
-            length > 0x00200000u ||
+            length > maximumLength ||
             !bytes_.Contains(offset_, length)) {
             return false;
         }
@@ -445,7 +457,7 @@ public:
         }
 
         ArchiveIdentifier identifier;
-        if (!cursor->ReadString(&identifier.name)) {
+        if (!cursor->ReadString(&identifier.name, MaximumIdentifierBytes)) {
             return false;
         }
         if (!TmnfFormat::CMwIdArchiveCodec::EncodeNameReference(
@@ -503,46 +515,39 @@ class ChallengeNodeTable {
 public:
     explicit ChallengeNodeTable(
             const GbxBodyReferenceTable &referenceTable)
-        : nodeCount_(referenceTable.nodeCount),
-          externalNodes_(referenceTable.externalNodeIndices) {}
+        : nodes_(static_cast<std::size_t>(referenceTable.nodeCount) + 1u,
+                 State::Unseen) {
+        for (Nat32 nodeIndex : referenceTable.externalNodeIndices) {
+            if (nodeIndex < nodes_.size()) {
+                nodes_[nodeIndex] = State::External;
+            }
+        }
+    }
 
     bool IsExternal(Nat32 nodeIndex) const {
-        return Contains(externalNodes_, nodeIndex);
+        return nodeIndex < nodes_.size() &&
+               nodes_[nodeIndex] == State::External;
     }
 
     bool IsSeen(Nat32 nodeIndex) const {
-        return Contains(inlineNodes_, nodeIndex);
+        return nodeIndex < nodes_.size() &&
+               nodes_[nodeIndex] == State::Inline;
     }
 
     bool MarkInline(Nat32 nodeIndex) {
-        if (nodeIndex == 0u || nodeIndex == NullArchiveNode ||
-            nodeIndex > nodeCount_ || IsExternal(nodeIndex) ||
-            IsSeen(nodeIndex) || inlineNodes_.size() >= nodeCount_) {
+        if (nodeIndex == 0u || nodeIndex >= nodes_.size() ||
+            nodes_[nodeIndex] != State::Unseen) {
             return false;
         }
-        try {
-            inlineNodes_.push_back(nodeIndex);
-        } catch (const std::bad_alloc &) {
-            return false;
-        }
+        nodes_[nodeIndex] = State::Inline;
         return true;
     }
 
 private:
-    static bool Contains(
-            const std::vector<Nat32> &nodes,
-            Nat32 nodeIndex) {
-        for (Nat32 candidate : nodes) {
-            if (candidate == nodeIndex) {
-                return true;
-            }
-        }
-        return false;
-    }
+    enum class State : Byte { Unseen, External, Inline };
 
-    Nat32 nodeCount_ = 0u;
-    std::vector<Nat32> externalNodes_;
-    std::vector<Nat32> inlineNodes_;
+    // By node index; the reference table bounds the node count.
+    std::vector<State> nodes_;
 };
 
 enum class ChallengeNodeReferenceKind {
@@ -1066,6 +1071,7 @@ ReplayFileReadError ReadChallengeContainer(
     const std::size_t compressedOffset = referenceTable.bodyOffset + 8u;
     if (uncompressedSize == 0u || compressedSize == 0u ||
         uncompressedSize > MaximumChallengeBodyBytes ||
+        uncompressedSize / MaximumLzoExpansion > compressedSize ||
         !nested.Contains(compressedOffset, compressedSize) ||
         compressedOffset + compressedSize != nested.size) {
         return ReplayFileReadError::InvalidEmbeddedChallenge;
@@ -1232,7 +1238,8 @@ bool ParseInputArchiveLayout(
     std::size_t offset = out->inputStoreOffset + 8u;
     out->actionsOffset = offset;
     try {
-        out->actionNames.reserve(out->actionCount);
+        out->actionNames.reserve(
+                std::min(out->actionCount, MaximumInputActions));
         for (Nat32 actionIndex = 0u;
              actionIndex < out->actionCount;
              ++actionIndex) {
@@ -1245,12 +1252,12 @@ bool ParseInputArchiveLayout(
                         &action)) {
                 return false;
             }
-            out->actionNames.push_back(std::move(action.name));
+            // Too many actions are refused later; their names are not kept.
+            if (actionIndex < MaximumInputActions) {
+                out->actionNames.push_back(std::move(action.name));
+            }
         }
     } catch (const std::bad_alloc &) {
-        return false;
-    }
-    if (out->actionNames.size() != out->actionCount) {
         return false;
     }
     out->eventHeaderOffset = offset;
@@ -1771,7 +1778,7 @@ ReplayFileReadError DecodeInputTimeline(
                 : ReplayFileReadError::InvalidInputTimeline;
     }
     const InputArchiveLayout &layout = sections.input;
-    if (layout.actionCount > 256u) {
+    if (layout.actionCount > MaximumInputActions) {
         return ReplayFileReadError::TooManyInputActions;
     }
     if (!sections.metadata.valid) {
@@ -1881,10 +1888,10 @@ bool InflateGhostState(
         inflateEnd(&stream);
         return false;
     }
-    std::size_t capacity = compressed.size * expansionFactor + capacitySlack;
-    if (capacity < 65536u) {
-        capacity = 65536u;
-    }
+    std::size_t capacity = std::clamp<std::size_t>(
+            compressed.size * expansionFactor + capacitySlack,
+            65536u,
+            MaximumGhostStateBytes);
     std::vector<Byte> decoded;
     try {
         decoded.resize(capacity);
@@ -1897,11 +1904,12 @@ bool InflateGhostState(
     stream.avail_in = static_cast<uInt>(compressed.size);
     for (;;) {
         if (stream.total_out == capacity) {
-            const std::size_t nextCapacity = capacity * 2u;
-            if (nextCapacity <= capacity || nextCapacity > 0x7fffffffu) {
+            if (capacity >= MaximumGhostStateBytes) {
                 inflateEnd(&stream);
                 return false;
             }
+            const std::size_t nextCapacity =
+                    std::min(capacity * 2u, MaximumGhostStateBytes);
             try {
                 decoded.resize(nextCapacity);
             } catch (const std::bad_alloc &) {
@@ -1925,10 +1933,6 @@ bool InflateGhostState(
             inflateEnd(&stream);
             return false;
         }
-    }
-    if (stream.total_out > 0x7fffffffu) {
-        inflateEnd(&stream);
-        return false;
     }
     try {
         decoded.resize(static_cast<std::size_t>(stream.total_out));

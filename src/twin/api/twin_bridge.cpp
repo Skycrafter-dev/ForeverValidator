@@ -15,10 +15,10 @@
 #include <cstring>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "twin_world_build.h"
+#include "simulation/backends/run_on_threads.h"
 #include "validation/api/physics_sandbox_twin_test_access.h"
 
 namespace forevervalidator::experimental::twin {
@@ -309,14 +309,7 @@ private:
                     if (ok) cands[i].score = std::sqrt(acc / (end - t));
                 }
             };
-            if (boxes.size() > 1u) {
-                std::vector<std::thread> pool;
-                for (std::size_t i = 1; i < boxes.size(); ++i) pool.emplace_back(work, i);
-                work(0u);
-                for (auto &th : pool) th.join();
-            } else {
-                work(0u);
-            }
+            forevervalidator::simulation::RunOnThreads(boxes.size(), work);
             const double base = cands[0].score;
             const Cand *best = nullptr;
             double bestSteer = base;

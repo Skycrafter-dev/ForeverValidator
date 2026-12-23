@@ -82,9 +82,13 @@ bool AddHelperModel(
 
 bool AddClipModel(
         const ReplaySceneBlockPlacement &placement,
-        StaticSceneModelCollection &models) {
+        StaticSceneModelCollection &models,
+        bool &complete) {
     ReplaySceneCompositeAsset composite = ReplaySceneCompositeAsset::ForClip(
             placement.ClipAssetPlacements());
+    if (!composite.IsComplete()) {
+        complete = false;
+    }
     return AddCompositeModel(composite,
                              placement.WorldIso(),
                              StaticScenePurpose::Clip,
@@ -153,7 +157,7 @@ bool AddBlockPlacement(
         return true;
     }
     if (placement.IsClip()) {
-        return AddClipModel(placement, models);
+        return AddClipModel(placement, models, complete);
     }
 
     const std::optional<ReplaySceneAssetPlacement> mainAsset =

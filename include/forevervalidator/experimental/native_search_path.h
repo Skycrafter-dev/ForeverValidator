@@ -214,6 +214,18 @@ struct Judge {
     bool done = false;
 };
 
+// What the judges of a GPU batch may take of the card, and the largest batch
+// that leaves: a fixed limit, whatever memory is free (0: no such band).
+inline constexpr std::uint64_t kWorkingSetByteBudget = 32u * 1024u * 1024u;
+inline constexpr std::uint64_t WorkingSetBytesPerCandidate(std::uint32_t band) {
+    return sizeof(Judge) + std::uint64_t{ProjectionCapacity(band)} *
+            (2u * sizeof(Projection) + sizeof(std::uint16_t));
+}
+inline constexpr std::uint32_t MaximumBatchCandidates(std::uint32_t band) {
+    return ProjectionCapacity(band) == 0u ? 0u
+            : static_cast<std::uint32_t>(kWorkingSetByteBudget / WorkingSetBytesPerCandidate(band));
+}
+
 struct Sample {
     double score = 0.0;
     double progressM = 0.0;

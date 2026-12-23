@@ -5,6 +5,7 @@
 #include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -3198,15 +3199,24 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
                                  "sandbox inputs are unavailable"));
         }
 
-        bool affectsSteer = false;
-        bool affectsAccelerate = false;
-        bool affectsBrake = false;
+        // The plan after the window is the base plan again only from where
+        // each input the window changes gets its next event: until then that
+        // input still holds what the window left it at. An event of another
+        // input is no such point, even one that wins at that moment: analog
+        // gas hides the accelerate key only until the next key event.
+        constexpr std::array<PhysicsSandboxInputAction, 6> heldActions{{
+                PhysicsSandboxInputAction::Accelerate,
+                PhysicsSandboxInputAction::Gas,
+                PhysicsSandboxInputAction::Brake,
+                PhysicsSandboxInputAction::Steer,
+                PhysicsSandboxInputAction::SteerLeft,
+                PhysicsSandboxInputAction::SteerRight,
+        }};
+        std::array<bool, heldActions.size()> affected{};
         const auto markAffected = [&](PhysicsSandboxInputAction action) {
-            affectsSteer |= action == PhysicsSandboxInputAction::Steer;
-            affectsAccelerate |=
-                    action == PhysicsSandboxInputAction::Accelerate ||
-                    action == PhysicsSandboxInputAction::Gas;
-            affectsBrake |= action == PhysicsSandboxInputAction::Brake;
+            for (std::size_t index = 0u; index < heldActions.size(); ++index) {
+                if (heldActions[index] == action) affected[index] = true;
+            }
         };
         const auto baselineFirst = std::lower_bound(
                 baseInputs->begin(), baseInputs->end(), minimumTimeMs,
@@ -3228,37 +3238,22 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
         }
 
         std::int64_t replacementEndTimeMs = maximumTimeMs;
-        const auto extendToReset = [&](PhysicsSandboxInputAction action,
-                                       bool affected) {
-            if (!affected || replacementEndTimeMs >=
-                                     static_cast<std::int64_t>(
-                                             impl_->simulationHorizonMs)) {
-                return;
-            }
+        for (std::size_t index = 0u; index < heldActions.size(); ++index) {
+            if (!affected[index]) continue;
+            const PhysicsSandboxInputAction action = heldActions[index];
             const auto next = std::find_if(
                     baselineLast, baseInputs->end(),
                     [action](const PhysicsSandboxInputEvent &event) {
-                        if (action == PhysicsSandboxInputAction::Accelerate) {
-                            return event.action ==
-                                           PhysicsSandboxInputAction::Accelerate ||
-                                    event.action ==
-                                           PhysicsSandboxInputAction::Gas;
-                        }
                         return event.action == action;
                     });
+            const std::int64_t horizonMs =
+                    static_cast<std::int64_t>(impl_->simulationHorizonMs);
             replacementEndTimeMs = std::max(
                     replacementEndTimeMs,
                     next == baseInputs->end()
-                            ? static_cast<std::int64_t>(
-                                      impl_->simulationHorizonMs)
-                            : std::min<std::int64_t>(
-                                      next->timeMs,
-                                      impl_->simulationHorizonMs));
-        };
-        extendToReset(PhysicsSandboxInputAction::Steer, affectsSteer);
-        extendToReset(
-                PhysicsSandboxInputAction::Accelerate, affectsAccelerate);
-        extendToReset(PhysicsSandboxInputAction::Brake, affectsBrake);
+                            ? horizonMs
+                            : std::min<std::int64_t>(next->timeMs, horizonMs));
+        }
         replacementEndTimeMs =
                 (replacementEndTimeMs /
                  impl_->options.tickDurationMs) *
