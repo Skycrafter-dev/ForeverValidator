@@ -2567,12 +2567,9 @@ private:
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);
         const char *schedule = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SCHEDULE");
-        if (gpuTargets_ && !stuntsBranch_ &&
-            (perCandidatePrefix_ || (schedule != nullptr && std::strcmp(schedule, "tick") == 0))) {
-            if (path) return fail("native Path follow needs the grouped lane schedule");
-            // programs that read the candidate's iteration (no shared prefix), or the tick schedule (no tick events)
-            std::fprintf(stderr, "twin search (gpu): this target runs on the CPU twin\n");
-            return true;
+        if (gpuTargets_ && !stuntsBranch_ && schedule != nullptr && std::strcmp(schedule, "tick") == 0) {
+            // (the tick schedule has no tick events; never another engine than the one asked for)
+            return fail("this target needs the grouped lane schedule");
         }
         const experimental::twin::TwinWorld::Impl &world = twinWorld_->Internal();
         if (!world.packs || !world.packs->useC || world.packs->collisionName != "c" || world.packs->collisionAtlas ||
@@ -2698,6 +2695,7 @@ private:
         std::uint64_t first = 0u;
         std::uint32_t count = 0u;
         std::uint64_t version = 0u;   // programVersion_ when prepared
+        double currentSeconds = 0.0;  // the clock its programs read (ProgramClock)
         bool valid = false;
         std::vector<SlotWork> work;
         std::vector<SlotResult> slots;   // a batch run ahead (the caller's own otherwise)
@@ -2957,6 +2955,7 @@ private:
         std::string error;
         BuildPrefix(baseline, incumbent);
         const tw::gpu::JudgeConfig jc = GpuJudgeConfig(incumbent);
+        const double now = clock_.currentSeconds;
         std::uint32_t chunk = gpuChunk_ == 0u ? std::max(1u, count) : gpuChunk_;
         if (stuntsBranch_) {
             const auto upper = gpu_->MaximumStuntJobs(timelineTickCount_);
@@ -2975,6 +2974,7 @@ private:
                 slots.swap(b.slots);
                 tookAhead = true;
                 ahead_ = GpuBatch{};
+                clock_.currentSeconds = b.currentSeconds;   // judged with it: what the batch reports, and its CPU reruns
             } else {
                 DropHostAhead();
             }
@@ -2986,6 +2986,7 @@ private:
             b.first = first;
             b.count = count;
             b.version = programVersion_;
+            b.currentSeconds = clock_.currentSeconds;
             b.work.resize(count);
             b.jobs.resize(chunks);
             b.sets.resize(chunks);
@@ -3010,10 +3011,12 @@ private:
             n.slots.resize(count);
             n.jobs.resize(1u);
             n.sets.resize(1u);
+            n.currentSeconds = clock_.currentSeconds = now;   // (as jc: its shared ticks are judged here, the rest there)
             // its kernel follows this batch's (no sharing of the device with it: a batch's own latency stays its own)
             GpuPrepareChunk(n, n.slots, 0u, 0u, count, nextSet_, false, incumbent, std::function<bool()>(), jc, times, b.sets[0]);
             nextSet_ = (nextSet_ + 1) % gpu_->Sets();
             n.valid = true;
+            clock_.currentSeconds = b.currentSeconds;
         }
         if (chunks > 0u) GpuFinishChunk(b, slots, chunks - 1u, reruns, times);
         const std::uint64_t a1 = Tsc();
@@ -3841,6 +3844,7 @@ private:
 #endif
             } else if (twinWorld_ && gpu_ && !recording && !checkBranching_) {
                 RunGpuBatch(first, count, baseline, incumbent, cancel, slots);
+                result.evaluationCurrentTimeSeconds = clock_.currentSeconds;   // (a batch run ahead: when it was judged)
             } else if (twinWorld_ && batchPath_ && !recording && !checkBranching_) {
                 RunTwinBatch(first, count, baseline, incumbent, cancel, slots);
             } else if (threads_ == 1u) {
