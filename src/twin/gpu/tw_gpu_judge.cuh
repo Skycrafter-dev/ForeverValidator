@@ -123,6 +123,7 @@ namespace experimental {
 using ::forevervalidator::experimental::ProjectBodyAngularVelocity;
 using ::forevervalidator::experimental::GameCarAngles;
 using ::forevervalidator::experimental::GameCarAnglesFromRotation;
+using ::forevervalidator::experimental::TemporalHistory;
 }  // namespace experimental
 
 namespace experimental::around_walls {
@@ -277,11 +278,11 @@ __device__ inline void RememberValues(const JudgeConfig &c, const model::TwinSta
 }
 
 // TickJudge::OnTick for the targets above (the kernel's order); scripted: the job's objective scores then metric
-// values (2 x CudaSearchMaximumScriptedObjectives doubles).
+// values (2 x CudaSearchMaximumScriptedObjectives doubles); history: the job's latest ticks (JobHistory).
 __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t t, const model::TwinState &s,
                                              std::uint32_t control, const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
                                              std::uint64_t finishLowerNs, std::uint64_t iteration,
-                                             JudgeState &j, double *scripted,
+                                             JudgeState &j, double *scripted, experimental::TemporalHistory *history,
                                              std::int64_t stuntPoints = -1,
                                              bool recordedStuntFinish = false) {
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
@@ -298,7 +299,8 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         }
         return kJudgeDone;
     }
-    if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u) return kJudgeContinue;
+    if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u &&
+        e.temporalConditionInstructions == 0u) return kJudgeContinue;
     CudaCandidatePhysicsState state;
     ReadState(s, previous, cpLastSlot, c, state);
     // the tick's inputs as the car took them (not twin state: the control word's)
@@ -308,12 +310,19 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     state.vehicle.controls.steeringControl = inputs.steer;
     if (recordedStuntFinish) state.race.progress.raceCompleted = true;
     const bool completed = state.race.progress.raceCompleted;
+    if (history != nullptr) {
+        AdvanceTemporalHistory(e, static_cast<const CudaSearchConditionInstruction *>(c.condition), state,
+                               publicTime, static_cast<std::uint32_t>(c.tickDurationMs),
+                               j.targetDone == 0u && publicTime >= c.evaluationStartTimeMs &&
+                                       publicTime <= c.evaluationEndTimeMs,
+                               previous.values, stuntPoints, *history);
+    }
     // the conditions' windowed rules (the kernel's): on every tick, and once
     // the target has its result only them, to their end
     if (e.conditionWindowCount != 0u) {
         if (!ConditionWindowsTick(e, static_cast<const CudaSearchConditionInstruction *>(c.condition), state, iteration,
                                   c.clock[0], c.clock[1], c.clock[2], publicTime, &j.windowsMet, previous.values,
-                                  stuntPoints)) {
+                                  stuntPoints, history)) {
             return Invalid(j);
         }
         if (j.targetDone != 0u || publicTime > c.evaluationEndTimeMs) {
@@ -323,7 +332,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     if (c.conditionCount != 0u &&
         !EvaluateCondition(static_cast<const CudaSearchConditionInstruction *>(c.condition), c.conditionCount, state, iteration,
-                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values, &e, stuntPoints)) {
+                           c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), previous.values, &e, stuntPoints, history)) {
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
     }
@@ -339,7 +348,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
             sample.metricValues[i] = scripted[CudaSearchMaximumScriptedObjectives + i];
         }
         if (UpdateScriptedSample(e, state, iteration, c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), &sample,
-                                 previous.values, stuntPoints)) {
+                                 previous.values, stuntPoints, history)) {
             const auto tick = !j.valid || sample.timeMs != j.timeMs
                     ? j.evaluationIndex : j.evaluationTick;
             SetBest(j, sample, tick);

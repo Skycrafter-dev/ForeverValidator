@@ -30,6 +30,7 @@
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
 #include "simulation/backends/gpu_memory_budget.h"
+#include <forevervalidator/experimental/temporal_history.h>
 #include "simulation/backends/simulation_backend.h"
 #include "simulation/backends/twin/twin_backend.h"
 #if FOREVERVALIDATOR_HAS_HIP
@@ -2225,6 +2226,80 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
                 return result;
             },
             source);
+}
+
+// Gives every read of the latest ticks (ticks_at_least, ticks_ago, sum_ticks,
+// max_ticks) its place in a candidate's history: answers and values are
+// numbered apart, over all the programs that run together. Each read's length
+// is checked against its own program's end, never against the programs that
+// follow it in the same table. `error` says what does not fit.
+bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator,
+                         simulation::CudaSearchConditionConfiguration *condition,
+                         bool useVulkan, std::uint32_t tickDurationMs, std::string *error) {
+    using Op = simulation::CudaSearchConditionOpcode;
+    using Source = simulation::CudaSearchConditionValue;
+    const auto reads = [](Op op) {
+        return op == Op::TicksAtLeast || op == Op::TickAgo || op == Op::SumTicks || op == Op::MaxTicks;
+    };
+    const auto integral = [](double x, double lo, double hi) {
+        return x >= lo && x <= hi && std::floor(x) == x;
+    };
+    const auto fail = [&](const char *why) {
+        *error = why;
+        return false;
+    };
+    const auto assign = [&](simulation::CudaSearchConditionInstruction *instructions, std::uint32_t size) {
+        for (std::uint32_t i = 0u; i < size; ++i) {
+            auto &code = instructions[i];
+            if (!reads(code.opcode)) continue;
+            if (useVulkan) return fail("reads of the latest ticks are not available on Vulkan");
+            if (tickDurationMs != 10u) return fail("reads of the latest ticks need 10 ms ticks");
+            if (evaluator->temporalPredicateCount + evaluator->temporalScalarCount >=
+                experimental::kMaximumTemporalPredicates)
+                return fail("the conditions and the target read the latest ticks in too many places");
+            constexpr double kTicks = experimental::kMaximumTemporalTicks;
+            // (x, y: the matches wanted and the ticks looked at; the age and age + 1; the ticks twice)
+            const bool shape = integral(code.y, 1, kTicks) &&
+                    (code.opcode == Op::TicksAtLeast ? integral(code.x, 1, code.y)
+                     : code.opcode == Op::TickAgo ? integral(code.x, 0, kTicks - 1) && code.y == code.x + 1
+                                                  : code.x == code.y);
+            if (!shape || code.value != Source::Position || i + 1u >= size ||
+                !integral(code.z, 1, static_cast<double>(size - i - 1u)))
+                return fail("invalid read of the latest ticks");
+            const auto span = static_cast<std::uint32_t>(code.z);
+            for (std::uint32_t j = i + 1u; j <= i + span; ++j) {
+                const auto &p = instructions[j];
+                if (reads(p.opcode)) return fail("a read of the latest ticks cannot be inside another one");
+                if ((p.opcode == Op::Scalar || p.opcode == Op::Vector || p.opcode == Op::Previous) &&
+                    (p.value == Source::Iterations || p.value == Source::LastImprovementTime ||
+                     p.value == Source::LastRestartTime || p.value == Source::CurrentTime))
+                    return fail("a read of the latest ticks cannot contain the search's own clock");
+            }
+            code.value = static_cast<Source>(code.opcode == Op::TicksAtLeast ? evaluator->temporalPredicateCount++
+                                                                           : evaluator->temporalScalarCount++);
+            i += span;
+        }
+        return true;
+    };
+    const auto places = [&] { return evaluator->temporalPredicateCount + evaluator->temporalScalarCount; };
+    if (condition != nullptr) {
+        auto *instructions = condition->instructions.data();
+        if (!assign(instructions, condition->plainInstructionCount)) return false;
+        for (std::uint32_t i = 0u; i < evaluator->conditionWindowCount; ++i) {
+            const auto &window = evaluator->conditionWindows[i];
+            if (!assign(instructions + window.first, window.count)) return false;
+        }
+        if (places() != 0u)
+            evaluator->temporalConditionInstructions = static_cast<std::uint32_t>(condition->instructions.size());
+    }
+    const auto before = places();
+    for (std::uint32_t i = 0u; i < evaluator->scriptedObjectiveCount; ++i) {
+        const auto &objective = evaluator->scriptedObjectives[i];
+        if (!assign(evaluator->scriptedInstructions + objective.firstInstruction, objective.instructionCount)) return false;
+        if (places() != before)
+            evaluator->temporalScriptedInstructions = objective.firstInstruction + objective.instructionCount;
+    }
+    return true;
 }
 
 // The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
@@ -4839,6 +4914,12 @@ PromotePhysicsSandboxCudaSearchSession(
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                 "distances to the wheels' geometry are not available on Vulkan"));
+        }
+        std::string latestTicksError;
+        if (!BindLatestTickReads(&internal.evaluator, internal.condition ? &*internal.condition : nullptr,
+                                 useVulkan, tickDurationMs, &latestTicksError)) {
+            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
+                    SearchError(PhysicsSandboxErrorCode::InvalidRequest, latestTicksError));
         }
         if (!FillPreviousValues(&internal.evaluator,
                                 internal.condition ? &internal.condition->instructions : nullptr)) {

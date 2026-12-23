@@ -11,6 +11,7 @@
 #include <forevervalidator/experimental/tmi_car_angles.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
+#include <forevervalidator/experimental/temporal_history.h>
 #include "simulation/backends/gpu_memory_budget.h"
 #include "simulation/backends/run_on_threads.h"
 
@@ -2338,6 +2339,10 @@ struct DeviceExpressionResult {
     bool valid = false;
 };
 
+__device__ bool ReadsLatestTicks(HipSearchConditionOpcode opcode) {
+    return opcode >= HipSearchConditionOpcode::TicksAtLeast && opcode <= HipSearchConditionOpcode::MaxTicks;
+}
+
 __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         const HipSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -2349,7 +2354,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         double raceTimeMs,
         const double *previous,
         const HipSearchEvaluatorConfiguration *geometry,
-        std::int64_t stuntPoints = -1) {
+        std::int64_t stuntPoints = -1,
+        const experimental::TemporalHistory *history = nullptr) {
     if (instructionCount == 0u) {
         return {1.0, true};
     }
@@ -2357,6 +2363,26 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
     std::uint32_t size = 0u;
     for (std::uint32_t index = 0u; index < instructionCount; ++index) {
         const HipSearchConditionInstruction instruction = instructions[index];
+        if (ReadsLatestTicks(instruction.opcode)) {
+            // (its bounds and slot were checked when the program was bound)
+            if (history == nullptr || size >= 32u) return {};
+            const auto slot = static_cast<std::uint32_t>(instruction.value);
+            const auto width = static_cast<std::uint32_t>(instruction.x);
+            if (instruction.opcode == HipSearchConditionOpcode::TicksAtLeast) {
+                const auto answer = history->ticks.AtLeast(slot, width, static_cast<std::uint32_t>(instruction.y));
+                if (!answer.known) return {};
+                stack[size++] = {answer.holds ? 1.0 : 0.0};
+            } else {
+                const auto answer = instruction.opcode == HipSearchConditionOpcode::TickAgo
+                        ? history->scalars.Ago(slot, width)
+                        : instruction.opcode == HipSearchConditionOpcode::SumTicks
+                          ? history->scalars.Sum(slot, width) : history->scalars.Maximum(slot, width);
+                if (!answer.known) return {};
+                stack[size++] = {answer.value};
+            }
+            index += static_cast<std::uint32_t>(instruction.z);
+            continue;
+        }
         if (instruction.opcode == HipSearchConditionOpcode::Constant) {
             if (size >= 32u) return {};
             stack[size++] = {instruction.x};
@@ -2484,6 +2510,43 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
     return {stack[0].x, true};
 }
 
+// The tick's answers and values of a program's reads of the latest ticks.
+__device__ void RecordLatestTicks(
+        const HipSearchConditionInstruction *instructions, std::uint32_t count,
+        const HipCandidatePhysicsState &state, double publicTime, const double *previous,
+        const HipSearchEvaluatorConfiguration &evaluator, std::int64_t stuntPoints,
+        experimental::TemporalHistory &history) {
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        const auto &instruction = instructions[i];
+        if (!ReadsLatestTicks(instruction.opcode)) continue;
+        const auto span = static_cast<std::uint32_t>(instruction.z);
+        const auto slot = static_cast<std::uint32_t>(instruction.value);
+        const auto sample = EvaluateExpression(instructions + i + 1u, span, state,
+                0u, 0.0, 0.0, 0.0, publicTime, previous, &evaluator, stuntPoints);
+        if (instruction.opcode == HipSearchConditionOpcode::TicksAtLeast) {
+            history.ticks.Record(slot, sample.valid, sample.valid && sample.value != 0.0);
+        } else {
+            history.scalars.Record(slot, sample.valid, sample.value);
+        }
+        i += span;
+    }
+}
+
+// One observed tick into a candidate's history, before its programs are
+// judged. The Custom target's reads start with its time window.
+__device__ void AdvanceTemporalHistory(
+        const HipSearchEvaluatorConfiguration &evaluator,
+        const HipSearchConditionInstruction *condition, const HipCandidatePhysicsState &state,
+        std::int64_t publicTime, std::uint32_t tickDurationMs, bool observeTarget,
+        const double *previous, std::int64_t stuntPoints, experimental::TemporalHistory &history) {
+    history.Begin(publicTime, tickDurationMs, evaluator.temporalPredicateCount, evaluator.temporalScalarCount);
+    RecordLatestTicks(condition, evaluator.temporalConditionInstructions, state,
+                      static_cast<double>(publicTime), previous, evaluator, stuntPoints, history);
+    if (observeTarget)
+        RecordLatestTicks(evaluator.scriptedInstructions, evaluator.temporalScriptedInstructions, state,
+                          static_cast<double>(publicTime), previous, evaluator, stuntPoints, history);
+}
+
 __device__ bool EvaluateCondition(
         const HipSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -2495,11 +2558,12 @@ __device__ bool EvaluateCondition(
         double raceTimeMs,
         const double *previous,
         const HipSearchEvaluatorConfiguration *geometry,
-        std::int64_t stuntPoints = -1) {
+        std::int64_t stuntPoints = -1,
+        const experimental::TemporalHistory *history = nullptr) {
     const DeviceExpressionResult result = EvaluateExpression(
             instructions, instructionCount, state, iterationCount,
             lastImprovementTimeSeconds, lastRestartTimeSeconds,
-            currentTimeSeconds, raceTimeMs, previous, geometry, stuntPoints);
+            currentTimeSeconds, raceTimeMs, previous, geometry, stuntPoints, history);
     return result.valid && result.value != 0.0;
 }
 
@@ -2518,7 +2582,8 @@ __device__ bool ConditionWindowsTick(
         std::int64_t publicTime,
         std::uint32_t *met,
         const double *previous,
-        std::int64_t stuntPoints = -1) {
+        std::int64_t stuntPoints = -1,
+        const experimental::TemporalHistory *history = nullptr) {
     for (std::uint32_t index = 0u; index < evaluator.conditionWindowCount; ++index) {
         const HipSearchConditionWindow &window = evaluator.conditionWindows[index];
         const std::uint32_t bit = 1u << index;
@@ -2527,7 +2592,7 @@ __device__ bool ConditionWindowsTick(
             const bool holds = EvaluateCondition(
                     condition + window.first, window.count, state, iterationCount,
                     lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds,
-                    static_cast<double>(publicTime), previous, &evaluator, stuntPoints);
+                    static_cast<double>(publicTime), previous, &evaluator, stuntPoints, history);
             if (window.once != 0u) {
                 if (holds) *met |= bit;
             } else if (!holds) {
@@ -2560,7 +2625,8 @@ __device__ bool UpdateScriptedSample(
         double currentTimeMs,
         DeviceSample *sample,
         const double *previous,
-        std::int64_t stuntPoints = -1) {
+        std::int64_t stuntPoints = -1,
+        const experimental::TemporalHistory *history = nullptr) {
     double values[16];
     double scores[16];
     for (std::uint32_t i = 0u;
@@ -2573,7 +2639,7 @@ __device__ bool UpdateScriptedSample(
                 objective.instructionCount, state, iterationCount,
                 lastImprovementTimeSeconds,
                 lastRestartTimeSeconds, currentTimeSeconds, currentTimeMs,
-                previous, &evaluator, stuntPoints);
+                previous, &evaluator, stuntPoints, history);
         values[i] = expression.value;
         if (!expression.valid || !isfinite(values[i])) return false;
         scores[i] = objective.kind == 0u
@@ -4084,6 +4150,17 @@ namespace path_follow = experimental::search_path;
 
 // Path-specific scratch lives outside the common resume record, and
 // remains at a stable lane index across all watchdog slices in a batch.
+// Every candidate's experimental::TemporalHistory, each in `wordStride` words
+// (none for programs that read only the current and previous tick).
+struct TemporalBuffers {
+    std::uint64_t *words = nullptr;
+    std::uint32_t wordStride = 0u;
+    __device__ experimental::TemporalHistory *At(std::uint32_t slot) const {
+        return words == nullptr ? nullptr
+                : reinterpret_cast<experimental::TemporalHistory *>(words + static_cast<std::size_t>(slot) * wordStride);
+    }
+};
+
 struct HipPathBuffers {
     path_follow::Reference reference{};
     path_follow::Settings settings{};
@@ -4172,7 +4249,8 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         SliceLimits limits,
         std::uint32_t *__restrict__ running,
         std::uint32_t *__restrict__ resumeWords,
-        HipPathBuffers path) {
+        HipPathBuffers path,
+        TemporalBuffers temporal) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
@@ -4264,6 +4342,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
     // whether the target has its result (the run then goes on only to judge
     // them), and the evaluation's last tick (past it, only them).
     std::uint32_t windowsMet = configuredEvaluator.conditionWindowsMetBefore;
+    // (kept in its buffer from one slice to the next)
+    experimental::TemporalHistory *history = temporal.At(slot);
+    if (history != nullptr && !resumed) history->Clear();
     bool targetDone = false;
     experimental::VelocityHold velocityHold;
     const bool holdVelocity =
@@ -4420,13 +4501,18 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
             if (state.stunts.replayStuntsEnabled)
                 stuntPoints = state.stunts.stuntsScore;
         }
+        if (history) {
+            AdvanceTemporalHistory(configuredEvaluator, condition, state, publicTime, tickDurationMs,
+                    !targetDone && publicTime >= evaluationStartTimeMs && publicTime <= evaluationEndTimeMs,
+                    previousValues, stuntPoints, *history);
+        }
         if (configuredEvaluator.conditionWindowCount != 0u) {
             if (!ConditionWindowsTick(
                         configuredEvaluator, condition, state,
                         baseline ? 0u : candidateId + 1u,
                         lastImprovementTimeSeconds, lastRestartTimeSeconds,
                         currentTimeSeconds, publicTime, &windowsMet,
-                        previousValues, stuntPoints)) {
+                        previousValues, stuntPoints, history)) {
                 // (it can't meet them any more: no score)
                 candidateBestSamples[slot + 1u] = DeviceSample{};
                 return;
@@ -4469,7 +4555,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                     lastImprovementTimeSeconds,
                     lastRestartTimeSeconds, currentTimeSeconds,
                     static_cast<double>(publicTime), previousValues, &configuredEvaluator,
-                    stuntPoints)) {
+                    stuntPoints, history)) {
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;
             continue;
@@ -4484,7 +4570,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         lastImprovementTimeSeconds,
                         lastRestartTimeSeconds, currentTimeSeconds,
                         static_cast<double>(publicTime), &localBest,
-                        previousValues, stuntPoints)) {
+                        previousValues, stuntPoints, history)) {
                 localBest.mutation = !baseline;
                 localBest.candidateId = candidateId;
                 localBest.candidateSlot = slot;
@@ -5343,6 +5429,15 @@ struct HipSearchExecutor::Impl {
                 pathScratch.frontiers.Get(), pathScratch.queue.Get(),
                 path_follow::ProjectionCapacity(configuration.pathSettings.band)};
     }
+    // The candidates' histories, for programs that read the latest ticks.
+    DeviceAllocation<std::uint64_t> temporalHistories;
+    std::uint32_t TemporalWords() const {
+        const auto &programs = configuration.evaluator;
+        return programs.temporalPredicateCount == 0u && programs.temporalScalarCount == 0u ? 0u
+                : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(programs.temporalScalarCount) /
+                                             sizeof(std::uint64_t));
+    }
+    TemporalBuffers TemporalView() const { return {temporalHistories.Get(), TemporalWords()}; }
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<HipSearchConditionInstruction> condition;
@@ -5421,6 +5516,7 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(pathPoints);
         ADD_BYTES(pathArcs);
         ADD_BYTES(pathScratch);
+        ADD_BYTES(temporalHistories);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
         ADD_BYTES(scoringReadFields);
@@ -5937,6 +6033,7 @@ struct HipSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMeshCellScratch;
         DeviceAllocation<std::uint16_t> nextResponseOrderScratch;
         DeviceAllocation<std::uint32_t> nextSimulationResume;
+        DeviceAllocation<std::uint64_t> nextTemporalHistories;
         if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
             !nextFinishRefinements.Allocate(
                     configuration.evaluator.kind ==
@@ -5991,7 +6088,8 @@ struct HipSearchExecutor::Impl {
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
             !nextSimulationResume.Allocate(
-                    SimulationResumeSlots(candidates))) {
+                    SimulationResumeSlots(candidates)) ||
+            !nextTemporalHistories.Allocate(candidates * TemporalWords())) {
             static_cast<void>(hipGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
@@ -6060,6 +6158,7 @@ struct HipSearchExecutor::Impl {
                 std::move(nextResponseOrderScratch);
         simulationResume = std::move(nextSimulationResume);
         pathScratch = std::move(nextPathScratch);
+        temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
         if (diagnostic != nullptr) {
@@ -6453,7 +6552,8 @@ struct HipSearchExecutor::Impl {
                 limits,
                 running,
                 simulationResume.Get(),
-                PathView());
+                PathView(),
+                TemporalView());
         };
         // (asked while waiting for a slice; the kernels read the flag)
         const auto cancelRequested = [&]() {
@@ -7613,6 +7713,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             !impl->responseOrderScratch.Allocate(collisionSlots) ||
             !impl->simulationResume.Allocate(
                     impl->SimulationResumeSlots(candidates)) ||
+            !impl->temporalHistories.Allocate(candidates * impl->TemporalWords()) ||
             !impl->captureResume.Allocate(
                     impl->Sliced() ? CaptureResumeWords() : 0u) ||
             !impl->sliceRunning.Allocate(

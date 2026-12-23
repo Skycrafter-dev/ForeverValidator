@@ -112,6 +112,11 @@ enum class HipSearchConditionOpcode : std::uint32_t {
     // Live points after the current Stunts tick. Invalid (not zero) on
     // other map modes and where the judge has no native Stunts sample.
     StuntPoints,
+    // Reads of the latest ticks (PhysicsSandboxHipConditionOpcode).
+    TicksAtLeast,
+    TickAgo,
+    SumTicks,
+    MaxTicks,
 };
 
 enum class HipSearchConditionValue : std::uint32_t {
@@ -286,6 +291,14 @@ struct HipSearchEvaluatorConfiguration {
     // Append these host/device-only extensions after the Vulkan layout.
     std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
     std::int32_t distanceShapeWheels[HipSearchMaximumDistanceShapes]{}; // -1 for chassis
+    // The programs' reads of the latest ticks (experimental::TemporalHistory,
+    // one per candidate): ticks_at_least answers and value channels over the
+    // condition and Custom programs together, and how many instructions of
+    // each to look for them in. An instruction's `value` is its slot.
+    std::uint32_t temporalPredicateCount = 0u;
+    std::uint32_t temporalScalarCount = 0u;
+    std::uint32_t temporalConditionInstructions = 0u;
+    std::uint32_t temporalScriptedInstructions = 0u;
 };
 
 struct HipSearchConditionConfiguration {

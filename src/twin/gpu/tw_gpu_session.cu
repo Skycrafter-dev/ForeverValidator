@@ -406,6 +406,25 @@ struct StuntMath {
     __device__ static float Atan2(float y,float x) { return stunt_math::Atan2(y,x); }
 };
 
+// A job's history of the latest ticks (null: its programs read none).
+__device__ __forceinline__ ::forevervalidator::experimental::TemporalHistory *JobHistory(const JudgeConfig &c, std::uint32_t job) {
+    return c.temporalJobs == nullptr ? nullptr
+            : reinterpret_cast<::forevervalidator::experimental::TemporalHistory *>(
+                      c.temporalJobs + static_cast<std::size_t>(job) * c.temporalWords);
+}
+// A job's history before its first tick: the shared prefix's, or empty at the branch.
+__device__ __forceinline__ void BeginHistory(const JudgeConfig &c, std::uint32_t job, std::uint32_t firstTick) {
+    if (c.temporalJobs == nullptr) return;
+    if (firstTick == 0u) {
+        JobHistory(c, job)->Clear();
+        return;
+    }
+    std::uint64_t *to = c.temporalJobs + static_cast<std::size_t>(job) * c.temporalWords;
+    const std::uint64_t *from = c.temporalSeeds +
+            static_cast<std::size_t>(c.temporalOwnSeeds ? job : firstTick - 1u) * c.temporalWords;
+    for (std::uint32_t w = 0u; w < c.temporalWords; ++w) to[w] = from[w];
+}
+
 __device__ __noinline__ std::uint8_t OnStuntTick(const JudgeConfig &c, std::uint32_t job,
         std::uint32_t t, std::uint32_t controlIndex, const model::TwinState &s,
         const model::RespTick &contacts, const race::TwRaceEvents &ev,
@@ -420,7 +439,7 @@ __device__ __noinline__ std::uint8_t OnStuntTick(const JudgeConfig &c, std::uint
     if (stunt_judge::Advance<StuntMath>(sidecar, sample, hit.executedRespawns) != stunt_judge::Status::Success)
         return kJudgeUnsupported;
     return fvjudge::OnTickTargets(c, t, s, control, previous, ev.cpLastSlot, finished, finishLowerNs,
-            iteration, judge, c.scripted != nullptr ? c.scripted + kScriptedDoubles * job : nullptr,
+            iteration, judge, c.scripted != nullptr ? c.scripted + kScriptedDoubles * job : nullptr, JobHistory(c, job),
             sidecar.score.stuntsScore, sample.finishRace);
 }
 
@@ -459,6 +478,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
     r.judge = job.judge;
     if (c.pathJudges != nullptr) c.pathJudges[i] = {};
     if (c.stuntJobs != nullptr) c.stuntJobs[i] = *c.stuntSeed;
+    BeginHistory(c, i, job.firstTick);
     r.poseCount = 0u;
     r.poseOverflow = 0u;
     PoseTrack pt{0.0, false};
@@ -494,7 +514,7 @@ __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, s
             fvjudge::RememberValues(c, s, previous);
         } else if (c.targets != 0u) {   // (no tick's events here: the slot of its last passage is unknown)
             verdict = fvjudge::OnTickTargets(c, job.firstTick + k, s, controls[job.controls + k], previous, 0xFFFFFFFFu, finished, finishLowerNs, job.iteration, r.judge,
-                                             c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr);
+                                             c.scripted != nullptr ? c.scripted + kScriptedDoubles * i : nullptr, JobHistory(c, i));
             Remember(s, previous);
             fvjudge::RememberValues(c, s, previous);
         } else {
@@ -610,6 +630,7 @@ struct LaneJobs {
         r.poseOverflow = 0u;
         pt = PoseTrack{0.0, false};
         if (c->stuntJobs != nullptr) c->stuntJobs[j] = *c->stuntSeed;
+        BeginHistory(*c, j, job.firstTick);
         if (c->pathJudges != nullptr) {
             c->pathJudges[j] = {};
             previous = {};
@@ -639,7 +660,7 @@ struct LaneJobs {
             fvjudge::RememberValues(*c, s, previous);
         } else if (c->targets != 0u) {
             verdict = fvjudge::OnTickTargets(*c, firstTick + t, s, controls[jobs[j].controls + t], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
-                                             c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr);
+                                             c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr, JobHistory(*c, j));
             Remember(s, previous);
             fvjudge::RememberValues(*c, s, previous);
         } else {
@@ -724,6 +745,11 @@ struct JobSet {
     Pinned hScripted;   // Scripted: the jobs' objectives for the next Submit (scriptedJobs of them), then its results
     Grow dScripted;
     std::size_t scriptedJobs = 0u;
+    Pinned hTemporalSeeds;   // TemporalSeeds: the next Submit's
+    Grow dTemporalSeeds, dTemporalJobs;
+    std::size_t temporalSeeds = 0u;
+    bool temporalOwnSeeds = false;
+    bool temporalStaged = false;
     DevBuffer stats;
     Pinned hStats;   // KernelStats (pinned: a copy to pageable memory would make Submit wait for the kernel)
     LaneSpace space; // the lane runner's lanes, rows and pool counter
@@ -765,6 +791,7 @@ struct SearchEngine::Dev {
     path_follow::Reference pathReference{};
     path_follow::Settings pathSettings{};
     JobSet sets[kMaxSets];
+    std::uint32_t temporalWords = 0u;      // SetTemporal
     int used = 2;                          // SetSets
     unsigned long long tailLastEnd = 0u;   // FOREVERVALIDATOR_TWIN_GPU_TAIL: the last batch's kernel end (globaltimer)
 };
@@ -1018,7 +1045,7 @@ std::size_t SearchEngine::SetBytes() const {
     return js.space.tickStart.bytes + js.space.end.bytes + js.space.finishStart.bytes + js.space.park.bytes + js.space.next.bytes +
            js.dResults.b.bytes + js.dJobs.b.bytes +
            js.dControls.b.bytes + js.tail.bytes + js.pathJudges.bytes + js.pathFrontiers.bytes + js.pathQueue.bytes +
-           js.stuntJobs.bytes + js.stuntControls.bytes;
+           js.stuntJobs.bytes + js.stuntControls.bytes + js.dTemporalSeeds.b.bytes + js.dTemporalJobs.b.bytes;
 }
 
 bool SearchEngine::SetPath(path_follow::Reference reference, path_follow::Settings settings, std::string *error) {
@@ -1127,6 +1154,8 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
                        js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
             }))
             return false;
+        if (dev_->temporalWords != 0u &&
+            !js.dTemporalJobs.Fit(sizeof(std::uint64_t) * dev_->temporalWords * jobs, error)) return false;
         if (!js.hJobs.Fit(sizeof(SearchJob) * jobs, error) || !js.hControls.Fit(sizeof(std::uint32_t) * controls, error) ||
             !js.hResults.Fit(sizeof(SearchResult) * jobs, error) || !js.dJobs.Fit(sizeof(SearchJob) * jobs, error) ||
             !js.dControls.Fit(sizeof(std::uint32_t) * controls, error) || !js.dResults.Fit(sizeof(SearchResult) * jobs, error))
@@ -1216,6 +1245,20 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
                 return false;
             config.scripted = static_cast<double *>(js.dScripted.b.ptr);
         }
+        if (d.temporalWords != 0u && config.scoringCount == 0u) {
+            if (!js.temporalStaged) return *error = "SearchEngine: a history search submitted without its prefix", false;
+            const std::size_t bytes = sizeof(std::uint64_t) * d.temporalWords * js.temporalSeeds;
+            if (!js.dTemporalJobs.Fit(sizeof(std::uint64_t) * d.temporalWords * n, error) ||
+                (bytes != 0u && (!js.dTemporalSeeds.Fit(bytes, error) ||
+                                 !Check(cudaMemcpyAsync(js.dTemporalSeeds.b.ptr, js.hTemporalSeeds.p, bytes, cudaMemcpyHostToDevice,
+                                                        js.stream), "temporal seeds H2D", error))))
+                return false;
+            config.temporalJobs = static_cast<std::uint64_t *>(js.dTemporalJobs.b.ptr);
+            config.temporalSeeds = bytes != 0u ? static_cast<const std::uint64_t *>(js.dTemporalSeeds.b.ptr) : nullptr;
+            config.temporalWords = d.temporalWords;
+            config.temporalOwnSeeds = js.temporalOwnSeeds;
+            js.temporalStaged = false;
+        }
     }
     const std::uint32_t threads = BlockThreads();
     static const bool clocks = std::getenv("FOREVERVALIDATOR_TWIN_GPU_CLOCKS") != nullptr;
@@ -1261,6 +1304,19 @@ double *SearchEngine::Scripted(int set, std::size_t n, std::string *error) {
     if (!js.hScripted.Fit(sizeof(double) * kScriptedDoubles * std::max<std::size_t>(n, 1u), error)) return nullptr;
     js.scriptedJobs = n;
     return static_cast<double *>(js.hScripted.p);
+}
+
+void SearchEngine::SetTemporal(std::uint32_t words) {
+    if (dev_) dev_->temporalWords = words;
+}
+
+std::uint64_t *SearchEngine::TemporalSeeds(int set, std::size_t rows, bool own, std::string *error) {
+    JobSet &js = dev_->sets[set];
+    if (!js.hTemporalSeeds.Fit(sizeof(std::uint64_t) * dev_->temporalWords * std::max<std::size_t>(rows, 1u), error)) return nullptr;
+    js.temporalSeeds = rows;
+    js.temporalOwnSeeds = own;
+    js.temporalStaged = true;
+    return static_cast<std::uint64_t *>(js.hTemporalSeeds.p);
 }
 
 bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes, std::size_t tablesField,

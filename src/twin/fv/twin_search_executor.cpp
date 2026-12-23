@@ -1328,6 +1328,22 @@ private:
         double metricValues[CudaSearchMaximumScriptedObjectives] = {};
     };
 
+    // The shared prefix's histories (experimental::TemporalHistory, TemporalWords() words each), one per tick judged, for
+    // programs that read the latest ticks. Judges that start from the prefix hold on to it: their own copy is made
+    // when they judge a tick (a job judged on the device never does), also after the next batch built its prefix.
+    struct PrefixHistory {
+        std::uint32_t words = 0u;
+        std::vector<std::uint64_t> ticks;
+        const std::uint64_t *At(std::uint32_t tick) const { return ticks.data() + static_cast<std::size_t>(tick) * words; }
+        std::size_t Count() const { return words == 0u ? 0u : ticks.size() / words; }
+    };
+    // The words of one attempt's history (0: no program reads the latest ticks).
+    std::uint32_t TemporalWords() const {
+        const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
+        return e.temporalPredicateCount == 0u && e.temporalScalarCount == 0u ? 0u
+                : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(e.temporalScalarCount) / sizeof(std::uint64_t));
+    }
+
     // The per-tick body of SimulateSearchCandidatesKernel (and the
     // finish refinement) for one candidate, independent of the engine.
     class TickJudge {
@@ -1377,13 +1393,21 @@ private:
                 previous.rotationQuat.w = before.quat[3];
                 previous.rotation.Set(previous.rotationQuat);
             };
+            experimental::TemporalHistory *history = History();
+            if (history != nullptr) {
+                setPrevious();
+                twin_search::AdvanceSearchTemporalHistory(c.evaluator,
+                        c.condition ? c.condition->instructions.data() : nullptr, state, publicTime, c.tickDurationMs,
+                        !targetDone_ && publicTime >= c.evaluationStartTimeMs && publicTime <= c.evaluationEndTimeMs,
+                        before.values, stuntPoints, *history);
+            }
             // the conditions' windowed rules (the kernel's): on every tick,
             // and once the target has its result only them, to their end
             if (c.evaluator.conditionWindowCount != 0u) {
                 setPrevious();
                 if (!twin_search::SearchConditionWindowsTick(c.evaluator, c.condition->instructions.data(), state,
                                                              iteration, e_.clock_, publicTime, &windowsMet_,
-                                                             before.values, stuntPoints)) {
+                                                             before.values, stuntPoints, history)) {
                     return Invalidate();
                 }
                 if (targetDone_ || publicTime > c.evaluationEndTimeMs) {
@@ -1414,7 +1438,7 @@ private:
                 if (!twin_search::EvaluateSearchCondition(c.evaluator, c.condition->instructions.data(),
                                                           c.condition->plainInstructionCount,
                                                           state, iteration, e_.clock_,
-                                                          static_cast<double>(publicTime), before.values, stuntPoints)) {
+                                                          static_cast<double>(publicTime), before.values, stuntPoints, history)) {
                     ++evaluationIndex_;
                     return progress.raceCompleted ? Settle() : Verdict::Continue;
                 }
@@ -1424,7 +1448,7 @@ private:
                 const double previousBestTimeMs = best_.timeMs;
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
                                                             static_cast<double>(publicTime), &best_, before.values,
-                                                            stuntPoints)) {
+                                                            stuntPoints, history)) {
                     const bool primaryImproved = !hadWinner || best_.timeMs != previousBestTimeMs;
                     Identify(&best_, primaryImproved ? evaluationIndex_ : best_.evaluationTick);
                     if (primaryImproved) RememberScoringReadings(state);
@@ -1537,6 +1561,20 @@ private:
                 best_.metricValues[i] = o[CudaSearchMaximumScriptedObjectives + i];
             }
         }
+        // This judge goes on from the shared prefix after its tick `tick`: with the prefix's history.
+        void ContinueHistory(const std::shared_ptr<const PrefixHistory> &prefix, std::uint32_t tick) {
+            if (prefix == nullptr || prefix->words == 0u) return;
+            prefixHistory_ = prefix;
+            prefixTick_ = tick;
+            temporal_.clear();
+        }
+        // The history after the last tick judged, appended to `out`.
+        void AppendHistory(std::vector<std::uint64_t> *out) {
+            if (History() != nullptr) out->insert(out->end(), temporal_.begin(), temporal_.end());
+        }
+        void CopyHistory(std::uint64_t *out) {
+            if (History() != nullptr) std::memcpy(out, temporal_.data(), sizeof(std::uint64_t) * temporal_.size());
+        }
         // Pose re-judging (the GPU engine's near-best ticks): the next OnTick's evaluation index and previous tick.
         void SetEvaluationIndex(std::uint32_t index) { evaluationIndex_ = index; }
         void SetPreviousPosition(const GmVec3 &position) {
@@ -1607,6 +1645,21 @@ private:
         }
 
     private:
+        // What the programs remember of the latest ticks (null: they read none).
+        experimental::TemporalHistory *History() {
+            const std::uint32_t words = e_.TemporalWords();
+            if (words == 0u) return nullptr;
+            if (temporal_.empty()) {
+                if (prefixHistory_ != nullptr) {
+                    const std::uint64_t *from = prefixHistory_->At(prefixTick_);
+                    temporal_.assign(from, from + words);
+                    prefixHistory_.reset();
+                } else {
+                    temporal_.resize(words);   // (all zero: an empty history, as Clear leaves it)
+                }
+            }
+            return reinterpret_cast<experimental::TemporalHistory *>(temporal_.data());
+        }
         void RememberScoringReadings(const CudaCandidatePhysicsState &state) {
             if (!scoringReadings_) return;
             scoringReadings_->clear();
@@ -1658,6 +1711,9 @@ private:
         std::uint32_t evaluationIndex_ = 0u;
         PreviousTick before_;
         std::uint32_t windowsMet_ = 0u;
+        std::vector<std::uint64_t> temporal_;   // History()'s own (empty: not needed yet)
+        std::shared_ptr<const PrefixHistory> prefixHistory_;   // ContinueHistory
+        std::uint32_t prefixTick_ = 0u;
         experimental::VelocityHold velocityHold_;
         bool targetDone_ = false;
     };
@@ -2028,12 +2084,16 @@ private:
 
     void BuildPrefix(bool baseline, const DeviceSample &incumbent) {
         prefix_.clear();
+        prefixHistory_.reset();
         prefixStop_ = std::numeric_limits<std::uint32_t>::max();
         prefixStopVerdict_ = TickJudge::Verdict::Continue;
         if (snapControls_.empty() || perCandidatePrefix_) return;
         const std::size_t n = std::min({snapControls_.size(), snapStates_.size(), PathPrefixLimit()});
         prefix_.reserve(n);
         TickJudge judge(*this, 0u, 0u, baseline, 0u, incumbent);
+        auto histories = std::make_shared<PrefixHistory>();
+        histories->words = TemporalWords();
+        histories->ticks.reserve(n * histories->words);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
@@ -2044,12 +2104,14 @@ private:
             const TickJudge::Verdict verdict = judge.OnTick(t, view);
             prefix_.emplace_back();
             judge.Export(&prefix_.back());
+            judge.AppendHistory(&histories->ticks);
             if (verdict != TickJudge::Verdict::Continue) {
                 prefixStop_ = t;
                 prefixStopVerdict_ = verdict;
                 break;
             }
         }
+        if (histories->words != 0u) prefixHistory_ = std::move(histories);
     }
 
     // (A) one slot: generation, controls, the shared prefix judged on the baseline's snapshots
@@ -2113,6 +2175,7 @@ private:
                 return;
             }
             judge.Import(prefix_[firstChange - 1u]);
+            judge.ContinueHistory(prefixHistory_, firstChange - 1u);
         }
         w.sharedPrefixTicks += firstChange;
         w.times.evaluation += Tsc() - g1;
@@ -2546,6 +2609,7 @@ private:
                 return fail(error);
             }
         }
+        if (gpuTargets_) gpu_->SetTemporal(TemporalWords());
         if (stuntsBranch_ && !gpu_->SetStuntSeed(*stuntsBranch_, &error)) {
             gpu_.reset();
             return fail(error);
@@ -2696,6 +2760,17 @@ private:
             (objectives = gpu_->Scripted(set, jobs.size(), &error)) == nullptr) {
             throw std::runtime_error(error);
         }
+        // the histories the jobs go on from (JudgeConfig::temporalSeeds): the shared prefix's, or each job's own when every
+        // candidate judged the prefix itself
+        std::uint64_t *seeds = nullptr;
+        const std::uint32_t historyWords = gpuTargets_ ? TemporalWords() : 0u;
+        if (historyWords != 0u) {
+            const std::size_t rows = perCandidatePrefix_ ? jobs.size() : prefixHistory_ != nullptr ? prefixHistory_->Count() : 0u;
+            seeds = gpu_->TemporalSeeds(set, rows, perCandidatePrefix_, &error);
+            if (seeds == nullptr) throw std::runtime_error(error);
+            if (!perCandidatePrefix_ && rows != 0u)
+                std::memcpy(seeds, prefixHistory_->ticks.data(), sizeof(std::uint64_t) * prefixHistory_->ticks.size());
+        }
         std::atomic<std::size_t> nextJob{0u};
         if (!pool_->Run([&](std::uint32_t) {
                 for (std::size_t i = nextJob++; i < jobs.size(); i = nextJob++) {
@@ -2708,6 +2783,7 @@ private:
                     j.iteration = twin_search::ProgramIteration(b.first + jobs[i], baseline);
                     sw.judge->Export(&j.judge);
                     if (objectives != nullptr) sw.judge->ExportObjectives(objectives + tw::gpu::kScriptedDoubles * i);
+                    if (seeds != nullptr && perCandidatePrefix_) sw.judge->CopyHistory(seeds + historyWords * i);
                     std::memcpy(dc + offset[i], sw.controls.data() + sw.first, sizeof(std::uint32_t) * j.ticks);
                     if (dp != nullptr) {
                         if (j.firstTick != 0u || sw.stuntInputs.size() != sw.controls.size())
@@ -4076,6 +4152,7 @@ private:
     bool trace_ = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_TRACE") != nullptr;   // per-batch phase times (stderr)
     std::atomic<std::uint64_t> checked_{0u}, checkDifferent_{0u};
     std::vector<PrefixJudge> prefix_;                  // BuildPrefix: the baseline's judge after every tick
+    std::shared_ptr<const PrefixHistory> prefixHistory_;   // and its history of the latest ticks (null: none kept)
     std::uint32_t prefixStop_ = std::numeric_limits<std::uint32_t>::max();
     TickJudge::Verdict prefixStopVerdict_ = TickJudge::Verdict::Continue;
     bool conditionHealthy_ = true;

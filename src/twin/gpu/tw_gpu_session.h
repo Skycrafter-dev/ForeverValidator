@@ -11,6 +11,7 @@
 
 #include <forevervalidator/experimental/native_search_path.h>
 #include <forevervalidator/experimental/velocity_hold.h>
+#include <forevervalidator/experimental/temporal_history.h>
 
 #include "tw_state.h"
 
@@ -82,6 +83,13 @@ struct JudgeConfig {                 // per batch
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
     ::forevervalidator::simulation::stunts::CandidateSidecar *stuntJobs = nullptr;
     const ::tw::stunts::TickInputs *stuntControls = nullptr;
+    // Programs that read the latest ticks: every job's experimental::TemporalHistory in temporalWords words, and the
+    // baseline's after each tick of the shared prefix, which a job that starts at tick k > 0 goes on from (k - 1's), or
+    // (temporalOwnSeeds) one per job.
+    std::uint64_t *temporalJobs = nullptr;         // set by Submit
+    const std::uint64_t *temporalSeeds = nullptr;  // set by Submit
+    std::uint32_t temporalWords = 0u;              // set by Submit
+    bool temporalOwnSeeds = false;                 // set by Submit
     // Capture-only probe of a known winner, never part of ordinary judging.
     std::uint32_t scoringTick = UINT32_MAX;
     std::uint32_t scoringCount = 0u;
@@ -193,6 +201,11 @@ public:
     bool WriteTables(const unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error);
     // Scripted targets: the jobs' objectives (kScriptedDoubles each) before the set's next Submit, after its Collect.
     double *Scripted(int set, std::size_t n, std::string *error);
+    // Programs that read the latest ticks (once, before Reserve): the words of a job's history.
+    void SetTemporal(std::uint32_t words);
+    // The host memory of the next Submit's seeds: `rows` histories (JudgeConfig::temporalSeeds), one per tick of the
+    // shared prefix or (`own`) per job. Every Submit of such a search needs them (`rows` 0: no shared prefix).
+    std::uint64_t *TemporalSeeds(int set, std::size_t rows, bool own, std::string *error);
     std::size_t WorldBytes() const;
 
     // Jobs built on the device (the search's generation on the device, twin_search_device.cu): the caller's kernels write

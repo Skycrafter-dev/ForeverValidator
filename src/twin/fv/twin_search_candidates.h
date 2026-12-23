@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <forevervalidator/experimental/temporal_history.h>
 
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
 #include "simulation/backends/cuda/cuda_search_executor.h"
@@ -108,7 +109,17 @@ bool EvaluateSearchCondition(const CudaSearchEvaluatorConfiguration &evaluator,
                              const CudaSearchConditionInstruction *instructions, std::uint32_t count,
                              const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                              const ProgramClock &clock, double raceTimeMs, const double *previous,
-                             std::int64_t stuntPoints = -1);
+                             std::int64_t stuntPoints = -1,
+                             const experimental::TemporalHistory *history = nullptr);
+
+// FV's CUDA AdvanceTemporalHistory, verbatim: a tick into what the programs remember of the latest ones, before they
+// are judged on it.
+void AdvanceSearchTemporalHistory(const CudaSearchEvaluatorConfiguration &evaluator,
+                                  const CudaSearchConditionInstruction *condition,
+                                  const CudaCandidatePhysicsState &state, std::int64_t publicTime,
+                                  std::uint32_t tickDurationMs, bool observeTarget, const double *previous,
+                                  std::int64_t stuntPoints, experimental::TemporalHistory &history);
+
 CudaSearchScoringReading ReadScoringField(
         CudaSearchConditionValue field, const CudaCandidatePhysicsState &state);
 
@@ -120,7 +131,8 @@ bool SearchConditionWindowsTick(const CudaSearchEvaluatorConfiguration &evaluato
                                 const CudaSearchConditionInstruction *condition,
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, std::int64_t publicTime, std::uint32_t *met,
-                                const double *previous, std::int64_t stuntPoints = -1);
+                                const double *previous, std::int64_t stuntPoints = -1,
+                                const experimental::TemporalHistory *history = nullptr);
 bool SearchConditionWindowsMet(const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t met);
 
 // FV's CUDA UpdateScriptedSample, verbatim: each objective's best so far.
@@ -128,7 +140,8 @@ bool UpdateScriptedSearchSample(const CudaSearchEvaluatorConfiguration &evaluato
                                 const CudaCandidatePhysicsState &state, std::uint64_t iteration,
                                 const ProgramClock &clock, double currentTimeMs,
                                 cuda_search_detail::DeviceSample *sample, const double *previous,
-                                std::int64_t stuntPoints = -1);
+                                std::int64_t stuntPoints = -1,
+                                const experimental::TemporalHistory *history = nullptr);
 
 // The race counters before a tick (CheckpointProgressBefore).
 struct CheckpointCounters {
