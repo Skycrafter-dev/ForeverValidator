@@ -326,13 +326,17 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (kind == CudaSearchEvaluatorKind::Scripted) {
         DeviceSample sample;
         sample.valid = j.valid != 0u;
+        // The helper changes timeMs only when the primary improves.
+        sample.timeMs = j.timeMs;
         for (std::uint32_t i = 0u; i < e.scriptedObjectiveCount; ++i) {
             sample.objectiveScores[i] = scripted[i];
             sample.metricValues[i] = scripted[CudaSearchMaximumScriptedObjectives + i];
         }
         if (UpdateScriptedSample(e, state, iteration, c.clock[0], c.clock[1], c.clock[2], static_cast<double>(publicTime), &sample,
                                  previous.values)) {
-            SetBest(j, sample, j.evaluationIndex);
+            const auto tick = !j.valid || sample.timeMs != j.timeMs
+                    ? j.evaluationIndex : j.evaluationTick;
+            SetBest(j, sample, tick);
             for (std::uint32_t i = 0u; i < e.scriptedObjectiveCount; ++i) {
                 scripted[i] = sample.objectiveScores[i];
                 scripted[CudaSearchMaximumScriptedObjectives + i] = sample.metricValues[i];

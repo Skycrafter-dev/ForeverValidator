@@ -4451,6 +4451,8 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         }
         if (configuredEvaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
+            const bool hadWinner = localBest.valid;
+            const double previousBestTimeMs = localBest.timeMs;
             if (UpdateScriptedSample(
                         configuredEvaluator, state,
                         baseline ? 0u : candidateId + 1u,
@@ -4461,11 +4463,14 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 localBest.mutation = !baseline;
                 localBest.candidateId = candidateId;
                 localBest.candidateSlot = slot;
-                localBest.evaluationTick = evaluationIndex;
+                // A later equal primary score (or secondary improvement)
+                // must not move the primary's scoring pose to that tick.
+                if (!hadWinner || localBest.timeMs != previousBestTimeMs)
+                    localBest.evaluationTick = evaluationIndex;
                 localBest.eventCount = eventCount;
                 localBest.logicalOrder = 1u +
                         static_cast<std::uint64_t>(slot) *
-                                evaluationTickCount + evaluationIndex;
+                                evaluationTickCount + localBest.evaluationTick;
             }
             ++evaluationIndex;
             if (state.race.progress.raceCompleted) break;

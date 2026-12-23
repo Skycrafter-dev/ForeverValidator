@@ -1302,10 +1302,13 @@ private:
                 }
             }
             if (kind == CudaSearchEvaluatorKind::Scripted) {
+                const bool hadWinner = best_.valid;
+                const double previousBestTimeMs = best_.timeMs;
                 if (twin_search::UpdateScriptedSearchSample(c.evaluator, state, iteration, e_.clock_,
                                                             static_cast<double>(publicTime), &best_, before.values)) {
-                    Identify(&best_, evaluationIndex_);
-                    RememberScoringReadings(state);
+                    const bool primaryImproved = !hadWinner || best_.timeMs != previousBestTimeMs;
+                    Identify(&best_, primaryImproved ? evaluationIndex_ : best_.evaluationTick);
+                    if (primaryImproved) RememberScoringReadings(state);
                 }
                 ++evaluationIndex_;
                 return progress.raceCompleted ? Settle() : Verdict::Continue;
@@ -1553,9 +1556,15 @@ private:
     };
 
     // One candidate on a tick-by-tick engine (the FV delegate, the verifier).
+    struct VerifierCapture {
+        std::uint32_t tick;
+        std::shared_ptr<const ReplaySimulationInstanceClone> clone;
+    };
+
     SlotStatus Simulate(Worker &w, std::uint64_t candidateId, std::uint32_t slot, bool baseline,
                         std::uint32_t eventCount, const DeviceSample &incumbent,
-                        const std::function<bool()> &cancel, DeviceSample *out) {
+                        const std::function<bool()> &cancel, DeviceSample *out,
+                        VerifierCapture *capture = nullptr) {
         TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, nullptr, &w.pathScratch);
         std::string diagnostic;
         const std::uint64_t t0 = Tsc();
@@ -1581,6 +1590,8 @@ private:
                 status = SlotStatus::Unsupported;
                 break;
             }
+            if (capture && t == capture->tick)
+                capture->clone = static_cast<FvPhysics &>(*w.physics).Session().CaptureRuntimeClone();
             const TickJudge::Verdict verdict = judge.OnTick(t, w.view);
             if (verdict == TickJudge::Verdict::Continue) continue;
             if (verdict == TickJudge::Verdict::Unsupported) status = SlotStatus::Unsupported;
@@ -3410,7 +3421,7 @@ private:
 #endif
 
     // Re-simulates the winner on the verifier (FV reference from tick 0, or
-    // optimized_cpu from the branch) up to its evaluation tick.
+    // optimized_cpu from the branch), including the full Custom window.
     bool Verify(const SlotResult &winner, const DeviceSample &incumbent) {
         const auto v0 = Clock::now();
         Worker w(program_);
@@ -3419,9 +3430,12 @@ private:
         bool ok = verifierBackend_ == "reference" ? VerifierToBranchOn(*static_cast<FvPhysics *>(w.physics.get()))
                                                  : true;
         DeviceSample sample{};
+        const bool scripted = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted;
+        std::shared_ptr<const ReplaySimulationInstanceClone> scoringClone;
         if (ok) {
             // Evaluate exactly as a candidate, then compare scores.
-            ok = SimulateVerifier(w, winner, incumbent, &sample);
+            ok = SimulateVerifier(w, winner, incumbent, &sample,
+                                  scripted && config_.captureBestState ? &scoringClone : nullptr);
         }
         verifier_.reset(static_cast<FvPhysics *>(w.physics.release()));
         metrics_.winnerVerified = ok;
@@ -3429,10 +3443,18 @@ private:
         metrics_.winnerVerificationMatched = ok && sample.valid == winner.best.valid &&
                                              sample.score == winner.best.score &&
                                              sample.evaluationTick == winner.best.evaluationTick;
-        // The winner's captured state: FV at the winning tick.
+        if (scripted && metrics_.winnerVerificationMatched) {
+            const auto count = sample.scriptedObjectiveCount;
+            metrics_.winnerVerificationMatched = sample.timeMs == winner.best.timeMs &&
+                    count == winner.best.scriptedObjectiveCount &&
+                    std::equal(sample.objectiveScores, sample.objectiveScores + count, winner.best.objectiveScores) &&
+                    std::equal(sample.metricValues, sample.metricValues + count, winner.best.metricValues);
+        }
+        // The winner's captured state: FV at the winning tick, not the
+        // end of the observation that folded in later Custom objectives.
         if (ok && config_.captureBestState) {
-            const std::shared_ptr<const ReplaySimulationInstanceClone> clone =
-                    verifier_->Session().CaptureRuntimeClone();
+            const std::shared_ptr<const ReplaySimulationInstanceClone> clone = scripted
+                    ? std::move(scoringClone) : verifier_->Session().CaptureRuntimeClone();
             globalBestStateValid_ =
                     clone && EncodeCudaCandidateState(*clone, source_.validationSeed, bestControlCursor_, 0u,
                                                       clone->randomState, &globalBestState_) ==
@@ -3442,24 +3464,32 @@ private:
         return ok;
     }
 
-    bool SimulateVerifier(Worker &w, const SlotResult &winner, const DeviceSample &incumbent, DeviceSample *out) {
-        // Run the candidate loop but stop right after the winning tick so the
-        // verifier session holds the winning state.
+    bool SimulateVerifier(Worker &w, const SlotResult &winner, const DeviceSample &incumbent, DeviceSample *out,
+                          std::shared_ptr<const ReplaySimulationInstanceClone> *scoringClone) {
+        // Most targets need only the winning tick. Custom has an independent
+        // best per objective, so verify all of them and capture that tick
+        // separately if requested.
         const std::uint32_t stop = winner.best.evaluationTick;
         const std::uint32_t firstEvaluationTick =
                 static_cast<std::uint32_t>((config_.evaluationStartTimeMs - config_.branchTimeMs) /
                                                    config_.tickDurationMs -
                                            1);
         const bool path = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
-        const std::uint32_t lastTick = path ? timelineTickCount_
-                : std::min(timelineTickCount_, firstEvaluationTick + stop + 1u);
+        const bool scripted = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted;
+        const std::uint32_t scoringTick = firstEvaluationTick + stop;
+        const std::uint32_t lastTick = (path || scripted) ? timelineTickCount_
+                : std::min(timelineTickCount_, scoringTick + 1u);
         const std::uint32_t saved = timelineTickCount_;
         timelineTickCount_ = lastTick;
+        VerifierCapture capture{scoringTick, {}};
         const SlotStatus status = Simulate(w, winner.best.candidateId, winner.best.candidateSlot, !winner.best.mutation,
-                                           winner.best.eventCount, incumbent, nullptr, out);
+                                           winner.best.eventCount, incumbent, nullptr, out,
+                                           scoringClone ? &capture : nullptr);
         timelineTickCount_ = saved;
+        if (scoringClone) *scoringClone = std::move(capture.clone);
         bestControlCursor_ = source_.branchCursor +
-                (path && out->valid ? firstEvaluationTick + out->evaluationTick + 1u : lastTick);
+                (path && out->valid ? firstEvaluationTick + out->evaluationTick + 1u
+                                    : scripted ? scoringTick + 1u : lastTick);
         return status == SlotStatus::Success && (!path || out->valid);
     }
 
