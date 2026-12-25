@@ -175,9 +175,35 @@ static void DigitalPedalRestoration(std::uint32_t tickDurationMs) {
             expected.lowSpeedGateB == actual.lowSpeedGateB);
 }
 
+// The held controls carry race times, the events times from the first mutable
+// tick: a key let go at 5 s must not outrank steering 10 ms after the start.
+static void ControlsHeldBeforeTheEvents() {
+    constexpr std::int64_t origin = 5010;
+    DeviceControlState initial{};
+    initial.steerLeftTime = 5000;
+    initial.accelerate = true;
+    initial.accelerateTime = 4000;
+    const CudaSearchInputEvent baseline[]{{10, 4u, 2u, 12000}, {10, 2u, 2u, 30000}};
+    CudaSearchInputEvent candidate[16]{baseline[0], baseline[1], {20, 4u, 2u, -65536}, {20, 1u, 1u, 0}}, scratch[16]{};
+    std::uint32_t count = 4u;
+    Require(RestoreSegmentControls(baseline, 2u, candidate, &count, 16u, initial, 20, 10u));
+    count = cuda::candidate_events::NormalizeSuffix(candidate, count, scratch);
+    const auto at = [&](const CudaSearchInputEvent *events, std::uint32_t size) {
+        DeviceControlState state = initial;
+        for (std::uint32_t i = 0u; i < size; ++i)
+            if (events[i].timeMs <= 30) ApplyControlEvent(state, events[i], origin);
+        return ControlsFromState(state);
+    };
+    const auto expected = at(baseline, 2u), actual = at(candidate, count);
+    Require(expected.steering == 12000.0f / 65536.0f && expected.lowSpeedGateB == 1.0f);
+    Require(expected.steering == actual.steering && expected.lowSpeedGateA == actual.lowSpeedGateA &&
+            expected.lowSpeedGateB == actual.lowSpeedGateB);
+}
+
 int main() {
     try {
         PromotedBoundaryInputs();
+        ControlsHeldBeforeTheEvents();
         for (const auto tick : {5u, 10u, 20u}) DigitalPedalRestoration(tick);
         bool varied = false;
         for (std::uint32_t count = 1u; count <= 32u; ++count) {

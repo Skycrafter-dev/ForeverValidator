@@ -79,6 +79,23 @@ struct FollowingPedalEdges {
     }
 };
 
+// The controls held where the mutable inputs begin carry race times, the
+// events times from there on. Which of two inputs counts is decided by the
+// later time, so the held ones are moved before every event (their own order
+// stays): one from 5 s must not count as later than an event at 5.1 s that
+// is written as 0.1 s.
+FOREVERVALIDATOR_SEGMENT_HD inline DeviceControlState ControlsBeforeEveryEvent(
+        DeviceControlState state) {
+    constexpr std::int32_t shift = INT32_C(1) << 30;
+    state.steerLeftTime -= shift;
+    state.steerRightTime -= shift;
+    state.steerTime -= shift;
+    state.accelerateTime -= shift;
+    state.brakeTime -= shift;
+    state.gasTime -= shift;
+    return state;
+}
+
 // Mixed analog/digital priority still needs two distinct sub-tick slots.
 // Pure digital pedals instead restore only missing switches on the next tick.
 FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
@@ -86,8 +103,8 @@ FOREVERVALIDATOR_SEGMENT_HD inline bool RestoreSegmentControls(
         HipSearchInputEvent* events, std::uint32_t* eventCount,
         std::uint32_t capacity, DeviceControlState initial,
         std::int64_t endTimeMs, std::uint32_t tickDurationMs) {
-    DeviceControlState expected = initial;
-    DeviceControlState actual = initial;
+    DeviceControlState expected = ControlsBeforeEveryEvent(initial);
+    DeviceControlState actual = expected;
     const auto priorityEndTime = endTimeMs + 2;
     const auto nextTickTime = endTimeMs + tickDurationMs;
     FollowingPedalEdges expectedEdges, actualEdges;
