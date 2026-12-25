@@ -269,9 +269,6 @@ struct TwinBridgeOptions {
     double pedalMargin = 0.10;        // a pedal timing shift must beat the best steer move by this
     std::uint32_t threads = 1u;       // candidate moves scored in parallel (FV sandboxes, one a thread)
     std::function<bool()> cancelled;  // polled once a tick; true ends Run with a failure
-    // Keep the winner's steering events, not just its allowed analog values.
-    // The correction must not move either edge of a bounded keyboard hold.
-    bool preserveSteeringEvents = false;
 };
 struct TwinBridgeResult {
     // the whole input list (sandbox time base): the branch's own events up to

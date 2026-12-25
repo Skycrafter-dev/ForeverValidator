@@ -6,7 +6,6 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
-#include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 #include <forevervalidator/experimental/pose_secondary.h>
@@ -1149,19 +1148,6 @@ __device__ void DrawSteeringInsertionHold(
     *end = *start + (hold <= remaining ? hold : remaining);
 }
 
-// Keep the legacy analog draw exactly as it was when no direction mask is set.
-__device__ std::int32_t DrawSteeringInsertionValue(
-        const HipSearchModifierConfiguration &modifier,
-        std::int32_t previous, DeviceMt19937 &random) {
-    namespace keyboard = forevervalidator::experimental::keyboard_steering;
-    const auto mask = (modifier.optionFlags >> keyboard::kInsertionOptionShift) & keyboard::kAllDirections;
-    if (mask != 0u) return keyboard::At(mask, random.UniformU32(0u, keyboard::Count(mask) - 1u));
-    return (modifier.optionFlags & 1u) != 0u
-            ? SaturateAnalog(static_cast<std::int64_t>(previous) +
-                             random.UniformS32(modifier.secondaryAnalogMinimum, modifier.secondaryAnalogMaximum))
-            : random.UniformS32(modifier.analogMinimum, modifier.analogMaximum);
-}
-
 __device__ bool ApplyModifier(
         const HipSearchModifierConfiguration &modifier,
         std::uint32_t passIndex,
@@ -1418,7 +1404,16 @@ __device__ bool ApplyModifier(
                                 events, eventCount, 4u, 2u,
                                 start, end,
                                 initialControls.steerValue);
-                const std::int32_t value = DrawSteeringInsertionValue(modifier, previous, random);
+                const std::int32_t value =
+                        (modifier.optionFlags & 1u) != 0u
+                        ? SaturateAnalog(
+                                  static_cast<std::int64_t>(previous) +
+                                  random.UniformS32(
+                                          modifier.secondaryAnalogMinimum,
+                                          modifier.secondaryAnalogMaximum))
+                        : random.UniformS32(
+                                  modifier.analogMinimum,
+                                  modifier.analogMaximum);
                 if (!PushEvent(
                             events, eventCount, eventCapacity,
                             AnalogEvent(start, 4u, value))) {
@@ -1842,7 +1837,16 @@ __device__ bool ApplySparseModifier(
                                 snapshotCount, operationTimes,
                                 0u, index, 4u, 2u, start,
                                 initialControls.steerValue);
-                const std::int32_t value = DrawSteeringInsertionValue(modifier, previous, random);
+                const std::int32_t value =
+                        (modifier.optionFlags & 1u) != 0u
+                        ? SaturateAnalog(
+                                  static_cast<std::int64_t>(previous) +
+                                  random.UniformS32(
+                                          modifier.secondaryAnalogMinimum,
+                                          modifier.secondaryAnalogMaximum))
+                        : random.UniformS32(
+                                  modifier.analogMinimum,
+                                  modifier.analogMaximum);
                 const HipSearchInputEvent startEvent =
                         AnalogEvent(start, 4u, value);
                 const HipSearchInputEvent endEvent =
