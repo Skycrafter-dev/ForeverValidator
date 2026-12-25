@@ -781,8 +781,7 @@ public:
         if (!twin_search::PrepareMutationProgram(config_, &program_, &programDiagnostic)) {
             return fail(programDiagnostic);
         }
-        maximize_ = kind == CudaSearchEvaluatorKind::PathFollow ||
-                twin_search::MaximizesSearchScore(kind, config_.evaluator.optionFlags);
+        maximize_ = twin_search::MaximizesSearchScore(kind, config_.evaluator.optionFlags);
         static const double tscPerMs = TscPerMillisecond();   // a 5 ms measurement: once
         tscPerMs_ = tscPerMs;
         delegate_ = source_.options.debugDelegateToOptimizedCpu;
@@ -876,10 +875,7 @@ public:
             const char *lanes = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_LANES");
             lanes_ = lanes != nullptr && *lanes != '\0' ? std::atoi(lanes) : 16;
             if (lanes_ != 16 && lanes_ != 8) lanes_ = 1;
-            // Path only uses per-worker Path scratch here, not the general
-            // lane batch's per-slot PrefixJudge with no frontier ownership.
-            batchPath_ = !stuntsBranch_ && kind != CudaSearchEvaluatorKind::PathFollow &&
-                    lanes_ > 1 && twinWorld_->Internal().isa != nullptr;
+            batchPath_ = !stuntsBranch_ && lanes_ > 1 && twinWorld_->Internal().isa != nullptr;
             const char *dedupe = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_DEDUPE");
             // (a duplicate replays its original's ticks, which carry no full state)
             dedupe_ = !stuntsBranch_ && !fullState_ && (dedupe == nullptr || std::strcmp(dedupe, "0") != 0);
@@ -980,15 +976,6 @@ public:
                 source.options.gpu != source_.options.gpu || source.options.branchAtFirstChange != source_.options.branchAtFirstChange ||
                 source.options.verifyWinners || recorder_ != nullptr || checkBranching_) {
                 return fail("not the same search");
-            }
-            if (config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow &&
-                (configuration.pathReference != config_.pathReference ||
-                 configuration.pathSettings.startMs != config_.pathSettings.startMs ||
-                 configuration.pathSettings.finishByMs != config_.pathSettings.finishByMs ||
-                 configuration.pathSettings.tickMs != config_.pathSettings.tickMs ||
-                 configuration.pathSettings.band != config_.pathSettings.band ||
-                 configuration.pathSettings.corridorM != config_.pathSettings.corridorM)) {
-                return fail("changed Path reference or window");
             }
             const std::uint32_t evaluationTicks = static_cast<std::uint32_t>(
                     (configuration.evaluationEndTimeMs - configuration.evaluationStartTimeMs) / configuration.tickDurationMs + 1);
@@ -1204,22 +1191,7 @@ public:
 private:
     class TickJudge;
 
-    struct PathScratch {
-        std::vector<experimental::search_path::Projection> frontiers[2];
-        std::vector<std::uint16_t> queue;
-        experimental::search_path::Workspace Get(std::uint32_t band) {
-            const auto n = experimental::search_path::ProjectionCapacity(band);
-            if (queue.size() != n) {
-                frontiers[0].resize(n);
-                frontiers[1].resize(n);
-                queue.resize(n);
-            }
-            return {{frontiers[0].data(),frontiers[1].data()},queue.data(),n};
-        }
-    };
-
     struct Worker {
-        PathScratch pathScratch;
         explicit Worker(const twin_search::MutationProgram &program) : generator(program) {}
         twin_search::CandidateGenerator generator;
         twin_search::GeneratedCandidate candidate;
@@ -1352,10 +1324,9 @@ private:
 
         TickJudge(const TwinSearchExecutorImpl &e, std::uint64_t candidateId, std::uint32_t slot, bool baseline,
                   std::uint32_t eventCount, const DeviceSample &incumbent,
-                  std::vector<CudaSearchScoringReading> *scoringReadings = nullptr,
-                  PathScratch *pathScratch = nullptr)
+                  std::vector<CudaSearchScoringReading> *scoringReadings = nullptr)
             : e_(e), id_(candidateId), slot_(slot), baseline_(baseline), eventCount_(eventCount),
-              incumbent_(incumbent), scoringReadings_(scoringReadings), pathScratch_(pathScratch) {
+              incumbent_(incumbent), scoringReadings_(scoringReadings) {
             const std::uint64_t prestartNs = static_cast<std::uint64_t>(e.config_.prestartDurationMs) * 1000000u;
             incumbentUpperNs_ =
                     incumbent.preciseFinish ? prestartNs + static_cast<std::uint64_t>(incumbent.score) : ~0ull;
@@ -1416,23 +1387,6 @@ private:
                 }
             }
             if (publicTime < c.evaluationStartTimeMs) return Verdict::Continue;
-            if (kind == CudaSearchEvaluatorKind::PathFollow) {
-                if (!pathScratch_ || !c.pathReference) return Verdict::Unsupported;
-                const auto &p = state.body.current.position;
-                const auto result = experimental::search_path::Advance(c.pathReference->View(), c.pathSettings,
-                        pathScratch_->Get(c.pathSettings.band), path_, publicTime,
-                        {p.x, p.y, p.z}, progress.raceCompleted);
-                if (result.valid) {
-                    best_.score = result.score;
-                    best_.timeMs = static_cast<double>(result.timeMs);
-                    best_.detail0 = result.progressM;
-                    best_.detail1 = result.worstErrorM;
-                    best_.valid = true;
-                    Identify(&best_, evaluationIndex_);
-                }
-                ++evaluationIndex_;
-                return path_.done ? Verdict::Done : Verdict::Continue;
-            }
             if (c.condition) {
                 setPrevious();
                 if (!twin_search::EvaluateSearchCondition(c.evaluator, c.condition->instructions.data(),
@@ -1702,8 +1656,6 @@ private:
         std::uint32_t eventCount_;
         DeviceSample incumbent_;
         std::vector<CudaSearchScoringReading> *scoringReadings_;
-        PathScratch *pathScratch_ = nullptr;
-        experimental::search_path::Judge path_{};
         std::uint64_t incumbentUpperNs_ = ~0ull;
         DeviceSample best_{};
         bool reported_ = false;
@@ -1741,7 +1693,7 @@ private:
                         const std::function<bool()> &cancel, DeviceSample *out,
                         VerifierCapture *capture = nullptr,
                         std::vector<CudaSearchScoringReading> *scoringReadings = nullptr) {
-        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings, &w.pathScratch);
+        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings);
         std::string diagnostic;
         const std::uint64_t t0 = Tsc();
         if (!w.physics->Begin(&diagnostic)) return SlotStatus::Unsupported;
@@ -1981,7 +1933,7 @@ private:
                                 std::uint32_t eventCount, const DeviceSample &incumbent, bool shared, DeviceSample *out,
                                 std::uint32_t *firstOut,
                                 std::vector<CudaSearchScoringReading> *scoringReadings = nullptr) {
-        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings, &w.pathScratch);
+        TickJudge judge(*this, candidateId, slot, baseline, eventCount, incumbent, scoringReadings);
         const std::uint32_t tickCount = static_cast<std::uint32_t>(w.ticks.size());
         w.controls.resize(tickCount);
         for (std::uint32_t t = 0; t < tickCount; ++t) w.controls[t] = TwinPhysics::ToTwinControl(w.ticks[t]);
@@ -2071,23 +2023,13 @@ private:
     // state (without identity) after every tick until its first verdict other than Continue. A candidate's judge
     // after its first t ticks is that state with the candidate's identity (the samples depend on the trajectory
     // only; within a candidate the event count never decides), so PrepareSlot takes it instead of judging again.
-    std::size_t PathPrefixLimit() const {
-        if (config_.evaluator.kind != CudaSearchEvaluatorKind::PathFollow)
-            return std::numeric_limits<std::size_t>::max();
-        // Keep shared physics snapshots strictly before the first scoring
-        // tick. PrefixJudge has no chronological Path frontier to export.
-        const auto first = (config_.evaluationStartTimeMs - config_.branchTimeMs) /
-                config_.tickDurationMs;
-        return static_cast<std::size_t>(std::max<std::int64_t>(0, first - 1));
-    }
-
     void BuildPrefix(bool baseline, const DeviceSample &incumbent) {
         prefix_.clear();
         prefixHistory_.reset();
         prefixStop_ = std::numeric_limits<std::uint32_t>::max();
         prefixStopVerdict_ = TickJudge::Verdict::Continue;
         if (snapControls_.empty() || perCandidatePrefix_) return;
-        const std::size_t n = std::min({snapControls_.size(), snapStates_.size(), PathPrefixLimit()});
+        const std::size_t n = std::min(snapControls_.size(), snapStates_.size());
         prefix_.reserve(n);
         TickJudge judge(*this, 0u, 0u, baseline, 0u, incumbent);
         auto histories = std::make_shared<PrefixHistory>();
@@ -2145,7 +2087,7 @@ private:
         std::uint32_t firstChange = 0u;
         if (!snapControls_.empty()) {
             const std::uint32_t same = static_cast<std::uint32_t>(
-                    std::min({sw->controls.size(), snapControls_.size(), snapStates_.size(), PathPrefixLimit()}));
+                    std::min({sw->controls.size(), snapControls_.size(), snapStates_.size()}));
             while (firstChange < same && sw->controls[firstChange] == snapControls_[firstChange]) ++firstChange;
         }
         // the shared prefix's judge: the batch's baseline judge after tick firstChange - 1 (BuildPrefix), or where
@@ -2538,9 +2480,8 @@ private:
 
     bool InitGpu(std::string *diagnostic) {
         const char *engine = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_ENGINE");
-        const bool path = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
         if (engine != nullptr && std::strcmp(engine, "cpu") == 0) {
-            if ((path || stuntsBranch_) && source_.options.gpu) {
+            if (stuntsBranch_ && source_.options.gpu) {
                 if (diagnostic) *diagnostic = "twin search: the selected native device route was overridden to CPU";
                 return false;
             }
@@ -2610,12 +2551,6 @@ private:
             gpu_.reset();
             return fail(error);
         }
-        if (path) {
-            if (!config_.pathReference || !gpu_->SetPath(config_.pathReference->View(), config_.pathSettings, &error)) {
-                gpu_.reset();
-                return fail(error.empty() ? "missing native Path reference" : error);
-            }
-        }
         if (const char *order = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER"); order != nullptr && std::strcmp(order, "length") == 0) {
             gpuLexOrder_ = false;
         }
@@ -2638,11 +2573,6 @@ private:
         }
         if (const char *chunk = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK"); chunk != nullptr && *chunk != '\0') {
             gpuChunk_ = static_cast<std::uint32_t>(std::strtoul(chunk, nullptr, 10));
-        }
-        if (path) {
-            const auto upper = static_cast<std::uint32_t>(gpu_->MaximumPathJobs());
-            if (upper == 0u) return fail("Path workspace cannot fit one lane");
-            gpuChunk_ = gpuChunk_ == 0u ? upper : std::min(gpuChunk_, upper);
         }
         // the per-candidate host work on the device (twin_search_device.cu; FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN=host: on the
         // session's threads, as round 1)
@@ -3716,10 +3646,9 @@ private:
                 static_cast<std::uint32_t>((config_.evaluationStartTimeMs - config_.branchTimeMs) /
                                                    config_.tickDurationMs -
                                            1);
-        const bool path = config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
         const bool scripted = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted;
         const std::uint32_t scoringTick = firstEvaluationTick + stop;
-        const std::uint32_t lastTick = (path || scripted) ? timelineTickCount_
+        const std::uint32_t lastTick = scripted ? timelineTickCount_
                 : std::min(timelineTickCount_, scoringTick + 1u);
         const std::uint32_t saved = timelineTickCount_;
         timelineTickCount_ = lastTick;
@@ -3729,10 +3658,8 @@ private:
                                            scoringClone ? &capture : nullptr);
         timelineTickCount_ = saved;
         if (scoringClone) *scoringClone = std::move(capture.clone);
-        bestControlCursor_ = source_.branchCursor +
-                (path && out->valid ? firstEvaluationTick + out->evaluationTick + 1u
-                                    : scripted ? scoringTick + 1u : lastTick);
-        return status == SlotStatus::Success && (!path || out->valid);
+        bestControlCursor_ = source_.branchCursor + (scripted ? scoringTick + 1u : lastTick);
+        return status == SlotStatus::Success;
     }
 
     bool VerifierToBranch(std::string *diagnostic) { return VerifierToBranchOn(*verifier_, diagnostic); }
@@ -3753,12 +3680,10 @@ private:
     }
 
     // BetterSample (cuda_search_winner_selection.cuh) as a choice: true when it returns `right`.
-    bool BetterPicksRight(const DeviceSample &left, const DeviceSample &right, bool maximize) const {
+    static bool BetterPicksRight(const DeviceSample &left, const DeviceSample &right, bool maximize) {
         if (left.valid != right.valid) return !left.valid;
         if (!left.valid) return false;
         if (left.score != right.score) return maximize ? !(left.score > right.score) : !(left.score < right.score);
-        if (config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow && left.detail1 != right.detail1)
-            return right.detail1 < left.detail1;
         if (left.eventCount != right.eventCount) return !(left.eventCount < right.eventCount);
         return !(left.logicalOrder <= right.logicalOrder);
     }
@@ -3906,8 +3831,7 @@ private:
                     pick = walk;
                     continue;
                 }
-                if (!baseline && StrictlyBetter(s.best, *walk, maximize_,
-                        config_.evaluator.kind == CudaSearchEvaluatorKind::PathFollow)) {
+                if (!baseline && StrictlyBetter(s.best, *walk, maximize_)) {
                     ++result.mutationImprovementCount;
                     walk = &s.best;
                 }

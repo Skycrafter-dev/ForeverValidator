@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <forevervalidator/experimental/native_search_path_reference.h>
-
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/backends/cuda/cuda_timeline_executor.h"
 #include "simulation/backends/search_condition_constants.h"
@@ -69,7 +67,6 @@ enum class CudaSearchEvaluatorKind : std::uint32_t {
     CheckpointEvent,
     CustomVolumeEntry,
     Distance,
-    PathFollow,
 };
 
 enum class CudaSearchConditionOpcode : std::uint32_t {
@@ -351,8 +348,6 @@ struct CudaSearchExecutorConfiguration {
     std::vector<unsigned char> aroundWallsTables;
     std::function<void(std::uint32_t, const unsigned char *)> aroundWallsFilled;
     std::optional<CudaSearchConditionConfiguration> condition;
-    std::shared_ptr<const experimental::search_path::PreparedReference> pathReference;
-    experimental::search_path::Settings pathSettings;
     std::uint32_t maximumBatchSize = 1u;
     std::uint32_t tickDurationMs = 10u;
     std::uint32_t prestartDurationMs = 0u;

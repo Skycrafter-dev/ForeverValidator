@@ -642,16 +642,6 @@ struct PhysicsSandboxCudaScriptedEvaluator {
     std::vector<PhysicsSandboxCudaScriptedObjective> objectives;
 };
 
-namespace search_path { class PreparedReference; }
-
-// The initialized reference is sampled on the same loaded map. Path requires
-// every native tick, so it cannot be combined with condition filtering.
-struct PhysicsSandboxCudaPathFollowEvaluator {
-    std::shared_ptr<const search_path::PreparedReference> reference;
-    double corridorM = 0.75;
-    std::uint32_t phaseLimitMs = 600u;
-};
-
 using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaVelocityEvaluator,
         PhysicsSandboxCudaPointEvaluator,
@@ -663,8 +653,7 @@ using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaConditionTimeEvaluator,
         PhysicsSandboxCudaCheckpointEvaluator,
         PhysicsSandboxCudaCustomVolumeEntryEvaluator,
-        PhysicsSandboxCudaDistanceEvaluator,
-        PhysicsSandboxCudaPathFollowEvaluator>;
+        PhysicsSandboxCudaDistanceEvaluator>;
 
 struct PhysicsSandboxCudaSearchIncumbent {
     bool mutation = false;

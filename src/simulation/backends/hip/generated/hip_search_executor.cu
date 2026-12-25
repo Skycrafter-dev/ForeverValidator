@@ -4150,10 +4150,6 @@ __device__ State LoadSearchState(
     }
 }
 
-namespace path_follow = experimental::search_path;
-
-// Path-specific scratch lives outside the common resume record, and
-// remains at a stable lane index across all watchdog slices in a batch.
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
 // (none for programs that read only the current and previous tick).
 struct TemporalBuffers {
@@ -4164,28 +4160,6 @@ struct TemporalBuffers {
                 : reinterpret_cast<experimental::TemporalHistory *>(words + static_cast<std::size_t>(slot) * wordStride);
     }
 };
-
-struct HipPathBuffers {
-    path_follow::Reference reference{};
-    path_follow::Settings settings{};
-    path_follow::Judge *judges = nullptr;
-    path_follow::Projection *frontiers = nullptr;
-    std::uint16_t *queue = nullptr;
-    std::uint32_t capacity = 0u;
-
-    __device__ path_follow::Workspace Lane(std::uint32_t slot) const {
-        const auto first = static_cast<std::size_t>(slot) * capacity;
-        return {{frontiers + 2u*first, frontiers + 2u*first + capacity},
-                queue + first, capacity};
-    }
-};
-
-__device__ __noinline__ path_follow::Sample StepHipPath(
-        const HipPathBuffers &path, std::uint32_t slot, std::int64_t timeMs,
-        const GmVec3 &position, bool raceCompleted) {
-    return path_follow::Advance(path.reference, path.settings, path.Lane(slot), path.judges[slot],
-                                timeMs, {position.x,position.y,position.z}, raceCompleted);
-}
 
 template <
         typename State,
@@ -4253,7 +4227,6 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         SliceLimits limits,
         std::uint32_t *__restrict__ running,
         std::uint32_t *__restrict__ resumeWords,
-        HipPathBuffers path,
         TemporalBuffers temporal) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
@@ -4286,15 +4259,6 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
             eventCount != 0u && inputCursor.Next(&nextEvent);
     const HipSearchEvaluatorConfiguration &configuredEvaluator =
             *evaluator;
-    const bool pathFollow = configuredEvaluator.kind == HipSearchEvaluatorKind::PathFollow;
-    if (pathFollow) {
-        if (path.judges == nullptr || path.frontiers == nullptr ||
-            path.queue == nullptr || path.capacity == 0u) {
-            statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
-            return;
-        }
-        if (!resumed) path.judges[slot] = {};
-    }
     const DeviceSample incumbent = candidateBestSamples[0];
     const bool pruneFinishTime =
             configuredEvaluator.kind ==
@@ -4528,28 +4492,6 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
             }
         }
         if (publicTime < evaluationStartTimeMs) {
-            continue;
-        }
-        if (pathFollow) {
-            const GmVec3 &p = state.body.current.position;
-            auto &judge = path.judges[slot];
-            const auto outcome = StepHipPath(path, slot, publicTime, p, state.race.progress.raceCompleted);
-            if (outcome.valid) {
-                localBest.score = outcome.score;
-                localBest.timeMs = static_cast<double>(outcome.timeMs);
-                localBest.detail0 = outcome.progressM;
-                localBest.detail1 = outcome.worstErrorM;
-                localBest.candidateId = candidateId;
-                localBest.candidateSlot = slot;
-                localBest.evaluationTick = evaluationIndex;
-                localBest.eventCount = eventCount;
-                localBest.logicalOrder = 1u + static_cast<std::uint64_t>(slot) *
-                        evaluationTickCount + evaluationIndex;
-                localBest.valid = true;
-                localBest.mutation = !baseline;
-            }
-            ++evaluationIndex;
-            if (judge.done) break;
             continue;
         }
         if (conditionInstructionCount != 0u &&
@@ -5238,7 +5180,6 @@ __global__ void FinalizeSearchBatchKernel(
         std::uint32_t evaluationTickCount,
         bool maximize,
         bool scripted,
-        bool pathFollow,
         bool baseline,
         bool orderedAdmission,
         bool captureBestState,
@@ -5284,7 +5225,7 @@ __global__ void FinalizeSearchBatchKernel(
                     candidateBestSamples[slot + 1u];
             if (scripted
                         ? StrictlyDominates(sample, incumbent)
-                        : StrictlyBetter(sample, incumbent, maximize, pathFollow)) {
+                        : StrictlyBetter(sample, incumbent, maximize)) {
                 ++result.mutationImprovementCount;
                 incumbent = sample;
             }
@@ -5392,46 +5333,6 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<double> smoothWeights;
     DeviceAllocation<HipSearchEvaluatorConfiguration> evaluator;
     DeviceAllocation<unsigned char> aroundWallsTables;
-    DeviceAllocation<path_follow::Position> pathPoints;
-    DeviceAllocation<double> pathArcs;
-
-    struct PathScratch {
-        DeviceAllocation<path_follow::Judge> judges;
-        DeviceAllocation<path_follow::Projection> frontiers;
-        DeviceAllocation<std::uint16_t> queue;
-
-        bool Allocate(std::size_t candidates, std::uint32_t band) {
-            const auto cap = path_follow::ProjectionCapacity(band);
-            if (cap == 0u) return false;
-            if (candidates == 0u || candidates > path_follow::MaximumBatchCandidates(band)) {
-                lastAllocationRefusal = "Path follow working-set limit";
-                return false;
-            }
-            return judges.Allocate(candidates) && frontiers.Allocate(2u*candidates*cap) &&
-                    queue.Allocate(candidates*cap);
-        }
-        std::uint64_t Bytes() const {
-            return judges.Bytes() + frontiers.Bytes() + queue.Bytes();
-        }
-    };
-    PathScratch pathScratch;
-
-    bool PathFollow() const {
-        return configuration.evaluator.kind == HipSearchEvaluatorKind::PathFollow;
-    }
-
-    bool MaximizesCandidate() const {
-        return PathFollow() || MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags);
-    }
-
-    HipPathBuffers PathView() const {
-        if (!PathFollow() || !configuration.pathReference) return {};
-        const auto view = configuration.pathReference->View();
-        return {{pathPoints.Get(), pathArcs.Get(), view.exit, view.count},
-                configuration.pathSettings, pathScratch.judges.Get(),
-                pathScratch.frontiers.Get(), pathScratch.queue.Get(),
-                path_follow::ProjectionCapacity(configuration.pathSettings.band)};
-    }
     // The candidates' histories, for programs that read the latest ticks.
     DeviceAllocation<std::uint64_t> temporalHistories;
     std::uint32_t TemporalWords() const {
@@ -5516,9 +5417,6 @@ struct HipSearchExecutor::Impl {
         ADD_BYTES(smoothWeights);
         ADD_BYTES(evaluator);
         ADD_BYTES(aroundWallsTables);
-        ADD_BYTES(pathPoints);
-        ADD_BYTES(pathArcs);
-        ADD_BYTES(pathScratch);
         ADD_BYTES(temporalHistories);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
@@ -5988,13 +5886,6 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::size_t>(meshRangeSlots64);
         const std::size_t meshCellSlots =
                 static_cast<std::size_t>(meshCellSlots64);
-        PathScratch nextPathScratch;
-        if (PathFollow() && !nextPathScratch.Allocate(candidates, configuration.pathSettings.band)) {
-            if (diagnostic != nullptr)
-                *diagnostic = std::string(kGpuMemoryShortfall) + "Cannot grow native Path workspace (" +
-                        lastAllocationRefusal + "); reduce parallel samples";
-            return false;
-        }
         DeviceAllocation<DeviceSample> nextCandidateBestSamples;
         DeviceAllocation<hip::finish::Refinement>
                 nextFinishRefinements;
@@ -6108,7 +5999,7 @@ struct HipSearchExecutor::Impl {
                 nextCandidateBestSamples.Get(), reducedBest.Get(),
                 winnerSlots,
                 BetterSample{
-                        MaximizesCandidate(), PathFollow()},
+                        MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
                 DeviceSample{});
         if (error != hipSuccess ||
             !nextReductionTemporary.Allocate(reductionBytes)) {
@@ -6160,7 +6051,6 @@ struct HipSearchExecutor::Impl {
         responseOrderScratch =
                 std::move(nextResponseOrderScratch);
         simulationResume = std::move(nextSimulationResume);
-        pathScratch = std::move(nextPathScratch);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
@@ -6555,7 +6445,6 @@ struct HipSearchExecutor::Impl {
                 limits,
                 running,
                 simulationResume.Get(),
-                PathView(),
                 TemporalView());
         };
         // (asked while waiting for a slice; the kernels read the flag)
@@ -6679,7 +6568,7 @@ struct HipSearchExecutor::Impl {
                     candidateBestSamples.Get(), reducedBest.Get(),
                     winnerCount,
                     BetterSample{
-                            MaximizesCandidate(), PathFollow()},
+                            MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
                     DeviceSample{});
         }
         if (error != hipSuccess) {
@@ -6787,10 +6676,9 @@ struct HipSearchExecutor::Impl {
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
                 evaluationTickCount,
-                MaximizesCandidate(),
+                MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
                 configuration.evaluator.kind ==
                         HipSearchEvaluatorKind::Scripted,
-                PathFollow(),
                 baseline,
                 configuration.orderedAdmission,
                 configuration.captureBestState,
@@ -7606,30 +7494,6 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 impl->editStorageBytes <=
                         eventSlots *
                                 sizeof(HipSearchInputEvent);
-        if (impl->PathFollow()) {
-            if (!preparedConfiguration.pathReference) {
-                if (diagnostic != nullptr) *diagnostic = "HIP Path has no validated reference";
-                return {};
-            }
-            const auto view = preparedConfiguration.pathReference->View();
-            if (!impl->pathScratch.Allocate(candidates, preparedConfiguration.pathSettings.band) ||
-                !impl->pathPoints.Allocate(view.count) || !impl->pathArcs.Allocate(view.count)) {
-                if (diagnostic != nullptr)
-                    *diagnostic = std::string(kGpuMemoryShortfall) + "HIP Path workspace allocation failed (" +
-                            lastAllocationRefusal + "); reduce parallel samples";
-                return {};
-            }
-            hipError_t copied = hipMemcpy(impl->pathPoints.Get(), view.points,
-                    impl->pathPoints.Bytes(), hipMemcpyHostToDevice);
-            if (copied == hipSuccess)
-                copied = hipMemcpy(impl->pathArcs.Get(), view.arcs,
-                        impl->pathArcs.Bytes(), hipMemcpyHostToDevice);
-            if (copied != hipSuccess) {
-                if (diagnostic != nullptr) *diagnostic = HipFailure("uploading HIP Path reference", copied);
-                return {};
-            }
-            impl->initialUploadBytes += impl->pathPoints.Bytes() + impl->pathArcs.Bytes();
-        }
         if (!impl->shapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
             !impl->branchState.Allocate(1u) ||
@@ -7745,7 +7609,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
                 impl->reducedBest.Get(),
                 winnerSampleSlots,
                 BetterSample{
-                        impl->MaximizesCandidate(), impl->PathFollow()},
+                        MaximizesScore(preparedConfiguration.evaluator.kind, preparedConfiguration.evaluator.optionFlags)},
                 DeviceSample{});
         if (error != hipSuccess ||
             !impl->reductionTemporary.Allocate(reductionBytes)) {
