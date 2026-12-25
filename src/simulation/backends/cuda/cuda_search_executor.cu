@@ -4661,8 +4661,7 @@ __global__ __launch_bounds__(
         if (holdVelocity && sample.valid) {
             sample.valid = velocityHold.Observe(
                     tickIndex, static_cast<std::uint32_t>(configuredEvaluator.values[7]),
-                    configuredEvaluator.values[8], sample.score,
-                    static_cast<std::uint32_t>(configuredEvaluator.values[9]));
+                    configuredEvaluator.values[8], sample.score);
         }
         sample.candidateId = candidateId;
         sample.candidateSlot = slot;

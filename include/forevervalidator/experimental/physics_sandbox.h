@@ -531,7 +531,6 @@ struct PhysicsSandboxCudaVelocityEvaluator {
     PhysicsSandboxCudaVector3 point{};
     std::uint32_t holdTicks = 1u;
     double holdAllowedDrop = 0.0;  // fraction of the first tick's magnitude
-    std::uint32_t alignmentHoldTicks = 1u; // when alignment is enabled
 };
 
 struct PhysicsSandboxCudaPointEvaluator {

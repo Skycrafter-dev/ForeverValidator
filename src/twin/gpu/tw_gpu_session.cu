@@ -298,8 +298,7 @@ __device__ std::uint8_t OnTick(const JudgeConfig &c, std::uint32_t t, const View
     if (kind == JudgeKind::Velocity && s.valid &&
         (c.optionFlags & ::forevervalidator::experimental::kVelocityHoldOptionFlag) != 0u) {
         s.valid = j.velocityHold.Observe(t, static_cast<std::uint32_t>(c.values[7]),
-                                         c.values[8], s.score,
-                                         static_cast<std::uint32_t>(c.values[9]));
+                                         c.values[8], s.score);
     }
     bool precise = false;
     if (finishTime && reported && s.valid) {
