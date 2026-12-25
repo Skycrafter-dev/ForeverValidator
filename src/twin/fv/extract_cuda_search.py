@@ -67,6 +67,7 @@ ENTITIES = (
     "struct DeviceExpressionResult",
     "ReadsLatestTicks",
     "TriggerZoneValue",
+    "ReadLatestTicks",
     "EvaluateExpression",
     "RecordLatestTicks",
     "AdvanceTemporalHistory",

@@ -121,6 +121,7 @@ __device__ inline std::uint32_t CheckpointSlotOfBlock(const CudaPackedSceneHeade
 namespace experimental {
 using ::forevervalidator::experimental::ProjectBodyAngularVelocity;
 using ::forevervalidator::experimental::TemporalHistory;
+using ::forevervalidator::experimental::kMaximumTemporalPredicates;
 }  // namespace experimental
 
 namespace experimental::around_walls {
@@ -297,7 +298,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         return kJudgeDone;
     }
     if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u &&
-        e.temporalConditionInstructions == 0u) return kJudgeContinue;
+        e.temporalConditionReads == 0u) return kJudgeContinue;
     CudaCandidatePhysicsState state;
     ReadState(s, previous, cpLastSlot, c, state);
     // the tick's inputs as the car took them (not twin state: the control word's)

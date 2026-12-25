@@ -2355,6 +2355,25 @@ __device__ __noinline__ double TriggerZoneValue(
             : zones::EntrySpeed(asPoint(before.linearSpeed), asPoint(now.linearSpeed), fraction);
 }
 
+// What a read of the latest ticks answers on the tick recorded last. Its bounds
+// and slot were checked when the program was bound. On its own, so programs
+// without such a read keep the registers it needs.
+__device__ __noinline__ DeviceExpressionResult ReadLatestTicks(
+        const HipSearchConditionInstruction &instruction, const experimental::TemporalHistory &history) {
+    const auto slot = static_cast<std::uint32_t>(instruction.value);
+    const auto width = static_cast<std::uint32_t>(instruction.x);
+    if (instruction.opcode == HipSearchConditionOpcode::TicksAtLeast) {
+        const auto answer = history.ticks.AtLeast(slot, width, static_cast<std::uint32_t>(instruction.y));
+        return {answer.holds ? 1.0 : 0.0, answer.known};
+    }
+    if (instruction.opcode == HipSearchConditionOpcode::FirstTick)
+        return {history.ticks.First(slot) ? 1.0 : 0.0, true};
+    const auto answer = instruction.opcode == HipSearchConditionOpcode::TickAgo ? history.scalars.Ago(slot, width)
+                      : instruction.opcode == HipSearchConditionOpcode::SumTicks ? history.scalars.Sum(slot, width)
+                                                                                  : history.scalars.Maximum(slot, width);
+    return {answer.value, answer.known};
+}
+
 __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
         const HipSearchConditionInstruction *instructions,
         std::uint32_t instructionCount,
@@ -2375,28 +2394,6 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
     std::uint32_t size = 0u;
     for (std::uint32_t index = 0u; index < instructionCount; ++index) {
         const HipSearchConditionInstruction instruction = instructions[index];
-        if (ReadsLatestTicks(instruction.opcode)) {
-            // (its bounds and slot were checked when the program was bound)
-            if (history == nullptr || size >= 32u) return {};
-            const auto slot = static_cast<std::uint32_t>(instruction.value);
-            const auto width = static_cast<std::uint32_t>(instruction.x);
-            if (instruction.opcode == HipSearchConditionOpcode::TicksAtLeast) {
-                const auto answer = history->ticks.AtLeast(slot, width, static_cast<std::uint32_t>(instruction.y));
-                if (!answer.known) return {};
-                stack[size++] = {answer.holds ? 1.0 : 0.0};
-            } else if (instruction.opcode == HipSearchConditionOpcode::FirstTick) {
-                stack[size++] = {history->ticks.First(slot) ? 1.0 : 0.0};
-            } else {
-                const auto answer = instruction.opcode == HipSearchConditionOpcode::TickAgo
-                        ? history->scalars.Ago(slot, width)
-                        : instruction.opcode == HipSearchConditionOpcode::SumTicks
-                          ? history->scalars.Sum(slot, width) : history->scalars.Maximum(slot, width);
-                if (!answer.known) return {};
-                stack[size++] = {answer.value};
-            }
-            index += static_cast<std::uint32_t>(instruction.z);
-            continue;
-        }
         if (instruction.opcode >= HipSearchConditionOpcode::TriggerEntryTime) {
             const bool distance = instruction.opcode == HipSearchConditionOpcode::TriggerDistance;
             if (distance ? size == 0u || !stack[size - 1u].vector : size >= 32u) return {};
@@ -2500,6 +2497,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
                                                                                : round(x);
             continue;
         }
+        if (ReadsLatestTicks(instruction.opcode)) {
+            if (history == nullptr || size >= 32u) return {};
+            const DeviceExpressionResult answer = ReadLatestTicks(instructions[index], *history);   // (not the copy: it stays in registers)
+            if (!answer.valid) return {};
+            stack[size++] = {answer.value};
+            index += static_cast<std::uint32_t>(instruction.z);   // (its body was judged when the tick was recorded)
+            continue;
+        }
         if (size < 2u) return {};
         const DeviceConditionValue right = stack[--size];
         DeviceConditionValue &left = stack[size - 1u];
@@ -2532,19 +2537,19 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
     return {stack[0].x, true};
 }
 
-// The tick's answers and values of a program's reads of the latest ticks.
+// The tick's answers and values of a program's reads of the latest ticks: the
+// `count` reads at `places`, a read inside another one before it, so that the
+// outer one's body finds the inner one's answer of this tick.
 __device__ void RecordLatestTicks(
-        const HipSearchConditionInstruction *instructions, std::uint32_t count,
+        const HipSearchConditionInstruction *instructions, const std::uint32_t *places, std::uint32_t count,
         const HipCandidatePhysicsState &state, double publicTime, const double *previous,
         const HipSearchEvaluatorConfiguration &evaluator, std::int64_t stuntPoints,
         experimental::TemporalHistory &history) {
     for (std::uint32_t i = 0u; i < count; ++i) {
-        const auto &instruction = instructions[i];
-        if (!ReadsLatestTicks(instruction.opcode)) continue;
-        const auto span = static_cast<std::uint32_t>(instruction.z);
+        const auto &instruction = instructions[places[i]];
         const auto slot = static_cast<std::uint32_t>(instruction.value);
-        const auto sample = EvaluateExpression(instructions + i + 1u, span, state,
-                0u, 0.0, 0.0, 0.0, publicTime, previous, &evaluator, stuntPoints);
+        const auto sample = EvaluateExpression(&instruction + 1, static_cast<std::uint32_t>(instruction.z), state,
+                0u, 0.0, 0.0, 0.0, publicTime, previous, &evaluator, stuntPoints, &history);
         if (instruction.opcode == HipSearchConditionOpcode::TicksAtLeast) {
             history.ticks.Record(slot, sample.valid, sample.valid && sample.value != 0.0);
         } else if (instruction.opcode == HipSearchConditionOpcode::FirstTick) {
@@ -2552,23 +2557,25 @@ __device__ void RecordLatestTicks(
         } else {
             history.scalars.Record(slot, sample.valid, sample.value);
         }
-        i += span;
     }
 }
 
 // One observed tick into a candidate's history, before its programs are
-// judged. The Custom target's reads start with its time window.
-__device__ void AdvanceTemporalHistory(
+// judged. The Custom target's reads start with its time window. Only for
+// searches with such reads: on its own, so the others' tick loop has no more
+// than a call it never takes.
+__device__ __noinline__ void AdvanceTemporalHistory(
         const HipSearchEvaluatorConfiguration &evaluator,
         const HipSearchConditionInstruction *condition, const HipCandidatePhysicsState &state,
         std::int64_t publicTime, std::uint32_t tickDurationMs, bool observeTarget,
         const double *previous, std::int64_t stuntPoints, experimental::TemporalHistory &history) {
     history.Begin(publicTime, tickDurationMs, evaluator.temporalPredicateCount, evaluator.temporalScalarCount);
-    RecordLatestTicks(condition, evaluator.temporalConditionInstructions, state,
+    RecordLatestTicks(condition, evaluator.temporalReads, evaluator.temporalConditionReads, state,
                       static_cast<double>(publicTime), previous, evaluator, stuntPoints, history);
     if (observeTarget)
-        RecordLatestTicks(evaluator.scriptedInstructions, evaluator.temporalScriptedInstructions, state,
-                          static_cast<double>(publicTime), previous, evaluator, stuntPoints, history);
+        RecordLatestTicks(evaluator.scriptedInstructions, evaluator.temporalReads + evaluator.temporalConditionReads,
+                          evaluator.temporalScriptedReads, state, static_cast<double>(publicTime), previous, evaluator,
+                          stuntPoints, history);
 }
 
 __device__ bool EvaluateCondition(
