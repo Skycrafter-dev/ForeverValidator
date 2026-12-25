@@ -67,6 +67,7 @@ ENTITIES = (
     "CarTriggerDistanceAtState",
     "struct DeviceExpressionResult",
     "ReadsLatestTicks",
+    "ReadLatestTicks",
     "EvaluateExpression",
     "RecordLatestTicks",
     "AdvanceTemporalHistory",

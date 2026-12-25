@@ -2232,7 +2232,9 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
 // max_ticks) its place in a candidate's history: answers and values are
 // numbered apart, over all the programs that run together. Each read's length
 // is checked against its own program's end, never against the programs that
-// follow it in the same table. `error` says what does not fit.
+// follow it in the same table, and one inside another ends inside it. The
+// reads are listed from a program's last to its first: an inner one before
+// the one it is in. `error` says what does not fit.
 bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator,
                          simulation::CudaSearchConditionConfiguration *condition,
                          bool useVulkan, std::uint32_t tickDurationMs, std::string *error) {
@@ -2248,14 +2250,16 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
         *error = why;
         return false;
     };
-    const auto assign = [&](simulation::CudaSearchConditionInstruction *instructions, std::uint32_t size) {
-        for (std::uint32_t i = 0u; i < size; ++i) {
+    const auto places = [&] { return evaluator->temporalPredicateCount + evaluator->temporalScalarCount; };
+    // `size` instructions of the table from `first`
+    const auto assign = [&](simulation::CudaSearchConditionInstruction *table, std::uint32_t first, std::uint32_t size) {
+        auto *instructions = table + first;
+        for (std::uint32_t i = size; i-- > 0u;) {
             auto &code = instructions[i];
             if (!reads(code.opcode)) continue;
             if (useVulkan) return fail("reads of the latest ticks are not available on Vulkan");
             if (tickDurationMs != 10u) return fail("reads of the latest ticks need 10 ms ticks");
-            if (evaluator->temporalPredicateCount + evaluator->temporalScalarCount >=
-                experimental::kMaximumTemporalPredicates)
+            if (places() >= experimental::kMaximumTemporalPredicates)
                 return fail("the conditions and the target read the latest ticks in too many places");
             constexpr double kTicks = experimental::kMaximumTemporalTicks;
             // (x, y: the matches wanted and the ticks looked at; the age and age + 1; the ticks twice)
@@ -2266,39 +2270,35 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
             if (!shape || code.value != Source::Position || i + 1u >= size ||
                 !integral(code.z, 1, static_cast<double>(size - i - 1u)))
                 return fail("invalid read of the latest ticks");
-            const auto span = static_cast<std::uint32_t>(code.z);
-            for (std::uint32_t j = i + 1u; j <= i + span; ++j) {
+            const auto end = i + static_cast<std::uint32_t>(code.z);
+            for (std::uint32_t j = i + 1u; j <= end; ++j) {
                 const auto &p = instructions[j];
-                if (reads(p.opcode)) return fail("a read of the latest ticks cannot be inside another one");
+                if (reads(p.opcode) && p.z > static_cast<double>(end - j)) return fail("invalid read of the latest ticks");
                 if ((p.opcode == Op::Scalar || p.opcode == Op::Vector || p.opcode == Op::Previous) &&
                     (p.value == Source::Iterations || p.value == Source::LastImprovementTime ||
                      p.value == Source::LastRestartTime || p.value == Source::CurrentTime))
                     return fail("a read of the latest ticks cannot contain the search's own clock");
             }
+            evaluator->temporalReads[places()] = first + i;
             code.value = static_cast<Source>(code.opcode == Op::TicksAtLeast ? evaluator->temporalPredicateCount++
                                                                            : evaluator->temporalScalarCount++);
-            i += span;
         }
         return true;
     };
-    const auto places = [&] { return evaluator->temporalPredicateCount + evaluator->temporalScalarCount; };
     if (condition != nullptr) {
         auto *instructions = condition->instructions.data();
-        if (!assign(instructions, condition->plainInstructionCount)) return false;
+        if (!assign(instructions, 0u, condition->plainInstructionCount)) return false;
         for (std::uint32_t i = 0u; i < evaluator->conditionWindowCount; ++i) {
             const auto &window = evaluator->conditionWindows[i];
-            if (!assign(instructions + window.first, window.count)) return false;
+            if (!assign(instructions, window.first, window.count)) return false;
         }
-        if (places() != 0u)
-            evaluator->temporalConditionInstructions = static_cast<std::uint32_t>(condition->instructions.size());
     }
-    const auto before = places();
+    evaluator->temporalConditionReads = places();
     for (std::uint32_t i = 0u; i < evaluator->scriptedObjectiveCount; ++i) {
         const auto &objective = evaluator->scriptedObjectives[i];
-        if (!assign(evaluator->scriptedInstructions + objective.firstInstruction, objective.instructionCount)) return false;
-        if (places() != before)
-            evaluator->temporalScriptedInstructions = objective.firstInstruction + objective.instructionCount;
+        if (!assign(evaluator->scriptedInstructions, objective.firstInstruction, objective.instructionCount)) return false;
     }
+    evaluator->temporalScriptedReads = places() - evaluator->temporalConditionReads;
     return true;
 }
 

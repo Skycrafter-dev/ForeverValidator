@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <forevervalidator/experimental/native_search_path_reference.h>
+#include <forevervalidator/experimental/temporal_ticks.h>
 
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/backends/cuda/cuda_timeline_executor.h"
@@ -291,12 +292,15 @@ struct CudaSearchEvaluatorConfiguration {
     std::int32_t distanceShapeWheels[CudaSearchMaximumDistanceShapes]{}; // -1 for chassis
     // The programs' reads of the latest ticks (experimental::TemporalHistory,
     // one per candidate): ticks_at_least answers and value channels over the
-    // condition and Custom programs together, and how many instructions of
-    // each to look for them in. An instruction's `value` is its slot.
+    // condition and Custom programs together. An instruction's `value` is its
+    // slot. temporalReads: where they are, in the order a tick is recorded (a
+    // read inside another one before it): the condition instructions' reads,
+    // then the Custom target's.
     std::uint32_t temporalPredicateCount = 0u;
     std::uint32_t temporalScalarCount = 0u;
-    std::uint32_t temporalConditionInstructions = 0u;
-    std::uint32_t temporalScriptedInstructions = 0u;
+    std::uint32_t temporalConditionReads = 0u;
+    std::uint32_t temporalScriptedReads = 0u;
+    std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
 };
 
 struct CudaSearchConditionConfiguration {

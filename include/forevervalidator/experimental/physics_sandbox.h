@@ -727,11 +727,13 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     // other map modes and where the judge has no native Stunts sample.
     StuntPoints,
     // Reads of the latest 10 ms ticks, this one included. Each is followed by
-    // the z instructions of its own one-number expression, which reads no
-    // other tick and not the search's clock; that expression is evaluated on
-    // every tick, and its latest 32 results are kept per attempt. At most 8 of
-    // them in all the programs of a search; value is Position (the search
-    // puts its place there). No value until every tick it looks at had one.
+    // the z instructions of its own one-number expression, which does not read
+    // the search's clock; that expression is evaluated on every tick, and its
+    // latest 32 results are kept per attempt. The expression may have such
+    // reads in it: theirs are the answers of the tick it is evaluated on. At
+    // most 8 of them in all the programs of a search, inner ones counted;
+    // value is Position (the search puts its place there). No value until
+    // every tick it looks at had one.
     // Whether at least x of the last y ticks (1 <= x <= y <= 32) were not 0.
     TicksAtLeast,
     // The value x ticks ago (0..31; y = x + 1).
