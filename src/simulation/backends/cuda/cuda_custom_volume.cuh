@@ -3,7 +3,6 @@
 #include "simulation/backends/cuda/cuda_search_executor.h"
 
 #include <cmath>
-#include <forevervalidator/experimental/trigger_blend.h>
 
 #if defined(__CUDACC__)
 #define FV_VOLUME_HD __host__ __device__
@@ -51,22 +50,6 @@ FV_VOLUME_HD inline bool Contains(const CudaSearchEvaluatorConfiguration &volume
         }
     }
     return inside;
-}
-
-FV_VOLUME_HD inline double DistanceSquared(const CudaSearchEvaluatorConfiguration &volume,
-                                             const Point &point) {
-    namespace blend = forevervalidator::experimental::trigger_blend;
-    const double depthGap = blend::AxisGap(point.normal, 0.0, volume.values[3]);
-    if (Contains(volume, {point.x, point.y, 0.0})) return depthGap * depthGap;
-    double planarSquared = 1e300;
-    for (std::uint32_t i = 0u, previous = volume.customVolumeVertexCount - 1u;
-         i < volume.customVolumeVertexCount; previous = i++) {
-        const auto &a = volume.customVolumeVertices[previous];
-        const auto &b = volume.customVolumeVertices[i];
-        planarSquared = fmin(planarSquared,
-                blend::EdgeDistanceSquared(point.x, point.y, a[0], a[1], b[0], b[1]));
-    }
-    return planarSquared + depthGap * depthGap;
 }
 
 FV_VOLUME_HD inline void AddCandidate(double *values, std::uint32_t *count,

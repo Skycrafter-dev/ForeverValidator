@@ -11,7 +11,7 @@
 
 namespace forevervalidator::experimental::pose_secondary {
 
-enum class Mode : std::uint32_t { Off, Speed, Time, Point };
+enum class Mode : std::uint32_t { Off, Speed, Time };
 
 // Kept apart from direction, entry weighting, and sustained-velocity bits.
 inline constexpr std::uint32_t kModeShift = 11u;
@@ -34,13 +34,9 @@ struct Vector {
     double x = 0.0, y = 0.0, z = 0.0;
 };
 
-FV_POSE_SECONDARY_HD inline double Metric(Mode mode, double timeMs, Vector position,
-                                         Vector velocity, Vector point) {
+FV_POSE_SECONDARY_HD inline double Metric(Mode mode, double timeMs, Vector velocity) {
     if (mode == Mode::Time) return timeMs;
-    Vector offset = velocity;
-    if (mode == Mode::Point)
-        offset = {position.x - point.x, position.y - point.y, position.z - point.z};
-    return sqrt((offset.x * offset.x + offset.y * offset.y) + offset.z * offset.z);
+    return sqrt((velocity.x * velocity.x + velocity.y * velocity.y) + velocity.z * velocity.z);
 }
 
 // The existing Pose judge minimizes a nonnegative error. Give only a

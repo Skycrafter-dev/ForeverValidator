@@ -548,7 +548,6 @@ struct PhysicsSandboxCudaPoseEvaluator {
     // By default every tick is ranked only by weighted pose error.
     pose_secondary::Mode secondaryMode = pose_secondary::Mode::Off;
     double secondaryTolerance = 0.0;
-    PhysicsSandboxCudaVector3 secondaryPoint{};
 };
 
 struct PhysicsSandboxCudaVolumeEntryEvaluator {
@@ -556,8 +555,6 @@ struct PhysicsSandboxCudaVolumeEntryEvaluator {
     PhysicsSandboxCudaVector3 maximum{};
     // Scores the speed at entry (higher is better) instead of its time.
     bool entrySpeed = false;
-    // -1 keeps the time/speed measure. 0..100 selects weighted trigger entry.
-    std::int32_t speedWeightPercent = -1;
 };
 
 // A simple polygon extruded along the selected plane's positive normal.
@@ -569,8 +566,6 @@ struct PhysicsSandboxCudaCustomVolumeEntryEvaluator {
     double depth = 1.0;
     std::vector<PhysicsSandboxCudaVector3> polygon;
     bool entrySpeed = false;
-    // -1 keeps the time/speed measure. 0..100 selects weighted trigger entry.
-    std::int32_t speedWeightPercent = -1;
 };
 
 // Distance from the car's collision shapes to a checkpoint or the finish,
@@ -725,6 +720,22 @@ enum class PhysicsSandboxCudaConditionOpcode : std::uint32_t {
     // The sum and the largest of the last x ticks' values (1..32; y = x).
     SumTicks,
     MaxTicks,
+    // Scripted targets only, and like the reads above (one of the 8, its own
+    // expression in the z instructions after it; x = y = 1): 1 on the first
+    // tick since the target's window started where that expression has a value
+    // that is not 0, and 0 on every other tick, the later ones where it is
+    // true again included.
+    FirstTick,
+    // Scripted targets only: a box or a shape of the map, whose numbers are in
+    // the program too (experimental/trigger_zone.h says where).
+    // On the tick whose step takes the car's position into it from outside,
+    // the race time (s) and the car's speed (m/s) at the point of that step
+    // where it gets in; 0 on every other tick.
+    TriggerEntryTime,
+    TriggerEntrySpeed,
+    // The point on top of the stack (a vector) replaced by its distance to the
+    // zone, 0 inside it.
+    TriggerDistance,
 };
 
 inline constexpr std::uint32_t PhysicsSandboxCudaMaximumPreviousValues = 8u;

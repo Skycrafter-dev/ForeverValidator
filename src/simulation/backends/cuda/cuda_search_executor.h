@@ -112,6 +112,11 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     TickAgo,
     SumTicks,
     MaxTicks,
+    FirstTick,
+    // A box or a shape of the map (experimental/trigger_zone.h).
+    TriggerEntryTime,
+    TriggerEntrySpeed,
+    TriggerDistance,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {
@@ -212,7 +217,6 @@ inline constexpr std::uint32_t CudaSearchMaximumDistanceTriggers = 128u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t CudaSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t CudaSearchEntrySpeed = 0x100u;
-inline constexpr std::uint32_t CudaSearchVolumeBlend = 0x200u;
 
 struct CudaSearchScriptedObjective {
     std::uint32_t kind = 0u;
@@ -255,10 +259,7 @@ struct CudaSearchEvaluatorConfiguration {
     // built for.
     const unsigned char *aroundWalls = nullptr;
     std::uint64_t aroundWallsOffsets[CudaSearchMaximumDistanceTriggers]{};
-    union {
-        double bodyCenter[3]{};      // Distance around walls.
-        double poseSecondaryPoint[3];  // Pose qualifier with Point selected.
-    };
+    double bodyCenter[3]{};
     double bodyRadius = 0.0;
     // The wheels' rest poses on the body (basis X, Y, Z, translation), for
     // the twin: it places a wheel's collision shape from its suspension
