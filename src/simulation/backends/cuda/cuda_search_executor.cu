@@ -3026,13 +3026,8 @@ __device__ DeviceSample EvaluateState(
         const auto mode = secondary::FromFlags(evaluator.optionFlags);
         if (secondary::Qualifies(mode, result.score, evaluator.values[14])) {
             const GmVec3 &velocity = state.body.current.linearSpeed;
-            secondary::Vector point{};
-            if (mode == secondary::Mode::Point)
-                point = {evaluator.poseSecondaryPoint[0], evaluator.poseSecondaryPoint[1],
-                         evaluator.poseSecondaryPoint[2]};
             result.score = secondary::Rank(mode, secondary::Metric(
-                    mode, currentTimeMs, {position.x, position.y, position.z},
-                    {velocity.x, velocity.y, velocity.z}, point));
+                    mode, currentTimeMs, {velocity.x, velocity.y, velocity.z}));
         }
         result.detail0 = positionError;
         result.detail1 = rotationError;

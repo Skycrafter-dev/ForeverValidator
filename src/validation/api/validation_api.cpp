@@ -2660,11 +2660,6 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     }
                     result.optionFlags = pose_secondary::Flags(evaluator.secondaryMode);
                     result.values[14] = evaluator.secondaryTolerance;
-                    if (evaluator.secondaryMode == pose_secondary::Mode::Point) {
-                        result.poseSecondaryPoint[0] = evaluator.secondaryPoint.x;
-                        result.poseSecondaryPoint[1] = evaluator.secondaryPoint.y;
-                        result.poseSecondaryPoint[2] = evaluator.secondaryPoint.z;
-                    }
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaVolumeEntryEvaluator>) {
@@ -4712,18 +4707,9 @@ PromotePhysicsSandboxCudaSearchSession(
                     &configuration.evaluator)) {
             using pose_secondary::Mode;
             const auto mode = pose->secondaryMode;
-            const auto coordinateValid = [](double coordinate) {
-                // Very large finite coordinates can otherwise overflow the
-                // squared distance used by the device.
-                return std::abs(coordinate) <= 1e30;
-            };
-            if ((mode != Mode::Off && mode != Mode::Speed && mode != Mode::Time &&
-                 mode != Mode::Point) ||
+            if ((mode != Mode::Off && mode != Mode::Speed && mode != Mode::Time) ||
                 (mode != Mode::Off && (!std::isfinite(pose->secondaryTolerance) ||
-                                       pose->secondaryTolerance < 0.0)) ||
-                (mode == Mode::Point && (!coordinateValid(pose->secondaryPoint.x) ||
-                                        !coordinateValid(pose->secondaryPoint.y) ||
-                                        !coordinateValid(pose->secondaryPoint.z)))) {
+                                       pose->secondaryTolerance < 0.0))) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
                                     "invalid pose secondary objective"));

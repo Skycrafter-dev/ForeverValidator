@@ -551,7 +551,6 @@ struct PhysicsSandboxCudaPoseEvaluator {
     // By default every tick is ranked only by weighted pose error.
     pose_secondary::Mode secondaryMode = pose_secondary::Mode::Off;
     double secondaryTolerance = 0.0;
-    PhysicsSandboxCudaVector3 secondaryPoint{};
 };
 
 struct PhysicsSandboxCudaVolumeEntryEvaluator {

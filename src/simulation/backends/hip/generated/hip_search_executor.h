@@ -267,10 +267,7 @@ struct HipSearchEvaluatorConfiguration {
     // built for.
     const unsigned char *aroundWalls = nullptr;
     std::uint64_t aroundWallsOffsets[HipSearchMaximumDistanceTriggers]{};
-    union {
-        double bodyCenter[3]{};      // Distance around walls.
-        double poseSecondaryPoint[3];  // Pose qualifier with Point selected.
-    };
+    double bodyCenter[3]{};
     double bodyRadius = 0.0;
     // The wheels' rest poses on the body (basis X, Y, Z, translation), for
     // the twin: it places a wheel's collision shape from its suspension
