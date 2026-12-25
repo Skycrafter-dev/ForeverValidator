@@ -2562,7 +2562,7 @@ private:
         const bool poseSecondary = kind == CudaSearchEvaluatorKind::Pose &&
                 (config_.evaluator.optionFlags & experimental::pose_secondary::kModeMask) != 0u;
         gpuTargets_ = stuntsBranch_ || fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
-                      (config_.evaluator.optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u ||
+                      (config_.evaluator.optionFlags & CudaSearchEntrySpeed) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
                        kind != CudaSearchEvaluatorKind::StuntPoints && kind != CudaSearchEvaluatorKind::FinishTime);

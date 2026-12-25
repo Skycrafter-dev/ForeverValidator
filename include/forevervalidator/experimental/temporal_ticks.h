@@ -58,6 +58,19 @@ struct TemporalTickHistory {
         matched[slot] |= static_cast<std::uint32_t>(available && holds);
     }
 
+    // The slot of a program's first(): bit 0 says the rule holds on this tick,
+    // bit 1 that it held on an earlier one. Begin moves both up, so anything
+    // left there after it means an earlier tick, however long ago.
+    FV_TICK_HISTORY_INLINE void RecordFirst(std::uint32_t slot, bool holds) {
+        if (slot >= kMaximumTemporalPredicates) return;
+        known[slot] |= 1u;
+        matched[slot] = (matched[slot] != 0u ? 2u : 0u) | static_cast<std::uint32_t>(holds);
+    }
+
+    FV_TICK_HISTORY_INLINE bool First(std::uint32_t slot) const {
+        return slot < kMaximumTemporalPredicates && matched[slot] == 1u;
+    }
+
     FV_TICK_HISTORY_INLINE TemporalTickResult AtLeast(std::uint32_t slot, std::uint32_t count,
                                                 std::uint32_t length) const {
         if (slot >= kMaximumTemporalPredicates || count == 0u || count > length ||

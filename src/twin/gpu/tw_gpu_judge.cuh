@@ -15,7 +15,7 @@
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/pose_secondary.h>
-#include <forevervalidator/experimental/trigger_blend.h>
+#include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/tmi_car_angles.h>
 

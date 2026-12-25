@@ -31,6 +31,7 @@
 #include "simulation/runtime/replay_simulation_session.h"
 #include "simulation/backends/gpu_memory_budget.h"
 #include <forevervalidator/experimental/temporal_history.h>
+#include <forevervalidator/experimental/trigger_zone.h>
 #include "simulation/backends/simulation_backend.h"
 #include "simulation/backends/twin/twin_backend.h"
 #if FOREVERVALIDATOR_HAS_HIP
@@ -2239,7 +2240,8 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
     using Op = simulation::CudaSearchConditionOpcode;
     using Source = simulation::CudaSearchConditionValue;
     const auto reads = [](Op op) {
-        return op == Op::TicksAtLeast || op == Op::TickAgo || op == Op::SumTicks || op == Op::MaxTicks;
+        return op == Op::TicksAtLeast || op == Op::TickAgo || op == Op::SumTicks || op == Op::MaxTicks ||
+               op == Op::FirstTick;
     };
     const auto integral = [](double x, double lo, double hi) {
         return x >= lo && x <= hi && std::floor(x) == x;
@@ -2248,10 +2250,12 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
         *error = why;
         return false;
     };
-    const auto assign = [&](simulation::CudaSearchConditionInstruction *instructions, std::uint32_t size) {
+    const auto assign = [&](simulation::CudaSearchConditionInstruction *instructions, std::uint32_t size, bool target) {
         for (std::uint32_t i = 0u; i < size; ++i) {
             auto &code = instructions[i];
             if (!reads(code.opcode)) continue;
+            if (code.opcode == Op::FirstTick && !target)
+                return fail("first() is for scripted targets: a condition has no window it starts with");
             if (useVulkan) return fail("reads of the latest ticks are not available on Vulkan");
             if (tickDurationMs != 10u) return fail("reads of the latest ticks need 10 ms ticks");
             if (evaluator->temporalPredicateCount + evaluator->temporalScalarCount >=
@@ -2260,7 +2264,8 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
             constexpr double kTicks = experimental::kMaximumTemporalTicks;
             // (x, y: the matches wanted and the ticks looked at; the age and age + 1; the ticks twice)
             const bool shape = integral(code.y, 1, kTicks) &&
-                    (code.opcode == Op::TicksAtLeast ? integral(code.x, 1, code.y)
+                    (code.opcode == Op::FirstTick ? code.x == 1 && code.y == 1
+                     : code.opcode == Op::TicksAtLeast ? integral(code.x, 1, code.y)
                      : code.opcode == Op::TickAgo ? integral(code.x, 0, kTicks - 1) && code.y == code.x + 1
                                                   : code.x == code.y);
             if (!shape || code.value != Source::Position || i + 1u >= size ||
@@ -2275,8 +2280,9 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
                      p.value == Source::LastRestartTime || p.value == Source::CurrentTime))
                     return fail("a read of the latest ticks cannot contain the search's own clock");
             }
-            code.value = static_cast<Source>(code.opcode == Op::TicksAtLeast ? evaluator->temporalPredicateCount++
-                                                                           : evaluator->temporalScalarCount++);
+            const bool answers = code.opcode == Op::TicksAtLeast || code.opcode == Op::FirstTick;
+            code.value = static_cast<Source>(answers ? evaluator->temporalPredicateCount++
+                                                     : evaluator->temporalScalarCount++);
             i += span;
         }
         return true;
@@ -2284,10 +2290,10 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
     const auto places = [&] { return evaluator->temporalPredicateCount + evaluator->temporalScalarCount; };
     if (condition != nullptr) {
         auto *instructions = condition->instructions.data();
-        if (!assign(instructions, condition->plainInstructionCount)) return false;
+        if (!assign(instructions, condition->plainInstructionCount, false)) return false;
         for (std::uint32_t i = 0u; i < evaluator->conditionWindowCount; ++i) {
             const auto &window = evaluator->conditionWindows[i];
-            if (!assign(instructions + window.first, window.count)) return false;
+            if (!assign(instructions + window.first, window.count, false)) return false;
         }
         if (places() != 0u)
             evaluator->temporalConditionInstructions = static_cast<std::uint32_t>(condition->instructions.size());
@@ -2295,9 +2301,39 @@ bool BindLatestTickReads(simulation::CudaSearchEvaluatorConfiguration *evaluator
     const auto before = places();
     for (std::uint32_t i = 0u; i < evaluator->scriptedObjectiveCount; ++i) {
         const auto &objective = evaluator->scriptedObjectives[i];
-        if (!assign(evaluator->scriptedInstructions + objective.firstInstruction, objective.instructionCount)) return false;
+        if (!assign(evaluator->scriptedInstructions + objective.firstInstruction, objective.instructionCount, true)) return false;
         if (places() != before)
             evaluator->temporalScriptedInstructions = objective.firstInstruction + objective.instructionCount;
+    }
+    return true;
+}
+
+// The boxes and shapes a scripted target's programs carry
+// (experimental/trigger_zone.h), and where they can be.
+bool CheckTriggerZones(const simulation::CudaSearchEvaluatorConfiguration &evaluator,
+                       const simulation::CudaSearchConditionConfiguration *condition,
+                       bool useVulkan, std::uint32_t tickDurationMs, std::string *error) {
+    namespace zones = experimental::trigger_zone;
+    using Instruction = simulation::CudaSearchConditionInstruction;
+    using Op = simulation::CudaSearchConditionOpcode;
+    const auto fail = [&](const char *why) {
+        *error = why;
+        return false;
+    };
+    const auto zone = [](const Instruction &code) { return code.opcode >= Op::TriggerEntryTime; };
+    if (condition != nullptr && std::any_of(condition->instructions.begin(), condition->instructions.end(), zone))
+        return fail("entry_time and entry_speed are for scripted targets, not conditions");
+    for (std::uint32_t objective = 0u; objective < evaluator.scriptedObjectiveCount; ++objective) {
+        const auto &program = evaluator.scriptedObjectives[objective];
+        const Instruction *const first = evaluator.scriptedInstructions + program.firstInstruction;
+        if (std::none_of(first, first + program.instructionCount, zone)) continue;
+        if (useVulkan) return fail("entries into a box or shape, and distances to a drawn shape, are not available in a scripted target on Vulkan");
+        if (static_cast<double>(tickDurationMs) != zones::kTickMs) return fail("a trigger's entry needs 10 ms ticks");
+        if (std::any_of(first, first + program.instructionCount,
+                        [](const Instruction &code) { return code.opcode > Op::TriggerDistance; }) ||
+            !zones::Whole(first, program.instructionCount, zone,
+                          [](const Instruction &code) { return code.opcode == Op::ConstantVector; }))
+            return fail("invalid trigger in a scripted target");
     }
     return true;
 }
@@ -2674,10 +2710,6 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.optionFlags = evaluator.entrySpeed
                             ? simulation::CudaSearchEntrySpeed
                             : 0u;
-                    if (evaluator.speedWeightPercent >= 0) {
-                        result.optionFlags |= simulation::CudaSearchVolumeBlend;
-                        result.values[6] = evaluator.speedWeightPercent;
-                    }
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaCustomVolumeEntryEvaluator>) {
@@ -2691,10 +2723,6 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[1] = evaluator.origin.y;
                     result.values[2] = evaluator.origin.z;
                     result.values[3] = evaluator.depth;
-                    if (evaluator.speedWeightPercent >= 0) {
-                        result.optionFlags |= simulation::CudaSearchVolumeBlend;
-                        result.values[6] = evaluator.speedWeightPercent;
-                    }
                     result.customVolumeVertexCount = static_cast<std::uint32_t>(evaluator.polygon.size());
                     for (std::size_t i = 0u; i < evaluator.polygon.size(); ++i) {
                         result.customVolumeVertices[i][0] = evaluator.polygon[i].x;
@@ -4678,20 +4706,6 @@ PromotePhysicsSandboxCudaSearchSession(
                                     "scripted GPU incumbent objective count differs"));
             }
         }
-        const bool validTriggerWeight = std::visit([](const auto &evaluator) {
-            using T = std::decay_t<decltype(evaluator)>;
-            if constexpr (std::is_same_v<T, PhysicsSandboxCudaVolumeEntryEvaluator> ||
-                          std::is_same_v<T, PhysicsSandboxCudaCustomVolumeEntryEvaluator>) {
-                return evaluator.speedWeightPercent >= -1 && evaluator.speedWeightPercent <= 100 &&
-                        (evaluator.speedWeightPercent < 0 || !evaluator.entrySpeed);
-            }
-            return true;
-        }, configuration.evaluator);
-        if (!validTriggerWeight) {
-            return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
-                    SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                "trigger weight needs one percentage between 0 and 100"));
-        }
         if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(
                     &configuration.evaluator)) {
             if (velocity->holdTicks < 1u || velocity->holdTicks > kMaxVelocityHoldTicks ||
@@ -4764,7 +4778,7 @@ PromotePhysicsSandboxCudaSearchSession(
             } else if (const auto *volume = std::get_if<
                                PhysicsSandboxCudaVolumeEntryEvaluator>(
                                        &configuration.evaluator)) {
-                unsupported = volume->entrySpeed || volume->speedWeightPercent >= 0;
+                unsupported = volume->entrySpeed;
             }
             if (unsupported) {
                 return PhysicsSandboxResult<
@@ -4902,7 +4916,9 @@ PromotePhysicsSandboxCudaSearchSession(
                                 "distances to the wheels' geometry are not available on Vulkan"));
         }
         std::string latestTicksError;
-        if (!BindLatestTickReads(&internal.evaluator, internal.condition ? &*internal.condition : nullptr,
+        if (!CheckTriggerZones(internal.evaluator, internal.condition ? &*internal.condition : nullptr,
+                               useVulkan, tickDurationMs, &latestTicksError) ||
+            !BindLatestTickReads(&internal.evaluator, internal.condition ? &*internal.condition : nullptr,
                                  useVulkan, tickDurationMs, &latestTicksError)) {
             return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                     SearchError(PhysicsSandboxErrorCode::InvalidRequest, latestTicksError));

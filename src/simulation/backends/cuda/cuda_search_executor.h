@@ -115,6 +115,11 @@ enum class CudaSearchConditionOpcode : std::uint32_t {
     TickAgo,
     SumTicks,
     MaxTicks,
+    FirstTick,
+    // A box or a shape of the map (experimental/trigger_zone.h).
+    TriggerEntryTime,
+    TriggerEntrySpeed,
+    TriggerDistance,
 };
 
 enum class CudaSearchConditionValue : std::uint32_t {
@@ -222,7 +227,6 @@ inline constexpr std::uint32_t CudaSearchMaximumDistanceTriggers = 128u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t CudaSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t CudaSearchEntrySpeed = 0x100u;
-inline constexpr std::uint32_t CudaSearchVolumeBlend = 0x200u;
 
 struct CudaSearchScriptedObjective {
     std::uint32_t kind = 0u;

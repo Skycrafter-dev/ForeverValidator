@@ -9,6 +9,7 @@
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include <forevervalidator/experimental/temporal_history.h>
+#include <forevervalidator/experimental/trigger_zone.h>
 #include "simulation/backends/gpu_memory_budget.h"
 #include "simulation/backends/run_on_threads.h"
 
@@ -2337,7 +2338,28 @@ struct DeviceExpressionResult {
 };
 
 __device__ bool ReadsLatestTicks(CudaSearchConditionOpcode opcode) {
-    return opcode >= CudaSearchConditionOpcode::TicksAtLeast && opcode <= CudaSearchConditionOpcode::MaxTicks;
+    return opcode >= CudaSearchConditionOpcode::TicksAtLeast && opcode <= CudaSearchConditionOpcode::FirstTick;
+}
+
+// TriggerEntryTime, TriggerEntrySpeed and TriggerDistance (`point`'s): where
+// `use` finds the zone's numbers was checked when the program was bound.
+__device__ __noinline__ double TriggerZoneValue(
+        const CudaSearchConditionInstruction *use,
+        const CudaCandidatePhysicsState &state,
+        double raceTimeMs,
+        const DeviceConditionValue &point) {
+    namespace zones = ::forevervalidator::experimental::trigger_zone;
+    const CudaSearchConditionInstruction *const zone = zones::Zone(use);
+    if (use->opcode == CudaSearchConditionOpcode::TriggerDistance)
+        return zones::Distance(zone, {point.x, point.y, point.z});
+    const auto asPoint = [](const GmVec3 &value) -> zones::Point { return {value.x, value.y, value.z}; };
+    const CHmsDyna::CHmsStateDyna &before = state.body.temporary;
+    const CHmsDyna::CHmsStateDyna &now = state.body.current;
+    double fraction = 0.0;
+    if (!zones::Enters(zone, asPoint(before.position), asPoint(now.position), &fraction)) return 0.0;
+    return use->opcode == CudaSearchConditionOpcode::TriggerEntryTime
+            ? zones::EntrySeconds(raceTimeMs, fraction)
+            : zones::EntrySpeed(asPoint(before.linearSpeed), asPoint(now.linearSpeed), fraction);
 }
 
 __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
@@ -2369,6 +2391,8 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
                 const auto answer = history->ticks.AtLeast(slot, width, static_cast<std::uint32_t>(instruction.y));
                 if (!answer.known) return {};
                 stack[size++] = {answer.holds ? 1.0 : 0.0};
+            } else if (instruction.opcode == CudaSearchConditionOpcode::FirstTick) {
+                stack[size++] = {history->ticks.First(slot) ? 1.0 : 0.0};
             } else {
                 const auto answer = instruction.opcode == CudaSearchConditionOpcode::TickAgo
                         ? history->scalars.Ago(slot, width)
@@ -2377,6 +2401,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
                 if (!answer.known) return {};
                 stack[size++] = {answer.value};
             }
+            index += static_cast<std::uint32_t>(instruction.z);
+            continue;
+        }
+        if (instruction.opcode >= CudaSearchConditionOpcode::TriggerEntryTime) {
+            const bool distance = instruction.opcode == CudaSearchConditionOpcode::TriggerDistance;
+            if (distance ? size == 0u || !stack[size - 1u].vector : size >= 32u) return {};
+            if (!distance) stack[size++] = {};
+            stack[size - 1u] = {TriggerZoneValue(instructions + index, state, raceTimeMs, stack[size - 1u])};
             index += static_cast<std::uint32_t>(instruction.z);
             continue;
         }
@@ -2522,6 +2554,8 @@ __device__ void RecordLatestTicks(
                 0u, 0.0, 0.0, 0.0, publicTime, previous, &evaluator, stuntPoints);
         if (instruction.opcode == CudaSearchConditionOpcode::TicksAtLeast) {
             history.ticks.Record(slot, sample.valid, sample.valid && sample.value != 0.0);
+        } else if (instruction.opcode == CudaSearchConditionOpcode::FirstTick) {
+            history.ticks.RecordFirst(slot, sample.valid && sample.value != 0.0);
         } else {
             history.scalars.Record(slot, sample.valid, sample.value);
         }
@@ -3034,67 +3068,42 @@ __device__ DeviceSample EvaluateState(
         result.valid = true;
         break;
     }
-    case CudaSearchEvaluatorKind::VolumeEntry: {
-        if (*reported || ContainsVolume(evaluator, previousPosition)) return result;
-        namespace blend = forevervalidator::experimental::trigger_blend;
-        const bool blended = (evaluator.optionFlags & CudaSearchVolumeBlend) != 0u;
-        double fraction = 0.0;
-        if (!SegmentEntry(evaluator, previousPosition, position, &fraction)) {
-            if (blended) {
-                const double distanceSquared = blend::BoxDistanceSquared(
-                        position.x, position.y, position.z, evaluator.values, evaluator.values + 3u);
-                if (distanceSquared < 1e300) {
-                    result.score = -distanceSquared;
-                    result.detail0 = sqrt(distanceSquared);
-                    result.valid = true;
-                }
-            }
+    case CudaSearchEvaluatorKind::VolumeEntry:
+        if (*reported || ContainsVolume(evaluator, previousPosition)) {
             return result;
-        }
-        *reported = true;
-        result.timeMs = previousTimeMs + fraction * (currentTimeMs - previousTimeMs);
-        if (blended || (evaluator.optionFlags & CudaSearchEntrySpeed) != 0u) {
-            const double speed = EntrySpeed(previousVelocity, state.body.current.linearSpeed, fraction);
-            result.score = blended ? blend::EntryScore(static_cast<int>(evaluator.values[6]),
-                                                        result.timeMs, speed) : speed;
-            if (blended) result.detail1 = speed;
         } else {
-            result.score = result.timeMs;
+            double fraction = 0.0;
+            if (!SegmentEntry(
+                        evaluator, previousPosition, position,
+                        &fraction)) {
+                return result;
+            }
+            *reported = true;
+            result.timeMs = previousTimeMs +
+                    fraction * (currentTimeMs - previousTimeMs);
+            result.score = (evaluator.optionFlags & CudaSearchEntrySpeed) != 0u
+                    ? EntrySpeed(previousVelocity,
+                                 state.body.current.linearSpeed, fraction)
+                    : result.timeMs;
+            result.valid = true;
         }
-        result.valid = true;
         break;
-    }
     case CudaSearchEvaluatorKind::CustomVolumeEntry: {
         using namespace cuda::custom_volume;
-        namespace blend = forevervalidator::experimental::trigger_blend;
         if (*reported || Contains(evaluator, Project(evaluator,
-                    previousPosition.x, previousPosition.y, previousPosition.z))) return result;
-        const bool blended = (evaluator.optionFlags & CudaSearchVolumeBlend) != 0u;
+                    previousPosition.x, previousPosition.y, previousPosition.z))) {
+            return result;
+        }
         double fraction = 0.0;
         if (!cuda::custom_volume::SegmentEntry(evaluator,
                     previousPosition.x, previousPosition.y, previousPosition.z,
-                    position.x, position.y, position.z, &fraction)) {
-            if (blended) {
-                const double distanceSquared = DistanceSquared(evaluator,
-                        Project(evaluator, position.x, position.y, position.z));
-                if (distanceSquared < 1e300) {
-                    result.score = -distanceSquared;
-                    result.detail0 = sqrt(distanceSquared);
-                    result.valid = true;
-                }
-            }
-            return result;
-        }
+                    position.x, position.y, position.z, &fraction)) return result;
         *reported = true;
         result.timeMs = previousTimeMs + fraction * (currentTimeMs - previousTimeMs);
-        if (blended || (evaluator.optionFlags & CudaSearchEntrySpeed) != 0u) {
-            const double speed = EntrySpeed(previousVelocity, state.body.current.linearSpeed, fraction);
-            result.score = blended ? blend::EntryScore(static_cast<int>(evaluator.values[6]),
-                                                        result.timeMs, speed) : speed;
-            if (blended) result.detail1 = speed;
-        } else {
-            result.score = result.timeMs;
-        }
+        result.score = (evaluator.optionFlags & CudaSearchEntrySpeed) != 0u
+                ? EntrySpeed(previousVelocity, state.body.current.linearSpeed,
+                             fraction)
+                : result.timeMs;
         result.valid = true;
         break;
     }
@@ -3268,7 +3277,7 @@ __host__ __device__ bool MaximizesScore(
             kind == CudaSearchEvaluatorKind::ConditionTimeLatest ||
             ((kind == CudaSearchEvaluatorKind::VolumeEntry ||
               kind == CudaSearchEvaluatorKind::CustomVolumeEntry) &&
-             (optionFlags & (CudaSearchEntrySpeed | CudaSearchVolumeBlend)) != 0u);
+             (optionFlags & CudaSearchEntrySpeed) != 0u);
 }
 
 // The Distance target at a contact check (ForeverTAS's DistanceAtCheck):
@@ -4466,6 +4475,12 @@ __global__ __launch_bounds__(
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
                         state, candidateScratch, checkObserver);
+        if (tick.respawnAtCheckpointCount != 0u) {
+            // (the tick before's for the programs, as the CPU reads it: the
+            // respawn moved the car after it)
+            state.body.temporary.position = previousPosition;
+            state.body.temporary.linearSpeed = previousVelocity;
+        }
         // (a tick that takes a checkpoint is measured at its end: which
         // triggers count changed within it)
         const double *atChecks = checks != 0u && SameSlots(slotsBeforeStep, state.race.checkpointSlotsPassed)
