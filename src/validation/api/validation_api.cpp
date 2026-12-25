@@ -4327,7 +4327,6 @@ PromotePhysicsSandboxCudaSearchSession(
                 case Field::TurboType: case Field::TurboBoostFactor:
                 case Field::CheckpointCount: case Field::CompletedLaps:
                 case Field::Burnout: case Field::BurnoutPhase:
-                case Field::TmiYaw: case Field::TmiPitch: case Field::TmiRoll:
                     return true;
                 default:
                     return field >= Field::WheelGroundContact0 && field <= Field::WheelSurface3;

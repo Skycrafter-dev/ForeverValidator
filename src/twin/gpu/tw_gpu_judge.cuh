@@ -17,7 +17,6 @@
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/trigger_blend.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
-#include <forevervalidator/experimental/tmi_car_angles.h>
 
 #include "tw_gpu_session.h"
 #include "tw_race.h"
@@ -118,11 +117,9 @@ __device__ inline std::uint32_t WheelCount(const Vehicle &vehicle) { return vehi
 struct CudaPackedSceneHeader {};
 // The twin's progress names the slot of the tick's last accepted passage in lastAcceptedBlockId.
 __device__ inline std::uint32_t CheckpointSlotOfBlock(const CudaPackedSceneHeader *, std::uint32_t slot) { return slot; }
-// The evaluator's TMInterface angle source (FV header, the same host/device function).
+// The evaluator's body-axis angular rates and latest-tick history (FV headers, the same host/device functions).
 namespace experimental {
 using ::forevervalidator::experimental::ProjectBodyAngularVelocity;
-using ::forevervalidator::experimental::GameCarAngles;
-using ::forevervalidator::experimental::GameCarAnglesFromRotation;
 using ::forevervalidator::experimental::TemporalHistory;
 }  // namespace experimental
 

@@ -793,13 +793,6 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     WheelShape1,
     WheelShape2,
     WheelShape3,
-    // These are appended to preserve the serialized indices of legacy sources.
-    TmiYaw,
-    TmiPitch,
-    TmiRoll,
-    PreviousTmiYaw,
-    PreviousTmiPitch,
-    PreviousTmiRoll,
     // Append only: shared native/room wire IDs for world angular speed in body axes.
     BodyAngularVelocity,
     PreviousBodyAngularVelocity,

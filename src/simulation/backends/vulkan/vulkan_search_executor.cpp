@@ -1180,19 +1180,9 @@ std::unique_ptr<VulkanSearchExecutor> VulkanSearchExecutor::Create(
         const VulkanDeviceStaticConfiguration &staticConfiguration,
         std::string *diagnostic) noexcept {
     try {
-        const auto tmiAngle = [](const CudaSearchConditionInstruction &instruction) {
-            return instruction.value >= CudaSearchConditionValue::TmiYaw &&
-                   instruction.value <= CudaSearchConditionValue::PreviousTmiRoll;
-        };
         // This optional backend has a separate shader interpreter, not the
         // CUDA/HIP/Twin interpreter. Do not silently score new sources as zero.
         const auto &script = configuration.evaluator.scriptedInstructions;
-        if ((configuration.condition && std::any_of(configuration.condition->instructions.begin(),
-                                                    configuration.condition->instructions.end(), tmiAngle)) ||
-            std::any_of(std::begin(script), std::end(script), tmiAngle)) {
-            if (diagnostic) *diagnostic = "Vulkan search does not support TMInterface angle conditions or targets";
-            return {};
-        }
         const auto bodyAngular = [](const CudaSearchConditionInstruction &instruction) {
             return instruction.value == CudaSearchConditionValue::BodyAngularVelocity ||
                    instruction.value == CudaSearchConditionValue::PreviousBodyAngularVelocity;

@@ -4,7 +4,6 @@
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
-#include <forevervalidator/experimental/tmi_car_angles.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include <forevervalidator/experimental/temporal_history.h>
@@ -2174,19 +2173,6 @@ __device__ DeviceConditionValue ConditionSource(
     case CudaSearchConditionValue::PreviousYaw: return {ConditionAngles(previous.rotationQuat).x};
     case CudaSearchConditionValue::PreviousPitch: return {ConditionAngles(previous.rotationQuat).y};
     case CudaSearchConditionValue::PreviousRoll: return {ConditionAngles(previous.rotationQuat).z};
-    case CudaSearchConditionValue::TmiYaw:
-    case CudaSearchConditionValue::TmiPitch:
-    case CudaSearchConditionValue::TmiRoll:
-    case CudaSearchConditionValue::PreviousTmiYaw:
-    case CudaSearchConditionValue::PreviousTmiPitch:
-    case CudaSearchConditionValue::PreviousTmiRoll: {
-        const bool last = source >= CudaSearchConditionValue::PreviousTmiYaw;
-        const auto angle = static_cast<unsigned>(source) -
-                static_cast<unsigned>(last ? CudaSearchConditionValue::PreviousTmiYaw : CudaSearchConditionValue::TmiYaw);
-        const auto &q = last ? previous.rotationQuat : current.rotationQuat;
-        const auto value = experimental::GameCarAnglesFromRotation(q.x, q.y, q.z, q.w);
-        return {angle == 0 ? value.yaw : angle == 1 ? value.pitch : value.roll};
-    }
     case CudaSearchConditionValue::Speed: return {ConditionLength(current.linearSpeed)};
     case CudaSearchConditionValue::PreviousSpeed: return {ConditionLength(previous.linearSpeed)};
     case CudaSearchConditionValue::LocalSpeed: return {ConditionLength(currentLocal)};
