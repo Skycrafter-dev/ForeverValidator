@@ -492,8 +492,6 @@ struct PhysicsSandboxCudaInputInsertionModifier {
     AnalogInputState steeringOffsetMaximum = 0;
     // Whole-tick lower bound; zero preserves the legacy hold draws.
     std::int64_t steeringMinimumHoldMs = 0;
-    // 0 uses the analog mode. Bits 0/1/2 permit full left/straight/full right.
-    std::uint32_t steeringKeyboardMask = 0u;
 };
 
 struct PhysicsSandboxCudaDeletionChannel {
@@ -531,7 +529,6 @@ struct PhysicsSandboxCudaVelocityEvaluator {
     PhysicsSandboxCudaVector3 point{};
     std::uint32_t holdTicks = 1u;
     double holdAllowedDrop = 0.0;  // fraction of the first tick's magnitude
-    std::uint32_t alignmentHoldTicks = 1u; // when alignment is enabled
 };
 
 struct PhysicsSandboxCudaPointEvaluator {
@@ -645,16 +642,6 @@ struct PhysicsSandboxCudaScriptedEvaluator {
     std::vector<PhysicsSandboxCudaScriptedObjective> objectives;
 };
 
-namespace search_path { class PreparedReference; }
-
-// The initialized reference is sampled on the same loaded map. Path requires
-// every native tick, so it cannot be combined with condition filtering.
-struct PhysicsSandboxCudaPathFollowEvaluator {
-    std::shared_ptr<const search_path::PreparedReference> reference;
-    double corridorM = 0.75;
-    std::uint32_t phaseLimitMs = 600u;
-};
-
 using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaVelocityEvaluator,
         PhysicsSandboxCudaPointEvaluator,
@@ -666,8 +653,7 @@ using PhysicsSandboxCudaEvaluator = std::variant<
         PhysicsSandboxCudaConditionTimeEvaluator,
         PhysicsSandboxCudaCheckpointEvaluator,
         PhysicsSandboxCudaCustomVolumeEntryEvaluator,
-        PhysicsSandboxCudaDistanceEvaluator,
-        PhysicsSandboxCudaPathFollowEvaluator>;
+        PhysicsSandboxCudaDistanceEvaluator>;
 
 struct PhysicsSandboxCudaSearchIncumbent {
     bool mutation = false;
@@ -807,13 +793,6 @@ enum class PhysicsSandboxCudaConditionValue : std::uint32_t {
     WheelShape1,
     WheelShape2,
     WheelShape3,
-    // These are appended to preserve the serialized indices of legacy sources.
-    TmiYaw,
-    TmiPitch,
-    TmiRoll,
-    PreviousTmiYaw,
-    PreviousTmiPitch,
-    PreviousTmiRoll,
     // Append only: shared native/room wire IDs for world angular speed in body axes.
     BodyAngularVelocity,
     PreviousBodyAngularVelocity,

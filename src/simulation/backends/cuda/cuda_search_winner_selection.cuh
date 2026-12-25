@@ -53,7 +53,6 @@ FOREVERVALIDATOR_WINNER_HD inline bool StrictlyDominates(
 
 struct BetterSample {
     bool maximize = false;
-    bool lowerDetail1OnTie = false;
 
     FOREVERVALIDATOR_WINNER_HD DeviceSample operator()(
             const DeviceSample &left,
@@ -70,9 +69,6 @@ struct BetterSample {
             }
             return left.score < right.score ? left : right;
         }
-        if (lowerDetail1OnTie && left.detail1 != right.detail1) {
-            return left.detail1 < right.detail1 ? left : right;
-        }
         if (left.eventCount != right.eventCount) {
             return left.eventCount < right.eventCount ? left : right;
         }
@@ -83,7 +79,7 @@ struct BetterSample {
 FOREVERVALIDATOR_WINNER_HD inline bool StrictlyBetter(
         const DeviceSample &candidate,
         const DeviceSample &incumbent,
-        bool maximize, bool lowerDetail1OnTie = false) {
+        bool maximize) {
     if (!candidate.valid) {
         return false;
     }
@@ -93,9 +89,6 @@ FOREVERVALIDATOR_WINNER_HD inline bool StrictlyBetter(
     if (candidate.score != incumbent.score) {
         return maximize ? candidate.score > incumbent.score
                         : candidate.score < incumbent.score;
-    }
-    if (lowerDetail1OnTie && candidate.detail1 != incumbent.detail1) {
-        return candidate.detail1 < incumbent.detail1;
     }
     return candidate.eventCount < incumbent.eventCount;
 }

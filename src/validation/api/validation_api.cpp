@@ -1,4 +1,3 @@
-#include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/validation.h>
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -2207,8 +2206,7 @@ simulation::CudaSearchModifierConfiguration CudaModifier(
                     result.secondaryAnalogMaximum =
                             modifier.steeringOffsetMaximum;
                     result.optionFlags =
-                            (modifier.steeringOffset ? 1u : 0u) |
-                            (modifier.steeringKeyboardMask << keyboard_steering::kInsertionOptionShift);
+                            modifier.steeringOffset ? 1u : 0u;
                 } else {
                     result.kind = simulation::CudaSearchModifierKind::
                             InputDeletion;
@@ -2626,13 +2624,10 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[4] = evaluator.point.x;
                     result.values[5] = evaluator.point.y;
                     result.values[6] = evaluator.point.z;
-                    const auto alignmentTicks = evaluator.alignmentEnabled
-                            ? evaluator.alignmentHoldTicks : 1u;
-                    if (evaluator.holdTicks > 1u || alignmentTicks > 1u) {
+                    if (evaluator.holdTicks > 1u) {
                         result.optionFlags |= kVelocityHoldOptionFlag;
                         result.values[7] = static_cast<double>(evaluator.holdTicks);
                         result.values[8] = evaluator.holdAllowedDrop;
-                        result.values[9] = static_cast<double>(alignmentTicks);
                     }
                 } else if constexpr (std::is_same_v<
                                              T,
@@ -2705,10 +2700,6 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                         result.customVolumeVertices[i][0] = evaluator.polygon[i].x;
                         result.customVolumeVertices[i][1] = evaluator.polygon[i].y;
                     }
-                } else if constexpr (std::is_same_v<
-                                             T,
-                                             PhysicsSandboxCudaPathFollowEvaluator>) {
-                    result.kind = simulation::CudaSearchEvaluatorKind::PathFollow;
                 } else if constexpr (std::is_same_v<
                                              T,
                                              PhysicsSandboxCudaDistanceEvaluator>) {
@@ -4336,7 +4327,6 @@ PromotePhysicsSandboxCudaSearchSession(
                 case Field::TurboType: case Field::TurboBoostFactor:
                 case Field::CheckpointCount: case Field::CompletedLaps:
                 case Field::Burnout: case Field::BurnoutPhase:
-                case Field::TmiYaw: case Field::TmiPitch: case Field::TmiRoll:
                     return true;
                 default:
                     return field >= Field::WheelGroundContact0 && field <= Field::WheelSurface3;
@@ -4545,18 +4535,6 @@ PromotePhysicsSandboxCudaSearchSession(
              configuration.modifiers) {
             if (const auto *insertion = std::get_if<PhysicsSandboxCudaInputInsertionModifier>(
                         &modifier)) {
-                const auto keyboard = insertion->steeringKeyboardMask;
-                if (keyboard > keyboard_steering::kAllDirections || (keyboard != 0u && insertion->steeringOffset)) {
-                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
-                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                        "invalid keyboard steering directions"));
-                }
-                if (useVulkan && keyboard != 0u && insertion->steering.enabled &&
-                    insertion->steering.maximumCount != 0u) {
-                    return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
-                            SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                        "keyboard steering is not available on Vulkan"));
-                }
                 const auto shortest = insertion->steeringMinimumHoldMs;
                 if (shortest < 0 ||
                     shortest % tickDurationMs != 0 ||
@@ -4700,12 +4678,11 @@ PromotePhysicsSandboxCudaSearchSession(
         if (const auto *velocity = std::get_if<PhysicsSandboxCudaVelocityEvaluator>(
                     &configuration.evaluator)) {
             if (velocity->holdTicks < 1u || velocity->holdTicks > kMaxVelocityHoldTicks ||
-                velocity->alignmentHoldTicks < 1u || velocity->alignmentHoldTicks > kMaxVelocityHoldTicks ||
                 !std::isfinite(velocity->holdAllowedDrop) || velocity->holdAllowedDrop < 0.0 ||
                 velocity->holdAllowedDrop > 1.0) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                    "invalid velocity speed or direction hold settings"));
+                                    "invalid sustained velocity settings"));
             }
         }
         if (const auto *pose = std::get_if<PhysicsSandboxCudaPoseEvaluator>(
@@ -4729,35 +4706,6 @@ PromotePhysicsSandboxCudaSearchSession(
                                     "invalid pose secondary objective"));
             }
         }
-        if (const auto *path = std::get_if<PhysicsSandboxCudaPathFollowEvaluator>(&configuration.evaluator)) {
-            const auto failPath = [](const char *why) {
-                return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
-                        SearchError(PhysicsSandboxErrorCode::InvalidRequest, why));
-            };
-            // No sparse or delegated judge: every engine must deliver its
-            // own consecutive native ticks to the Path frontier.
-            if (useVulkan || (useTwin && configuration.twin->debugDelegateToOptimizedCpu)) {
-                return failPath("native Path follow requires local exact CUDA/HIP or native Twin");
-            }
-            if (configuration.condition || !configuration.mutationSegments.empty() ||
-                configuration.orderedAdmission || !configuration.scoringReadFields.empty()) {
-                return failPath("Path follow needs contiguous native ticks and Basic search");
-            }
-            if (!path->reference || path->reference->StartMs() != internal.evaluationStartTimeMs ||
-                path->reference->TickMs() != tickDurationMs ||
-                path->reference->SampledThroughMs() > internal.evaluationEndTimeMs ||
-                path->phaseLimitMs < tickDurationMs || path->phaseLimitMs > 3000u ||
-                path->phaseLimitMs % tickDurationMs != 0u ||
-                !std::isfinite(path->corridorM) || path->corridorM < 0.01 || path->corridorM > 25.0) {
-                return failPath("invalid native Path window, reference or corridor");
-            }
-            internal.pathReference = path->reference;
-            const auto trimmedEnd = path->reference->StartMs() +
-                    static_cast<std::int64_t>(path->reference->Ticks()) * tickDurationMs;
-            internal.pathSettings = {internal.evaluationStartTimeMs,
-                    std::min(internal.evaluationEndTimeMs, trimmedEnd + path->phaseLimitMs),
-                    tickDurationMs, path->phaseLimitMs / tickDurationMs, path->corridorM};
-        }
         FillCudaEvaluator(configuration.evaluator, internal.evaluator);
         // The Vulkan shaders are generated from the CUDA sources and have not
         // been regenerated for these options yet.
@@ -4766,8 +4714,7 @@ PromotePhysicsSandboxCudaSearchSession(
             if (const auto *velocity = std::get_if<
                         PhysicsSandboxCudaVelocityEvaluator>(
                                 &configuration.evaluator)) {
-                unsupported = velocity->towardsPoint || velocity->holdTicks > 1u ||
-                              (velocity->alignmentEnabled && velocity->alignmentHoldTicks > 1u);
+                unsupported = velocity->towardsPoint || velocity->holdTicks > 1u;
             } else if (const auto *pose = std::get_if<
                                PhysicsSandboxCudaPoseEvaluator>(
                                        &configuration.evaluator)) {

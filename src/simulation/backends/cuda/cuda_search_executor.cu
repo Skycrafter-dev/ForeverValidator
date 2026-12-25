@@ -3,9 +3,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
-#include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
-#include <forevervalidator/experimental/tmi_car_angles.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include <forevervalidator/experimental/temporal_history.h>
@@ -1146,19 +1144,6 @@ __device__ void DrawSteeringInsertionHold(
     *end = *start + (hold <= remaining ? hold : remaining);
 }
 
-// Keep the legacy analog draw exactly as it was when no direction mask is set.
-__device__ std::int32_t DrawSteeringInsertionValue(
-        const CudaSearchModifierConfiguration &modifier,
-        std::int32_t previous, DeviceMt19937 &random) {
-    namespace keyboard = forevervalidator::experimental::keyboard_steering;
-    const auto mask = (modifier.optionFlags >> keyboard::kInsertionOptionShift) & keyboard::kAllDirections;
-    if (mask != 0u) return keyboard::At(mask, random.UniformU32(0u, keyboard::Count(mask) - 1u));
-    return (modifier.optionFlags & 1u) != 0u
-            ? SaturateAnalog(static_cast<std::int64_t>(previous) +
-                             random.UniformS32(modifier.secondaryAnalogMinimum, modifier.secondaryAnalogMaximum))
-            : random.UniformS32(modifier.analogMinimum, modifier.analogMaximum);
-}
-
 __device__ bool ApplyModifier(
         const CudaSearchModifierConfiguration &modifier,
         std::uint32_t passIndex,
@@ -1415,7 +1400,16 @@ __device__ bool ApplyModifier(
                                 events, eventCount, 4u, 2u,
                                 start, end,
                                 initialControls.steerValue);
-                const std::int32_t value = DrawSteeringInsertionValue(modifier, previous, random);
+                const std::int32_t value =
+                        (modifier.optionFlags & 1u) != 0u
+                        ? SaturateAnalog(
+                                  static_cast<std::int64_t>(previous) +
+                                  random.UniformS32(
+                                          modifier.secondaryAnalogMinimum,
+                                          modifier.secondaryAnalogMaximum))
+                        : random.UniformS32(
+                                  modifier.analogMinimum,
+                                  modifier.analogMaximum);
                 if (!PushEvent(
                             events, eventCount, eventCapacity,
                             AnalogEvent(start, 4u, value))) {
@@ -1839,7 +1833,16 @@ __device__ bool ApplySparseModifier(
                                 snapshotCount, operationTimes,
                                 0u, index, 4u, 2u, start,
                                 initialControls.steerValue);
-                const std::int32_t value = DrawSteeringInsertionValue(modifier, previous, random);
+                const std::int32_t value =
+                        (modifier.optionFlags & 1u) != 0u
+                        ? SaturateAnalog(
+                                  static_cast<std::int64_t>(previous) +
+                                  random.UniformS32(
+                                          modifier.secondaryAnalogMinimum,
+                                          modifier.secondaryAnalogMaximum))
+                        : random.UniformS32(
+                                  modifier.analogMinimum,
+                                  modifier.analogMaximum);
                 const CudaSearchInputEvent startEvent =
                         AnalogEvent(start, 4u, value);
                 const CudaSearchInputEvent endEvent =
@@ -2170,19 +2173,6 @@ __device__ DeviceConditionValue ConditionSource(
     case CudaSearchConditionValue::PreviousYaw: return {ConditionAngles(previous.rotationQuat).x};
     case CudaSearchConditionValue::PreviousPitch: return {ConditionAngles(previous.rotationQuat).y};
     case CudaSearchConditionValue::PreviousRoll: return {ConditionAngles(previous.rotationQuat).z};
-    case CudaSearchConditionValue::TmiYaw:
-    case CudaSearchConditionValue::TmiPitch:
-    case CudaSearchConditionValue::TmiRoll:
-    case CudaSearchConditionValue::PreviousTmiYaw:
-    case CudaSearchConditionValue::PreviousTmiPitch:
-    case CudaSearchConditionValue::PreviousTmiRoll: {
-        const bool last = source >= CudaSearchConditionValue::PreviousTmiYaw;
-        const auto angle = static_cast<unsigned>(source) -
-                static_cast<unsigned>(last ? CudaSearchConditionValue::PreviousTmiYaw : CudaSearchConditionValue::TmiYaw);
-        const auto &q = last ? previous.rotationQuat : current.rotationQuat;
-        const auto value = experimental::GameCarAnglesFromRotation(q.x, q.y, q.z, q.w);
-        return {angle == 0 ? value.yaw : angle == 1 ? value.pitch : value.roll};
-    }
     case CudaSearchConditionValue::Speed: return {ConditionLength(current.linearSpeed)};
     case CudaSearchConditionValue::PreviousSpeed: return {ConditionLength(previous.linearSpeed)};
     case CudaSearchConditionValue::LocalSpeed: return {ConditionLength(currentLocal)};
@@ -4143,10 +4133,6 @@ __device__ State LoadSearchState(
     }
 }
 
-namespace path_follow = experimental::search_path;
-
-// Path-specific scratch lives outside the common resume record, and
-// remains at a stable lane index across all watchdog slices in a batch.
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
 // (none for programs that read only the current and previous tick).
 struct TemporalBuffers {
@@ -4157,28 +4143,6 @@ struct TemporalBuffers {
                 : reinterpret_cast<experimental::TemporalHistory *>(words + static_cast<std::size_t>(slot) * wordStride);
     }
 };
-
-struct CudaPathBuffers {
-    path_follow::Reference reference{};
-    path_follow::Settings settings{};
-    path_follow::Judge *judges = nullptr;
-    path_follow::Projection *frontiers = nullptr;
-    std::uint16_t *queue = nullptr;
-    std::uint32_t capacity = 0u;
-
-    __device__ path_follow::Workspace Lane(std::uint32_t slot) const {
-        const auto first = static_cast<std::size_t>(slot) * capacity;
-        return {{frontiers + 2u*first, frontiers + 2u*first + capacity},
-                queue + first, capacity};
-    }
-};
-
-__device__ __noinline__ path_follow::Sample StepCudaPath(
-        const CudaPathBuffers &path, std::uint32_t slot, std::int64_t timeMs,
-        const GmVec3 &position, bool raceCompleted) {
-    return path_follow::Advance(path.reference, path.settings, path.Lane(slot), path.judges[slot],
-                                timeMs, {position.x,position.y,position.z}, raceCompleted);
-}
 
 template <
         typename State,
@@ -4246,7 +4210,6 @@ __global__ __launch_bounds__(
         SliceLimits limits,
         std::uint32_t *__restrict__ running,
         std::uint32_t *__restrict__ resumeWords,
-        CudaPathBuffers path,
         TemporalBuffers temporal) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
@@ -4279,15 +4242,6 @@ __global__ __launch_bounds__(
             eventCount != 0u && inputCursor.Next(&nextEvent);
     const CudaSearchEvaluatorConfiguration &configuredEvaluator =
             *evaluator;
-    const bool pathFollow = configuredEvaluator.kind == CudaSearchEvaluatorKind::PathFollow;
-    if (pathFollow) {
-        if (path.judges == nullptr || path.frontiers == nullptr ||
-            path.queue == nullptr || path.capacity == 0u) {
-            statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
-            return;
-        }
-        if (!resumed) path.judges[slot] = {};
-    }
     const DeviceSample incumbent = candidateBestSamples[0];
     const bool pruneFinishTime =
             configuredEvaluator.kind ==
@@ -4523,28 +4477,6 @@ __global__ __launch_bounds__(
         if (publicTime < evaluationStartTimeMs) {
             continue;
         }
-        if (pathFollow) {
-            const GmVec3 &p = state.body.current.position;
-            auto &judge = path.judges[slot];
-            const auto outcome = StepCudaPath(path, slot, publicTime, p, state.race.progress.raceCompleted);
-            if (outcome.valid) {
-                localBest.score = outcome.score;
-                localBest.timeMs = static_cast<double>(outcome.timeMs);
-                localBest.detail0 = outcome.progressM;
-                localBest.detail1 = outcome.worstErrorM;
-                localBest.candidateId = candidateId;
-                localBest.candidateSlot = slot;
-                localBest.evaluationTick = evaluationIndex;
-                localBest.eventCount = eventCount;
-                localBest.logicalOrder = 1u + static_cast<std::uint64_t>(slot) *
-                        evaluationTickCount + evaluationIndex;
-                localBest.valid = true;
-                localBest.mutation = !baseline;
-            }
-            ++evaluationIndex;
-            if (judge.done) break;
-            continue;
-        }
         if (conditionInstructionCount != 0u &&
             !EvaluateCondition(
                     condition, conditionInstructionCount, state,
@@ -4661,8 +4593,7 @@ __global__ __launch_bounds__(
         if (holdVelocity && sample.valid) {
             sample.valid = velocityHold.Observe(
                     tickIndex, static_cast<std::uint32_t>(configuredEvaluator.values[7]),
-                    configuredEvaluator.values[8], sample.score,
-                    static_cast<std::uint32_t>(configuredEvaluator.values[9]));
+                    configuredEvaluator.values[8], sample.score);
         }
         sample.candidateId = candidateId;
         sample.candidateSlot = slot;
@@ -5232,7 +5163,6 @@ __global__ void FinalizeSearchBatchKernel(
         std::uint32_t evaluationTickCount,
         bool maximize,
         bool scripted,
-        bool pathFollow,
         bool baseline,
         bool orderedAdmission,
         bool captureBestState,
@@ -5278,7 +5208,7 @@ __global__ void FinalizeSearchBatchKernel(
                     candidateBestSamples[slot + 1u];
             if (scripted
                         ? StrictlyDominates(sample, incumbent)
-                        : StrictlyBetter(sample, incumbent, maximize, pathFollow)) {
+                        : StrictlyBetter(sample, incumbent, maximize)) {
                 ++result.mutationImprovementCount;
                 incumbent = sample;
             }
@@ -5386,46 +5316,6 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<double> smoothWeights;
     DeviceAllocation<CudaSearchEvaluatorConfiguration> evaluator;
     DeviceAllocation<unsigned char> aroundWallsTables;
-    DeviceAllocation<path_follow::Position> pathPoints;
-    DeviceAllocation<double> pathArcs;
-
-    struct PathScratch {
-        DeviceAllocation<path_follow::Judge> judges;
-        DeviceAllocation<path_follow::Projection> frontiers;
-        DeviceAllocation<std::uint16_t> queue;
-
-        bool Allocate(std::size_t candidates, std::uint32_t band) {
-            const auto cap = path_follow::ProjectionCapacity(band);
-            if (cap == 0u) return false;
-            if (candidates == 0u || candidates > path_follow::MaximumBatchCandidates(band)) {
-                lastAllocationRefusal = "Path follow working-set limit";
-                return false;
-            }
-            return judges.Allocate(candidates) && frontiers.Allocate(2u*candidates*cap) &&
-                    queue.Allocate(candidates*cap);
-        }
-        std::uint64_t Bytes() const {
-            return judges.Bytes() + frontiers.Bytes() + queue.Bytes();
-        }
-    };
-    PathScratch pathScratch;
-
-    bool PathFollow() const {
-        return configuration.evaluator.kind == CudaSearchEvaluatorKind::PathFollow;
-    }
-
-    bool MaximizesCandidate() const {
-        return PathFollow() || MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags);
-    }
-
-    CudaPathBuffers PathView() const {
-        if (!PathFollow() || !configuration.pathReference) return {};
-        const auto view = configuration.pathReference->View();
-        return {{pathPoints.Get(), pathArcs.Get(), view.exit, view.count},
-                configuration.pathSettings, pathScratch.judges.Get(),
-                pathScratch.frontiers.Get(), pathScratch.queue.Get(),
-                path_follow::ProjectionCapacity(configuration.pathSettings.band)};
-    }
     // The candidates' histories, for programs that read the latest ticks.
     DeviceAllocation<std::uint64_t> temporalHistories;
     std::uint32_t TemporalWords() const {
@@ -5510,9 +5400,6 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(smoothWeights);
         ADD_BYTES(evaluator);
         ADD_BYTES(aroundWallsTables);
-        ADD_BYTES(pathPoints);
-        ADD_BYTES(pathArcs);
-        ADD_BYTES(pathScratch);
         ADD_BYTES(temporalHistories);
         ADD_BYTES(condition);
         ADD_BYTES(capturedWinnerState);
@@ -5982,13 +5869,6 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::size_t>(meshRangeSlots64);
         const std::size_t meshCellSlots =
                 static_cast<std::size_t>(meshCellSlots64);
-        PathScratch nextPathScratch;
-        if (PathFollow() && !nextPathScratch.Allocate(candidates, configuration.pathSettings.band)) {
-            if (diagnostic != nullptr)
-                *diagnostic = std::string(kGpuMemoryShortfall) + "Cannot grow native Path workspace (" +
-                        lastAllocationRefusal + "); reduce parallel samples";
-            return false;
-        }
         DeviceAllocation<DeviceSample> nextCandidateBestSamples;
         DeviceAllocation<cuda::finish::Refinement>
                 nextFinishRefinements;
@@ -6102,7 +5982,7 @@ struct CudaSearchExecutor::Impl {
                 nextCandidateBestSamples.Get(), reducedBest.Get(),
                 winnerSlots,
                 BetterSample{
-                        MaximizesCandidate(), PathFollow()},
+                        MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
                 DeviceSample{});
         if (error != cudaSuccess ||
             !nextReductionTemporary.Allocate(reductionBytes)) {
@@ -6154,7 +6034,6 @@ struct CudaSearchExecutor::Impl {
         responseOrderScratch =
                 std::move(nextResponseOrderScratch);
         simulationResume = std::move(nextSimulationResume);
-        pathScratch = std::move(nextPathScratch);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
@@ -6549,7 +6428,6 @@ struct CudaSearchExecutor::Impl {
                 limits,
                 running,
                 simulationResume.Get(),
-                PathView(),
                 TemporalView());
         };
         // (asked while waiting for a slice; the kernels read the flag)
@@ -6673,7 +6551,7 @@ struct CudaSearchExecutor::Impl {
                     candidateBestSamples.Get(), reducedBest.Get(),
                     winnerCount,
                     BetterSample{
-                            MaximizesCandidate(), PathFollow()},
+                            MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
                     DeviceSample{});
         }
         if (error != cudaSuccess) {
@@ -6781,10 +6659,9 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
                 evaluationTickCount,
-                MaximizesCandidate(),
+                MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
                 configuration.evaluator.kind ==
                         CudaSearchEvaluatorKind::Scripted,
-                PathFollow(),
                 baseline,
                 configuration.orderedAdmission,
                 configuration.captureBestState,
@@ -7600,30 +7477,6 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 impl->editStorageBytes <=
                         eventSlots *
                                 sizeof(CudaSearchInputEvent);
-        if (impl->PathFollow()) {
-            if (!preparedConfiguration.pathReference) {
-                if (diagnostic != nullptr) *diagnostic = "CUDA Path has no validated reference";
-                return {};
-            }
-            const auto view = preparedConfiguration.pathReference->View();
-            if (!impl->pathScratch.Allocate(candidates, preparedConfiguration.pathSettings.band) ||
-                !impl->pathPoints.Allocate(view.count) || !impl->pathArcs.Allocate(view.count)) {
-                if (diagnostic != nullptr)
-                    *diagnostic = std::string(kGpuMemoryShortfall) + "CUDA Path workspace allocation failed (" +
-                            lastAllocationRefusal + "); reduce parallel samples";
-                return {};
-            }
-            cudaError_t copied = cudaMemcpy(impl->pathPoints.Get(), view.points,
-                    impl->pathPoints.Bytes(), cudaMemcpyHostToDevice);
-            if (copied == cudaSuccess)
-                copied = cudaMemcpy(impl->pathArcs.Get(), view.arcs,
-                        impl->pathArcs.Bytes(), cudaMemcpyHostToDevice);
-            if (copied != cudaSuccess) {
-                if (diagnostic != nullptr) *diagnostic = CudaFailure("uploading CUDA Path reference", copied);
-                return {};
-            }
-            impl->initialUploadBytes += impl->pathPoints.Bytes() + impl->pathArcs.Bytes();
-        }
         if (!impl->shapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
             !impl->branchState.Allocate(1u) ||
@@ -7739,7 +7592,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 impl->reducedBest.Get(),
                 winnerSampleSlots,
                 BetterSample{
-                        impl->MaximizesCandidate(), impl->PathFollow()},
+                        MaximizesScore(preparedConfiguration.evaluator.kind, preparedConfiguration.evaluator.optionFlags)},
                 DeviceSample{});
         if (error != cudaSuccess ||
             !impl->reductionTemporary.Allocate(reductionBytes)) {

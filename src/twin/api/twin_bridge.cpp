@@ -55,14 +55,9 @@ bool SameControls(const Controls &a, const Controls &b) {
     return a.gateA == b.gateA && a.gateB == b.gateB && a.steering == b.steering;
 }
 
-bool IsSteeringChannel(PhysicsSandboxInputAction a) {
-    using A = PhysicsSandboxInputAction;
-    return a == A::Steer || a == A::SteerLeft || a == A::SteerRight;
-}
-
 bool IsVehicleChannel(PhysicsSandboxInputAction a) {
     using A = PhysicsSandboxInputAction;
-    return a == A::Accelerate || a == A::Gas || a == A::Brake || IsSteeringChannel(a);
+    return a == A::Accelerate || a == A::Gas || a == A::Brake || a == A::Steer || a == A::SteerLeft || a == A::SteerRight;
 }
 
 // The controls as input events for the window (branch, end]: tick t's at branch + 10 (t + 1) (FV's input state machine
@@ -71,8 +66,7 @@ bool IsVehicleChannel(PhysicsSandboxInputAction a) {
 // itself, whose events the tick ending at the branch already read: atBranch puts them back as they were.
 std::vector<PhysicsSandboxInputEvent> WindowEvents(const std::vector<Controls> &c, std::int64_t branchMs,
                                                    const std::vector<PhysicsSandboxInputEvent> &base,
-                                                   const std::vector<PhysicsSandboxInputEvent> &atBranch,
-                                                   bool preserveSteeringEvents) {
+                                                   const std::vector<PhysicsSandboxInputEvent> &atBranch) {
     std::vector<PhysicsSandboxInputEvent> out = atBranch;
     auto sw = [](std::int32_t t, PhysicsSandboxInputAction a, bool on) {
         PhysicsSandboxInputEvent e;
@@ -87,7 +81,7 @@ std::vector<PhysicsSandboxInputEvent> WindowEvents(const std::vector<Controls> &
         const bool first = t == 0u;
         if (first || c[t].gateA != c[t - 1].gateA) out.push_back(sw(tm, PhysicsSandboxInputAction::Accelerate, c[t].gateA != 0.0f));
         if (first || c[t].gateB != c[t - 1].gateB) out.push_back(sw(tm, PhysicsSandboxInputAction::Brake, c[t].gateB != 0.0f));
-        if (!preserveSteeringEvents && (first || c[t].steering != c[t - 1].steering)) {
+        if (first || c[t].steering != c[t - 1].steering) {
             PhysicsSandboxInputEvent e;
             e.timeMs = tm;
             e.action = PhysicsSandboxInputAction::Steer;
@@ -98,9 +92,7 @@ std::vector<PhysicsSandboxInputEvent> WindowEvents(const std::vector<Controls> &
     }
     const std::int64_t endMs = branchMs + 10 * static_cast<std::int64_t>(c.size());
     for (const auto &e : base)
-        if (e.timeMs > branchMs && e.timeMs <= endMs &&
-            (!IsVehicleChannel(e.action) || (preserveSteeringEvents && IsSteeringChannel(e.action))))
-            out.push_back(e);
+        if (e.timeMs > branchMs && e.timeMs <= endMs && !IsVehicleChannel(e.action)) out.push_back(e);
     std::stable_sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.timeMs < b.timeMs; });
     return out;
 }
@@ -211,7 +203,7 @@ private:
         result.finalDriftMeters = result.solved ? finalGap2 : finalGap1;
         // the chosen controls as events, replayed through FV's input path: the same controls and states bit for bit
         const std::int64_t solvedEndMs = branchMs_ + 10 * static_cast<std::int64_t>(n);
-        auto events = WindowEvents(chosen, branchMs_, inputs, atBranch_, options.preserveSteeringEvents);
+        auto events = WindowEvents(chosen, branchMs_, inputs, atBranch_);
         if (!box_.RestoreState(branch_)) return R::Failure(BridgeError("restoring the branch"));
         if (auto r = box_.ReplaceInputs(full); !r) return R::Failure(BridgeError(r.Error().diagnostic));
         if (auto r = box_.ReplaceInputWindow(branchMs_, solvedEndMs, events); !r) return R::Failure(BridgeError(r.Error().diagnostic));
@@ -256,27 +248,25 @@ private:
         for (std::uint32_t t = 0; t < n; ++t) {
             if (o.cancelled && o.cancelled()) return false;
             std::vector<Cand> cands{{ctl[t], 0.0, -1}};
-            if (!o.preserveSteeringEvents) {
-                for (int sign : {1, -1})
-                    for (int k = 0; k <= 10; ++k) {
-                        const double sv = double(ctl[t].steering) + sign * (1 << k) / 65536.0;
-                        if (sv > 1.0 || sv < -1.0) continue;
-                        Controls c = ctl[t];
-                        c.steering = static_cast<float>(sv);
-                        cands.push_back({c, (1 << k) / 65536.0, 0});
-                    }
-                for (std::uint32_t k = 1; k <= 5u && t + k < n; ++k)
-                    if (ctl[t + k].steering != ctl[t].steering) {
-                        Controls c = ctl[t];
-                        c.steering = ctl[t + k].steering;
-                        cands.push_back({c, std::fabs(double(c.steering) - ctl[t].steering), 1});
-                        break;
-                    }
-                if (t > 0u && ctl[t - 1u].steering != ctl[t].steering) {
+            for (int sign : {1, -1})
+                for (int k = 0; k <= 10; ++k) {
+                    const double sv = double(ctl[t].steering) + sign * (1 << k) / 65536.0;
+                    if (sv > 1.0 || sv < -1.0) continue;
                     Controls c = ctl[t];
-                    c.steering = ctl[t - 1u].steering;
-                    cands.push_back({c, std::fabs(double(c.steering) - ctl[t].steering), 1});
+                    c.steering = static_cast<float>(sv);
+                    cands.push_back({c, (1 << k) / 65536.0, 0});
                 }
+            for (std::uint32_t k = 1; k <= 5u && t + k < n; ++k)
+                if (ctl[t + k].steering != ctl[t].steering) {
+                    Controls c = ctl[t];
+                    c.steering = ctl[t + k].steering;
+                    cands.push_back({c, std::fabs(double(c.steering) - ctl[t].steering), 1});
+                    break;
+                }
+            if (t > 0u && ctl[t - 1u].steering != ctl[t].steering) {
+                Controls c = ctl[t];
+                c.steering = ctl[t - 1u].steering;
+                cands.push_back({c, std::fabs(double(c.steering) - ctl[t].steering), 1});
             }
             for (int g = 0; g < 2; ++g) {
                 auto gate = [g](const Controls &c) { return g == 0 ? c.gateA : c.gateB; };

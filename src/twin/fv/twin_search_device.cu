@@ -1,5 +1,4 @@
 // Twin search (GPU engine): a batch's per-candidate host work on the device (see twin_search_device.h).
-#include <forevervalidator/experimental/keyboard_steering_choice.h>
 #include "twin_search_device.h"
 #include "../gpu/tw_gpu_arch.cuh"
 

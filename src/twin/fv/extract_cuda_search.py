@@ -54,7 +54,6 @@ ENTITIES = (
     "SwitchEvent",
     "CollectEligible",
     "DrawSteeringInsertionHold",
-    "DrawSteeringInsertionValue",
     "ApplyModifier",
     "ContainsVolume",
     "SegmentEntry",
