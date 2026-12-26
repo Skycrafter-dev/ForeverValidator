@@ -15,6 +15,7 @@
 #include "format/archive/mw_id_archive_codec.h"
 #include "format/archive/mw_deprecated.h"
 #include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/replay/media_tracker_reader.h"
 #include "format/replay/tmunlimiter_map_reader.h"
 #include <new>
 
@@ -1059,7 +1060,8 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
 bool ReadChallengePostBlocks(
         Bytes bytes,
         std::size_t offset,
-        TMUnlimiterMapData *tmunlimiter) {
+        TMUnlimiterMapData *tmunlimiter,
+        std::size_t *outClips) {
     while (bytes.Contains(offset, 4u)) {
         Nat32 archivedChunkId = 0u;
         if (!bytes.ReadU32(offset, &archivedChunkId)) {
@@ -1067,6 +1069,7 @@ bool ReadChallengePostBlocks(
         }
         const Nat32 chunkId = WrapChunkId(archivedChunkId);
         if (chunkId == ChallengePostBlocksChunk) {
+            *outClips = offset;
             return true;
         }
         std::size_t next = offset + 4u;
@@ -1214,6 +1217,37 @@ bool ApplyTMUnlimiterData(
     return true;
 }
 
+// What scripts can ask about the map besides its blocks.
+bool TellScriptsAboutMap(
+        Bytes bytes,
+        std::size_t mediaTracker,
+        const ChallengeNodeTable &nodes,
+        const ChallengeBlockHeader &header,
+        TMUnlimiterClips &clips) {
+    MediaTrackerClips media;
+    const bool good = ReadMediaTracker(
+            bytes.data, bytes.size, mediaTracker,
+            [&](Nat32 node) { return nodes.IsExternal(node); }, &media);
+    auto scripts = std::make_shared<TMUnlimiterMapScripts>(*clips.scripts);
+    if (good) {
+        scripts->clips = std::move(media.race);
+        scripts->endClips = std::move(media.endRace);
+        scripts->introClip = std::move(media.intro);
+        scripts->globalClip = std::move(media.global);
+    }
+    scripts->mapName = header.mapName;
+    for (std::size_t index = 0u; index < 3u; ++index) {
+        scripts->identifiers[index] = header.mapIdentifiers[index].name;
+        scripts->identifiers[3u + index] =
+                header.decorationIdentifiers[index].name;
+    }
+    scripts->size[0] = header.size.x;
+    scripts->size[1] = header.size.y;
+    scripts->size[2] = header.size.z;
+    clips.scripts = std::move(scripts);
+    return good;
+}
+
 ReplayFileReadError ParseChallengeBody(
         Bytes challengeBody,
         const GbxBodyReferenceTable &referenceTable,
@@ -1242,9 +1276,11 @@ ReplayFileReadError ParseChallengeBody(
     auto blocks = ReadChallengeBlocks(
             challengeBody, cursor, identifiers, nodes, *header);
     TMUnlimiterMapData tmunlimiter;
+    std::size_t mediaTracker = 0u;
     if (!blocks.has_value() ||
         !ReadChallengePostBlocks(
-                challengeBody, cursor.Offset(), &tmunlimiter)) {
+                challengeBody, cursor.Offset(), &tmunlimiter,
+                &mediaTracker)) {
         return ReplayFileReadError::InvalidMap;
     }
     const std::string &decorationCollection =
@@ -1264,6 +1300,11 @@ ReplayFileReadError ParseChallengeBody(
         tmunlimiter.settings.contents |= TMUnlimiterUnknown;
     }
     TMUnlimiterClips clips = std::move(tmunlimiter.clips);
+    if (clips.scripts != nullptr &&
+        !TellScriptsAboutMap(challengeBody, mediaTracker, nodes, *header,
+                             clips)) {
+        tmunlimiter.settings.contents |= TMUnlimiterUnknown;
+    }
     if (clips.storedInTriggers) {
         tmunlimiter.settings.contents |= TMUnlimiterTriggers;
     }

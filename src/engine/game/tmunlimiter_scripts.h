@@ -46,11 +46,17 @@ struct TMUnlimiterMediaBlock {
     float start = 0.0f;       // seconds
     float end = 0.0f;
     std::string text;
+    // Triangles: the vertices' places and colours, all of them for every key.
     std::uint32_t vertexCount = 0u;
+    std::vector<float> keyTimes;
+    std::vector<GmVec3> vertices;
+    std::vector<float> colors;  // four for each vertex, for all keys
 };
 
 struct TMUnlimiterMediaTrack {
     std::string name;
+    // Goes on when its last block is over, and so does the whole clip.
+    bool keepsPlaying = false;
     std::vector<TMUnlimiterMediaBlock> blocks;
 };
 
