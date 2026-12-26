@@ -1,0 +1,154 @@
+// Recorded races whose whole recording repeats, every position bit for bit, on
+// both CPU engines and in a sandbox. Each file in tests/data/replays stands
+// for one thing the game or a mod of it does while a race is driven.
+// FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it the test is skipped
+// (77).
+#include <forevervalidator/experimental/physics_sandbox.h>
+#include <forevervalidator/native.h>
+#include <forevervalidator/validation.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+
+#include "format/replay/replay_file.h"
+
+namespace {
+
+using namespace forevervalidator;
+using namespace forevervalidator::experimental;
+
+struct RecordedReplay {
+    const char *file;
+    const char *shows;
+    MapWorld world;
+};
+
+constexpr RecordedReplay Replays[] = {
+        {"recorded-countdown.Replay.Gbx",
+         "a countdown some ticks longer than the validation's, on a slope",
+         MapWorld::Game},
+};
+
+AssetBytes ReadBytes(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::string content{std::istreambuf_iterator<char>(file),
+                              std::istreambuf_iterator<char>()};
+    AssetBytes bytes(content.size());
+    std::memcpy(bytes.data(), content.data(), content.size());
+    return bytes;
+}
+
+bool Fail(const RecordedReplay &replay, const std::string &problem) {
+    std::cerr << replay.file << " (" << replay.shows << "): " << problem
+              << '\n';
+    return false;
+}
+
+bool Validates(const std::string &packs,
+               const RecordedReplay &replay,
+               const AssetBytes &bytes,
+               SimulationBackend backend) {
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return Fail(replay, source.Error().diagnostic);
+    auto context = CreateValidationContext(std::move(source).Value());
+    if (!context) return Fail(replay, context.Error().diagnostic);
+    ValidationOptions options;
+    options.backend = backend;
+    ReplayIdentity identity;
+    identity.name = replay.file;
+    const auto report = ValidateReplay(
+            context.Value(), {bytes.data(), bytes.size()}, identity, options);
+    if (!report) return Fail(replay, report.Error().diagnostic);
+    if (!report.Value().valid) return Fail(replay, "not valid");
+    if (report.Value().firstExactDeviation.has_value()) {
+        return Fail(replay, "leaves the recording at " +
+                                    std::to_string(report.Value()
+                                                           .firstExactDeviation
+                                                           ->ghostTimeMs) +
+                                    " ms");
+    }
+    if (report.Value().mapWorld != replay.world) {
+        return Fail(replay, "wrong world");
+    }
+    return true;
+}
+
+// A sandbox starts the race as the recording does. The game records the
+// position the last tick started from.
+bool SandboxFollows(const std::string &packs,
+                    const RecordedReplay &replay,
+                    const AssetBytes &bytes) {
+    ReplayFile recorded;
+    if (ReadReplayBytes(
+                reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                bytes.size(), &recorded) !=
+        ReplayFileReadError::Success) {
+        return Fail(replay, "not readable");
+    }
+    const ReplayGhostTrajectory &trajectory = recorded.GhostTrajectory();
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return Fail(replay, source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return Fail(replay, created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = replay.file;
+    const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
+                                           identity);
+    if (!loaded) return Fail(replay, loaded.Error().diagnostic);
+    const std::size_t samples = std::min<std::size_t>(
+            trajectory.SampleCount(), 100u);
+    std::uint64_t tick = loaded.Value().tick;
+    for (std::size_t sample = 1u; sample < samples; ++sample) {
+        const std::uint64_t sampleTick =
+                sample * trajectory.FixedStepMs() / options.tickDurationMs -
+                1u;
+        const auto state = sandbox.AdvanceTicks(
+                static_cast<std::uint32_t>(sampleTick - tick));
+        if (!state) return Fail(replay, state.Error().diagnostic);
+        tick = sampleTick;
+        const Vector3 &position = state.Value().body.translation;
+        const GmVec3 &expected = trajectory.PositionAt(sample);
+        if (position.x != expected.x || position.y != expected.y ||
+            position.z != expected.z) {
+            return Fail(replay, "the sandbox leaves the recording at " +
+                                        std::to_string(
+                                                sample *
+                                                trajectory.FixedStepMs()) +
+                                        " ms");
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
+    if (packs == nullptr || argc < 2) return 77;
+    bool passed = true;
+    for (const RecordedReplay &replay : Replays) {
+        const AssetBytes bytes =
+                ReadBytes(std::string(argv[1]) + "/" + replay.file);
+        if (bytes.empty()) {
+            passed = Fail(replay, "file missing");
+            continue;
+        }
+        for (const SimulationBackend backend :
+             {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
+            passed = Validates(packs, replay, bytes, backend) && passed;
+        }
+        passed = SandboxFollows(packs, replay, bytes) && passed;
+    }
+    if (passed) std::cout << "recorded replays repeat exactly\n";
+    return passed ? 0 : 1;
+}

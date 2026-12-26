@@ -602,6 +602,18 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-pack-provider-isolation COMMAND forevervalidator-pack-provider-isolation-tests)
     set_tests_properties(forevervalidator-pack-provider-isolation PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-recorded-replay-tests
+        tests/recorded_replay_tests.cpp)
+    target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
+    target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-recorded-replay
+             COMMAND forevervalidator-recorded-replay-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
+    set_tests_properties(forevervalidator-recorded-replay PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE

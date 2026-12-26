@@ -219,6 +219,8 @@ struct TwinValidationOptions {
 struct ValidationOptions {
     std::uint32_t requestedSamples = 0xffffffffu;
     std::uint32_t controlTickMs = 10u;
+    // The countdown before the race. A replay whose recorded start shows that
+    // its own was some ticks longer or shorter is simulated with that one.
     std::uint32_t validationPrestartMs = 2600u;
     SimulationBackend backend = SimulationBackend::Reference;
     TwinValidationOptions twin{};  // used only by SimulationBackend::Twin

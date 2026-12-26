@@ -61,6 +61,8 @@ enum class PhysicsSandboxTimelineMode : std::uint8_t {
 struct PhysicsSandboxOptions {
     SimulationBackend backend = SimulationBackend::Reference;
     std::uint32_t tickDurationMs = 10u;
+    // The countdown before the race. A replay whose recorded start shows that
+    // its own was some ticks longer or shorter is simulated with that one.
     std::uint32_t prestartDurationMs = 2600u;
     PhysicsSandboxTimelineMode timelineMode =
             PhysicsSandboxTimelineMode::RecordedReplay;

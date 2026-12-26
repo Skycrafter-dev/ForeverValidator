@@ -38,6 +38,7 @@
 #include "simulation/backends/hip/hip_state_bridge.h"
 #endif
 #include "simulation/control/replay_control_plan.h"
+#include "validation/evaluation/replay_recorded_countdown.h"
 #include "validation/evaluation/replay_validation_session.h"
 #include "validation/api/physics_sandbox_static_scene_test_access.h"
 #include "validation/api/physics_sandbox_cuda_test_access.h"
@@ -1164,15 +1165,11 @@ Result<ReplayFileValidationResult> ValidateInWorld(
         const PreparedAssets &prepared,
         const ReplayIdentity &identity,
         const ValidationOptions &options,
-        const ReplayValidationConfiguration &configuration,
+        const ReplayValidationConfiguration &requestedConfiguration,
         bool *worldsDiffer) {
     // The twin backend's session runs FV optimized_cpu for loading and the
     // prestart and hands the timeline to the twin (ExecuteTwinTimeline).
     ReplaySimulationSession simulationSession(options.backend);
-    if (options.backend == SimulationBackend::Twin) {
-        simulationSession.ConfigureTwinTimeline(
-                options.twin, options.validationPrestartMs);
-    }
     CGameCtnReplayChallengeMapPreload preload;
     const ReplayChallengePreloadResult preloadResult = preload.Preload(
             mapInput,
@@ -1207,12 +1204,38 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
 
     simulationSession.ActivateStaticScene();
-    ReplayFileValidationBuild validation = ValidateReplayFile(
-            replayFile,
-            route.validationMode,
-            simulationSession,
-            definition.Value(),
-            configuration);
+    ReplayValidationConfiguration configuration = requestedConfiguration;
+    const auto recordedCountdownMs = [&] {
+        return RecordedCountdownMs(
+                replayFile, route.validationMode, simulationSession,
+                definition.Value(), requestedConfiguration);
+    };
+    if (options.backend == SimulationBackend::Twin) {
+        // The twin's own run cannot tell: it is never exact.
+        configuration.validationPrestartMs = recordedCountdownMs();
+        simulationSession.ConfigureTwinTimeline(
+                options.twin, configuration.validationPrestartMs);
+    }
+    const auto validate = [&] {
+        return ValidateReplayFile(
+                replayFile,
+                route.validationMode,
+                simulationSession,
+                definition.Value(),
+                configuration);
+    };
+    const std::uint32_t randomState =
+            tmnf::simulation::CaptureGameRandomState();
+    ReplayFileValidationBuild validation = validate();
+    if (validation && options.backend != SimulationBackend::Twin &&
+        LeavesRecordingAtStart(validation.Value().validation)) {
+        configuration.validationPrestartMs = recordedCountdownMs();
+        if (configuration.validationPrestartMs !=
+            requestedConfiguration.validationPrestartMs) {
+            tmnf::simulation::RestoreGameRandomState(randomState);
+            validation = validate();
+        }
+    }
     if (!validation) {
         ValidationError error =
                 ExecutionError(validation.Error(), identity,
@@ -1805,10 +1828,14 @@ struct PhysicsSandboxState::Impl {
 
 struct PhysicsSandbox::Impl {
     Impl(AssetProvider provider, PhysicsSandboxOptions sandboxOptions)
-        : validationState(std::move(provider)), options(sandboxOptions) {}
+        : validationState(std::move(provider)), options(sandboxOptions),
+          requestedPrestartDurationMs(sandboxOptions.prestartDurationMs) {}
 
     ValidationState validationState;
+    // prestartDurationMs is the loaded scenario's: a replay's recorded
+    // countdown can differ from the requested one.
     PhysicsSandboxOptions options{};
+    std::uint32_t requestedPrestartDurationMs = 0u;
     std::unique_ptr<ReplaySimulationSession> session;
     ReplaySimulationDefinition definition{};
     std::shared_ptr<const SandboxControlPlanStorage> controlPlan;
@@ -3186,6 +3213,15 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
         session->ActivateStaticScene();
         session->SetRecordContactChecks(impl_->options.recordContactChecks);
+        std::uint32_t prestartDurationMs = impl_->requestedPrestartDurationMs;
+        if (!standaloneChallenge) {
+            prestartDurationMs = RecordedCountdownMs(
+                    replay, route.validationMode, *session,
+                    definition.Value(),
+                    {std::numeric_limits<std::uint32_t>::max(),
+                     impl_->options.tickDurationMs, prestartDurationMs, {},
+                     SandboxInputTimeBaseMs});
+        }
 
         std::vector<PhysicsSandboxInputEvent> inputs;
         if (impl_->options.timelineMode ==
@@ -3290,6 +3326,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         impl_->scene = std::move(publishedScene);
         impl_->renderScene = std::move(renderScene);
         impl_->inputs = SandboxInputStorage::Full(std::move(inputs));
+        impl_->options.prestartDurationMs = prestartDurationMs;
         impl_->prestartTicks =
                 impl_->options.prestartDurationMs /
                 impl_->options.tickDurationMs;
@@ -3976,6 +4013,8 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         auto impl = std::make_unique<PhysicsSandbox::Impl>(
                 source.impl_->validationState.provider,
                 source.impl_->options);
+        impl->requestedPrestartDurationMs =
+                source.impl_->requestedPrestartDurationMs;
         impl->session = std::move(session);
         impl->definition = source.impl_->definition;
         impl->controlPlan = source.impl_->controlPlan;
