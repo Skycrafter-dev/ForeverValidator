@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,20 @@ constexpr std::uint32_t LongRunningClockMs = 0x40000000u;
 constexpr std::uint32_t TickMs = 10u;
 constexpr std::uint32_t SampleMs = 100u;
 
+// How far back a block's motion can have changed the car without its recorded
+// positions showing it.
+constexpr std::size_t MotionSamplesBack = 2u;
+// What a moving block's clock, or the frames, have to give to be the right
+// ones: so many recorded positions more.
+constexpr std::size_t MotionSamplesGained = 5u;
+// The clocks that come closest are tried with every way the game can have
+// drawn its frames, and at most so many drives are followed at a time.
+constexpr std::size_t MotionClocksTried = 12u;
+constexpr std::size_t MotionDrives = 24u;
+// The blocks of a map have few periods; their clocks together can have more
+// values than can be told apart.
+constexpr std::uint64_t MostBlockClocks = 100000u;
+
 using Snapshot = std::shared_ptr<const ReplaySimulationInstanceClone>;
 
 // The car at the last recorded position before it reached a clip. Without a
@@ -47,6 +65,10 @@ struct DriveRun {
     std::vector<CrossingStart> crossings;
     // One past the last sample of a flight that the race's clock changes.
     std::size_t clockedSamples = 0u;
+    // The last positions, when blocks move.
+    std::vector<CrossingStart> recent;
+    // How far the car is from the first recorded position it does not give.
+    float missedBy = std::numeric_limits<float>::infinity();
 };
 
 std::uint32_t AirControlMs(const ReplaySimulationDefinition &definition) {
@@ -76,6 +98,7 @@ public:
             samples_.push_back(tick);
             // Without clips only the clock is left to find.
             if (!wholeRace && !definition_.raceClips.Active() &&
+                definition_.blockPeriodsMs.empty() &&
                 plan_.ticks[tick].timeMs >= AirControlMs(definition_)) {
                 ++samplesAfterClock_;
                 if (samplesAfterClock_ == ClockSamples) break;
@@ -84,7 +107,7 @@ public:
     }
 
     RecordedDrive Run() {
-        RecordedDrive drive{definition_.raceClockMs, {}, false};
+        RecordedDrive drive{definition_.raceClockMs, {}, {}, false};
         SetDelays({});
         if (samples_.empty() || !Start()) return drive;
         DriveRun best = Follow(0u, 0u, {});
@@ -104,11 +127,15 @@ public:
                 best.exactSamples < best.clockedSamples + ClockSamples) {
                 TryClocks(best, delays, better);
             }
+            if (!better.found && !best.recent.empty()) {
+                TryMotion(best, delays, better);
+            }
             if (!better.found) break;
-            drive.raceClockMs = definition_.raceClockMs;
             delays = std::move(better.delays);
             best = std::move(better.run);
         }
+        drive.raceClockMs = definition_.raceClockMs;
+        drive.ticksWithoutFrame = definition_.ticksWithoutFrame;
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
         drive.repeats = best.exactSamples == samples_.size();
         return drive;
@@ -119,6 +146,7 @@ private:
         bool found = false;
         std::vector<std::uint8_t> delays;
         DriveRun run;
+        std::vector<std::uint32_t> ticksWithoutFrame;
     };
 
     // Every delay of the crossings from first on, count of them.
@@ -135,7 +163,7 @@ private:
                 DriveRun run = Continue(best, first, tried);
                 if (run.exactSamples >
                     std::max(best.exactSamples, better.run.exactSamples)) {
-                    better = {true, tried, std::move(run)};
+                    better = {true, tried, std::move(run), {}};
                 }
             }
             std::size_t crossing = first;
@@ -156,18 +184,24 @@ private:
         std::uint32_t found = current;
         SetDelays(delays);
         const auto tryClock = [&](std::uint32_t clockMs) {
+            // The blocks that moved right have to do it again.
+            if (clockMs % blockClockStepMs_ != current % blockClockStepMs_) {
+                return;
+            }
             if (clockMs == current) return;
             definition_.raceClockMs = clockMs;
             if (!Start()) return;
             DriveRun run = Follow(0u, 0u, {});
             if (run.exactSamples >
                 std::max(best.exactSamples, better.run.exactSamples)) {
-                better = {true, delays, std::move(run)};
+                better = {true, delays, std::move(run), {}};
                 found = clockMs;
             }
         };
-        tryClock(0u);
-        tryClock(LongRunningClockMs);
+        tryClock(current % blockClockStepMs_);
+        tryClock(LongRunningClockMs -
+                 LongRunningClockMs % blockClockStepMs_ +
+                 current % blockClockStepMs_);
         if (!better.found) {
             // The time ran out during the flights before the first position
             // that is not given.
@@ -188,6 +222,233 @@ private:
         definition_.raceClockMs = found;
     }
 
+    // Where the car can be after a tick near a moving block.
+    struct MotionDrive {
+        Snapshot state;
+        std::vector<std::uint32_t> ticksWithoutFrame;
+    };
+
+    // Moving blocks go by the race's clock, and the game puts them in place
+    // when it draws a frame.
+    void TryMotion(const DriveRun &best, const std::vector<std::uint8_t> &delays,
+                   Improvement &better) {
+        SetDelays(delays);
+        const std::uint32_t clockMs = definition_.raceClockMs;
+        const std::vector<std::uint32_t> frames = definition_.ticksWithoutFrame;
+        TryFrames(best, better);
+        if (!better.found && !definition_.blocksMoveFromRaceStart) {
+            for (const std::uint32_t periodMs : definition_.blockPeriodsMs) {
+                if (blockClockStepMs_ % periodMs == 0u) continue;
+                TryBlockClocks(best, periodMs, better);
+                if (better.found) break;
+                definition_.raceClockMs = clockMs;
+            }
+        }
+        if (better.found) {
+            better.delays = delays;
+        } else {
+            definition_.raceClockMs = clockMs;
+            definition_.ticksWithoutFrame = frames;
+        }
+    }
+
+    // Every clock that keeps the blocks known so far where they were and moves
+    // those with this period.
+    void TryBlockClocks(const DriveRun &best, std::uint32_t periodMs,
+                        Improvement &better) {
+        const std::uint64_t knownMs = blockClockStepMs_;
+        const std::uint64_t togetherMs =
+                std::lcm(knownMs, std::uint64_t{std::lcm(periodMs, TickMs)});
+        if (togetherMs / knownMs > MostBlockClocks ||
+            togetherMs > LongRunningClockMs) {
+            return;
+        }
+        const std::uint32_t firstMs = definition_.raceClockMs;
+        struct Tried {
+            std::uint32_t clockMs = 0u;
+            DriveRun run;
+        };
+        std::vector<Tried> tried;
+        for (std::uint64_t addedMs = knownMs; addedMs < togetherMs;
+             addedMs += knownMs) {
+            const std::uint32_t clockMs =
+                    firstMs + static_cast<std::uint32_t>(addedMs);
+            const CrossingStart start = MotionStart(best, clockMs);
+            definition_.raceClockMs = clockMs;
+            tried.push_back({clockMs, ContinueFrom(start, best.crossings)});
+        }
+        std::stable_sort(tried.begin(), tried.end(),
+                         [](const Tried &left, const Tried &right) {
+                             return left.run.exactSamples !=
+                                                    right.run.exactSamples
+                                     ? left.run.exactSamples >
+                                               right.run.exactSamples
+                                     : left.run.missedBy < right.run.missedBy;
+                         });
+        const auto keep = [&](std::uint32_t clockMs) {
+            definition_.raceClockMs = clockMs;
+            blockClockStepMs_ = static_cast<std::uint32_t>(togetherMs);
+        };
+        if (!tried.empty() && GainsEnough(best, tried.front().run)) {
+            better = {true, {}, std::move(tried.front().run), {}};
+            keep(tried.front().clockMs);
+            return;
+        }
+        for (std::size_t index = 0u;
+             index < std::min(tried.size(), MotionClocksTried); ++index) {
+            const CrossingStart start =
+                    MotionStart(best, tried[index].clockMs);
+            definition_.raceClockMs = tried[index].clockMs;
+            DriveRun from = best;
+            from.recent = {start};
+            TryFrames(from, better);
+            if (better.found) {
+                keep(tried[index].clockMs);
+                return;
+            }
+        }
+    }
+
+    bool GainsEnough(const DriveRun &best, const DriveRun &run) const {
+        return run.exactSamples >= std::min(samples_.size(),
+                                            best.exactSamples +
+                                                    MotionSamplesGained);
+    }
+
+    // The car a little before the first position that is not given, with the
+    // race's clock at another time.
+    CrossingStart MotionStart(const DriveRun &best, std::uint32_t clockMs) {
+        CrossingStart start = best.recent.front();
+        const std::uint32_t fromMs = definition_.raceClockMs;
+        if (start.snapshot == nullptr || clockMs == fromMs) return start;
+        auto moved = std::make_shared<ReplaySimulationInstanceClone>(
+                *start.snapshot);
+        moved->runtime.world.blockClockMs += clockMs - fromMs;
+        std::uint32_t &lastContact =
+                moved->runtime.vehicle.car.airControl.memoryTick;
+        if (lastContact == 0u - fromMs) lastContact = 0u - clockMs;
+        start.snapshot = std::move(moved);
+        return start;
+    }
+
+    // Every way the game can have drawn its frames from a little before the
+    // first position that is not given.
+    void TryFrames(const DriveRun &best, Improvement &better) {
+        const CrossingStart start = best.recent.front();
+        if (start.snapshot == nullptr) return;
+        const std::vector<std::uint32_t> known = definition_.ticksWithoutFrame;
+        std::vector<MotionDrive> drives{{start.snapshot, {}}};
+        std::size_t sample = start.sample;
+        std::size_t tick = samples_[sample];
+        while (!drives.empty() && sample + 1u < samples_.size()) {
+            ++sample;
+            definition_.ticksWithoutFrame.clear();
+            for (; tick < samples_[sample]; ++tick) {
+                drives = AfterTick(drives, tick);
+            }
+            DropInexact(drives, sample);
+            for (const MotionDrive &drive : drives) {
+                definition_.ticksWithoutFrame = known;
+                AddTicks(drive.ticksWithoutFrame);
+                DriveRun run = ContinueFrom({sample, drive.state},
+                                            best.crossings);
+                if (run.exactSamples > better.run.exactSamples &&
+                    GainsEnough(best, run)) {
+                    better = {true, {}, std::move(run), {}};
+                    better.ticksWithoutFrame = definition_.ticksWithoutFrame;
+                }
+            }
+            if (better.found) {
+                definition_.ticksWithoutFrame = better.ticksWithoutFrame;
+                return;
+            }
+        }
+        definition_.ticksWithoutFrame = known;
+    }
+
+    void AddTicks(const std::vector<std::uint32_t> &ticks) {
+        std::vector<std::uint32_t> &all = definition_.ticksWithoutFrame;
+        all.insert(all.end(), ticks.begin(), ticks.end());
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+    }
+
+    // Each drive one tick on, with a frame after it and without one. Drives
+    // that came to the same are one.
+    std::vector<MotionDrive> AfterTick(const std::vector<MotionDrive> &drives,
+                                       std::size_t tick) {
+        std::map<std::string, MotionDrive> after;
+        for (const MotionDrive &drive : drives) {
+            if (!session_.PrepareRuntimeCloneRestore(*drive.state)) continue;
+            session_.RestoreRuntimeClone(*drive.state);
+            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
+                ReplaySimulationRunResult::Success) {
+                continue;
+            }
+            Snapshot drawn = session_.CaptureRuntimeClone();
+            if (drawn == nullptr) continue;
+            after.try_emplace(StateKey(*drawn),
+                              MotionDrive{drawn, drive.ticksWithoutFrame});
+            const std::uint32_t shownMs =
+                    drive.state->runtime.world.blockClockMs;
+            if (drawn->runtime.world.blockClockMs - shownMs >
+                MostTicksToFrame * TickMs) {
+                continue;
+            }
+            auto waits = std::make_shared<ReplaySimulationInstanceClone>(
+                    *drawn);
+            waits->runtime.world.blockClockMs = shownMs;
+            MotionDrive without{waits, drive.ticksWithoutFrame};
+            without.ticksWithoutFrame.push_back(plan_.ticks[tick].timeMs);
+            after.try_emplace(StateKey(*waits), std::move(without));
+        }
+        std::vector<MotionDrive> result;
+        result.reserve(after.size());
+        for (auto &[key, drive] : after) result.push_back(std::move(drive));
+        return result;
+    }
+
+    // What decides how the car goes on.
+    static std::string StateKey(const ReplaySimulationInstanceClone &state) {
+        const CHmsDyna::CHmsStateDyna &body =
+                state.runtime.body.currentState;
+        std::string key;
+        const auto add = [&key](const auto &value) {
+            char bytes[sizeof(value)];
+            std::memcpy(bytes, &value, sizeof(value));
+            key.append(bytes, sizeof(value));
+        };
+        add(body.position);
+        add(body.rotationQuat);
+        add(body.linearSpeed);
+        add(body.angularSpeed);
+        add(state.runtime.world.blockClockMs);
+        return key;
+    }
+
+    void DropInexact(std::vector<MotionDrive> &drives, std::size_t sample) {
+        const GmVec3 &recorded = *plan_.ticks[samples_[sample]].comparisonTarget;
+        drives.erase(
+                std::remove_if(
+                        drives.begin(), drives.end(),
+                        [&](const MotionDrive &drive) {
+                            const GmVec3 &position =
+                                    drive.state->runtime.body.currentState
+                                            .position;
+                            return position.x != recorded.x ||
+                                   position.y != recorded.y ||
+                                   position.z != recorded.z;
+                        }),
+                drives.end());
+        // First those with the fewest ticks that shared a frame.
+        std::stable_sort(drives.begin(), drives.end(),
+                         [](const MotionDrive &left, const MotionDrive &right) {
+                             return left.ticksWithoutFrame.size() <
+                                    right.ticksWithoutFrame.size();
+                         });
+        if (drives.size() > MotionDrives) drives.resize(MotionDrives);
+    }
+
     bool Start() {
         return session_.StartIncremental(definition_, plan_.ticks.front(),
                                          seed_) ==
@@ -204,8 +465,16 @@ private:
 
     DriveRun Continue(const DriveRun &from, std::size_t crossing,
                      const std::vector<std::uint8_t> &delays) {
-        const CrossingStart &start = from.crossings[crossing];
         SetDelays(delays);
+        return ContinueFrom(
+                from.crossings[crossing],
+                {from.crossings.begin(),
+                 from.crossings.begin() +
+                         static_cast<std::ptrdiff_t>(crossing)});
+    }
+
+    DriveRun ContinueFrom(const CrossingStart &start,
+                          std::vector<CrossingStart> crossings) {
         std::size_t tick = 0u;
         if (start.snapshot == nullptr) {
             if (!Start()) return {};
@@ -216,16 +485,15 @@ private:
             session_.RestoreRuntimeClone(*start.snapshot);
             tick = samples_[start.sample];
         }
-        return Follow(start.sample, tick,
-                      {from.crossings.begin(),
-                       from.crossings.begin() +
-                               static_cast<std::ptrdiff_t>(crossing)});
+        return Follow(start.sample, tick, std::move(crossings));
     }
 
     // Drives on from a recorded position to the first one it does not give.
     DriveRun Follow(std::size_t sample, std::size_t tick,
                    std::vector<CrossingStart> crossings) {
-        DriveRun run{sample, std::move(crossings)};
+        DriveRun run;
+        run.exactSamples = sample;
+        run.crossings = std::move(crossings);
         CrossingStart before;
         for (; run.exactSamples < samples_.size(); ++run.exactSamples) {
             const std::size_t end = samples_[run.exactSamples];
@@ -259,11 +527,25 @@ private:
             const GmVec3 &recorded = *plan_.ticks[end].comparisonTarget;
             if (position.x != recorded.x || position.y != recorded.y ||
                 position.z != recorded.z) {
+                run.missedBy = Distance(position, recorded);
                 break;
+            }
+            if (!definition_.blockPeriodsMs.empty()) {
+                run.recent.push_back({run.exactSamples, now});
+                if (run.recent.size() > MotionSamplesBack) {
+                    run.recent.erase(run.recent.begin());
+                }
             }
             if (clips.waited == 0u) before = {run.exactSamples, now};
         }
         return run;
+    }
+
+    static float Distance(const GmVec3 &left, const GmVec3 &right) {
+        const float x = left.x - right.x;
+        const float y = left.y - right.y;
+        const float z = left.z - right.z;
+        return x * x + y * y + z * z;
     }
 
     ReplaySimulationSession &session_;
@@ -271,6 +553,8 @@ private:
     ReplayControlPlan plan_;
     std::uint32_t seed_ = 0u;
     std::size_t samplesAfterClock_ = 0u;
+    // The race's clock is known but for a multiple of this.
+    std::uint32_t blockClockStepMs_ = TickMs;
     // The ticks that start from a recorded position.
     std::vector<std::size_t> samples_;
 };
@@ -284,7 +568,8 @@ RecordedDrive FindRecordedDrive(
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration,
         bool wholeRace) {
-    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}, false};
+    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}, {},
+                                false};
     if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
         !replayFile.CompatibilityMetadata().IsCompatible() ||
         replayFile.GhostTrajectory().Empty()) {
@@ -322,6 +607,7 @@ bool CouldBeAnotherDrive(
         const ReplaySimulationDefinition &simulationDefinition) {
     if (!validation.firstExactDeviation.has_value()) return false;
     return simulationDefinition.raceClips.Active() ||
+           !simulationDefinition.blockPeriodsMs.empty() ||
            validation.firstExactDeviation->comparisonOrdinal <
                    AirControlMs(simulationDefinition) / SampleMs +
                            ClockSamples;

@@ -47,6 +47,8 @@ public:
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // The race's time, 0 during the countdown.
+    std::uint32_t RaceTimeMs(std::uint32_t timeMs) const noexcept;
     // The triggers the car stands in when `tick` starts the race.
     void RunStartTriggers(const ReplayControlTick &tick,
                           ReplayVehicleBody &body);

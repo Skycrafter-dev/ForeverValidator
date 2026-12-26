@@ -214,6 +214,10 @@ bool RewritesTurn(const TMUnlimiterBlockChange &change) {
 
 }  // namespace
 
+float TMUnlimiterRadians(float degrees) {
+    return AngleFromDegrees(degrees);
+}
+
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
     const auto differs = [](float degrees) {
         return AngleFromDegrees(degrees, true) !=

@@ -1,6 +1,7 @@
 #include "engine/scene/replay_static_scene_corpuses.h"
 #include "engine/game/game_ctn_block.h"
 #include "engine/scene/scene_mobil.h"
+#include "engine/scene/tmunlimiter_motion.h"
 #include <new>
 bool ReplayStaticCorpusBody::ConstructStaticMobil(
         const StaticSolidPrototype &prototype,
@@ -68,6 +69,10 @@ bool ReplayStaticCorpus::Configure(
     } else {
         body_.Item().ApplyBlockMobilDefaults();
     }
+    mover_ = model.Mover();
+    if (mover_.has_value()) {
+        body_.Item().SetIsCollisionStatic(0);
+    }
     checkpointIdentity = model.CheckpointIdentity();
     checkpointSpawnIso = model.CheckpointSpawnIso();
     return true;
@@ -76,6 +81,15 @@ bool ReplayStaticCorpus::Configure(
 void ReplayStaticCorpus::InstallIntoZone(
         CHmsCollisionManager::SZone &zone) {
     zone.AddCorpus(&body_.Corpus());
+}
+
+bool ReplayStaticCorpus::Moves() const {
+    return mover_.has_value() && !mover_->motion->keys.empty();
+}
+
+void ReplayStaticCorpus::MoveTo(u32 clockMs) {
+    body_.Corpus().SetLocation(TMUnlimiterMovedLocation(
+            *mover_->motion, mover_->blockLocation, clockMs));
 }
 
 void ReplayStaticCorpus::DetachFromWorld() {
@@ -151,6 +165,7 @@ bool ReplayStaticCorpus::OwnsTreeInAncestry(
 }
 
 void ReplayStaticCorpusCollection::Clear() {
+    moving_.clear();
     corpuses.clear();
 }
 
@@ -180,6 +195,7 @@ bool ReplayStaticCorpusCollection::BuildFromModels(
                 Clear();
                 return false;
             }
+            if (corpus->Moves()) moving_.push_back(corpus.get());
             corpuses.push_back(std::move(corpus));
         }
     } catch (const std::bad_alloc &) {
@@ -197,6 +213,12 @@ bool ReplayStaticCorpusCollection::
     }
     zone.UpdateStaticCollisionTrees();
     return true;
+}
+
+void ReplayStaticCorpusCollection::MoveTo(u32 clockMs) {
+    for (ReplayStaticCorpus *corpus : moving_) {
+        corpus->MoveTo(clockMs);
+    }
 }
 
 u32 ReplayStaticCorpusCollection::Count() const {

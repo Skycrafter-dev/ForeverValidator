@@ -625,6 +625,15 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-clip-plan
              COMMAND forevervalidator-race-clip-plan-tests)
 
+    add_executable(forevervalidator-tmunlimiter-motion-tests
+        tests/tmunlimiter_motion_tests.cpp)
+    target_link_libraries(forevervalidator-tmunlimiter-motion-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-tmunlimiter-motion-tests)
+    target_include_directories(forevervalidator-tmunlimiter-motion-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-tmunlimiter-motion
+             COMMAND forevervalidator-tmunlimiter-motion-tests)
+
     add_executable(forevervalidator-recorded-replay-tests
         tests/recorded_replay_tests.cpp)
     target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE
