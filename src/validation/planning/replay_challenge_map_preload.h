@@ -41,6 +41,7 @@ public:
             ReplaySimulationSession &simulationSession);
     const std::optional<ReplayWaterDefinition> &WaterDefinition(void) const;
     bool WorldsDiffer(void) const;
+    bool GameRemovesBlocks(void) const;
     // The size of the collection's grid cells, zero before the map is loaded.
     GmVec3 CellSize(void) const;
 
@@ -52,6 +53,7 @@ private:
     ReplaySceneDefinition sceneDefinition{};
     bool sceneDefinitionReady = false;
     bool worldsDiffer = false;
+    bool gameRemovesBlocks = false;
     std::optional<ReplayWaterDefinition> waterDefinition;
 
     ReplayChallengePreloadResult PreloadMapInput(
