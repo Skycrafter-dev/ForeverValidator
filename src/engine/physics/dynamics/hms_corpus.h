@@ -25,6 +25,9 @@ struct CHmsCorpus {
     void RestoreLocalLocation(const GmIso4 &location) noexcept {
         localIso = location;
     }
+    // How long the forward axis counts for a boost. Not part of the location.
+    void SetForwardLength(float length) { forwardLength_ = length; }
+    float ForwardLength(void) const { return forwardLength_; }
     void DetachFromWorld(void);
     CHmsZone *OwningZone(void) const;
     void BindCollisionManagerRegistration(
@@ -87,6 +90,7 @@ private:
     CHmsCollisionManagerSGroup *collisionManagerGroup = nullptr;
     mutable GmIso4 queriedLocation{};
     CHmsZone *zone_ = nullptr;
+    float forwardLength_ = 1.0f;
 
     friend struct CHmsZone;
 };

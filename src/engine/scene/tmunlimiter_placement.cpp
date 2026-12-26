@@ -227,6 +227,12 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
     }
 }
 
+float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change) {
+    return change.version == ETMUnlimiterVersion::V13 && !OnlyInverted(change)
+                   ? std::fabs(change.scale.z)
+                   : 1.0f;
+}
+
 GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
                                  const GmIso4 &blockLocation) {
     GmIso4 location = blockLocation;

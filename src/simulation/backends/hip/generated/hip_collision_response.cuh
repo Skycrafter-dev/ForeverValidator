@@ -121,7 +121,7 @@ __device__ inline Contact MakeVehicleContact(
     contact.peerMaterial = collision.materialB;
     contact.peerZAxis = TransposeDirection(
             candidate.body.write.rotation,
-            actor.worldPose.rotation.basisZ);
+            actor.boostAxis);
     contact.peerCorpusId = actor.installationOrder + 1u;
     contact.wheelIndex = WheelIndexForShape(
             shape, candidate);

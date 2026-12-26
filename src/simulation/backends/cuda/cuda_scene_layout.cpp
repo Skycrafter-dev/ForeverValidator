@@ -565,6 +565,7 @@ struct Builder {
         }
         CudaSceneActor actor;
         actor.worldPose = model.WorldIso();
+        actor.boostAxis = model.BoostAxis();
         actor.itemProperties =
                 model.ItemProperties().value_or(defaultProperties);
         if (model.Purpose() == StaticScenePurpose::CheckpointTrigger) {

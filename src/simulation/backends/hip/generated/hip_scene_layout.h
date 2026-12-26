@@ -41,6 +41,7 @@ struct HipSceneBuildLimits {
 
 struct HipSceneActor {
     GmIso4 worldPose{};
+    GmVec3 boostAxis{};
     CHmsItem::Properties itemProperties{};
     std::uint32_t installationOrder = 0u;
     std::uint32_t purpose = 0u;
