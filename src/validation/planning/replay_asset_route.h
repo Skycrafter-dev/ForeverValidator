@@ -31,6 +31,9 @@ struct ReplayAssetRoute {
     std::string_view vehiclePackName;
 };
 
+// The pack with a car's files; empty for an unknown car.
+std::string_view VehiclePackName(ReplayVehicleModel vehicle) noexcept;
+
 ReplayAssetRouteResult BuildReplayAssetRoute(
         ReplayMapEnvironment mapEnvironment,
         ReplayMapEnvironment decorationEnvironment,

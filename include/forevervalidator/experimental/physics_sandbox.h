@@ -381,6 +381,15 @@ inline bool operator!=(const PhysicsSandboxRaceRules &a,
     return !(a == b);
 }
 
+// A car that a TMUnlimiter map can put in place of the race's own, as
+// PhysicsSandboxSceneView has that one.
+struct PhysicsSandboxOtherCar {
+    VehicleModel model = VehicleModel::Unknown;
+    std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
+    std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
+    float engineRevsMaximum = 0.0f;
+};
+
 struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxCollisionTriangle> collisionTriangles;
     // Car-local: the car's collision shapes at rest.
@@ -393,6 +402,7 @@ struct PhysicsSandboxSceneView {
     // The car's engine at full revs: the most PhysicsSandboxCarState::rpm
     // reaches (its tuning's engine input maximum).
     float engineRevsMaximum = 0.0f;
+    std::vector<PhysicsSandboxOtherCar> otherCars;
 };
 
 struct PhysicsSandboxAcceptedCheckpointEvent {
@@ -419,6 +429,8 @@ struct PhysicsSandboxContactCheck {
     // The ellipsoids are this many times as large as carEllipsoids has them:
     // a TMUnlimiter map can change the car's size during the race.
     float carScale = 1.0f;
+    // PhysicsSandboxStateView::carNumber at the check.
+    std::uint32_t carNumber = 0u;
     std::vector<PhysicsSandboxTransform> shapes;
 };
 
@@ -462,6 +474,9 @@ struct PhysicsSandboxStateView {
     // The car's size, 1 unless a TMUnlimiter map changed it. The wheel shapes
     // have it. CPU backends.
     float carScale = 1.0f;
+    // The car in the race: 0 its own, else one more than its number in
+    // PhysicsSandboxSceneView::otherCars. CPU backends.
+    std::uint32_t carNumber = 0u;
 };
 
 struct PhysicsSandboxCudaModifierWindow {

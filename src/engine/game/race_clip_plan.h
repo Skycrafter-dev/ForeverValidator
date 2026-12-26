@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "engine/core/gm_types.h"
@@ -18,12 +19,23 @@
 // which action leads from which state to which. An engine only follows a few
 // numbers per car (RaceClipProgress) and looks the rest up.
 
+// A car that triggers can put in place of the race's own.
+struct RaceCarChoice {
+    std::string name;
+    VehicleSimulationDefinition vehicle;
+};
+
 struct RaceClipPlan {
     std::vector<RaceCarSetup> setups;
     // What each action does besides the setup. A clip's action has its number.
     std::vector<RaceCarSideEffects> sideEffects;
     // Setup after an action: nextSetup[setup * sideEffects.size() + action].
     std::vector<std::uint32_t> nextSetup;
+    // The cars that action puts in place of each other on the way there: a
+    // range of `carChanges` for each entry of nextSetup. Empty when the race
+    // keeps its car.
+    std::vector<RaceCarChanges> carChangesOfAction;
+    std::vector<std::uint8_t> carChanges;
     bool changesScale = false;  // whether any setup has another scale than 1
     bool hasMagnets = false;
     bool strongMagnetsOf13 = false;  // MagnetGravity
@@ -41,6 +53,8 @@ struct RaceClipPlan {
     std::vector<RaceTriggerGroup> groups;
     // The point of the car that has to be in a box: this far above its origin.
     float carPointHeight = 0.0f;
+    // The same for each setup, when they are not all the same car.
+    std::vector<float> carPointHeightOfSetup;
 
     // The game looks at all of this once per drawn frame, so a clip starts up
     // to a frame after the car could start it. One entry for each time
@@ -80,13 +94,24 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 
+// Whether they can put another car in place of the race's.
+bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
+                        ETMUnlimiterVersion version);
+
+// The names of the cars that triggers of these clips ask for and may have.
+std::vector<std::string> CarsOfRaceClips(const TMUnlimiterClips &clips);
+
 // A number that differs between maps whose clips or triggers do; never 0.
 std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips);
 
-// An inactive plan when nothing changes the car. The cells are the map's.
+// An inactive plan when nothing changes the car. The cells are the map's. The
+// race starts with `vehicle`; RaceCarSetup::car is 0 for it and else one more
+// than the number in `otherCars`.
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
                                ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
-                               const VehicleSimulationDefinition &vehicle);
+                               const VehicleSimulationDefinition &vehicle,
+                               const std::string &vehicleName = {},
+                               const std::vector<RaceCarChoice> &otherCars = {});
 
 #endif

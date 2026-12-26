@@ -228,6 +228,13 @@ void CPlugSolid::SetOwnedTree(
     }
 }
 
+std::unique_ptr<CPlugTree> CPlugSolid::ExchangeTree(
+        std::unique_ptr<CPlugTree> tree) noexcept {
+    std::swap(collisionTree_, tree);
+    physical_.BindBoundsTree(collisionTree_.get());
+    return tree;
+}
+
 void CPlugSolid::AddTree(CPlugTree *tree) {
     if (this->collisionTree_ == nullptr) {
         this->SetOwnedTree(std::make_unique<CPlugTree>(), 1);

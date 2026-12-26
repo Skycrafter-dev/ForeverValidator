@@ -18,6 +18,8 @@ std::string_view MapPackName(ReplayMapEnvironment environment) noexcept {
     return {};
 }
 
+}  // namespace
+
 std::string_view VehiclePackName(ReplayVehicleModel vehicle) noexcept {
     switch (vehicle) {
     case ReplayVehicleModel::SnowCar: return "Alpine";
@@ -31,6 +33,8 @@ std::string_view VehiclePackName(ReplayVehicleModel vehicle) noexcept {
     }
     return {};
 }
+
+namespace {
 
 std::optional<ReplayValidationMode> ValidationMode(
         EChallengePlayMode playMode) noexcept {

@@ -73,6 +73,7 @@ struct ReplaySimulationStateView {
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
     std::array<ReplaySimulationRuntime::WheelShape, 4> wheelShapes{};
     float carScale = 1.0f;
+    std::uint32_t car = 0u;
     std::array<std::uint32_t, 32> passedCheckpointSlots{};
 };
 

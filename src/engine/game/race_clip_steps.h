@@ -80,12 +80,25 @@ struct RaceClipProgress {
 struct RaceCarUpdate {
     bool setup = false;  // install the setup with the new number
     bool body = false;   // work the car's body out again from its tuning
+    // Before both: put these cars (RaceCarSetup::car) in place of the one there
+    // is, one after the other.
+    std::uint32_t carChangeCount = 0u;
+    std::uint8_t carChanges[MaximumCarChanges] = {};
+};
+
+// The cars an action puts in place of each other, in `carChanges`.
+struct RaceCarChanges {
+    std::uint32_t first = 0u;
+    std::uint32_t count = 0u;
 };
 
 // A RaceClipPlan where the engine keeps it.
 struct RaceClipTables {
     const RaceCarSideEffects *sideEffects = nullptr;
     const std::uint32_t *nextSetup = nullptr;
+    // For the same entries; both null unless a car can change into another.
+    const RaceCarChanges *carChangesOfAction = nullptr;
+    const std::uint8_t *carChanges = nullptr;
     const RaceClip *clips = nullptr;
     const std::int32_t *clipAtCell = nullptr;
     const RaceTriggerBox *boxes = nullptr;
@@ -99,6 +112,7 @@ struct RaceClipTables {
     GmInt3 firstCell{0, 0, 0};
     GmInt3 cellCount{0, 0, 0};
     float carPointHeight = 0.0f;
+    const float *carPointHeightOfSetup = nullptr;  // instead, unless null
 };
 
 namespace race_clips {
@@ -197,9 +211,19 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     speed.z += effects.addedSpeed.z;
     update.body = update.body || effects.updatesBody;
     const std::uint32_t before = progress.setup;
-    progress.setup =
-            tables.nextSetup[before * tables.sideEffectCount + action];
+    const std::uint32_t entry = before * tables.sideEffectCount + action;
+    progress.setup = tables.nextSetup[entry];
     update.setup = update.setup || progress.setup != before;
+    if (tables.carChangesOfAction == nullptr) return;
+    const RaceCarChanges &changes = tables.carChangesOfAction[entry];
+    for (std::uint32_t index = 0u; index < changes.count; ++index) {
+        // The car at the end is what counts if there are too many.
+        const std::uint32_t slot =
+                update.carChangeCount < MaximumCarChanges
+                        ? update.carChangeCount++
+                        : MaximumCarChanges - 1u;
+        update.carChanges[slot] = tables.carChanges[changes.first + index];
+    }
 }
 
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
@@ -240,8 +264,12 @@ FV_RACE_CLIP_HD inline bool IsInside(const RaceTriggerBox &box,
 
 // The point of a car that has to be in a box.
 FV_RACE_CLIP_HD inline GmVec3 CarPoint(const RaceClipTables &tables,
-                                       const GmIso4 &car) {
-    const GmVec3 local{0.0f, tables.carPointHeight, 0.0f};
+                                       const GmIso4 &car,
+                                       std::uint32_t setup) {
+    const float height = tables.carPointHeightOfSetup == nullptr
+                                 ? tables.carPointHeight
+                                 : tables.carPointHeightOfSetup[setup];
+    const GmVec3 local{0.0f, height, 0.0f};
     const GmMat3 &axes = car.rotation;
     return {Dot({axes.basisX.x, axes.basisY.x, axes.basisZ.x}, local) +
                     car.translation.x,
@@ -254,7 +282,7 @@ FV_RACE_CLIP_HD inline GmVec3 CarPoint(const RaceClipTables &tables,
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
         const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
-    const GmVec3 point = CarPoint(tables, car);
+    const GmVec3 point = CarPoint(tables, car, progress.setup);
     RaceClipProgress after = progress;
     GmVec3 afterSpeed = speed;
     RaceCarUpdate update;
@@ -293,6 +321,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
     const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
                        afterSpeed.z != speed.z;
     if (!moved && !update.setup && !update.body &&
+        update.carChangeCount == 0u &&
         after.started == progress.started) {
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return {};
