@@ -36,11 +36,13 @@ enum class ScriptWaypoint : std::uint32_t {
 //   ScriptField Find(HostObject, std::uint32_t offset)
 //       of the car, its body and its wheels (the offset holds the number)
 //   std::uint32_t WheelCount()
-//   geometry::Vector Gravity()
+//   geometry::Vector Gravity(), void SetGravity(const geometry::Vector &)
 //   ScriptCarBox CarBox()
 //   bool Block(bool blocked)
-//   void RunAction(std::uint32_t set), std::uint32_t Setup()
-//       a parameter set, and the race's setup of the car now
+//   void RunAction(std::uint32_t set, std::uint32_t axes)
+//       a parameter set, and the axes of the gravity that it gives a value
+//   std::uint32_t Setup()
+//       the race's setup of the car now
 //   ScriptWaypoint TriggerWaypoint(std::uint32_t block)
 //       the number of the block in the map's list
 //   std::uint32_t TreeName(bool car, std::uint32_t index)
@@ -110,10 +112,7 @@ public:
         std::uint32_t *host = memory_.At(facts_.hostMemory);
         const std::uint32_t given = Constant(facts_.tuningsOfSets + set * 4u);
         host[host_memory::TuningChanged / 4u] &= ~given;
-        if ((given & host_memory::SetsGravity) != 0u) {
-            host[host_memory::GravitySet / 4u] = 0u;
-        }
-        race_.RunAction(set);
+        race_.RunAction(set, given / host_memory::SetsGravityX);
         host[host_memory::Setup / 4u] = race_.Setup();
     }
 
@@ -785,18 +784,10 @@ private:
             break;
         }
         case F::RaceGetGravityForce:
-            if (m.Load(facts_.hostMemory + host_memory::GravitySet) != 0u) {
-                StoreVector(m, m.Argument(1u),
-                            LoadVector(m, facts_.hostMemory +
-                                                  host_memory::Gravity));
-            } else {
-                StoreVector(m, m.Argument(1u), race_.Gravity());
-            }
+            StoreVector(m, m.Argument(1u), race_.Gravity());
             break;
         case F::RaceSetGravityForce:
-            StoreVector(m, facts_.hostMemory + host_memory::Gravity,
-                        LoadVector(m, m.Argument(1u)));
-            m.Store(facts_.hostMemory + host_memory::GravitySet, 4u, 1u);
+            race_.SetGravity(LoadVector(m, m.Argument(1u)));
             break;
 
         case F::BindInputEventGetBindName:

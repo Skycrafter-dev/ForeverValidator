@@ -8,19 +8,14 @@
 #include "engine/game/replay_vehicle_tuning_definition.h"
 #include "engine/game/tmunlimiter_clips.h"
 
-enum class ERaceGravity : std::uint8_t {
-    Fixed,
-    // "Magnets": always towards the car's floor.
-    CarFloor,
-    CarFloorBySpeed,
-};
-
 // A car as a TMUnlimiter map can change it during the race.
 struct RaceCarSetup {
     ReplayVehicleTuningDefinition tuning{};
     float linearSpeedCap = 0.0f;
-    ERaceGravity gravityMode = ERaceGravity::Fixed;
     GmVec3 gravity{0.0f, -10.0f, 0.0f};
+    // Instead of `gravity`: from every frame on towards the car's floor then.
+    bool magnets = false;
+    bool strongMagnets = false;  // stronger with the car's speed
     // Of the collision shapes and the places of the wheels.
     float scale = 1.0f;
 };

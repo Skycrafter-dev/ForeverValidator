@@ -54,7 +54,6 @@ public:
     // wrote nothing; the same pointer as long as the numbers are the same.
     const ReplayVehicleTuningDefinition *Tuning(std::uint32_t setup);
     // Null without one that a script set.
-    const GmVec3 *Gravity() const;
 
     void Capture(RuntimeClone &clone) const;
     void Restore(const RuntimeClone &clone);
@@ -76,7 +75,6 @@ private:
 
     ReplayVehicleTuningDefinition tuning_{};
     std::vector<std::uint32_t> tuningOf_;  // the setup and what scripts wrote
-    mutable GmVec3 gravity_{};
 };
 
 #endif

@@ -31,6 +31,8 @@ struct RaceClipPlan {
     // in the same action only reaches the body with the car's next forces.
     std::vector<std::uint32_t> bodySetup;
     bool changesScale = false;  // whether any setup has another scale than 1
+    bool hasMagnets = false;
+    bool strongMagnetsOf13 = false;  // MagnetGravity
 
     std::vector<RaceClip> clips;
 
@@ -79,6 +81,10 @@ struct RaceClipPlan {
 // Whether a plan covers everything these clips or triggers do.
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
+
+// Whether they can pull a car towards its own floor.
+bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
+                         ETMUnlimiterVersion version);
 
 // Whether version 1.3.0.2 (EMapWorld::TMUnlimiter1302) does something else to
 // the car in these clips of a map of version 1.3.

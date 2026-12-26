@@ -71,11 +71,16 @@ public:
         return static_cast<std::uint32_t>(vehicle_.Car().WheelGetCount());
     }
     std::uint32_t Setup() const { return vehicle_.SetupNumber(); }
-    void RunAction(std::uint32_t action) { vehicle_.RunAction(action, body_); }
+    void RunAction(std::uint32_t action, std::uint32_t axes) {
+        vehicle_.RunAction(action, axes, body_);
+    }
 
     scripts::geometry::Vector Gravity() const {
-        const GmVec3 &gravity = vehicle_.CurrentSetup().gravity;
+        const GmVec3 &gravity = vehicle_.Gravity();
         return {gravity.x, gravity.y, gravity.z};
+    }
+    void SetGravity(const scripts::geometry::Vector &gravity) {
+        vehicle_.SetGravity({gravity.x, gravity.y, gravity.z});
     }
     scripts::ScriptCarBox CarBox() const { return {}; }
 
@@ -95,8 +100,10 @@ public:
     bool SetSpawnRotation(bool respawn,
                           const scripts::geometry::Matrix &rotation) {
         GmIso4 location = vehicle_.SpawnLocation(respawn);
-        static_assert(sizeof(location.rotation) == sizeof(rotation));
-        std::memcpy(&location.rotation, &rotation, sizeof(rotation));
+        const float *m = rotation.m;
+        location.rotation = {{m[0], m[1], m[2]},
+                             {m[3], m[4], m[5]},
+                             {m[6], m[7], m[8]}};
         vehicle_.SetSpawnLocation(respawn, location);
         return true;
     }
@@ -183,10 +190,8 @@ bool ReplayVehicleScripts::Contact(RaceScriptContact &contact,
 
 void ReplayVehicleScripts::Respawn() {
     ++respawnCount_;
-    for (const std::uint32_t offset : {scripts::host_memory::TuningChanged,
-                                       scripts::host_memory::GravitySet}) {
-        *const_cast<std::uint32_t *>(Host(offset)) = 0u;
-    }
+    *const_cast<std::uint32_t *>(Host(scripts::host_memory::TuningChanged)) =
+            0u;
 }
 
 const std::uint32_t *ReplayVehicleScripts::Host(std::uint32_t offset) const {
@@ -218,13 +223,6 @@ ReplayVehicleScripts::Tuning(std::uint32_t setup) {
     }
     tuningOf_ = std::move(of);
     return &tuning_;
-}
-
-const GmVec3 *ReplayVehicleScripts::Gravity() const {
-    if (*Host(scripts::host_memory::GravitySet) == 0u) return nullptr;
-    std::memcpy(&gravity_, Host(scripts::host_memory::Gravity),
-                sizeof(gravity_));
-    return &gravity_;
 }
 
 void ReplayVehicleScripts::Capture(RuntimeClone &clone) const {

@@ -394,11 +394,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         RaceCarSetup cars[2];
         cars[1].gravity = {1.0f, 1.0f, 1.0f};
         for (RaceCarSetup &car : cars) runSet(set, car);
-        if (cars[0].gravity.x == cars[1].gravity.x ||
-            cars[0].gravity.y == cars[1].gravity.y ||
-            cars[0].gravity.z == cars[1].gravity.z) {
-            mask |= host_memory::SetsGravity;
-        }
+        const GmVec3 &a = cars[0].gravity;
+        const GmVec3 &b = cars[1].gravity;
+        if (a.x == b.x) mask |= host_memory::SetsGravityX;
+        if (a.y == b.y) mask |= host_memory::SetsGravityX << 1u;
+        if (a.z == b.z) mask |= host_memory::SetsGravityX << 2u;
         out.Set(facts.tuningsOfSets + static_cast<std::uint32_t>(set) * 4u,
                 mask);
     }

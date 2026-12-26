@@ -148,6 +148,23 @@ FV_RACE_CLIP_HD inline bool ConditionHolds(const RaceClipCondition &condition,
     return false;
 }
 
+// The gravity of a car with magnets from a frame on. The rounding of the
+// steps is the mod's, and differs between its versions.
+FV_RACE_CLIP_HD inline GmVec3 MagnetGravity(const GmMat3 &car, bool strong,
+                                            float forwardSpeed,
+                                            float speedCap,
+                                            bool version13) {
+    const GmVec3 &up = car.basisY;
+    if (!strong) return {up.x * -10.0f, up.y * -10.0f, up.z * -10.0f};
+    const float share = forwardSpeed / speedCap;
+    const float added = share * 21.37f;
+    const float strength = added + 1.0f;
+    const float first = version13 ? strength : -10.0f;
+    const float second = version13 ? -10.0f : strength;
+    const GmVec3 scaled{up.x * first, up.y * first, up.z * first};
+    return {scaled.x * second, scaled.y * second, scaled.z * second};
+}
+
 // The clip of the cell a point is in.
 FV_RACE_CLIP_HD inline std::int32_t ClipAt(const RaceClipTables &tables,
                                            const GmVec3 &position) {

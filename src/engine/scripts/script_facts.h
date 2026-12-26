@@ -172,30 +172,28 @@ inline constexpr std::uint32_t InGameClipPlayer = 0u;
 inline constexpr std::uint32_t GlobalClipPlayer = 16u;
 inline constexpr std::uint32_t Contact = 32u;
 inline constexpr std::uint32_t Input = 100u;
-// 1 when a script has set the gravity, and what it set.
-inline constexpr std::uint32_t GravitySet = 116u;
-inline constexpr std::uint32_t Gravity = 120u;
-inline constexpr std::uint32_t CursorVisible = 132u;
+inline constexpr std::uint32_t CursorVisible = 116u;
 // One bit for each number of the car's tuning that a script has changed.
-inline constexpr std::uint32_t TuningChanged = 136u;
+inline constexpr std::uint32_t TuningChanged = 120u;
 // Which of the race's setups the car has besides that.
-inline constexpr std::uint32_t Setup = 140u;
+inline constexpr std::uint32_t Setup = 124u;
 // What the game's object of the player holds. Times in milliseconds, before
 // the start less than 0.
-inline constexpr std::uint32_t RaceTime = 144u;
-inline constexpr std::uint32_t RaceState = 148u;  // RaceStates
-inline constexpr std::uint32_t RespawnCount = 152u;
-inline constexpr std::uint32_t DisplaySpeed = 156u;  // whole km/h
-inline constexpr std::uint32_t StuntsScore = 160u;
-inline constexpr std::uint32_t Lap = 164u;
-inline constexpr std::uint32_t LightTrails = 168u;
+inline constexpr std::uint32_t RaceTime = 128u;
+inline constexpr std::uint32_t RaceState = 132u;  // RaceStates
+inline constexpr std::uint32_t RespawnCount = 136u;
+inline constexpr std::uint32_t DisplaySpeed = 140u;  // whole km/h
+inline constexpr std::uint32_t StuntsScore = 144u;
+inline constexpr std::uint32_t Lap = 148u;
+inline constexpr std::uint32_t LightTrails = 152u;
 // Behind it: the values of those tuning numbers, the trigger groups that the
 // car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = 172u;
+inline constexpr std::uint32_t Bytes = 156u;
 // So many numbers of a tuning can the scripts of a map use.
-inline constexpr std::uint32_t MaximumTunings = 31u;
-// In ScriptFacts::tuningsOfSets: the set changes the gravity of the race.
-inline constexpr std::uint32_t SetsGravity = 0x80000000u;
+inline constexpr std::uint32_t MaximumTunings = 29u;
+// In ScriptFacts::tuningsOfSets, and the two bits above it: the set gives the
+// race's gravity along x, y, z a value.
+inline constexpr std::uint32_t SetsGravityX = 1u << MaximumTunings;
 }  // namespace host_memory
 
 // Where a linked program has the records and what the race's memory holds.

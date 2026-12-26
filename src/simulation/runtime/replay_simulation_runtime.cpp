@@ -625,7 +625,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.RaceGravity());
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     state.BeginContactChecks();
@@ -707,7 +707,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.RaceGravity());
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     state.BeginContactChecks();
@@ -809,7 +809,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.RaceGravity());
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {

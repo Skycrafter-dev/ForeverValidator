@@ -279,7 +279,7 @@ EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
         switch (ValueOf(entry.effect)) {
         case EffectValue::None: break;
         case EffectValue::Number: entry.value = cursor.Real(); break;
-        case EffectValue::Blocks: entry.blocks = cursor.ShortText(); break;
+        case EffectValue::Blocks: entry.blocks = cursor.Text(); break;
         }
         set.push_back(std::move(entry));
     }

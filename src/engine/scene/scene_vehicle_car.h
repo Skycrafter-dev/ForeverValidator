@@ -317,6 +317,10 @@ public:
   void UpdateParamsFromTuning(void) override;
   // The same for a car on the track, whose wheels may touch the ground.
   void UpdateBodyFromTuning();
+  // Of the step before the last one.
+  float PreviousForwardSpeed() const {
+    return frameHistory.physicsPrevious.forwardSpeed;
+  }
   const CSceneVehicle::SVehicleState &VehicleStateAsyncGet(void) const override;
   const CSceneVehicle::SVehicleState &
   VehicleStatePrevAsyncGet(void) const override;

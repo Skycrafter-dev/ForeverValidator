@@ -354,7 +354,8 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
     const auto same = [&](const auto &entry) {
         return entry.of(left.tuning) == entry.of(right.tuning);
     };
-    return a.gravityMode == b.gravityMode && Same(a.gravity, b.gravity) &&
+    return a.magnets == b.magnets && a.strongMagnets == b.strongMagnets &&
+            Same(a.gravity, b.gravity) &&
            Bits(a.linearSpeedCap) == Bits(b.linearSpeedCap) &&
            Bits(a.scale) == Bits(b.scale) &&
            std::all_of(std::begin(Reals), std::end(Reals),

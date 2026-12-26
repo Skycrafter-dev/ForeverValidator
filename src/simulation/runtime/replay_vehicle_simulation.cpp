@@ -38,6 +38,7 @@ void ReplayVehicleSimulation::InstallActiveTuning() {
 void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
   clipTunings_.clear();
   raceClipProgress_ = {};
+  gravity_ = RaceCarSetup{}.gravity;
   raceClips_ = plan.Active() ? &plan : nullptr;
   if (raceClips_ == nullptr) {
     return;
@@ -204,18 +205,21 @@ void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
   scriptTuning_ = std::move(tuning);
 }
 
-GmVec3 ReplayVehicleSimulation::RaceGravity() const {
-  const GmVec3 *set = scripts_ == nullptr ? nullptr : scripts_->Gravity();
-  return set != nullptr ? *set : CurrentSetup().gravity;
-}
-
 void ReplayVehicleSimulation::RunAction(std::uint32_t action,
+                                        std::uint32_t axes,
                                         ReplayVehicleBody &body) {
+  const bool hadMagnets = CurrentSetup().magnets;
   RaceCarUpdate update;
   race_clips::Run(raceClips_->Tables(), action, raceClipProgress_,
                   body.Dyna().CurrentState().linearSpeed, update);
   if (update.setup) {
     InstallCurrentSetup();
+  }
+  const RaceCarSetup &setup = CurrentSetup();
+  if (!setup.magnets || !hadMagnets) {
+    if ((axes & 1u) != 0u) gravity_.x = setup.gravity.x;
+    if ((axes & 2u) != 0u) gravity_.y = setup.gravity.y;
+    if ((axes & 4u) != 0u) gravity_.z = setup.gravity.z;
   }
   InstallScriptTuning(raceClipProgress_.setup);
   if (update.body != RaceCarUpdate::NoBody) {
@@ -309,6 +313,19 @@ ReplayVehicleSimulation::RaceTimeMs(std::uint32_t timeMs) const noexcept {
              : 0u;
 }
 
+// The mod turns the gravity once per frame, before it starts clips, by the car
+// as the game draws it: between its last two places. The replay does not tell
+// when that was, so here it is right at every tick.
+void ReplayVehicleSimulation::TurnMagnets(ReplayVehicleBody &body) {
+  const RaceCarSetup &setup = CurrentSetup();
+  if (setup.magnets) {
+    gravity_ = race_clips::MagnetGravity(
+        body.Dyna().WriteState().rotation, setup.strongMagnets,
+        car_.PreviousForwardSpeed(), setup.linearSpeedCap,
+        raceClips_->strongMagnetsOf13);
+  }
+}
+
 void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
                                            ReplayVehicleBody &body) {
   if (raceClips_ == nullptr || scripts_ != nullptr || race_.Progress().raceCompleted ||
@@ -318,13 +335,16 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
   CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
   GmVec3 localSpeed;
   body.Dyna().GetLocalLinearSpeed(localSpeed);
+  TurnMagnets(body);
+  const bool hadMagnets = CurrentSetup().magnets;
   const RaceCarUpdate update = raceClips_->Advance(
       {state.rotation, state.position},
       localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
-      RaceTimeMs(timeMs),
-      raceClipProgress_, state.linearSpeed);
+      RaceTimeMs(timeMs), raceClipProgress_, state.linearSpeed);
   if (update.setup) {
     InstallCurrentSetup();
+    const RaceCarSetup &setup = CurrentSetup();
+    if (!setup.magnets || !hadMagnets) gravity_ = setup.gravity;
   }
   if (update.body != RaceCarUpdate::NoBody) {
     UpdateBody(update.body);
@@ -361,6 +381,7 @@ void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
     return;
   }
   for (std::uint32_t frame = 0u; frame < frames; ++frame) {
+    TurnMagnets(body);
     scripts_->Frame(body, ScriptPlayer(timeMs, body));
     InstallScriptTuning(raceClipProgress_.setup);
   }
@@ -368,6 +389,7 @@ void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
 
 void ReplayVehicleSimulation::ResetRaceClips() {
   raceClips_->Reset(raceClipProgress_);
+  gravity_ = CurrentSetup().gravity;
   InstallCurrentSetup();
 }
 
@@ -600,6 +622,7 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     wheelSurfaces_.CaptureRuntimeClone(clone.wheelSurfaces);
     clone.raceClips = raceClipProgress_;
     clone.carScale = CarScale();
+    clone.gravity = gravity_;
     clone.raceStartTimeMs = raceStartTimeMs_;
     if (scripts_ != nullptr) {
         scripts_->Capture(clone.scripts);
@@ -621,6 +644,7 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
     wheelSurfaces_.RestoreRuntimeClone(clone.wheelSurfaces, car_);
     if (raceClips_ != nullptr) {
         raceClipProgress_ = clone.raceClips;
+        gravity_ = clone.gravity;
         raceStartTimeMs_ = clone.raceStartTimeMs;
         InstallCurrentSetup();
         if (scripts_ != nullptr) {

@@ -33,6 +33,7 @@ public:
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
         float carScale = 1.0f;  // of the setup in raceClips
+        GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;
         ReplayVehicleScripts::RuntimeClone scripts;
     };
@@ -82,14 +83,17 @@ public:
     void SetSpawnLocation(bool respawn, const GmIso4 &location);
 
     std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
-    // The gravity of the map's space now.
-    GmVec3 RaceGravity() const;
-    // A parameter set, at once.
-    void RunAction(std::uint32_t action, ReplayVehicleBody &body);
+    void SetGravity(const GmVec3 &gravity) { gravity_ = gravity; }
+    // A parameter set, at once. It gives the gravity a value along x, y or z
+    // with the bits 0 to 2 of `axes`.
+    void RunAction(std::uint32_t action, std::uint32_t axes,
+                   ReplayVehicleBody &body);
     // Whether the map's scripts did something that is not simulated.
     bool ScriptsStopped() const {
         return scripts_ != nullptr && scripts_->Stopped();
     }
+    // Of the race, before the car's own factor.
+    const GmVec3 &Gravity() const { return gravity_; }
 
     float CarScale() const {
         return HasRaceClips() ? CurrentSetup().scale : 1.0f;
@@ -129,6 +133,7 @@ private:
     // Works the car's body out from a setup.
     void UpdateBody(std::uint32_t setup) noexcept;
     void ResetRaceClips();
+    void TurnMagnets(ReplayVehicleBody &body);
     CSceneVehicleCarTuning &TuningOf(std::uint32_t setup) noexcept;
     CSceneVehicleCarTuning &CurrentTuning() noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
@@ -155,6 +160,7 @@ private:
             forevervalidator::scripts::ScriptWaypoint::Nothing;
     // The car with the numbers that scripts wrote, once they did.
     std::unique_ptr<ClipTuning> scriptTuning_;
+    GmVec3 gravity_{0.0f, -10.0f, 0.0f};
     std::optional<std::uint32_t> raceStartTimeMs_;
     ReplayVehicleWheelSurfaces wheelSurfaces_;
     ReplayVehicleMaterials materials_;

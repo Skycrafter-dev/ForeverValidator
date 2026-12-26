@@ -477,6 +477,9 @@ enum class TMUnlimiterFeature : std::uint8_t {
     Triggers,      // clips and triggers that change the car or the world
     Scripts,
     RandomStart,  // the race starts at one of several start lines
+    // Their pull depends on when the game drew each frame, which no replay
+    // tells. Simulated as if one was drawn right at every tick.
+    Magnets,
     Unknown,      // mod data of a version this library does not know
 };
 

@@ -23,9 +23,13 @@ constexpr bool IsTMUnlimiterWorld(EMapWorld world) {
     return world != EMapWorld::Game;
 }
 
-constexpr bool CreatesLastBlockFirst(EMapWorld world) {
+constexpr bool IsTMUnlimiter13World(EMapWorld world) {
     return world == EMapWorld::TMUnlimiter13 ||
            world == EMapWorld::TMUnlimiter1302;
+}
+
+constexpr bool CreatesLastBlockFirst(EMapWorld world) {
+    return IsTMUnlimiter13World(world);
 }
 
 #endif
