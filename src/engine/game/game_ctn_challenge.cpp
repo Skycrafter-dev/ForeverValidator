@@ -246,6 +246,16 @@ void CGameCtnChallenge::CreateMobilForBlock(CGameCtnBlock *block) {
         CreateMobilForClip(block);
         return;
     }
+    // TMUnlimiter can leave out the models of the map's default ground; its
+    // blocks are there for everything else.
+    if (tmUnlimiter_.emptyTrackBase && IsTMUnlimiterWorld(world_) &&
+        collection != nullptr && decoration != nullptr &&
+        collection->DefaultZone() != nullptr &&
+        block->BlockInfoRef() ==
+                collection->DefaultZone()->blockInfoFlat.Get() &&
+        block->BaseCoord().y == decoration->Size().defaultZoneHeight) {
+        return;
+    }
     block->CreateBlockMobil(0, 0);
 }
 
@@ -388,11 +398,13 @@ void CGameCtnChallenge::CreateMobilForClip(CGameCtnBlock *block) {
 }
 
 int CGameCtnChallenge::UpdateClip(GmNat3 coord) {
+    std::optional<TMUnlimiterBlockChange> change;
     CGameCtnBlock *block = GetBlockFromPlayField(coord);
     if (block != nullptr) {
         if (!block->IsType(EBlockType::Clip)) {
             return 0;
         }
+        change = block->Change();
         (void)RemoveBlock(block);
     }
 
@@ -459,7 +471,7 @@ int CGameCtnChallenge::UpdateClip(GmNat3 coord) {
         return 0;
     }
 
-    (void)CreateBlock(
+    CGameCtnBlock *created = CreateBlock(
             selectedDefaultClip,
             coord,
             ECardinalDir::North,
@@ -467,6 +479,8 @@ int CGameCtnChallenge::UpdateClip(GmNat3 coord) {
             isGround,
             1,
             nullptr);
+    // The new clip stands for the old one, so it stays as TMUnlimiter changed it.
+    if (created != nullptr) created->SetChange(change);
     return 1;
 }
 

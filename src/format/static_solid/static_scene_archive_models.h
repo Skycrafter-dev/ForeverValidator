@@ -35,6 +35,8 @@ private:
 struct StaticSceneArchiveModelSource {
     std::string selectedDescriptorPath;
     std::string sceneObjectId;
+    // Whether it is an object of the decoration's scene.
+    bool sceneObject = false;
     std::optional<u32> treeNodeIndex;
 
     bool IsWarp() const;

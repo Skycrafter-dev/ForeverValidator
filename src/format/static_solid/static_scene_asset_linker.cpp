@@ -221,11 +221,16 @@ bool AddArchiveSceneModels(
         const CGameCtnReplayArchiveStaticModelCollection &archiveModels,
         StaticSceneModelCollection &models) {
     bool ok = models.Reserve(archiveModels.Count());
+    u32 decorationParts = 0u;
     archiveModels.ForEachRecord(
             [&](const StaticSceneArchiveModelRecord &record) {
         if (record.dependencyOnly) {
             return 1;
         }
+        const std::optional<u32> decorationPart =
+                record.source.sceneObject
+                        ? std::optional<u32>(decorationParts++)
+                        : std::nullopt;
         const CGameCtnReplayArchiveStaticModel &source = record.model;
         if (!source.Prototype().IsValid()) {
             models.MarkIncomplete();
@@ -256,6 +261,7 @@ bool AddArchiveSceneModels(
         provenance.sceneObjectId = record.source.sceneObjectId;
         provenance.componentIndex =
                 record.source.treeNodeIndex.value_or(0u);
+        provenance.decorationPart = decorationPart;
         provenance.authored = false;
         model.SetProvenance(std::move(provenance));
         if (source.ItemProperties().has_value()) {

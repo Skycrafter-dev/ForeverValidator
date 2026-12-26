@@ -160,6 +160,9 @@ void InvertSolidTree(CPlugTree &tree, const TMUnlimiterBlockShape &shape) {
             }
         }
     }
+    // Without a location of its own a tree stays as it is: the mod changes the
+    // location but does not make the tree use it.
+    if (!tree.HasLocalTransform()) return;
     GmIso4 location = tree.LocalIso();
     location.rotation.basisY.y = -location.rotation.basisY.y;
     if (shape.turboCurve) {
@@ -244,7 +247,9 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
     const bool only = OnlyInverted(change);
     const bool invert = change.inverted && model;
     const bool scale = HasScale(change) && !only && model;
-    const bool noCollision = change.noCollision && !only;
+    const bool noCollision =
+            (change.noCollision && !only) ||
+            (change.noTrigger && part == TMUnlimiterBlockPart::Trigger);
     const bool origin = !only && model &&
                         (change.origin.x != 0.0f ||
                          change.origin.y != 0.0f || change.origin.z != 0.0f);
@@ -257,7 +262,17 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         return prototype;
     }
     if (invert) {
-        InvertSolidTree(*tree, shape);
+        if (change.version >= ETMUnlimiterVersion::V13) {
+            InvertSolidTree(*tree, shape);
+        } else {
+            // Before 1.3 the root kept its place: a block whose road is on the
+            // root itself does not turn over.
+            for (u32 index = 0u; index < tree->GetChildCount(); ++index) {
+                if (CPlugTree *child = tree->GetChild(index)) {
+                    InvertSolidTree(*child, shape);
+                }
+            }
+        }
     }
     if (origin) {
         GmIso4 location;
@@ -281,6 +296,22 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
     if (noCollision) {
         RemoveCollision(*tree);
     }
+    tree->UpdateBoundingBox(0);
+    return StaticSolidPrototype::Compose(std::move(tree), prototype);
+}
+
+StaticSolidPrototype ScaledTMUnlimiterSolid(
+        const GmMat3 &rotation,
+        const GmVec3 &scale,
+        const StaticSolidPrototype &prototype) {
+    std::unique_ptr<CPlugTree> tree = prototype.CreateTreeInstance();
+    if (tree == nullptr) return prototype;
+    GmIso4 location;
+    location.SetIdentity();
+    location.rotation = rotation;
+    ScaleSolidTree(*tree, location,
+                   {std::fabs(scale.x), std::fabs(scale.y),
+                    std::fabs(scale.z)});
     tree->UpdateBoundingBox(0);
     return StaticSolidPrototype::Compose(std::move(tree), prototype);
 }

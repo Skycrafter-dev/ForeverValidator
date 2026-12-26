@@ -61,4 +61,11 @@ struct TMUnlimiterSpawnBlock {
 GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
                         const TMUnlimiterSpawnBlock &block);
 
+// A copy of a solid that stands with this rotation, its collision meshes
+// scaled along the world's axes.
+StaticSolidPrototype ScaledTMUnlimiterSolid(
+        const GmMat3 &rotation,
+        const GmVec3 &scale,
+        const StaticSolidPrototype &prototype);
+
 #endif

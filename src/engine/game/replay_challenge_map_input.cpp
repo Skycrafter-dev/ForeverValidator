@@ -150,7 +150,7 @@ void CGameCtnReplayMapInput::PlaceClassicTerrain(
     for (CGameCtnReplayMapInputBlock &block : blocks) {
         if (!block.Change() || !block.Change()->classicTerrain) continue;
         const BlockInfoCatalogEntry *entry =
-                HasBlocksOfAllEnvironments() ? catalog.FindForBlock(block)
+                BuiltByTMUnlimiter() ? catalog.FindForBlock(block)
                                              : nullptr;
         if (entry == nullptr || entry->blockType > EBlockType::Frontier) {
             TMUnlimiterBlockChange change = *block.Change();
@@ -164,7 +164,7 @@ void CGameCtnReplayMapInput::PlaceClassicTerrain(
     }
 }
 
-bool CGameCtnReplayMapInput::HasBlocksOfAllEnvironments() const {
+bool CGameCtnReplayMapInput::BuiltByTMUnlimiter() const {
     return IsTMUnlimiterWorld(world) ||
            tmunlimiter.version == ETMUnlimiterVersion::V20;
 }

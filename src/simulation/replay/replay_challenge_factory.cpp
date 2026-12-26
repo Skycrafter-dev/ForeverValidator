@@ -208,13 +208,26 @@ bool InstallConstructedChallengeZones(
         return false;
     }
 
+    // TMUnlimiter: no pylons over the default ground of a map that asks for
+    // none, or that is higher than the pylons the game has models for.
+    constexpr u32 HighestPylon = 15u;
+    const bool noDefaultPylon =
+            IsTMUnlimiterWorld(challenge.World()) &&
+            (challenge.TMUnlimiter().noPylons ||
+             decorationDefinition->mapSize.y -
+                             decorationDefinition->defaultZoneHeight >
+                     HighestPylon);
+    if (noDefaultPylon) {
+        collection->DefaultZone()->blockInfoPylon.MwSetNod(nullptr);
+    }
+
     challenge.FastInitChallengeData(collection.Get(), decoration.Get());
     if (!InitializeConstructedChallengeZoneGrid(challenge, *collection)) {
         return false;
     }
     challenge.ConfigureReplayConstructionData(
             !scene.ConstructionZones().empty(),
-            scene.DefaultPylonBlockInfo() != nullptr);
+            scene.DefaultPylonBlockInfo() != nullptr && !noDefaultPylon);
     challenge.CreateBlocksAndPylons();
     for (u32 pass = 0u; pass < 2u; ++pass) {
         std::size_t index = 0u;
@@ -276,7 +289,7 @@ CGameCtnBlock *CreateConstructedBlock(
             CGameCtnBlock::PlacementOrigin::Authored);
     if (placement.Change()) {
         TMUnlimiterBlockChange change = *placement.Change();
-        change.version = challenge.TMUnlimiterVersion();
+        change.version = challenge.TMUnlimiter().version;
         change.roundsAnglesOnce =
                 challenge.World() == EMapWorld::TMUnlimiter1302;
         block->SetChange(change);
@@ -524,7 +537,7 @@ bool BuildReplayChallenge(
     auto challenge = std::make_unique<CGameCtnChallenge>();
     challenge->SetMapSize(decorationSize->mapSize);
     challenge->SetWorld(mapInput.World());
-    challenge->SetTMUnlimiterVersion(mapInput.TMUnlimiter().version);
+    challenge->SetTMUnlimiter(mapInput.TMUnlimiter());
     if (scene.Collection().has_value()) {
         challenge->SetCollectionGrid(
                 scene.Collection()->squareSize,
