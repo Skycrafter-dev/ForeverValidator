@@ -358,10 +358,15 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
                 Addresses(facts.triggerGroups, clips.triggerGroups.size(),
                           named_record::Bytes));
 
-    facts.hornName = out.Reserve(8u);
-    out.SetText(facts.hornName, "Horn");
-    facts.respawnName = out.Reserve(8u);
-    out.SetText(facts.respawnName, "Respawn");
+    // In the order of ReplayScriptInputKind.
+    const char *const binds[] = {"Horn", "Respawn",
+                                 "TMUnlimiter - Action Key 1",
+                                 "TMUnlimiter - Action Key 2"};
+    facts.bindNames =
+            out.Reserve(8u * static_cast<std::uint32_t>(std::size(binds)));
+    for (std::uint32_t index = 0u; index < std::size(binds); ++index) {
+        out.SetText(facts.bindNames + 8u * index, binds[index]);
+    }
 
     facts.race = out.Reserve(race_record::Bytes);
     out.Set(facts.race + race_record::Challenge, challenge);

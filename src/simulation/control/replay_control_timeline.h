@@ -51,6 +51,8 @@ enum class ReplayScriptInputKind : std::uint8_t {
     Gas,
     Horn,
     Respawn,
+    TMUnlimiterKey1,
+    TMUnlimiterKey2,
 };
 
 struct ReplayScriptInput {

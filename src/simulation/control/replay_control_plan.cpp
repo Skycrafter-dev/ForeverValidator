@@ -94,6 +94,10 @@ void AddScriptInput(ReplayScriptInputs &inputs,
         return add(ReplayScriptInputKind::SteerRight, active);
     case ReplayInputActionKind::Horn:
         return add(ReplayScriptInputKind::Horn, active);
+    case ReplayInputActionKind::TMUnlimiterKey1:
+        return add(ReplayScriptInputKind::TMUnlimiterKey1, active);
+    case ReplayInputActionKind::TMUnlimiterKey2:
+        return add(ReplayScriptInputKind::TMUnlimiterKey2, active);
     case ReplayInputActionKind::Respawn:
         return add(ReplayScriptInputKind::Respawn, active);
     default: return;
@@ -138,6 +142,8 @@ void ApplyEvent(ReplayControlState &state, const ReplayInputEvent &event) {
         break;
     case ReplayInputActionKind::Respawn:
     case ReplayInputActionKind::Horn:
+    case ReplayInputActionKind::TMUnlimiterKey1:
+    case ReplayInputActionKind::TMUnlimiterKey2:
         break;
     case ReplayInputActionKind::FinishLine:
     case ReplayInputActionKind::Unmapped:

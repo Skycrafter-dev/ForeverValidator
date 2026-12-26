@@ -23,6 +23,8 @@ enum class ReplayInputActionKind {
     FinishLine,
     Respawn,
     Horn,
+    TMUnlimiterKey1,
+    TMUnlimiterKey2,
 };
 
 enum class ReplayInputSwitchState {

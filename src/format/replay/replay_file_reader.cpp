@@ -1922,6 +1922,12 @@ ReplayInputActionKind DecodeInputAction(std::string_view name) {
     if (name == "_FakeFinishLine") return ReplayInputActionKind::FinishLine;
     if (name == "Respawn") return ReplayInputActionKind::Respawn;
     if (name == "Horn") return ReplayInputActionKind::Horn;
+    if (name == "TMUnlimiter_ActionKey1") {
+        return ReplayInputActionKind::TMUnlimiterKey1;
+    }
+    if (name == "TMUnlimiter_ActionKey2") {
+        return ReplayInputActionKind::TMUnlimiterKey2;
+    }
     return ReplayInputActionKind::Unmapped;
 }
 

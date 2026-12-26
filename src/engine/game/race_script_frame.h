@@ -22,10 +22,9 @@ struct RaceScriptPlayer {
 
 // One of ReplayScriptInputs, as scripts see it.
 struct RaceScriptInput {
-    // VehicleInputEvent::InputType, or one of the two behind them.
+    // VehicleInputEvent::InputType, or a key of facts.bindNames behind them.
     static constexpr std::uint32_t FirstAnalog = 4u;
-    static constexpr std::uint32_t Horn = 6u;
-    static constexpr std::uint32_t Respawn = 7u;
+    static constexpr std::uint32_t FirstBind = 6u;
 
     std::uint32_t kind = 0u;
     bool enabled = false;
@@ -98,13 +97,15 @@ public:
         constexpr std::uint32_t At =
                 forevervalidator::scripts::host_memory::Input;
         Host(At + record::Name) =
-                input.kind == RaceScriptInput::Horn ? facts_.hornName
-                                                    : facts_.respawnName;
+                input.kind < RaceScriptInput::FirstBind
+                ? 0u
+                : facts_.bindNames +
+                          8u * (input.kind - RaceScriptInput::FirstBind);
         Host(At + record::Type) = input.kind;
         Host(At + record::Enabled) = input.enabled ? 1u : 0u;
         Host(At + record::Analog) =
                 forevervalidator::scripts::math::BitsOf(input.analog);
-        return Event(input.kind < RaceScriptInput::Horn
+        return Event(input.kind < RaceScriptInput::FirstBind
                              ? ScriptEvent::VehicleInput
                              : ScriptEvent::BindInput,
                      player, facts_.hostMemory + At, 3u,

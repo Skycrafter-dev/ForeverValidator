@@ -2092,6 +2092,10 @@ PhysicsSandboxInputAction ToSandboxAction(ReplayInputActionKind action) {
     case ReplayInputActionKind::Respawn:
         return PhysicsSandboxInputAction::Respawn;
     case ReplayInputActionKind::Horn: return PhysicsSandboxInputAction::Horn;
+    case ReplayInputActionKind::TMUnlimiterKey1:
+        return PhysicsSandboxInputAction::TMUnlimiterKey1;
+    case ReplayInputActionKind::TMUnlimiterKey2:
+        return PhysicsSandboxInputAction::TMUnlimiterKey2;
     case ReplayInputActionKind::Unmapped:
         return PhysicsSandboxInputAction::Unmapped;
     }
@@ -2116,6 +2120,10 @@ ReplayInputActionKind FromSandboxAction(PhysicsSandboxInputAction action) {
     case PhysicsSandboxInputAction::Respawn:
         return ReplayInputActionKind::Respawn;
     case PhysicsSandboxInputAction::Horn: return ReplayInputActionKind::Horn;
+    case PhysicsSandboxInputAction::TMUnlimiterKey1:
+        return ReplayInputActionKind::TMUnlimiterKey1;
+    case PhysicsSandboxInputAction::TMUnlimiterKey2:
+        return ReplayInputActionKind::TMUnlimiterKey2;
     case PhysicsSandboxInputAction::Unmapped:
         return ReplayInputActionKind::Unmapped;
     }
@@ -4058,7 +4066,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     ReplayInputActionKind::SteerRight,
                     ReplayInputActionKind::RaceRunning,
                     ReplayInputActionKind::Respawn,
-                    ReplayInputActionKind::Horn};
+                    ReplayInputActionKind::Horn,
+                    ReplayInputActionKind::TMUnlimiterKey1,
+                    ReplayInputActionKind::TMUnlimiterKey2};
             impl_->provenance = ReplayInputProvenance::Scripted;
         } else {
             impl_->simulationHorizonMs = impl_->inputMetadata.durationMs;
