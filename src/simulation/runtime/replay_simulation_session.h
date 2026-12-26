@@ -73,6 +73,7 @@ struct ReplaySimulationStateView {
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
     std::array<ReplaySimulationRuntime::WheelShape, 4> wheelShapes{};
     float carScale = 1.0f;
+    std::uint32_t blockClockMs = 0u;
     std::array<std::uint32_t, 32> passedCheckpointSlots{};
 };
 
@@ -93,6 +94,7 @@ struct ReplayStaticCollisionTriangle {
     std::uint8_t material = 0xffu;
     // part of a block's helper (StaticScenePurpose::Helper)
     bool helper = false;
+    std::int32_t blockMotion = -1;  // its index in BlockMotions()
 };
 
 // A checkpoint or finish trigger surface (see
@@ -103,6 +105,13 @@ struct ReplayCheckpointTriggerSurface {
                     PhysicsSandboxCheckpointTriggerRole::Checkpoint;
     std::uint32_t checkpointSlot = 0u;
     std::vector<ReplayStaticCollisionTriangle> triangles;
+    std::int32_t blockMotion = -1;
+};
+
+// A model that moves through keys, and where it is at rest.
+struct ReplayBlockMotion {
+    TMUnlimiterMover mover;
+    GmIso4 rest;
 };
 
 struct ReplaySimulationInstanceClone {
@@ -235,6 +244,7 @@ public:
             StaticCollisionTriangles() const noexcept;
     const std::vector<ReplayCheckpointTriggerSurface> &
             CheckpointTriggerSurfaces() const noexcept;
+    const std::vector<ReplayBlockMotion> &BlockMotions() const noexcept;
     forevervalidator::experimental::PhysicsSandboxRenderSceneHandle
             StaticRenderScene() const noexcept;
     std::optional<std::uint32_t> ApplyReplayStuntTimePenalty(

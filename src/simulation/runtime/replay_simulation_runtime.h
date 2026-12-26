@@ -104,8 +104,11 @@ public:
         GmQuat rotation{};
         GmVec3 position{};
         float carScale = 1.0f;
+        std::uint32_t blockClockMs = 0u;
     };
     float CarScale() const;
+    // The clock that the blocks which move are placed by now.
+    std::uint32_t BlockClockMs() const;
     const std::vector<ContactCheckBody> &ContactCheckBodies() const;
     std::size_t ContactCheckShapeCount() const;
     // Each wheel's collision shape: its surface's pose on the body (its

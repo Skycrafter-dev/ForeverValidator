@@ -393,7 +393,8 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         const std::vector<CPlugTree *> &shapes = vehicle.CollisionModel().ShapesInArchiveOrder();
         contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
                                       body.Dyna().CurrentState().position,
-                                      vehicle.CarScale()});
+                                      vehicle.CarScale(),
+                                      world.BlockClockMs()});
         const std::size_t first = contactCheckShapes.size();
         GmIso4 identity;
         identity.SetIdentity();
@@ -1090,6 +1091,10 @@ ReplaySimulationRuntime::ContactCheckBodies() const {
 
 const std::vector<GmIso4> &ReplaySimulationRuntime::ContactCheckShapes() const {
     return state_->contactCheckShapes;
+}
+
+std::uint32_t ReplaySimulationRuntime::BlockClockMs() const {
+    return state_->world.BlockClockMs();
 }
 
 float ReplaySimulationRuntime::CarScale() const {

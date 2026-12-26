@@ -33,10 +33,18 @@ struct MotionMath {   // FV's (cuda_collision.cuh)
     __device__ static std::uint32_t TruncateToUint32Modulo(float value) { return fvmath::TruncateToUint32Modulo(value); }
 };
 
+}  // namespace
+
+__device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, const GmIso4 &placed, std::uint32_t clockMs) {
+    return tmunlimiter_motion::MovedLocation<MotionMath>(motion, placed, clockMs);
+}
+
+namespace {
+
 struct Locate {
     __device__ GmIso4 operator()(const model::MovingBlocks &blocks, std::uint32_t mover, std::uint32_t clockMs) const {
         const model::BlockMover &m = blocks.movers[mover];
-        return tmunlimiter_motion::MovedLocation<MotionMath>({blocks.keys + m.firstKey, m.keyCount, m.wave}, m.blockLocation, clockMs);
+        return MovedBlockLocation({blocks.keys + m.firstKey, m.keyCount, m.wave}, m.blockLocation, clockMs);
     }
 };
 

@@ -35,6 +35,7 @@
 #include "engine/game/game_random_sequence.h"
 #include "engine/game/tmunlimiter_map_version.h"
 #include "engine/resources/block_info_catalog.h"
+#include "engine/scene/tmunlimiter_motion.h"
 #include "engine/scene/tmunlimiter_placement.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
@@ -2119,6 +2120,17 @@ PhysicsSandboxInputValue ToSandboxValue(
     return result;
 }
 
+PhysicsSandboxTransform ToPublicTransform(const GmIso4 &iso) {
+    return {ToPublicVector(iso.rotation.basisX),
+            ToPublicVector(iso.rotation.basisY),
+            ToPublicVector(iso.rotation.basisZ),
+            ToPublicVector(iso.translation)};
+}
+
+GmVec3 ToEngineVector(const Vector3 &value) {
+    return {value.x, value.y, value.z};
+}
+
 PhysicsSandboxSceneView BuildSandboxScene(
         const ReplaySimulationSession &session,
         const ReplaySimulationDefinition &definition) {
@@ -2132,20 +2144,36 @@ PhysicsSandboxSceneView BuildSandboxScene(
                 ToPublicVector(triangle.b),
                 ToPublicVector(triangle.c),
                 triangle.material,
-                triangle.helper});
+                triangle.helper,
+                triangle.blockMotion});
     }
+    for (const ReplayBlockMotion &moving : session.BlockMotions()) {
+        PhysicsSandboxBlockMotion motion;
+        for (const tmunlimiter_motion::Key &key :
+             TMUnlimiterMotionKeys(*moving.mover.motion)) {
+            motion.keys.push_back({key.timeMs, ToPublicVector(key.position),
+                                   ToPublicVector(key.angles)});
+        }
+        motion.wave = static_cast<std::uint32_t>(moving.mover.motion->wave);
+        motion.blockTransform = ToPublicTransform(moving.mover.blockLocation);
+        motion.restTransform = ToPublicTransform(moving.rest);
+        scene.blockMotions.push_back(std::move(motion));
+    }
+    scene.blockClockWaitsForStart = definition.blocksMoveFromRaceStart;
 
     for (const ReplayCheckpointTriggerSurface &surface :
          session.CheckpointTriggerSurfaces()) {
         PhysicsSandboxCheckpointTrigger trigger;
         trigger.role = surface.role;
         trigger.checkpointSlot = surface.checkpointSlot;
+        trigger.blockMotion = surface.blockMotion;
         trigger.triangles.reserve(surface.triangles.size());
         for (const ReplayStaticCollisionTriangle &triangle :
              surface.triangles) {
             trigger.triangles.push_back({ToPublicVector(triangle.a),
                                          ToPublicVector(triangle.b),
                                          ToPublicVector(triangle.c)});
+            trigger.triangles.back().blockMotion = surface.blockMotion;
         }
         scene.checkpointTriggers.push_back(std::move(trigger));
     }
@@ -2750,6 +2778,7 @@ struct PhysicsSandbox::Impl {
                                        ToPublicVector(shape.radii)};
         }
         view.carScale = state->carScale;
+        view.blockClockMs = state->blockClockMs;
         const std::size_t shapeCount = state->contactCheckShapeCount;
         view.contactChecks.resize(state->contactCheckBodies.size());
         for (std::size_t check = 0u; check < view.contactChecks.size(); ++check) {
@@ -2761,6 +2790,7 @@ struct PhysicsSandbox::Impl {
             out.rotationZ = placed.rotation.z;
             out.rotationW = placed.rotation.w;
             out.carScale = placed.carScale;
+            out.blockClockMs = placed.blockClockMs;
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
                  (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {
@@ -3237,6 +3267,7 @@ bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
 // Explicit car-to-trigger expressions may append surfaces without changing
 // that prefix or its around-walls table indexing.
 bool AppendDistanceTrigger(
+        const ReplaySimulationSession &session,
         const ReplayCheckpointTriggerSurface &surface,
         simulation::CudaSearchEvaluatorConfiguration *configuration,
         std::uint32_t &triggers, std::uint32_t &count, std::string *error) {
@@ -3244,6 +3275,28 @@ bool AppendDistanceTrigger(
     if (triggers == simulation::CudaSearchMaximumDistanceTriggers) {
         *error = "the target has too many triggers for the GPU";
         return false;
+    }
+    if (surface.blockMotion >= 0) {
+        const ReplayBlockMotion &moving = session.BlockMotions()[
+                static_cast<std::size_t>(surface.blockMotion)];
+        const std::vector<tmunlimiter_motion::Key> keys =
+                TMUnlimiterMotionKeys(*moving.mover.motion);
+        std::uint32_t &keyCount = configuration->distanceMotionKeyCount;
+        if (keys.size() > simulation::CudaSearchMaximumDistanceMotionKeys -
+                                  keyCount) {
+            *error = "the target's triggers move through too many keys for the GPU";
+            return false;
+        }
+        std::copy(keys.begin(), keys.end(),
+                  configuration->distanceMotionKeys + keyCount);
+        // (a motion a moving trigger: there are no more of them)
+        configuration->distanceMotions[configuration->distanceMotionCount++] = {
+                moving.mover.blockLocation, moving.rest, keyCount,
+                static_cast<std::uint32_t>(keys.size()),
+                static_cast<std::uint32_t>(moving.mover.motion->wave)};
+        configuration->distanceTriggerMotions[triggers] =
+                configuration->distanceMotionCount;
+        keyCount += static_cast<std::uint32_t>(keys.size());
     }
     double *trigger = configuration->distanceTriggers[triggers++];
     trigger[0] = finishLine ? -1.0 : static_cast<double>(surface.checkpointSlot);
@@ -3341,7 +3394,7 @@ bool FillDistanceGeometry(
     std::uint32_t count = 0u;
     for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
         if (DistanceTargetSelects(surface, *configuration) &&
-            !AppendDistanceTrigger(surface, configuration, triggers, count, error)) return false;
+            !AppendDistanceTrigger(session, surface, configuration, triggers, count, error)) return false;
     }
     if (count == 0u) {
         *error = finish ? "this map has no finish" : "this map has no checkpoint at that map slot";
@@ -3438,7 +3491,7 @@ bool FillCarTriggerExpressions(
         const bool alreadyBound = evaluator->kind == simulation::CudaSearchEvaluatorKind::Distance &&
                 DistanceTargetSelects(surface, *evaluator);
         if (wanted && !alreadyBound &&
-            !AppendDistanceTrigger(surface, evaluator, triggers, count, error)) return false;
+            !AppendDistanceTrigger(session, surface, evaluator, triggers, count, error)) return false;
     }
     if (std::find(found.begin(), found.end(), false) != found.end()) {
         *error = "the map does not have collision geometry for a requested car-to-trigger distance";
@@ -4664,6 +4717,41 @@ PhysicsSandbox::ReadRenderScene() const noexcept {
     }
 }
 
+std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
+                               std::int32_t raceTimeMs) noexcept {
+    return scene.blockClockWaitsForStart
+            ? static_cast<std::uint32_t>(std::max(raceTimeMs, 0))
+            : scene.recordedFrames.clockAtStartMs.value_or(0u) +
+                    static_cast<std::uint32_t>(raceTimeMs);
+}
+
+PhysicsSandboxTransform BlockMotionTransform(
+        const PhysicsSandboxBlockMotion &motion,
+        std::uint32_t clockMs) noexcept {
+    std::vector<tmunlimiter_motion::Key> keys;
+    try {
+        keys.reserve(motion.keys.size());
+        for (const PhysicsSandboxBlockMotion::Key &key : motion.keys) {
+            keys.push_back({key.timeMs, ToEngineVector(key.position),
+                            ToEngineVector(key.angles)});
+        }
+    } catch (...) {
+        return {};
+    }
+    const auto engine = [](const PhysicsSandboxTransform &transform) {
+        return GmIso4{{ToEngineVector(transform.basisX),
+                       ToEngineVector(transform.basisY),
+                       ToEngineVector(transform.basisZ)},
+                      ToEngineVector(transform.translation)};
+    };
+    return ToPublicTransform(tmunlimiter_motion::FromRest(
+            engine(motion.restTransform),
+            TMUnlimiterMovedLocation(
+                    {keys.data(), static_cast<std::uint32_t>(keys.size()),
+                     motion.wave},
+                    engine(motion.blockTransform), clockMs)));
+}
+
 PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
         AssetSource source,
         const PhysicsSandboxOptions &options) noexcept {
@@ -5723,6 +5811,8 @@ PromotePhysicsSandboxCudaSearchSession(
                     distanceError = "the around-walls tables do not match the target's triggers";
                 }
                 for (std::size_t i = 0u; i < tables.size() && distanceError.empty(); ++i) {
+                    // There is no table of the ways to a trigger that moves.
+                    if (internal.evaluator.distanceTriggerMotions[i] != 0u) continue;
                     if (!tables[i]) {
                         distanceError = "an around-walls table is missing";
                         break;

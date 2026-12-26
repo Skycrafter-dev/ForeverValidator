@@ -255,6 +255,77 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
+// The finish line comes to the car: as the race ends, the car is at the
+// finish where the scene's block motions have it, and not where the map places
+// it.
+bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a finish that moves: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = "moving finish";
+    const auto loaded =
+            sandbox.LoadReplay({bytes.data(), bytes.size()}, identity);
+    if (!loaded) return fail(loaded.Error().diagnostic);
+    const auto read = sandbox.ReadScene();
+    if (!read) return fail(read.Error().diagnostic);
+    const PhysicsSandboxSceneView &scene = read.Value();
+    PhysicsSandboxStateView state = loaded.Value();
+    while (!state.raceCompleted) {
+        const auto next = sandbox.AdvanceTicks(1u);
+        if (!next) return fail("the race does not end");
+        state = next.Value();
+    }
+    const auto at = [&](std::int32_t blockMotion, bool moved) {
+        const PhysicsSandboxTransform by = moved
+                ? BlockMotionTransform(scene.blockMotions[blockMotion],
+                                       state.blockClockMs)
+                : PhysicsSandboxTransform{};
+        Vector3 low{1.0e9f, 1.0e9f, 1.0e9f}, high{-1.0e9f, -1.0e9f, -1.0e9f};
+        for (const auto &trigger : scene.checkpointTriggers) {
+            if (trigger.blockMotion != blockMotion) continue;
+            for (const auto &triangle : trigger.triangles) {
+                for (const Vector3 &v : {triangle.a, triangle.b, triangle.c}) {
+                    const float x = by.basisX.x * v.x + by.basisY.x * v.y +
+                                    by.basisZ.x * v.z + by.translation.x;
+                    const float y = by.basisX.y * v.x + by.basisY.y * v.y +
+                                    by.basisZ.y * v.z + by.translation.y;
+                    const float z = by.basisX.z * v.x + by.basisY.z * v.y +
+                                    by.basisZ.z * v.z + by.translation.z;
+                    low = {std::min(low.x, x), std::min(low.y, y),
+                           std::min(low.z, z)};
+                    high = {std::max(high.x, x), std::max(high.y, y),
+                            std::max(high.z, z)};
+                }
+            }
+        }
+        const float reach = 2.5f;  // (half a car)
+        const Vector3 &car = state.car.position;
+        return car.x > low.x - reach && car.x < high.x + reach &&
+               car.y > low.y - reach && car.y < high.y + reach &&
+               car.z > low.z - reach && car.z < high.z + reach;
+    };
+    for (const auto &trigger : scene.checkpointTriggers) {
+        if (trigger.role == PhysicsSandboxCheckpointTriggerRole::Checkpoint ||
+            trigger.blockMotion < 0) {
+            continue;
+        }
+        if (at(trigger.blockMotion, true) && !at(trigger.blockMotion, false)) {
+            return true;
+        }
+    }
+    return fail("not at the car as the race ends");
+}
+
 struct MapAlone {
     const char *file;
     MapWorld world;
@@ -328,6 +399,13 @@ int main(int argc, char **argv) {
             passed = Recognizes(packs, std::string(argv[1]) + "/../maps",
                                 map) && passed;
         }
+    }
+    if (only.empty() || only == "maps") {
+        passed = MeetsMovingFinish(
+                         packs, std::string(argv[1]) +
+                                        "/tmunlimiter-20-moving-finish"
+                                        ".Replay.Gbx") &&
+                 passed;
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {

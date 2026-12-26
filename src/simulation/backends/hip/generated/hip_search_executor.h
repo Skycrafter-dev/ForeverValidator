@@ -218,6 +218,7 @@ inline constexpr std::uint32_t HipSearchMaximumCustomVolumeVertices = 256u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceShapes = 16u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriggers = 128u;
+inline constexpr std::uint32_t HipSearchMaximumDistanceMotionKeys = 1024u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t HipSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t HipSearchEntrySpeed = 0x100u;
@@ -227,6 +228,16 @@ struct HipSearchScriptedObjective {
     std::uint32_t firstInstruction = 0u;
     std::uint32_t instructionCount = 0u;
     double target = 0.0;
+};
+
+// What moves a trigger of the Distance targets and conditions
+// (ReplayBlockMotion), its keys in distanceMotionKeys.
+struct HipSearchTriggerMotion {
+    ::GmIso4 block{};
+    ::GmIso4 rest{};
+    std::uint32_t firstKey = 0u;
+    std::uint32_t keyCount = 0u;
+    std::uint32_t wave = 0u;
 };
 
 struct HipSearchEvaluatorConfiguration {
@@ -254,6 +265,13 @@ struct HipSearchEvaluatorConfiguration {
     double distanceTriggers[HipSearchMaximumDistanceTriggers][9]{};
     double distanceTriangles[HipSearchMaximumDistanceTriangles][9]{};
     double distanceShapes[HipSearchMaximumDistanceShapes][10]{};
+    // Each trigger's motion from 1, 0 for one that stays; a moving one's
+    // triangles and box are where the map places it.
+    std::uint32_t distanceTriggerMotions[HipSearchMaximumDistanceTriggers]{};
+    std::uint32_t distanceMotionCount = 0u;
+    std::uint32_t distanceMotionKeyCount = 0u;
+    HipSearchTriggerMotion distanceMotions[HipSearchMaximumDistanceTriggers]{};
+    tmunlimiter_motion::Key distanceMotionKeys[HipSearchMaximumDistanceMotionKeys]{};
     // each of those shapes' index in the vehicle's collision shapes
     // (archive order): where a contact check placed it
     std::uint32_t distanceShapeSources[HipSearchMaximumDistanceShapes]{};

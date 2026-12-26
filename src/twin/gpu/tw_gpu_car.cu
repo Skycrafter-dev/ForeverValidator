@@ -69,8 +69,7 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
                 !d->clipScales.Put(c.scales, sizeof(float) * c.carCount, error))
                 return false;
             d->shapes = static_cast<const CarShapesG *>(d->clipShapes.ptr);
-            d->scales = static_cast<const float *>(d->clipScales.ptr);
-            c.scales = d->scales;
+            c.scales = static_cast<const float *>(d->clipScales.ptr);
         }
         if (c.blocks != nullptr) {
             model::MovingBlocks b = *c.blocks;

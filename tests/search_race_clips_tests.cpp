@@ -1,12 +1,16 @@
 // Searches on maps whose clips or triggers change the car, or whose blocks
-// move: every new best of
-// a search engine, driven again on the reference CPU engine from the start,
-// gives the same car at the same tick, bit for bit. Searched from the start
-// of the race and from a tick in the middle of it.
+// move: every new best of a search engine, driven again on the reference CPU
+// engine from the start, gives the same car at the same tick, bit for bit, and
+// the same distance to a finish that moves (Twin's: by Twin's own car).
+// Searched from the start of the race and from a tick in the middle of it.
 // <replays folder> [cuda|hip|twin|twin-gpu ...] (none: what the build has,
 // but for the last)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
+#include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
+#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
+#include <forevervalidator/experimental/twin.h>
+#endif
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
 
@@ -37,6 +41,8 @@ struct Replay {
     // Its finish is searched for, up to this time; 0: the car's state is,
     // until RaceMs.
     std::uint32_t finishesBeforeMs = 0u;
+    // The car closest to its finish is searched for instead, up to this time.
+    std::uint32_t nearFinishAtMs = 0u;
 };
 
 constexpr Replay Replays[] = {
@@ -51,6 +57,7 @@ constexpr Replay Replays[] = {
         // A finish line that flies: the car on the way, and when it finishes.
         {"tmunlimiter-20-moving-finish.Replay.Gbx"},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", 16000u},
+        {"tmunlimiter-20-moving-finish.Replay.Gbx", 0u, 15150u},
         // (a map without any: the same checks on an ordinary car)
         {"recorded-countdown.Replay.Gbx"},
 };
@@ -59,7 +66,7 @@ bool InTwinTest(const Replay &replay) {
     return std::strstr(replay.name, "clip-frames") != nullptr ||
            std::strstr(replay.name, "car-size") != nullptr ||
            std::strstr(replay.name, "moving-block") != nullptr ||
-           replay.finishesBeforeMs != 0u;
+           replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u;
 }
 
 struct Engine {
@@ -89,7 +96,9 @@ std::string ReadFile(const std::string &path) {
 }
 
 std::uint32_t LongestMs(const Replay &replay) {
-    return replay.finishesBeforeMs != 0u ? replay.finishesBeforeMs : RaceMs;
+    return replay.finishesBeforeMs != 0u ? replay.finishesBeforeMs
+           : replay.nearFinishAtMs != 0u ? replay.nearFinishAtMs
+                                         : RaceMs;
 }
 
 PhysicsSandbox Load(const std::string &packs,
@@ -101,6 +110,7 @@ PhysicsSandbox Load(const std::string &packs,
     PhysicsSandboxOptions options;
     options.backend = backend;
     options.timelineMode = timeline;
+    options.recordContactChecks = backend == SimulationBackend::Reference;
     if (timeline == PhysicsSandboxTimelineMode::Canonical) {
         options.simulationHorizonMs = LongestMs(replay);
     }
@@ -180,6 +190,12 @@ PhysicsSandboxCudaSearchConfiguration Configuration(
         configuration.evaluationStartTimeMs = fromMs;
         configuration.evaluationEndTimeMs = longestMs - 10;
         configuration.evaluator = PhysicsSandboxCudaFinishTimeEvaluator{};
+    } else if (replay.nearFinishAtMs != 0u) {
+        configuration.evaluationStartTimeMs = longestMs - 200;
+        configuration.evaluationEndTimeMs = longestMs - 10;
+        PhysicsSandboxCudaDistanceEvaluator distance;
+        distance.finish = true;
+        configuration.evaluator = distance;
     } else if (round % 2u == 0u) {
         configuration.evaluator = PhysicsSandboxCudaVelocityEvaluator{};
     } else {
@@ -195,6 +211,110 @@ PhysicsSandboxCudaSearchConfiguration Configuration(
     return configuration;
 }
 
+// From the car to the finish, wherever that is: at the tick's contact checks,
+// or as the tick ends (Twin's).
+double DistanceToFinish(const PhysicsSandboxSceneView &scene,
+                        const PhysicsSandboxStateView &state, bool atTickEnd) {
+    namespace metric = car_trigger_distance;
+    const auto vec = [](const Vector3 &v) { return metric::Vec{v.x, v.y, v.z}; };
+    double nearest = 1.0e300;
+    const auto measure = [&](const metric::Pose &pose, std::uint32_t clockMs) {
+        for (const auto &trigger : scene.checkpointTriggers) {
+            if (trigger.role == PhysicsSandboxCheckpointTriggerRole::Checkpoint) {
+                continue;
+            }
+            metric::Placement placed;
+            if (trigger.blockMotion >= 0) {
+                const PhysicsSandboxTransform now = BlockMotionTransform(
+                        scene.blockMotions[static_cast<std::size_t>(
+                                trigger.blockMotion)],
+                        clockMs);
+                placed = {vec(now.basisX), vec(now.basisY), vec(now.basisZ),
+                          vec(now.translation), true};
+            }
+            for (const auto &t : trigger.triangles) {
+                nearest = std::min(
+                        nearest, metric::Measure(pose, placed.Moved(vec(t.a)),
+                                                 placed.Moved(vec(t.b)),
+                                                 placed.Moved(vec(t.c))));
+            }
+        }
+    };
+    if (atTickEnd) {
+        const PhysicsSandboxCarState &car = state.car;
+        for (const PhysicsSandboxEllipsoid &shape : scene.carEllipsoids) {
+            measure(metric::BodyPose(
+                            vec(car.position),
+                            {car.rotationX, car.rotationY, car.rotationZ,
+                             car.rotationW},
+                            vec(shape.position),
+                            {shape.rotationX, shape.rotationY, shape.rotationZ,
+                             shape.rotationW},
+                            vec(shape.radii)),
+                    state.blockClockMs);
+        }
+        return nearest;
+    }
+    for (const PhysicsSandboxContactCheck &check : state.contactChecks) {
+        for (std::size_t shape = 0u; shape < check.shapes.size(); ++shape) {
+            const PhysicsSandboxTransform &at = check.shapes[shape];
+            metric::Pose pose{};
+            pose.center = vec(at.translation);
+            pose.radii = vec(scene.carEllipsoids[shape].radii);
+            pose.axisX = vec(at.basisX);
+            pose.axisY = vec(at.basisY);
+            pose.axisZ = vec(at.basisZ);
+            pose.movingWheel = true;
+            measure(pose, check.blockClockMs);
+        }
+    }
+    return nearest;
+}
+
+// The same for Twin's own car, which leaves the exact one a little after a
+// change: Twin alone, tick by tick from where the search began.
+double TwinDistanceToFinish(
+        [[maybe_unused]] const PhysicsSandboxSceneView &scene,
+        [[maybe_unused]] PhysicsSandboxStateView at,
+        [[maybe_unused]] const PhysicsSandbox &searched,
+        [[maybe_unused]] const PhysicsSandboxState &from,
+        [[maybe_unused]] std::uint32_t fromMs,
+        [[maybe_unused]] const std::vector<PhysicsSandboxInputEvent> &inputs) {
+#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
+    const auto world = Require(twin::CompileTwinWorld(searched));
+    twin::TwinState car = Require(twin::TwinImportState(*world, from));
+    const auto word = [&](const char *field, std::uint32_t *words,
+                          std::uint32_t count) {
+        if (twin::TwinReadField(car, field, words, count) != count) {
+            throw std::runtime_error(std::string("no ") + field);
+        }
+    };
+    std::uint32_t tickMs = 0u;
+    word("world.tick_ms", &tickMs, 1u);
+    const std::uint32_t count = (at.timeMs - fromMs) / 10u;
+    const auto controls = Require(twin::TwinControlsFromEvents(
+            *world, inputs, 10u, tickMs / 10u + count + 1u));
+    if (twin::TwinStepStream(*world, car, controls, tickMs / 10u, count) !=
+        count) {
+        throw std::runtime_error("Twin alone does not get that far");
+    }
+    float position[3], rotation[4];
+    std::uint32_t words[4];
+    word("body.pos", words, 3u);
+    std::memcpy(position, words, sizeof position);
+    word("body.quat", words, 4u);
+    std::memcpy(rotation, words, sizeof rotation);
+    at.car.position = {position[0], position[1], position[2]};
+    at.car.rotationX = rotation[0];
+    at.car.rotationY = rotation[1];
+    at.car.rotationZ = rotation[2];
+    at.car.rotationW = rotation[3];
+    return DistanceToFinish(scene, at, true);
+#else
+    throw std::runtime_error("no Twin in this build");
+#endif
+}
+
 // The number of bests compared; throws on the first that differs.
 std::uint32_t Check(const std::string &packs,
                     const std::string &bytes,
@@ -203,12 +323,13 @@ std::uint32_t Check(const std::string &packs,
     std::uint32_t compared = 0u, mutations = 0u;
     auto cpu = Load(packs, bytes, replay, SimulationBackend::Reference);
     const auto start = Require(cpu.CaptureState());
+    const auto scene = Require(cpu.ReadScene());
     const auto recorded = RecordedInputs(
             packs, bytes, replay, Require(cpu.ReadInputs()));
     // (a finish: changes near it, or hardly any candidate still gets there)
     const std::vector<std::uint32_t> starts =
-            replay.finishesBeforeMs != 0u
-            ? std::vector<std::uint32_t>{replay.finishesBeforeMs / 10u - 200u}
+            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u
+            ? std::vector<std::uint32_t>{LongestMs(replay) / 10u - 200u}
             : std::vector<std::uint32_t>{0u, 400u};
     for (const std::uint32_t startTicks : starts) {
         for (std::uint32_t round = 0u; round < 2u; ++round) {
@@ -222,6 +343,7 @@ std::uint32_t Check(const std::string &packs,
             if (startTicks != 0u) {
                 static_cast<void>(Require(box.AdvanceTicks(startTicks)));
             }
+            const auto from = Require(box.CaptureState());
             const std::int64_t fromMs =
                     static_cast<std::int64_t>(startTicks) * 10 + 10;
             auto search = Require(CreatePhysicsSandboxCudaSearchSession(
@@ -264,6 +386,23 @@ std::uint32_t Check(const std::string &packs,
                     mutations += result.bestIsMutation ? 1u : 0u;
                     continue;
                 }
+                if (replay.nearFinishAtMs != 0u) {
+                    const double distance =
+                            engine.twin
+                            ? TwinDistanceToFinish(scene, state, box, from,
+                                                   startTicks * 10u,
+                                                   result.bestInputs)
+                            : DistanceToFinish(scene, state, false);
+                    if (!(distance < 4.0) ||
+                        std::abs(result.bestDetail0 - distance) > 1.0e-6) {
+                        throw std::runtime_error(
+                                "best of batch " + std::to_string(batch) +
+                                " is " + std::to_string(result.bestDetail0) +
+                                " m from the finish, driven alone " +
+                                std::to_string(distance) + " m (" +
+                                std::to_string(state.timeMs) + " ms)");
+                    }
+                }
                 const auto &best = result.bestState;
                 if (state.timeMs != best.timeMs ||
                     !Same(state.car, best.car)) {
@@ -288,7 +427,7 @@ std::uint32_t Check(const std::string &packs,
     if (compared == 0u) throw std::runtime_error("no best");
     // (The line comes to the car, so a change hardly ever finishes earlier:
     // the replay's own inputs are compared then.)
-    if (mutations == 0u && replay.finishesBeforeMs == 0u) {
+    if (mutations == 0u && starts.size() > 1u) {
         throw std::runtime_error("no candidate was better");
     }
     return compared;
@@ -336,7 +475,9 @@ int main(int argc, char **argv) {
                 if (bytes.empty()) throw std::runtime_error("cannot read it");
                 const std::uint32_t bests = Check(packs, bytes, replay, engine);
                 std::cout << engine.name << ' ' << replay.name
-                          << (replay.finishesBeforeMs != 0u ? " finish" : "")
+                          << (replay.finishesBeforeMs != 0u ? " finish"
+                              : replay.nearFinishAtMs != 0u ? " near the finish"
+                                                            : "")
                           << ": " << bests << " bests the same on the CPU\n";
             } catch (const std::exception &error) {
                 std::cerr << engine.name << ' ' << replay.name << ": "

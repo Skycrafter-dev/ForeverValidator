@@ -18,11 +18,19 @@
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 
+#include "race_clip_cars.h"
 #include "tw_gpu_session.h"
 #include "tw_race.h"
 #include "tw_search_angle.h"
 
+namespace tw::gpu::dev {
+// TMUnlimiterMovedLocation (tw_gpu_k_moving.cu)
+__device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, const GmIso4 &placed, std::uint32_t clockMs);
+}  // namespace tw::gpu::dev
+
 namespace tw::gpu::fvjudge {
+
+using dev::MovedBlockLocation;
 
 // ---- FV's state types, the members the evaluator reads ----
 struct GmVec3 {
@@ -112,6 +120,7 @@ struct CudaCandidatePhysicsState {
     } race;
     struct {
         float carScale;
+        std::uint32_t blockClockMs;
     } raceClips;
 };
 namespace cuda::facts {
@@ -201,8 +210,10 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     state.vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
     state.vehicle.wheels.count = 4u;
     const float(*rest)[12] = static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator)->wheelShapeRestPoses;
-    const float scale = c.carScales != nullptr ? c.carScales[s.raceClips.setup] : 1.0f;
+    const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
     state.raceClips.carScale = scale;
+    state.raceClips.blockClockMs =
+            c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
     for (int i = 0; i < 4; ++i) {
         state.vehicle.wheels.values[i].realTime = {s.contact[i] != 0u, s.slipping[i] != 0u, s.surface[i]};
         // at rest, lowered by the damper's absorb (FV's wheel update)

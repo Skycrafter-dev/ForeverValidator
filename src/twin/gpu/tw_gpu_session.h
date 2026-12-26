@@ -70,7 +70,7 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
-    const float *carScales = nullptr;  // set by Submit: TwinRaceClips::scales on the device
+    const ::tw::model::TwinRaceClips *clips = nullptr;   // set by Submit: the map's on the device, null without
     // Native Stunts: seed and metadata for this submission, one mutable
     // sidecar per job (not per physical lane).
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;

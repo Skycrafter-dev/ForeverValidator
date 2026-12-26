@@ -19,7 +19,6 @@ struct CarPacks::Dev {
     const race::TwRaceMap *r = nullptr;
     const model::TwinRaceClips *c = nullptr;   // null: no clip changes the car
     const CarShapesG *shapes = nullptr;   // one a setup when the clips change the car's size
-    const float *scales = nullptr;        // TwinRaceClips::scales, with shapes
 };
 
 struct CollisionPacks::Dev {

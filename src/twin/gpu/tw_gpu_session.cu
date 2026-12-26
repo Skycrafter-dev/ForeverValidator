@@ -1266,7 +1266,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         !Check(cudaMemsetAsync(js.stats.ptr, 0, sizeof(KernelStats), js.stream), "stats", error))
         return false;
     JudgeConfig config = given;
-    config.carScales = car->scales;
+    config.clips = car->c;
     if (d.stuntSeed.bytes != 0u && config.scoringCount == 0u) {
         if (config.targets == 0u || n > js.stuntJobs.bytes / sizeof(stunt_judge::CandidateSidecar) ||
             controlCount != js.stuntControlCount ||
@@ -1528,7 +1528,7 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         !Check(cudaMemsetAsync(js.tail.ptr, 0, sizeof(unsigned long long) * 2u * (js.space.lanes / 32u), js.stream), "tail", error))
         return false;
     JudgeConfig judged = config;   // (targets: no scripted objectives on this path)
-    judged.carScales = d.car.dev()->scales;
+    judged.clips = d.car.dev()->c;
     if (judged.targets != 0u) {
         judged.evaluator = d.targets[d.targetsAt].evaluator.ptr;
         judged.condition = d.targets[d.targetsAt].condition.ptr;

@@ -49,6 +49,23 @@ FV_MOTION_HD inline GmIso4 Compose(const GmIso4 &first, const GmIso4 &second) {
              turned.z + second.translation.z}};
 }
 
+// What takes a part's points from where the map places them to where it is now.
+FV_MOTION_HD inline GmIso4 FromRest(const GmIso4 &rest, const GmIso4 &now) {
+    const GmMat3 &axes = rest.rotation;
+    GmIso4 moved{};
+    moved.rotation.basisX = Turned(
+            now.rotation, {axes.basisX.x, axes.basisY.x, axes.basisZ.x});
+    moved.rotation.basisY = Turned(
+            now.rotation, {axes.basisX.y, axes.basisY.y, axes.basisZ.y});
+    moved.rotation.basisZ = Turned(
+            now.rotation, {axes.basisX.z, axes.basisY.z, axes.basisZ.z});
+    const GmVec3 turned = Turned(moved.rotation, rest.translation);
+    moved.translation = {now.translation.x - turned.x,
+                         now.translation.y - turned.y,
+                         now.translation.z - turned.z};
+    return moved;
+}
+
 FV_MOTION_HD inline GmIso4 Identity() {
     return {{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}},
             {0.0f, 0.0f, 0.0f}};

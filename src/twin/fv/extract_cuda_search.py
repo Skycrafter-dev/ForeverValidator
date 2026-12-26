@@ -64,6 +64,9 @@ ENTITIES = (
     "ForCarScale",
     "ConditionSource",
     "ReadPreviousValues",
+    "struct TriggerPlace",
+    "TriggerPlacement",
+    "PlaceTrigger",
     "CarTriggerDistanceAtState",
     "struct DeviceExpressionResult",
     "ReadsLatestTicks",
@@ -99,6 +102,7 @@ JUDGE_FILES = (
         "struct CudaSearchConditionInstruction",
         "lines CudaSearchMaximumScriptedObjectives CudaSearchEntrySpeed",
         "struct CudaSearchScriptedObjective",
+        "struct CudaSearchTriggerMotion",
         "struct CudaSearchEvaluatorConfiguration",
     ), None),
     ("cuda_search_winner_selection.cuh", (
