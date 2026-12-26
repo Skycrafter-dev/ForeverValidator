@@ -41,6 +41,8 @@ public:
             ReplaySimulationSession &simulationSession);
     const std::optional<ReplayWaterDefinition> &WaterDefinition(void) const;
     bool WorldsDiffer(void) const;
+    // The size of the collection's grid cells, zero before the map is loaded.
+    GmVec3 CellSize(void) const;
 
 private:
     ReplayAssetRepository *mapAssets = nullptr;

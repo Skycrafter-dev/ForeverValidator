@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
 
 // Reads the chunks TMUnlimiter adds to a map. Every version has its own; the
@@ -42,6 +43,7 @@ struct TMUnlimiterMapData {
         TMUnlimiterBlockChange change;
     };
     std::vector<Change> changes;
+    std::vector<TMUnlimiterClip> clips;
 };
 
 // The names and nodes the chunk shares with the rest of the map. Both take and
@@ -60,5 +62,11 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
 // The chunk of 1.1 and 1.2 has no length: moves `offset` behind it.
 bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
                              std::size_t *offset, TMUnlimiterMapData *out);
+
+// The clips a race starts, from the game's own chunk behind `offset`. Adds the
+// effects that version 0.7 stores in them when `out` has none. A map without
+// race clips gives none; false if they cannot be read.
+bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
+                   std::size_t offset, TMUnlimiterClips *out);
 
 #endif

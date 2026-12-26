@@ -6,12 +6,15 @@
 #include <forevervalidator/result.h>
 
 #include "simulation/runtime/replay_environment_definition.h"
+#include "engine/game/race_clip_plan.h"
 #include "engine/game/replay_vehicle_simulation_definition.h"
 struct ReplayVehicleSourceBundle;
 
 struct ReplaySimulationDefinition {
     ReplayEnvironmentDefinition environment{};
     VehicleSimulationDefinition vehicle{};
+    // Without clips unless the map's TMUnlimiter clips change the car.
+    RaceClipPlan raceClips{};
     // Only Stadium's vehicle and stunt-sensitive kernels are certified exact.
     bool optimizedCpuStadiumSpecializationsEnabled = true;
 };

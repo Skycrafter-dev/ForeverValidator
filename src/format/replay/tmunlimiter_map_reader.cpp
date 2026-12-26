@@ -1,5 +1,6 @@
 #include "format/replay/tmunlimiter_map_reader.h"
 
+#include <cmath>
 #include <cstring>
 #include <optional>
 
@@ -24,19 +25,87 @@ constexpr char ParameterKinds[] =
 constexpr std::uint32_t ParameterCount = sizeof(ParameterKinds) - 1u;
 constexpr std::uint8_t OperationMultiply = 2u;
 
-// The parameters of 1.3 that name something instead of holding a number.
-bool NamesSomething13(std::uint32_t parameter) {
-    switch (parameter) {
-    case 56u:
-    case 57u:
-    case 59u:
-    case 60u:
-    case 61u:
-    case 62u:
-        return true;
-    default:
+using Effect = ETMUnlimiterEffect;
+
+enum class EffectValue { None, Number, Blocks };
+
+EffectValue ValueOf(Effect effect) {
+    if (effect >= Effect::ShowBlocks &&
+        effect <= Effect::BlocksWithCollision) {
+        return EffectValue::Blocks;
+    }
+    const bool none = effect == Effect::InvertGravity ||
+                      (effect >= Effect::ResetEverything &&
+                       effect <= Effect::ResetGravityAxes) ||
+                      effect == Effect::MoodTimeRuns ||
+                      effect == Effect::MoodTimeStops ||
+                      (effect >= Effect::MagnetsOn &&
+                       effect <= Effect::MagnetsFollowSpeed);
+    return none ? EffectValue::None : EffectValue::Number;
+}
+
+// How many effects of the car, resets and others a version knows. Its numbers
+// run through the three lists in the order of the enumeration.
+struct EffectLists {
+    std::uint32_t car;
+    std::uint32_t resets;
+    std::uint32_t others;
+};
+
+EffectLists ListsOf(ETMUnlimiterVersion version) {
+    switch (version) {
+    case ETMUnlimiterVersion::V07: return {8u, 9u, 2u};
+    case ETMUnlimiterVersion::V11: return {19u, 20u, 3u};
+    case ETMUnlimiterVersion::V12: return {21u, 22u, 4u};
+    default: return {29u, 25u, 15u};
+    }
+}
+
+bool EffectByList(ETMUnlimiterVersion version, std::uint32_t list,
+                  std::uint32_t index, Effect *out) {
+    const EffectLists lists = ListsOf(version);
+    const std::uint32_t counts[] = {lists.car, lists.resets, lists.others};
+    constexpr Effect first[] = {Effect::SetAirGravity, Effect::ResetEverything,
+                                Effect::StartClip};
+    if (list >= 3u || index >= counts[list]) return false;
+    *out = static_cast<Effect>(static_cast<std::uint32_t>(first[list]) + index);
+    return true;
+}
+
+bool EffectByNumber(ETMUnlimiterVersion version, std::uint32_t number,
+                    Effect *out) {
+    // 1.3 repeats some in its list of multipliers.
+    constexpr Effect multipliers[] = {
+            Effect::ScaleGravity, Effect::ScaleMaximumSpeedForward,
+            Effect::ScaleMaximumSpeedBackward, Effect::ScaleYellowBoost,
+            Effect::ScaleRedBoost, Effect::ScaleAcceleration,
+            Effect::ScaleYellowBoostDuration, Effect::ScaleRedBoostDuration,
+            Effect::ScaleDriftDeceleration, Effect::ScaleAirDeceleration,
+            Effect::ScaleSteering, Effect::ScaleSlopeAcceleration,
+            Effect::ScaleBodyFriction, Effect::ScaleGrip, Effect::ScaleIdling,
+            Effect::ScaleBraking, Effect::ScaleWaterBounce,
+            Effect::ScaleAirStability};
+    const EffectLists lists = ListsOf(version);
+    std::uint32_t index = number;
+    for (std::uint32_t list = 0u; list < 3u; ++list) {
+        const std::uint32_t count = list == 0u   ? lists.car
+                                    : list == 1u ? lists.resets
+                                                 : lists.others;
+        if (index < count) return EffectByList(version, list, index, out);
+        index -= count;
+    }
+    if (version != ETMUnlimiterVersion::V13 ||
+        index >= sizeof(multipliers) / sizeof(multipliers[0])) {
         return false;
     }
+    *out = multipliers[index];
+    return true;
+}
+
+std::uint32_t ContentOf(Effect effect) {
+    return effect == Effect::AddScript || effect == Effect::RemoveScript
+                   ? TMUnlimiterScripts
+                   : TMUnlimiterTriggers;
 }
 
 class Cursor {
@@ -89,7 +158,15 @@ public:
         return good_ ? count : 0u;
     }
     void SkipText() { Skip(U32()); }
-    void SkipShortText() { Skip(U8()); }
+    std::string ShortText() {
+        const std::size_t length = U8();
+        const std::size_t begin = offset_;
+        Skip(length);
+        return good_ ? std::string(reinterpret_cast<const char *>(data_) +
+                                           begin,
+                                   length)
+                     : std::string();
+    }
 
 private:
     std::uint32_t Little(std::size_t count) {
@@ -160,15 +237,50 @@ void NoteContents(TMUnlimiterMapData &data) {
     }
 }
 
-// Which clips of the map run a parameter set (kind 0) or a script (1).
-void ReadClipResources(Cursor &cursor, TMUnlimiterMapData &data) {
+using EffectSet = std::vector<TMUnlimiterClipEffect>;
+
+void AddClip(std::uint32_t clip, EffectSet effects, TMUnlimiterMapData &data) {
+    for (const TMUnlimiterClipEffect &effect : effects) {
+        data.settings.contents |= ContentOf(effect.effect);
+    }
+    if (!effects.empty()) data.clips.push_back({clip, std::move(effects)});
+}
+
+EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
+    EffectSet set;
+    cursor.SkipText();
+    const std::uint32_t count = cursor.Count(MaximumEntries, 4u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterClipEffect entry;
+        if (!EffectByNumber(version, cursor.U32(), &entry.effect)) {
+            cursor.Fail();
+            break;
+        }
+        switch (ValueOf(entry.effect)) {
+        case EffectValue::None: break;
+        case EffectValue::Number: entry.value = cursor.Real(); break;
+        case EffectValue::Blocks: entry.blocks = cursor.ShortText(); break;
+        }
+        set.push_back(std::move(entry));
+    }
+    return set;
+}
+
+// Which clips of the map run an effect set (kind 0) or a script (1).
+void ReadClipResources(Cursor &cursor, const std::vector<EffectSet> &sets,
+                       TMUnlimiterMapData &data) {
     const std::uint32_t count = cursor.Count(MaximumEntries, 9u);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
-        cursor.U32();
+        const std::uint32_t clip = cursor.U32();
         const std::uint8_t kind = cursor.U8();
-        cursor.U32();
-        data.settings.contents |=
-                kind == 0u ? TMUnlimiterTriggers : TMUnlimiterScripts;
+        const std::uint32_t resource = cursor.U32();
+        if (kind != 0u) {
+            data.settings.contents |= TMUnlimiterScripts;
+        } else if (resource < sets.size()) {
+            AddClip(clip, sets[resource], data);
+        } else {
+            cursor.Fail();
+        }
     }
 }
 
@@ -309,23 +421,9 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
         }
     }
     if (version >= ETMUnlimiterVersion::V07) {
-        const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
-        for (std::uint32_t set = 0u; set < sets && cursor.Good(); ++set) {
-            cursor.SkipText();
-            const std::uint32_t count = cursor.Count(MaximumEntries, 4u);
-            for (std::uint32_t index = 0u; index < count && cursor.Good();
-                 ++index) {
-                const std::uint32_t parameter = cursor.U32();
-                if (version == ETMUnlimiterVersion::V07) continue;
-                if (version == ETMUnlimiterVersion::V13 &&
-                    NamesSomething13(parameter)) {
-                    cursor.SkipShortText();
-                } else {
-                    cursor.Real();
-                }
-            }
-        }
-        ReadClipResources(cursor, data);
+        std::vector<EffectSet> sets(cursor.Count(MaximumEntries, 8u));
+        for (EffectSet &set : sets) set = ReadEffectSet(cursor, version);
+        ReadClipResources(cursor, sets, data);
         if (version == ETMUnlimiterVersion::V13) {
             const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
             for (std::uint32_t index = 0u; index < groups && cursor.Good();
@@ -624,6 +722,72 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
     return cursor.Good();
 }
 
+constexpr std::uint32_t ClipGroupClass = 0x0307a000u;
+constexpr std::uint32_t ClipGroupChunk = 0x0307a003u;
+constexpr std::uint32_t ClipListVersion = 10u;
+constexpr std::uint32_t FirstPlainChunk = 0x01000000u;
+constexpr std::uint32_t NoReference = 0xffffffffu;
+
+// A trigger as the game stores it. TMUnlimiter 0.7 puts two effects into the
+// reference block of the editor: x and y, z and the direction.
+struct StoredTrigger {
+    MediaClipTrigger trigger;
+    std::uint32_t effect[2] = {};
+    float value[2] = {};
+};
+
+bool ReadTriggers(Cursor &cursor, std::uint32_t count,
+                  std::vector<StoredTrigger> *out) {
+    out->clear();
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        StoredTrigger stored;
+        for (int slot = 0; slot < 2; ++slot) {
+            stored.effect[slot] = cursor.U32();
+            stored.value[slot] = cursor.Real();
+        }
+        const std::uint32_t condition = cursor.U32();
+        if (condition > static_cast<std::uint32_t>(
+                                EMediaClipCondition::NotYetStarted)) {
+            return false;
+        }
+        stored.trigger.condition = static_cast<EMediaClipCondition>(condition);
+        stored.trigger.value = cursor.Real();
+        std::vector<GmNat3> cells(cursor.Count(MaximumBlocks, 12u));
+        for (GmNat3 &cell : cells) {
+            cell.x = cursor.U32();
+            cell.y = cursor.U32();
+            cell.z = cursor.U32();
+        }
+        stored.trigger.cells = std::move(cells);
+        out->push_back(std::move(stored));
+    }
+    return cursor.Good() && cursor.U32() == Facade && cursor.Good();
+}
+
+// The editor's block coordinates, read as the value of an effect, are numbers
+// far below any that a map would use.
+bool IsEffectValue(float value) {
+    return value == 0.0f ||
+           (std::isfinite(value) && std::fabs(value) > 1.0e-30f);
+}
+
+bool EffectsOfTrigger(const StoredTrigger &stored, EffectSet *out) {
+    out->clear();
+    for (int slot = 0; slot < 2; ++slot) {
+        if (stored.effect[slot] == NoReference) continue;
+        TMUnlimiterClipEffect entry;
+        entry.value = stored.value[slot];
+        if (!IsEffectValue(entry.value) ||
+            !EffectByList(ETMUnlimiterVersion::V07,
+                          stored.effect[slot] & 0xffffu,
+                          stored.effect[slot] >> 16u, &entry.effect)) {
+            return false;
+        }
+        out->push_back(std::move(entry));
+    }
+    return !out->empty();
+}
+
 }  // namespace
 
 bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
@@ -684,10 +848,25 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     }
     const std::uint32_t clips = cursor.Count(MaximumEntries, 9u);
     for (std::uint32_t index = 0u; index < clips && cursor.Good(); ++index) {
-        cursor.U32();
+        const std::uint32_t clip = cursor.U32();
         if (cursor.U8() == 0u) {
-            settings.contents |= TMUnlimiterTriggers;
-            cursor.Skip(4u * 6u);
+            EffectSet effects;
+            for (int slot = 0; slot < 4; ++slot) {
+                const std::uint32_t list = cursor.U8();
+                const std::uint32_t number = cursor.U8();
+                TMUnlimiterClipEffect entry;
+                entry.value = cursor.Real();
+                // Both count from 1; no effect of the car has the number 12.
+                const std::uint32_t skipped =
+                        list == 1u && number > 12u ? 2u : 1u;
+                if (list != 0u && number != 0u &&
+                    !(list == 1u && number == 12u) &&
+                    EffectByList(settings.version, list - 1u,
+                                 number - skipped, &entry.effect)) {
+                    effects.push_back(std::move(entry));
+                }
+            }
+            AddClip(clip, std::move(effects), data);
         } else {
             settings.contents |= TMUnlimiterScripts;
             cursor.SkipText();
@@ -697,5 +876,52 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     NoteContents(data);
     *offset = cursor.Offset();
     *out = std::move(data);
+    return true;
+}
+
+// The clips of a group have no length and hold every kind of MediaTracker
+// block. The triggers close the group, so they are found from there: the one
+// place behind the clips where as many triggers as clips end the group.
+bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
+                   std::size_t offset, TMUnlimiterClips *out) {
+    out->triggers.clear();
+    const auto word = [&](std::size_t at) {
+        Cursor cursor(body, at, bodySize);
+        return cursor.U32();
+    };
+    std::size_t group = offset;
+    const auto isGroup = [&](std::size_t at) {
+        return body[at] == (ClipGroupClass & 0xffu) &&
+               word(at) == ClipGroupClass && word(at + 4u) == ClipGroupChunk &&
+               word(at + 8u) == ClipListVersion;
+    };
+    while (group + 16u <= bodySize && !isGroup(group)) ++group;
+    if (group + 16u > bodySize) return true;
+    const std::uint32_t count = word(group + 12u);
+    if (count == 0u) return true;
+    if (count > MaximumEntries) return false;
+    std::vector<StoredTrigger> stored;
+    std::size_t end = 0u;
+    for (std::size_t at = group + 16u; at + 4u <= bodySize && end == 0u;
+         ++at) {
+        if (body[at] != (count & 0xffu) || word(at) != count) continue;
+        Cursor cursor(body, at + 4u, bodySize);
+        if (ReadTriggers(cursor, count, &stored)) end = cursor.Offset();
+    }
+    if (end == 0u) return false;
+    // The group for the end of the race has the next chunk behind it, the one
+    // of the race a reference to that group.
+    const std::uint32_t next = word(end);
+    if (next >= FirstPlainChunk && next != NoReference) return true;
+
+    const bool readsTriggers = out->clips.empty();
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        EffectSet effects;
+        if (readsTriggers && EffectsOfTrigger(stored[index], &effects)) {
+            out->clips.push_back({index, std::move(effects)});
+            out->storedInTriggers = true;
+        }
+        out->triggers.push_back(std::move(stored[index].trigger));
+    }
     return true;
 }

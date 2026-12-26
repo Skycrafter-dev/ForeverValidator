@@ -1151,6 +1151,16 @@ ReplayFileReadError ParseChallengeBody(
     if (!ApplyTMUnlimiterData(tmunlimiter, *blocks)) {
         return ReplayFileReadError::InvalidMap;
     }
+    TMUnlimiterClips clips;
+    clips.clips = std::move(tmunlimiter.clips);
+    if (!ReadRaceClips(challengeBody.data, challengeBody.size, cursor.Offset(),
+                       &clips) &&
+        !clips.clips.empty()) {
+        tmunlimiter.settings.contents |= TMUnlimiterUnknown;
+    }
+    if (clips.storedInTriggers) {
+        tmunlimiter.settings.contents |= TMUnlimiterTriggers;
+    }
 
     const bool created = CGameCtnReplayMapInput::Create(
             header->size,
@@ -1164,6 +1174,9 @@ ReplayFileReadError ParseChallengeBody(
         return ReplayFileReadError::InvalidMap;
     }
     outMap->SetTMUnlimiter(tmunlimiter.settings);
+    if (!clips.clips.empty()) {
+        outMap->SetClips(std::move(clips));
+    }
     outMetadata->mapName = std::move(header->mapName);
     outMetadata->mapIdentifier = ToReplayIdentifier(header->mapIdentifiers);
     return ReplayFileReadError::Success;

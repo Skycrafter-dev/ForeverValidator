@@ -31,6 +31,15 @@ void ReplayForceFieldSet::BuildFromDefinition(
     }
 }
 
+void ReplayForceFieldSet::SetGravity(const GmVec3 &acceleration) {
+    for (const std::unique_ptr<CHmsForceField> &field : fields) {
+        if (auto *uniform =
+                    dynamic_cast<CHmsForceFieldUniform *>(field.get())) {
+            uniform->Configure(true, acceleration);
+        }
+    }
+}
+
 void ReplayForceFieldSet::InstallOnZone(
         CHmsZoneDynamic &zone,
         bool itemHooksEnabled,
@@ -47,6 +56,10 @@ void ReplayForceFieldSet::InstallOnZone(
 void ReplayEnvironment::Build(
         const ReplayEnvironmentDefinition &definition) {
     forceFields.BuildFromDefinition(definition);
+}
+
+void ReplayEnvironment::SetGravity(const GmVec3 &acceleration) {
+    forceFields.SetGravity(acceleration);
 }
 
 void ReplayEnvironment::InstallOnZone(

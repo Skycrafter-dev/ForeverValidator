@@ -129,6 +129,14 @@ const TMUnlimiterMapSettings &CGameCtnReplayMapInput::TMUnlimiter() const {
     return tmunlimiter;
 }
 
+void CGameCtnReplayMapInput::SetClips(TMUnlimiterClips value) {
+    clips = std::move(value);
+}
+
+const TMUnlimiterClips &CGameCtnReplayMapInput::Clips() const {
+    return clips;
+}
+
 void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {
     world = value;
 }

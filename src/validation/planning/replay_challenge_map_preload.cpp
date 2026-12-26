@@ -28,6 +28,13 @@ CGameCtnReplayChallengeMapPreload::WaterDefinition(void) const {
     return waterDefinition;
 }
 
+GmVec3 CGameCtnReplayChallengeMapPreload::CellSize(void) const {
+    const auto &collection = sceneDefinition.Collection();
+    if (!collection) return {0.0f, 0.0f, 0.0f};
+    return {collection->squareSize, collection->squareHeight,
+            collection->squareSize};
+}
+
 bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
     return worldsDiffer;
 }

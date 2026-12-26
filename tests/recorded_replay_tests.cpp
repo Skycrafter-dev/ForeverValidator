@@ -41,6 +41,13 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-20-blocks.Replay.Gbx",
          "the blocks of a TMUnlimiter 2.0 map", MapWorld::Game},
+        {"tmunlimiter-11-clip-frames.Replay.Gbx",
+         "MediaTracker clips that change the car, each from the frame drawn "
+         "after the car reached it",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-12-clip-start.Replay.Gbx",
+         "a MediaTracker clip that changes the car in the countdown",
+         MapWorld::TMUnlimiter},
 };
 
 struct NamedContent {
@@ -50,11 +57,10 @@ struct NamedContent {
 
 const NamedContent NamedContents[] = {
         {"tmunlimiter-20-blocks.Replay.Gbx", {}},
-        {"tmunlimiter-11-clips.Replay.Gbx", {TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-11-clips.Replay.Gbx", {}},
         {"tmunlimiter-13-map.Replay.Gbx",
          {TMUnlimiterFeature::ChangedBlocks,
-          TMUnlimiterFeature::ChangedDecoration,
-          TMUnlimiterFeature::Triggers}},
+          TMUnlimiterFeature::ChangedDecoration}},
         {"tmunlimiter-20-triggers.Replay.Gbx",
          {TMUnlimiterFeature::Triggers}},
 };
@@ -128,8 +134,10 @@ bool SandboxFollows(const std::string &packs,
     const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
                                            identity);
     if (!loaded) return Fail(replay, loaded.Error().diagnostic);
+    // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
-            trajectory.SampleCount(), 100u);
+            {trajectory.SampleCount(), 100u,
+             loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
     for (std::size_t sample = 1u; sample < samples; ++sample) {
         const std::uint64_t sampleTick =

@@ -11,6 +11,7 @@
 
 #include "engine/game/block_placement_state.h"
 #include "engine/game/map_world.h"
+#include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
 class CGameCtnBlockInfo;
@@ -101,6 +102,9 @@ public:
     EMapWorld World() const;
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
     const TMUnlimiterMapSettings &TMUnlimiter() const;
+    // The race's clips; only kept when TMUnlimiter gives them effects.
+    void SetClips(TMUnlimiterClips value);
+    const TMUnlimiterClips &Clips() const;
     // TMUnlimiter: terrain types placed as ordinary blocks stand lower by their
     // terrain's height. The mark goes from blocks that are no terrain type, and
     // from all of them in a world without the mod.
@@ -137,6 +141,7 @@ private:
     std::vector<CGameCtnReplayMapInputBlock> blocks;
     EMapWorld world = EMapWorld::Game;
     TMUnlimiterMapSettings tmunlimiter;
+    TMUnlimiterClips clips;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(

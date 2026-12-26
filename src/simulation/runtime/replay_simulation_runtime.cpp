@@ -233,6 +233,13 @@ std::uint64_t HashVehicle(
     hash.Add(car.reverseGearSpeedThreshold);
     hash.Add(car.contacts);
     hash.AddBoolVector(vehicle.wheelSurfaces.movedByUpdateSurface);
+    if (vehicle.raceClips != RaceClipProgress{}) {
+        hash.Add(vehicle.raceClips.setup);
+        hash.Add(vehicle.raceClips.lastClip);
+        hash.Add(vehicle.raceClips.started);
+        hash.Add(vehicle.raceClips.crossing);
+        hash.Add(vehicle.raceClips.waited);
+    }
     return hash.Value();
 }
 
@@ -561,6 +568,9 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
     CSceneVehicleCar &car = state.vehicle.Car();
     car.EnableAbsorbContactCallback(1);
     car.EnablePhysicsUpdates(!tick.actions.suppressVehicleForceCallbacks);
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -590,6 +600,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
+    state.vehicle.FinishStep(tick, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -634,6 +645,9 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     CSceneVehicleCar &car = state.vehicle.Car();
     car.EnableAbsorbContactCallback(1);
     car.EnablePhysicsUpdates(!tick.actions.suppressVehicleForceCallbacks);
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -670,6 +684,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
+    state.vehicle.FinishStep(tick, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -727,6 +742,9 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
                     ? enabledItem->CallbackGet(
                               CHmsItem::ECallback_ComputeForces)
                     : nullptr;
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -772,6 +790,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
+    state.vehicle.FinishStep(tick, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;

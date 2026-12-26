@@ -2,7 +2,9 @@
 #define TMNF_REPLAY_VEHICLE_SIMULATION_H
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <vector>
 
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_simulation_definition.h"
@@ -26,6 +28,8 @@ public:
     struct RuntimeClone {
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
+        RaceClipProgress raceClips;
+        std::optional<std::uint32_t> raceStartTimeMs;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
     ~ReplayVehicleSimulation();
@@ -40,7 +44,14 @@ public:
             bool staticSceneReady);
     void PrepareStep(const ReplayControlTick &tick,
                      ReplayVehicleBody &body);
+    // Starts the MediaTracker clip the car is in, and lets it change the car.
+    void FinishStep(const ReplayControlTick &tick, ReplayVehicleBody &body);
     bool Respawn(ReplayVehicleBody &body);
+    bool HasRaceClips() const { return raceClips_ != nullptr; }
+    // Of the setup the car drives with now.
+    const RaceCarSetup &CurrentSetup() const {
+        return raceClips_->setups[raceClipProgress_.setup];
+    }
 
     CSceneVehicleCar &Car() { return car_; }
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
@@ -51,7 +62,18 @@ public:
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:
+    // The car as one setup of the race's clips has it.
+    struct ClipTuning {
+        CSceneVehicleCarTuning tuning;
+        ReplayVehicleTuningInstallation installation;
+        CSceneVehicleStruct unusedStruct;
+    };
+
     void InstallActiveTuning();
+    void PrepareRaceClips(const RaceClipPlan &plan);
+    void InstallCurrentSetup() noexcept;
+    CSceneVehicleCarTuning &CurrentTuning() noexcept;
+    const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
     void ApplyTransitionActions(const ReplayControlTick &tick,
                                 ReplayVehicleBody &body);
@@ -63,6 +85,10 @@ private:
     CSceneVehicleTunings tuningContainer_;
     CSceneVehicleStruct vehicleStruct_;
     ReplayVehicleTuningInstallation tuningInstallation_;
+    const RaceClipPlan *raceClips_ = nullptr;
+    std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
+    RaceClipProgress raceClipProgress_{};
+    std::optional<std::uint32_t> raceStartTimeMs_;
     ReplayVehicleWheelSurfaces wheelSurfaces_;
     ReplayVehicleMaterials materials_;
     ReplayVehicleTurboSound turboSound_;

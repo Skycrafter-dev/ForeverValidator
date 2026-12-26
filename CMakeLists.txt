@@ -602,6 +602,15 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-pack-provider-isolation COMMAND forevervalidator-pack-provider-isolation-tests)
     set_tests_properties(forevervalidator-pack-provider-isolation PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-race-clip-plan-tests
+        tests/race_clip_plan_tests.cpp)
+    target_link_libraries(forevervalidator-race-clip-plan-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-race-clip-plan-tests)
+    target_include_directories(forevervalidator-race-clip-plan-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-race-clip-plan
+             COMMAND forevervalidator-race-clip-plan-tests)
+
     add_executable(forevervalidator-recorded-replay-tests
         tests/recorded_replay_tests.cpp)
     target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE

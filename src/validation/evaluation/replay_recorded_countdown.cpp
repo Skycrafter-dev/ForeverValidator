@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -12,8 +11,8 @@
 #include "simulation/control/replay_control_plan.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_session.h"
+#include "validation/evaluation/replay_recorded_run.h"
 #include "validation/evaluation/replay_validation_result.h"
-#include "validation/evaluation/replay_validation_session.h"
 namespace {
 
 // The recorded positions that tell countdowns apart: a car that starts even
@@ -52,12 +51,7 @@ public:
           session_(session),
           definition_(definition),
           configuration_(configuration) {
-        const ReplayChallengeMetadata &challenge =
-                replayFile.ChallengeMetadata();
-        session_.ConfigureReplayRace(
-                challenge.playMode.value_or(EChallengePlayMode::Race),
-                challenge.isLapRace,
-                challenge.isLapRace ? challenge.lapCount : 1u);
+        ConfigureRecordedRace(replayFile, session_);
     }
 
     // How many of the first `samples` recorded positions the inputs give
@@ -104,33 +98,17 @@ public:
 
 private:
     std::uint32_t Seed() const {
-        return replayFile_.InputTimeline().Metadata().validationSeed;
+        return RecordedValidationSeed(replayFile_);
     }
 
     bool BuildPlan(std::uint32_t countdownMs,
                    std::uint32_t samples,
                    ReplayControlPlan *plan) const {
-        ReplayValidationReplay replay(
-                replayFile_.InputTimeline(),
-                replayFile_.GhostTrajectory(),
-                replayFile_.ChallengeMetadata().stuntsTimeLimitMs);
         ReplayValidationConfiguration configuration = configuration_;
         configuration.validationPrestartMs = countdownMs;
-        const ReplayValidationPlan validation =
-                replay.BuildStreamPlan(configuration, validationMode_);
-        ReplayControlPlanRequest request(replayFile_.InputTimeline());
-        request.controlTickMs = validation.controlTickMs;
-        request.requestedSamples = samples;
-        request.validationDurationMs = -1;
-        request.validationPrestartMs = countdownMs;
-        request.inputTimeBaseMs = validation.inputTimeBaseMs;
-        request.baseActions = validation.baseActions;
-        request.enableRaceSimulationAfterMs =
-                validation.enableRaceSimulationAfterMs;
-        request.establishRaceSpawnAtMs = validation.establishRaceSpawnAtMs;
-        request.trajectory = std::cref(replayFile_.GhostTrajectory());
-        return BuildReplayControlPlan(request, plan) ==
-               ReplayControlPlanBuildResult::Success;
+        configuration.requestedSamples = samples;
+        return BuildRecordedControlPlan(replayFile_, validationMode_,
+                                        configuration, plan);
     }
 
     const ReplayFile &replayFile_;

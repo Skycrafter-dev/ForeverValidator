@@ -321,6 +321,7 @@ public:
   const SVehicleCarState &ReplayPhysicsState(void) const {
     return frameHistory.physicsCurrent;
   }
+  void SetLinearSpeedCap(float speed) { linearSpeedCap = speed; }
   void ConfigureSimulationLimits(float maximumLinearSpeed,
                                  float reverseTransitionSpeed);
   void EstablishRaceSpawnFrame(const GmIso4 &spawnFrame);
