@@ -1,8 +1,9 @@
 // Recorded races whose whole recording repeats, every position bit for bit, on
 // both CPU engines and in a sandbox. Each file in tests/data/replays stands
-// for one thing the game or a mod of it does while a race is driven.
-// FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it the test is skipped
-// (77).
+// for one thing the game or a mod of it does while a race is driven, or for map
+// content of the mod that has to be named because it is not simulated.
+// FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it only the naming is
+// tested (77).
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 #include "format/replay/replay_file.h"
 
@@ -34,6 +36,27 @@ constexpr RecordedReplay Replays[] = {
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
          MapWorld::Game},
+        {"tmunlimiter-04-blocks.Replay.Gbx",
+         "the blocks of a TMUnlimiter 0.4 map as its version 2.0 stores them",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-20-blocks.Replay.Gbx",
+         "the blocks of a TMUnlimiter 2.0 map", MapWorld::Game},
+};
+
+struct NamedContent {
+    const char *file;
+    std::vector<TMUnlimiterFeature> features;
+};
+
+const NamedContent NamedContents[] = {
+        {"tmunlimiter-20-blocks.Replay.Gbx", {}},
+        {"tmunlimiter-11-clips.Replay.Gbx", {TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-13-map.Replay.Gbx",
+         {TMUnlimiterFeature::ChangedBlocks,
+          TMUnlimiterFeature::ChangedDecoration,
+          TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-20-triggers.Replay.Gbx",
+         {TMUnlimiterFeature::Triggers}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {
@@ -133,9 +156,24 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
-    const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
-    if (packs == nullptr || argc < 2) return 77;
+    if (argc < 2) return 1;
     bool passed = true;
+    for (const NamedContent &content : NamedContents) {
+        const AssetBytes bytes =
+                ReadBytes(std::string(argv[1]) + "/" + content.file);
+        const auto features =
+                TMUnlimiterFeaturesNotSimulated({bytes.data(), bytes.size()});
+        if (bytes.empty() || features != content.features) {
+            std::cerr << content.file << ": names";
+            for (const TMUnlimiterFeature feature : features) {
+                std::cerr << ' ' << TMUnlimiterFeatureName(feature);
+            }
+            std::cerr << '\n';
+            passed = false;
+        }
+    }
+    const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
+    if (packs == nullptr) return passed ? 77 : 1;
     for (const RecordedReplay &replay : Replays) {
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);

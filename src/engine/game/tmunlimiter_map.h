@@ -1,0 +1,84 @@
+#ifndef TMNF_TMUNLIMITER_MAP_H
+#define TMNF_TMUNLIMITER_MAP_H
+
+#include <cstdint>
+
+#include "engine/core/gm_types.h"
+
+// What the TMUnlimiter mod stores in a map beside the game's own data.
+
+// The mod's versions as its map data numbers them.
+enum class ETMUnlimiterVersion : std::uint8_t {
+    None = 0,
+    V04 = 1,
+    V06 = 2,
+    V07 = 3,
+    V11 = 4,
+    V12 = 5,
+    V13 = 6,
+    V20 = 7,
+};
+
+// One bit for each kind of thing a map can hold.
+enum ETMUnlimiterContent : std::uint32_t {
+    TMUnlimiterChangedBlocks = 1u << 0,
+    TMUnlimiterChangedDecoration = 1u << 1,
+    TMUnlimiterMovingBlocks = 1u << 2,
+    TMUnlimiterCustomBlocks = 1u << 3,
+    TMUnlimiterTriggers = 1u << 4,
+    TMUnlimiterScripts = 1u << 5,
+    TMUnlimiterRandomStart = 1u << 6,
+    // Mod data this reader does not know.
+    TMUnlimiterUnknown = 1u << 7,
+};
+
+// The contents that the world build and the race follow.
+inline constexpr std::uint32_t SimulatedTMUnlimiterContents = 0u;
+
+// How a block differs from the one the game would place.
+struct TMUnlimiterBlockChange {
+    GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
+    GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
+    GmVec3 scale{1.0f, 1.0f, 1.0f};
+    GmVec3 origin{0.0f, 0.0f, 0.0f};    // what it turns and scales around
+    bool inverted = false;
+    bool classicTerrain = false;
+    bool vanillaTerrain = false;
+    bool classicMode = false;
+    bool movesSpawn = false;
+    bool noCollision = false;
+    bool otherRaceRules = false;  // respawn and trigger settings of 2.0
+
+    bool Any() const {
+        return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
+               rotation.x != 0.0f || rotation.y != 0.0f ||
+               rotation.z != 0.0f || scale.x != 1.0f || scale.y != 1.0f ||
+               scale.z != 1.0f || inverted || classicTerrain ||
+               vanillaTerrain || classicMode || movesSpawn || noCollision ||
+               otherRaceRules;
+    }
+};
+
+enum class ETMUnlimiterDecoration : std::uint8_t {
+    Everything,
+    SkyOnly,
+    Background,
+    Nothing,
+};
+
+struct TMUnlimiterMapSettings {
+    ETMUnlimiterVersion version = ETMUnlimiterVersion::None;
+    ETMUnlimiterDecoration decoration = ETMUnlimiterDecoration::Everything;
+    GmVec3 decorationOffset{0.0f, 0.0f, 0.0f};
+    GmVec3 decorationScale{1.0f, 1.0f, 1.0f};
+    bool vanillaMode = false;
+    bool noPylons = false;
+    bool emptyTrackBase = false;
+    // ETMUnlimiterContent bits.
+    std::uint32_t contents = 0u;
+    // The blocks come behind something that cannot be read (compiled scripts,
+    // block models): the map's own list is a placeholder.
+    bool blocksMissing = false;
+};
+
+#endif

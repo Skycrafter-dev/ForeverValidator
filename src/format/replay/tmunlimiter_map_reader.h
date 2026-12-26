@@ -1,0 +1,64 @@
+#ifndef TMNF_TMUNLIMITER_MAP_READER_H
+#define TMNF_TMUNLIMITER_MAP_READER_H
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "engine/game/tmunlimiter_map.h"
+
+// Reads the chunks TMUnlimiter adds to a map. Every version has its own; the
+// mod's version 2.0 also writes the maps of the older ones, in one chunk that
+// holds the map's real blocks (the game's own list is then a placeholder).
+
+inline constexpr std::uint32_t TMUnlimiterOldChunk = 0x03043055u;
+inline constexpr std::uint32_t TMUnlimiter13Chunk = 0x3f001000u;
+inline constexpr std::uint32_t TMUnlimiter20FirstChunk = 0x3f001001u;
+inline constexpr std::uint32_t TMUnlimiter20LastChunk = 0x3f001003u;
+
+struct TMUnlimiterMapBlock {
+    std::string name;
+    std::string collection;
+    std::uint8_t direction = 0u;
+    // Can lie outside the map: negative ones wrap.
+    std::uint32_t coordinate[3] = {};
+    std::uint32_t flags = 0u;
+    TMUnlimiterBlockChange change;
+};
+
+struct TMUnlimiterMapData {
+    TMUnlimiterMapSettings settings;
+    // The map's blocks instead of the game's list.
+    bool replacesBlocks = false;
+    std::vector<TMUnlimiterMapBlock> blocks;
+    // Else the changes by index in the game's list. The coordinate of such a
+    // block has 256 added per step of `farther`.
+    struct Change {
+        std::uint32_t block = 0u;
+        std::uint8_t farther[3] = {};
+        TMUnlimiterBlockChange change;
+    };
+    std::vector<Change> changes;
+};
+
+// The names and nodes the chunk shares with the rest of the map. Both take and
+// move an offset in the map's body.
+struct TMUnlimiterArchive {
+    std::function<bool(std::size_t *offset, std::string *name)> readName;
+    std::function<bool(std::size_t *offset)> skipNode;
+};
+
+// The payload is `size` bytes at `offset` of the map's body.
+bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
+                          std::size_t size, std::uint32_t chunkId,
+                          bool stadium, const TMUnlimiterArchive &archive,
+                          TMUnlimiterMapData *out);
+
+// The chunk of 1.1 and 1.2 has no length: moves `offset` behind it.
+bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
+                             std::size_t *offset, TMUnlimiterMapData *out);
+
+#endif

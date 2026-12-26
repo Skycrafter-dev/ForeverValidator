@@ -11,6 +11,7 @@
 
 #include "engine/game/block_placement_state.h"
 #include "engine/game/map_world.h"
+#include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
 class CGameCtnBlockInfo;
 
@@ -62,6 +63,10 @@ public:
     void NormalizeDirection();
     const GmNat3 &Coordinate() const;
     const BlockPlacementState &Placement() const;
+    // What TMUnlimiter changed about the block; nothing for the game's own.
+    const std::optional<TMUnlimiterBlockChange> &Change() const;
+    void SetChange(const TMUnlimiterBlockChange &value);
+    void SetCoordinate(const GmNat3 &value);
 
 private:
     CGameCtnReplayBlockPlacementId id;
@@ -70,6 +75,7 @@ private:
     ECardinalDir direction = ECardinalDir::North;
     GmNat3 coordinate{};
     BlockPlacementState placement;
+    std::optional<TMUnlimiterBlockChange> change;
 };
 
 struct CGameCtnReplayMapInput {
@@ -91,6 +97,8 @@ public:
     // Not part of the map file: the world to build from it.
     void SetWorld(EMapWorld value);
     EMapWorld World() const;
+    void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
+    const TMUnlimiterMapSettings &TMUnlimiter() const;
     // TMUnlimiter: a block type with units for the ground and none for the air
     // is on the ground whatever the terrain under it.
     bool AlwaysOnGround(const CGameCtnBlockInfo &blockInfo) const;
@@ -120,6 +128,7 @@ private:
     CGameCtnReplayMapIdentifier decorationAuthor;
     std::vector<CGameCtnReplayMapInputBlock> blocks;
     EMapWorld world = EMapWorld::Game;
+    TMUnlimiterMapSettings tmunlimiter;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(

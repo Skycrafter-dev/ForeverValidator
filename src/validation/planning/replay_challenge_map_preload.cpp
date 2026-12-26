@@ -96,6 +96,9 @@ ReplayChallengePreloadResult CGameCtnReplayChallengeMapPreload::Preload(
         ReplayAssetRepository &mapAssetRepository,
         ReplayAssetRepository &decorationAssetRepository,
         ReplaySimulationSession &session) {
+    if (input.TMUnlimiter().blocksMissing) {
+        return ReplayChallengePreloadResult::BlocksMissing;
+    }
     try {
         mapInput = input;
     } catch (const std::bad_alloc &) {

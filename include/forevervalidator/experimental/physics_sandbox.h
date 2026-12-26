@@ -362,6 +362,8 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t stuntsTimeLimitMs = 0u;
     // The world the map is built as, on every backend.
     MapWorld mapWorld = MapWorld::Game;
+    // What the map holds that is not simulated: the race runs without it.
+    std::vector<TMUnlimiterFeature> notSimulated;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

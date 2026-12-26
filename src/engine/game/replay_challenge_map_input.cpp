@@ -51,6 +51,20 @@ const BlockPlacementState &CGameCtnReplayMapInputBlock::Placement() const {
     return placement;
 }
 
+const std::optional<TMUnlimiterBlockChange> &
+CGameCtnReplayMapInputBlock::Change() const {
+    return change;
+}
+
+void CGameCtnReplayMapInputBlock::SetChange(
+        const TMUnlimiterBlockChange &value) {
+    change = value;
+}
+
+void CGameCtnReplayMapInputBlock::SetCoordinate(const GmNat3 &value) {
+    coordinate = value;
+}
+
 CGameCtnReplayMapInputBlock::CGameCtnReplayMapInputBlock(
         CGameCtnReplayBlockPlacementId placementId,
         CGameCtnReplayMapIdentifier blockIdentifier,
@@ -102,6 +116,16 @@ void CGameCtnReplayMapInput::Clear() {
     decorationAuthor = {};
     blocks.clear();
     world = EMapWorld::Game;
+    tmunlimiter = {};
+}
+
+void CGameCtnReplayMapInput::SetTMUnlimiter(
+        const TMUnlimiterMapSettings &value) {
+    tmunlimiter = value;
+}
+
+const TMUnlimiterMapSettings &CGameCtnReplayMapInput::TMUnlimiter() const {
+    return tmunlimiter;
 }
 
 void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {

@@ -325,6 +325,7 @@ enum class ValidationFailureReason : std::uint16_t {
     ChallengeSceneDefinitionFailed = 502,
     ChallengeConstructionFailed = 503,
     ChallengeStaticSceneFailed = 504,
+    ChallengeBlocksMissing = 505,
     SimulationMissingVehicleDefinition = 600,
     SimulationInvalidVehiclePhysics = 601,
     SimulationInvalidInitialParameters = 602,
@@ -444,6 +445,18 @@ enum class MapWorld : std::uint8_t {
     TMUnlimiter,
 };
 
+// What TMUnlimiter can put into a map beyond the game's own content.
+enum class TMUnlimiterFeature : std::uint8_t {
+    ChangedBlocks,      // moved, turned, scaled, without collision, ...
+    ChangedDecoration,  // the stadium around the map moved, scaled or hidden
+    MovingBlocks,
+    CustomBlocks,  // block models that are not the game's
+    Triggers,      // clips and triggers that change the car or the world
+    Scripts,
+    RandomStart,  // the race starts at one of several start lines
+    Unknown,      // mod data of a version this library does not know
+};
+
 enum class PlayMode : std::uint8_t {
     Race,
     Platform,
@@ -508,6 +521,8 @@ struct ValidationReport {
     InputGhostMatch inputGhostMatch = InputGhostMatch::Unavailable;
     // The world that reproduces the recording.
     MapWorld mapWorld = MapWorld::Game;
+    // What the map holds that is not simulated: the race runs without it.
+    std::vector<TMUnlimiterFeature> notSimulated;
 };
 
 struct ReplayValidationRequest {
@@ -581,6 +596,10 @@ const char *ValidationErrorCodeName(ValidationErrorCode code) noexcept;
 const char *ValidationStageName(ValidationStage stage) noexcept;
 const char *ValidationFailureReasonName(ValidationFailureReason reason) noexcept;
 const char *MapEnvironmentName(MapEnvironment environment) noexcept;
+const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept;
+// What the map of a Replay.Gbx or Challenge.Gbx holds that is not simulated;
+// also for a map that cannot be loaded because of it. Empty for another file.
+std::vector<TMUnlimiterFeature> TMUnlimiterFeaturesNotSimulated(ByteView file);
 const char *VehicleModelName(VehicleModel vehicle) noexcept;
 const char *PlayModeName(PlayMode mode) noexcept;
 int ValidationErrorExitCode(const ValidationError &error) noexcept;

@@ -14,6 +14,7 @@ class ReplaySimulationSession;
 enum class ReplayChallengePreloadResult {
     Success,
     InvalidRequest,
+    BlocksMissing,
     AllocationFailed,
     WaterDefinitionFailed,
     SceneDefinitionFailed,

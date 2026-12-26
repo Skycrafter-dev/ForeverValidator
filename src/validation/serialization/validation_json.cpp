@@ -252,6 +252,16 @@ void AppendValidationResultJson(
     if (report.mapWorld == MapWorld::TMUnlimiter) {
         json.Append(",\"map_world\":\"tmunlimiter\"");
     }
+    if (!report.notSimulated.empty()) {
+        json.Append(",\"tmunlimiter_not_simulated\":[");
+        for (std::size_t index = 0u; index < report.notSimulated.size();
+             ++index) {
+            if (index != 0u) json.Append(",");
+            json.AppendJsonString(
+                    TMUnlimiterFeatureName(report.notSimulated[index]));
+        }
+        json.Append("]");
+    }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);
     json.Append(",\"first_exact_deviation\":");
