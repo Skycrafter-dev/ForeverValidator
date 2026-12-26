@@ -84,10 +84,38 @@ bool Capacity() {
     return okay;
 }
 
+// The scratch of a lanes kernel's thread on AMD: sizes measured on an RX 9070 XT, the two entries of every release target,
+// and one entry always safe.
+bool ScratchSizes() {
+    using tw::gpu::SafeScratchEntry;
+    using tw::gpu::ScratchSizeSafe;
+    bool okay = true;
+    for (const std::size_t slow : {15740u, 15868u, 15996u, 16124u}) {
+        okay &= Check(!ScratchSizeSafe(slow), "a size measured slow was taken as safe");
+    }
+    for (const std::size_t fast : {15660u, 15756u, 15772u, 15788u, 15804u, 15820u, 15884u, 15932u, 16012u}) {
+        okay &= Check(ScratchSizeSafe(fast), "a size measured fast was refused");
+    }
+    okay &= Check(!ScratchSizeSafe(0u), "an unknown size was taken as safe");
+    okay &= Check(SafeScratchEntry(15740u, 15788u) == 1, "gfx12: the shifted entry");
+    okay &= Check(SafeScratchEntry(16896u, 16944u) == 1, "gfx10-3, gfx11: the shifted entry");
+    okay &= Check(SafeScratchEntry(15952u, 16000u) == 0, "gfx1100, gfx1101: the plain entry");
+    okay &= Check(SafeScratchEntry(17816u, 17864u) == 0, "gfx10-1: the plain entry");
+    okay &= Check(SafeScratchEntry(15740u, 15868u) == -1 && SafeScratchEntry(0u, 0u) == -1, "two unsafe entries: none");
+    // (what the shift really adds: itself and up to a few 16-byte steps of the stack's layout)
+    for (std::size_t size = 4u; size <= 65536u; size += 4u) {
+        for (std::size_t added = tw::gpu::kScratchShift; added <= 96u; added += 4u) {
+            if (SafeScratchEntry(size, size + added) < 0) return Check(false, "neither entry is safe");
+        }
+    }
+    return okay;
+}
+
 }  // namespace
 
 int main() {
     const bool threads = Threads();
     const bool capacity = Capacity();
-    return threads && capacity ? 0 : 1;
+    const bool scratch = ScratchSizes();
+    return threads && capacity && scratch ? 0 : 1;
 }
