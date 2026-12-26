@@ -18,6 +18,7 @@
 #include "engine/game/trackmania_race.h"
 #include "engine/scene/scene_vehicle_car.h"
 class CTrackManiaRace;
+class OptimizedCpuMeshSidecars;
 class ReplayMapScene;
 struct ReplaySimulationDefinition;
 
@@ -83,7 +84,8 @@ public:
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick);
-    void PrepareOptimizedCpuStaticTransforms(void) noexcept;
+    void PrepareOptimizedCpuStaticTransforms(
+            OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
     std::optional<OptimizedCpuStaticSceneFingerprint>
             CaptureOptimizedCpuStaticSceneFingerprintForTesting(

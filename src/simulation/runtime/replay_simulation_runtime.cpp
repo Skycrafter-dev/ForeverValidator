@@ -532,7 +532,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
 }
 
 void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
-        void) noexcept {
+        OptimizedCpuMeshSidecars *kept) noexcept {
     State &state = *state_;
     state.optimizedCpuStaticTransforms.reset();
     if (!forevervalidator::simulation::UsesOptimizedCpuFoundation(
@@ -543,7 +543,7 @@ void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
     try {
         auto transforms =
                 std::make_unique<OptimizedCpuStaticSurfaceTransformCache>();
-        if (transforms->TryRebuild(state.world.CollisionZone())) {
+        if (transforms->TryRebuild(state.world.CollisionZone(), kept)) {
             state.optimizedCpuStaticTransforms = std::move(transforms);
         }
     } catch (const std::bad_alloc &) {

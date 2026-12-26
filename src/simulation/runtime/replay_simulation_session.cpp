@@ -26,6 +26,7 @@
 #include "format/archive/archive_class_ids.h"
 #include "simulation/replay/replay_map_scene.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
@@ -981,6 +982,7 @@ struct ReplaySimulationSession::Impl {
     std::uint32_t twinHandoffMs = 2600u;
     std::string twinDiagnostic;
     ReplayMapScene mapScene;
+    OptimizedCpuMeshSidecars meshSidecars;
     ReplaySimulationInstance instance;
     bool recordContactChecks = false;
     std::shared_ptr<const std::vector<ReplayStaticCollisionTriangle>>
@@ -1217,7 +1219,8 @@ struct ReplaySimulationSession::Impl {
             const std::vector<ReplayControlTick> &controlTicks,
             std::uint32_t validationSeed,
             ReplaySimulationTimelineResult result) {
-        instance.runtime->PrepareOptimizedCpuStaticTransforms();
+        instance.runtime->PrepareOptimizedCpuStaticTransforms(
+                &meshSidecars);
         instance.runtime->CertifyOptimizedCpuStaticTransformsForAdvance();
         const forevervalidator::simulation::OptimizedCpuBinary32MathPath
                 binary32MathPath = forevervalidator::simulation::
@@ -1586,6 +1589,7 @@ void ReplaySimulationSession::Reset() {
     impl->DropTwinWorld();
     impl->ResetRuntime();
     impl->mapScene.Reset(impl->instance.race);
+    impl->meshSidecars.Clear();
     impl->staticCollisionTriangles.reset();
     impl->checkpointTriggerSurfaces.reset();
     impl->staticRenderScene.reset();
@@ -1820,7 +1824,8 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
                 controlTicks, validationSeed, 0u);
     } else if (impl->backend ==
                forevervalidator::SimulationBackend::OptimizedCpu) {
-        impl->instance.runtime->PrepareOptimizedCpuStaticTransforms();
+        impl->instance.runtime->PrepareOptimizedCpuStaticTransforms(
+                &impl->meshSidecars);
         impl->instance.runtime->
                 CertifyOptimizedCpuStaticTransformsForAdvance();
         const forevervalidator::simulation::OptimizedCpuBinary32MathPath
@@ -1876,7 +1881,7 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
     } else if (impl->backend ==
                forevervalidator::SimulationBackend::SpeculativeTicking) {
         forevervalidator::simulation::PrepareSpeculativeTicking(
-                *impl->instance.runtime);
+                *impl->instance.runtime, &impl->meshSidecars);
         forevervalidator::simulation::CertifySpeculativeTickingForAdvance(
                 *impl->instance.runtime);
         for (const ReplayControlTick &tick : controlTicks) {
@@ -1967,10 +1972,11 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
         if (impl->backend ==
             forevervalidator::SimulationBackend::SpeculativeTicking) {
             forevervalidator::simulation::PrepareSpeculativeTicking(
-                    *impl->instance.runtime);
+                    *impl->instance.runtime, &impl->meshSidecars);
         } else if (impl->backend ==
                    forevervalidator::SimulationBackend::OptimizedCpu) {
-            impl->instance.runtime->PrepareOptimizedCpuStaticTransforms();
+            impl->instance.runtime->PrepareOptimizedCpuStaticTransforms(
+                &impl->meshSidecars);
         }
     }
     return result;
