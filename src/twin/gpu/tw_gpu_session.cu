@@ -654,10 +654,19 @@ struct LaneJobs {
 
 // packs: the world's packs as a __grid_constant__ parameter (M round 6: the detection's DevWorld fields, the car shapes and
 // the world's pointers, are constant-bank operands instead of generic loads through a pointer)
+// kShift: bytes of scratch a thread added for nothing but their size. On AMD the lanes keep about 16 KB a thread there, and
+// some sizes are up to 3 times slower with the very same code, or hold the card until the driver resets the display
+// (ScratchSizeSafe). Any edit of the judge moves the size, and it differs from one AMD target to the next: so there are two
+// entries (RunLanes, all of the code, is one function they share), and LanesKernel takes a safe one or none.
+template <std::size_t kShift>
 __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const TW_GRID_CONSTANT JudgeConfig c, const SearchJob *jobs, std::uint32_t n,
                                   const model::TwinState *starts, const std::uint32_t *controls, SearchResult *results,
                                   KernelStats *stats, LaneRows rows, unsigned *next, std::uint32_t chunk, const std::uint32_t *count,
                                   TailRec tail) {
+#if defined(__HIPCC__)
+    [[maybe_unused]] char shift[kShift != 0u ? kShift : 1u];   // (for the whole kernel: in a block of its own it shares its place)
+    if constexpr (kShift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
+#endif
     LaneJobs J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
     J.substeps = 0u;
     J.ticks = 0u;
@@ -670,6 +679,31 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp + 1u] = GlobalTimer();
     atomicAdd(&stats->substeps, J.substeps);
     atomicAdd(&stats->ticks, J.ticks);
+}
+
+using LanesEntry = decltype(&SearchLanesKernel<0u>);
+// The lanes' entry for the current device (SearchLanesKernel); an error when neither has a safe size.
+bool LanesKernel(LanesEntry *entry, std::string *error) {
+    *entry = &SearchLanesKernel<0u>;
+#if defined(__HIPCC__)
+    const LanesEntry entries[] = {&SearchLanesKernel<0u>, &SearchLanesKernel<kScratchShift>};
+    std::size_t bytes[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        cudaFuncAttributes a{};
+        if (!Check(cudaFuncGetAttributes(&a, entries[k]), "lanes kernel", error)) return false;
+        bytes[k] = a.localSizeBytes > 0 ? static_cast<std::size_t>(a.localSizeBytes) : 0u;
+    }
+    const int safe = SafeScratchEntry(bytes[0], bytes[1]);
+    if (safe < 0) {
+        *error = "lanes kernel: no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
+                 std::to_string(bytes[1]) + " bytes a thread)";
+        return false;
+    }
+    *entry = entries[safe];
+#else
+    (void)error;
+#endif
+    return true;
 }
 
 // A device buffer that keeps its capacity.
@@ -755,6 +789,7 @@ struct SearchEngine::Dev {
     JobSet sets[kMaxSets];
     std::uint32_t temporalWords = 0u;      // SetTemporal
     int used = 2;                          // SetSets
+    LanesEntry lanes = nullptr;            // Init: LanesKernel
     unsigned long long tailLastEnd = 0u;   // FOREVERVALIDATOR_TWIN_GPU_TAIL: the last batch's kernel end (globaltimer)
 };
 
@@ -788,7 +823,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
                         const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
                         std::size_t startCount, std::string *error, const HostWorld *world) {
     auto d = std::make_unique<Dev>();
-    if (!d->car.Upload(car, water, race, error) || !d->collision.Upload(view, shapes, error, world) ||
+    if (!LanesKernel(&d->lanes, error) || !d->car.Upload(car, water, race, error) || !d->collision.Upload(view, shapes, error, world) ||
         !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
     {
@@ -1065,7 +1100,7 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
         if (LaneSchedule() && jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
+                return js.space.Prepare(dev_->lanes, BlockThreads(), jobs, 0u, error) &&
                        js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
             }))
             return false;
@@ -1168,12 +1203,12 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     const std::uint32_t blocks = static_cast<std::uint32_t>((n + threads - 1u) / threads);
     if (after >= 0 && after != set && !Check(cudaStreamWaitEvent(js.stream, d.sets[after].e1, 0), "cudaStreamWaitEvent", error)) return false;
     if (LaneSchedule()) {
-        if (js.space.lanes == 0u && (!js.space.Prepare(SearchLanesKernel, threads, n, 0u, error) ||
+        if (js.space.lanes == 0u && (!js.space.Prepare(dev_->lanes, threads, n, 0u, error) ||
                                      !js.space.PreparePark(n, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error)))
             return false;
         if (!js.space.ResetPool(js.stream, error)) return false;
         cudaEventRecord(js.e0, js.stream);
-        SearchLanesKernel<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
+        d.lanes<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
                 packs /* M: by value (__grid_constant__) */, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
                 static_cast<std::uint32_t>(n), d.Starts(),
                 static_cast<const std::uint32_t *>(js.dControls.b.ptr), static_cast<SearchResult *>(js.dResults.b.ptr),
@@ -1319,7 +1354,7 @@ bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {
     for (int set = 0; set < dev_->used; ++set) {
         JobSet &js = dev_->sets[set];
         if (jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
+                return js.space.Prepare(dev_->lanes, BlockThreads(), jobs, 0u, error) &&
                        js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
             }))
             return false;
@@ -1377,7 +1412,7 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
     }
     cudaEventRecord(js.e0, js.stream);
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w};   // M: by value (__grid_constant__)
-    SearchLanesKernel<<<blocks, js.space.threads, 0, js.stream>>>(
+    d.lanes<<<blocks, js.space.threads, 0, js.stream>>>(
             packs, judged, jobs, static_cast<std::uint32_t>(maxJobs),
             d.Starts(), controls, static_cast<SearchResult *>(js.dResults.b.ptr),
             static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, count, Tail(js));

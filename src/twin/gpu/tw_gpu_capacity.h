@@ -2,6 +2,8 @@
 #ifndef TW_GPU_CAPACITY_H
 #define TW_GPU_CAPACITY_H
 
+#include <cstddef>
+
 namespace tw::gpu {
 
 // `capacity` = `needed` once `allocate` has made every buffer it stands for, 0 when one of them failed: the buffers that
@@ -12,6 +14,22 @@ bool GrowCapacity(T &capacity, T needed, Allocate &&allocate) {
     if (!allocate()) return false;
     capacity = needed;
     return true;
+}
+
+// AMD: whether a kernel's `bytesPerThread` of scratch is a size the lanes may run with. A wave's scratch (32 threads,
+// rounded up to 256 bytes or 1 KB by the runtime) follows the one before: when they are whole multiples of 4 KB apart, every
+// wave's hot stack slots share the same few places of the memory system. Measured on an RX 9070 XT: multiples of 4 KB 7%
+// slower, of 16 KB 3 times slower; of 8 KB the driver reset the display. 0 (not known) is not safe either.
+// (ForeverTAS's packaging/release/verify_hip_targets.py checks the same rule in the compiled code.)
+constexpr bool ScratchSizeSafe(std::size_t bytesPerThread) {
+    constexpr std::size_t kRound = 1024u, kSpacing = 4096u;
+    return bytesPerThread != 0u && (bytesPerThread * 32u + kRound - 1u) / kRound * kRound % kSpacing != 0u;
+}
+// The scratch the second of two entries adds: enough to leave an unsafe range, too little to reach the next one.
+constexpr std::size_t kScratchShift = 32u;
+// The entry to run, of a plain one and a shifted one with these sizes: 0, 1, or -1 (neither is safe).
+constexpr int SafeScratchEntry(std::size_t plain, std::size_t shifted) {
+    return ScratchSizeSafe(plain) ? 0 : ScratchSizeSafe(shifted) ? 1 : -1;
 }
 
 }  // namespace tw::gpu
