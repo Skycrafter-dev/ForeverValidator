@@ -30,6 +30,9 @@ struct TMUnlimiterMapBlock {
     // A block type of a file beside the game, from this author.
     bool custom = false;
     std::string author;
+    // Where its skin is in the map's body, 0 without one, and whose it is.
+    std::size_t skin = 0u;
+    std::string skinAuthor;
     TMUnlimiterBlockChange change;
 };
 

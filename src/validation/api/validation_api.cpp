@@ -3604,6 +3604,10 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;
+        rules.carChanges =
+                definition.Value().raceClips.Active()
+                        ? RaceClipsFingerprint(replay.MapInput().Clips())
+                        : 0u;
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
         rules.missingBlocks = prepared.Value().missingBlocks;
@@ -4216,7 +4220,8 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.vehicleModel == b.vehicleModel && a.playMode == b.playMode &&
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
            a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
-           a.mapWorld == b.mapWorld && a.notSimulated == b.notSimulated &&
+           a.mapWorld == b.mapWorld &&
+           a.carChanges == b.carChanges && a.notSimulated == b.notSimulated &&
            a.missingBlocks == b.missingBlocks;
 }
 

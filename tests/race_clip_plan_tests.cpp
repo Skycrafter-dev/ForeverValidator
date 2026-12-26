@@ -395,7 +395,30 @@ void ParameterSets() {
 
 }  // namespace
 
+// Maps whose clips or triggers do something else never share a number.
+void Fingerprints() {
+    TMUnlimiterClips clips;
+    Check(RaceClipsFingerprint(clips) != 0u, "a number without clips");
+    Add(clips, {1u, 2u, 3u}, {{Effect::SetGravity, 2.0f, {}}});
+    const std::uint64_t first = RaceClipsFingerprint(clips);
+    TMUnlimiterClips same = clips;
+    Check(RaceClipsFingerprint(same) == first, "the same clips");
+    TMUnlimiterClips other = clips;
+    other.clips[0].effects[0].value = 3.0f;
+    Check(RaceClipsFingerprint(other) != first, "another value");
+    other = clips;
+    other.triggers[0].cells[0].x = 4u;
+    Check(RaceClipsFingerprint(other) != first, "another cell");
+    other = clips;
+    other.triggers[0].condition = Condition::SpeedAbove;
+    Check(RaceClipsFingerprint(other) != first, "another condition");
+    other = clips;
+    other.triggerBlocks.push_back({});
+    Check(RaceClipsFingerprint(other) != first, "one more trigger block");
+}
+
 int main() {
+    Fingerprints();
     Cells();
     Starts();
     ClipsThatStartClips();

@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <cstring>
 #include <utility>
 
 #include "engine/game/game_ctn_block.h"
@@ -837,4 +838,83 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
     }
     if (!FollowActions(actions, vehicle, plan)) return {};
     return plan;
+}
+
+std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips) {
+    std::uint64_t hash = 0xcbf29ce484222325u;  // FNV-1a
+    const auto number = [&hash](std::uint64_t value) {
+        for (int byte = 0; byte < 8; ++byte) {
+            hash = (hash ^ ((value >> (8 * byte)) & 0xffu)) * 0x100000001b3u;
+        }
+    };
+    const auto real = [&number](float value) {
+        std::uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        number(bits);
+    };
+    const auto vector = [&real](const GmVec3 &value) {
+        real(value.x);
+        real(value.y);
+        real(value.z);
+    };
+    const auto text = [&number](const std::string &value) {
+        number(value.size());
+        for (const char letter : value) {
+            number(static_cast<unsigned char>(letter));
+        }
+    };
+    number(clips.storedInTriggers ? 1u : 0u);
+    number(clips.triggers.size());
+    for (const MediaClipTrigger &trigger : clips.triggers) {
+        number(trigger.cells.size());
+        for (const GmNat3 &cell : trigger.cells) {
+            number(cell.x);
+            number(cell.y);
+            number(cell.z);
+        }
+        number(static_cast<std::uint64_t>(trigger.condition));
+        real(trigger.value);
+    }
+    number(clips.clips.size());
+    for (const TMUnlimiterClip &clip : clips.clips) {
+        number(clip.clip);
+        number(clip.effects.size());
+        for (const TMUnlimiterClipEffect &effect : clip.effects) {
+            number(static_cast<std::uint64_t>(effect.effect));
+            real(effect.value);
+            text(effect.blocks);
+        }
+    }
+    number(clips.parameterSets.size());
+    for (const TMUnlimiterParameterSet &set : clips.parameterSets) {
+        number(set.changes.size());
+        for (const TMUnlimiterParameterChange &change : set.changes) {
+            number(change.parameter);
+            number(static_cast<std::uint64_t>(change.operation));
+            real(change.value);
+            number(change.natural);
+            text(change.text);
+        }
+    }
+    number(clips.triggerGroups.size());
+    for (const TMUnlimiterTriggerGroup &group : clips.triggerGroups) {
+        number(static_cast<std::uint64_t>(group.condition));
+        real(group.value);
+        number(group.enter);
+        number(group.inside);
+        number(group.leave);
+    }
+    number(clips.triggerBlocks.size());
+    for (const TMUnlimiterTriggerBlock &block : clips.triggerBlocks) {
+        for (const std::uint32_t coordinate : block.coordinate) {
+            number(coordinate);
+        }
+        number(block.direction);
+        vector(block.change.offset);
+        vector(block.change.rotation);
+        vector(block.change.scale);
+        number(block.groups.size());
+        for (const std::uint32_t group : block.groups) number(group);
+    }
+    return hash != 0u ? hash : 1u;
 }

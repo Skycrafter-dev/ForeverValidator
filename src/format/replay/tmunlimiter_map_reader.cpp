@@ -392,9 +392,9 @@ void ReadGameBlock(Cursor &cursor, bool shortCoordinate,
     block.direction = cursor.U8();
     block.flags = cursor.U32();
     if ((block.flags & BlockHasSkin) != 0u) {
-        std::string author;
-        name(&author);
+        name(&block.skinAuthor);
         std::size_t offset = cursor.Offset();
+        block.skin = offset;
         if (!cursor.Good() || !archive.skipNode(&offset)) {
             cursor.Fail();
             return;
@@ -417,6 +417,7 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
         if ((flags & 2u) != 0u) change.offset = cursor.Real3();
         if ((flags & 4u) != 0u) change.rotation = cursor.Real3();
         if ((flags & 8u) != 0u) change.scale = cursor.Real3();
+        change.invisible = (flags & 0x20u) != 0u;
         change.noCollision = (flags & 0x40u) != 0u;
         if ((flags & 0x80u) != 0u) change.spawn = ETMUnlimiterSpawn::WithBlock;
         if ((flags & 0x100u) != 0u) cursor.U32();  // its group
@@ -686,6 +687,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         ReadPlacement20(cursor, flags, change, contents);
         if ((flags & 0x10u) != 0u) change.origin = cursor.Real3();
         if ((flags & 0x20u) != 0u) SkipIndices(cursor);  // its groups
+        change.invisible = (flags & 0x80u) != 0u;
         change.noCollision = (flags & 0x100u) != 0u;
         const std::uint32_t spawn = (flags >> 9u) & 3u;
         if (spawn == 1u) {
@@ -836,6 +838,7 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
                 change.spawn = ETMUnlimiterSpawn::WithBlock;
             }
             change.noTrigger = change.noCheckpoint = (block & 0x1000u) != 0u;
+            change.invisible = (block & 0x100u) != 0u;
             change.noCollision = (block & 0x200u) != 0u;
             change.classicMode = (block & 0x400u) != 0u;
             change.classicTerrain = (block & 0x800u) != 0u;
