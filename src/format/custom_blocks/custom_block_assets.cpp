@@ -14,6 +14,7 @@
 #include "engine/rendering/plug_tree.h"
 #include "engine/scene/plug_solid.h"
 #include "engine/scene/scene_mobil.h"
+#include "engine/scene/tmunlimiter_placement.h"
 
 namespace {
 
@@ -171,20 +172,38 @@ public:
 
 }  // namespace
 
-CustomBlockAssets::CustomBlockAssets(std::vector<CustomBlockModel> models)
-        : models_(std::move(models)), built_(models_.size()) {
+CustomBlockAssets::CustomBlockAssets(
+        std::vector<CustomBlockModel> models,
+        std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded,
+        std::vector<StaticSolidAssetHandle> embeddedSolids)
+        : models_(std::move(models)),
+          embedded_(std::move(embedded)),
+          embeddedSolids_(std::move(embeddedSolids)) {
     BlockInfoAssetRegistry::SetPackNumber(PackNumber);
     StaticSolidAssetSourceRegistry::SetPackNumber(PackNumber);
-    entries_.reserve(models_.size());
-    for (std::size_t i = 0u; i < models_.size(); ++i) {
-        BlockInfoCatalogEntry entry;
-        entry.identifier = models_[i].identifier;
-        entry.collection = TMUnlimiterCustomBlockCollection;
-        entry.author = models_[i].author;
-        entry.asset = BlockInfoAssetRegistry::HandleForStorageIndex(
-                static_cast<u32>(i));
-        entries_.push_back(std::move(entry));
+    for (const CustomBlockModel &model : models_) {
+        AddEntry(model.identifier, model.author, EBlockType::Classic);
     }
+    if (embedded_ != nullptr) {
+        for (const TMUnlimiterEmbeddedBlocks::Type &type : embedded_->types) {
+            AddEntry(type.name, type.author,
+                     type.road ? EBlockType::Road : EBlockType::Classic);
+        }
+    }
+    built_.resize(entries_.size());
+}
+
+void CustomBlockAssets::AddEntry(const std::string &name,
+                                 const std::string &author,
+                                 EBlockType type) {
+    BlockInfoCatalogEntry entry;
+    entry.identifier = name;
+    entry.collection = TMUnlimiterCustomBlockCollection;
+    entry.author = author;
+    entry.blockType = type;
+    entry.asset = BlockInfoAssetRegistry::HandleForStorageIndex(
+            static_cast<u32>(entries_.size()));
+    entries_.push_back(std::move(entry));
 }
 
 CGameCtnBlockInfo *CustomBlockAssets::BlockInfo(BlockInfoAssetHandle asset) {
@@ -197,6 +216,9 @@ CGameCtnBlockInfo *CustomBlockAssets::BlockInfo(BlockInfoAssetHandle asset) {
 
 CMwNodRef<CGameCtnBlockInfo> CustomBlockAssets::Build(
         std::size_t index) const {
+    if (index >= models_.size()) {
+        return BuildEmbedded(embedded_->types[index - models_.size()]);
+    }
     const CustomBlockModel &model = models_[index];
     std::shared_ptr<const StaticSolidAsset> solid = BuildSolidAsset(model);
     if (solid == nullptr) return {};
@@ -241,5 +263,88 @@ CMwNodRef<CGameCtnBlockInfo> CustomBlockAssets::Build(
     info->ResetMobilVariants(CGameCtnBlockInfo::AirMobilFamily, 1u);
     info->AddMobil(CGameCtnBlockInfo::GroundMobilFamily, 0u, mobil.Get());
     info->AddSourceMobil(mobil.Get());
+    return info;
+}
+
+CMwNodRef<CSceneMobil> CustomBlockAssets::EmbeddedMobil(
+        std::uint32_t solid) const {
+    CMwNodRef<CSceneMobil> mobil = MakeMwNod<CSceneMobil>();
+    mobil->SetSolid(nullptr);
+    if (solid < embeddedSolids_.size()) {
+        StaticSolidAssetReference reference =
+                StaticSolidAssetReference::Request(
+                        StaticSolidAssetSourceRegistry::HandleForStorageIndex(
+                                static_cast<u32>(models_.size() + solid)));
+        reference.Resolve(embeddedSolids_[solid]);
+        mobil->SetStaticSolidAsset(std::move(reference));
+    }
+    return mobil;
+}
+
+CMwNodRef<CGameCtnBlockInfo> CustomBlockAssets::BuildEmbedded(
+        const TMUnlimiterEmbeddedBlocks::Type &type) const {
+    CMwNodRef<CGameCtnBlockInfo> info(new CustomBlockInfo());
+    info->SetRaceRole(type.role);
+    for (const bool ground : {true, false}) {
+        const TMUnlimiterEmbeddedBlocks::Placed &placed =
+                ground ? type.ground : type.air;
+        GmIso4 spawn;
+        spawn.rotation = TMUnlimiterTypeSpawnRotation(placed.spawnRotation);
+        spawn.translation = placed.spawnPosition;
+        info->SetSpawnLocationForMobilFamily(ground, spawn);
+
+        GmNat3 size{1u, 1u, 1u};
+        for (const GmNat3 &cell : placed.cells) {
+            size = {std::max(size.x, cell.x + 1u),
+                    std::max(size.y, cell.y + 1u),
+                    std::max(size.z, cell.z + 1u)};
+            auto unit = std::make_unique<CGameCtnBlockUnitInfo>();
+            unit->InitializeUnitFields(cell, 0u, 0u, info.Get());
+            info->AddBlockUnitInfo(ground, std::move(unit));
+        }
+        info->SetMobilFamilySize(ground, size);
+
+        const int family = ground ? CGameCtnBlockInfo::GroundMobilFamily
+                                  : CGameCtnBlockInfo::AirMobilFamily;
+        info->ResetMobilVariants(
+                family, static_cast<unsigned long>(placed.variants.size()));
+        for (std::size_t variant = 0u; variant < placed.variants.size();
+             ++variant) {
+            for (const TMUnlimiterEmbeddedBlocks::Model &model :
+                 placed.variants[variant]) {
+                const CMwNodRef<CSceneMobil> mobil =
+                        EmbeddedMobil(model.solid);
+                CHmsItem::Properties properties;
+                properties.collisionStatic = true;
+                properties.visionStatic = true;
+                properties.collisionGroup =
+                        static_cast<CHmsItem::ECollisionGroup>(
+                                CGameCtnBlockInfo::DefaultMobilCollisionGroup);
+                mobil->SetInitialItemProperties(properties);
+                if (model.trigger != TMUnlimiterEmbeddedBlocks::NoSolid) {
+                    const CMwNodRef<CSceneMobil> trigger =
+                            EmbeddedMobil(model.trigger);
+                    trigger->id.SetLocalName(
+                            type.role == BlockRaceRole::Checkpoint
+                                    ? "TriggerCheckpoint"
+                                    : "TriggerFinishLine");
+                    CHmsItem::Properties passed;
+                    passed.collisionGroup =
+                            static_cast<CHmsItem::ECollisionGroup>(1u);
+                    trigger->SetInitialItemProperties(passed);
+                    CSceneObjectLink *link = nullptr;
+                    mobil->AddObject(trigger.Get(), link);
+                    if (link == nullptr) return {};
+                    GmIso4 inPlace;
+                    inPlace.SetIdentity();
+                    link->SetRelativeLocation(inPlace);
+                    link->SetIsActive(0);
+                }
+                info->AddMobil(family, static_cast<unsigned long>(variant),
+                               mobil.Get());
+                info->AddSourceMobil(mobil.Get());
+            }
+        }
+    }
     return info;
 }

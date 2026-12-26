@@ -1,5 +1,7 @@
 #include "format/static_solid/static_solid_archive_payload_stream.h"
+#include <algorithm>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "format/archive/classic_buffer_crypted.h"
@@ -25,10 +27,12 @@
 #include "format/static_solid/static_solid_archive_scene_traffic_graph_reader.h"
 #include "format/static_solid/static_solid_descriptor_dependency_queue.h"
 #include "format/static_solid/static_solid_external_node_paths.h"
+#include "format/static_solid/static_solid_loose_trees.h"
 #include "format/archive/tmnf_archive_ids.h"
 static constexpr size_t StaticSolidArchiveSharedNameCacheCapacity = 128u;
 // Each nested node is a level of the parser's own recursion.
 static constexpr u32 StaticSolidArchiveMaximumNodeDepth = 128u;
+static constexpr size_t StaticSolidLooseTreeNameLimit = 0x10000u;
 
 namespace {
 
@@ -77,6 +81,15 @@ public:
     int ParseEncryptedReferenceTableHeader(
             u32 maxPayloadByteCount,
             CGameCtnReplayStaticSolidDecodedPayload *decoded);
+    // Loose trees have no header: the files they use are given.
+    int InstallLooseTreeFiles(
+            const std::vector<StaticSolidLooseTrees::File> &files,
+            u32 nodeCountLimit);
+    int ReadLooseTree(std::size_t *offset,
+                      std::vector<std::string> *names,
+                      ArchiveNodeReference *nodeOut);
+    int RequestExternalRefDescriptorDependencies(
+            CGameCtnReplayStaticSolidDescriptorDependencyQueue *dependencyQueue) const;
 private:
     CGameCtnReplayStaticSolidArchiveByteStream byteStream;
     StaticSolidArchiveLoadSession *materialStore = nullptr;
@@ -111,8 +124,6 @@ private:
     int ReadFidRef(ArchiveNodeReference *nodeRefOut) override;
     int ParseRootNodeArchive(u32 maxPayloadByteCount,
                              u32 *rootClassIdOut);
-    int RequestExternalRefDescriptorDependencies(
-            CGameCtnReplayStaticSolidDescriptorDependencyQueue *dependencyQueue) const;
     int SkipOrBreakUnknownChunk(u32 classId, u32 chunkId, int *breakArchiveOut);
     int ParseEmbeddedNodeArchive(u32 classId);
     int ParseEmbeddedNodeArchiveBody(u32 classId);
@@ -645,6 +656,58 @@ int StaticSolidArchiveStream::RequestExternalRefDescriptorDependencies(
             nodeRefs);
 }
 
+int StaticSolidArchiveStream::InstallLooseTreeFiles(
+        const std::vector<StaticSolidLooseTrees::File> &files,
+        u32 nodeCountLimit) {
+    cmwIdState.ResetSharedNameCache(StaticSolidLooseTreeNameLimit);
+    archiveNodeCountLimit = nodeCountLimit;
+    archiveNodeGraph.SetNodeIndexLimit(nodeCountLimit);
+    for (const StaticSolidLooseTrees::File &file : files) {
+        const std::size_t slash = file.path.rfind('\\');
+        const std::size_t nameStart =
+                slash == std::string::npos ? 0u : slash + 1u;
+        SceneDescriptorFolderPath folder;
+        if (nameStart >= sizeof(folder.path) || file.node > nodeCountLimit) {
+            return 0;
+        }
+        file.path.copy(folder.path, nameStart);
+        externalFolders.paths.push_back(folder);
+        // Folders are counted from 1.
+        if (!archiveNodeGraph.EnsureNodeCapacity(file.node) ||
+            !archiveNodeGraph.MarkExternalNode(
+                    ArchiveNodeReference::FromIndex(file.node),
+                    1u,
+                    static_cast<u32>(externalFolders.paths.size()),
+                    file.path.substr(nameStart))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int StaticSolidArchiveStream::ReadLooseTree(
+        std::size_t *offset,
+        std::vector<std::string> *names,
+        ArchiveNodeReference *nodeOut) {
+    if (*offset > byteStream.Produced() ||
+        !byteStream.SetOffset(static_cast<u32>(*offset))) {
+        return 0;
+    }
+    cmwIdState.SetSharedNames(*names);
+    if (!ReadNodeRef(nodeOut) || byteStream.Failed()) {
+        return 0;
+    }
+    *offset = byteStream.Offset();
+    *names = cmwIdState.SharedNames();
+    if (nodeOut->IsInvalid()) {
+        return 1;
+    }
+    const CGameCtnReplayStaticSolidArchiveNodeGraph::Node *node =
+            archiveNodeGraph.FindNode(*nodeOut);
+    return node != nullptr && !node->IsExternal() &&
+           node->ClassId() == TMNF_CLASS_CPlugTree;
+}
+
 int StaticSolidArchiveStream::ParseEncryptedPayloadToEnd(
         u32 maxPayloadByteCount,
         CGameCtnReplayStaticSolidDecodedPayload *decoded,
@@ -853,4 +916,65 @@ int CGameCtnReplayStaticSolidArchivePayloadReader::ParseDecodedIntoStore(
 
     return stream.ParseDecodedPayloadToEnd(payloadAsset.UncompressedByteCount(),
                                            statsOut);
+}
+
+struct StaticSolidLooseTreeReader::State {
+    // What the stream reads belongs to an archive of a session.
+    StaticSolidArchivePayload payload{};
+    StaticSolidArchiveLoadSession ownSession;
+    StaticSolidArchiveStream stream{};
+    bool good = false;
+
+    void Open(const unsigned char *bytes,
+              std::size_t byteCount,
+              const std::vector<StaticSolidLooseTrees::File> &files,
+              StaticSolidArchiveLoadSession &session) {
+        constexpr u32 maximumNode = 0x10000u;
+        payload.payloadUncompressedSize =
+                static_cast<u32>(std::min<std::size_t>(byteCount, UINT32_MAX));
+        good = byteCount <= UINT32_MAX &&
+               stream.OpenDecodedPayload(
+                       &payload,
+                       bytes,
+                       static_cast<u32>(byteCount),
+                       &session,
+                       nullptr,
+                       StaticSolidArchiveId::FromIndex(
+                               session.ArchiveCount())) &&
+               stream.InstallLooseTreeFiles(files, maximumNode);
+    }
+};
+
+StaticSolidLooseTreeReader::StaticSolidLooseTreeReader(
+        const unsigned char *bytes,
+        std::size_t byteCount,
+        const std::vector<StaticSolidLooseTrees::File> &files)
+        : state_(std::make_unique<State>()) {
+    state_->Open(bytes, byteCount, files, state_->ownSession);
+}
+
+StaticSolidLooseTreeReader::StaticSolidLooseTreeReader(
+        const StaticSolidLooseTrees &trees,
+        StaticSolidArchiveLoadSession &session)
+        : state_(std::make_unique<State>()) {
+    state_->Open(trees.bytes.data(), trees.bytes.size(), trees.files, session);
+}
+
+StaticSolidLooseTreeReader::~StaticSolidLooseTreeReader() = default;
+
+std::optional<u32> StaticSolidLooseTreeReader::Read(
+        std::size_t *offset,
+        std::vector<std::string> *names) {
+    ArchiveNodeReference node = ArchiveNodeReference::Invalid();
+    if (!state_->good || !state_->stream.ReadLooseTree(offset, names, &node)) {
+        state_->good = false;
+        return std::nullopt;
+    }
+    return node.IsInvalid() ? StaticSolidLooseTrees::NoNode : node.Index();
+}
+
+int StaticSolidLooseTreeReader::RequestFiles(
+        CGameCtnReplayStaticSolidDescriptorDependencyQueue *queue) const {
+    return state_->good &&
+           state_->stream.RequestExternalRefDescriptorDependencies(queue);
 }

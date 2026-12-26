@@ -122,6 +122,7 @@ public:
     bool Good() const { return good_; }
     void Fail() { good_ = false; }
     std::size_t Offset() const { return offset_; }
+    std::size_t End() const { return end_; }
     bool AtEnd() const { return offset_ == end_; }
     void SetOffset(std::size_t offset) {
         if (offset < offset_ || offset > end_) {
@@ -435,6 +436,16 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
 
 // A block type of a file beside the game: its name and author, in place of the
 // name and environment of the game's own.
+void ReadCustomBlockPlace(Cursor &cursor, TMUnlimiterMapBlock &block) {
+    block.custom = true;
+    block.collection = TMUnlimiterCustomBlockCollection;
+    for (std::uint32_t &coordinate : block.coordinate) {
+        coordinate = cursor.U32();
+    }
+    block.direction = cursor.U8();
+    block.flags = cursor.U32();
+}
+
 void ReadCustomBlock(Cursor &cursor, const TMUnlimiterArchive &archive,
                      TMUnlimiterMapBlock &block) {
     std::size_t offset = cursor.Offset();
@@ -444,13 +455,21 @@ void ReadCustomBlock(Cursor &cursor, const TMUnlimiterArchive &archive,
         return;
     }
     cursor.SetOffset(offset);
-    block.custom = true;
-    block.collection = TMUnlimiterCustomBlockCollection;
-    for (std::uint32_t &coordinate : block.coordinate) {
-        coordinate = cursor.U32();
+    ReadCustomBlockPlace(cursor, block);
+}
+
+// A block of a type that the map brings along itself.
+void ReadEmbeddedBlock(Cursor &cursor, const TMUnlimiterMapData &data,
+                       TMUnlimiterMapBlock &block) {
+    const std::uint32_t type = cursor.U32();
+    if (data.embeddedBlocks == nullptr ||
+        type >= data.embeddedBlocks->types.size()) {
+        cursor.Fail();
+        return;
     }
-    block.direction = cursor.U8();
-    block.flags = cursor.U32();
+    block.name = data.embeddedBlocks->types[type].name;
+    block.author = data.embeddedBlocks->types[type].author;
+    ReadCustomBlockPlace(cursor, block);
 }
 
 void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
@@ -678,6 +697,8 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         } else if (type == 2u) {
             contents |= TMUnlimiterCustomBlocks;
             ReadCustomBlock(cursor, archive, block);
+        } else if (type == 3u) {
+            ReadEmbeddedBlock(cursor, data, block);
         } else {
             cursor.Fail();
             return;
@@ -707,7 +728,147 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
     }
 }
 
-bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
+// The mod's own archive has a version, which the chunk's number gives.
+constexpr std::uint32_t FlagsVersion20 = 1u;
+constexpr std::uint32_t ModelBytesVersion20 = 2u;
+
+struct EmbeddedBlockReader {
+    Cursor &cursor;
+    const TMUnlimiterArchive &archive;
+    std::uint32_t version;
+    StaticSolidLooseTreeReader trees;
+    StaticSolidLooseTrees &solids;
+    // Where `solids.bytes` starts in the map's body.
+    std::size_t begin;
+
+    // The number of the solid's tree.
+    std::uint32_t Solid(bool required) {
+        if (!cursor.Good()) return TMUnlimiterEmbeddedBlocks::NoSolid;
+        std::vector<std::string> names = archive.names();
+        std::size_t offset = cursor.Offset();
+        StaticSolidLooseTrees::Tree tree;
+        tree.offset = offset - begin;
+        tree.nameCount = names.size();
+        const std::optional<std::uint32_t> node = trees.Read(&offset, &names);
+        if (!node.has_value() || !archive.setNames(names) ||
+            (required && *node == StaticSolidLooseTrees::NoNode)) {
+            cursor.Fail();
+            return TMUnlimiterEmbeddedBlocks::NoSolid;
+        }
+        cursor.SetOffset(offset);
+        if (*node == StaticSolidLooseTrees::NoNode) {
+            return TMUnlimiterEmbeddedBlocks::NoSolid;
+        }
+        tree.node = *node;
+        solids.trees.push_back(tree);
+        return static_cast<std::uint32_t>(solids.trees.size() - 1u);
+    }
+
+    std::vector<TMUnlimiterEmbeddedBlocks::Model> Models(BlockRaceRole role) {
+        constexpr std::uint32_t maximum = 64u;
+        const std::uint32_t count = cursor.U8();
+        if (count > maximum) cursor.Fail();
+        std::vector<TMUnlimiterEmbeddedBlocks::Model> models;
+        for (std::uint32_t i = 0u; i < count && cursor.Good(); ++i) {
+            const bool triggers = role == BlockRaceRole::FinishLine ||
+                                  role == BlockRaceRole::Checkpoint ||
+                                  role == BlockRaceRole::StartFinishLine;
+            TMUnlimiterEmbeddedBlocks::Model model;
+            model.solid = Solid(triggers);
+            if (triggers) model.trigger = Solid(true);
+            if (version >= ModelBytesVersion20 &&
+                model.solid != TMUnlimiterEmbeddedBlocks::NoSolid) {
+                cursor.U8();
+            }
+            models.push_back(model);
+        }
+        return models;
+    }
+
+    std::vector<GmNat3> Cells(std::uint32_t count) {
+        std::vector<GmNat3> cells;
+        for (std::uint32_t i = 0u; i < count && cursor.Good(); ++i) {
+            const std::uint32_t x = cursor.U32();
+            const std::uint32_t y = cursor.U32();
+            const std::uint32_t z = cursor.U32();
+            constexpr std::uint32_t farthest = 255u;
+            if (x > farthest || y > farthest || z > farthest) cursor.Fail();
+            cells.push_back({x, y, z});
+        }
+        return cells;
+    }
+
+    TMUnlimiterEmbeddedBlocks::Type Type() {
+        TMUnlimiterEmbeddedBlocks::Type type;
+        std::size_t offset = cursor.Offset();
+        if (!cursor.Good() || !archive.readName(&offset, &type.name) ||
+            !archive.readName(&offset, &type.author)) {
+            cursor.Fail();
+            return type;
+        }
+        cursor.SetOffset(offset);
+        constexpr std::uint32_t classic = 2u;
+        constexpr std::uint32_t road = 3u;
+        std::uint32_t kind = classic;
+        if (version >= FlagsVersion20) {
+            const std::uint32_t flags = cursor.U8();
+            kind = flags & 7u;
+            const std::uint32_t role = (flags >> 3u) & 7u;
+            if (role > static_cast<std::uint32_t>(
+                               BlockRaceRole::StartFinishLine)) {
+                cursor.Fail();
+            }
+            type.role = static_cast<BlockRaceRole>(role);
+            if ((flags & 0x40u) != 0u) {  // its picture
+                const std::size_t width = cursor.U8();
+                cursor.Skip(width * cursor.U8() * 4u);
+            }
+        } else {
+            cursor.Skip(4u);
+            const std::uint32_t role = cursor.U8();
+            kind = cursor.U8();
+            if (role > static_cast<std::uint32_t>(
+                               BlockRaceRole::StartFinishLine)) {
+                cursor.Fail();
+            }
+            type.role = static_cast<BlockRaceRole>(role);
+        }
+        if (kind != classic && kind != road) cursor.Fail();
+        type.road = kind == road;
+        for (int i = 0; i < (type.road ? 6 : 1) && cursor.Good(); ++i) {
+            type.ground.variants.push_back(Models(type.role));
+            type.air.variants.push_back(Models(type.role));
+        }
+        for (TMUnlimiterEmbeddedBlocks::Placed *placed :
+             {&type.ground, &type.air}) {
+            placed->spawnPosition = cursor.Real3();
+            placed->spawnRotation = cursor.Real3();
+        }
+        if (version >= FlagsVersion20) {
+            const std::uint32_t ground = cursor.Count(MaximumEntries, 12u);
+            const std::uint32_t air = cursor.Count(MaximumEntries, 12u);
+            type.ground.cells = Cells(ground);
+            type.air.cells = Cells(air);
+        } else {
+            type.ground.cells = type.air.cells = {{0u, 0u, 0u}};
+        }
+        return type;
+    }
+};
+
+// The files of the game that an archive of the mod uses.
+std::vector<StaticSolidLooseTrees::File> ReadFiles20(Cursor &cursor) {
+    std::vector<StaticSolidLooseTrees::File> files(
+            cursor.Count(MaximumEntries, 8u));
+    for (StaticSolidLooseTrees::File &file : files) {
+        file.node = cursor.U32();
+        file.path = cursor.Text();
+    }
+    return files;
+}
+
+bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
+                   std::uint32_t version, const TMUnlimiterArchive &archive,
                    TMUnlimiterMapData &data) {
     TMUnlimiterMapSettings &settings = data.settings;
     data.replacesBlocks = true;
@@ -746,17 +907,8 @@ bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
          ++index) {
         cursor.SkipText();
     }
-    if (cursor.U32() != 0u && cursor.Good()) {
-        settings.contents |= TMUnlimiterCustomBlocks;
-        settings.blocksMissing = true;
-        return true;
-    }
-    const std::uint32_t materials = cursor.Count(MaximumEntries, 8u);
-    for (std::uint32_t index = 0u; index < materials && cursor.Good();
-         ++index) {
-        cursor.U32();
-        cursor.SkipText();
-    }
+    const std::uint32_t embedded = cursor.Count(MaximumEntries, 16u);
+    std::vector<StaticSolidLooseTrees::File> files = ReadFiles20(cursor);
     const std::uint8_t textures = cursor.U8();
     for (const std::uint8_t texture : {1u, 2u, 4u, 8u}) {
         if ((textures & texture) != 0u) cursor.U32();
@@ -767,6 +919,24 @@ bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
         cursor.SkipText();
         cursor.SkipText();
         cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 6u)} * 6u);
+    }
+    if (embedded != 0u) {
+        settings.contents |= TMUnlimiterCustomBlocks;
+        auto blocks = std::make_shared<TMUnlimiterEmbeddedBlocks>();
+        blocks->solids.files = std::move(files);
+        const std::size_t begin = cursor.Offset();
+        EmbeddedBlockReader reader{
+                cursor, archive, version,
+                {body, cursor.End(), blocks->solids.files},
+                blocks->solids, begin};
+        for (std::uint32_t index = 0u; index < embedded && cursor.Good();
+             ++index) {
+            blocks->types.push_back(reader.Type());
+        }
+        if (!cursor.Good()) return false;
+        blocks->solids.names = archive.names();
+        blocks->solids.bytes.assign(body + begin, body + cursor.Offset());
+        data.embeddedBlocks = std::move(blocks);
     }
     const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
     for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
@@ -937,7 +1107,9 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
         const bool read =
                 data.settings.version == ETMUnlimiterVersion::None ||
                 (data.settings.version == ETMUnlimiterVersion::V20
-                         ? ReadVersion20(cursor, archive, data)
+                         ? ReadVersion20(cursor, body,
+                                         chunkId - TMUnlimiter20FirstChunk,
+                                         archive, data)
                          : ReadOldVersions(cursor, stadium, archive, data));
         if (!read) return false;
     }

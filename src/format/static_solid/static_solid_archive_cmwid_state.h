@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "engine/core/mw_id.h"
@@ -21,6 +22,10 @@ struct CGameCtnReplayStaticSolidArchiveCMwIdState {
             CMwId *idOut);
 
     const char *LastTextOrNull() const;
+    // For an archive that starts in the middle of another one: the names that
+    // one has given a number so far.
+    void SetSharedNames(const std::vector<std::string> &names);
+    std::vector<std::string> SharedNames() const;
 
 private:
     enum class EncodingMode : std::uint8_t {

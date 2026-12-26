@@ -513,6 +513,35 @@ public:
                Read(cursor, &parts[2]);
     }
 
+    std::vector<std::string> Names() const {
+        std::vector<std::string> names;
+        names.reserve(entries_.size());
+        for (const ArchiveIdentifier &entry : entries_) {
+            names.push_back(entry.name);
+        }
+        return names;
+    }
+
+    // Takes in the names behind those the table has.
+    bool Extend(const std::vector<std::string> &all) {
+        if (all.size() > MaximumChallengeIds) {
+            return false;
+        }
+        for (std::size_t index = entries_.size(); index < all.size();
+             ++index) {
+            ArchiveIdentifier identifier;
+            identifier.name = all[index];
+            if (!TmnfFormat::CMwIdArchiveCodec::EncodeNameReference(
+                        TmnfFormat::ArchiveIdentifierKind::LocalName,
+                        static_cast<Nat32>(index + 1u),
+                        identifier.value)) {
+                return false;
+            }
+            entries_.push_back(std::move(identifier));
+        }
+        return true;
+    }
+
 private:
     static bool IsText(Bytes bytes, std::size_t offset, std::size_t length) {
         if (!bytes.Contains(offset, length)) {
@@ -1091,6 +1120,10 @@ void ReadTMUnlimiterChunks(
             *position = cursor.Offset();
             return true;
         };
+        archive.names = [&] { return names.Names(); };
+        archive.setNames = [&](const std::vector<std::string> &all) {
+            return names.Extend(all);
+        };
         const std::size_t payload = offset + 12u;
         TMUnlimiterMapData read;
         bool good = names.ReadDefinitions(bytes, begin, offset) &&
@@ -1244,6 +1277,7 @@ ReplayFileReadError ParseChallengeBody(
         tmunlimiter.settings.contents |= TMUnlimiterChangedBlocks;
     }
     outMap->SetTMUnlimiter(tmunlimiter.settings);
+    outMap->SetEmbeddedBlocks(std::move(tmunlimiter.embeddedBlocks));
     if (clips.Any()) {
         outMap->SetClips(std::move(clips));
     }

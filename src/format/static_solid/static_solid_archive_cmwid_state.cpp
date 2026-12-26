@@ -74,6 +74,27 @@ const char *CGameCtnReplayStaticSolidArchiveCMwIdState::LastTextOrNull()
     return hasLastText_ ? lastText_ : nullptr;
 }
 
+void CGameCtnReplayStaticSolidArchiveCMwIdState::SetSharedNames(
+        const std::vector<std::string> &names) {
+    mode_ = EncodingMode::SharedNames;
+    sharedNameCache_.clear();
+    sharedNameCache_.reserve(names.size());
+    for (const std::string &name : names) {
+        sharedNameCache_.push_back(CMwId::CreateFromLocalName(name.c_str()));
+    }
+}
+
+std::vector<std::string>
+CGameCtnReplayStaticSolidArchiveCMwIdState::SharedNames() const {
+    std::vector<std::string> names;
+    names.reserve(sharedNameCache_.size());
+    for (const CMwId &name : sharedNameCache_) {
+        const char *text = name.GetString();
+        names.emplace_back(text != nullptr ? text : "");
+    }
+    return names;
+}
+
 int CGameCtnReplayStaticSolidArchiveCMwIdState::ReadResolved(
         CGameCtnReplayStaticSolidArchiveByteStream &stream,
         CMwId *idOut,

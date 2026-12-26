@@ -3,6 +3,7 @@
 
 #include "engine/core/engine_types.h"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
 class CGameCtnBlockInfo;
+struct TMUnlimiterEmbeddedBlocks;
 
 class CGameCtnReplayMapIdentifier {
 public:
@@ -115,6 +117,18 @@ public:
     // The race's clips; only kept when TMUnlimiter gives them effects.
     void SetClips(TMUnlimiterClips value);
     const TMUnlimiterClips &Clips() const;
+    // The block types the map brings along; null when there are none.
+    void SetEmbeddedBlocks(
+            std::shared_ptr<const TMUnlimiterEmbeddedBlocks> value) {
+        embeddedBlocks = std::move(value);
+    }
+    const TMUnlimiterEmbeddedBlocks *EmbeddedBlocks() const {
+        return embeddedBlocks.get();
+    }
+    const std::shared_ptr<const TMUnlimiterEmbeddedBlocks> &
+    SharedEmbeddedBlocks() const {
+        return embeddedBlocks;
+    }
     // TMUnlimiter: terrain types placed as ordinary blocks stand lower by their
     // terrain's height. The mark goes from blocks that are no terrain type, and
     // from all of them in a world without the mod.
@@ -153,6 +167,7 @@ private:
     EMapWorld world = EMapWorld::Game;
     TMUnlimiterMapSettings tmunlimiter;
     TMUnlimiterClips clips;
+    std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embeddedBlocks;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(
