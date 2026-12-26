@@ -20,6 +20,8 @@ struct RaceCarSetup {
     float linearSpeedCap = 0.0f;
     ERaceGravity gravityMode = ERaceGravity::Fixed;
     GmVec3 gravity{0.0f, -10.0f, 0.0f};
+    // Of the collision shapes and the places of the wheels.
+    float scale = 1.0f;
 };
 
 // What a change does to a car besides its setup.

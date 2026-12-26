@@ -65,8 +65,41 @@ ReplayVehicleSimulation::CurrentTuning() const noexcept {
 void ReplayVehicleSimulation::InstallCurrentSetup() noexcept {
   tuningContainer_.SetActiveTuning(CurrentTuning());
   car_.SetLinearSpeedCap(CurrentSetup().linearSpeedCap);
+  if (raceClips_->changesScale) {
+    SetWheelScale(CurrentSetup().scale);
+    collisionModel_.SetScale(CurrentSetup().scale);
+  }
 }
 
+// The wheels take their new places at the start of the next step, when the game
+// puts each at its rest point less its damper's travel.
+void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
+  for (u32 index = 0u; index < wheelSizes_.size(); ++index) {
+    CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
+    const WheelSize &size = wheelSizes_[index];
+    wheel.surfaceHandler.SetRestPose(
+        wheel.surfaceHandler.RestRotation(),
+        {size.restPoint.x * scale, size.restPoint.y * scale,
+         size.restPoint.z * scale});
+    if (raceClips_->WaitsForStart()) {
+      // Only version 2.0, which has the triggers.
+      wheel.rollingRadius = size.rollingRadius * scale;
+    }
+  }
+}
+
+void ReplayVehicleSimulation::UpdateBody() noexcept {
+  // Version 2.0 works it out with the wheels of a car of the usual size.
+  const bool usualSize =
+      raceClips_->changesScale && raceClips_->WaitsForStart();
+  if (usualSize) {
+    SetWheelScale(1.0f);
+  }
+  car_.UpdateBodyFromTuning();
+  if (usualSize) {
+    SetWheelScale(CurrentSetup().scale);
+  }
+}
 void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
                                            ReplayVehicleBody &body) {
   if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
@@ -89,7 +122,7 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
     InstallCurrentSetup();
   }
   if (update.body) {
-    car_.UpdateBodyFromTuning();
+    UpdateBody();
   }
 }
 
@@ -220,6 +253,13 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
                                        vehicleDefinition.wheels, car_);
   }
 
+  wheelSizes_.clear();
+  for (u32 index = 0u; index < car_.WheelGetCount(); ++index) {
+    const CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
+    wheelSizes_.push_back(
+        {wheel.surfaceHandler.RestPoint(), wheel.rollingRadius});
+  }
+
   car_.AttachPhysicsItem(body.Item());
   car_.BindVehicleStruct(vehicleStruct_);
   materials_.Install(car_, vehicleDefinition.materials);
@@ -254,7 +294,7 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
   const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
   if (triggers) {
     ResetRaceClips();
-    car_.UpdateBodyFromTuning();
+    UpdateBody();
   }
   const CSceneVehicleCar::SControlInput controls = car_.ControlInput();
   car_.VehicleReset();

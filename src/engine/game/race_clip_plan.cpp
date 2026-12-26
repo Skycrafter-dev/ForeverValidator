@@ -385,9 +385,14 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
     case Effect::HideBlocks:
         return true;
 
+    // Older versions do not have it.
     case Effect::SetCarScale:
-        return value == 1.0f;
+        car.scale = version == ETMUnlimiterVersion::V13
+                            ? std::clamp(value, 0.5f, 2.0f)
+                            : original.scale;
+        return true;
     case Effect::ResetCarScale:
+        car.scale = original.scale;
         return true;
 
     case Effect::StartClip:
@@ -622,6 +627,7 @@ bool FollowActions(const std::vector<RaceAction> &actions,
                     known - plan.setups.begin()));
             if (known == plan.setups.end()) {
                 if (plan.setups.size() == MaximumSetups) return false;
+                plan.changesScale |= car.scale != 1.0f;
                 plan.setups.push_back(std::move(car));
             }
         }
@@ -758,6 +764,16 @@ bool AddEffects(const TMUnlimiterClips &clips, const TMUnlimiterClip &clip,
     return simulated;
 }
 
+RaceClipPlan PlanForAnyCar(const TMUnlimiterClips &clips,
+                           ETMUnlimiterVersion version) {
+    const RaceCarSetup any = AnyRaceCar();
+    VehicleSimulationDefinition vehicle;
+    vehicle.tuning = any.tuning;
+    vehicle.initialParameters.linearSpeedCap = any.linearSpeedCap;
+    return BuildRaceClipPlan(clips, version, EMapWorld::TMUnlimiter,
+                             {1.0f, 1.0f, 1.0f}, vehicle);
+}
+
 }  // namespace
 
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
@@ -777,13 +793,12 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
         }
     }
     // And few enough different cars for a plan, whatever the car's own numbers.
-    const RaceCarSetup any = AnyRaceCar();
-    VehicleSimulationDefinition vehicle;
-    vehicle.tuning = any.tuning;
-    vehicle.initialParameters.linearSpeedCap = any.linearSpeedCap;
-    return BuildRaceClipPlan(clips, version, EMapWorld::TMUnlimiter,
-                             {1.0f, 1.0f, 1.0f}, vehicle)
-            .Active();
+    return PlanForAnyCar(clips, version).Active();
+}
+
+bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
+                          ETMUnlimiterVersion version) {
+    return PlanForAnyCar(clips, version).changesScale;
 }
 
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {

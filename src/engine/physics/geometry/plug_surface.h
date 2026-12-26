@@ -16,6 +16,9 @@ struct CPlugSurfaceGeom : CPlug {
     ~CPlugSurfaceGeom(void) override;
     virtual void CreateDefaultData(void);
     void SetGmSurf(std::unique_ptr<GmSurf> surf);
+    // Of a sphere (its radius is `radii.y`) or an ellipsoid; other shapes keep
+    // their size.
+    void SetRadii(const GmVec3 &radii);
     const GmSurf *Surface(void) const;
     const CMwId &Id(void) const;
     void SetId(const CMwId &id);

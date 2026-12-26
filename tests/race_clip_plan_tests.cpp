@@ -284,6 +284,25 @@ void Followed() {
           "the same change in many clips stays two cars");
 }
 
+void Sizes() {
+    const auto scale = [](float value, ETMUnlimiterVersion version) {
+        TMUnlimiterClips clips;
+        Add(clips, {1u, 1u, 1u}, {{Effect::SetCarScale, value, {}}});
+        const RaceClipPlan plan = Plan(clips, version);
+        RaceClipProgress car;
+        Advance(plan, InCell1, 0.0f, 0u, car);
+        Check(plan.changesScale == (plan.setups[car.setup].scale != 1.0f),
+              "a plan tells whether it changes the car's size");
+        return plan.setups[car.setup].scale;
+    };
+    Check(scale(0.75f, ETMUnlimiterVersion::V13) == 0.75f &&
+                  scale(0.1f, ETMUnlimiterVersion::V13) == 0.5f &&
+                  scale(9.0f, ETMUnlimiterVersion::V13) == 2.0f,
+          "1.3 makes a car half to twice as large");
+    Check(scale(0.75f, ETMUnlimiterVersion::V12) == 1.0f,
+          "older versions do not change its size");
+}
+
 using Operation = ETMUnlimiterParameterOperation;
 
 constexpr std::uint16_t YellowBoost = 5u;
@@ -383,8 +402,11 @@ void ParameterSets() {
 
     triggers.parameterSets[1].changes[0] = {ScaleOfCar, Operation::Set, 0.5f,
                                             0u, {}};
-    Check(!RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
-          "a car of another size is named");
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20) &&
+                  RaceClipsChangeScale(triggers, ETMUnlimiterVersion::V20) &&
+                  !RaceClipsChangeScale(Trigger({}, {}),
+                                        ETMUnlimiterVersion::V20),
+          "a car of another size is followed, and told apart");
     triggers.parameterSets[1].changes[0] = {AddSpeedY, Operation::None, 1.0f,
                                             0u, {}};
     triggers.triggerGroups[0] = {};
@@ -428,6 +450,7 @@ int main() {
     Version1302();
     Multiplied();
     Followed();
+    Sizes();
     Triggers();
     ParameterSets();
     if (failures == 0) std::cout << "race clip plan: ok\n";
