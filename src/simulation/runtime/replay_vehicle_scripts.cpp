@@ -125,7 +125,9 @@ void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body) {
 
 void ReplayVehicleScripts::Frame(ReplayVehicleBody &body,
                                  const RaceScriptPlayer &player) {
-    const CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
+    // The place of the car's scene object, which the triggers go by: it is a
+    // tick behind its body, as in the recordings.
+    const CHmsDyna::CHmsStateDyna &state = body.Dyna().WriteState();
     const GmIso4 car{state.rotation, state.position};
     Run(body, [&](RaceScripts<Race> &run) { return run.Frame(car, player); });
 }

@@ -237,6 +237,14 @@ private:
     struct MotionDrive {
         Snapshot state;
         Frames frames;
+        // Ticks with another number of frames than usual.
+        std::uint32_t exceptions = 0u;
+    };
+
+    // How many frames the game may have drawn in a tick.
+    struct FrameChoice {
+        std::uint32_t frames = 1u;
+        std::uint32_t exceptions = 0u;
     };
 
     // Moving blocks go by the race's clock, and the game puts them in place
@@ -286,6 +294,19 @@ private:
                 framesInTick_ = index == 0u        ? before
                                 : index <= before ? index - 1u
                                                   : index;
+                // The usual single frame first, which then stands for all
+                // others that come to the same.
+                const std::uint32_t usual = std::max(framesInTick_, 1u);
+                frameChoices_ = {{usual, 0u},
+                                 {framesInTick_ == 0u ? 0u : usual + 1u, 0u}};
+                TryFrames(best, better);
+                if (better.found) return;
+                // One that came late is missing in a tick and too many in the
+                // next one.
+                if (framesInTick_ == 0u) continue;
+                frameChoices_ = {{usual, 0u},
+                                 {usual - 1u, 1u},
+                                 {usual + 1u, 1u}};
                 TryFrames(best, better);
                 if (better.found) return;
             }
@@ -379,7 +400,7 @@ private:
         if (start.snapshot == nullptr) return;
         const bool scripts = definition_.raceClips.scripts != nullptr;
         const Frames known = KnownFrames();
-        std::vector<MotionDrive> drives{{start.snapshot, {}}};
+        std::vector<MotionDrive> drives{{start.snapshot, {}, 0u}};
         std::size_t sample = start.sample;
         std::size_t tick = samples_[sample];
         while (!drives.empty() && sample + 1u < samples_.size()) {
@@ -426,53 +447,70 @@ private:
                 join(known.more, tried.more)};
     }
 
-    // Each drive one tick on, with framesInTick_ frames before it and with
-    // one more. Drives that came to the same are one.
+    // Each drive one tick on, with every number of frames before it that
+    // frameChoices_ has. Drives that came to the same are one. When there are
+    // too many, those with the fewest exceptions stay.
     std::vector<MotionDrive> AfterScriptTick(
             const std::vector<MotionDrive> &drives, std::size_t tick) {
         // The frames come before the tick's physics.
         const std::uint32_t timeMs =
                 plan_.ticks[tick].timeMs - plan_.ticks[tick].periodMs;
+        struct Next {
+            const MotionDrive *drive = nullptr;
+            FrameChoice choice;
+            std::uint32_t Exceptions() const {
+                return drive->exceptions + choice.exceptions;
+            }
+        };
+        std::vector<Next> all;
+        all.reserve(drives.size() * frameChoices_.size());
+        for (const FrameChoice &choice : frameChoices_) {
+            for (const MotionDrive &drive : drives) {
+                all.push_back({&drive, choice});
+            }
+        }
+        std::stable_sort(all.begin(), all.end(),
+                         [](const Next &left, const Next &right) {
+                             return left.Exceptions() < right.Exceptions();
+                         });
         std::map<std::string, MotionDrive> after;
-        // The usual single frame first, which then stands for all others that
-        // come to the same.
-        const std::uint32_t first = framesInTick_ == 0u ? 1u : framesInTick_;
-        const std::uint32_t second =
-                framesInTick_ == 0u ? 0u : framesInTick_ + 1u;
-        for (const std::uint32_t frames : {first, second}) {
+        for (const Next &one : all) {
+            if (after.size() == MostScriptDrives) break;
+            const std::uint32_t frames = one.choice.frames;
             Frames now;
             if (frames == 0u) now.without = {timeMs};
             if (frames > 1u) now.more.assign(frames - 1u, timeMs);
             SetFrames(now);
-            for (const MotionDrive &drive : drives) {
-                if (after.size() == MostScriptDrives) break;
-                if (!session_.PrepareRuntimeCloneRestore(*drive.state)) {
-                    continue;
-                }
-                session_.RestoreRuntimeClone(*drive.state);
-                if (session_.AdvanceIncremental(plan_.ticks, tick, 1u)
-                            .result != ReplaySimulationRunResult::Success) {
-                    continue;
-                }
-                Snapshot state = session_.CaptureRuntimeClone();
-                if (state == nullptr) continue;
-                MotionDrive next{state, drive.frames};
-                next.frames.without.insert(next.frames.without.end(),
-                                           now.without.begin(),
-                                           now.without.end());
-                next.frames.more.insert(next.frames.more.end(),
-                                        now.more.begin(), now.more.end());
-                const auto [place, added] =
-                        after.try_emplace(StateKey(*state), next);
-                if (!added &&
-                    next.frames.Size() < place->second.frames.Size()) {
-                    place->second = std::move(next);
-                }
+            if (!session_.PrepareRuntimeCloneRestore(*one.drive->state)) {
+                continue;
+            }
+            session_.RestoreRuntimeClone(*one.drive->state);
+            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
+                ReplaySimulationRunResult::Success) {
+                continue;
+            }
+            Snapshot state = session_.CaptureRuntimeClone();
+            if (state == nullptr) continue;
+            MotionDrive next{state, one.drive->frames, one.Exceptions()};
+            next.frames.without.insert(next.frames.without.end(),
+                                       now.without.begin(),
+                                       now.without.end());
+            next.frames.more.insert(next.frames.more.end(), now.more.begin(),
+                                    now.more.end());
+            const auto [place, added] =
+                    after.try_emplace(StateKey(*state), next);
+            if (!added && next.exceptions == place->second.exceptions &&
+                next.frames.Size() < place->second.frames.Size()) {
+                place->second = std::move(next);
             }
         }
         std::vector<MotionDrive> result;
         result.reserve(after.size());
         for (auto &[key, drive] : after) result.push_back(std::move(drive));
+        std::stable_sort(result.begin(), result.end(),
+                         [](const MotionDrive &left, const MotionDrive &right) {
+                             return left.exceptions < right.exceptions;
+                         });
         return result;
     }
 
@@ -491,7 +529,7 @@ private:
             Snapshot drawn = session_.CaptureRuntimeClone();
             if (drawn == nullptr) continue;
             after.try_emplace(StateKey(*drawn),
-                              MotionDrive{drawn, drive.frames});
+                              MotionDrive{drawn, drive.frames, 0u});
             const std::uint32_t shownMs =
                     drive.state->runtime.world.blockClockMs;
             if (drawn->runtime.world.blockClockMs - shownMs >
@@ -501,7 +539,7 @@ private:
             auto waits = std::make_shared<ReplaySimulationInstanceClone>(
                     *drawn);
             waits->runtime.world.blockClockMs = shownMs;
-            MotionDrive without{waits, drive.frames};
+            MotionDrive without{waits, drive.frames, 0u};
             without.frames.without.push_back(plan_.ticks[tick].timeMs);
             after.try_emplace(StateKey(*waits), std::move(without));
         }
@@ -689,6 +727,7 @@ private:
     std::uint32_t blockClockStepMs_ = TickMs;
     // What TryScriptFrames tries now.
     std::uint32_t framesInTick_ = 0u;
+    std::vector<FrameChoice> frameChoices_;
     bool keyHasVariables_ = false;
     // The ticks that start from a recorded position.
     std::vector<std::size_t> samples_;

@@ -668,17 +668,20 @@ bool FollowActions(const std::vector<RaceAction> &actions,
     return true;
 }
 
-// Half the height of a box around the car's collision shapes, each with its
-// middle at the car's origin: the mod tests this point against the triggers.
+// Half the height of the box around the car's collision shapes where they are
+// on the car: the mod tests a point this far above the car's origin.
 float CarPointHeight(const VehicleCollisionModelDefinition &model) {
-    float low = 0.0f;
-    float high = 0.0f;
+    std::optional<GmBoxAligned> all;
     for (const VehicleCollisionShapeEntry &entry : model.ShapesInArchiveOrder()) {
-        const GmBoxAligned &bounds = entry.shape.localBounds;
-        low = std::min(low, bounds.center.y - bounds.halfExtents.y);
-        high = std::max(high, bounds.center.y + bounds.halfExtents.y);
+        GmBoxAligned box;
+        box.SetMult(entry.shape.localBounds, entry.shape.localPose);
+        if (all.has_value()) {
+            all->AddValidPlugTreeBox(box);
+        } else {
+            all = box;
+        }
     }
-    return (high - low) * 0.5f;
+    return all.has_value() ? all->halfExtents.y : 0.0f;
 }
 
 // The parameter sets that something of the map can run.
