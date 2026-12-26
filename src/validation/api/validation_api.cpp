@@ -170,8 +170,7 @@ ValidationError AllocationError(
 
 bool IsCudaSupportedRoute(const ReplayAssetRoute &route) noexcept {
     return route.mapEnvironment != ReplayMapEnvironment::Unknown &&
-           route.vehicleModel != ReplayVehicleModel::Unknown &&
-           route.mapEnvironment == route.decorationEnvironment;
+           route.vehicleModel != ReplayVehicleModel::Unknown;
 }
 
 ValidationError CudaScopeError(
@@ -404,7 +403,9 @@ RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
 // Whether an engine lets a map's clips change the car.
 constexpr bool FollowsRaceClips(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
+           backend == SimulationBackend::OptimizedCpu ||
+           backend == SimulationBackend::Cuda ||
+           backend == SimulationBackend::Hip;
 }
 
 // What a map has that `backend` does not simulate.

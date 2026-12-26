@@ -133,3 +133,18 @@ std::optional<ReplayDynaParameters> BuildVehicleDynaDefinition(
     };
     return parameters;
 }
+
+ReplayDynaParameters VehicleBodyFromTuning(
+        const ReplayVehicleTuningBodyAirResponse &body,
+        const VehicleWheelSetDefinition &wheels) {
+    GmVec3 restPoints[VehicleWheelSetDefinition::OfficialWheelCount];
+    float rollingRadii[VehicleWheelSetDefinition::OfficialWheelCount];
+    for (std::size_t wheel = 0u; wheel < wheels.wheels.size(); ++wheel) {
+        restPoints[wheel] =
+                wheels.wheels[wheel].restSurfacePose.Translation();
+        rollingRadii[wheel] = wheels.wheels[wheel].rollingRadius;
+    }
+    return VehicleBodyFromTuning(
+            body, restPoints, rollingRadii,
+            static_cast<std::uint32_t>(wheels.wheels.size()));
+}

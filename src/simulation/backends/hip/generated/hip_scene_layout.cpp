@@ -601,10 +601,16 @@ struct Builder {
         if (!solid) {
             return HipSceneBuildResult::PrototypeConstructionFailed;
         }
-        const CPlugTree *tree =
-                solid->CollisionTree();
+        CPlugTree *tree = solid->CollisionTree();
         if (tree == nullptr) {
             return HipSceneBuildResult::Success;
+        }
+        if (model.Purpose() == StaticScenePurpose::CheckpointTrigger &&
+            model.CheckpointIdentity().has_value()) {
+            // The race turns its triggers' collision on
+            // (ReplayStaticCorpusBody::MarkCollisionTreeAsTrigger); the model
+            // of a checkpoint may come with it off.
+            tree->SetCollisionEnabled(true);
         }
         return AddTree(actorIndex, *tree, model.WorldIso(), true);
     }

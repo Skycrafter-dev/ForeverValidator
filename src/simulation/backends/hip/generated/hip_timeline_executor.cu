@@ -15,6 +15,7 @@
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_finish_time_refinement.cuh"
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
+#include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
@@ -203,7 +204,7 @@ __global__ void RefineFinishTimesKernel(
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick, configuration);
         }
         state.vehicle.mobil.absorbContactEnabled = true;
@@ -212,13 +213,14 @@ __global__ void RefineFinishTimesKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(state, configuration)) {
+            if (hip::race_clips::Respawn(state, configuration)) {
                 ++state.incrementalRespawnCount;
             }
         }
         const hip::physics::Status status =
                 hip::finish::StepAndRefine(
-                scene, configuration, state, tick,
+                scene,
+                hip::race_clips::CarConfiguration(configuration, state), state, tick,
                 scratch[candidate], outputs[candidate]);
         if (status != hip::physics::Status::Success) {
             outputs[candidate].failed = true;
@@ -228,6 +230,7 @@ __global__ void RefineFinishTimesKernel(
             outputs[candidate].failed) {
             return;
         }
+        hip::race_clips::FinishStep(configuration, state, tick.timeMs);
         state.firstStep = false;
     }
     outputs[candidate].failed = true;
@@ -279,7 +282,7 @@ __global__ void ExecuteTimelineKernel(
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -292,7 +295,7 @@ __global__ void ExecuteTimelineKernel(
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount;
              ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
@@ -308,9 +311,11 @@ __global__ void ExecuteTimelineKernel(
                         static_cast<
                                 const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, scratch[candidate]);
         if (physicsStatus != hip::physics::Status::Success) {
             result.status =
@@ -339,6 +344,10 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
         ++result.executedTickCount;

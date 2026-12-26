@@ -8,6 +8,7 @@
 #include "engine/core/gm_types.h"
 #include "engine/game/replay_vehicle_simulation_definition.h"
 #include "engine/game/race_car_setup.h"
+#include "engine/game/race_clip_steps.h"
 #include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
 
@@ -15,71 +16,6 @@
 // car, worked out before the race: every state they can bring the car into, and
 // which action leads from which state to which. An engine only follows a few
 // numbers per car (RaceClipProgress) and looks the rest up.
-
-inline constexpr std::uint8_t NoRaceClipBit = 0xffu;
-
-// When a clip may start. Times are the race's, in milliseconds.
-struct RaceClipCondition {
-    EMediaClipCondition condition = EMediaClipCondition::None;
-    float speed = 0.0f;           // km/h, forwards
-    std::uint32_t timeMs = 0u;    // TimeBelow: before it, TimeAbove: from it on
-    std::uint8_t startedBit = NoRaceClipBit;  // of the clip it asks about
-};
-
-struct RaceClip {
-    RaceClipCondition condition{};
-    // The bit another clip's condition asks for, once this one has started.
-    std::uint8_t startedBit = NoRaceClipBit;
-};
-
-// Version 2.0: a box in the map with some of the groups.
-struct RaceTriggerBox {
-    GmIso4 location{};
-    GmVec3 center{0.0f, 0.0f, 0.0f};  // from `location`
-    GmVec3 halfSize{0.0f, 0.0f, 0.0f};
-    // In RaceClipPlan::boxGroups.
-    std::uint32_t firstGroup = 0u;
-    std::uint32_t groupCount = 0u;
-};
-
-// What happens to a car in the boxes of a group. A group whose condition does
-// not hold is as good as left.
-struct RaceTriggerGroup {
-    static constexpr std::uint32_t NoAction = 0xffffffffu;
-
-    RaceClipCondition condition{};
-    std::uint32_t enter = NoAction;
-    std::uint32_t inside = NoAction;
-    std::uint32_t leave = NoAction;
-};
-
-struct RaceClipProgress {
-    static constexpr std::int32_t None = -1;
-
-    std::uint32_t setup = 0u;
-    std::int32_t lastClip = None;
-    // One bit per clip another one asks about, or per group the car is in.
-    std::uint64_t started = 0u;
-    // The entry of RaceClipPlan::startDelays for the next start, and the ticks
-    // that start has waited for already.
-    std::uint16_t crossing = 0u;
-    std::uint16_t waited = 0u;
-
-    bool operator==(const RaceClipProgress &other) const {
-        return setup == other.setup && lastClip == other.lastClip &&
-               started == other.started && crossing == other.crossing &&
-               waited == other.waited;
-    }
-    bool operator!=(const RaceClipProgress &other) const {
-        return !(*this == other);
-    }
-};
-
-// What the caller has to do to a car after RaceClipPlan::Advance.
-struct RaceCarUpdate {
-    bool setup = false;  // install the setup with the new number
-    bool body = false;   // work the car's body out again from its tuning
-};
 
 struct RaceClipPlan {
     std::vector<RaceCarSetup> setups;
@@ -113,6 +49,7 @@ struct RaceClipPlan {
     // Clips start during the countdown too. Triggers wait for the start of the
     // race and act right before its first step.
     bool WaitsForStart() const { return !boxes.empty(); }
+    RaceClipTables Tables() const;
     std::int32_t ClipAt(const GmVec3 &position) const;
 
     // The end of a race tick. Changes the car's speed; the caller does what
@@ -120,20 +57,6 @@ struct RaceClipPlan {
     RaceCarUpdate Advance(const GmIso4 &car, float speedKmh,
                           std::uint32_t raceTimeMs,
                           RaceClipProgress &progress, GmVec3 &speed) const;
-
-private:
-    bool WaitForFrame(RaceClipProgress &progress) const;
-    void EndCrossing(RaceClipProgress &progress) const;
-    void Run(std::uint32_t action, RaceClipProgress &progress,
-             GmVec3 &speed, RaceCarUpdate &update) const;
-    RaceCarUpdate AdvanceClips(const GmVec3 &position, float speedKmh,
-                               std::uint32_t raceTimeMs,
-                               RaceClipProgress &progress,
-                               GmVec3 &speed) const;
-    RaceCarUpdate AdvanceTriggers(const GmIso4 &car, float speedKmh,
-                                  std::uint32_t raceTimeMs,
-                                  RaceClipProgress &progress,
-                                  GmVec3 &speed) const;
 };
 
 // Whether a plan covers everything these clips or triggers do.

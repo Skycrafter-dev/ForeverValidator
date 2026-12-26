@@ -41,6 +41,7 @@
 #include "simulation/backends/hip/generated/hip_finish_time_refinement.cuh"
 #include "simulation/backends/hip/generated/hip_modifier_event_ops.cuh"
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
+#include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_scene_layout.h"
 #include "simulation/backends/hip/generated/hip_search_branch_state.cuh"
@@ -4388,7 +4389,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 state.race.progress.finishCount};
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -4401,7 +4402,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
@@ -4435,9 +4436,11 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         Handling>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch, checkObserver);
         if (tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
@@ -4465,6 +4468,10 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
         std::int64_t stuntPoints = -1;
@@ -4858,7 +4865,7 @@ __global__ void RefineSearchFinishTimesKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -4870,7 +4877,7 @@ __global__ void RefineSearchFinishTimesKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
@@ -4887,9 +4894,11 @@ __global__ void RefineSearchFinishTimesKernel(
                         EightOrderedEllipsoids, true>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, tick, candidateScratch, refinement,
                         1u,
                         incumbentUpperNs);
@@ -4926,6 +4935,10 @@ __global__ void RefineSearchFinishTimesKernel(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }
@@ -5088,7 +5101,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -5100,7 +5113,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
@@ -5114,9 +5127,11 @@ __global__ void CaptureSearchWinnerStateKernel(
                 hip::physics::Step<false, false, true>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch);
         if (physicsStatus != hip::physics::Status::Success) {
             statuses[slot] =
@@ -5132,6 +5147,10 @@ __global__ void CaptureSearchWinnerStateKernel(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }

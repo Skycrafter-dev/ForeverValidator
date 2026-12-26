@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "simulation/backends/cuda/cuda_collision_layout.h"
+#include "simulation/backends/vulkan/vulkan_candidate_state.h"
 
 namespace forevervalidator::simulation {
 namespace {
@@ -146,7 +147,7 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
         std::size_t observationBytes = 0u;
         std::size_t resultBytes = 0u;
         std::size_t scratchBytes = 0u;
-        if (!ByteSize<CudaCandidateState>(states.size(), &stateBytes) ||
+        if (!ByteSize<VulkanCandidateState>(states.size(), &stateBytes) ||
             !ByteSize<VulkanTimelineDescriptor>(
                     descriptors.size(), &descriptorBytes) ||
             !ByteSize<VulkanControlTick>(ticks.size(), &tickBytes) ||
@@ -163,11 +164,12 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
 
         const std::uint32_t cancellation =
                 cancellationRequested ? 1u : 0u;
+        std::vector<VulkanCandidateState> deviceStates = ToVulkan(states);
         vulkan::TimelineKernelRequest request;
         request.scene = VulkanTimelineExecutorAccess::Scene(scene);
         request.configuration =
                 VulkanTimelineExecutorAccess::Configuration(configuration);
-        request.states = states.data();
+        request.states = deviceStates.data();
         request.stateBytes = stateBytes;
         request.descriptors = descriptors.data();
         request.descriptorBytes = descriptorBytes;
@@ -181,9 +183,9 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
         request.scratchBytes = scratchBytes;
         request.candidateCount =
                 static_cast<std::uint32_t>(candidates.size());
-        request.stateStride = sizeof(CudaCandidateState);
+        request.stateStride = sizeof(VulkanCandidateState);
         request.fullState = true;
-        request.outputStates = states.data();
+        request.outputStates = deviceStates.data();
         request.outputResults = deviceResults.data();
         request.outputObservations = observations.data();
 
@@ -193,6 +195,7 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
             result.status = VulkanTimelineStatus::DeviceFailure;
             return result;
         }
+        FromVulkan(deviceStates, states);
         result.metrics.candidateCount = candidates.size();
         result.metrics.tickCount = totalTicks;
         result.metrics.observationCapacity = totalObservations;
@@ -251,7 +254,7 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
             }
             std::size_t refinementStateBytes = 0u;
             std::size_t refinementOutputBytes = 0u;
-            if (!ByteSize<CudaCandidateState>(
+            if (!ByteSize<VulkanCandidateState>(
                         refinementStates.size(),
                         &refinementStateBytes) ||
                 !ByteSize<VulkanFinishRefinementWork>(
@@ -263,13 +266,14 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
                 return result;
             }
 
-            request.states = refinementStates.data();
+            deviceStates = ToVulkan(refinementStates);
+            request.states = deviceStates.data();
             request.stateBytes = refinementStateBytes;
             request.descriptors = refinementDescriptors.data();
             request.initialResults = refinementResults.data();
             request.observationBytes = refinementOutputBytes;
             request.finishRefinement = true;
-            request.outputStates = refinementStates.data();
+            request.outputStates = deviceStates.data();
             request.outputResults = refinementResults.data();
             request.outputObservations = refinementOutputs.data();
             vulkan::TimelineKernelMetrics refinementMetrics;
@@ -279,6 +283,7 @@ static VulkanTimelineBatchResult ExecuteVulkanTimelineSingleDispatch(
                 result.status = VulkanTimelineStatus::DeviceFailure;
                 return result;
             }
+            FromVulkan(deviceStates, refinementStates);
             result.metrics.hostToDeviceBytes +=
                     refinementMetrics.uploadBytes;
             result.metrics.deviceToHostBytes +=

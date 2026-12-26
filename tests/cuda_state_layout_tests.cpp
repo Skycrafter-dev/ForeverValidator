@@ -34,6 +34,12 @@ ReplaySimulationInstanceClone BuildState() {
     state.runtime.vehicle.car.engine.gearIndex = 4;
     state.runtime.vehicle.car.turbo.startTick = 1000u;
     state.runtime.vehicle.car.controls.currentSteering = 0.25f;
+    state.runtime.vehicle.raceClips.setup = 3u;
+    state.runtime.vehicle.raceClips.lastClip = 5;
+    state.runtime.vehicle.raceClips.started = 0x8000000000000005ull;
+    state.runtime.vehicle.raceClips.crossing = 7u;
+    state.runtime.vehicle.raceClips.waited = 2u;
+    state.runtime.vehicle.raceStartTimeMs = 2600u;
     state.race.checkpointSlotsPassed = {1u, 0u, 1u, 0u};
     state.race.progress.requiredCheckpointCount = 3u;
     state.race.progress.currentLapCheckpointCount = 2u;
@@ -81,6 +87,9 @@ int main() {
     if (decode != CudaStateConversionResult::Success ||
         ReplaySimulationInstanceSemanticHash(original) !=
                 ReplaySimulationInstanceSemanticHash(decoded) ||
+        decoded.runtime.vehicle.raceClips !=
+                original.runtime.vehicle.raceClips ||
+        decoded.runtime.vehicle.raceStartTimeMs != 2600u ||
         decoded.incrementalRespawnCount != 3u ||
         decoded.runtime.finishTime != original.runtime.finishTime) {
         std::cerr << "state round trip changed future-affecting data\n";

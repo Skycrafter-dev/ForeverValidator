@@ -15,6 +15,7 @@
 #include "simulation/backends/cuda/cuda_collision_layout.h"
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
+#include "simulation/backends/vulkan/vulkan_candidate_state.h"
 #include "simulation/backends/vulkan/vulkan_compute_runtime.h"
 #include "simulation/backends/vulkan/vulkan_timeline_executor.h"
 
@@ -183,7 +184,7 @@ struct VulkanSearchTimelineResult {
 
 static_assert(sizeof(VulkanSearchTimelineDescriptor) == 32u);
 static_assert(sizeof(VulkanSearchTimelineResult) == 24u);
-static_assert(sizeof(CudaCandidateState) % sizeof(std::uint32_t) == 0u);
+static_assert(sizeof(VulkanCandidateState) % sizeof(std::uint32_t) == 0u);
 
 bool CanonicalInputs(const std::vector<CudaSearchInputEvent> &inputs) {
     std::int32_t previousTime = std::numeric_limits<std::int32_t>::min();
@@ -436,8 +437,10 @@ struct VulkanSearchExecutor::Impl {
                     configuration.evaluator.kind !=
                     CudaSearchEvaluatorKind::FinishTime;
             const std::size_t stateStride = simulateStunts
-                    ? sizeof(CudaCandidateState)
-                    : sizeof(CudaCandidatePhysicsState);
+                    ? sizeof(VulkanCandidateState)
+                    : VulkanPhysicsStateBytes;
+            const VulkanCandidateState branchState =
+                    ToVulkan(configuration.branchState);
             const std::uint64_t observationPlaceholder = 0u;
             std::vector<DeviceSample> samples(
                     static_cast<std::size_t>(candidateCount) + 1u);
@@ -576,8 +579,7 @@ struct VulkanSearchExecutor::Impl {
             request.parameters = &parameters;
             request.parameterBytes = sizeof(parameters);
             request.regions = {
-                    {&configuration.branchState, nullptr,
-                     sizeof(configuration.branchState)},
+                    {&branchState, nullptr, sizeof(branchState)},
                     {configuration.baselineTicks.data(), nullptr,
                      ByteSize(configuration.baselineTicks)},
                     {&configuration.evaluator, nullptr,

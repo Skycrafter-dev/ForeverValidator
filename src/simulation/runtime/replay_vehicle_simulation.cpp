@@ -1,10 +1,12 @@
 #include "simulation/runtime/replay_vehicle_simulation.h"
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "engine/physics/geometry/plug_surface_material_library.h"
 #include "simulation/runtime/replay_vehicle_assembly.h"
 #include "simulation/runtime/replay_validation_spawn.h"
+#include "engine/game/replay_vehicle_dyna_definition.h"
 #include "engine/game/trackmania_race.h"
 #include "engine/scene/scene_vehicle_math.h"
 ReplayVehicleSimulation::ReplayVehicleSimulation(CTrackManiaRace &race)
@@ -123,62 +125,20 @@ void ReplayVehicleSimulation::ApplyWheelMaterialFromTuning() {
 
 std::optional<ReplayDynaParameters>
 ReplayVehicleSimulation::BuildDynaParameters() const {
-  const CSceneVehicleCarTuning &tuning = CurrentTuning();
   const u32 wheelCount = car_.WheelGetCount();
   if (wheelCount == 0u) {
     return std::nullopt;
   }
-
-  GmVec3 minimum = car_.WheelAt(0u).surfaceHandler.RestPoint();
-  GmVec3 maximum = minimum;
-  float bottomYSum = minimum.y - car_.WheelAt(0u).rollingRadius;
-  for (u32 index = 1u; index < wheelCount; ++index) {
+  std::vector<GmVec3> restPoints;
+  std::vector<float> rollingRadii;
+  for (u32 index = 0u; index < wheelCount; ++index) {
     const CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
-    const GmVec3 point = wheel.surfaceHandler.RestPoint();
-    if (point.x < minimum.x)
-      minimum.x = point.x;
-    if (point.y < minimum.y)
-      minimum.y = point.y;
-    if (point.z < minimum.z)
-      minimum.z = point.z;
-    if (maximum.x < point.x)
-      maximum.x = point.x;
-    if (maximum.y < point.y)
-      maximum.y = point.y;
-    if (maximum.z < point.z)
-      maximum.z = point.z;
-    bottomYSum = bottomYSum + (point.y - wheel.rollingRadius);
+    restPoints.push_back(wheel.surfaceHandler.RestPoint());
+    rollingRadii.push_back(wheel.rollingRadius);
   }
-
-  GmBoxAligned wheelBounds;
-  wheelBounds.SetMinMax(minimum, maximum);
-
-  ReplayDynaParameters parameters;
-  parameters.mass = tuning.bodyAirResponse.solidPhysicalMass;
-  parameters.linearDampingScale = 0.0f;
-  parameters.angularDampingScale = 0.0f;
-  parameters.maxStepDistance =
-      tuning.bodyAirResponse.solidPhysicalResponseCoefB;
-  parameters.forceScale = tuning.bodyAirResponse.groundedSolidFeedback1;
-  parameters.localCenterOfMass = wheelBounds.center;
-  parameters.localCenterOfMass.y =
-      (1.0f / static_cast<float>(wheelCount)) * bottomYSum +
-      tuning.bodyAirResponse.solidCenterYOffset;
-  parameters.localCenterOfMass.z =
-      wheelBounds.center.z +
-      tuning.bodyAirResponse.solidCenterZHalfExtentScale *
-          wheelBounds.halfExtents.z;
-
-  const float width = tuning.bodyAirResponse.solidInertiaBoxSize.x * 2.0f;
-  const float height = tuning.bodyAirResponse.solidInertiaBoxSize.y * 2.0f;
-  const float length = 2.0f * tuning.bodyAirResponse.solidInertiaBoxSize.z;
-  const float inertiaScale =
-      (1.0f / tuning.bodyAirResponse.solidInertiaMass) * 12.0f;
-  parameters.inverseBodyInertia.SetDiagonal(
-      inertiaScale / (height * height + length * length),
-      inertiaScale / (length * length + width * width),
-      inertiaScale / (width * width + height * height));
-  return parameters;
+  return VehicleBodyFromTuning(CurrentTuning().bodyAirResponse,
+                               restPoints.data(), rollingRadii.data(),
+                               wheelCount);
 }
 
 void ReplayVehicleSimulation::ApplyTransitionActions(

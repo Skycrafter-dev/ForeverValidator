@@ -13,6 +13,7 @@
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 #include "simulation/backends/cuda/cuda_finish_time_refinement.cuh"
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
+#include "simulation/backends/cuda/cuda_race_clips.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
@@ -201,7 +202,7 @@ __global__ void RefineFinishTimesKernel(
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
         if (!state.firstStep) {
-            cuda::transition::PrepareStep(
+            cuda::race_clips::PrepareStep(
                     state, tick, configuration);
         }
         state.vehicle.mobil.absorbContactEnabled = true;
@@ -210,13 +211,14 @@ __global__ void RefineFinishTimesKernel(
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (cuda::transition::Respawn(state, configuration)) {
+            if (cuda::race_clips::Respawn(state, configuration)) {
                 ++state.incrementalRespawnCount;
             }
         }
         const cuda::physics::Status status =
                 cuda::finish::StepAndRefine(
-                scene, configuration, state, tick,
+                scene,
+                cuda::race_clips::CarConfiguration(configuration, state), state, tick,
                 scratch[candidate], outputs[candidate]);
         if (status != cuda::physics::Status::Success) {
             outputs[candidate].failed = true;
@@ -226,6 +228,7 @@ __global__ void RefineFinishTimesKernel(
             outputs[candidate].failed) {
             return;
         }
+        cuda::race_clips::FinishStep(configuration, state, tick.timeMs);
         state.firstStep = false;
     }
     outputs[candidate].failed = true;
@@ -277,7 +280,7 @@ __global__ void ExecuteTimelineKernel(
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
         if (!state.firstStep) {
-            cuda::transition::PrepareStep(
+            cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
@@ -290,7 +293,7 @@ __global__ void ExecuteTimelineKernel(
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount;
              ++respawn) {
-            if (cuda::transition::Respawn(
+            if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
@@ -306,9 +309,11 @@ __global__ void ExecuteTimelineKernel(
                         static_cast<
                                 const CudaPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                CudaPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        cuda::race_clips::CarConfiguration(
+                                static_cast<const
+                                        CudaPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, scratch[candidate]);
         if (physicsStatus != cuda::physics::Status::Success) {
             result.status =
@@ -337,6 +342,10 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
+        cuda::race_clips::FinishStep(
+                static_cast<const CudaPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
         ++result.executedTickCount;

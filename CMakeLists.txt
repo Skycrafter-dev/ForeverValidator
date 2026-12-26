@@ -623,6 +623,17 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
     set_tests_properties(forevervalidator-recorded-replay PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-search-race-clips-tests
+        tests/search_race_clips_tests.cpp)
+    target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
+    add_test(NAME forevervalidator-search-race-clips
+             COMMAND forevervalidator-search-race-clips-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
+    set_tests_properties(forevervalidator-search-race-clips PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)
     target_link_libraries(forevervalidator-concurrent-load-tests PRIVATE

@@ -195,6 +195,13 @@ struct HipWaterGrid {
     float secondaryCullHeight = 0.0f;
 };
 
+// The car after some of a map's race clips (RaceClipPlan::setups).
+struct HipCarSetup {
+    ReplayDynaParameters dynaParameters{};
+    HipVehicleTuning tuning{};
+    float linearSpeedCap = 0.0f;
+};
+
 struct HipHostStaticConfiguration {
     static constexpr std::uint32_t SchemaVersion = 2u;
 
@@ -219,6 +226,11 @@ struct HipHostStaticConfiguration {
     std::vector<std::uint8_t> waterOccupancy;
     std::vector<std::uint8_t> waterPlaneIndices;
     std::vector<GmVec4> waterPlanes;
+    // The race clips of the map, without their setups, and every setup, the
+    // original car first. Empty when nothing changes the car. `forceFields`
+    // then holds the fields of each setup, one after the other.
+    RaceClipPlan raceClips;
+    std::vector<HipCarSetup> carSetups;
 
     void Clear() noexcept;
     bool Valid(const HipStaticConfigurationBuildLimits &limits = {})
@@ -236,6 +248,25 @@ struct HipStaticConfigurationSection {
     std::uint32_t stride = 0u;
 };
 
+struct HipPackedRaceClips {
+    std::uint32_t setupCount = 0u;  // 0: nothing changes the car
+    std::uint32_t waitsForStart = 0u;
+    HipStaticConfigurationSection sideEffects{};
+    HipStaticConfigurationSection nextSetup{};
+    HipStaticConfigurationSection clips{};
+    HipStaticConfigurationSection clipAtCell{};
+    HipStaticConfigurationSection boxes{};
+    HipStaticConfigurationSection boxGroups{};
+    HipStaticConfigurationSection groups{};
+    HipStaticConfigurationSection startDelays{};
+    GmVec3 cellSize{};
+    GmInt3 firstCell{};
+    GmInt3 cellCount{};
+    float carPointHeight = 0.0f;
+};
+
+// With race clips, one header for each setup of the car follow each other, and
+// a car uses the one of its setup.
 struct HipPackedStaticConfigurationHeader {
     static constexpr std::uint32_t SchemaVersion = 2u;
     static constexpr std::uint64_t Magic = 0x4656435544414346ull;
@@ -262,6 +293,9 @@ struct HipPackedStaticConfigurationHeader {
     HipStaticConfigurationSection waterOccupancy{};
     HipStaticConfigurationSection waterPlaneIndices{};
     HipStaticConfigurationSection waterPlanes{};
+    // The Vulkan programs know the fields up to here.
+    HipPackedRaceClips raceClips{};
+    float linearSpeedCap = 0.0f;  // only with race clips
 };
 
 bool PackHipStaticConfiguration(

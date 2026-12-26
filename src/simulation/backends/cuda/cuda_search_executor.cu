@@ -38,6 +38,7 @@
 #include "simulation/backends/cuda/cuda_finish_time_refinement.cuh"
 #include "simulation/backends/cuda/cuda_modifier_event_ops.cuh"
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
+#include "simulation/backends/cuda/cuda_race_clips.cuh"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
@@ -4385,7 +4386,7 @@ __global__ __launch_bounds__(
                 state.race.progress.finishCount};
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            cuda::transition::PrepareStep(
+            cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
@@ -4398,7 +4399,7 @@ __global__ __launch_bounds__(
                 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (cuda::transition::Respawn(
+            if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
@@ -4432,9 +4433,11 @@ __global__ __launch_bounds__(
                         Handling>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                CudaPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        cuda::race_clips::CarConfiguration(
+                                static_cast<const
+                                        CudaPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch, checkObserver);
         if (tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
@@ -4462,6 +4465,10 @@ __global__ __launch_bounds__(
                 return;
             }
         }
+        cuda::race_clips::FinishStep(
+                static_cast<const CudaPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
         std::int64_t stuntPoints = -1;
@@ -4855,7 +4862,7 @@ __global__ void RefineSearchFinishTimesKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            cuda::transition::PrepareStep(
+            cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
@@ -4867,7 +4874,7 @@ __global__ void RefineSearchFinishTimesKernel(
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (cuda::transition::Respawn(
+            if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
@@ -4884,9 +4891,11 @@ __global__ void RefineSearchFinishTimesKernel(
                         EightOrderedEllipsoids, true>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                CudaPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        cuda::race_clips::CarConfiguration(
+                                static_cast<const
+                                        CudaPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, tick, candidateScratch, refinement,
                         1u,
                         incumbentUpperNs);
@@ -4923,6 +4932,10 @@ __global__ void RefineSearchFinishTimesKernel(
                 return;
             }
         }
+        cuda::race_clips::FinishStep(
+                static_cast<const CudaPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }
@@ -5085,7 +5098,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            cuda::transition::PrepareStep(
+            cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
@@ -5097,7 +5110,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (cuda::transition::Respawn(
+            if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
@@ -5111,9 +5124,11 @@ __global__ void CaptureSearchWinnerStateKernel(
                 cuda::physics::Step<false, false, true>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                CudaPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        cuda::race_clips::CarConfiguration(
+                                static_cast<const
+                                        CudaPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch);
         if (physicsStatus != cuda::physics::Status::Success) {
             statuses[slot] =
@@ -5129,6 +5144,10 @@ __global__ void CaptureSearchWinnerStateKernel(
                 return;
             }
         }
+        cuda::race_clips::FinishStep(
+                static_cast<const CudaPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }

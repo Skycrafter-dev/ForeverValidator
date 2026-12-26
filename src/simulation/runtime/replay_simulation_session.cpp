@@ -199,12 +199,15 @@ void AppendSurface(std::vector<ReplayStaticCollisionTriangle> &triangles,
     }
 }
 
+// trigger: the tree of a race trigger, whose collision the race turns on
+// (ReplayStaticCorpusBody::MarkCollisionTreeAsTrigger).
 void AppendTree(std::vector<ReplayStaticCollisionTriangle> &triangles,
                 const CPlugTree &tree,
-                const GmIso4 &parentIso) {
+                const GmIso4 &parentIso,
+                bool trigger = false) {
     GmIso4 iso;
     tree.ComposeCollisionIso(parentIso, iso);
-    if (tree.AllowsSurfaceCollision()) {
+    if (trigger || tree.AllowsSurfaceCollision()) {
         const CPlugSurface *surface = tree.Surface();
         if (surface != nullptr && surface->Geometry() != nullptr) {
             const std::size_t first = triangles.size();
@@ -290,7 +293,7 @@ bool BuildCheckpointTriggerSurfaces(
             CPlugTree *tree =
                     solid != nullptr ? solid->CollisionTree() : nullptr;
             if (tree != nullptr) {
-                AppendTree(trigger.triangles, *tree, model.WorldIso());
+                AppendTree(trigger.triangles, *tree, model.WorldIso(), true);
             }
             triggers.push_back(std::move(trigger));
         }

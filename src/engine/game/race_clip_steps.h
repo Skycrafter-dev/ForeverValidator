@@ -1,0 +1,305 @@
+#ifndef TMNF_RACE_CLIP_STEPS_H
+#define TMNF_RACE_CLIP_STEPS_H
+
+#include <cmath>
+#include <cstdint>
+
+#include "engine/core/gm_types.h"
+#include "engine/game/race_car_setup.h"
+#include "engine/game/tmunlimiter_clips.h"
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define FV_RACE_CLIP_HD __host__ __device__
+#else
+#define FV_RACE_CLIP_HD
+#endif
+
+// One tick of the clips and triggers of a RaceClipPlan, for every engine: the
+// same code runs on the processor and on graphics cards.
+
+inline constexpr std::uint8_t NoRaceClipBit = 0xffu;
+
+// When a clip may start. Times are the race's, in milliseconds.
+struct RaceClipCondition {
+    EMediaClipCondition condition = EMediaClipCondition::None;
+    float speed = 0.0f;           // km/h, forwards
+    std::uint32_t timeMs = 0u;    // TimeBelow: before it, TimeAbove: from it on
+    std::uint8_t startedBit = NoRaceClipBit;  // of the clip it asks about
+};
+
+struct RaceClip {
+    RaceClipCondition condition{};
+    // The bit another clip's condition asks for, once this one has started.
+    std::uint8_t startedBit = NoRaceClipBit;
+};
+
+// Version 2.0: a box in the map with some of the groups.
+struct RaceTriggerBox {
+    GmIso4 location{};
+    GmVec3 center{0.0f, 0.0f, 0.0f};  // from `location`
+    GmVec3 halfSize{0.0f, 0.0f, 0.0f};
+    // In RaceClipPlan::boxGroups.
+    std::uint32_t firstGroup = 0u;
+    std::uint32_t groupCount = 0u;
+};
+
+// What happens to a car in the boxes of a group. A group whose condition does
+// not hold is as good as left.
+struct RaceTriggerGroup {
+    static constexpr std::uint32_t NoAction = 0xffffffffu;
+
+    RaceClipCondition condition{};
+    std::uint32_t enter = NoAction;
+    std::uint32_t inside = NoAction;
+    std::uint32_t leave = NoAction;
+};
+
+struct RaceClipProgress {
+    static constexpr std::int32_t None = -1;
+
+    std::uint32_t setup = 0u;
+    std::int32_t lastClip = None;
+    // One bit per clip another one asks about, or per group the car is in.
+    std::uint64_t started = 0u;
+    // The entry of RaceClipPlan::startDelays for the next start, and the ticks
+    // that start has waited for already.
+    std::uint16_t crossing = 0u;
+    std::uint16_t waited = 0u;
+
+    FV_RACE_CLIP_HD bool operator==(const RaceClipProgress &other) const {
+        return setup == other.setup && lastClip == other.lastClip &&
+               started == other.started && crossing == other.crossing &&
+               waited == other.waited;
+    }
+    FV_RACE_CLIP_HD bool operator!=(const RaceClipProgress &other) const {
+        return !(*this == other);
+    }
+};
+
+// What the caller has to do to a car after AdvanceRaceClips.
+struct RaceCarUpdate {
+    bool setup = false;  // install the setup with the new number
+    bool body = false;   // work the car's body out again from its tuning
+};
+
+// A RaceClipPlan where the engine keeps it.
+struct RaceClipTables {
+    const RaceCarSideEffects *sideEffects = nullptr;
+    const std::uint32_t *nextSetup = nullptr;
+    const RaceClip *clips = nullptr;
+    const std::int32_t *clipAtCell = nullptr;
+    const RaceTriggerBox *boxes = nullptr;
+    const std::uint32_t *boxGroups = nullptr;
+    const RaceTriggerGroup *groups = nullptr;
+    const std::uint8_t *startDelays = nullptr;
+    std::uint32_t sideEffectCount = 0u;
+    std::uint32_t boxCount = 0u;
+    std::uint32_t startDelayCount = 0u;
+    GmVec3 cellSize{0.0f, 0.0f, 0.0f};
+    GmInt3 firstCell{0, 0, 0};
+    GmInt3 cellCount{0, 0, 0};
+    float carPointHeight = 0.0f;
+};
+
+namespace race_clips {
+
+FV_RACE_CLIP_HD inline float Dot(const GmVec3 &a, const GmVec3 &b) {
+    const float xy = a.x * b.x + a.y * b.y;
+    return xy + a.z * b.z;
+}
+
+FV_RACE_CLIP_HD inline std::int32_t CellOf(float position, float size) {
+    const float cell = position / size;
+    // Far outside every map, and not a number.
+    if (!(std::fabs(cell) < 1.0e6f)) return -1;
+    return static_cast<std::int32_t>(cell);
+}
+
+FV_RACE_CLIP_HD inline bool ConditionHolds(const RaceClipCondition &condition,
+                                           float speedKmh,
+                                           std::uint32_t raceTimeMs,
+                                           std::uint64_t started) {
+    const bool wasStarted =
+            condition.startedBit != NoRaceClipBit &&
+            ((started >> condition.startedBit) & 1u) != 0u;
+    switch (condition.condition) {
+    case EMediaClipCondition::None: return true;
+    case EMediaClipCondition::TimeBelow: return raceTimeMs < condition.timeMs;
+    case EMediaClipCondition::TimeAbove: return raceTimeMs >= condition.timeMs;
+    case EMediaClipCondition::AlreadyStarted: return wasStarted;
+    case EMediaClipCondition::SpeedBelow: return speedKmh < condition.speed;
+    case EMediaClipCondition::SpeedAbove: return speedKmh > condition.speed;
+    case EMediaClipCondition::NotYetStarted: return !wasStarted;
+    }
+    return false;
+}
+
+// The clip of the cell a point is in.
+FV_RACE_CLIP_HD inline std::int32_t ClipAt(const RaceClipTables &tables,
+                                           const GmVec3 &position) {
+    const std::int32_t x =
+            CellOf(position.x, tables.cellSize.x) - tables.firstCell.x;
+    const std::int32_t y =
+            CellOf(position.y, tables.cellSize.y) - tables.firstCell.y;
+    const std::int32_t z =
+            CellOf(position.z, tables.cellSize.z) - tables.firstCell.z;
+    if (x < 0 || y < 0 || z < 0 || x >= tables.cellCount.x ||
+        y >= tables.cellCount.y || z >= tables.cellCount.z) {
+        return RaceClipProgress::None;
+    }
+    return tables.clipAtCell[(y * tables.cellCount.z + z) *
+                                     tables.cellCount.x +
+                             x];
+}
+
+FV_RACE_CLIP_HD inline void EndCrossing(const RaceClipTables &tables,
+                                        RaceClipProgress &progress) {
+    progress.waited = 0u;
+    if (progress.crossing < tables.startDelayCount) ++progress.crossing;
+}
+
+// Whether what is due for the car has to wait for the next frame.
+FV_RACE_CLIP_HD inline bool WaitForFrame(const RaceClipTables &tables,
+                                         RaceClipProgress &progress) {
+    if (progress.crossing < tables.startDelayCount &&
+        progress.waited < tables.startDelays[progress.crossing]) {
+        ++progress.waited;
+        return true;
+    }
+    EndCrossing(tables, progress);
+    return false;
+}
+
+FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
+                                std::uint32_t action,
+                                RaceClipProgress &progress, GmVec3 &speed,
+                                RaceCarUpdate &update) {
+    const RaceCarSideEffects &effects = tables.sideEffects[action];
+    speed.x += effects.addedSpeed.x;
+    speed.y += effects.addedSpeed.y;
+    speed.z += effects.addedSpeed.z;
+    update.body = update.body || effects.updatesBody;
+    const std::uint32_t before = progress.setup;
+    progress.setup =
+            tables.nextSetup[before * tables.sideEffectCount + action];
+    update.setup = update.setup || progress.setup != before;
+}
+
+FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
+        const RaceClipTables &tables, const GmVec3 &position, float speedKmh,
+        std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
+    RaceCarUpdate update;
+    const std::int32_t clip = ClipAt(tables, position);
+    if (clip == RaceClipProgress::None || clip == progress.lastClip ||
+        !ConditionHolds(tables.clips[clip].condition, speedKmh, raceTimeMs,
+                        progress.started)) {
+        // Gone again before a frame was drawn.
+        if (progress.waited != 0u) EndCrossing(tables, progress);
+        return update;
+    }
+    if (WaitForFrame(tables, progress)) return update;
+    const RaceClip &started = tables.clips[clip];
+    progress.lastClip = clip;
+    if (started.startedBit != NoRaceClipBit) {
+        progress.started |= std::uint64_t{1} << started.startedBit;
+    }
+    Run(tables, static_cast<std::uint32_t>(clip), progress, speed, update);
+    return update;
+}
+
+// Whether a point of the map is in a box.
+FV_RACE_CLIP_HD inline bool IsInside(const RaceTriggerBox &box,
+                                     const GmVec3 &point) {
+    const GmVec3 offset{point.x - box.location.translation.x,
+                        point.y - box.location.translation.y,
+                        point.z - box.location.translation.z};
+    const GmMat3 &axes = box.location.rotation;
+    return std::fabs(Dot(axes.basisX, offset) - box.center.x) <=
+                   box.halfSize.x &&
+           std::fabs(Dot(axes.basisY, offset) - box.center.y) <=
+                   box.halfSize.y &&
+           std::fabs(Dot(axes.basisZ, offset) - box.center.z) <= box.halfSize.z;
+}
+
+// The point of a car that has to be in a box.
+FV_RACE_CLIP_HD inline GmVec3 CarPoint(const RaceClipTables &tables,
+                                       const GmIso4 &car) {
+    const GmVec3 local{0.0f, tables.carPointHeight, 0.0f};
+    const GmMat3 &axes = car.rotation;
+    return {Dot({axes.basisX.x, axes.basisY.x, axes.basisZ.x}, local) +
+                    car.translation.x,
+            Dot({axes.basisX.y, axes.basisY.y, axes.basisZ.y}, local) +
+                    car.translation.y,
+            Dot({axes.basisX.z, axes.basisY.z, axes.basisZ.z}, local) +
+                    car.translation.z};
+}
+
+FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
+        const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
+        std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
+    const GmVec3 point = CarPoint(tables, car);
+    RaceClipProgress after = progress;
+    GmVec3 afterSpeed = speed;
+    RaceCarUpdate update;
+    std::uint64_t in = 0u;
+    for (std::uint32_t number = 0u; number < tables.boxCount; ++number) {
+        const RaceTriggerBox &box = tables.boxes[number];
+        if (!IsInside(box, point)) continue;
+        for (std::uint32_t index = 0u; index < box.groupCount; ++index) {
+            const std::uint32_t groupNumber =
+                    tables.boxGroups[box.firstGroup + index];
+            const RaceTriggerGroup &group = tables.groups[groupNumber];
+            if (!ConditionHolds(group.condition, speedKmh, raceTimeMs, 0u)) {
+                continue;
+            }
+            const std::uint64_t bit = std::uint64_t{1} << groupNumber;
+            in |= bit;
+            const std::uint32_t action = (after.started & bit) != 0u
+                                                 ? group.inside
+                                                 : group.enter;
+            if (action != RaceTriggerGroup::NoAction) {
+                Run(tables, action, after, afterSpeed, update);
+            }
+            after.started |= bit;
+        }
+    }
+    for (std::uint32_t number = 0u; after.started != in; ++number) {
+        const std::uint64_t bit = std::uint64_t{1} << number;
+        if ((after.started & bit) == 0u || (in & bit) != 0u) continue;
+        after.started &= ~bit;
+        const RaceTriggerGroup &group = tables.groups[number];
+        if (group.leave != RaceTriggerGroup::NoAction &&
+            ConditionHolds(group.condition, speedKmh, raceTimeMs, 0u)) {
+            Run(tables, group.leave, after, afterSpeed, update);
+        }
+    }
+    const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
+                       afterSpeed.z != speed.z;
+    if (!moved && !update.setup && !update.body &&
+        after.started == progress.started) {
+        if (progress.waited != 0u) EndCrossing(tables, progress);
+        return {};
+    }
+    if (WaitForFrame(tables, progress)) return {};
+    after.crossing = progress.crossing;
+    after.waited = progress.waited;
+    progress = after;
+    speed = afterSpeed;
+    return update;
+}
+
+}  // namespace race_clips
+
+// The end of a race tick. Changes the car's speed; the caller does what else
+// has to be done to the car.
+FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceRaceClips(
+        const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
+        std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
+    return tables.boxCount == 0u
+                   ? race_clips::AdvanceClips(tables, car.translation, speedKmh,
+                                              raceTimeMs, progress, speed)
+                   : race_clips::AdvanceTriggers(tables, car, speedKmh,
+                                                 raceTimeMs, progress, speed);
+}
+
+#endif

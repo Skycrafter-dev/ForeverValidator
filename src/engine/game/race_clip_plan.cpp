@@ -405,13 +405,6 @@ bool AsksForClip(EMediaClipCondition condition) {
            condition == EMediaClipCondition::NotYetStarted;
 }
 
-std::int32_t CellOf(float position, float size) {
-    const float cell = position / size;
-    // Far outside every map, and not a number.
-    if (!(std::fabs(cell) < 1.0e6f)) return -1;
-    return static_cast<std::int32_t>(cell);
-}
-
 bool PlaceTriggers(const TMUnlimiterClips &clips, RaceClipPlan &plan) {
     GmInt3 low{0, 0, 0};
     GmInt3 high{0, 0, 0};
@@ -490,156 +483,38 @@ bool NumberStartedClips(const TMUnlimiterClips &clips, RaceClipPlan &plan) {
     return true;
 }
 
-bool ConditionHolds(const RaceClipCondition &condition, float speedKmh,
-                    std::uint32_t raceTimeMs, std::uint64_t started) {
-    const bool wasStarted =
-            condition.startedBit != NoRaceClipBit &&
-            ((started >> condition.startedBit) & 1u) != 0u;
-    switch (condition.condition) {
-    case EMediaClipCondition::None: return true;
-    case EMediaClipCondition::TimeBelow: return raceTimeMs < condition.timeMs;
-    case EMediaClipCondition::TimeAbove: return raceTimeMs >= condition.timeMs;
-    case EMediaClipCondition::AlreadyStarted: return wasStarted;
-    case EMediaClipCondition::SpeedBelow: return speedKmh < condition.speed;
-    case EMediaClipCondition::SpeedAbove: return speedKmh > condition.speed;
-    case EMediaClipCondition::NotYetStarted: return !wasStarted;
-    }
-    return false;
-}
-
 }  // namespace
 
+RaceClipTables RaceClipPlan::Tables() const {
+    RaceClipTables tables;
+    tables.sideEffects = sideEffects.data();
+    tables.nextSetup = nextSetup.data();
+    tables.clips = clips.data();
+    tables.clipAtCell = clipAtCell.data();
+    tables.boxes = boxes.data();
+    tables.boxGroups = boxGroups.data();
+    tables.groups = groups.data();
+    tables.startDelays = startDelays.data();
+    tables.sideEffectCount = static_cast<std::uint32_t>(sideEffects.size());
+    tables.boxCount = static_cast<std::uint32_t>(boxes.size());
+    tables.startDelayCount = static_cast<std::uint32_t>(startDelays.size());
+    tables.cellSize = cellSize;
+    tables.firstCell = firstCell;
+    tables.cellCount = cellCount;
+    tables.carPointHeight = carPointHeight;
+    return tables;
+}
+
 std::int32_t RaceClipPlan::ClipAt(const GmVec3 &position) const {
-    const std::int32_t x = CellOf(position.x, cellSize.x) - firstCell.x;
-    const std::int32_t y = CellOf(position.y, cellSize.y) - firstCell.y;
-    const std::int32_t z = CellOf(position.z, cellSize.z) - firstCell.z;
-    if (x < 0 || y < 0 || z < 0 || x >= cellCount.x || y >= cellCount.y ||
-        z >= cellCount.z) {
-        return RaceClipProgress::None;
-    }
-    return clipAtCell[(static_cast<std::size_t>(y) *
-                               static_cast<std::size_t>(cellCount.z) +
-                       static_cast<std::size_t>(z)) *
-                              static_cast<std::size_t>(cellCount.x) +
-                      static_cast<std::size_t>(x)];
-}
-
-void RaceClipPlan::EndCrossing(RaceClipProgress &progress) const {
-    progress.waited = 0u;
-    if (progress.crossing < startDelays.size()) ++progress.crossing;
-}
-
-// Whether what is due for the car has to wait for the next frame.
-bool RaceClipPlan::WaitForFrame(RaceClipProgress &progress) const {
-    if (progress.crossing < startDelays.size() &&
-        progress.waited < startDelays[progress.crossing]) {
-        ++progress.waited;
-        return true;
-    }
-    EndCrossing(progress);
-    return false;
-}
-
-void RaceClipPlan::Run(std::uint32_t action, RaceClipProgress &progress,
-                       GmVec3 &speed, RaceCarUpdate &update) const {
-    const RaceCarSideEffects &effects = sideEffects[action];
-    speed.x += effects.addedSpeed.x;
-    speed.y += effects.addedSpeed.y;
-    speed.z += effects.addedSpeed.z;
-    update.body = update.body || effects.updatesBody;
-    const std::uint32_t before = progress.setup;
-    progress.setup = nextSetup[before * sideEffects.size() + action];
-    update.setup = update.setup || progress.setup != before;
-}
-
-RaceCarUpdate RaceClipPlan::AdvanceClips(const GmVec3 &position, float speedKmh,
-                                         std::uint32_t raceTimeMs,
-                                         RaceClipProgress &progress,
-                                         GmVec3 &speed) const {
-    RaceCarUpdate update;
-    const std::int32_t clip = ClipAt(position);
-    if (clip == RaceClipProgress::None || clip == progress.lastClip ||
-        !ConditionHolds(clips[static_cast<std::size_t>(clip)].condition,
-                        speedKmh, raceTimeMs, progress.started)) {
-        // Gone again before a frame was drawn.
-        if (progress.waited != 0u) EndCrossing(progress);
-        return update;
-    }
-    if (WaitForFrame(progress)) return update;
-    const RaceClip &started = clips[static_cast<std::size_t>(clip)];
-    progress.lastClip = clip;
-    if (started.startedBit != NoRaceClipBit) {
-        progress.started |= std::uint64_t{1} << started.startedBit;
-    }
-    Run(static_cast<std::uint32_t>(clip), progress, speed, update);
-    return update;
-}
-
-RaceCarUpdate RaceClipPlan::AdvanceTriggers(const GmIso4 &car, float speedKmh,
-                                            std::uint32_t raceTimeMs,
-                                            RaceClipProgress &progress,
-                                            GmVec3 &speed) const {
-    GmVec3 point{0.0f, carPointHeight, 0.0f};
-    point.Mult(car);
-    const auto holds = [&](const RaceTriggerGroup &group) {
-        return ConditionHolds(group.condition, speedKmh, raceTimeMs, 0u);
-    };
-    RaceClipProgress after = progress;
-    GmVec3 afterSpeed = speed;
-    RaceCarUpdate update;
-    std::uint64_t in = 0u;
-    const auto run = [&](std::uint32_t action) {
-        if (action != RaceTriggerGroup::NoAction) {
-            Run(action, after, afterSpeed, update);
-        }
-    };
-    for (const RaceTriggerBox &box : boxes) {
-        GmVec3 local = point;
-        local.MultInverse(box.location);
-        if (!(std::fabs(local.x - box.center.x) <= box.halfSize.x) ||
-            !(std::fabs(local.y - box.center.y) <= box.halfSize.y) ||
-            !(std::fabs(local.z - box.center.z) <= box.halfSize.z)) {
-            continue;
-        }
-        for (std::uint32_t index = 0u; index < box.groupCount; ++index) {
-            const std::uint32_t number = boxGroups[box.firstGroup + index];
-            const RaceTriggerGroup &group = groups[number];
-            if (!holds(group)) continue;
-            const std::uint64_t bit = std::uint64_t{1} << number;
-            in |= bit;
-            run((after.started & bit) != 0u ? group.inside : group.enter);
-            after.started |= bit;
-        }
-    }
-    for (std::size_t number = 0u; after.started != in; ++number) {
-        const std::uint64_t bit = std::uint64_t{1} << number;
-        if ((after.started & bit) == 0u || (in & bit) != 0u) continue;
-        after.started &= ~bit;
-        if (holds(groups[number])) run(groups[number].leave);
-    }
-    const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
-                       afterSpeed.z != speed.z;
-    if (!moved && !update.setup && !update.body &&
-        after.started == progress.started) {
-        if (progress.waited != 0u) EndCrossing(progress);
-        return {};
-    }
-    if (WaitForFrame(progress)) return {};
-    after.crossing = progress.crossing;
-    after.waited = progress.waited;
-    progress = after;
-    speed = afterSpeed;
-    return update;
+    return race_clips::ClipAt(Tables(), position);
 }
 
 RaceCarUpdate RaceClipPlan::Advance(const GmIso4 &car, float speedKmh,
                                     std::uint32_t raceTimeMs,
                                     RaceClipProgress &progress,
                                     GmVec3 &speed) const {
-    return boxes.empty()
-            ? AdvanceClips(car.translation, speedKmh, raceTimeMs, progress,
-                           speed)
-            : AdvanceTriggers(car, speedKmh, raceTimeMs, progress, speed);
+    return AdvanceRaceClips(Tables(), car, speedKmh, raceTimeMs, progress,
+                            speed);
 }
 
 namespace {

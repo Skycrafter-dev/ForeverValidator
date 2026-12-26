@@ -28,13 +28,13 @@ enum class CudaSceneBuildResult : std::uint8_t {
 };
 
 struct CudaSceneBuildLimits {
-    std::uint32_t maximumActors = 65536u;
-    std::uint32_t maximumSurfaces = 262144u;
+    std::uint32_t maximumActors = 1048576u;
+    std::uint32_t maximumSurfaces = 2097152u;
     std::uint32_t maximumMaterials = 1048576u;
     std::uint32_t maximumVertices = 4194304u;
     std::uint32_t maximumTriangles = 4194304u;
     std::uint32_t maximumOctreeCells = 8388608u;
-    std::uint32_t maximumAccelerationCells = 1048576u;
+    std::uint32_t maximumAccelerationCells = 4194304u;
     std::uint32_t maximumCheckpoints = 1024u;
 };
 
