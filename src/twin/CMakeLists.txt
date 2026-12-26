@@ -131,7 +131,7 @@ add_library(tw_math INTERFACE)                       # header-only (math agent, 
 target_include_directories(tw_math INTERFACE "${TW_SRC}/math")
 
 add_library(tw_model STATIC "${TW_SRC}/model/tw_compile_car.cpp")    # state + car pack (M1)
-target_include_directories(tw_model PUBLIC "${TW_SRC}/model")
+target_include_directories(tw_model PUBLIC "${TW_SRC}/model" "${TW_REPO_ROOT}/src")   # src: engine/game/race_clip_steps.h
 target_link_libraries(tw_model PUBLIC tw_math)
 tw_configure(tw_model)
 
@@ -284,7 +284,7 @@ set(TW_ISA_TICK_SOURCES
     "${TW_SRC}/atlas/atlas_colcache.cpp"
     "${TW_SRC}/model/forces.cpp")
 set(TW_ISA_INCLUDE_DIRS "${TW_SRC}/isa" "${TW_SRC}/batch" "${TW_SRC}/step" "${TW_SRC}/collide" "${TW_SRC}/collide_c" "${TW_SRC}/atlas" "${TW_SRC}/world" "${TW_SRC}/race"
-                        "${TW_SRC}/model" "${TW_SRC}/math")
+                        "${TW_SRC}/model" "${TW_SRC}/math" "${TW_REPO_ROOT}/src")
 set(TW_ISA_VARIANT_OBJECTS "")
 set(TW_ISA_DEFINES "")
 find_program(TW_READELF NAMES readelf "${CMAKE_SYSTEM_PROCESSOR}-linux-gnu-readelf")
@@ -595,6 +595,20 @@ if(FOREVERVALIDATOR_TWIN_TEST_PACKS AND FOREVERVALIDATOR_TWIN_TEST_REPLAYS)
         "${FOREVERVALIDATOR_TWIN_TEST_PACKS}" ${FOREVERVALIDATOR_TWIN_TEST_REPLAYS})
     set_tests_properties(forevervalidator-twin-handoff PROPERTIES LABELS "twin;assets" TIMEOUT 60)
 endif()
+
+# TMUnlimiter maps whose clips or triggers change the car, against the exact engine (needs the game's packs:
+# FOREVERVALIDATOR_TEST_PACKS in the environment, else skipped).
+add_executable(forevervalidator-twin-race-clips-tests "${TW_REPO_ROOT}/tests/twin/twin_race_clips_tests.cpp")
+target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
+    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
+forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
+set(TW_RACE_CLIP_REPLAYS "")
+foreach(name 11-clip-frames 11-clips 20-trigger-mass)
+    list(APPEND TW_RACE_CLIP_REPLAYS "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
+endforeach()
+add_test(NAME forevervalidator-twin-race-clips COMMAND forevervalidator-twin-race-clips-tests ${TW_RACE_CLIP_REPLAYS})
+set_tests_properties(forevervalidator-twin-race-clips PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # The per-candidate collision cache is result-invariant: replays tick by tick
 # without a cache, with one, flushed at every call, and shared stale (assets).

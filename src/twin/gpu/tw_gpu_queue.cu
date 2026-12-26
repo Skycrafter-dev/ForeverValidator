@@ -71,6 +71,7 @@ struct QueueJobs {
     QueueOut *out;
     const std::uint32_t *order;   // the pool's order (job p is candidate order[p]); null: the queue's
     std::uint32_t differ;         // the thread's current job's
+    static constexpr bool kClips = false;   // (such a map runs on QueueKernel only)
 
     __device__ std::uint32_t Cand(std::uint32_t p) const { return order != nullptr ? order[p] : p; }
     __device__ JobRef Job(std::uint32_t p) const {
@@ -131,7 +132,8 @@ bool RunQueue(const QueueWorld *worlds, std::size_t nWorlds, const QueueCand *ca
         const CarPacks::Dev *car = worlds[m].car->dev();
         const CollisionPacks::Dev *col = worlds[m].collision->dev();
         if (car == nullptr || col == nullptr) return *error = "RunQueue: packs not uploaded", false;
-        hp[m] = DevPacks{car->k, car->w, car->r, col->w};
+        hp[m] = DevPacks{car->k, car->w, car->r, col->w, car->c};
+        if (car->c != nullptr && config.lockstep) return *error = "RunQueue: the lane runner's queue has one car a map", false;
     }
     DevBuffer dPacks, dCands, dStart, dControls, dAfter, dOut, dClk, dOrder;
     LaneSpace space;

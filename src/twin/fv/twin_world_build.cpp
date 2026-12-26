@@ -27,11 +27,6 @@ namespace {
 double MsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
-std::uint32_t Bits(float f) {
-    std::uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return u;
-}
 }  // namespace
 
 bool TwinWorldSourceFromSession(const ReplaySimulationSession &session, const ReplaySimulationDefinition &definition,
@@ -65,6 +60,20 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     if (!CompileCarForceConsts(*cfg, &out->car, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
+    }
+    if (!CompileRaceClipCars(*cfg, &out->clipCars, &why)) {
+        if (diag) *diag = "twin car: " + why;
+        return false;
+    }
+    if (!out->clipCars.empty()) {
+        out->clipPlan = cfg->raceClips;
+        out->clips.cars = out->clipCars.data();
+        out->clips.tables = out->clipPlan.Tables();
+        out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
+        out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
+        out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
+        out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
+        out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
     }
     if (!CompileWaterZone(*cfg, &out->water, &out->waterCells, &why)) {
         if (diag) *diag = "twin water: " + why;
@@ -143,10 +152,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         std::memcpy(out->spawnIsos[i].data(), out->view.spawns[i].iso, sizeof out->spawnIsos[i]);
     tw::model::TwGoldenContext &g = out->golden;
     g = tw::model::TwGoldenContext{};
-    g.fsGroundedBits = Bits(out->car.fsGrounded);   // bodyAirResponse.groundedSolidFeedback1
-    g.ldsGroundedBits = 0u;                          // grounded linear damping scale is 0 (M1 TwCarPack)
-    g.fsAirborneBits = Bits(out->car.fsAirborne);   // airborneSolidFeedback1
-    g.ldsAirborneBits = Bits(out->car.ldsAirborne); // airborneSolidFeedback0
+    SetSolidFeedback(out->car, &g);
     g.spawns.iso = reinterpret_cast<const std::uint32_t(*)[12]>(out->spawnIsos.data());
     g.spawns.count = static_cast<std::uint32_t>(out->spawnIsos.size());
     g.requiredCps = out->race.requiredCps;
@@ -170,6 +176,7 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorld(const TwinWorldSource &src
         impl->info.worldPackReady = true;
         impl->model.policy = twin::internal::ToStepPolicy(policy);
         impl->model.car = &packs->car;
+        impl->model.clips = packs->Clips();
         impl->model.water = packs->Water();
         impl->model.race = &packs->race;
         impl->model.world = nullptr;      // step::Model::world is B's bench form; M3's stage reads packs->view

@@ -244,6 +244,15 @@ TW_HD inline void TwRespawnPlace(TwinState &s, const TwSpawn &spawn, float wheel
 // tick start and the physics step (replay_simulation_runtime.cpp:519-539,
 // replay_vehicle_simulation.cpp:118-137). `respawnCount` is the decoded count
 // (TwCtlRespawnField, or the overflow table when the escape bit is set).
+TW_HD inline void TwRaceRespawns(const TwRaceMap &m, TwinState &s, std::uint32_t respawnCount, float wheelRestAbsorb,
+                           TwRaceEvents &ev) {
+    for (std::uint32_t i = 0; i < respawnCount; ++i) {
+        if (!s.spawnInitialized || s.spawnIndex >= m.spawnCount) continue;  // R5.6: no location, not counted
+        TwRespawnPlace(s, m.spawns[s.spawnIndex], wheelRestAbsorb);
+        s.respawns = static_cast<std::uint16_t>(s.respawns + 1u);
+        ++ev.respawned;
+    }
+}
 TW_HD inline void TwRaceTickBegin(const TwRaceMap &m, TwinState &s, TwinControl c, std::uint32_t respawnCount,
                             std::uint32_t tickMs, float wheelRestAbsorb, TwRaceEvents &ev) {
     s.tickMs = tickMs;
@@ -264,12 +273,7 @@ TW_HD inline void TwRaceTickBegin(const TwRaceMap &m, TwinState &s, TwinControl 
         s.speedBlocked = 0u;
         TwVehicleReset(s, wheelRestAbsorb);
     }
-    for (std::uint32_t i = 0; i < respawnCount; ++i) {
-        if (!s.spawnInitialized || s.spawnIndex >= m.spawnCount) continue;  // R5.6: no location, not counted
-        TwRespawnPlace(s, m.spawns[s.spawnIndex], wheelRestAbsorb);
-        s.respawns = static_cast<std::uint16_t>(s.respawns + 1u);
-        ++ev.respawned;
-    }
+    TwRaceRespawns(m, s, respawnCount, wheelRestAbsorb, ev);
 }
 
 // ---------------------------------------------------------------------------

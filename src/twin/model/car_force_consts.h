@@ -144,6 +144,7 @@ struct CarForceConsts {
     float invAssistFullSpeed;            // 1 / assistFullSpeed (derived)
     std::uint32_t steerSmall;            // wheelSpeedBase >= 2, scale >= 0: asin arg <= 1/2, |delta| <= pi/6 (derived)
     float slippingAccelScale;            // slipResponse.slippingAccelScale (1 for StadiumCar)
+    std::uint32_t changes;               // 1: one of the cars a map's clips make (race_clip_cars.h)
     // fake-contact bump impulse in closed form (n = +y, p = rest point; derived):
     // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = bumpW * J.y
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2

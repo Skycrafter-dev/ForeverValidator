@@ -23,7 +23,12 @@ namespace tw::fv {
 // StadiumCar (side-speed kill for lateralForceScale < 0, large steer angles,
 // pointImpulseAngularYScale, slippingAccelScale) are kept, behind per-car flags.
 bool CompileCarForceConsts(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,
-                           tw::model::CarForceConsts *out, std::string *diag);
+                           tw::model::CarForceConsts *out, std::string *diag, std::size_t setup = 0u);
+
+// A TMUnlimiter map's clips and triggers (race_clip_cars.h): the constants of every car they can lead to, none without
+// clips. setup: that car's number in RaceClipPlan (0: the original one).
+bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,
+                         std::vector<tw::model::CarForceConsts> *cars, std::string *diag);
 
 // Water zone cells are copied into `cells` (the zone points into it).
 bool CompileWaterZone(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,

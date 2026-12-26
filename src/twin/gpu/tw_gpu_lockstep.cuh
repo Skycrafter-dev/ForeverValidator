@@ -16,6 +16,8 @@
 //       job j is over after `ticks` ticks (all of them, or the tick whose hook said stop); its counters
 //   __device__ const model::CarForceConsts &Car(const DevPacks &P) const;
 //       the car's constants for a world's packs (*P.k, or the same bytes in constant memory)
+//   static constexpr bool kClips;                                          every world has clips that change the car
+//       (DevPacks::clips): a lane's car is CarOf(P, s), Car is not used
 // and, for parking (LaneRows::quantum != 0, chunk 0: a group of jobs set aside between ticks so that a waiting group with
 // more ticks left runs, docs/twin/gpu.md "round 8, E"):
 //   static constexpr int kSaveQuads;                                       the hook's per-lane state, 16-byte words
@@ -221,7 +223,10 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         race::TwRaceEventsClear(ev);
         std::memset(&rt, 0, sizeof rt);
         const DevPacks &P = PacksAt(packs, L.world);
-        race::TwRaceTickBegin(*P.race, x, L.control, race::TwCtlRespawnField(L.control), x.tickMs + 10u, jobs.Car(P).restAbsorb, ev);
+        if constexpr (Jobs::kClips)
+            BeginClipTick(P, x, L.control, L.in, ev);
+        else
+            race::TwRaceTickBegin(*P.race, x, L.control, race::TwCtlRespawnField(L.control), x.tickMs + 10u, jobs.Car(P).restAbsorb, ev);
         const race::TwTickInputs ti = race::TwCtlPhysicsInputs(L.control);
         L.in.gas = ti.gas;
         L.in.brake = ti.brake;
@@ -268,7 +273,8 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         CopyState(s, *r.start);
         beginTick();
     };
-    auto endTick = [&]() {   // the tick is over (TickEnd done): the hook, then the next tick or job
+    auto endTick = [&]() {   // the tick is over (TickEnd but for the clips done): the hook, then the next tick or job
+        if constexpr (Jobs::kClips) model::RunRaceClips(*PacksAt(packs, L.world).clips, s);
         const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
         if (go && L.t < L.ticks) {
@@ -448,8 +454,12 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         const long long c0 = clock64();
         const std::uint32_t lost0 = lost;
         const DevPacks &P = PacksAt(packs, L.world);
-        RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
-                                   main ? clk : nullptr);
+        if constexpr (Jobs::kClips)   // the lanes' cars differ: their constants from global memory, the stages' modules
+            RunSubstepK<false>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
+                               main ? clk : nullptr);
+        else
+            RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts,
+                                       &lost, main ? clk : nullptr);
         const long long c1 = clock64();
         if (clk != nullptr) clk[5] += static_cast<unsigned long long>(c1 - c0);
         L.counts.lost += lost - lost0;

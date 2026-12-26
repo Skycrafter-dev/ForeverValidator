@@ -44,6 +44,7 @@ struct TickInputs {
     // "b" the reference, or an experiment); the variant builds its own copy of that stage.
     const char *collisionStage = "c";
     const model::CarForceConsts *car = nullptr;
+    const model::TwinRaceClips *clips = nullptr; // may be null
     const model::WaterZone *water = nullptr;     // may be null
     const race::TwRaceMap *race = nullptr;
     step::Policy policy = step::Policy::FvSubsteps;

@@ -419,7 +419,8 @@ constexpr bool FollowsRaceClips(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
            backend == SimulationBackend::OptimizedCpu ||
            backend == SimulationBackend::Cuda ||
-           backend == SimulationBackend::Hip;
+           backend == SimulationBackend::Hip ||
+           backend == SimulationBackend::Twin;
 }
 
 // What a map has that `backend` does not simulate.

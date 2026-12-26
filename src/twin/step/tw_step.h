@@ -23,6 +23,7 @@ struct World;
 namespace model {
 struct CarForceConsts;
 struct WaterZone;
+struct TwinRaceClips;
 }
 namespace race {
 struct TwRaceMap;
@@ -71,6 +72,7 @@ const char *StatusName(Status status);
 struct Model {
     Policy policy = Policy::FvSubsteps;
     const model::CarForceConsts *car = nullptr;   // fv/compile_car.cpp (M4)
+    const model::TwinRaceClips *clips = nullptr;  // null: no clips or triggers change the car (race_clip_cars.h)
     const model::WaterZone *water = nullptr;      // fv/compile_car.cpp (M4)
     const World *world = nullptr;                 // fv/compile_world.cpp (M2)
     const race::TwRaceMap *race = nullptr;        // race layer (M6a/M6b)

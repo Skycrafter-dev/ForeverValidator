@@ -2,7 +2,8 @@
 // a search engine, driven again on the reference CPU engine from the start,
 // gives the same car at the same tick, bit for bit. Searched from the start
 // of the race and from a tick in the middle of it.
-// <replays folder> [cuda|hip|twin|twin-gpu ...] (none: what the build has)
+// <replays folder> [cuda|hip|twin|twin-gpu ...] (none: what the build has,
+// but for the last)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
@@ -38,6 +39,11 @@ const char *const Replays[] = {
         // (a map without any: the same checks on an ordinary car)
         "recorded-countdown.Replay.Gbx",
 };
+
+bool InTwinTest(const char *replay) {
+    return std::strstr(replay, "clip-frames") != nullptr ||
+           std::strstr(replay, "trigger-push") != nullptr;
+}
 
 struct Engine {
     const char *name;
@@ -218,8 +224,12 @@ int main(int argc, char **argv) {
         const bool named = std::any_of(argv + 2, argv + argc, [&](const char *a) {
             return std::strcmp(a, engine.name) == 0;
         });
-        if (argc > 2 ? !named : !Compiled(engine)) continue;
+        if (argc > 2 && !named) continue;
+        if (!Compiled(engine) && !(engine.twinGpu && named)) continue;
         for (const char *const replay : Replays) {
+            // The twin has the Stadium car only, and its own clip test on every
+            // tick of a race (twin_race_clips_tests).
+            if (engine.twin && !InTwinTest(replay)) continue;
             ++ran;
             try {
                 const std::string bytes =

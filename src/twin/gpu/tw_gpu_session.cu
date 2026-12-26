@@ -539,7 +539,10 @@ struct alignas(16) LaneSaved {
 // default): persistent lanes, one substep a pass, a lane takes the pool's next job when its own is over; the judge
 // is the runner's per-tick hook. The pool is the jobs in the host's order (first change, then controls), so warp
 // batches take neighbouring jobs.
+// kClipMap: a map whose clips change the car (DevPacks::clips).
+template <bool kClipMap>
 struct LaneJobs {
+    static constexpr bool kClips = kClipMap;
     std::uint32_t count;
     const SearchJob *jobs;
     const model::TwinState *starts;
@@ -654,11 +657,12 @@ struct LaneJobs {
 
 // packs: the world's packs as a __grid_constant__ parameter (M round 6: the detection's DevWorld fields, the car shapes and
 // the world's pointers, are constant-bank operands instead of generic loads through a pointer)
+template <bool kClips>
 __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const TW_GRID_CONSTANT JudgeConfig c, const SearchJob *jobs, std::uint32_t n,
                                   const model::TwinState *starts, const std::uint32_t *controls, SearchResult *results,
                                   KernelStats *stats, LaneRows rows, unsigned *next, std::uint32_t chunk, const std::uint32_t *count,
                                   TailRec tail) {
-    LaneJobs J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
+    LaneJobs<kClips> J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
     J.substeps = 0u;
     J.ticks = 0u;
     J.tailJob = tail.job;
@@ -666,7 +670,7 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     const std::uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp] = GlobalTimer();
     if (tail.count != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) *tail.count = J.count;
-    RunLanes<LaneJobs, false, false, OnePack>(OnePack{&packs}, J, rows, next, chunk, nullptr);
+    RunLanes<LaneJobs<kClips>, false, false, OnePack>(OnePack{&packs}, J, rows, next, chunk, nullptr);
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp + 1u] = GlobalTimer();
     atomicAdd(&stats->substeps, J.substeps);
     atomicAdd(&stats->ticks, J.ticks);
@@ -753,6 +757,8 @@ struct SearchEngine::Dev {
     DevBuffer evaluator, condition, tables;   // SetTargets
     DevBuffer stuntSeed;                      // SetStuntSeed (immutable in flight)
     JobSet sets[kMaxSets];
+    // The lane runner's kernel for this map.
+    decltype(&SearchLanesKernel<false>) Lanes() const { return car.dev()->c != nullptr ? &SearchLanesKernel<true> : &SearchLanesKernel<false>; }
     std::uint32_t temporalWords = 0u;      // SetTemporal
     int used = 2;                          // SetSets
     unsigned long long tailLastEnd = 0u;   // FOREVERVALIDATOR_TWIN_GPU_TAIL: the last batch's kernel end (globaltimer)
@@ -786,18 +792,19 @@ bool SearchEngine::SetStarts(const model::TwinState *starts, std::size_t startCo
 
 bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
                         const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
-                        std::size_t startCount, std::string *error, const HostWorld *world) {
+                        std::size_t startCount, std::string *error, const HostWorld *world,
+                        const model::TwinRaceClips *clips) {
     auto d = std::make_unique<Dev>();
-    if (!d->car.Upload(car, water, race, error) || !d->collision.Upload(view, shapes, error, world) ||
+    if (!d->car.Upload(car, water, race, error, clips) || !d->collision.Upload(view, shapes, error, world) ||
         !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
     {
         const CarPacks::Dev *car = d->car.dev();
         const CollisionPacks::Dev *col = d->collision.dev();
-        const DevPacks packs{car->k, car->w, car->r, col->w};
+        const DevPacks packs{car->k, car->w, car->r, col->w, car->c};
         if (!d->packs.Put(&packs, sizeof packs, error)) return false;
     }
-    if (TW_GPU_CONST_CAR != 0) {   // the lane runner's car constants in constant memory (one car per device at a time): the
+    if (TW_GPU_CONST_CAR != 0 && clips == nullptr) {   // the lane runner's car constants in constant memory (one car per device at a time): the
         // bytes are written only while no live engine on the device reads them (a session after another map's: uploaded again),
         // so no launch ever reads another engine's constants; two live engines with different cars on one device: refused
         ConstCarSlots &slots = CarSlots();
@@ -1065,8 +1072,8 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
         if (LaneSchedule() && jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
-                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+                return js.space.Prepare(dev_->Lanes(), BlockThreads(), jobs, 0u, error) &&
+                       js.space.PreparePark(jobs, LaneJobs<false>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
             }))
             return false;
         if (dev_->temporalWords != 0u &&
@@ -1113,7 +1120,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         return false;
     const CarPacks::Dev *car = d.car.dev();
     const CollisionPacks::Dev *col = d.collision.dev();
-    const DevPacks packs{car->k, car->w, car->r, col->w};
+    const DevPacks packs{car->k, car->w, car->r, col->w, car->c};
     if (!Check(cudaMemcpyAsync(js.dJobs.b.ptr, js.hJobs.p, sizeof(SearchJob) * n, cudaMemcpyHostToDevice, js.stream), "jobs H2D", error) ||
         (controlCount != 0u && !Check(cudaMemcpyAsync(js.dControls.b.ptr, js.hControls.p, sizeof(std::uint32_t) * controlCount,
                                                       cudaMemcpyHostToDevice, js.stream),
@@ -1168,12 +1175,13 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     const std::uint32_t blocks = static_cast<std::uint32_t>((n + threads - 1u) / threads);
     if (after >= 0 && after != set && !Check(cudaStreamWaitEvent(js.stream, d.sets[after].e1, 0), "cudaStreamWaitEvent", error)) return false;
     if (LaneSchedule()) {
-        if (js.space.lanes == 0u && (!js.space.Prepare(SearchLanesKernel, threads, n, 0u, error) ||
-                                     !js.space.PreparePark(n, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error)))
+        if (js.space.lanes == 0u && (!js.space.Prepare(d.Lanes(), threads, n, 0u, error) ||
+                                     !js.space.PreparePark(n, LaneJobs<false>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error)))
             return false;
         if (!js.space.ResetPool(js.stream, error)) return false;
         cudaEventRecord(js.e0, js.stream);
-        SearchLanesKernel<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
+        const auto kernel = d.Lanes();
+        kernel<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
                 packs /* M: by value (__grid_constant__) */, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
                 static_cast<std::uint32_t>(n), d.Starts(),
                 static_cast<const std::uint32_t *>(js.dControls.b.ptr), static_cast<SearchResult *>(js.dResults.b.ptr),
@@ -1319,8 +1327,8 @@ bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {
     for (int set = 0; set < dev_->used; ++set) {
         JobSet &js = dev_->sets[set];
         if (jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(SearchLanesKernel, BlockThreads(), jobs, 0u, error) &&
-                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+                return js.space.Prepare(dev_->Lanes(), BlockThreads(), jobs, 0u, error) &&
+                       js.space.PreparePark(jobs, LaneJobs<false>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
             }))
             return false;
         if (!js.dResults.Fit(sizeof(SearchResult) * jobs, error) || !FitTail(js, js.prepared, error)) return false;
@@ -1376,8 +1384,9 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         judged.scripted = nullptr;
     }
     cudaEventRecord(js.e0, js.stream);
-    const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w};   // M: by value (__grid_constant__)
-    SearchLanesKernel<<<blocks, js.space.threads, 0, js.stream>>>(
+    const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w, d.car.dev()->c};   // M: by value (__grid_constant__)
+    const auto kernel = d.Lanes();
+    kernel<<<blocks, js.space.threads, 0, js.stream>>>(
             packs, judged, jobs, static_cast<std::uint32_t>(maxJobs),
             d.Starts(), controls, static_cast<SearchResult *>(js.dResults.b.ptr),
             static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, count, Tail(js));

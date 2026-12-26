@@ -2527,7 +2527,7 @@ private:
         if (!hostWorld) return fail(error);
         SetupStage("gpu world");
         if (!engine_->Init(*world.model.car, world.model.water, *world.model.race, p.view, p.shapes, starts.data(), starts.size(),
-                           &error, hostWorld.get())) {
+                           &error, hostWorld.get(), world.model.clips)) {
             return fail(error);
         }
         SetupStage("gpu engine");

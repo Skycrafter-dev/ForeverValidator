@@ -53,8 +53,25 @@ struct TwinStateFields {
 
 constexpr std::size_t kTwinStateBytes = 448u;
 
+// How far a car is in a TMUnlimiter map's clips and triggers (race_clip_cars.h; RaceClipProgress packed). All zero: the
+// start of a race, and always so on a map without them. Not in the field list: the lanes keep it in the AoS copies.
+struct RaceClipState {
+    std::uint16_t setup;         // the car's constants: TwinRaceClips::cars[setup]
+    std::uint16_t lastClip;      // the last clip started + 1, 0: none
+    std::uint16_t started[4];    // RaceClipProgress::started, low word first
+    std::uint16_t crossing;
+    std::uint8_t waited;
+    std::uint8_t raceStarted;    // the race-start reset is done (at trbRouletteOriginMs)
+    std::uint16_t oldSetup;      // groundedPrev has kOldFeedback: the setup the body still has force scale and damping of
+};
+static_assert(sizeof(RaceClipState) == 18u, "RaceClipState: 18 bytes");
+// Bit of groundedPrev (bit 0: grounded): a clip changed the car, but its body keeps the old force scale and damping until
+// the car's next forces, which end the state.
+constexpr std::uint32_t kOldFeedback = 2u;
+
 struct alignas(64) TwinState : detail::TwinStateFields {
-    std::uint8_t reserved[kTwinStateBytes - sizeof(detail::TwinStateFields)];
+    std::uint8_t reserved[kTwinStateBytes - sizeof(detail::TwinStateFields) - sizeof(RaceClipState)];
+    RaceClipState raceClips;
 };
 
 static_assert(sizeof(TwinState) == kTwinStateBytes, "TwinState must be 448 bytes");
@@ -136,7 +153,8 @@ namespace detail {
 template <class Dst, class Src> inline Dst LaneCast(Src v) { return static_cast<Dst>(v); }
 }
 
-// Unpack one AoS state into lane `lane` (refill) and pack it back (result, snapshot).
+// Unpack one AoS state into lane `lane` (refill) and pack it back (result, snapshot; TwinState::raceClips is no lane
+// field: cleared here, the caller puts it back).
 template <int L>
 inline void TwinLoadLane(TwinLanes<L> *g, int lane, const TwinState &s) {
 #define TW_S(name, ty, golden, codec, life) \

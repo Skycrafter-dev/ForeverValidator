@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "car_force_consts.h"
+#include "engine/game/race_clip_plan.h"
+#include "race_clip_cars.h"
 #include "atlas_stage.h"
 #include "cc_stage.h"
 #include "tw_collide.h"
@@ -38,6 +40,10 @@ struct TwinWorldPacks {
     tw::world::WorldPack pack;
     tw::world::WorldPackView view;
     tw::model::CarForceConsts car{};
+    // A map whose clips or triggers change the car: its cars (cars[0] == car) and the plan the tables point into
+    std::vector<tw::model::CarForceConsts> clipCars;
+    RaceClipPlan clipPlan;
+    tw::model::TwinRaceClips clips{};
     tw::model::WaterZone water{};
     std::vector<std::uint8_t> waterCells;
     tw::race::TwRaceMap race{};
@@ -61,6 +67,7 @@ struct TwinWorldPacks {
     double sceneMs = 0.0, worldMs = 0.0, carMs = 0.0;
 
     const tw::model::WaterZone *Water() const { return water.enabled ? &water : nullptr; }
+    const tw::model::TwinRaceClips *Clips() const { return clipCars.empty() ? nullptr : &clips; }
 };
 
 }  // namespace tw::fv
