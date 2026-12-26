@@ -45,6 +45,7 @@ public:
     const CGameCtnBlock &Block() const;
     const GmIso4 &WorldIso() const;
     GmIso4 HelperWorldIso() const;
+    const std::optional<GmMat3> &BoundsRotation() const;
     ReplaySceneInstallationOrdinal InstallationOrdinal() const;
     bool ContainsMobilGeneration(const CSceneMobil *mobil) const;
     bool RemoveMobilFromGeneration(const CSceneMobil *mobil);
@@ -76,6 +77,7 @@ public:
 private:
     const CGameCtnBlock *block_;
     GmIso4 worldIso_{};
+    std::optional<GmMat3> boundsRotation_;
     ReplaySceneInstallationOrdinal installationOrdinal_ = 0u;
     CMwNodRef<CSceneMobil> mainMobil_;
     CMwNodRef<CSceneMobil> helperMobil_;

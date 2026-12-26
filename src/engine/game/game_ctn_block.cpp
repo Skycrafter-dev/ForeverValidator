@@ -180,6 +180,11 @@ GmIso4 CGameCtnBlock::PlacedLocation(void) const {
     return location;
 }
 
+std::optional<GmMat3> CGameCtnBlock::BoundsRotation(void) const {
+    return change_ ? TMUnlimiterBoundsRotation(*change_, MobilLocation())
+                   : std::nullopt;
+}
+
 void CGameCtnBlock::GetSpawnLoc(
         GmIso4 &out,
         unsigned long spawnCount,

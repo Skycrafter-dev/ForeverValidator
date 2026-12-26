@@ -214,16 +214,24 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
         CHmsCorpus *corpus,
         CPlugTree *tree,
         const GmIso4 &parentIso,
+        const GmIso4 *parentBoundsIso,
         std::vector<SColOctreeCell> &staticSurfaceRecords) {
     if (!tree->HasWorldBox()) {
         return;
     }
 
     GmIso4 iso;
+    GmIso4 boundsIso;
     if (tree->HasLocalTransform()) {
         iso.SetMult(tree->LocalIso(), parentIso);
+        if (parentBoundsIso != nullptr) {
+            boundsIso.SetMult(tree->LocalIso(), *parentBoundsIso);
+        }
     } else {
         iso = parentIso;
+        if (parentBoundsIso != nullptr) {
+            boundsIso = *parentBoundsIso;
+        }
     }
 
     u32 childCount = tree->GetChildCount();
@@ -232,6 +240,7 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
             corpus,
             tree->GetChild(childIndex),
             iso,
+            parentBoundsIso != nullptr ? &boundsIso : nullptr,
             staticSurfaceRecords);
     }
 
@@ -244,7 +253,8 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
     }
 
     GmBoxAligned bounds;
-    bounds.SetMult(surface->GeomBox(), iso);
+    bounds.SetMult(surface->GeomBox(),
+                   parentBoundsIso != nullptr ? boundsIso : iso);
     staticSurfaceRecords.push_back(SColOctreeCell::Surface(
             bounds, iso, *surface, *tree, *corpus));
 }
@@ -316,10 +326,15 @@ void CHmsCollisionManager::SGroup::UpdateStaticCollisionTrees(int mode) {
         RemoveNonStaticCorpus(corpus);
 
         GmIso4 corpusIso = *corpus->VirtualLocationIso();
+        GmIso4 boundsIso = corpusIso;
+        if (corpus->BoundsRotation()) {
+            boundsIso.rotation = *corpus->BoundsRotation();
+        }
         AddStaticSurfacesFromTree(
             corpus,
             corpus->CollisionTree(),
             corpusIso,
+            corpus->BoundsRotation() ? &boundsIso : nullptr,
             staticSurfaceRecords);
     }
 

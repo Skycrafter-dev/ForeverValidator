@@ -236,6 +236,29 @@ void Boosts() {
           "2.0 takes the scale out");
 }
 
+// 1.3 turns a scaled block by a rounded quarter turn, after the game has made
+// the boxes around its shapes with the exact one.
+void Bounds() {
+    TMUnlimiterBlockChange change;
+    change.version = ETMUnlimiterVersion::V13;
+    change.scale = {2.0f, 1.0f, 1.0f};
+    GmIso4 game;
+    game.SetIdentity();
+    game.rotation.basisX = {0.0f, 0.0f, 1.0f};
+    game.rotation.basisZ = {-1.0f, 0.0f, 0.0f};
+    GmIso4 location = game;
+    ApplyTMUnlimiterChange(change, ECardinalDir::West, location);
+    Check(location.rotation.basisX.x != 0.0f, "the turn is rounded");
+    const auto bounds = TMUnlimiterBoundsRotation(change, game);
+    Check(bounds.has_value() && bounds->basisX.x == 0.0f &&
+                  bounds->basisX.z == 1.0f && bounds->basisZ.x == -1.0f &&
+                  bounds->basisZ.z == 0.0f,
+          "the boxes keep the exact turn");
+    change.scale = {1.0f, 1.0f, 1.0f};
+    Check(!TMUnlimiterBoundsRotation(change, game).has_value(),
+          "a block of its own size has one rotation");
+}
+
 void Folders() {
     namespace fs = std::filesystem;
     const fs::path parent =
@@ -283,6 +306,7 @@ int main() {
     Files();
     BlockTypes();
     Boosts();
+    Bounds();
     Folders();
     return failures == 0 ? 0 : 1;
 }

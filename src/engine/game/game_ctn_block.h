@@ -139,6 +139,8 @@ public:
     void SetInstanceId(InstanceId id);
     const std::optional<InstanceId> &BlockInstanceId(void) const;
     GmIso4 PlacedLocation(void) const;
+    // The rotation of the boxes around its shapes, if it is another one.
+    std::optional<GmMat3> BoundsRotation(void) const;
     void SetMobilVerticalOffset(float offset);
     // What TMUnlimiter changed about the block. PlacedLocation follows it and
     // MobilLocation is the game's own; the start point moves only when the

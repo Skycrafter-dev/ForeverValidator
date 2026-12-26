@@ -194,6 +194,24 @@ void MoveAndTurn(const TMUnlimiterBlockChange &change, GmIso4 &location) {
     }
 }
 
+// A mirrored block keeps its sign in the location; its size is in its mesh.
+void Mirror(const TMUnlimiterBlockChange &change, GmMat3 &rotation) {
+    if (change.scale.x < 0.0f) {
+        rotation.basisX = GmMath::Negate(rotation.basisX);
+    }
+    if (change.scale.y < 0.0f) {
+        rotation.basisY = GmMath::Negate(rotation.basisY);
+    }
+    if (change.scale.z < 0.0f) {
+        rotation.basisZ = GmMath::Negate(rotation.basisZ);
+    }
+}
+
+bool RewritesTurn(const TMUnlimiterBlockChange &change) {
+    return HasScale(change) && change.version == ETMUnlimiterVersion::V13 &&
+           !OnlyInverted(change);
+}
+
 }  // namespace
 
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
@@ -211,20 +229,21 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
     if (OnlyInverted(change)) {
         return;
     }
-    if (HasScale(change) && change.version == ETMUnlimiterVersion::V13) {
+    if (RewritesTurn(change)) {
         location.rotation = DirectionV13(direction);
     }
     MoveAndTurn(change, location);
-    // A mirrored block keeps its sign here; its size is in its mesh.
-    if (change.scale.x < 0.0f) {
-        location.rotation.basisX = GmMath::Negate(location.rotation.basisX);
-    }
-    if (change.scale.y < 0.0f) {
-        location.rotation.basisY = GmMath::Negate(location.rotation.basisY);
-    }
-    if (change.scale.z < 0.0f) {
-        location.rotation.basisZ = GmMath::Negate(location.rotation.basisZ);
-    }
+    Mirror(change, location.rotation);
+}
+
+std::optional<GmMat3> TMUnlimiterBoundsRotation(
+        const TMUnlimiterBlockChange &change,
+        const GmIso4 &gameLocation) {
+    if (!RewritesTurn(change)) return std::nullopt;
+    GmIso4 location = gameLocation;
+    MoveAndTurn(change, location);
+    Mirror(change, location.rotation);
+    return location.rotation;
 }
 
 float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change) {
