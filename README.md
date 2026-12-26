@@ -134,7 +134,8 @@ change the car run on every backend but Vulkan. Block types made by players are
 read from the `Blocks` folder of the player's TrackMania documents. Scripts,
 moving blocks and random starts are not simulated; the report names what a map
 has of them (`tmunlimiter_not_simulated`) and the blocks that were not found
-(`missing_blocks`).
+(`missing_blocks`). Textures that players drew for them only matter to a viewer:
+the sandbox names those that the folder `Blocks/Textures` does not have.
 
 Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as

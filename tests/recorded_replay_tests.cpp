@@ -203,6 +203,14 @@ bool SandboxFollows(const std::string &packs,
     const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
                                            identity);
     if (!loaded) return Fail(replay, loaded.Error().diagnostic);
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return Fail(replay, scene.Error().diagnostic);
+    const PhysicsSandboxRaceRules &rules = scene.Value().raceRules;
+    if (rules.usesPlayerMapFile != replay.playerMapFile ||
+        (rules.playerMapFile.rfind(tracks, 0u) == 0u) !=
+                replay.playerMapFile) {
+        return Fail(replay, "the player's map file it was completed from");
+    }
     // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
             {trajectory.SampleCount(), 100u,
@@ -233,7 +241,8 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [reference|optimized-cpu|sandbox-1|sandbox-2]
+    // <replays folder> [reference|optimized-cpu|sandbox, and -1 to -4: a quarter
+    // of the replays, so that no test takes long]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -254,10 +263,9 @@ int main(int argc, char **argv) {
     const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (packs == nullptr) return passed ? 77 : 1;
     const std::string tracks = std::string(argv[1]) + "/Tracks";
-    bool firstHalf = false;
+    std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        // Two halves, so that none takes long.
-        firstHalf = !firstHalf;
+        const std::string quarter = "-" + std::to_string(next++ % 4u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -265,7 +273,7 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *part) {
-            return only.empty() || only == part;
+            return only.empty() || only == part + quarter;
         };
         if (runs("reference")) {
             passed = Validates(packs, tracks, replay, bytes,
@@ -275,7 +283,7 @@ int main(int argc, char **argv) {
             passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::OptimizedCpu) && passed;
         }
-        if (runs(firstHalf ? "sandbox-1" : "sandbox-2")) {
+        if (runs("sandbox")) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
         }
     }

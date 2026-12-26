@@ -81,12 +81,15 @@ struct CachedJoinedAssets {
     // The names that no pack has: looked for in the player's own block files.
     std::vector<std::string> customNames;
     std::unique_ptr<ReplayAssetRepository> repository;
+    // The textures that players drew for these blocks.
+    std::vector<std::string> textures;
 };
 
 struct AssetProviders {
     AssetProvider files;
     CustomBlockProvider customBlocks;
     MapFileProvider mapFiles;
+    BlockTextureCheck blockTextures;
 };
 
 struct PreparedAssets {
@@ -98,6 +101,8 @@ struct PreparedAssets {
     const ReplayVehicleSourceBundle *vehicleSources = nullptr;
     // The names of the map's blocks that are in none of them.
     std::vector<std::string> missingBlocks;
+    // Of the textures of its blocks, those that the player does not have.
+    std::vector<std::string> missingTextures;
 
     ReplayAssetRepository &MapAssets(
             const CGameCtnReplayMapInput &mapInput) const {
@@ -112,11 +117,13 @@ struct ValidationState {
     explicit ValidationState(AssetProviders value)
         : provider(std::move(value.files)),
           customBlockProvider(std::move(value.customBlocks)),
-          mapFileProvider(std::move(value.mapFiles)) {}
+          mapFileProvider(std::move(value.mapFiles)),
+          blockTextureCheck(std::move(value.blockTextures)) {}
 
     AssetProvider provider;
     CustomBlockProvider customBlockProvider;
     MapFileProvider mapFileProvider;
+    BlockTextureCheck blockTextureCheck;
     AssetBytes packlistBytes;
     std::unique_ptr<InstalledPackKeyCatalog> packKeys;
     std::vector<std::unique_ptr<CachedInstalledPack>> installedPacks;
@@ -1273,7 +1280,8 @@ std::vector<std::string> UnknownBlocks(
 // The player's own block files of these types; nothing when there are none.
 std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
         const ValidationState &context,
-        const std::vector<std::string> &names) {
+        const std::vector<std::string> &names,
+        std::vector<std::string> &textures) {
     if (names.empty() || !context.customBlockProvider) return nullptr;
     std::vector<CustomBlockModel> models;
     context.customBlockProvider([&](ByteView file) {
@@ -1282,6 +1290,8 @@ std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
         if (model.has_value() &&
             std::binary_search(names.begin(), names.end(),
                                model->identifier)) {
+            textures.insert(textures.end(), model->textures.begin(),
+                            model->textures.end());
             models.push_back(std::move(*model));
         }
     });
@@ -1293,7 +1303,7 @@ std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
 // The map's own pack together with those of the environments its other blocks
 // are from, and with the block types that players made. Nothing when every
 // block is the own environment's, or when none of the others is installed.
-ReplayAssetRepository *PrepareJoinedAssets(
+const CachedJoinedAssets *PrepareJoinedAssets(
         ValidationState &context,
         std::vector<std::string> unknown,
         const CachedPackAssets &own,
@@ -1323,20 +1333,25 @@ ReplayAssetRepository *PrepareJoinedAssets(
     }
     for (const auto &cached : context.joinedAssets) {
         if (cached->packNames == packNames && cached->customNames == unknown) {
-            return cached->repository.get();
+            return cached.get();
         }
     }
+    std::vector<std::string> textures;
     std::unique_ptr<CustomBlockAssets> customBlocks =
-            ReadCustomBlocks(context, unknown);
+            ReadCustomBlocks(context, unknown, textures);
+    std::sort(textures.begin(), textures.end());
+    textures.erase(std::unique(textures.begin(), textures.end()),
+                   textures.end());
     if (others.empty() && customBlocks == nullptr) return nullptr;
     auto joined = std::make_unique<CachedJoinedAssets>();
     joined->packNames = std::move(packNames);
     joined->customNames = std::move(unknown);
+    joined->textures = std::move(textures);
     joined->repository = JoinedAssetRepository::Open(
             *own.repository, others, std::move(customBlocks));
     if (!joined->repository) return nullptr;
     context.joinedAssets.push_back(std::move(joined));
-    return context.joinedAssets.back()->repository.get();
+    return context.joinedAssets.back().get();
 }
 
 Result<PreparedAssets> PrepareAssets(
@@ -1372,8 +1387,17 @@ Result<PreparedAssets> PrepareAssets(
         prepared.missingBlocks = UnknownBlocks(*catalog, mapInput);
     }
     if (!prepared.missingBlocks.empty()) {
-        prepared.allEnvironmentAssets = PrepareJoinedAssets(
+        const CachedJoinedAssets *joined = PrepareJoinedAssets(
                 context, prepared.missingBlocks, *mapResult.Value(), identity);
+        if (joined != nullptr) {
+            prepared.allEnvironmentAssets = joined->repository.get();
+            for (const std::string &texture : joined->textures) {
+                if (context.blockTextureCheck &&
+                    !context.blockTextureCheck(texture)) {
+                    prepared.missingTextures.push_back(texture);
+                }
+            }
+        }
     }
     if (prepared.allEnvironmentAssets != nullptr) {
         prepared.missingBlocks = UnknownBlocks(
@@ -1676,15 +1700,21 @@ bool CouldNeedPlayerFile(const ValidationState &context,
                    ETMUnlimiterVersion::None;
 }
 
+struct PlayerMap {
+    CGameCtnReplayMapInput map;
+    std::string path;  // of the player's file
+};
+
 // The replay's map with what TMUnlimiter 0.6 or 0.7 only stored in the map's own
 // file, when the player has that file and it holds any of it.
-std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
+std::optional<PlayerMap> MapFromPlayerFile(
         const ValidationState &context,
         const ReplayFile &replay) {
     const std::string &identifier = replay.ChallengeMetadata().mapIdentifier.id;
     if (!CouldNeedPlayerFile(context, replay)) return std::nullopt;
-    std::optional<CGameCtnReplayMapInput> found;
-    context.mapFileProvider(identifier, [&](ByteView file) {
+    std::optional<PlayerMap> found;
+    context.mapFileProvider(identifier, [&](ByteView file,
+                                            const std::string &path) {
         ReplayFile original;
         if (found.has_value() ||
             ReadChallengeBytes(
@@ -1694,7 +1724,9 @@ std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
             return;
         }
         CGameCtnReplayMapInput map = replay.MapInput();
-        if (map.TakeBlockMarks(original.MapInput())) found = std::move(map);
+        if (map.TakeBlockMarks(original.MapInput())) {
+            found = PlayerMap{std::move(map), path};
+        }
     });
     return found;
 }
@@ -1703,7 +1735,7 @@ std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
 struct RecordedMap {
     EMapWorld world = EMapWorld::Game;
     // Set when only the player's own file of the map has all of it.
-    std::optional<CGameCtnReplayMapInput> playerFile;
+    std::optional<PlayerMap> playerFile;
 };
 
 // Validates in the recorded world, and when that does not repeat the recording
@@ -1728,11 +1760,11 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
                            : ReproducesRecording(result);
     };
     if (validation && repeats(validation.Value().validation)) return validation;
-    std::optional<CGameCtnReplayMapInput> playerFile =
+    std::optional<PlayerMap> playerFile =
             MapFromPlayerFile(context, replay);
     if (!playerFile.has_value()) return validation;
     CGameCtnReplayMapInput stored = replay.MapInput();
-    replay.SetMapInput(*playerFile);
+    replay.SetMapInput(playerFile->map);
     EMapWorld world = EMapWorld::Game;
     tmnf::simulation::ResetGameRandomSequence();
     Result<ReplayFileValidationResult> second = ValidateInRecordedWorld(
@@ -2099,7 +2131,7 @@ RecordedMap MapOfRecording(
         const ReplayIdentity &identity) {
     if (std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint)) {
         if (known->playerFile.has_value()) {
-            replay.SetMapInput(*known->playerFile);
+            replay.SetMapInput(known->playerFile->map);
         }
         return *std::move(known);
     }
@@ -3641,6 +3673,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 (other.has_value() ||
                  (known.has_value() && known->playerFile.has_value()));
         bool usesPlayerMapFile = false;
+        std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
             !impl_->options.mapWorld.has_value() &&
             (asksForMap || other.has_value())) {
@@ -3654,7 +3687,10 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 recorded.world = *other;
             }
             usesPlayerMapFile = recorded.playerFile.has_value();
-            if (usesPlayerMapFile) difference.any = true;
+            if (usesPlayerMapFile) {
+                playerMapFile = recorded.playerFile->path;
+                difference.any = true;
+            }
             if (usesPlayerMapFile || recorded.world != mapInput.World()) {
                 mapInput = replay.MapInput();
                 mapInput.SetWorld(recorded.world);
@@ -3798,7 +3834,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
         rules.missingBlocks = prepared.Value().missingBlocks;
+        rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;
+        rules.playerMapFile = std::move(playerMapFile);
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -6356,7 +6394,8 @@ AssetSource::~AssetSource() = default;
 Result<AssetSource> CreateAssetSource(
         AssetProvider provider,
         CustomBlockProvider customBlocks,
-        MapFileProvider mapFiles) noexcept {
+        MapFileProvider mapFiles,
+        BlockTextureCheck blockTextures) noexcept {
     try {
         if (!provider) {
             return Result<AssetSource>::Failure(MakeError(
@@ -6370,7 +6409,7 @@ Result<AssetSource> CreateAssetSource(
         return Result<AssetSource>::Success(AssetSource(
                 std::make_unique<AssetSource::Impl>(AssetProviders{
                         std::move(provider), std::move(customBlocks),
-                        std::move(mapFiles)})));
+                        std::move(mapFiles), std::move(blockTextures)})));
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AllocationError(
                 ValidationStage::ContextCreation, {},

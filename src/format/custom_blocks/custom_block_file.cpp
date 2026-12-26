@@ -99,12 +99,18 @@ struct Material {
     std::optional<EPlugSurfaceMaterialId> surface;
 };
 
-std::vector<Material> ReadMaterials(Reader &in) {
+std::vector<Material> ReadMaterials(Reader &in,
+                                    std::vector<std::string> &textures) {
     std::vector<Material> materials(in.Count(5u));
     for (Material &material : materials) {
         const auto flags = static_cast<std::uint8_t>(in.Number(1u));
         material.name = in.Text();
-        if ((flags & (GameTexture | OwnTexture)) != 0u) in.Text();
+        if ((flags & (GameTexture | OwnTexture)) != 0u) {
+            std::string texture = in.Text();
+            if ((flags & GameTexture) == 0u) {
+                textures.push_back(std::move(texture));
+            }
+        }
         if ((flags & Touchable) != 0u) {
             const std::uint32_t surface = in.Number(1u);
             if (surface >= EPlugSurfaceMaterialId_Count) in.Fail();
@@ -246,7 +252,7 @@ std::optional<CustomBlockModel> ReadCustomBlockFile(const std::uint8_t *data,
     model.spawnPosition = in.Vector();
     model.identifier = in.Text();
     model.author = in.Text();
-    const std::vector<Material> materials = ReadMaterials(in);
+    const std::vector<Material> materials = ReadMaterials(in, model.textures);
     ReadPieces(in, materials, model);
     if (!in.Good() || model.identifier.empty()) return std::nullopt;
     return model;

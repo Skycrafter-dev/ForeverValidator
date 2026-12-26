@@ -370,8 +370,13 @@ struct PhysicsSandboxRaceRules {
     // The names of its blocks that neither the game's packs nor the player's
     // own block files have: the race runs without them.
     std::vector<std::string> missingBlocks;
+    // The textures of its blocks that the player does not have: only what is
+    // drawn is plain there (BlockTextureCheck).
+    std::vector<std::string> missingTextures;
     // The map was completed from the player's own file of it (MapFileProvider).
     bool usesPlayerMapFile = false;
+    // Its path (UTF-8) then. A viewer of the map has to read this file.
+    std::string playerMapFile;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

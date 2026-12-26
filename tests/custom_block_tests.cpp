@@ -54,8 +54,9 @@ public:
         Byte(4u);  // can be touched
         Text("road");
         Byte(6u);  // dirt
-        Byte(0u);
+        Byte(2u);  // a texture of the player
         Text("flag");
+        Text("Flag.dds");
         Numbers({0x09005000u, 1u, 0x09005011u, 0u, 0u, 1u, 0x0904f000u,
                  0x0904f006u, 0u, static_cast<std::uint32_t>(pieces.size())});
         bool first = true;
@@ -145,6 +146,8 @@ void Files() {
     if (!model) return;
     Check(model->identifier == "TestRoad" && model->author == "tester",
           "its name and author");
+    Check(model->textures == std::vector<std::string>{"Flag.dds"},
+          "the textures that the player drew");
     Check(model->surfaces.size() == 1u &&
                   model->surfaces[0].material == EPlugSurfaceMaterialId_Dirt &&
                   model->surfaces[0].triangles.size() == 4u,
@@ -315,6 +318,16 @@ void Folders() {
             {blocks, parent / "missing"}, add);
     Check(read == "12", "block files are read in alphabetical order");
 
+    write(blocks / "textures" / "Flag.dds", "x");
+    write(blocks / "textures" / "more" / "Inner.dds", "x");
+    const auto texture = [&](const std::string &name) {
+        return forevervalidator::native_detail::HasBlockTexture(
+                {parent / "missing", blocks}, name);
+    };
+    Check(texture("Flag.dds") && !texture("flag.dds") &&
+                  !texture("Inner.dds") && !texture("more"),
+          "a texture is found by its exact name in the textures' own folder");
+
     const fs::path tracks = parent / "Tracks";
     const auto map = [](const std::string &identifier, const char *content) {
         return std::string("GBX") + content + "<header><ident uid=\"" +
@@ -328,8 +341,10 @@ void Folders() {
         read.clear();
         forevervalidator::native_detail::ReadMapFiles(
                 {tracks, parent / "missing"}, identifier,
-                [&](forevervalidator::ByteView file) {
+                [&](forevervalidator::ByteView file, const std::string &path) {
                     read += std::to_integer<char>(file.data[3]);
+                    Check(fs::is_regular_file(fs::u8path(path)),
+                          "a map file is given with its path");
                 });
         return read;
     };
