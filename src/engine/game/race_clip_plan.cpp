@@ -820,6 +820,18 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                     if (actions[set]) actions[set](car, effects, body);
                 });
         if (plan.scripts == nullptr) return {};
+        if (triggers.scripts != nullptr && triggers.scripts->SeesClips()) {
+            plan.cellSize = cellSize;
+            for (const MediaClipTrigger &trigger : triggers.triggers) {
+                plan.clips.push_back({ConditionOf(trigger), NoRaceClipBit});
+            }
+            if (!PlaceTriggers(triggers, plan) ||
+                !NumberStartedClips(triggers, plan)) {
+                plan.clips.clear();
+                plan.clipAtCell.clear();
+                plan.cellCount = {0, 0, 0};
+            }
+        }
     }
     return plan;
 }

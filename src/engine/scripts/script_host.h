@@ -249,8 +249,9 @@ private:
 
     // ---- MediaTracker -----------------------------------------------------
 
-    // In the player of the in-game clips. The mod asks the block for its
-    // picture, which exists while the game shows the clip.
+    // The mod asks the block for its picture. All pictures of a clip exist from
+    // its start until it is stopped; at the times when a block does not show,
+    // its picture is only hidden.
     template <class Machine>
     FV_SCRIPT_HD bool IsVisible(Machine &m, std::uint32_t block) {
         const std::uint32_t clip = m.Load(block + clip_block_record::Clip);
@@ -258,13 +259,8 @@ private:
             const std::uint32_t at =
                     facts_.hostMemory + host_memory::InGameClipPlayer +
                     player * clip_player::Bytes;
-            if (m.Load(at + clip_player::Playing) == 0u ||
-                m.Load(at + clip_player::Clip) != clip) {
-                continue;
-            }
-            const float time = m.LoadReal(at + clip_player::Time);
-            if (time >= m.LoadReal(block + clip_block_record::Start) &&
-                time <= m.LoadReal(block + clip_block_record::End)) {
+            if (m.Load(at + clip_player::Playing) != 0u &&
+                m.Load(at + clip_player::Clip) == clip) {
                 return true;
             }
         }

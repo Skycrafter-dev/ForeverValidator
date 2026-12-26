@@ -100,7 +100,8 @@ inline constexpr std::uint32_t Bytes = 12u;
 namespace clip_record {
 inline constexpr std::uint32_t Tracks = 0u;
 inline constexpr std::uint32_t Name = 12u;
-inline constexpr std::uint32_t Bytes = 20u;
+inline constexpr std::uint32_t Length = 20u;  // seconds, below 0: no end
+inline constexpr std::uint32_t Bytes = 24u;
 }  // namespace clip_record
 
 namespace track_record {
@@ -186,9 +187,15 @@ inline constexpr std::uint32_t DisplaySpeed = 140u;  // whole km/h
 inline constexpr std::uint32_t StuntsScore = 144u;
 inline constexpr std::uint32_t Lap = 148u;
 inline constexpr std::uint32_t LightTrails = 152u;
+// The time of the last frame, and what the race's clips have done: the last
+// one that started, counted from 1, and a bit for those that a condition asks
+// for.
+inline constexpr std::uint32_t FrameTime = 156u;
+inline constexpr std::uint32_t LastClip = 160u;
+inline constexpr std::uint32_t StartedClips = 164u;
 // Behind it: the values of those tuning numbers, the trigger groups that the
 // car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = 156u;
+inline constexpr std::uint32_t Bytes = 172u;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 29u;
 // In ScriptFacts::tuningsOfSets, and the two bits above it: the set gives the

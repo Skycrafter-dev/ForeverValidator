@@ -247,6 +247,8 @@ ReplayVehicleSimulation::ScriptPlayer(std::uint32_t timeMs,
                                                     : scripts::RaceBeforeStart;
   player.respawnCount = scripts_->RespawnCount();
   player.lap = race_.Progress().completedLapCount;
+  player.timeMs = timeMs;
+  player.position = body.Dyna().CurrentState().position;
   return player;
 }
 
@@ -493,7 +495,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   raceStartTimeMs_.reset();
   BeginScripts(tick.timeMs, body);
   if (scripts_ != nullptr) {
-    scripts_->Initialise(body);
+    scripts_->Initialise(body, tick.timeMs);
   }
 
   for (u32 index = 0u; index < car_.WheelGetCount(); ++index) {
@@ -577,7 +579,7 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
   }
 
   if (scripts_ != nullptr) {
-    scripts_->Respawn();
+    scripts_->Respawn(body);
   }
   const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
   if (triggers) {

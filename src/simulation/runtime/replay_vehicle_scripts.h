@@ -25,7 +25,7 @@ public:
     ReplayVehicleScripts(const RaceClipPlan &plan,
                          ReplayVehicleSimulation &vehicle);
 
-    void Initialise(ReplayVehicleBody &body);
+    void Initialise(ReplayVehicleBody &body, std::uint32_t timeMs);
     // A drawn frame.
     void Frame(ReplayVehicleBody &body, const RaceScriptPlayer &player);
     void Event(forevervalidator::scripts::ScriptEvent event,
@@ -46,7 +46,7 @@ public:
     const RaceScriptPlan &Plan() const { return *plan_.scripts; }
 
     // The car gets its own numbers and the race its gravity back.
-    void Respawn();
+    void Respawn(ReplayVehicleBody &body);
     std::uint32_t RespawnCount() const { return respawnCount_; }
     bool Stopped() const { return stopped_; }
 

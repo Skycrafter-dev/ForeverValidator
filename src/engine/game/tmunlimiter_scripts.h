@@ -1,6 +1,7 @@
 #ifndef TMNF_TMUNLIMITER_SCRIPTS_H
 #define TMNF_TMUNLIMITER_SCRIPTS_H
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -84,6 +85,14 @@ struct TMUnlimiterMapScripts {
     std::vector<TMUnlimiterMediaClip> endClips;
     std::vector<TMUnlimiterMediaClip> introClip;   // one or none
     std::vector<TMUnlimiterMediaClip> globalClip;  // one or none
+
+    // Whether scripts can tell which clips the game itself is playing.
+    bool SeesClips() const {
+        return !clips.empty() &&
+               std::find(properties.begin(), properties.end(),
+                         "TrackManiaRace.inGameClipPlayer") !=
+                       properties.end();
+    }
 
     std::string mapName;
     // The identifier, collection and author of the map, its decoration and its

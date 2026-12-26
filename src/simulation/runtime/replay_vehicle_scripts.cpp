@@ -142,10 +142,11 @@ void ReplayVehicleScripts::Run(ReplayVehicleBody &body, Action action) {
     runs_ = false;
 }
 
-void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body) {
+void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body,
+                                      std::uint32_t timeMs) {
     respawnCount_ = 0u;
     stopped_ = false;
-    Run(body, [](RaceScripts<Race> &run) { return run.Initialise(); });
+    Run(body, [&](RaceScripts<Race> &run) { return run.Initialise(timeMs); });
 }
 
 void ReplayVehicleScripts::Frame(ReplayVehicleBody &body,
@@ -190,8 +191,13 @@ bool ReplayVehicleScripts::Contact(RaceScriptContact &contact,
     return handled;
 }
 
-void ReplayVehicleScripts::Respawn() {
+void ReplayVehicleScripts::Respawn(ReplayVehicleBody &body) {
     ++respawnCount_;
+    Race race(vehicle_, body);
+    RaceScripts<Race>(program_, plan_.scripts->facts,
+                      plan_.scripts->groups.data(), tables_, memory_.data(),
+                      stack_.data(), race)
+            .Respawned();
     *const_cast<std::uint32_t *>(Host(scripts::host_memory::TuningChanged)) =
             0u;
 }

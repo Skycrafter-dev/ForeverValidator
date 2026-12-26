@@ -18,6 +18,8 @@ struct RaceScriptPlayer {
     std::uint32_t lap = 0u;
     std::uint32_t stuntsScore = 0u;
     float speedKmh = 0.0f;  // forwards
+    std::uint32_t timeMs = 0u;       // of the whole race, with the countdown
+    GmVec3 position{};               // of the car's body
 };
 
 // One of ReplayScriptInputs, as scripts see it.
@@ -64,8 +66,25 @@ public:
           machine_(program, memory_, stack, host_) {}
 
     // Before the first event of a race, and when it starts again.
-    FV_SCRIPT_HD bool Initialise() {
-        return Good(machine_.Initialise());
+    FV_SCRIPT_HD bool Initialise(std::uint32_t timeMs) {
+        namespace host = forevervalidator::scripts::host_memory;
+        if (!Good(machine_.Initialise())) return false;
+        Host(host::FrameTime) = timeMs;
+        const std::uint32_t clip = Constant(
+                facts_.challenge +
+                forevervalidator::scripts::challenge_record::GlobalClip);
+        if (clip != 0u) PlayClip(host::GlobalClipPlayer, clip);
+        return true;
+    }
+
+    // The car is back at a checkpoint.
+    FV_SCRIPT_HD void Respawned() {
+        namespace host = forevervalidator::scripts::host_memory;
+        Host(host::InGameClipPlayer +
+             forevervalidator::scripts::clip_player::Playing) = 0u;
+        Host(host::LastClip) = 0u;
+        Host(host::StartedClips) = 0u;
+        Host(host::StartedClips + 4u) = 0u;
     }
 
     // One of the events that the game itself calls, only in the module without
@@ -164,15 +183,20 @@ public:
         return good;
     }
 
-    // A drawn frame: onTick, then the triggers. The mod takes the car's place
-    // before either.
+    // A drawn frame: onTick, then the triggers, then the clips that the car
+    // starts. The mod takes the car's place before either.
     FV_SCRIPT_HD bool Frame(const GmIso4 &car,
                             const RaceScriptPlayer &player) {
+        TurnClips(player.timeMs);
         if (!Event(forevervalidator::scripts::ScriptEvent::Tick, player)) {
             return false;
         }
-        if (tables_.boxCount == 0u) return true;
-        return Triggers(race_clips::CarPoint(tables_, car), player);
+        if (tables_.boxCount != 0u &&
+            !Triggers(race_clips::CarPoint(tables_, car), player)) {
+            return false;
+        }
+        if (tables_.cellCount.x != 0) StartClip(player);
+        return true;
     }
 
     FV_SCRIPT_HD std::uint32_t Returned() const {
@@ -189,6 +213,84 @@ private:
 
     FV_SCRIPT_HD std::uint32_t &Host(std::uint32_t offset) {
         return *memory_.At(facts_.hostMemory + offset);
+    }
+
+    FV_SCRIPT_HD std::uint32_t Constant(std::uint32_t address) const {
+        return program_.constants
+                [(address - forevervalidator::scripts::ConstantBase) / 4u];
+    }
+
+    // ---- MediaTracker ----------------------------------------------------
+
+    FV_SCRIPT_HD void PlayClip(std::uint32_t player, std::uint32_t clip) {
+        namespace record = forevervalidator::scripts::clip_player;
+        Host(player + record::Clip) = clip;
+        Host(player + record::Time) = 0u;
+        Host(player + record::Speed) =
+                forevervalidator::scripts::math::BitsOf(1.0f);
+        Host(player + record::Playing) = 1u;
+    }
+
+    FV_SCRIPT_HD void TurnClips(std::uint32_t timeMs) {
+        namespace host = forevervalidator::scripts::host_memory;
+        namespace record = forevervalidator::scripts::clip_player;
+        using forevervalidator::scripts::math::BitsOf;
+        using forevervalidator::scripts::math::FloatOf;
+        const float passed =
+                static_cast<float>(timeMs - Host(host::FrameTime)) * 0.001f;
+        Host(host::FrameTime) = timeMs;
+        constexpr std::uint32_t players[] = {host::InGameClipPlayer,
+                                             host::GlobalClipPlayer};
+        for (const std::uint32_t player : players) {
+            if (Host(player + record::Playing) == 0u) continue;
+            const float moved = passed * FloatOf(Host(player + record::Speed));
+            const float time = moved + FloatOf(Host(player + record::Time));
+            Host(player + record::Time) = BitsOf(time);
+            const float length = FloatOf(
+                    Constant(Host(player + record::Clip) +
+                             forevervalidator::scripts::clip_record::Length));
+            if (length >= 0.0f && length <= time) {
+                Host(player + record::Playing) = 0u;
+            }
+        }
+    }
+
+    // As race_clips::AdvanceClips, for a map whose clips change nothing by
+    // themselves.
+    FV_SCRIPT_HD void StartClip(const RaceScriptPlayer &player) {
+        namespace host = forevervalidator::scripts::host_memory;
+        const std::int32_t number =
+                race_clips::ClipAt(tables_, player.position);
+        const std::uint32_t counted = static_cast<std::uint32_t>(number + 1);
+        const std::uint64_t started =
+                Host(host::StartedClips) |
+                static_cast<std::uint64_t>(Host(host::StartedClips + 4u))
+                        << 32u;
+        if (counted == 0u || counted == Host(host::LastClip) ||
+            !race_clips::ConditionHolds(
+                    tables_.clips[number].condition, player.speedKmh,
+                    player.raceTimeMs > 0
+                            ? static_cast<std::uint32_t>(player.raceTimeMs)
+                            : 0u,
+                    started)) {
+            return;
+        }
+        Host(host::LastClip) = counted;
+        const std::uint32_t bit = tables_.clips[number].startedBit;
+        if (bit != NoRaceClipBit) {
+            Host(host::StartedClips + bit / 32u * 4u) |= 1u << bit % 32u;
+        }
+        // {how many, where their addresses are}.
+        const std::uint32_t clips =
+                Constant(facts_.challenge +
+                         forevervalidator::scripts::challenge_record::
+                                 InGameClips) +
+                forevervalidator::scripts::clip_group_record::Clips;
+        if (static_cast<std::uint32_t>(number) < Constant(clips)) {
+            PlayClip(host::InGameClipPlayer,
+                     Constant(Constant(clips + 4u) +
+                              static_cast<std::uint32_t>(number) * 4u));
+        }
     }
 
     FV_SCRIPT_HD std::uint32_t BlockRecord(std::uint32_t number) const {

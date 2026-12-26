@@ -126,9 +126,22 @@ std::uint32_t WriteNames(FactWriter &out, const std::vector<Named> &list,
     return first;
 }
 
+// A clip is over with the last block of its tracks, unless a track goes on.
+float LengthOf(const TMUnlimiterMediaClip &clip) {
+    float length = 0.0f;
+    for (const TMUnlimiterMediaTrack &track : clip.tracks) {
+        if (track.keepsPlaying) return -1.0f;
+        if (!track.blocks.empty() && track.blocks.back().end > length) {
+            length = track.blocks.back().end;
+        }
+    }
+    return length;
+}
+
 std::uint32_t WriteClip(FactWriter &out, const TMUnlimiterMediaClip &clip) {
     const std::uint32_t record = out.Reserve(clip_record::Bytes);
     out.SetText(record + clip_record::Name, clip.name);
+    out.Set(record + clip_record::Length, Bits(LengthOf(clip)));
     std::vector<std::uint32_t> tracks;
     for (const TMUnlimiterMediaTrack &track : clip.tracks) {
         tracks.push_back(out.Reserve(track_record::Bytes));
