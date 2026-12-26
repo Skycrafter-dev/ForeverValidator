@@ -14,6 +14,7 @@
 #include "engine/resources/static_solid_asset.h"
 #include "format/static_solid/static_solid_archive_assembler.h"
 #include "format/static_solid/static_solid_archive_reference.h"
+#include "format/static_solid/static_solid_loose_trees.h"
 #include <new>
 namespace {
 
@@ -68,6 +69,36 @@ const LinkedAsset *FindAsset(const std::vector<LinkedAsset> &assets,
     return nullptr;
 }
 
+std::shared_ptr<StaticSolidAsset> BuildAsset(
+        StaticSolidArchiveAssembler &archive,
+        StaticSolidArchiveId payload,
+        CPlugTree *sourceRoot) {
+    auto asset = std::make_shared<StaticSolidAsset>();
+    const auto *physical = archive.Physics(payload);
+    // Decoded descendants are source geometry, not volatile model children.
+    RootDecodedStaticTree(sourceRoot);
+
+    const auto set = [&](StaticSolidMaterialVariant variant, auto prepare) {
+        const CMwNodRef<CPlugSolid> solid =
+                BuildPrototypeSolid(sourceRoot, physical, prepare);
+        asset->SetPrototype(variant, solid.Get());
+    };
+    set(StaticSolidMaterialVariant::Base, [](CPlugTree *) {});
+    set(StaticSolidMaterialVariant::BlockMobil,
+        [](CPlugTree *root) { root->SetModelInstance(true); });
+    set(StaticSolidMaterialVariant::Replacement, [&](CPlugTree *root) {
+        root->SetModelInstance(true);
+        archive.ApplyReplacementMaterials(root, payload);
+    });
+    set(StaticSolidMaterialVariant::DecorationSkin, [&](CPlugTree *root) {
+        root->SetModelInstance(true);
+        archive.ApplyDecorationSkinMaterials(root, payload);
+    });
+    set(StaticSolidMaterialVariant::Warp,
+        [&](CPlugTree *root) { archive.ApplyWarpDecoration(root); });
+    return asset;
+}
+
 bool BuildAssets(
         StaticSolidArchiveLoadSession &payloads,
         StaticSolidArchiveAssembler &archive,
@@ -77,57 +108,12 @@ bool BuildAssets(
     payloads.ForEachPayload(
             [&](StaticSolidArchiveId payload,
                 const StaticSolidArchivePayload &payloadAsset) {
-        auto asset = std::make_shared<StaticSolidAsset>();
-        CPlugTree *sourceRoot = archive.CollisionRoot(payload);
-        const auto *physical = archive.Physics(payload);
-        // Decoded descendants are source geometry, not volatile model children.
-        RootDecodedStaticTree(sourceRoot);
-
-        CMwNodRef<CPlugSolid> base =
-                (BuildPrototypeSolid(
-            (sourceRoot),
-            (physical),
-            [](CPlugTree *) {}));
-        CMwNodRef<CPlugSolid> blockMobil = BuildPrototypeSolid(
-                        sourceRoot,
-                        physical,
-                        [](CPlugTree *root) { root->SetModelInstance(true); });
-        CMwNodRef<CPlugSolid> replacement = BuildPrototypeSolid(
-                        sourceRoot,
-                        physical,
-                        [&](CPlugTree *root) {
-                            root->SetModelInstance(true);
-                            archive.ApplyReplacementMaterials(root, payload);
-                        });
-        CMwNodRef<CPlugSolid> decorationSkin = BuildPrototypeSolid(
-                        sourceRoot,
-                        physical,
-                        [&](CPlugTree *root) {
-                            root->SetModelInstance(true);
-                            archive.ApplyDecorationSkinMaterials(root, payload);
-                        });
-        CMwNodRef<CPlugSolid> warp = BuildPrototypeSolid(
-                        sourceRoot,
-                        physical,
-                        [&](CPlugTree *root) {
-                            archive.ApplyWarpDecoration(root);
-                        });
-        asset->SetPrototype(StaticSolidMaterialVariant::Base, base.Get());
-        asset->SetPrototype(
-                StaticSolidMaterialVariant::BlockMobil,
-                blockMobil.Get());
-        asset->SetPrototype(
-                StaticSolidMaterialVariant::Replacement,
-                replacement.Get());
-        asset->SetPrototype(
-                StaticSolidMaterialVariant::DecorationSkin,
-                decorationSkin.Get());
-        asset->SetPrototype(StaticSolidMaterialVariant::Warp, warp.Get());
-
         try {
             assets.push_back({payloadAsset.SelectedDescriptorPath(),
                               payload,
-                              std::move(asset)});
+                              BuildAsset(archive,
+                                         payload,
+                                         archive.CollisionRoot(payload))});
         } catch (const std::bad_alloc &) {
             ok = false;
             return 0;
@@ -322,4 +308,28 @@ bool BuildStaticSceneFromArchive(
         return false;
     }
     return true;
+}
+
+std::optional<std::vector<StaticSolidAssetHandle>> LoadStaticSolidLooseTrees(
+        InstalledPackAssetRepository &assets,
+        const StaticSolidLooseTrees &trees) {
+    StaticSolidArchiveLoadSession session;
+    StaticSolidArchiveAssembler archive;
+    if (!session.LoadLooseTrees(assets, trees) ||
+        !archive.Assemble(session.ArchiveGraph(), session)) {
+        return std::nullopt;
+    }
+    const StaticSolidArchiveId payload = StaticSolidArchiveId::FromIndex(0u);
+    std::vector<StaticSolidAssetHandle> solids;
+    solids.reserve(trees.trees.size());
+    for (const StaticSolidLooseTrees::Tree &tree : trees.trees) {
+        if (tree.node == StaticSolidLooseTrees::NoNode) {
+            solids.emplace_back();
+            continue;
+        }
+        CPlugTree *root = archive.ModelRoot(payload, tree.node);
+        if (root == nullptr) return std::nullopt;
+        solids.push_back(BuildAsset(archive, payload, root));
+    }
+    return solids;
 }

@@ -1,7 +1,6 @@
 #include "engine/game/tmunlimiter_map_version.h"
 
 #include <algorithm>
-#include <charconv>
 #include <iterator>
 #include <string_view>
 #include <vector>
@@ -190,24 +189,6 @@ bool HasType(const BlockInfoCatalog *catalog, std::string_view name) {
                        });
 }
 
-// Version 0.7 adds block types to the game, made from its terrain:
-// "<type>_Custom" and "<type>_0" to "<type>_13".
-std::string_view TypeOfAddedVariant(std::string_view name) {
-    const std::size_t split = name.rfind('_');
-    if (split == std::string_view::npos || split == 0u) return {};
-    const std::string_view ending = name.substr(split + 1u);
-    if (ending != "Custom") {
-        unsigned number = 0u;
-        const char *const end = ending.data() + ending.size();
-        const auto read = std::from_chars(ending.data(), end, number);
-        if (read.ec != std::errc() || read.ptr != end || number > 13u ||
-            (ending.size() > 1u && ending.front() == '0')) {
-            return {};
-        }
-    }
-    return name.substr(0u, split);
-}
-
 // The names of the block types in the map, each once.
 std::vector<std::string_view> TypesIn(const CGameCtnReplayMapInput &map) {
     std::vector<std::string_view> types;
@@ -233,7 +214,9 @@ Version VersionOfBlockType(std::string_view name,
         return Version::None;
     }
     if (HasType(evidence.allBlocks, name)) return Version::V07;
-    const std::string_view original = TypeOfAddedVariant(name);
+    // Version 0.7 adds these to the game.
+    const std::string original =
+            ReadTerrainBlockName(std::string(name)).terrain;
     return !original.empty() && (HasType(evidence.ownBlocks, original) ||
                                  HasType(evidence.allBlocks, original))
                    ? Version::V07

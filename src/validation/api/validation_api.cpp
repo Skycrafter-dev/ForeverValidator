@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -19,6 +20,7 @@
 #include "engine/physics/geometry/gm_surface.h"
 #include "format/custom_blocks/custom_block_assets.h"
 #include "format/custom_blocks/custom_block_file.h"
+#include "format/pack/block_info_catalog/installed_pack_asset_repository.h"
 #include "format/pack/block_info_catalog/joined_asset_repository.h"
 #include "format/assets/replay_asset_repository.h"
 #include "format/pack/default_vehicle_pack_archive.h"
@@ -28,6 +30,7 @@
 #include "format/pack/replay_vehicle_source_bundle.h"
 #include "format/replay/replay_file.h"
 #include "format/static_solid/default_vehicle_solid_archive.h"
+#include "format/static_solid/static_solid_loose_trees.h"
 #include "engine/game/game_random_sequence.h"
 #include "engine/game/tmunlimiter_map_version.h"
 #include "engine/resources/block_info_catalog.h"
@@ -81,6 +84,8 @@ struct CachedJoinedAssets {
     std::vector<std::string> packNames;  // the map's own first
     // The names that no pack has: looked for in the player's own block files.
     std::vector<std::string> customNames;
+    // What the map brings along itself; null without any.
+    std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded;
     std::unique_ptr<ReplayAssetRepository> repository;
     // The textures that players drew for these blocks.
     std::vector<std::string> textures;
@@ -1270,9 +1275,7 @@ std::vector<std::string> UnknownBlocks(
             catalog.FindForBlock(block, &ambiguous) == nullptr &&
             !ambiguous &&
             catalog.FindTerrainOfCustomBlock(block) == nullptr) {
-            const std::string &name = block.Identifier().Name();
-            const std::string terrain = TerrainOfCustomBlock(name);
-            unknown.push_back(terrain.empty() ? name : terrain);
+            unknown.push_back(block.Identifier().Name());
         }
     }
     std::sort(unknown.begin(), unknown.end());
@@ -1280,13 +1283,14 @@ std::vector<std::string> UnknownBlocks(
     return unknown;
 }
 
-// The player's own block files of these types; nothing when there are none.
-std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
+// The player's own block files of these types. Adds the textures that players
+// drew for them.
+std::vector<CustomBlockModel> ReadCustomBlockFiles(
         const ValidationState &context,
         const std::vector<std::string> &names,
         std::vector<std::string> &textures) {
-    if (names.empty() || !context.customBlockProvider) return nullptr;
     std::vector<CustomBlockModel> models;
+    if (names.empty() || !context.customBlockProvider) return models;
     context.customBlockProvider([&](ByteView file) {
         std::optional<CustomBlockModel> model = ReadCustomBlockFile(
                 reinterpret_cast<const std::uint8_t *>(file.data), file.size);
@@ -1298,9 +1302,77 @@ std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
             models.push_back(std::move(*model));
         }
     });
-    return models.empty()
-                   ? nullptr
-                   : std::make_unique<CustomBlockAssets>(std::move(models));
+    return models;
+}
+
+// The environment whose files most of the map's block types use; `own` when
+// they use none.
+std::string EnvironmentOfFiles(const TMUnlimiterEmbeddedBlocks &blocks,
+                               const std::string &own) {
+    std::map<std::string, std::size_t> uses;
+    for (const StaticSolidLooseTrees::File &file : blocks.solids.files) {
+        ++uses[file.path.substr(0u, file.path.find('\\'))];
+    }
+    const auto most = std::max_element(
+            uses.begin(), uses.end(), [](const auto &a, const auto &b) {
+                return a.second < b.second;
+            });
+    return most == uses.end() ? own : most->first;
+}
+
+// The block types that are not the game's: those of the map itself, and the
+// player's own files of these types. Nothing when there are none.
+std::unique_ptr<CustomBlockAssets> PrepareCustomBlocks(
+        ValidationState &context,
+        const std::vector<std::string> &names,
+        std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded,
+        const CachedPackAssets &own,
+        const ReplayIdentity &identity,
+        std::vector<std::string> &textures) {
+    std::vector<CustomBlockModel> models =
+            ReadCustomBlockFiles(context, names, textures);
+    std::vector<StaticSolidAssetHandle> solids;
+    if (embedded != nullptr) {
+        const std::string environment =
+                EnvironmentOfFiles(*embedded, own.packName);
+        const CachedPackAssets *pack = &own;
+        if (environment != own.packName) {
+            Result<CachedPackAssets *> other =
+                    PreparePackAssets(context, environment, identity);
+            pack = other ? other.Value() : nullptr;
+        }
+        auto *installed =
+                pack != nullptr ? dynamic_cast<InstalledPackAssetRepository *>(
+                                          pack->repository.get())
+                                : nullptr;
+        std::optional<std::vector<StaticSolidAssetHandle>> read;
+        if (installed != nullptr) {
+            read = LoadStaticSolidLooseTrees(*installed, embedded->solids);
+        }
+        if (read.has_value()) {
+            solids = std::move(*read);
+        } else {
+            embedded = nullptr;
+        }
+    }
+    if (models.empty() && embedded == nullptr) return nullptr;
+    return std::make_unique<CustomBlockAssets>(
+            std::move(models), std::move(embedded), std::move(solids));
+}
+
+bool SameEmbeddedBlocks(const TMUnlimiterEmbeddedBlocks *left,
+                        const TMUnlimiterEmbeddedBlocks *right) {
+    if (left == right) return true;
+    // The bytes hold everything about the types but the files they use.
+    return left != nullptr && right != nullptr &&
+           left->solids.bytes == right->solids.bytes &&
+           left->types.size() == right->types.size() &&
+           std::equal(left->solids.files.begin(), left->solids.files.end(),
+                      right->solids.files.begin(), right->solids.files.end(),
+                      [](const StaticSolidLooseTrees::File &a,
+                         const StaticSolidLooseTrees::File &b) {
+                          return a.node == b.node && a.path == b.path;
+                      });
 }
 
 // The map's own pack together with those of the environments its other blocks
@@ -1309,8 +1381,18 @@ std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
 const CachedJoinedAssets *PrepareJoinedAssets(
         ValidationState &context,
         std::vector<std::string> unknown,
+        const std::shared_ptr<const TMUnlimiterEmbeddedBlocks> &embedded,
         const CachedPackAssets &own,
         const ReplayIdentity &identity) {
+    // What a terrain block is made from can be in another environment.
+    std::vector<std::string> terrains;
+    for (const std::string &name : unknown) {
+        const std::string terrain = ReadTerrainBlockName(name).terrain;
+        if (!terrain.empty()) terrains.push_back(terrain);
+    }
+    unknown.insert(unknown.end(), terrains.begin(), terrains.end());
+    std::sort(unknown.begin(), unknown.end());
+    unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
     std::vector<std::string> packNames{own.packName};
     std::vector<ReplayAssetRepository *> others;
     for (const char *packName : {"Alpine", "Speed", "Rally", "Island",
@@ -1335,13 +1417,15 @@ const CachedJoinedAssets *PrepareJoinedAssets(
         others.push_back(pack.Value()->repository.get());
     }
     for (const auto &cached : context.joinedAssets) {
-        if (cached->packNames == packNames && cached->customNames == unknown) {
+        if (cached->packNames == packNames && cached->customNames == unknown &&
+            SameEmbeddedBlocks(cached->embedded.get(), embedded.get())) {
             return cached.get();
         }
     }
     std::vector<std::string> textures;
     std::unique_ptr<CustomBlockAssets> customBlocks =
-            ReadCustomBlocks(context, unknown, textures);
+            PrepareCustomBlocks(context, unknown, embedded, own, identity,
+                                textures);
     std::sort(textures.begin(), textures.end());
     textures.erase(std::unique(textures.begin(), textures.end()),
                    textures.end());
@@ -1350,6 +1434,7 @@ const CachedJoinedAssets *PrepareJoinedAssets(
     joined->packNames = std::move(packNames);
     joined->customNames = std::move(unknown);
     joined->textures = std::move(textures);
+    joined->embedded = embedded;
     joined->repository = JoinedAssetRepository::Open(
             *own.repository, others, std::move(customBlocks));
     if (!joined->repository) return nullptr;
@@ -1391,7 +1476,8 @@ Result<PreparedAssets> PrepareAssets(
     }
     if (!prepared.missingBlocks.empty()) {
         const CachedJoinedAssets *joined = PrepareJoinedAssets(
-                context, prepared.missingBlocks, *mapResult.Value(), identity);
+                context, prepared.missingBlocks,
+                mapInput.SharedEmbeddedBlocks(), *mapResult.Value(), identity);
         if (joined != nullptr) {
             prepared.allEnvironmentAssets = joined->repository.get();
             for (const std::string &texture : joined->textures) {

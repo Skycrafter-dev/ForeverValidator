@@ -131,23 +131,29 @@ StaticSolidDecodedVisualGeometry::FromArchiveDefinition(
         }
     }
 
-    const auto decodePackedVectors =
+    const auto decodeVectors =
             [&](CGameCtnReplayStaticSolidArchivePayloadSlice records,
                 std::vector<GmVec3> &destination) {
         const StaticSolidArchiveDecodedBytes bytes =
                 decodedPayloads.Slice(
                         definition.VisualProvider().Payload(), records);
-        if (!bytes.IsAvailable() || records.RecordStride() != 4u) {
+        const u32 stride = records.RecordStride();
+        if (!bytes.IsAvailable() || (stride != 4u && stride != 12u)) {
             return;
         }
         destination.reserve(records.RecordCount());
         for (u32 index = 0u; index < records.RecordCount(); ++index) {
-            destination.push_back(UnpackSnorm10(
-                    bytes.Bytes() + static_cast<size_t>(index) * 4u));
+            const uint8_t *vector =
+                    bytes.Bytes() + static_cast<size_t>(index) * stride;
+            destination.push_back(
+                    stride == 4u ? UnpackSnorm10(vector)
+                                 : GmVec3{ReadF32(vector),
+                                          ReadF32(vector + 4u),
+                                          ReadF32(vector + 8u)});
         }
     };
-    decodePackedVectors(definition.Tangents(), geometry.tangents);
-    decodePackedVectors(definition.Binormals(), geometry.binormals);
+    decodeVectors(definition.Tangents(), geometry.tangents);
+    decodeVectors(definition.Binormals(), geometry.binormals);
     return geometry;
 }
 

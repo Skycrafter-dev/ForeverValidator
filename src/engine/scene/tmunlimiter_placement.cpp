@@ -425,3 +425,17 @@ GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
     }
     return spawn;
 }
+
+GmMat3 TMUnlimiterTypeSpawnRotation(const GmVec3 &degrees) {
+    GmMat3 rotation = IdentityRotation();
+    GmMat3 turn = IdentityRotation();
+    turn.RotateX(AngleFromDegrees(degrees.x));
+    rotation.LeftMult(turn);
+    turn = IdentityRotation();
+    turn.RotateY(AngleFromDegrees(degrees.y));
+    rotation.LeftMult(turn);
+    turn = IdentityRotation();
+    turn.RotateZ(AngleFromDegrees(degrees.z));
+    rotation.LeftMult(turn);
+    return rotation;
+}

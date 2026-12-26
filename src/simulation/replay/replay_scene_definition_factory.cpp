@@ -522,6 +522,11 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
         if (!definition) {
             return Fail("block-definition", &placement, catalogEntry);
         }
+        if (customTerrain) {
+            const std::optional<std::uint32_t> variant =
+                    ReadTerrainBlockName(placement.Identifier().Name()).variant;
+            if (variant) definition->UseVariant(*variant);
+        }
         if (definition->IsClip() &&
             !definition->InstallDefaultClipSourceSides(mapAssets_.Mobil(
                     catalogEntry->asset,

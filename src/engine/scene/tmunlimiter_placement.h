@@ -80,6 +80,10 @@ struct TMUnlimiterSpawnBlock {
 GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
                         const TMUnlimiterSpawnBlock &block);
 
+// How the start point of a block type that a map brings along is turned: about
+// x, y and z in this order, in degrees.
+GmMat3 TMUnlimiterTypeSpawnRotation(const GmVec3 &degrees);
+
 // A copy of a solid that stands with this rotation, its collision meshes
 // scaled along the world's axes.
 StaticSolidPrototype ScaledTMUnlimiterSolid(

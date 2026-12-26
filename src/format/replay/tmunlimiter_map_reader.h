@@ -4,12 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
+#include "format/custom_blocks/embedded_blocks.h"
 
 // Reads the chunks TMUnlimiter adds to a map. Every version has its own; the
 // mod's version 2.0 also writes the maps of the older ones, in one chunk that
@@ -51,6 +53,8 @@ struct TMUnlimiterMapData {
     std::vector<Change> changes;
     // The indices of 1.1 and 1.2 count only the blocks of CountsForOldIndex.
     bool oldIndices = false;
+    // Null when the map brings none along.
+    std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embeddedBlocks;
     // Without the clips' own triggers, which the game stores (ReadRaceClips).
     TMUnlimiterClips clips;
 };
@@ -60,6 +64,9 @@ struct TMUnlimiterMapData {
 struct TMUnlimiterArchive {
     std::function<bool(std::size_t *offset, std::string *name)> readName;
     std::function<bool(std::size_t *offset)> skipNode;
+    // All names so far, and more of them from a part read elsewhere.
+    std::function<std::vector<std::string>()> names;
+    std::function<bool(const std::vector<std::string> &all)> setNames;
 };
 
 // The payload is `size` bytes at `offset` of the map's body.

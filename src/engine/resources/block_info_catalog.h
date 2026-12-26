@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,8 +37,15 @@ enum class BlockInfoCatalogLandZoneHeightResult {
     Duplicate,
 };
 
-// The terrain a block "<terrain>_Custom" is made from, empty for other names.
-std::string TerrainOfCustomBlock(const std::string &blockName);
+// A block that TMUnlimiter makes from a terrain block of the game:
+// "<terrain>_Custom", or, until 1.2, "<terrain>_<n>" for one variant of a
+// terrain that lies between two others.
+struct TerrainBlockName {
+    // Empty for other names.
+    std::string terrain;
+    std::optional<std::uint32_t> variant;
+};
+TerrainBlockName ReadTerrainBlockName(const std::string &blockName);
 
 class BlockInfoCatalog {
 public:
@@ -57,8 +65,8 @@ public:
     const BlockInfoCatalogEntry *FindForBlock(
             const CGameCtnReplayMapInputBlock &block,
             bool *ambiguous = nullptr) const;
-    // TMUnlimiter adds a "<terrain>_Custom" to the game for every terrain type:
-    // an ordinary block with the terrain's models. No file describes them.
+    // The terrain that a TerrainBlockName stands for: TMUnlimiter adds an
+    // ordinary block with its models. No file describes them.
     const BlockInfoCatalogEntry *FindTerrainOfCustomBlock(
             const CGameCtnReplayMapInputBlock &block) const;
     const BlockInfoCatalogEntry *FindForIdentifierAndCollection(

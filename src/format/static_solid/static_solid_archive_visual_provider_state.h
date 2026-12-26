@@ -11,7 +11,8 @@
 class CGameCtnReplayStaticSolidVisualVertexFormat {
 public:
     static CGameCtnReplayStaticSolidVisualVertexFormat FromSerializedFlags(
-            u32 serializedFlags);
+            u32 serializedFlags,
+            bool isSprite = false);
 
     u32 FaceRecordStride() const;
     int CopyArchiveVerticesToGx(const uint8_t *sourceBytes,
@@ -21,11 +22,12 @@ public:
                                 GxVertex *destination) const;
 
 private:
-    CGameCtnReplayStaticSolidVisualVertexFormat(bool hasNormal,
-                                                bool hasColor);
+    CGameCtnReplayStaticSolidVisualVertexFormat() = default;
 
     bool hasNormal = false;
     bool hasColor = false;
+    bool packedNormal = false;
+    bool packedColor = false;
 };
 
 class CGameCtnReplayStaticSolidVisualGeometryDefinition {
@@ -39,7 +41,8 @@ public:
 
     int IsReady() const;
     u32 VertexCount() const;
-    u32 FaceRecordStride() const;
+    u32 FaceRecordStride(bool isSprite) const;
+    u32 TangentStride() const;
     void BindVertexRecords(
             CGameCtnReplayStaticSolidArchivePayloadSlice vertexRecords);
     bool AppendTexCoordStream(

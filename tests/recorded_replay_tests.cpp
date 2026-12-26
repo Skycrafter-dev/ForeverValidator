@@ -129,6 +129,8 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-13-map.Replay.Gbx",
          {}},
         {"tmunlimiter-20-car-size.Replay.Gbx", {}},
+        // Its map brings the model of one of its blocks along.
+        {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 

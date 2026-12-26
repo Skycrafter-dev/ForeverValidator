@@ -13,6 +13,7 @@
 #include "format/static_solid/static_solid_archive_assembler.h"
 #include "format/pack/installed/plug_file_pack.h"
 #include "format/static_solid/static_scene_archive_loader.h"
+#include "format/static_solid/static_solid_loose_trees.h"
 #include "format/pack/block_info_catalog/installed_pack_asset_repository.h"
 #include "format/pack/block_info_catalog/installed_pack_asset_repository_internal.h"
 #include "format/pack/installed/scene_descriptor_folder_paths.h"
@@ -726,6 +727,43 @@ void StaticSceneArchiveLoad::Free() {
     archive.Free();
     archiveModels.Free();
     selectedMissing = 0u;
+}
+
+int StaticSolidArchiveLoadSession::LoadLooseTrees(
+        InstalledPackAssetRepository &installedPackAssets,
+        const StaticSolidLooseTrees &trees) {
+    Free();
+    materialAssets = &installedPackAssets;
+    solidReferences =
+            &InstalledPackAssetRepositoryAccess::StaticSolidReferences(
+                    installedPackAssets);
+    StaticSolidArchiveCatalog inventory;
+    if (!InstallArchiveSource(installedPackAssets, inventory, *this)) {
+        return 0;
+    }
+    StaticSolidLooseTreeReader reader(trees, *this);
+    std::vector<std::string> names;
+    for (const StaticSolidLooseTrees::Tree &tree : trees.trees) {
+        if (tree.nameCount > trees.names.size()) return 0;
+        // The names between this tree and the one before are not of a tree.
+        names.assign(trees.names.begin(),
+                     trees.names.begin() +
+                             static_cast<std::ptrdiff_t>(tree.nameCount));
+        std::size_t offset = tree.offset;
+        if (reader.Read(&offset, &names) != tree.node) return 0;
+    }
+    StaticSolidArchivePayload payload{};
+    payload.payloadUncompressedSize = static_cast<u32>(trees.bytes.size());
+    CGameCtnReplayStaticSolidDescriptorDependencyQueue dependencyQueue;
+    u32 missing = 0u;
+    return AppendDecodedPayload(trees.bytes.data(),
+                                static_cast<u32>(trees.bytes.size()),
+                                &payload) &&
+           reader.RequestFiles(&dependencyQueue) &&
+           AddPayloadAsset(payload) &&
+           dependencyQueue.DecodeReachablePayloadGraph(
+                   &inventory, this, nullptr, &missing) &&
+           missing == 0u;
 }
 
 StaticSolidArchiveLoadSession::ReplayArchiveResult
