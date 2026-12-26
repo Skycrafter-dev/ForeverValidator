@@ -46,6 +46,8 @@ struct TMUnlimiterMapData {
         TMUnlimiterBlockChange change;
     };
     std::vector<Change> changes;
+    // The indices of 1.1 and 1.2 count only the blocks of CountsForOldIndex.
+    bool oldIndices = false;
     // Without the clips' own triggers, which the game stores (ReadRaceClips).
     TMUnlimiterClips clips;
 };
@@ -66,6 +68,11 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
 // The chunk of 1.1 and 1.2 has no length: moves `offset` behind it.
 bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
                              std::size_t *offset, TMUnlimiterMapData *out);
+
+// Whether 1.1 and 1.2 number a block: they leave out the terrain of the map's
+// own environment and the types that the game places by itself.
+bool CountsForOldIndex(const std::string &name, const std::string &collection,
+                       const std::string &mapCollection);
 
 // The clips a race starts, from the game's own chunk behind `offset`, with the
 // actions that version 1.3 stores in them, or 0.7 in their triggers when `map`

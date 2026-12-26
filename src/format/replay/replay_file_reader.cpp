@@ -790,6 +790,8 @@ CGameCtnReplayMapIdentifier ToMapIdentifier(ArchiveIdentifier identifier) {
     return CGameCtnReplayMapIdentifier(std::move(identifier.name));
 }
 
+constexpr Byte InvertedDirection = 4u;
+
 BlockPlacementState DecodeBlockPlacement(Nat32 flags) {
     const Nat32 archivedMobilSelection =
             (flags & BlockMobilSelectionMask) >> BlockMobilSelectionShift;
@@ -939,7 +941,11 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
             !bytes.Contains(cursor.Offset(), 8u)) {
             return std::nullopt;
         }
+        // TMUnlimiter 0.7 marks a block that is upside down here. The game drops
+        // the mark when it saves the map again, as it does for a replay.
         const Byte direction = bytes.data[cursor.Offset()];
+        const bool inverted = direction >= InvertedDirection &&
+                direction < 2u * InvertedDirection;
         const GmNat3 coordinate{
             bytes.data[cursor.Offset() + 1u],
             bytes.data[cursor.Offset() + 2u],
@@ -961,9 +967,17 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
                     CGameCtnReplayBlockPlacementId(blockIndex),
                     ToMapIdentifier(std::move(blockIdentifier)),
                     ToMapIdentifier(header.mapIdentifiers[1]),
-                    static_cast<ECardinalDir>(direction),
+                    static_cast<ECardinalDir>(
+                            inverted ? direction - InvertedDirection
+                                     : direction),
                     coordinate,
                     DecodeBlockPlacement(flags));
+            if (inverted) {
+                TMUnlimiterBlockChange change;
+                change.version = ETMUnlimiterVersion::V07;
+                change.inverted = true;
+                blocks.back().SetChange(change);
+            }
         } catch (const std::bad_alloc &) {
             return std::nullopt;
         }
@@ -1071,6 +1085,7 @@ void ReadTMUnlimiterChunks(
 // Puts what the mod stored into the map's blocks.
 bool ApplyTMUnlimiterData(
         TMUnlimiterMapData &data,
+        const std::string &mapCollection,
         std::vector<CGameCtnReplayMapInputBlock> &blocks) {
     if (data.replacesBlocks && !data.settings.blocksMissing) {
         blocks.clear();
@@ -1094,11 +1109,23 @@ bool ApplyTMUnlimiterData(
         }
         return true;
     }
+    std::vector<std::size_t> numbered;
+    if (!data.changes.empty()) {
+        numbered.reserve(blocks.size());
+        for (std::size_t index = 0u; index < blocks.size(); ++index) {
+            if (!data.oldIndices ||
+                CountsForOldIndex(blocks[index].Identifier().Name(),
+                                  blocks[index].Collection().Name(),
+                                  mapCollection)) {
+                numbered.push_back(index);
+            }
+        }
+    }
     for (const TMUnlimiterMapData::Change &entry : data.changes) {
-        if (entry.block >= blocks.size()) {
+        if (entry.block >= numbered.size()) {
             return false;
         }
-        CGameCtnReplayMapInputBlock &block = blocks[entry.block];
+        CGameCtnReplayMapInputBlock &block = blocks[numbered[entry.block]];
         GmNat3 coordinate = block.Coordinate();
         coordinate.x += 256u * entry.farther[0];
         coordinate.y += 256u * entry.farther[1];
@@ -1151,7 +1178,8 @@ ReplayFileReadError ParseChallengeBody(
             (decorationCollection.empty() ? header->mapIdentifiers[1].name
                                           : decorationCollection) == "Stadium",
             identifiers, nodes, &tmunlimiter);
-    if (!ApplyTMUnlimiterData(tmunlimiter, *blocks)) {
+    if (!ApplyTMUnlimiterData(tmunlimiter, header->mapIdentifiers[1].name,
+                              *blocks)) {
         return ReplayFileReadError::InvalidMap;
     }
     if (!ReadRaceClips(challengeBody.data, challengeBody.size, cursor.Offset(),
@@ -1174,6 +1202,14 @@ ReplayFileReadError ParseChallengeBody(
             outMap);
     if (!created) {
         return ReplayFileReadError::InvalidMap;
+    }
+    if (tmunlimiter.settings.version == ETMUnlimiterVersion::None &&
+        std::any_of(outMap->Blocks().begin(), outMap->Blocks().end(),
+                    [](const CGameCtnReplayMapInputBlock &block) {
+                        return block.Change().has_value();
+                    })) {
+        tmunlimiter.settings.version = ETMUnlimiterVersion::V07;
+        tmunlimiter.settings.contents |= TMUnlimiterChangedBlocks;
     }
     outMap->SetTMUnlimiter(tmunlimiter.settings);
     if (clips.Any()) {

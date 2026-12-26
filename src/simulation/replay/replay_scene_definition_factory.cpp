@@ -51,6 +51,8 @@ bool PrepareBlockInfo(
     } else {
         blockInfo.identifier.id.SetLocalName(catalogEntry.identifier.c_str());
     }
+    blockInfo.identifier.collection.SetLocalName(
+            catalogEntry.collection.c_str());
     blockInfo.OnNodLoaded();
     return true;
 }

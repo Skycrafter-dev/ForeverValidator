@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <set>
+#include <string_view>
 
 namespace {
 
@@ -955,6 +957,7 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     if (cursor.U8() != 0u) {
         settings.decoration = ETMUnlimiterDecoration::SkyOnly;
     }
+    data.oldIndices = true;
     const std::uint32_t count = cursor.Count(MaximumBlocks, 23u);
     data.changes.reserve(count);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
@@ -998,6 +1001,40 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     *offset = cursor.Offset();
     *out = std::move(data);
     return true;
+}
+
+bool CountsForOldIndex(const std::string &name, const std::string &collection,
+                       const std::string &mapCollection) {
+    // Block types the game places by itself: pylons and joined fields.
+    static const std::set<std::string_view> automatic = {
+            "AlpinePylonWood", "SpeedPylon", "IslandPylonMetal",
+            "PylonStadium", "RallyFieldFenceAutoTShaped",
+            "RallyFieldFenceAutoCorner", "RallyFieldFenceAutoCenter",
+            "RallyFieldAuto", "BayBuilding2Pillar", "BayBuilding2",
+            "BayBuilding1Pillar", "BayBuilding1", "BayAdvertBuilding1Pillar",
+            "StadiumInflatableTube", "StadiumInflatableSupport",
+            "StadiumInflatablePillar", "StadiumInflatableAdvert"};
+    static const std::set<std::string_view> terrain = {
+            "TundraHills", "SnowToSnow1", "SnowToSnow", "SnowToIce",
+            "Snow2ToSnow3", "Snow1ToSnow2", "Ice0ToIce", "Hills",
+            "AlpineTundra", "Snow3", "Snow2", "Snow1", "AlpineSnowBase",
+            "Ice0", "Ice",
+            "RockToRock", "DesertToRock", "DesertToRiver", "DesertToDesert2",
+            "DesertToDesert", "SpeedToCanyon", "Desert2ToDesert3", "SpeedRock",
+            "River", "Desert3", "Desert2", "SpeedBase", "Canyon",
+            "RallyRockyGrassHills", "RallyRockyGrassCliffs", "HillsToHills",
+            "Hills2ToHills3", "Hills1ToHills2", "ForestToLake",
+            "ForestToHills1", "RallyRockyGrass", "RallyHills3", "RallyHills2",
+            "RallyHills1", "RallyFlat", "Lake",
+            "IslandHills6", "IslandHills", "IslandBeach", "IslandSea",
+            "IslandGrass",
+            "CoastWaterCliff", "CoastQuay", "CoastDirtCliff", "CoastSea",
+            "CoastHarbor", "CoastDirt",
+            "BayEsplanade", "BayDocks", "BaySea", "BayHarbor",
+            "StadiumPool", "StadiumDirtHill", "StadiumDirtBorder",
+            "StadiumWater", "StadiumGrass", "StadiumDirt"};
+    return automatic.count(name) == 0u &&
+           (collection != mapCollection || terrain.count(name) == 0u);
 }
 
 constexpr std::uint32_t ClipClass = 0x03079000u;

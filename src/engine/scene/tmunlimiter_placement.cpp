@@ -280,17 +280,7 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         return prototype;
     }
     if (invert) {
-        if (change.version >= ETMUnlimiterVersion::V13) {
-            InvertSolidTree(*tree, shape);
-        } else {
-            // Before 1.3 the root kept its place: a block whose road is on the
-            // root itself does not turn over.
-            for (u32 index = 0u; index < tree->GetChildCount(); ++index) {
-                if (CPlugTree *child = tree->GetChild(index)) {
-                    InvertSolidTree(*child, shape);
-                }
-            }
-        }
+        InvertSolidTree(*tree, shape);
     }
     if (origin) {
         GmIso4 location;
