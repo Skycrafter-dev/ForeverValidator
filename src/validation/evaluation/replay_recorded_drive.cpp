@@ -96,9 +96,18 @@ public:
           definition_(definition),
           plan_(std::move(plan)),
           seed_(RecordedValidationSeed(replayFile)) {
+        // After the finish the game drives the car on its own.
+        const std::optional<std::int32_t> raceTimeMs =
+                replayFile.InputTimeline().Metadata().raceTimeMs;
+        const std::size_t racedSamples =
+                raceTimeMs.value_or(-1) < 0
+                        ? std::numeric_limits<std::size_t>::max()
+                        : replayFile.GhostTrajectory().CountThrough(
+                                  *raceTimeMs);
         // The game records the position a tick starts from.
         for (std::size_t tick = 1u; tick < plan_.ticks.size(); ++tick) {
             if (!plan_.ticks[tick].comparisonTarget.has_value()) continue;
+            if (samples_.size() == racedSamples) break;
             samples_.push_back(tick);
             // Without clips only the clock is left to find.
             if (!wholeRace && !definition_.raceClips.Active() &&
@@ -260,12 +269,7 @@ private:
             TryFrames(best, better);
         }
         if (!better.found && !definition_.blocksMoveFromRaceStart) {
-            for (const std::uint32_t periodMs : definition_.blockPeriodsMs) {
-                if (blockClockStepMs_ % periodMs == 0u) continue;
-                TryBlockClocks(best, periodMs, better);
-                if (better.found) break;
-                definition_.raceClockMs = clockMs;
-            }
+            TryBlockClocks(best, better);
         }
         if (better.found) {
             better.delays = delays;
@@ -314,61 +318,136 @@ private:
         framesInTick_ = before;
     }
 
-    // Every clock that keeps the blocks known so far where they were and moves
-    // those with this period.
-    void TryBlockClocks(const DriveRun &best, std::uint32_t periodMs,
-                        Improvement &better) {
-        const std::uint64_t knownMs = blockClockStepMs_;
-        const std::uint64_t togetherMs =
-                std::lcm(knownMs, std::uint64_t{std::lcm(periodMs, TickMs)});
-        if (togetherMs / knownMs > MostBlockClocks ||
-            togetherMs > LongRunningClockMs) {
-            return;
+    struct ClockRun {
+        std::uint32_t clockMs = 0u;
+        DriveRun run;
+    };
+
+    // Every clock that can be the one, for the blocks of one period after the
+    // other.
+    void TryBlockClocks(const DriveRun &best, Improvement &better) {
+        std::vector<std::uint32_t> steps;
+        for (const std::uint32_t periodMs : definition_.blockPeriodsMs) {
+            const std::uint64_t stepMs = std::lcm(
+                    std::uint64_t{blockClockStepMs_},
+                    std::lcm(std::uint64_t{periodMs}, std::uint64_t{TickMs}));
+            if (stepMs <= LongRunningClockMs &&
+                stepMs / blockClockStepMs_ * blockClocks_.size() <=
+                        MostBlockClocks) {
+                steps.push_back(static_cast<std::uint32_t>(stepMs));
+            }
         }
-        const std::uint32_t firstMs = definition_.raceClockMs;
-        struct Tried {
-            std::uint32_t clockMs = 0u;
-            DriveRun run;
-        };
-        std::vector<Tried> tried;
-        for (std::uint64_t addedMs = knownMs; addedMs < togetherMs;
-             addedMs += knownMs) {
-            const std::uint32_t clockMs =
-                    firstMs + static_cast<std::uint32_t>(addedMs);
-            const CrossingStart start = MotionStart(best, clockMs);
+        std::sort(steps.begin(), steps.end());
+        steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+        std::vector<ClockRun> closest;
+        std::uint32_t closestStepMs = 0u;
+        for (const std::uint32_t stepMs : steps) {
+            std::vector<ClockRun> tried = RunWithClocks(best, stepMs);
+            for (std::size_t index = 0u; index < tried.size(); ++index) {
+                if (!GainsEnough(best, tried[index].run)) break;
+                // The blocks that the car passed before have moved as well.
+                if (!HasPeriod(best, tried[index].clockMs, stepMs) ||
+                    !RepeatsFromStart(tried[index])) {
+                    continue;
+                }
+                blockClocks_.clear();
+                for (const ClockRun &one : tried) {
+                    if (!GainsEnough(best, one.run)) break;
+                    blockClocks_.push_back(one.clockMs % stepMs);
+                }
+                blockClockStepMs_ = stepMs;
+                definition_.raceClockMs = tried[index].clockMs;
+                better = {true, {}, std::move(tried[index].run), {}};
+                return;
+            }
+            closest = std::move(tried);
+            closestStepMs = stepMs;
+        }
+        // Clocks with which the car goes the same way are one.
+        closest.erase(std::unique(closest.begin(), closest.end(),
+                                  [](const ClockRun &left,
+                                     const ClockRun &right) {
+                                      return left.run.exactSamples ==
+                                                     right.run.exactSamples &&
+                                             left.run.missedBy ==
+                                                     right.run.missedBy;
+                                  }),
+                      closest.end());
+        // Only whether there was a frame matters to the blocks.
+        frameChoices_ = {{1u, 0u}, {0u, 0u}};
+        const std::uint32_t fromMs = definition_.raceClockMs;
+        for (std::size_t index = 0u;
+             index < std::min(closest.size(), MotionClocksTried); ++index) {
+            const std::uint32_t clockMs = closest[index].clockMs;
+            definition_.raceClockMs = fromMs;
+            DriveRun from = best;
+            from.recent = {MotionStart(best, clockMs)};
             definition_.raceClockMs = clockMs;
-            tried.push_back({clockMs, ContinueFrom(start, best.crossings)});
+            TryFrames(from, better);
+            if (better.found) {
+                blockClocks_ = {clockMs % closestStepMs};
+                blockClockStepMs_ = closestStepMs;
+                return;
+            }
+        }
+    }
+
+    // Those that come closest first.
+    std::vector<ClockRun> RunWithClocks(const DriveRun &best,
+                                        std::uint32_t stepMs) {
+        const std::uint32_t nowMs = definition_.raceClockMs;
+        std::vector<ClockRun> tried;
+        tried.reserve(stepMs / blockClockStepMs_ * blockClocks_.size());
+        for (std::uint32_t addedMs = 0u; addedMs < stepMs;
+             addedMs += blockClockStepMs_) {
+            for (const std::uint32_t knownMs : blockClocks_) {
+                const std::uint32_t clockMs =
+                        nowMs - nowMs % blockClockStepMs_ + knownMs + addedMs;
+                tried.push_back({clockMs, RunWithClock(best, clockMs)});
+            }
         }
         std::stable_sort(tried.begin(), tried.end(),
-                         [](const Tried &left, const Tried &right) {
+                         [](const ClockRun &left, const ClockRun &right) {
                              return left.run.exactSamples !=
                                                     right.run.exactSamples
                                      ? left.run.exactSamples >
                                                right.run.exactSamples
                                      : left.run.missedBy < right.run.missedBy;
                          });
-        const auto keep = [&](std::uint32_t clockMs) {
-            definition_.raceClockMs = clockMs;
-            blockClockStepMs_ = static_cast<std::uint32_t>(togetherMs);
-        };
-        if (!tried.empty() && GainsEnough(best, tried.front().run)) {
-            better = {true, {}, std::move(tried.front().run), {}};
-            keep(tried.front().clockMs);
-            return;
-        }
-        for (std::size_t index = 0u;
-             index < std::min(tried.size(), MotionClocksTried); ++index) {
-            const CrossingStart start =
-                    MotionStart(best, tried[index].clockMs);
-            definition_.raceClockMs = tried[index].clockMs;
-            DriveRun from = best;
-            from.recent = {start};
-            TryFrames(from, better);
-            if (better.found) {
-                keep(tried[index].clockMs);
-                return;
+        return tried;
+    }
+
+    // From a little before the first position that is not given. Leaves the
+    // clock as it was.
+    DriveRun RunWithClock(const DriveRun &best, std::uint32_t clockMs) {
+        const CrossingStart start = MotionStart(best, clockMs);
+        const std::uint32_t nowMs =
+                std::exchange(definition_.raceClockMs, clockMs);
+        DriveRun run = ContinueFrom(start, best.crossings);
+        definition_.raceClockMs = nowMs;
+        return run;
+    }
+
+    bool RepeatsFromStart(const ClockRun &tried) {
+        const std::uint32_t nowMs =
+                std::exchange(definition_.raceClockMs, tried.clockMs);
+        const bool repeats = Start() && Follow(0u, 0u, {}).exactSamples >=
+                                                tried.run.exactSamples;
+        definition_.raceClockMs = nowMs;
+        return repeats;
+    }
+
+    // A clock can put a block of another period in the right place by chance.
+    bool HasPeriod(const DriveRun &best, std::uint32_t clockMs,
+                   std::uint32_t stepMs) {
+        constexpr std::uint32_t PeriodsTried = 4u;
+        for (std::uint32_t number = 1u; number <= PeriodsTried; ++number) {
+            if (!GainsEnough(best,
+                             RunWithClock(best, clockMs + number * stepMs))) {
+                return false;
             }
         }
+        return true;
     }
 
     bool GainsEnough(const DriveRun &best, const DriveRun &run) const {
@@ -723,8 +802,11 @@ private:
     ReplayControlPlan plan_;
     std::uint32_t seed_ = 0u;
     std::size_t samplesAfterClock_ = 0u;
-    // The race's clock is known but for a multiple of this.
+    // The race's clock is known but for a multiple of this, and which ones it
+    // can be: several, as long as only blocks that stood still or that the car
+    // had to miss showed it.
     std::uint32_t blockClockStepMs_ = TickMs;
+    std::vector<std::uint32_t> blockClocks_{0u};
     // What TryScriptFrames tries now.
     std::uint32_t framesInTick_ = 0u;
     std::vector<FrameChoice> frameChoices_;
