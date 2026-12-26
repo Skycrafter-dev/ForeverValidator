@@ -2,4 +2,5 @@
 #include "../tw_gpu_k_forces.cu"
 #include "../tw_gpu_k_respond.cu"
 #include "../tw_gpu_k_detect.cu"
+#include "../tw_gpu_k_moving.cu"
 #include "../tw_gpu_queue.cu"

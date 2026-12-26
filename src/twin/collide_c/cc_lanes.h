@@ -17,6 +17,11 @@ using namespace tw::exact::lanes;
 // ---- noise-level narrow phase (lead decision 2026-11-08: contacts within gate-1 floors, decisions
 // equal to FV's except at near-ties) ---------------------------------------------------------
 
+// (the overloads of 16 lanes below would hide them from one float)
+using tw::exact::lanes::K;
+using tw::exact::lanes::Select;
+using tw::exact::lanes::Sqrt;
+
 // lane-type helpers for UnitContact (scalar float/bool for the GPU engine, F4/B4 here; F16/B16 below on AVX-512)
 TW_EXL_GENERIC float Zero(float) { return 0.0f; }
 TW_EXL_GENERIC bool NoMask(bool) { return false; }

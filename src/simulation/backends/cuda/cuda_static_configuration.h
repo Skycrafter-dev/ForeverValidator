@@ -203,6 +203,13 @@ struct CudaCarSetup {
     float scale = 1.0f;
 };
 
+// What the map's moving blocks go by.
+enum class CudaBlockClock : std::uint32_t {
+    Still,      // none of them moves
+    RaceClock,  // ReplaySimulationDefinition::raceClockMs and the time
+    RaceTime,
+};
+
 struct CudaHostStaticConfiguration {
     static constexpr std::uint32_t SchemaVersion = 2u;
 
@@ -233,6 +240,9 @@ struct CudaHostStaticConfiguration {
     RaceClipPlan raceClips;
     std::vector<CudaCarSetup> carSetups;
     std::uint32_t raceClockMs = 0u;
+    CudaBlockClock blockClock = CudaBlockClock::Still;
+    // ReplaySimulationDefinition::ticksWithoutFrame
+    std::vector<std::uint32_t> ticksWithoutFrame;
 
     void Clear() noexcept;
     bool Valid(const CudaStaticConfigurationBuildLimits &limits = {})
@@ -300,7 +310,8 @@ struct CudaPackedStaticConfigurationHeader {
     float linearSpeedCap = 0.0f;  // only with race clips
     std::uint32_t raceClockMs = 0u;
     float carScale = 1.0f;
-    std::uint32_t reserved = 0u;
+    CudaBlockClock blockClock = CudaBlockClock::Still;
+    CudaStaticConfigurationSection ticksWithoutFrame{};
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin

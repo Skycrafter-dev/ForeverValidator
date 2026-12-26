@@ -977,6 +977,11 @@ void ReplaySimulationRuntime::EstimateFinishTime(
     const bool transitionReady =
             replay.result == ReplaySimulationRunResult::Success &&
             state.finishTransitionFound && transition.has_value();
+    // A finish that moves came to the car before its first substep.
+    const bool finishedAtTickStart =
+            replay.result == ReplaySimulationRunResult::Success &&
+            !state.finishTransitionFound &&
+            state.race.Progress().raceCompleted;
     const ReplayFinishSubstep substep{
             tick.timeMs,
             tick.periodMs,
@@ -990,6 +995,9 @@ void ReplaySimulationRuntime::EstimateFinishTime(
     }
     state.race.RestoreRuntimeClone(finalRace);
     RestoreRuntimeClone(*finalRuntime);
+    if (finishedAtTickStart) {
+        state.finishTime = ReplayFinishTimeAtTickStart(tick.timeMs);
+    }
     if (!transitionReady) {
         return;
     }

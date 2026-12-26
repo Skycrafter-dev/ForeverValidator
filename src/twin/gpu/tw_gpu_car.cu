@@ -72,6 +72,25 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
             d->scales = static_cast<const float *>(d->clipScales.ptr);
             c.scales = d->scales;
         }
+        if (c.blocks != nullptr) {
+            model::MovingBlocks b = *c.blocks;
+            used = 0;
+            auto putBlocks = [&](auto &array, std::size_t count) {
+                using T = std::remove_reference_t<decltype(*array)>;
+                DevBuffer &buffer = d->blockTables[used++];
+                if (count == 0u) return true;   // (never read)
+                if (!buffer.Put(array, sizeof(T) * count, error)) return false;
+                array = static_cast<T *>(buffer.ptr);
+                return true;
+            };
+            if (!putBlocks(b.surfaces, b.surfaceCount) || !putBlocks(b.movers, b.moverCount) || !putBlocks(b.keys, b.keyCount) ||
+                !putBlocks(b.links, b.linkCount) || !putBlocks(b.cells, b.cellCount) || !putBlocks(b.tris, b.triCount) ||
+                !putBlocks(b.ticksWithoutFrame, b.tickWithoutFrameCount))
+                return false;
+            b.locate = nullptr;
+            if (!d->blocks.Put(&b, sizeof b, error)) return false;
+            c.blocks = static_cast<const model::MovingBlocks *>(d->blocks.ptr);
+        }
         if (!d->clips.Put(&c, sizeof c, error)) return false;
         d->c = static_cast<const model::TwinRaceClips *>(d->clips.ptr);
     }

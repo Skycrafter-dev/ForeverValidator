@@ -13,9 +13,11 @@
 
 namespace tw::model {
 struct CarForceConsts;
+struct MovingBlocks;
 struct WaterZone;
 }  // namespace tw::model
 namespace tw::race {
+struct TwRaceEvents;
 struct TwRaceMap;
 }
 
@@ -38,6 +40,12 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
 // ... for the shapes of a car of another size (DevPacks::shapes)
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out);
+// ... of a map with blocks that move, with them (tw_gpu_k_moving.cu). False: none is near, `out` not written.
+__device__ bool DetectMoving(const DevWorld &w, const model::MovingBlocks &blocks, const CarShapesG &car, const model::TwinState &s, const model::M3 &R,
+                             GpuContacts &out);
+// The moving race triggers that touch the car as a tick begins (TwinStages::MeetTriggers); what the search for them lost.
+__device__ std::uint32_t MeetMovingTriggers(const model::MovingBlocks &blocks, const CarShapesG &car, const race::TwRaceMap &race, model::TwinState &s,
+                                            const model::M3 &R, race::TwRaceEvents &ev);
 
 }  // namespace tw::gpu::dev
 

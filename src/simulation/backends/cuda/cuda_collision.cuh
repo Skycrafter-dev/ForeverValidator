@@ -1490,6 +1490,104 @@ __device__ inline void EllipsoidMeshPairCached(
 // Preserve octree preorder while caching only triangle leaves. Each live
 // shape still applies the authoritative bounds and triangle tests, so its
 // contacts remain an ordered subset of this conservative union query.
+struct MotionMath {
+    __device__ static float Sin(float value) { return exact::Sin(value); }
+    __device__ static float Cos(float value) { return exact::Cos(value); }
+    __device__ static float Divide(float above, float below) {
+        return exact::Divide(above, below);
+    }
+    __device__ static float FromDouble(double value) {
+        return exact::FromDouble(value);
+    }
+    __device__ static float FromUnsignedInteger(std::uint32_t value) {
+        return exact::FromUnsignedInteger(value);
+    }
+    __device__ static std::uint32_t TruncateToUint32Modulo(float value) {
+        return exact::TruncateToUint32Modulo(value);
+    }
+};
+
+__device__ inline bool Moves(
+        const CudaPackedSceneHeader *scene,
+        std::uint32_t surfaceIndex) {
+    return scene->movers.count != 0u &&
+            SceneSection<CudaSceneSurfaceMotion>(
+                    scene, scene->surfaceMotions)[surfaceIndex].mover !=
+                    CudaSceneSurfaceMotion::Still;
+}
+
+// Where a moving block is (ReplayStaticCorpus::MoveTo).
+template<typename Math = MotionMath>
+__device__ __noinline__ GmIso4 MoverLocation(
+        const CudaPackedSceneHeader *scene,
+        const CudaSceneMover &mover,
+        std::uint32_t clockMs) {
+    return tmunlimiter_motion::MovedLocation<Math>(
+            {SceneSection<tmunlimiter_motion::Key>(
+                     scene, scene->motionKeys) + mover.firstKey,
+             mover.keyCount, mover.wave},
+            mover.blockLocation, clockMs);
+}
+
+// StaticSceneModel::BoostAxis of a surface that moves.
+__device__ inline GmVec3 MovedBoostAxis(
+        const CudaPackedSceneHeader *scene,
+        std::uint32_t surfaceIndex,
+        std::uint32_t clockMs) {
+    const CudaSceneMover &mover = SceneSection<CudaSceneMover>(
+            scene, scene->movers)[SceneSection<CudaSceneSurfaceMotion>(
+            scene, scene->surfaceMotions)[surfaceIndex].mover];
+    return Scale(MoverLocation(scene, mover, clockMs).rotation.basisZ,
+                 mover.forwardLength);
+}
+
+// The contacts of a shape of the car with a surface that moves.
+template<bool TrackDiagnostics, typename Scratch>
+__device__ __noinline__ Status MovingSurfaceContacts(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        std::uint32_t surfaceIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        std::uint32_t clockMs,
+        Scratch &scratch) {
+    CudaSceneSurface surface = SceneSection<CudaSceneSurface>(
+            scene, scene->surfaces)[surfaceIndex];
+    if (surface.type != static_cast<std::uint32_t>(
+                GmSurf::EGmSurfType::Mesh)) {
+        return Status::UnsupportedGeometry;
+    }
+    const CudaSceneSurfaceMotion motion =
+            SceneSection<CudaSceneSurfaceMotion>(
+                    scene, scene->surfaceMotions)[surfaceIndex];
+    const GmIso4 *links = SceneSection<GmIso4>(
+            scene, scene->motionLinks) + motion.firstLink;
+    GmIso4 location = MoverLocation(
+            scene,
+            SceneSection<CudaSceneMover>(
+                    scene, scene->movers)[motion.mover],
+            clockMs);
+    for (std::uint32_t link = 0u; link < motion.linkCount; ++link) {
+        location = Compose(links[link], location);
+    }
+    surface.localToWorld = location;
+    surface.worldToLocal = Inverse(location);
+    if (shape.surfaceType == static_cast<std::uint32_t>(
+                GmSurf::EGmSurfType::Sphere)) {
+        SphereMesh<TrackDiagnostics>(
+                scene, configuration, surface, surfaceIndex,
+                surface.actorIndex, shape, shapeIndex, shapeWorld,
+                scratch);
+    } else {
+        EllipsoidMesh<TrackDiagnostics>(
+                scene, configuration, surface, surfaceIndex,
+                surface.actorIndex, shape, shapeIndex, shapeWorld,
+                scratch);
+    }
+    return scratch.overflow ? Status::Overflow : Status::Success;
+}
+
 __device__ inline void BuildMeshCellCache(
         const CudaPackedSceneHeader *scene,
         const CudaSceneSurface *surfaces,
@@ -1513,7 +1611,8 @@ __device__ inline void BuildMeshCellCache(
         const CudaSceneSurface &surface =
                 surfaces[hit.surfaceIndex];
         if (surface.type != static_cast<std::uint32_t>(
-                    GmSurf::EGmSurfType::Mesh)) {
+                    GmSurf::EGmSurfType::Mesh) ||
+            Moves(scene, hit.surfaceIndex)) {
             scratch.meshCacheValid = false;
             return;
         }
@@ -1639,8 +1738,13 @@ __device__ inline void OrderContactBlocks(
                 actors[blocks.firstActor[block]].itemProperties;
         const std::uint32_t group =
                 static_cast<std::uint32_t>(item.collisionGroup);
-        rank[block] = (group == 1u ? 0u : group == 3u ? 2u : 4u) +
-                (item.collisionStatic ? 1u : 0u);
+        // Bodies that are not static are looked at one after the other,
+        // then all static ones at once.
+        constexpr std::uint32_t StaticBodies = 1u << 28u;
+        rank[block] = ((group == 1u ? 0u : group == 3u ? 1u : 2u) << 29u) +
+                (item.collisionStatic
+                         ? StaticBodies
+                         : blocks.firstActor[block]);
         length[block] = blocks.end[block] -
                 (block == 0u ? 0u : blocks.end[block - 1u]);
         if (block != 0u && rank[block - 1u] > rank[block]) {
@@ -1680,6 +1784,19 @@ __device__ inline void OrderContactBlocks(
         }
         start += insertedLength;
     }
+}
+
+// A car that stands leaves it to moving triggers to look for it
+// (MeetMovingTriggers).
+__device__ inline bool MeetsMover(
+        const CudaPackedSceneHeader *scene,
+        const CudaSceneSurface &surface,
+        const CudaCandidatePhysicsState &candidate) {
+    return candidate.raceClips.meetsMovingTriggers != 0u ||
+            static_cast<std::uint32_t>(
+                    SceneSection<CudaSceneActor>(
+                            scene, scene->actors)[surface.actorIndex].
+                            itemProperties.collisionGroup) != 1u;
 }
 
 __device__ inline GmIso4 BodyPose(
@@ -2404,6 +2521,21 @@ __device__ inline Status Detect(
                     }
                     const CudaSceneSurface &surface =
                             surfaces[hit.surfaceIndex];
+                    if (detail::Moves(scene, hit.surfaceIndex)) {
+                        if (!detail::MeetsMover(
+                                    scene, surface, candidate)) {
+                            continue;
+                        }
+                        const Status status =
+                                detail::MovingSurfaceContacts<false>(
+                                        scene, configuration,
+                                        hit.surfaceIndex, shape,
+                                        shapeIndex, shapeWorld,
+                                        candidate.raceClips.blockClockMs,
+                                        scratch);
+                        if (status != Status::Success) return status;
+                        continue;
+                    }
                     if (surface.type !=
                         static_cast<std::uint32_t>(
                                 GmSurf::EGmSurfType::Mesh)) {
@@ -2530,6 +2662,21 @@ __device__ inline Status Detect(
                         surfaces[cell.surfaceIndex];
                 if constexpr (TrackDiagnostics) {
                     ++scratch.accelerationSurfaceVisits;
+                }
+                if (detail::Moves(scene, cell.surfaceIndex)) {
+                    if (!detail::MeetsMover(
+                                scene, surface, candidate)) {
+                        continue;
+                    }
+                    const Status status =
+                            detail::MovingSurfaceContacts<TrackDiagnostics>(
+                                    scene, configuration,
+                                    cell.surfaceIndex, shape, shapeIndex,
+                                    shapeWorld,
+                                    candidate.raceClips.blockClockMs,
+                                    scratch);
+                    if (status != Status::Success) return status;
+                    continue;
                 }
                 if (surface.type != static_cast<std::uint32_t>(
                             GmSurf::EGmSurfType::Mesh)) {

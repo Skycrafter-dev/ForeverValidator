@@ -557,7 +557,9 @@ HipStateConversionResult EncodeHipCandidateState(
     destination->validationSeed = validationSeed;
     destination->randomState = randomState;
     destination->controlCursor = controlCursor;
-    destination->world = source.runtime.world;
+    destination->world = {source.runtime.world.schemePeriodMs,
+                          source.runtime.world.tickTimeMs};
+    destination->raceClips.blockClockMs = source.runtime.world.blockClockMs;
     destination->incrementalRespawnCount =
             source.incrementalRespawnCount;
     if (source.runtime.finishTime.has_value()) {
@@ -624,7 +626,9 @@ HipStateConversionResult DecodeHipCandidateState(
     }
     try {
         ReplaySimulationInstanceClone result;
-        result.runtime.world = source.world;
+        result.runtime.world = {source.world.schemePeriodMs,
+                                source.world.tickTimeMs,
+                                source.raceClips.blockClockMs};
         DecodeBody(
                 source.body, source.collisionReplacementOverflow,
                 result.runtime.body);

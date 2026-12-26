@@ -448,18 +448,13 @@ void SetBlockMotion(const CGameCtnReplayMapInput &map,
             map.TMUnlimiter().motionFromRaceStart;
 }
 
-// Whether an engine lets a map's clips change the car.
-constexpr bool FollowsRaceClips(SimulationBackend backend) {
+// Whether an engine lets a map's clips change the car and moves its blocks.
+constexpr bool FollowsMapChanges(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
            backend == SimulationBackend::OptimizedCpu ||
            backend == SimulationBackend::Cuda ||
            backend == SimulationBackend::Hip ||
            backend == SimulationBackend::Twin;
-}
-
-constexpr bool FollowsMovingBlocks(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
 }
 
 // What a map has that `backend` does not simulate.
@@ -483,11 +478,11 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
         contents |= settings.contents & TMUnlimiterCustomBlocks;
     }
     const TMUnlimiterClips &clips = replay.MapInput().Clips();
-    if (clips.Any() && FollowsRaceClips(backend) &&
+    if (clips.Any() && FollowsMapChanges(backend) &&
         RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput()))) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
-    if (FollowsMovingBlocks(backend)) {
+    if (FollowsMapChanges(backend)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterMovingBlocks);
     }
     std::vector<TMUnlimiterFeature> features;
@@ -3999,6 +3994,18 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;
         rules.playerMapFile = std::move(playerMapFile);
+        PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
+        if (!definition.Value().blockPeriodsMs.empty() &&
+            !standaloneChallenge) {
+            frames.clockAtStartMs =
+                    definition.Value().raceClockMs + prestartDurationMs;
+        }
+        frames.clipStartDelays = definition.Value().raceClips.startDelays;
+        for (const std::uint32_t tickMs :
+             definition.Value().ticksWithoutFrame) {
+            frames.ticksWithoutFrame.push_back(static_cast<std::int32_t>(
+                    tickMs - prestartDurationMs));
+        }
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {

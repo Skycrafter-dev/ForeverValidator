@@ -655,6 +655,12 @@ CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
         }
 
         result.raceClockMs = source.raceClockMs;
+        if (!source.blockPeriodsMs.empty()) {
+            result.blockClock = source.blocksMoveFromRaceStart
+                    ? CudaBlockClock::RaceTime
+                    : CudaBlockClock::RaceClock;
+            result.ticksWithoutFrame = source.ticksWithoutFrame;
+        }
         build = AddRaceClips(source, result, limits);
         if (build != CudaStaticConfigurationBuildResult::Success) {
             return build;
@@ -716,7 +722,8 @@ CudaPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.sideEffects, &header.raceClips.nextSetup,
           &header.raceClips.clips, &header.raceClips.clipAtCell,
           &header.raceClips.boxes, &header.raceClips.boxGroups,
-          &header.raceClips.groups, &header.raceClips.startDelays}) {
+          &header.raceClips.groups, &header.raceClips.startDelays,
+          &header.ticksWithoutFrame}) {
         section->offset -= before;
     }
     if (ownShapes) {
@@ -796,6 +803,7 @@ bool PackCudaStaticConfiguration(
             }
         }
         packed.raceClockMs = source.raceClockMs;
+        packed.blockClock = source.blockClock;
         const std::size_t setupCount =
                 std::max<std::size_t>(source.carSetups.size(), 1u);
         packed.raceClips.setupCount =
@@ -825,7 +833,9 @@ bool PackCudaStaticConfiguration(
             !AppendSection(source.waterPlaneIndices, bytes,
                            packed.waterPlaneIndices) ||
             !AppendSection(source.waterPlanes, bytes,
-                           packed.waterPlanes)) {
+                           packed.waterPlanes) ||
+            !AppendSection(source.ticksWithoutFrame, bytes,
+                           packed.ticksWithoutFrame)) {
             return false;
         }
         if (!source.carSetups.empty() &&

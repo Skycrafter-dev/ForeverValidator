@@ -26,6 +26,10 @@ static_assert(VulkanPhysicsStateBytes % alignof(CudaCandidateState) == 0u);
 static_assert(sizeof(VulkanCandidateState) ==
               sizeof(CudaCandidateState) - sizeof(CudaRaceClipState));
 
+// The sizes the programs were compiled with (vulkan_gpu_types.slang).
+static_assert(VulkanPhysicsStateBytes == 4056u);
+static_assert(sizeof(VulkanCandidateState) == 62728u);
+
 inline VulkanCandidateState ToVulkan(const CudaCandidateState &state) {
     VulkanCandidateState result;
     const auto *from = reinterpret_cast<const unsigned char *>(&state);

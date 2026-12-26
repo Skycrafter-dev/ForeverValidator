@@ -386,6 +386,19 @@ inline bool operator!=(const PhysicsSandboxRaceRules &a,
     return !(a == b);
 }
 
+// TMUnlimiter runs a map's clips and moves its blocks once per frame, on a
+// clock that a replay does not store: what the replay's ghost shows of it.
+// Empty on a map without either.
+struct PhysicsSandboxRecordedFrames {
+    // What the race's clock showed when the race started; none for a map
+    // without blocks that move, or without a recording.
+    std::optional<std::uint32_t> clockAtStartMs;
+    // For each clip the car started, how many ticks later it began.
+    std::vector<std::uint8_t> clipStartDelays;
+    // Race times of the ticks, in order, that were not their frame's last.
+    std::vector<std::int32_t> ticksWithoutFrame;
+};
+
 struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxCollisionTriangle> collisionTriangles;
     // Car-local: the car's collision shapes at rest.
@@ -395,6 +408,7 @@ struct PhysicsSandboxSceneView {
     std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
     std::vector<PhysicsSandboxCheckpointTrigger> checkpointTriggers;
     PhysicsSandboxRaceRules raceRules;
+    PhysicsSandboxRecordedFrames recordedFrames;
     // The car's engine at full revs: the most PhysicsSandboxCarState::rpm
     // reaches (its tuning's engine input maximum).
     float engineRevsMaximum = 0.0f;

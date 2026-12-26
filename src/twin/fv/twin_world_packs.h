@@ -22,10 +22,12 @@
 
 #include "car_force_consts.h"
 #include "compile_car.h"
+#include "compile_moving_blocks.h"
 #include "engine/game/race_clip_plan.h"
 #include "race_clip_cars.h"
 #include "atlas_stage.h"
 #include "cc_stage.h"
+#include "tw_moving_stage.h"
 #include "tw_sized_collision.h"
 #include "tw_collide.h"
 #include "tw_race.h"
@@ -49,6 +51,7 @@ struct TwinWorldPacks {
     std::vector<tw::collide::CarShapes> clipShapes;   // one of clipCars each when their sizes differ, else none
     std::vector<float> clipScales;
     RaceClipPlan clipPlan;
+    MovingBlockTables movingBlocks;   // blocks that move, else empty
     tw::model::TwinRaceClips clips{};
     tw::model::WaterZone water{};
     std::vector<std::uint8_t> waterCells;
@@ -67,7 +70,9 @@ struct TwinWorldPacks {
     std::string collisionName;   // the stage's name (tw_collision_choice.h)
     std::unique_ptr<tw::atlas::AtlasCollision> collisionAtlas;   // E's atlas stage ("atlas", gen2 S1)
     std::unique_ptr<tw::collision_choice::SizedCollision> collisionSized;   // clipShapes: that stage for each size
-    const tw::step::CollisionStage *Stage() const {
+    std::unique_ptr<tw::collide::MovingCollision> collisionMoving;   // movingBlocks: that stage and the blocks that move
+    const tw::step::CollisionStage *Stage() const { return collisionMoving ? collisionMoving.get() : StillStage(); }
+    const tw::step::CollisionStage *StillStage() const {   // of what stands still
         if (collisionSized) return collisionSized.get();
         if (collisionAtlas) return collisionAtlas.get();
         return useC ? static_cast<const tw::step::CollisionStage *>(&collisionC) : static_cast<const tw::step::CollisionStage *>(&collision);

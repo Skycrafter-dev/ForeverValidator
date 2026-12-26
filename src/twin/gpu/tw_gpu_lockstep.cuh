@@ -260,7 +260,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         std::memset(&rt, 0, sizeof rt);
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)
-            BeginClipTick(P, x, L.control, L.in, ev);
+            BeginClipTick(P, x, L.control, L.in, ev, &lost);
         else
             race::TwRaceTickBegin(*P.race, x, L.control, race::TwCtlRespawnField(L.control), x.tickMs + 10u, jobs.Car(P).restAbsorb, ev);
         const race::TwTickInputs ti = race::TwCtlPhysicsInputs(L.control);
@@ -312,7 +312,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     auto endTick = [&]() {   // the tick is over (TickEnd but for the clips done): the hook, then the next tick or job
         if constexpr (Jobs::kClips) {
             const DevPacks &P = PacksAt(packs, L.world);
-            model::RunRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
+            model::EndClipTick(*P.clips, s, race::TwBodyRot(*P.race, s));
         }
         const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
@@ -599,6 +599,8 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
             if (L.i == L.n) {
                 if (raceEv.raceCompleted == 0u || !L.found) {
                     const long long e0 = clock64();
+                    if constexpr (Jobs::kClips)
+                        if (raceEv.raceCompleted != 0u) FinishAtTickStart(s);
                     endTick();
                     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - e0);
                 } else {   // TickEnd (R4.2): the completing substep's start state again, then the bracket's probes
