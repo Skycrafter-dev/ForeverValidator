@@ -217,7 +217,7 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
         if ((flags & 4u) != 0u) change.rotation = cursor.Real3();
         if ((flags & 8u) != 0u) change.scale = cursor.Real3();
         change.noCollision = (flags & 0x40u) != 0u;
-        change.movesSpawn = (flags & 0x80u) != 0u;
+        if ((flags & 0x80u) != 0u) change.spawn = ETMUnlimiterSpawn::WithBlock;
         if ((flags & 0x100u) != 0u) cursor.U32();  // its group
         change.classicTerrain = (flags & 0x200u) != 0u;
         return;
@@ -467,9 +467,19 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         if ((flags & 0x20u) != 0u) SkipIndices(cursor);  // its groups
         change.noCollision = (flags & 0x100u) != 0u;
         const std::uint32_t spawn = (flags >> 9u) & 3u;
-        change.movesSpawn = spawn != 0u;
-        if (spawn == 1u) cursor.Skip(24u);
-        change.otherRaceRules = (flags >> 11u) != 0u;
+        if (spawn == 1u) {
+            change.spawn = ETMUnlimiterSpawn::OwnPoint;
+            change.spawnPosition = cursor.Real3();
+            change.spawnRotation = cursor.Real3();
+        } else if (spawn == 2u) {
+            change.spawn = ETMUnlimiterSpawn::WithBlock;
+        }
+        const std::uint32_t respawn = (flags >> 11u) & 3u;
+        if (respawn == 1u) change.respawn = ETMUnlimiterRespawn::Always;
+        if (respawn == 2u) change.respawn = ETMUnlimiterRespawn::Never;
+        const std::uint32_t trigger = (flags >> 13u) & 3u;
+        change.noTrigger = trigger == 1u || trigger == 2u;
+        change.noCheckpoint = trigger == 1u;
         if (type == 0u) data.blocks.push_back(std::move(block));
     }
 }
@@ -575,6 +585,9 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
     if ((flags & 1u) != 0u) {
         settings.decoration = ETMUnlimiterDecoration::SkyOnly;
     }
+    if ((flags & 0x100u) != 0u) {
+        settings.decoration = ETMUnlimiterDecoration::Background;
+    }
     if ((flags & 4u) != 0u) {
         settings.decoration = ETMUnlimiterDecoration::Nothing;
     } else {
@@ -598,7 +611,10 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
             if ((block & 8u) != 0u) change.scale = cursor.Real3();
             if ((block & 0x4000u) != 0u) cursor.SkipText();
             change.inverted = (block & 0x10u) != 0u;
-            change.movesSpawn = (block & 0x40u) != 0u;
+            if ((block & 0x40u) != 0u) {
+                change.spawn = ETMUnlimiterSpawn::WithBlock;
+            }
+            change.noTrigger = change.noCheckpoint = (block & 0x1000u) != 0u;
             change.noCollision = (block & 0x200u) != 0u;
             change.classicMode = (block & 0x400u) != 0u;
             change.classicTerrain = (block & 0x800u) != 0u;

@@ -35,6 +35,20 @@ enum ETMUnlimiterContent : std::uint32_t {
 // The contents that the world build and the race follow.
 inline constexpr std::uint32_t SimulatedTMUnlimiterContents = 0u;
 
+// Where a car starts from a start or checkpoint block.
+enum class ETMUnlimiterSpawn : std::uint8_t {
+    Game,       // where the game puts it, whatever the block's change
+    OwnPoint,   // spawnPosition and spawnRotation in the block's grid cell
+    WithBlock,  // moved, turned and scaled with the block
+};
+
+// Whether a car can respawn at a checkpoint block.
+enum class ETMUnlimiterRespawn : std::uint8_t {
+    Game,
+    Always,
+    Never,
+};
+
 // How a block differs from the one the game would place.
 struct TMUnlimiterBlockChange {
     GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
@@ -45,24 +59,32 @@ struct TMUnlimiterBlockChange {
     bool classicTerrain = false;
     bool vanillaTerrain = false;
     bool classicMode = false;
-    bool movesSpawn = false;
+    ETMUnlimiterSpawn spawn = ETMUnlimiterSpawn::Game;
+    GmVec3 spawnPosition{0.0f, 0.0f, 0.0f};
+    GmVec3 spawnRotation{0.0f, 0.0f, 0.0f};  // degrees
+    ETMUnlimiterRespawn respawn = ETMUnlimiterRespawn::Game;
+    // Touching the block does nothing.
+    bool noTrigger = false;
+    // The block does not count as a checkpoint to pass.
+    bool noCheckpoint = false;
     bool noCollision = false;
-    bool otherRaceRules = false;  // respawn and trigger settings of 2.0
 
     bool Any() const {
         return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
                rotation.x != 0.0f || rotation.y != 0.0f ||
                rotation.z != 0.0f || scale.x != 1.0f || scale.y != 1.0f ||
                scale.z != 1.0f || inverted || classicTerrain ||
-               vanillaTerrain || classicMode || movesSpawn || noCollision ||
-               otherRaceRules;
+               vanillaTerrain || classicMode ||
+               spawn != ETMUnlimiterSpawn::Game ||
+               respawn != ETMUnlimiterRespawn::Game || noTrigger ||
+               noCheckpoint || noCollision;
     }
 };
 
 enum class ETMUnlimiterDecoration : std::uint8_t {
     Everything,
     SkyOnly,
-    Background,
+    Background,  // without the mobil that holds the ground around the map
     Nothing,
 };
 
