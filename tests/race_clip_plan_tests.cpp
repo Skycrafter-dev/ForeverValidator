@@ -1,7 +1,10 @@
 // What a TMUnlimiter map's MediaTracker clips and triggers do to a car: which
 // ones act where and when, and the cars they lead to.
 #include "engine/game/race_clip_plan.h"
+#include "engine/game/race_clip_steps.h"
 
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -269,9 +272,12 @@ void Followed() {
     Add(clips, {1u, 1u, 1u}, {{Effect::InvertGravity, 0.0f, {}}});
     Check(RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
           "gravity is followed");
+    Check(!RaceClipsUseMagnets(clips, ETMUnlimiterVersion::V13),
+          "gravity is no magnet");
     Add(clips, {2u, 1u, 1u}, {{Effect::MagnetsOn, 0.0f, {}}});
-    Check(!RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
-          "magnets are named");
+    Check(RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13) &&
+                  RaceClipsUseMagnets(clips, ETMUnlimiterVersion::V13),
+          "magnets are followed, and told apart");
 
     // However many clips there are, only different cars count.
     TMUnlimiterClips many;
@@ -282,6 +288,100 @@ void Followed() {
     }
     Check(RaceClipsAreSimulated(many, ETMUnlimiterVersion::V13),
           "the same change in many clips stays two cars");
+}
+
+void Magnets() {
+    const auto after = [](std::vector<Effect> effects, EMapWorld world) {
+        TMUnlimiterClips clips;
+        std::vector<TMUnlimiterClipEffect> changes;
+        for (const Effect effect : effects) changes.push_back({effect, 0.0f, {}});
+        Add(clips, {1u, 1u, 1u}, changes);
+        const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13, world);
+        return plan.setups[plan.Active() ? plan.nextSetup[0] : 0u];
+    };
+    constexpr EMapWorld World13 = EMapWorld::TMUnlimiter13;
+    constexpr EMapWorld World20 = EMapWorld::TMUnlimiter;
+    const RaceCarSetup on =
+            after({Effect::InvertGravity, Effect::MagnetsOn}, World13);
+    Check(on.magnets && !on.strongMagnets && on.gravity.y == -10.0f,
+          "magnets start with the usual gravity");
+    Check(after({Effect::MagnetsFollowSpeed}, World13).strongMagnets &&
+                  !after({Effect::MagnetsFollowSpeed,
+                          Effect::MagnetsFollowSpeed}, World13).strongMagnets,
+          "their strength is a switch");
+    Check(!after({Effect::MagnetsFollowSpeed, Effect::MagnetsOn}, World13)
+                           .strongMagnets &&
+                  after({Effect::MagnetsFollowSpeed, Effect::MagnetsOn},
+                        World20).strongMagnets,
+          "2.0 keeps it for the next time, 1.3 does not");
+    Check(!after({Effect::MagnetsOn, Effect::MagnetsOff}, World13).magnets &&
+                  after({Effect::MagnetsOn, Effect::ResetEverything}, World13)
+                          .magnets,
+          "only turning them off ends them");
+
+    GmMat3 car;
+    car.SetIdentity();
+    car.basisY = {0.6f, 0.8f, 0.0f};
+    const GmVec3 pull = race_clips::MagnetGravity(car, false, 50.0f, 100.0f,
+                                                  true);
+    const GmVec3 strong = race_clips::MagnetGravity(car, true, 50.0f, 100.0f,
+                                                    true);
+    Check(pull.x == 0.6f * -10.0f && pull.y == -8.0f &&
+                  std::fabs(strong.y + 8.0f * 11.685f) < 0.0001f,
+          "they pull towards the car's floor, stronger with its speed");
+}
+
+// Where the game with version 1.3.0.1 drew a car between two ticks.
+void DrawnCars() {
+    struct Drawn {
+        std::uint32_t from[9];  // by rows
+        std::uint32_t to[9];
+        std::uint32_t delayMs;
+        std::uint32_t up[3];
+    };
+    constexpr Drawn Cars[] = {
+            {{0xbc9232c5u, 0x3e17de4eu, 0xbf7d20b2u, 0x3a5f0880u, 0x3f7d2b23u,
+              0x3e17e08du, 0x3f7ff58cu, 0x3aecac00u, 0xbc919d60u},
+             {0xbc92abf5u, 0x3e2825cdu, 0xbf7c7bc2u, 0x39bd4c00u, 0x3f7c8630u,
+              0x3e282b08u, 0x3f7ff57cu, 0x3b295ce0u, 0xbc912a80u},
+             4u, {0x3e1e6293u, 0x3f7ceb2du, 0x3b0ac0a0u}},
+            {{0x3b3891c0u, 0x3f4f7822u, 0xbf15f927u, 0xbbcd7cc0u, 0x3f15f97du,
+              0x3f4f76a0u, 0x3f7ffe73u, 0x3ab66100u, 0x3bdc9880u},
+             {0x3bd5bba0u, 0x3f50d72fu, 0xbf140cd2u, 0xbc2c6b80u, 0x3f140f33u,
+              0x3f50d2c2u, 0x3f7ffafau, 0x3a48aa00u, 0x3c4a7700u},
+             1u, {0x3f4f9b74u, 0x3f15c898u, 0x3aae7a00u}},
+            {{0x3d3a8e88u, 0x3f6036b6u, 0xbef5fe78u, 0xbd9724ecu, 0x3ef7164du,
+              0x3f5f6b43u, 0x3f7f0916u, 0xbb8c9e00u, 0x3db16490u},
+             {0x3d3e7060u, 0x3f615d7au, 0xbef1b38au, 0xbd9ec728u, 0x3ef2dc82u,
+              0x3f607df6u, 0x3f7ef3a9u, 0xbb88b940u, 0x3db8f198u},
+             9u, {0x3f614038u, 0x3ef348f2u, 0xbb890fc0u}},
+            {{0x3d4804c8u, 0x3f6df7f3u, 0xbebb1721u, 0xbde25948u, 0x3ebcbd01u,
+              0x3f6c489au, 0x3f7e1fd8u, 0xbb998c80u, 0x3df745a0u},
+             {0x3d43e250u, 0x3f6ecbcfu, 0xbeb6e4d7u, 0xbde63c38u, 0x3eb88374u,
+              0x3f6d0ed4u, 0x3f7e151au, 0xbb873b40u, 0x3dfa0f08u},
+             7u, {0x3f6e8c82u, 0x3eb9c8a6u, 0xbb8cadc0u}},
+    };
+    const auto number = [](std::uint32_t bits) {
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    const auto matrix = [&](const std::uint32_t (&rows)[9]) {
+        GmMat3 result;
+        result.basisX = {number(rows[0]), number(rows[3]), number(rows[6])};
+        result.basisY = {number(rows[1]), number(rows[4]), number(rows[7])};
+        result.basisZ = {number(rows[2]), number(rows[5]), number(rows[8])};
+        return result;
+    };
+    for (const Drawn &car : Cars) {
+        GmMat3 drawn;
+        drawn.SetBlend(matrix(car.from), matrix(car.to),
+                       static_cast<float>(car.delayMs) / 10.0f);
+        Check(drawn.basisY.x == number(car.up[0]) &&
+                      drawn.basisY.y == number(car.up[1]) &&
+                      drawn.basisY.z == number(car.up[2]),
+              "a car between two ticks is turned as the game draws it");
+    }
 }
 
 void Sizes() {
@@ -447,6 +547,8 @@ int main() {
     Version1302();
     Multiplied();
     Followed();
+    Magnets();
+    DrawnCars();
     Sizes();
     Triggers();
     ParameterSets();
