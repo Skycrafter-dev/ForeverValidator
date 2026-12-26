@@ -228,9 +228,7 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
 }
 
 float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change) {
-    return change.version == ETMUnlimiterVersion::V13 && !OnlyInverted(change)
-                   ? std::fabs(change.scale.z)
-                   : 1.0f;
+    return OnlyInverted(change) ? 1.0f : std::fabs(change.scale.z);
 }
 
 GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
@@ -265,12 +263,14 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         const TMUnlimiterBlockShape &shape,
         TMUnlimiterBlockPart part,
         const StaticSolidPrototype &prototype) {
-    // Version 2.0 leaves the triggers and the helper as the game has them.
+    // Version 2.0 only scales the triggers, around their own origin, and leaves
+    // the helper as the game has it.
     const bool model = part == TMUnlimiterBlockPart::Model ||
                        change.version != ETMUnlimiterVersion::V20;
     const bool only = OnlyInverted(change);
     const bool invert = change.inverted && model;
-    const bool scale = HasScale(change) && !only && model;
+    const bool scale = HasScale(change) && !only &&
+                       (model || part == TMUnlimiterBlockPart::Trigger);
     const bool noCollision =
             (change.noCollision && !only) ||
             (change.noTrigger && part == TMUnlimiterBlockPart::Trigger);

@@ -29,9 +29,9 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
                             GmIso4 &location);
 
-// How long the block's own forward axis is in the race: 1.3 leaves the scale in
-// it, so a boost of a block stretched to five times its length is five times
-// as strong. 1 for the other versions.
+// How long the block's own forward axis is in the race: 1.3 and 2.0 leave the
+// scale in it, so a boost of a block stretched to five times its length is five
+// times as strong. The older versions have no scale.
 float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change);
 
 // Where a trigger goes that hangs on a block by a link. 1.1 moves and turns the
