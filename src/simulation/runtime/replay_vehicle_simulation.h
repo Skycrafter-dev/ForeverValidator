@@ -57,6 +57,10 @@ public:
         return raceClips_->setups[raceClipProgress_.setup];
     }
 
+    float CarScale() const {
+        return HasRaceClips() ? CurrentSetup().scale : 1.0f;
+    }
+
     CSceneVehicleCar &Car() { return car_; }
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
     std::optional<u32> FinishTimeMs() const;
@@ -72,10 +76,16 @@ private:
         ReplayVehicleTuningInstallation installation;
         CSceneVehicleStruct unusedStruct;
     };
+    struct WheelSize {
+        GmVec3 restPoint;
+        float rollingRadius = 0.0f;
+    };
 
     void InstallActiveTuning();
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
+    void SetWheelScale(float scale) noexcept;
+    void UpdateBody() noexcept;
     void ResetRaceClips();
     CSceneVehicleCarTuning &CurrentTuning() noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
@@ -98,6 +108,7 @@ private:
     ReplayVehicleMaterials materials_;
     ReplayVehicleTurboSound turboSound_;
     ReplayVehicleCollisionModel collisionModel_;
+    std::vector<WheelSize> wheelSizes_;  // of the car as it starts
 };
 
 #endif

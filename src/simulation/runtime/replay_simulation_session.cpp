@@ -2101,6 +2101,7 @@ ReplaySimulationSession::CurrentState() const {
                 result.passedCheckpointSlots.data(),
                 result.passedCheckpointSlots.size());
         result.wheelShapes = impl->instance.runtime->CurrentWheelShapes();
+        result.carScale = impl->instance.runtime->CarScale();
     }
     if (impl->recordContactChecks) {
         result.contactCheckShapes = impl->instance.runtime->ContactCheckShapes();

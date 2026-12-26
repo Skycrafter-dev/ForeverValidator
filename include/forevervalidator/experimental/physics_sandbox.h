@@ -421,6 +421,9 @@ struct PhysicsSandboxContactCheck {
     float rotationY = 0.0f;
     float rotationZ = 0.0f;
     float rotationW = 1.0f;
+    // The ellipsoids are this many times as large as carEllipsoids has them:
+    // a TMUnlimiter map can change the car's size during the race.
+    float carScale = 1.0f;
     std::vector<PhysicsSandboxTransform> shapes;
 };
 
@@ -461,6 +464,9 @@ struct PhysicsSandboxStateView {
     // front right, rear left, rear right). CPU backends.
     PhysicsSandboxTransform body{};
     std::array<PhysicsSandboxWheelShape, 4> wheelShapes{};
+    // The car's size, 1 unless a TMUnlimiter map changed it. The wheel shapes
+    // have it. CPU backends.
+    float carScale = 1.0f;
 };
 
 struct PhysicsSandboxCudaModifierWindow {

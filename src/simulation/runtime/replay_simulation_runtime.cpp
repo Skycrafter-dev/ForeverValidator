@@ -378,7 +378,8 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     void OnContactCheck() override {
         const std::vector<CPlugTree *> &shapes = vehicle.CollisionModel().ShapesInArchiveOrder();
         contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
-                                      body.Dyna().CurrentState().position});
+                                      body.Dyna().CurrentState().position,
+                                      vehicle.CarScale()});
         const std::size_t first = contactCheckShapes.size();
         GmIso4 identity;
         identity.SetIdentity();
@@ -1059,6 +1060,10 @@ ReplaySimulationRuntime::ContactCheckBodies() const {
 
 const std::vector<GmIso4> &ReplaySimulationRuntime::ContactCheckShapes() const {
     return state_->contactCheckShapes;
+}
+
+float ReplaySimulationRuntime::CarScale() const {
+    return state_->vehicle.CarScale();
 }
 
 std::size_t ReplaySimulationRuntime::ContactCheckShapeCount() const {

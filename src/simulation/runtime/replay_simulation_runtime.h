@@ -103,7 +103,9 @@ public:
     struct ContactCheckBody {
         GmQuat rotation{};
         GmVec3 position{};
+        float carScale = 1.0f;
     };
+    float CarScale() const;
     const std::vector<ContactCheckBody> &ContactCheckBodies() const;
     std::size_t ContactCheckShapeCount() const;
     // Each wheel's collision shape: its surface's pose on the body (its

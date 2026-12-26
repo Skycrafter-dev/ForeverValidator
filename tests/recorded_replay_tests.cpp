@@ -56,6 +56,11 @@ constexpr RecordedReplay Replays[] = {
          "a trigger that pushes the car as the race starts", MapWorld::Game},
         {"tmunlimiter-20-trigger-boost.Replay.Gbx",
          "trigger blocks that make the boosts stronger", MapWorld::Game},
+        {"tmunlimiter-20-car-size.Replay.Gbx",
+         "a trigger that makes the car half as large at the start",
+         MapWorld::Game},
+        {"tmunlimiter-13-car-size.Replay.Gbx",
+         "a clip that makes the car half as large", MapWorld::TMUnlimiter13},
         {"tmunlimiter-07-inverted-clip.Replay.Gbx",
          "an inverted clip, which stays inverted when the race rebuilds it",
          MapWorld::TMUnlimiter},
@@ -123,8 +128,8 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-trigger-mass.Replay.Gbx", {}},
         {"tmunlimiter-13-map.Replay.Gbx",
          {}},
-        {"tmunlimiter-20-car-size.Replay.Gbx",
-         {TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-20-car-size.Replay.Gbx", {}},
+        {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {

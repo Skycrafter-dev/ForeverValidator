@@ -435,6 +435,12 @@ constexpr bool FollowsRaceClips(SimulationBackend backend) {
            backend == SimulationBackend::Twin;
 }
 
+// A car that a clip or a trigger makes larger or smaller.
+constexpr bool FollowsCarScale(SimulationBackend backend) {
+    return backend == SimulationBackend::Reference ||
+           backend == SimulationBackend::OptimizedCpu;
+}
+
 // What a map has that `backend` does not simulate.
 std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
                                              SimulationBackend backend) {
@@ -456,7 +462,9 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     }
     const TMUnlimiterClips &clips = replay.MapInput().Clips();
     if (clips.Any() && FollowsRaceClips(backend) &&
-        RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput()))) {
+        RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput())) &&
+        (FollowsCarScale(backend) ||
+         !RaceClipsChangeScale(clips, ClipVersion(replay.MapInput())))) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
     std::vector<TMUnlimiterFeature> features;
@@ -2623,6 +2631,7 @@ struct PhysicsSandbox::Impl {
                                         ToPublicVector(shape.pose.translation)},
                                        ToPublicVector(shape.radii)};
         }
+        view.carScale = state->carScale;
         const std::size_t shapeCount = state->contactCheckShapeCount;
         view.contactChecks.resize(state->contactCheckBodies.size());
         for (std::size_t check = 0u; check < view.contactChecks.size(); ++check) {
@@ -2633,6 +2642,7 @@ struct PhysicsSandbox::Impl {
             out.rotationY = placed.rotation.y;
             out.rotationZ = placed.rotation.z;
             out.rotationW = placed.rotation.w;
+            out.carScale = placed.carScale;
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
                  (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {

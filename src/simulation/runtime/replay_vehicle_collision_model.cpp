@@ -74,6 +74,8 @@ bool ReplayVehicleCollisionModel::Build(
     tree.reset();
     shapes.fill(nullptr);
     archiveShapes.clear();
+    sizes.clear();
+    scale = 1.0f;
     if (!definition.IsComplete()) {
         return false;
     }
@@ -104,6 +106,9 @@ bool ReplayVehicleCollisionModel::Build(
                 root->AddOwnedChild(std::move(shape));
             }
             builtShapes[index] = shapePtr;
+            sizes.push_back({entry.shape.localBounds.halfExtents,
+                             entry.shape.localPose.Translation(),
+                             entry.wheelRole.has_value()});
             if (entry.wheelRole.has_value()) {
                 shapes[VehicleCollisionRoleIndex(*entry.wheelRole)] = shapePtr;
             }
@@ -131,4 +136,23 @@ std::unique_ptr<CPlugTree> ReplayVehicleCollisionModel::ReleaseTree() {
         tree->EnableCollisionOnAncestors();
     }
     return std::move(tree);
+}
+
+void ReplayVehicleCollisionModel::SetScale(float newScale) noexcept {
+    if (newScale == scale) {
+        return;
+    }
+    scale = newScale;
+    for (std::size_t index = 0u; index < archiveShapes.size(); ++index) {
+        const ShapeSize &size = sizes[index];
+        CPlugTree &shape = *archiveShapes[index];
+        shape.Surface()->GeometryNode()->SetRadii(
+                {size.radii.x * scale, size.radii.y * scale,
+                 size.radii.z * scale});
+        if (!size.wheel) {
+            shape.SetTranslation({size.position.x * scale,
+                                  size.position.y * scale,
+                                  size.position.z * scale});
+        }
+    }
 }

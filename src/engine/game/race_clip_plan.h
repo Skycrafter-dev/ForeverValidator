@@ -24,6 +24,7 @@ struct RaceClipPlan {
     std::vector<RaceCarSideEffects> sideEffects;
     // Setup after an action: nextSetup[setup * sideEffects.size() + action].
     std::vector<std::uint32_t> nextSetup;
+    bool changesScale = false;  // whether any setup has another scale than 1
 
     std::vector<RaceClip> clips;
 
@@ -64,6 +65,10 @@ struct RaceClipPlan {
 // Whether a plan covers everything these clips or triggers do.
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
+
+// Whether they can make a car larger or smaller.
+bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
+                          ETMUnlimiterVersion version);
 
 // Whether version 1.3.0.2 (EMapWorld::TMUnlimiter1302) does something else to
 // the car in these clips of a map of version 1.3.

@@ -314,6 +314,8 @@ void Reset(std::uint16_t number, const RaceCarSetup &original,
     ReplayVehicleTuningDefinition from = original.tuning;
     if (number == SpeedClamp) {
         car.linearSpeedCap = original.linearSpeedCap;
+    } else if (number == CarScale) {
+        car.scale = original.scale;
     } else if (const auto *real = Find(Reals, number)) {
         real->of(car.tuning) = real->of(from);
     } else if (const auto *natural = Find(Naturals, number)) {
@@ -333,6 +335,7 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
     };
     return a.gravityMode == b.gravityMode && Same(a.gravity, b.gravity) &&
            Bits(a.linearSpeedCap) == Bits(b.linearSpeedCap) &&
+           Bits(a.scale) == Bits(b.scale) &&
            std::all_of(std::begin(Reals), std::end(Reals),
                        [&](const auto &entry) {
                            return Bits(entry.of(left.tuning)) ==
@@ -402,7 +405,8 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
         ApplyNumber(change, true, original.linearSpeedCap, car.linearSpeedCap);
         return true;
     case CarScale:
-        return change.operation == Operation::None || change.value == 1.0f;
+        if (change.operation != Operation::None) car.scale = change.value;
+        return true;
     case AddSpeedX:
     case AddSpeedY:
     case AddSpeedZ:
@@ -438,6 +442,7 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
             car.tuning = original.tuning;
             car.linearSpeedCap =
                     number == ResetCar ? original.linearSpeedCap : cap;
+            if (number == ResetCar) car.scale = original.scale;
             effects.updatesBody = true;
         }
         return true;
