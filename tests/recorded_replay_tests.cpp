@@ -82,6 +82,13 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-1302-turned.Replay.Gbx",
          "blocks turned as TMUnlimiter 1.3.0.2 rounds the angles",
          MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-1302-respawn.Replay.Gbx",
+         "a respawn at a checkpoint whose clip changes the car",
+         MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-11-race-clock.Replay.Gbx",
+         "respawns that give the original car back, in a race whose clock had "
+         "long been running",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
         {"tmunlimiter-environments.Replay.Gbx",

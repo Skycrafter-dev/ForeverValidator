@@ -175,6 +175,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   const VehicleSimulationDefinition &vehicleDefinition = definition.vehicle;
   InstallReplayVehicleInitialParameters(vehicleDefinition.initialParameters,
                                         car_);
+  car_.SetRaceClock(definition.raceClockMs);
   ApplyControls(tick.controls);
   if (tick.actions.establishRaceSpawn) {
     const GmIso4 initialSpawn = body.CaptureCurrentFrame().Location();

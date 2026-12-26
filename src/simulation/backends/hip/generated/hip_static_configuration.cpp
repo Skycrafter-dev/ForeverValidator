@@ -609,6 +609,7 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
             result.waterPlanes = grid.planes;
         }
 
+        result.raceClockMs = source.raceClockMs;
         build = AddRaceClips(source, result, limits);
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
@@ -726,6 +727,7 @@ bool PackHipStaticConfiguration(
                                 shape.parentShapeIndex];
             }
         }
+        packed.raceClockMs = source.raceClockMs;
         const std::size_t setupCount =
                 std::max<std::size_t>(source.carSetups.size(), 1u);
         packed.raceClips.setupCount =

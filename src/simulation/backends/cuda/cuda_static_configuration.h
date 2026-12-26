@@ -230,6 +230,7 @@ struct CudaHostStaticConfiguration {
     // then holds the fields of each setup, one after the other.
     RaceClipPlan raceClips;
     std::vector<CudaCarSetup> carSetups;
+    std::uint32_t raceClockMs = 0u;
 
     void Clear() noexcept;
     bool Valid(const CudaStaticConfigurationBuildLimits &limits = {})
@@ -295,6 +296,7 @@ struct CudaPackedStaticConfigurationHeader {
     // The Vulkan programs know the fields up to here.
     CudaPackedRaceClips raceClips{};
     float linearSpeedCap = 0.0f;  // only with race clips
+    std::uint32_t raceClockMs = 0u;
 };
 
 bool PackCudaStaticConfiguration(

@@ -120,6 +120,7 @@ struct TwRaceMap {
     std::uint32_t requiredLaps = 1u;  // map laps if lap race, else 1 (R3.8)
     bool clearFreewheelOnCurrentTransformContact = true;  // FV parity backends (R3.5.1)
     bool shortcutMode = false;        // EChallengePlayMode::Shortcut (R3.9), not used by Stadium Race
+    std::uint32_t raceClockMs = 0u;   // ReplaySimulationDefinition::raceClockMs
 };
 
 // Checks the limits the compact state imposes (slot bitset, u16 indices).
@@ -184,7 +185,7 @@ TW_HD inline void TwRaceEventsClear(TwRaceEvents &e) {
 // (gearedDrive.scaledCurrentForce), burnout centre/radii/direction, turbo end /
 // source / phase / roulette origin, wheel surface material, peer axis / id,
 // latest contact point, position and velocities.
-TW_HD inline void TwVehicleReset(TwinState &s, float wheelRestAbsorb) {
+TW_HD inline void TwVehicleReset(TwinState &s, float wheelRestAbsorb, std::uint32_t raceClockMs) {
     // ResetPlayerControls (:410-418); gas/brake/steer are the tick input, see TwCtlPhysicsInputs
     s.steerCur = 0.0f;
     s.freewheel = 0u;
@@ -193,7 +194,7 @@ TW_HD inline void TwVehicleReset(TwinState &s, float wheelRestAbsorb) {
     s.trbScale = 0.0f;
     // ResetAirControl (:436-440)
     s.airRefresh = 0u;
-    s.airMemTickMs = 0u;
+    s.airMemTickMs = 0u - raceClockMs;
     s.airMem[0] = s.airMem[1] = s.airMem[2] = 0.0f;
     // ResetGearedDrive (:454-468)
     s.slipActive = 0u;
@@ -230,8 +231,8 @@ TW_HD inline void TwVehicleReset(TwinState &s, float wheelRestAbsorb) {
 // states reset (zero velocities), speed block 2 off, dyna parameters
 // reinstalled (force scale = groundedSolidFeedback1, linear damping 0: the
 // grounded pair), car placed at the spawn iso. Held controls survive (input).
-TW_HD inline void TwRespawnPlace(TwinState &s, const TwSpawn &spawn, float wheelRestAbsorb) {
-    TwVehicleReset(s, wheelRestAbsorb);
+TW_HD inline void TwRespawnPlace(TwinState &s, const TwSpawn &spawn, float wheelRestAbsorb, std::uint32_t raceClockMs) {
+    TwVehicleReset(s, wheelRestAbsorb, raceClockMs);
     for (int k = 0; k < 3; ++k) {
         s.pos[k] = spawn.pos[k];
         s.vel[k] = 0.0f;
@@ -273,7 +274,7 @@ TW_HD inline void TwRaceRespawns(const TwRaceMap &m, TwinState &s, std::uint32_t
                            TwRaceEvents &ev, const Placed &placed) {
     for (std::uint32_t i = 0; i < respawnCount; ++i) {
         if (!s.spawnInitialized || s.spawnIndex >= m.spawnCount) continue;  // R5.6: no location, not counted
-        TwRespawnPlace(s, m.spawns[s.spawnIndex], wheelRestAbsorb);
+        TwRespawnPlace(s, m.spawns[s.spawnIndex], wheelRestAbsorb, m.raceClockMs);
         s.respawns = static_cast<std::uint16_t>(s.respawns + 1u);
         ++ev.respawned;
         placed();
@@ -300,7 +301,7 @@ TW_HD inline void TwRaceTickBegin(const TwRaceMap &m, TwinState &s, TwinControl 
     if (c & kCtlRaceStartReset) {  // replay_vehicle_simulation.cpp:129-136
         s.trbRouletteOriginMs = tickMs;
         s.speedBlocked = 0u;
-        TwVehicleReset(s, wheelRestAbsorb);
+        TwVehicleReset(s, wheelRestAbsorb, m.raceClockMs);
     }
     TwRaceRespawns(m, s, respawnCount, wheelRestAbsorb, ev, TwNothingPlaced{});
 }

@@ -1,4 +1,4 @@
-#include "validation/evaluation/replay_recorded_clip_frames.h"
+#include "validation/evaluation/replay_recorded_drive.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -15,12 +15,22 @@
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
 #include "validation/evaluation/replay_recorded_run.h"
+#include "validation/evaluation/replay_validation_result.h"
 namespace {
 
 // A frame at 10 fps. Below that the game itself slows the race down.
 constexpr std::uint8_t MostTicksToFrame = 10u;
 // A clip can start without the car's path showing it before the next ones do.
 constexpr std::size_t CrossingsBack = 3u;
+// The race's clock changes a flight after a respawn, for as long as the clock
+// is below the car's air control time. It shows this many positions later at
+// most.
+constexpr std::size_t ClockSamples = 20u;
+// The race's clock when it has been running for longer than any air control
+// time.
+constexpr std::uint32_t LongRunningClockMs = 0x40000000u;
+constexpr std::uint32_t TickMs = 10u;
+constexpr std::uint32_t SampleMs = 100u;
 
 using Snapshot = std::shared_ptr<const ReplaySimulationInstanceClone>;
 
@@ -32,14 +42,26 @@ struct CrossingStart {
 };
 
 // The samples reproduced from the start on, and where each clip was reached.
-struct ClipRun {
+struct DriveRun {
     std::size_t exactSamples = 0u;
     std::vector<CrossingStart> crossings;
+    // One past the last sample of a flight that the race's clock changes.
+    std::size_t clockedSamples = 0u;
 };
 
-class ClipFrameSearch {
+std::uint32_t AirControlMs(const ReplaySimulationDefinition &definition) {
+    std::uint32_t longest = definition.vehicle.tuning.bodyAirResponse
+                                    .airControlMemoryTickWindow;
+    for (const RaceCarSetup &setup : definition.raceClips.setups) {
+        longest = std::max(longest, setup.tuning.bodyAirResponse
+                                            .airControlMemoryTickWindow);
+    }
+    return longest;
+}
+
+class DriveSearch {
 public:
-    ClipFrameSearch(const ReplayFile &replayFile,
+    DriveSearch(const ReplayFile &replayFile,
                     ReplaySimulationSession &session,
                     const ReplaySimulationDefinition &definition,
                     ReplayControlPlan plan)
@@ -49,17 +71,23 @@ public:
           seed_(RecordedValidationSeed(replayFile)) {
         // The game records the position a tick starts from.
         for (std::size_t tick = 1u; tick < plan_.ticks.size(); ++tick) {
-            if (plan_.ticks[tick].comparisonTarget.has_value()) {
-                samples_.push_back(tick);
+            if (!plan_.ticks[tick].comparisonTarget.has_value()) continue;
+            samples_.push_back(tick);
+            // Without clips only the clock is left to find.
+            if (!definition_.raceClips.Active() &&
+                plan_.ticks[tick].timeMs >= AirControlMs(definition_)) {
+                ++samplesAfterClock_;
+                if (samplesAfterClock_ == ClockSamples) break;
             }
         }
     }
 
-    std::vector<std::uint8_t> Run() {
+    RecordedDrive Run() {
+        RecordedDrive drive{definition_.raceClockMs, {}};
         SetDelays({});
-        if (samples_.empty() || !Start()) return {};
-        ClipRun best = Follow(0u, 0u, {});
-        std::vector<std::uint8_t> delays;
+        if (samples_.empty() || !Start()) return drive;
+        DriveRun best = Follow(0u, 0u, {});
+        std::vector<std::uint8_t> &delays = drive.clipStartDelays;
         while (best.exactSamples < samples_.size()) {
             const std::size_t reached = best.crossings.size();
             Improvement better;
@@ -71,23 +99,28 @@ public:
             if (!better.found && reached >= 2u) {
                 TryDelays(best, delays, reached - 2u, 2u, better);
             }
+            if (!better.found &&
+                best.exactSamples < best.clockedSamples + ClockSamples) {
+                TryClocks(best, delays, better);
+            }
             if (!better.found) break;
+            drive.raceClockMs = definition_.raceClockMs;
             delays = std::move(better.delays);
             best = std::move(better.run);
         }
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
-        return delays;
+        return drive;
     }
 
 private:
     struct Improvement {
         bool found = false;
         std::vector<std::uint8_t> delays;
-        ClipRun run;
+        DriveRun run;
     };
 
     // Every delay of the crossings from first on, count of them.
-    void TryDelays(const ClipRun &best, const std::vector<std::uint8_t> &delays,
+    void TryDelays(const DriveRun &best, const std::vector<std::uint8_t> &delays,
                    std::size_t first, std::size_t count,
                    Improvement &better) {
         std::vector<std::uint8_t> tried = delays;
@@ -97,7 +130,7 @@ private:
                   tried.end(), std::uint8_t{0u});
         for (;;) {
             if (tried != current) {
-                ClipRun run = Continue(best, first, tried);
+                DriveRun run = Continue(best, first, tried);
                 if (run.exactSamples >
                     std::max(best.exactSamples, better.run.exactSamples)) {
                     better = {true, tried, std::move(run)};
@@ -111,6 +144,46 @@ private:
             if (crossing == tried.size()) break;
             ++tried[crossing];
         }
+    }
+
+    // Leaves the best clock in the definition.
+    void TryClocks(const DriveRun &best,
+                   const std::vector<std::uint8_t> &delays,
+                   Improvement &better) {
+        const std::uint32_t current = definition_.raceClockMs;
+        std::uint32_t found = current;
+        SetDelays(delays);
+        const auto tryClock = [&](std::uint32_t clockMs) {
+            if (clockMs == current) return;
+            definition_.raceClockMs = clockMs;
+            if (!Start()) return;
+            DriveRun run = Follow(0u, 0u, {});
+            if (run.exactSamples >
+                std::max(best.exactSamples, better.run.exactSamples)) {
+                better = {true, delays, std::move(run)};
+                found = clockMs;
+            }
+        };
+        tryClock(0u);
+        tryClock(LongRunningClockMs);
+        if (!better.found) {
+            // The time ran out during the flights before the first position
+            // that is not given.
+            const std::uint32_t airControlMs = AirControlMs(definition_);
+            const std::uint32_t lastMs =
+                    plan_.ticks[samples_[best.exactSamples]].timeMs;
+            const std::uint32_t firstMs =
+                    plan_.ticks[samples_[best.exactSamples -
+                                         std::min(best.exactSamples,
+                                                  ClockSamples)]]
+                            .timeMs;
+            for (std::uint32_t endMs = lastMs;
+                 endMs > firstMs && endMs < airControlMs && !better.found;
+                 endMs -= TickMs) {
+                tryClock(airControlMs - endMs);
+            }
+        }
+        definition_.raceClockMs = found;
     }
 
     bool Start() {
@@ -127,7 +200,7 @@ private:
                     all.begin());
     }
 
-    ClipRun Continue(const ClipRun &from, std::size_t crossing,
+    DriveRun Continue(const DriveRun &from, std::size_t crossing,
                      const std::vector<std::uint8_t> &delays) {
         const CrossingStart &start = from.crossings[crossing];
         SetDelays(delays);
@@ -148,9 +221,9 @@ private:
     }
 
     // Drives on from a recorded position to the first one it does not give.
-    ClipRun Follow(std::size_t sample, std::size_t tick,
+    DriveRun Follow(std::size_t sample, std::size_t tick,
                    std::vector<CrossingStart> crossings) {
-        ClipRun run{sample, std::move(crossings)};
+        DriveRun run{sample, std::move(crossings)};
         CrossingStart before;
         for (; run.exactSamples < samples_.size(); ++run.exactSamples) {
             const std::size_t end = samples_[run.exactSamples];
@@ -164,6 +237,11 @@ private:
             const Snapshot now = session_.CaptureRuntimeClone();
             if (now == nullptr) break;
             const RaceClipProgress &clips = now->runtime.vehicle.raceClips;
+            // Without a contact since the car was reset.
+            if (now->runtime.vehicle.car.airControl.memoryTick ==
+                0u - definition_.raceClockMs) {
+                run.clockedSamples = run.exactSamples + 1u;
+            }
             while (run.crossings.size() <
                    clips.crossing + (clips.waited != 0u ? 1u : 0u)) {
                 run.crossings.push_back(before);
@@ -190,47 +268,58 @@ private:
     ReplaySimulationDefinition definition_;
     ReplayControlPlan plan_;
     std::uint32_t seed_ = 0u;
+    std::size_t samplesAfterClock_ = 0u;
     // The ticks that start from a recorded position.
     std::vector<std::size_t> samples_;
 };
 
 }  // namespace
 
-std::vector<std::uint8_t> RecordedClipStartDelays(
+RecordedDrive FindRecordedDrive(
         const ReplayFile &replayFile,
         ReplayValidationMode validationMode,
         const ReplaySimulationSession &prepared,
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration) {
-    if (!simulationDefinition.raceClips.Active() ||
-        !configuration.IsValid() || !replayFile.HasValidationInput() ||
+    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}};
+    if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
         !replayFile.CompatibilityMetadata().IsCompatible() ||
         replayFile.GhostTrajectory().Empty()) {
-        return {};
+        return unknown;
     }
     ReplayControlPlan plan;
     if (!BuildRecordedControlPlan(replayFile, validationMode, configuration,
                                   &plan)) {
-        return {};
+        return unknown;
     }
     const std::unique_ptr<ReplaySimulationSession> session =
             prepared.ClonePrepared(
                     forevervalidator::SimulationBackend::OptimizedCpu);
-    if (!session) return {};
+    if (!session) return unknown;
     ConfigureRecordedRace(replayFile, *session);
     // A validation runs in its own scope already, and scopes do not nest.
     std::optional<tmnf::simulation::DeterministicExecutionScope>
             deterministicScope;
     if (!tmnf::simulation::DeterministicExecutionScope::IsActive()) {
         deterministicScope.emplace();
-        if (!deterministicScope->Established()) return {};
+        if (!deterministicScope->Established()) return unknown;
     }
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
-    std::vector<std::uint8_t> delays =
-            ClipFrameSearch(replayFile, *session, simulationDefinition,
+    RecordedDrive drive =
+            DriveSearch(replayFile, *session, simulationDefinition,
                             std::move(plan))
                     .Run();
     tmnf::simulation::RestoreGameRandomState(randomState);
-    return delays;
+    return drive;
+}
+
+bool CouldBeAnotherDrive(
+        const ReplayValidationResult &validation,
+        const ReplaySimulationDefinition &simulationDefinition) {
+    if (!validation.firstExactDeviation.has_value()) return false;
+    return simulationDefinition.raceClips.Active() ||
+           validation.firstExactDeviation->comparisonOrdinal <
+                   AirControlMs(simulationDefinition) / SampleMs +
+                           ClockSamples;
 }

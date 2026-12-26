@@ -1,5 +1,5 @@
-#ifndef TMNF_REPLAY_RECORDED_CLIP_FRAMES_H
-#define TMNF_REPLAY_RECORDED_CLIP_FRAMES_H
+#ifndef TMNF_REPLAY_RECORDED_DRIVE_H
+#define TMNF_REPLAY_RECORDED_DRIVE_H
 
 #include <cstdint>
 #include <vector>
@@ -10,20 +10,32 @@
 struct ReplaySimulationDefinition;
 class ReplayFile;
 class ReplaySimulationSession;
+struct ReplayValidationResult;
 
-// The game starts the clip a car has reached with the next frame it draws, and
-// a replay does not store when those were drawn: only the recorded positions
-// show it (see RaceClipPlan::startDelays).
-//
-// Returns the delays with which the recorded inputs give the most of the
-// recorded positions exactly, none when they give all of them without or when
-// the map has no clips that change the car. `prepared` is the replay's map, on
-// any backend; it is not changed.
-std::vector<std::uint8_t> RecordedClipStartDelays(
+// What changes a drive, a replay does not store and only its recorded
+// positions show.
+struct RecordedDrive {
+    // ReplaySimulationDefinition::raceClockMs.
+    std::uint32_t raceClockMs = 0u;
+    // The game starts the clip a car has reached with the next frame it draws
+    // (RaceClipPlan::startDelays).
+    std::vector<std::uint8_t> clipStartDelays;
+};
+
+// Returns the drive with which the recorded inputs give the most of the
+// recorded positions exactly: `simulationDefinition`'s clock and no delays when
+// they give all of them. `prepared` is the replay's map, on any backend; it is
+// not changed.
+RecordedDrive FindRecordedDrive(
         const ReplayFile &replayFile,
         ReplayValidationMode validationMode,
         const ReplaySimulationSession &prepared,
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration);
+
+// Whether the recorded race leaves the recorded positions, even by the least,
+// where another drive could be why.
+bool CouldBeAnotherDrive(const ReplayValidationResult &validation,
+                         const ReplaySimulationDefinition &simulationDefinition);
 
 #endif

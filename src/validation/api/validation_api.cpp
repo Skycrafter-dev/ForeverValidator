@@ -43,7 +43,7 @@
 #include "simulation/backends/hip/hip_state_bridge.h"
 #endif
 #include "simulation/control/replay_control_plan.h"
-#include "validation/evaluation/replay_recorded_clip_frames.h"
+#include "validation/evaluation/replay_recorded_drive.h"
 #include "validation/evaluation/replay_recorded_countdown.h"
 #include "validation/evaluation/replay_validation_session.h"
 #include "validation/api/physics_sandbox_static_scene_test_access.h"
@@ -1393,6 +1393,12 @@ bool ReproducesRecording(const ReplayValidationResult &validation) {
            !validation.firstExactDeviation.has_value();
 }
 
+void SetRecordedDrive(RecordedDrive drive,
+                      ReplaySimulationDefinition &definition) {
+    definition.raceClockMs = drive.raceClockMs;
+    definition.raceClips.startDelays = std::move(drive.clipStartDelays);
+}
+
 // Builds the map and drives the recorded input on it, compared with the ghost.
 Result<ReplayFileValidationResult> ValidateInWorld(
         const ReplayFile &replayFile,
@@ -1478,12 +1484,15 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             validation = validate();
         }
     }
-    if (validation && definition.Value().raceClips.Active() &&
-        !ReproducesRecording(validation.Value().validation)) {
-        definition.Value().raceClips.startDelays = RecordedClipStartDelays(
-                replayFile, route.validationMode, simulationSession,
-                definition.Value(), configuration);
-        if (!definition.Value().raceClips.startDelays.empty()) {
+    if (validation && CouldBeAnotherDrive(validation.Value().validation,
+                                          definition.Value())) {
+        SetRecordedDrive(
+                FindRecordedDrive(replayFile, route.validationMode,
+                                  simulationSession, definition.Value(),
+                                  configuration),
+                definition.Value());
+        if (definition.Value().raceClockMs != 0u ||
+            !definition.Value().raceClips.startDelays.empty()) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
         }
@@ -3543,11 +3552,14 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     {std::numeric_limits<std::uint32_t>::max(),
                      impl_->options.tickDurationMs, prestartDurationMs, {},
                      SandboxInputTimeBaseMs});
-            definition.Value().raceClips.startDelays = RecordedClipStartDelays(
-                    replay, route.validationMode, *session, definition.Value(),
-                    {std::numeric_limits<std::uint32_t>::max(),
-                     impl_->options.tickDurationMs, prestartDurationMs, {},
-                     SandboxInputTimeBaseMs});
+            SetRecordedDrive(
+                    FindRecordedDrive(
+                            replay, route.validationMode, *session,
+                            definition.Value(),
+                            {std::numeric_limits<std::uint32_t>::max(),
+                             impl_->options.tickDurationMs, prestartDurationMs,
+                             {}, SandboxInputTimeBaseMs}),
+                    definition.Value());
         }
 
         std::vector<PhysicsSandboxInputEvent> inputs;

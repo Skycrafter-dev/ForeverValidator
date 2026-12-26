@@ -436,7 +436,7 @@ void CSceneVehicleCar::ResetFrameHistory(void) {
 
 void CSceneVehicleCar::ResetAirControl(void) {
   airControl.refreshMemory = false;
-  airControl.memoryTick = 0;
+  airControl.memoryTick = 0u - raceClockMs;
   airControl.memoryAngular = SceneVehicleMath::Zero();
 }
 

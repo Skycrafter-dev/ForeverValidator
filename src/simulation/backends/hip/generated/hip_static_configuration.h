@@ -231,6 +231,7 @@ struct HipHostStaticConfiguration {
     // then holds the fields of each setup, one after the other.
     RaceClipPlan raceClips;
     std::vector<HipCarSetup> carSetups;
+    std::uint32_t raceClockMs = 0u;
 
     void Clear() noexcept;
     bool Valid(const HipStaticConfigurationBuildLimits &limits = {})
@@ -296,6 +297,7 @@ struct HipPackedStaticConfigurationHeader {
     // The Vulkan programs know the fields up to here.
     HipPackedRaceClips raceClips{};
     float linearSpeedCap = 0.0f;  // only with race clips
+    std::uint32_t raceClockMs = 0u;
 };
 
 bool PackHipStaticConfiguration(
