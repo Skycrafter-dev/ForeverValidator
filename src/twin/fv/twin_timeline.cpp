@@ -107,7 +107,7 @@ TwinTimelineSegmentResult ExecuteTwinTimelineSegment(const TwinTimelineSegmentRe
 
         // 2. start state (after T = 2600)
         tw::model::TwinState state;
-        if (!tw::fv::ImportFvClone(*world, *request.start, request.validationSeed, &state, &diag))
+        if (!tw::fv::ImportFvClone(*world, *request.start, &state, &diag))
             return Fail(ReplaySimulationRunResult::TwinExecutionFailed, diag);
         if (request.tickCount == 0u) {
             TwinTimelineSegmentResult done;

@@ -29,6 +29,7 @@ struct TwinRaceClips {
     const collide::CarShapes *shapes = nullptr;
     const float *scales = nullptr;
     const std::uint32_t *afterRespawn = nullptr;   // the setup that a respawn brings each to; null: always the first
+    std::uint32_t magnets = 0u;             // one of the cars at least has them
     std::uint32_t waitsForStart = 0u;       // triggers: nothing before the race start, and once right before its first step
     const MovingBlocks *blocks = nullptr;   // null: none moves
     std::uint32_t carCount = 0u, clipCount = 0u, boxGroupCount = 0u, groupCount = 0u;   // the arrays' sizes, for a copy
@@ -41,7 +42,55 @@ struct RaceClipCar {
     std::uint32_t tickMs, raceStartMs;
     bool contact;                  // any wheel
     std::uint32_t groundedPrev;    // TwinState::groundedPrev
+    std::uint32_t magnetPull;      // TwinState::magnetPull
 };
+
+// ---- magnets: the car falls along its own up axis --------------------------------------------------------------------
+// As the game drew the car when the tick before ended: where that tick started. TwinState::magnetPull keeps that up axis
+// from one tick to the next (two octahedral coordinates of 15 bits, 1e-4 rad) and whether the pull followed the speed;
+// 0: the magnets do not pull yet, the gravity is the setup's.
+constexpr std::uint32_t kPullPresent = 1u << 31, kPullStrong = 1u << 30;
+
+TW_HD inline std::uint32_t PackPull(const V3 &up, bool strong) {
+    const float size = fabsf_(up.x) + fabsf_(up.y) + fabsf_(up.z);
+    float a = up.x / size, b = up.z / size;
+    if (up.y < 0.0f) {   // the lower half, folded out over the corners
+        const float x = a, z = b;
+        a = (1.0f - fabsf_(z)) * (x < 0.0f ? -1.0f : 1.0f);
+        b = (1.0f - fabsf_(x)) * (z < 0.0f ? -1.0f : 1.0f);
+    }
+    const auto bits = [](float v) { return static_cast<std::uint32_t>((v + 1.0f) * 16383.0f + 0.5f) & 0x7fffu; };
+    return kPullPresent | (strong ? kPullStrong : 0u) | bits(a) << 15 | bits(b);
+}
+TW_HD inline V3 UnpackPull(std::uint32_t pull) {
+    const auto value = [](std::uint32_t bits) { return static_cast<float>(static_cast<int>(bits & 0x7fffu) - 16383) / 16383.0f; };
+    float a = value(pull >> 15), b = value(pull);
+    const float y = 1.0f - fabsf_(a) - fabsf_(b);
+    if (y < 0.0f) {
+        const float x = a, z = b;
+        a = (1.0f - fabsf_(z)) * (x < 0.0f ? -1.0f : 1.0f);
+        b = (1.0f - fabsf_(x)) * (z < 0.0f ? -1.0f : 1.0f);
+    }
+    const float size = 1.0f / tw::math::sqrt(a * a + y * y + b * b);
+    return v3(a * size, y * size, b * size);
+}
+
+// CarTickIn::gravity once the tick's transitions are done, and the pull after this tick. `rot`: the car's rotation.
+TW_HD inline void PullByMagnets(const CarForceConsts &k, TwinState &s, const M3 &rot, CarTickIn &in) {
+    if ((k.changes & kCarMagnets) == 0u) return;
+    GmVec3 g{k.gravity[0], k.gravity[1], k.gravity[2]};
+    if (s.magnetPull != 0u) {
+        const V3 up = UnpackPull(s.magnetPull);
+        GmMat3 car{};
+        car.basisY = {up.x, up.y, up.z};
+        g = race_clips::MagnetGravity(car, (s.magnetPull & kPullStrong) != 0u, s.localSpeedPrev[2], k.linearSpeedCap, false);
+    }
+    in.gravity[0] = g.x;
+    in.gravity[1] = g.y;
+    in.gravity[2] = g.z;
+    // (nothing changes the gravity after the finish)
+    if (s.raceCompleted == 0u) s.magnetPull = PackPull(rot.c1, (k.changes & kCarStrongMagnets) != 0u);
+}
 
 TW_HD inline RaceClipProgress ProgressOf(const RaceClipState &s) {
     RaceClipProgress p;
@@ -95,6 +144,8 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     car.vel[0] = speed.x;
     car.vel[1] = speed.y;
     car.vel[2] = speed.z;
+    const std::uint32_t pull = car.magnetPull;
+    if ((clips.cars[state.setup].changes & kCarMagnets) == 0u) car.magnetPull = 0u;
     // Mass, centre, inertia and the engine's limit come with the setup: only CSceneVehicleCar::UpdateBodyFromTuning
     // changes them (CompileRaceClipCars checks it). The pair of force scale and damping follows the wheels' contacts of
     // this moment then, and else stays what it was until the car's next forces.
@@ -110,7 +161,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
             car.groundedPrev = prev | kOldFeedback;
         }
     }
-    return moved || car.groundedPrev != prev;
+    return moved || car.groundedPrev != prev || car.magnetPull != pull;
 }
 
 // rot: the car's rotation (race::TwBodyRot).
@@ -124,9 +175,11 @@ TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s, const M
     car.raceStartMs = s.trbRouletteOriginMs;   // the race-start reset sets it, nothing else does
     car.contact = (s.contact[0] | s.contact[1] | s.contact[2] | s.contact[3]) != 0u;
     car.groundedPrev = s.groundedPrev;
+    car.magnetPull = s.magnetPull;
     if (!RunRaceClips(clips, s.raceClips, car)) return;
     for (int i = 0; i < 3; ++i) s.vel[i] = car.vel[i];
     s.groundedPrev = static_cast<std::uint8_t>(car.groundedPrev);
+    s.magnetPull = car.magnetPull;
 }
 
 // The map's blocks after a tick (after RunRaceClips; of a completed race too).
@@ -155,6 +208,7 @@ TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) 
     ResetRaceClips(clips.tables, progress);
     if (clips.afterRespawn != nullptr) progress.setup = clips.afterRespawn[before];
     SetProgress(s.raceClips, progress);
+    s.magnetPull = 0u;
     if (clips.waitsForStart != 0u || before == 0u) return;
     float oldScale, oldDamping, scale, damping;
     Feedback(clips.cars[before], true, &oldScale, &oldDamping);

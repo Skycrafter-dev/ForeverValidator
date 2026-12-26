@@ -480,6 +480,7 @@ public:
                     if (policy_.clips != nullptr) {
                         in_.oldScale[l] = ctx_[l].in.oldScale;
                         in_.oldDamping[l] = ctx_[l].in.oldDamping;
+                        for (int a = 0; a < 3; ++a) in_.gravity[a][l] = ctx_[l].in.gravity[a];
                     }
                     wasCompleted_[l] = RaceCompleted(l);
                     tick_.wheelContacts[l] = 0u;
@@ -942,9 +943,11 @@ private:
         car.raceStartMs = s_.trbRouletteOriginMs[0][l];
         car.contact = (s_.contact[0][l] | s_.contact[1][l] | s_.contact[2][l] | s_.contact[3][l]) != 0u;
         car.groundedPrev = s_.groundedPrev[0][l];
+        car.magnetPull = s_.magnetPull[0][l];
         if (!model::RunRaceClips(*policy_.clips, aos_[l].raceClips, car)) return;
         for (int a = 0; a < 3; ++a) s_.vel[a][l] = car.vel[a];
         s_.groundedPrev[0][l] = car.groundedPrev;
+        s_.magnetPull[0][l] = car.magnetPull;
         tfSync_ &= ~(1u << l);
     }
 

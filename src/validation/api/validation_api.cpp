@@ -458,11 +458,6 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
            backend == SimulationBackend::Twin;
 }
 
-constexpr bool FollowsMagnets(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
-}
-
 // What a map has that `backend` does not simulate.
 std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
                                              SimulationBackend backend) {
@@ -487,8 +482,7 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     const ETMUnlimiterVersion version = ClipVersion(replay.MapInput());
     const bool magnets = clips.Any() && RaceClipsUseMagnets(clips, version);
     if (clips.Any() && FollowsMapChanges(backend) &&
-        RaceClipsAreSimulated(clips, version) &&
-        (FollowsMagnets(backend) || !magnets)) {
+        RaceClipsAreSimulated(clips, version)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
     if (FollowsMapChanges(backend)) {

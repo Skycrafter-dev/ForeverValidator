@@ -125,11 +125,23 @@ __device__ inline void Run(
     const RaceCarUpdate update = AdvanceRaceClips(
             Tables(first), {body.rotation, body.position}, speedKmh,
             raceTimeMs, progress, body.linearSpeed);
+    const HipPackedStaticConfigurationHeader *before =
+            CarConfiguration(first, candidate);
+    if (before->magnets != 0u) {
+        state.gravity = ::race_clips::MagnetGravity(
+                candidate.body.write.rotation, before->strongMagnets != 0u,
+                candidate.vehicle.frameHistory.physicsPrevious.forwardSpeed,
+                before->linearSpeedCap,
+                first->raceClips.strongMagnetsOf13 != 0u);
+    }
     state.SetProgress(progress);
     const HipPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
     if (update.setup) {
         detail::InstallSetup(candidate, configuration);
+        if (configuration->magnets == 0u || before->magnets == 0u) {
+            state.gravity = configuration->gravity;
+        }
     }
     if (update.body) {
         detail::UpdateBody(candidate, configuration);
@@ -161,6 +173,7 @@ __device__ inline void Reset(
     RaceClipProgress progress = candidate.raceClips.Progress();
     ResetRaceClips(Tables(first), progress);
     candidate.raceClips.SetProgress(progress);
+    candidate.raceClips.gravity = first->gravity;
     detail::InstallSetup(candidate, first);
 }
 

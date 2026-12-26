@@ -181,7 +181,7 @@ inline std::uint32_t AirTickEligible(const CarForceConsts &k, const AirTables &t
         const double bound = detail::Len3d(v0) + t.dt * t.gMaxNorm;
         if (!(bound < static_cast<double>(k.linearSpeedCap) * (1.0 - 1.0e-5))) return kAirSpeedCap;
     }
-    if (s.inWater) return kAirWater;
+    if (s.inWater || (k.changes & kCarMagnets) != 0u) return kAirWater;   // (no table for a gravity that turns)
     if (water != nullptr && water->enabled) {
         // In water needs surface - lowerY > 0.5 at a substep-start pose. lowerY >= COM.y - r with r the
         // water box's reach from the COM; COM.y is concave over the tick (gravity down), so its

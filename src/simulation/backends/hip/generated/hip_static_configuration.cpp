@@ -320,6 +320,9 @@ HipStaticConfigurationBuildResult AddRaceClips(
         HipCarSetup setup;
         setup.tuning = result.tuning;
         setup.linearSpeedCap = car.linearSpeedCap;
+        setup.gravity = car.gravity;
+        setup.magnets = car.magnets;
+        setup.strongMagnets = car.strongMagnets;
         setup.scale = car.scale;
         // Only version 2.0, which has the triggers, makes the wheels roll with
         // another radius, and works the body out with a car of the usual size.
@@ -712,6 +715,9 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
     header.tuning = setup.tuning;
     header.linearSpeedCap = setup.linearSpeedCap;
     header.wheels = setup.wheels;
+    header.gravity = setup.gravity;
+    header.magnets = setup.magnets ? 1u : 0u;
+    header.strongMagnets = setup.strongMagnets ? 1u : 0u;
     header.carScale = setup.scale;
     const std::uint64_t before = index * sizeof(header);
     header.totalSize -= before;
@@ -812,6 +818,9 @@ bool PackHipStaticConfiguration(
                 static_cast<std::uint32_t>(source.carSetups.size());
         packed.raceClips.waitsForStart =
                 source.raceClips.WaitsForStart() ? 1u : 0u;
+        packed.raceClips.hasMagnets = source.raceClips.hasMagnets ? 1u : 0u;
+        packed.raceClips.strongMagnetsOf13 =
+                source.raceClips.strongMagnetsOf13 ? 1u : 0u;
         packed.raceClips.cellSize = source.raceClips.cellSize;
         packed.raceClips.firstCell = source.raceClips.firstCell;
         packed.raceClips.cellCount = source.raceClips.cellCount;

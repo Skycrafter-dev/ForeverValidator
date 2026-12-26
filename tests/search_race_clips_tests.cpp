@@ -43,12 +43,16 @@ struct Replay {
     std::uint32_t finishesBeforeMs = 0u;
     // The car closest to its finish is searched for instead, up to this time.
     std::uint32_t nearFinishAtMs = 0u;
+    // The car's state, up to this time in place of RaceMs.
+    std::uint32_t untilMs = 0u;
 };
 
 constexpr Replay Replays[] = {
         {"tmunlimiter-11-clip-frames.Replay.Gbx"},
         {"tmunlimiter-12-clip-start.Replay.Gbx"},
         {"tmunlimiter-20-car-size.Replay.Gbx"},
+        {"tmunlimiter-13-magnets.Replay.Gbx"},
+        {"tmunlimiter-13-speed-magnets.Replay.Gbx", 0u, 0u, 34500u},
         {"tmunlimiter-20-trigger-mass.Replay.Gbx"},
         {"tmunlimiter-20-trigger-push.Replay.Gbx"},
         {"tmunlimiter-20-trigger-boost.Replay.Gbx"},
@@ -66,7 +70,8 @@ bool InTwinTest(const Replay &replay) {
     return std::strstr(replay.name, "clip-frames") != nullptr ||
            std::strstr(replay.name, "car-size") != nullptr ||
            std::strstr(replay.name, "moving-block") != nullptr ||
-           replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u;
+           replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
+           replay.untilMs != 0u;
 }
 
 struct Engine {
@@ -98,6 +103,7 @@ std::string ReadFile(const std::string &path) {
 std::uint32_t LongestMs(const Replay &replay) {
     return replay.finishesBeforeMs != 0u ? replay.finishesBeforeMs
            : replay.nearFinishAtMs != 0u ? replay.nearFinishAtMs
+           : replay.untilMs != 0u ? replay.untilMs
                                          : RaceMs;
 }
 
@@ -328,7 +334,7 @@ std::uint32_t Check(const std::string &packs,
             packs, bytes, replay, Require(cpu.ReadInputs()));
     // (a finish: changes near it, or hardly any candidate still gets there)
     const std::vector<std::uint32_t> starts =
-            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u
+            LongestMs(replay) != RaceMs
             ? std::vector<std::uint32_t>{LongestMs(replay) / 10u - 200u}
             : std::vector<std::uint32_t>{0u, 400u};
     for (const std::uint32_t startTicks : starts) {
@@ -427,7 +433,8 @@ std::uint32_t Check(const std::string &packs,
     if (compared == 0u) throw std::runtime_error("no best");
     // (The line comes to the car, so a change hardly ever finishes earlier:
     // the replay's own inputs are compared then.)
-    if (mutations == 0u && starts.size() > 1u) {
+    if (mutations == 0u &&
+        (starts.size() > 1u || replay.untilMs != 0u)) {
         throw std::runtime_error("no candidate was better");
     }
     return compared;

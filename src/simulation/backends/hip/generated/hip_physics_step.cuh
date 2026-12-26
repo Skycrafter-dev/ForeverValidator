@@ -33,7 +33,8 @@ __device__ inline vehicle::ForceStatus ForcePass(
         HipCandidatePhysicsState &candidate,
         const HipPackedStaticConfigurationHeader *configuration,
         float dt) {
-    environment::BeginForcePass(candidate.body, configuration);
+    environment::BeginForcePass(
+            candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
         return vehicle::ForceStatus::Success;
     }

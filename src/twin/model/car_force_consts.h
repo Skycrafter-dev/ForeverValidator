@@ -125,6 +125,11 @@ struct EngineConsts {
     float ratio[6], upshift[6], downshift[6];
 };
 
+// CarForceConsts::changes
+constexpr std::uint32_t kCarOfClips = 1u;
+constexpr std::uint32_t kCarMagnets = 2u;         // falls along its own up axis: CarTickIn::gravity
+constexpr std::uint32_t kCarStrongMagnets = 4u;   // and faster with its speed
+
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
     static constexpr std::uint32_t kVersion = 6u;
@@ -143,7 +148,7 @@ struct CarForceConsts {
     float invAssistFullSpeed;            // 1 / assistFullSpeed (derived)
     std::uint32_t steerSmall;            // wheelSpeedBase >= 2, scale >= 0: asin arg <= 1/2, |delta| <= pi/6 (derived)
     float slippingAccelScale;            // slipResponse.slippingAccelScale (1 for StadiumCar)
-    std::uint32_t changes;               // 1: one of the cars a map's clips make (race_clip_cars.h)
+    std::uint32_t changes;               // kCar* bits: one of the cars a map's clips make (race_clip_cars.h)
     // fake-contact bump impulse in closed form (n = +y, p = rest point; derived):
     // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = (bumpW[0] l.z, 0, bumpW[1] l.x) * J.y at lever l
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2
@@ -215,7 +220,7 @@ struct CarForceConsts {
 
 // Derived fields and curve padding; idempotent (compile and loaders call it).
 inline void FinalizeCarForceConsts(CarForceConsts *k) {
-    k->gravityYOnly = (k->gravity[0] == 0.0f && k->gravity[2] == 0.0f) ? 1u : 0u;
+    k->gravityYOnly = (k->gravity[0] == 0.0f && k->gravity[2] == 0.0f && (k->changes & kCarMagnets) == 0u) ? 1u : 0u;
     for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
     k->invAssistFullSpeed = 1.0f / k->assistFullSpeed;
     k->steerSmall = (k->wheelSpeedBase >= 2.0f && k->wheelSpeedScale >= 0.0f) ? 1u : 0u;

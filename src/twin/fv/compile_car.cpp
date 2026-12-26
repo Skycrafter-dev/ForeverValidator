@@ -85,7 +85,9 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     if (t.handlingModel != 5u) { *diag = "handling model is not GearedDrive (5)"; return false; }
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
-    k.changes = original ? 0u : 1u;
+    k.changes = original ? 0u : tw::model::kCarOfClips;
+    if (!original && cfg.carSetups[setup].magnets)
+        k.changes |= tw::model::kCarMagnets | (cfg.carSetups[setup].strongMagnets ? tw::model::kCarStrongMagnets : 0u);
     k.mass = dp.mass;
     k.invMass = 1.0f / dp.mass;
     const auto &I = dp.inverseBodyInertia;

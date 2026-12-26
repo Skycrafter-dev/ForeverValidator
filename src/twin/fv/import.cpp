@@ -55,7 +55,7 @@ void SetSolidFeedback(const tw::model::CarForceConsts &car, tw::model::TwGoldenC
 }
 
 bool ImportFvClone(const ReplaySimulationInstanceClone &clone, const tw::model::TwGoldenContext &context,
-                   std::uint32_t seed, tw::model::TwinState *out, std::string *diag) {
+                   tw::model::TwinState *out, std::string *diag) {
     if (out == nullptr) return false;
     std::vector<std::uint32_t> words(twin_fv::StateWordCount());
     twin_fv::ExtractState(clone, words.data());
@@ -72,12 +72,11 @@ bool ImportFvClone(const ReplaySimulationInstanceClone &clone, const tw::model::
             *diag = std::string("twin import: ") + tw::model::TwGoldenStatusName(e.status) + " (" + e.field + ")";
         return false;
     }
-    out->seed = seed;
     return true;
 }
 
 bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
-                   const ReplaySimulationInstanceClone &clone, std::uint32_t seed, tw::model::TwinState *out,
+                   const ReplaySimulationInstanceClone &clone, tw::model::TwinState *out,
                    std::string *diag) {
     const auto &packs = world.Internal().packs;
     if (!packs) {
@@ -85,7 +84,7 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
         return false;
     }
     const auto &vehicle = clone.runtime.vehicle;
-    if (packs->clipCars.empty()) return ImportFvClone(clone, packs->golden, seed, out, diag);
+    if (packs->clipCars.empty()) return ImportFvClone(clone, packs->golden, out, diag);
     const std::size_t setup = CarOfClone(*packs, clone);
     if (setup >= packs->clipCars.size()) {
         if (diag) *diag = "twin import: no such car";
@@ -95,10 +94,10 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
     tw::model::TwGoldenContext context = packs->golden;
     std::size_t body = setup;
     SetSolidFeedback(packs->clipCars[body], &context);
-    if (!ImportFvClone(clone, context, seed, out, diag)) {
+    if (!ImportFvClone(clone, context, out, diag)) {
         for (body = 0u; body < packs->clipCars.size(); ++body) {
             SetSolidFeedback(packs->clipCars[body], &context);
-            if (ImportFvClone(clone, context, seed, out, nullptr)) break;
+            if (ImportFvClone(clone, context, out, nullptr)) break;
         }
         if (body == packs->clipCars.size()) return false;
     }
@@ -108,6 +107,14 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
     if (body != setup) {
         out->raceClips.oldSetup = static_cast<std::uint16_t>(body);
         out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kOldFeedback);
+    }
+    const tw::model::CarForceConsts &car = packs->clipCars[setup];
+    const GmVec3 &pull = vehicle.gravity;
+    if ((car.changes & tw::model::kCarMagnets) != 0u &&
+        (pull.x != car.gravity[0] || pull.y != car.gravity[1] || pull.z != car.gravity[2])) {
+        const GmVec3 &up = clone.runtime.body.writeState.rotation.basisY;
+        const float strength = pull.x * pull.x + pull.y * pull.y + pull.z * pull.z;
+        out->magnetPull = tw::model::PackPull({up.x, up.y, up.z}, strength < 99.99f || strength > 100.01f);
     }
     out->raceClips.raceStarted = vehicle.raceStartTimeMs.has_value() ? 1u : 0u;
     if (packs->clips.blocks != nullptr) {

@@ -825,7 +825,7 @@ public:
                 SetupStage("world (kept)");
             }
             tw::model::TwinState start;
-            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, source_.validationSeed, &start, &build)) {
+            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, &start, &build)) {
                 return fail("branch state import: " + build);
             }
             twinBranch_ = experimental::twin::internal::FromModel(start);

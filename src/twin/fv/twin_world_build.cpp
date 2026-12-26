@@ -92,6 +92,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipPlan.nextSetup = std::move(cars.next);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
+        out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
@@ -259,7 +260,7 @@ bool ImportSandboxState(const twin::TwinWorld &world, const forevervalidator::ex
         if (diag) *diag = "twin import: the sandbox state has no runtime clone";
         return false;
     }
-    return ImportFvClone(world, *clone, 0u, out, diag);
+    return ImportFvClone(world, *clone, out, diag);
 }
 
 }  // namespace tw::fv

@@ -28,7 +28,7 @@ __global__ void ExecutePreCollisionKernel(
         std::uint32_t *status) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     cuda::environment::BeginForcePass(
-            state->body, configuration);
+            state->body, configuration, state->raceClips.gravity);
     cuda::vehicle::ForceStatus forceStatus =
             cuda::vehicle::ForceStatus::Success;
     if (state->vehicle.mobil.physicsUpdatesEnabled) {

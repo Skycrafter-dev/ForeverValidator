@@ -40,6 +40,7 @@ ReplaySimulationInstanceClone BuildState() {
     state.runtime.vehicle.raceClips.crossing = 7u;
     state.runtime.vehicle.raceClips.waited = 2u;
     state.runtime.vehicle.carScale = 0.5f;
+    state.runtime.vehicle.gravity = {1.0f, -2.0f, 3.0f};
     state.runtime.vehicle.raceStartTimeMs = 2600u;
     state.race.checkpointSlotsPassed = {1u, 0u, 1u, 0u};
     state.race.progress.requiredCheckpointCount = 3u;
@@ -92,6 +93,9 @@ int main() {
                 original.runtime.vehicle.raceClips ||
         decoded.runtime.vehicle.raceStartTimeMs != 2600u ||
         decoded.runtime.vehicle.carScale != 0.5f ||
+        decoded.runtime.vehicle.gravity.x != 1.0f ||
+        decoded.runtime.vehicle.gravity.y != -2.0f ||
+        decoded.runtime.vehicle.gravity.z != 3.0f ||
         decoded.incrementalRespawnCount != 3u ||
         decoded.runtime.finishTime != original.runtime.finishTime) {
         std::cerr << "state round trip changed future-affecting data\n";

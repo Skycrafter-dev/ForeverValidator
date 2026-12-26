@@ -200,6 +200,9 @@ struct HipCarSetup {
     ReplayDynaParameters dynaParameters{};
     HipVehicleTuning tuning{};
     float linearSpeedCap = 0.0f;
+    GmVec3 gravity{};
+    bool magnets = false;
+    bool strongMagnets = false;
     VehicleWheelSetDefinition wheels{};  // where they stand on a car this size
     float scale = 1.0f;
 };
@@ -264,6 +267,8 @@ struct HipStaticConfigurationSection {
 struct HipPackedRaceClips {
     std::uint32_t setupCount = 0u;  // 0: nothing changes the car
     std::uint32_t waitsForStart = 0u;
+    std::uint32_t hasMagnets = 0u;  // the gravity is HipRaceClipState's
+    std::uint32_t strongMagnetsOf13 = 0u;
     HipStaticConfigurationSection sideEffects{};
     HipStaticConfigurationSection nextSetup{};
     HipStaticConfigurationSection clips{};
@@ -313,6 +318,9 @@ struct HipPackedStaticConfigurationHeader {
     float carScale = 1.0f;
     HipBlockClock blockClock = HipBlockClock::Still;
     HipStaticConfigurationSection ticksWithoutFrame{};
+    GmVec3 gravity{};  // the setup's, only with race clips
+    std::uint32_t magnets = 0u;
+    std::uint32_t strongMagnets = 0u;
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin

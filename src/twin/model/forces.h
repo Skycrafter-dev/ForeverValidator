@@ -95,6 +95,7 @@ template <class F> struct TickInT {
     LaneI<F> T;
     // A value a lane; read if CarForceConsts::changes. Null: a car no clip changes.
     const float *oldScale = nullptr, *oldDamping = nullptr;
+    const float *gravity = nullptr;   // x of every lane, y, z
 };
 template <class F> struct ForceOutT {
     V3L<F> force, torque, posePos;   // force world, torque car frame
@@ -1120,6 +1121,16 @@ template <class F, class S> TW_INLINE void Turbo(const CarForceConsts &k, S &s, 
     StIM<F>(SF(s.trbType), expire, I(kTurboOff));
 }
 
+// The acceleration of a car that falls, before the body's force scale.
+template <class F>
+TW_INLINE V3L<F> GravityNow(const CarForceConsts &k, const TickInT<F> &in) {
+    if (in.gravity != nullptr && (k.changes & kCarMagnets) != 0u) {
+        constexpr int kLanes = static_cast<int>(sizeof(F) / sizeof(float));
+        return v3l(F::load(in.gravity), F::load(in.gravity + kLanes), F::load(in.gravity + 2 * kLanes));
+    }
+    return v3l<F>(k.gravity);
+}
+
 // The body's force scale and linear damping in S1: the pair of the previous grounded state.
 template <class F, class S>
 TW_INLINE void BodyFeedback(const CarForceConsts &k, const S &s, const TickInT<F> &in, F &fs, F &lds) {
@@ -1167,7 +1178,8 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     // S1: gravity and air drag for the previous grounded state; zone angular damping (scale 0)
     F fs, lds;
     BodyFeedback(k, s, in, fs, lds);
-    const V3L<F> Fs1 = v3l<F>(k.gravity) * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
+    const V3L<F> gravity = GravityNow(k, in);
+    const V3L<F> Fs1 = gravity * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
     const V3L<F> vS1 = c.vw;
 
     // C1 frozen (FB:968-972): EXIT C1, skips C2..C20 (no scratch clears)
@@ -1233,7 +1245,7 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     c.wl = mul_tl(c.R, c.ww);
     // R^T F_S1 = R^T g (fs m) + R^T v_S1 (-lds): the gravity part is one matrix row when g = (0, gy, 0)
     c.Fl = k.gravityYOnly ? v3l(c.R.c0.y, c.R.c1.y, c.R.c2.y) * (F(k.gravity[1]) * (fs * F(k.mass)))
-                          : mul_tl(c.R, v3l<F>(k.gravity)) * (fs * F(k.mass));
+                          : mul_tl(c.R, gravity) * (fs * F(k.mass));
     {
         const M dragM = cmp_neq(lds, F(0.0f));
         if (any(dragM)) c.Fl = Sel3(dragM, c.Fl + mul_tl(c.R, vS1) * (F(-k.zoneLinDamp) * lds), c.Fl);
@@ -1462,7 +1474,8 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     // S1
     F fs, lds;
     BodyFeedback(k, s, in, fs, lds);
-    const V3L<F> Fs1 = v3l<F>(k.gravity) * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
+    const V3L<F> gravity = GravityNow(k, in);
+    const V3L<F> Fs1 = gravity * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
     const V3L<F> vS1 = c.vw;
     const V3L<F> zero = v3l(F(0.0f), F(0.0f), F(0.0f));
     c.live = active;                         // not frozen (eligible)
@@ -1497,7 +1510,7 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     c.vl = mul_tl(c.R, c.vw);
     c.wl = mul_tl(c.R, c.ww);
     c.Fl = k.gravityYOnly ? v3l(c.R.c0.y, c.R.c1.y, c.R.c2.y) * (F(k.gravity[1]) * (fs * F(k.mass)))
-                          : mul_tl(c.R, v3l<F>(k.gravity)) * (fs * F(k.mass));
+                          : mul_tl(c.R, gravity) * (fs * F(k.mass));
     {
         const M dragM = cmp_neq(lds, F(0.0f));
         if (any(dragM)) c.Fl = Sel3(dragM, c.Fl + mul_tl(c.R, vS1) * (F(-k.zoneLinDamp) * lds), c.Fl);
@@ -1588,6 +1601,7 @@ TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinS
     {
         inl.oldScale = &in.oldScale;
         inl.oldDamping = &in.oldDamping;
+        inl.gravity = in.gravity;
     }
     ForceOutT<f32x1> o;
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -1740,7 +1754,7 @@ TW_INLINE void CarForcesAirR(const CarForceConsts &k, const WaterZone *water, Tw
         return;
     }
     TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs)), &in.oldScale,
-                       &in.oldDamping};
+                       &in.oldDamping, in.gravity};
     ForceOutT<f32x1> o;
     CarForcesAirT<f32x1>(k, water, s, inl, f32x1(h), o, detail::ToLane(R), MaskTrue<f32x1>());
     store(out.force, detail::ToV3(o.force));
@@ -1791,6 +1805,7 @@ template <int L> struct CarTickInL {
     alignas(64) std::uint32_t tickMs[L];
     alignas(64) float oldScale[L];
     alignas(64) float oldDamping[L];
+    alignas(64) float gravity[3][L];
 };
 template <int L> struct CarForceOutL {
     alignas(64) float force[3][L];      // world
@@ -1821,7 +1836,7 @@ TW_INLINE void CarForcesL(const CarForceConsts &k, const WaterZone *water, TwinL
     using F = detail::LaneF<L>;
     using I = LaneI<F>;
     TickInT<F> inl{F::load(in.gas), F::load(in.brake), F::load(in.steer),
-                   I::load(reinterpret_cast<const std::int32_t *>(in.tickMs)), in.oldScale, in.oldDamping};
+                   I::load(reinterpret_cast<const std::int32_t *>(in.tickMs)), in.oldScale, in.oldDamping, in.gravity[0]};
     const M3L<F> R = RotFromQuatL(F::load(s.quat[0]), F::load(s.quat[1]), F::load(s.quat[2]), F::load(s.quat[3]));
     ForceOutT<F> o;
     CarForcesT<F>(k, water, s, inl, F::load(h), o, R, MaskOf<F>(active));
@@ -1865,7 +1880,7 @@ TW_INLINE void CarForcesAirL(const CarForceConsts &k, const WaterZone *water, Tw
         return;
     }
     TickInT<F> inl{F::load(in.gas), F::load(in.brake), F::load(in.steer), I::load(reinterpret_cast<const std::int32_t *>(in.tickMs)),
-                   in.oldScale, in.oldDamping};
+                   in.oldScale, in.oldDamping, in.gravity[0]};
     const M3L<F> R = RotFromQuatL(F::load(s.quat[0]), F::load(s.quat[1]), F::load(s.quat[2]), F::load(s.quat[3]));
     ForceOutT<F> o;
     CarForcesAirT<F>(k, water, s, inl, F::load(h), o, R, act);
