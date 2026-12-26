@@ -6,6 +6,7 @@ class CTrackManiaPlayerInfo {
 public:
     void SetSpawnLoc(const GmIso4 &spawnIso, int updateHistory);
     const GmIso4 &CurrentSpawnLocation() const { return currentSpawnIso_; }
+    const GmIso4 &PreviousSpawnLocation() const { return previousSpawnIso_; }
     void SetPreviousSpawnLocation(const GmIso4 &spawnIso) {
         previousSpawnIso_ = spawnIso;
     }

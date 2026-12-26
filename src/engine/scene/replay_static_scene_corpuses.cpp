@@ -61,6 +61,7 @@ bool ReplayStaticCorpus::Configure(
     body_.Corpus().SetBoundsRotation(model.BoundsRotation());
     purpose = model.Purpose();
     installationOrder_ = installationOrder;
+    blockInstance_ = model.Provenance().blockInstanceId;
     if (model.ItemProperties().has_value()) {
         body_.Item().SetProperties(*model.ItemProperties());
         if (purpose == StaticScenePurpose::CheckpointTrigger) {
@@ -149,6 +150,13 @@ u32 ReplayStaticCorpus::RaceBlockIdForCheckpointBlock(
             : 0u;
 }
 
+CGameCtnBlock *ReplayStaticCorpus::CheckpointBlock(u32 raceBlockId) {
+    return IsRaceTriggerMobil() && checkpointIdentity.has_value() &&
+                   checkpointIdentity->raceBlockId == raceBlockId
+            ? checkpointTrigger.BlockOwner()
+            : nullptr;
+}
+
 bool ReplayStaticCorpus::IsCheckpoint() const {
     return checkpointIdentity.has_value() &&
            checkpointIdentity->raceRole == BlockRaceRole::Checkpoint;
@@ -166,6 +174,7 @@ bool ReplayStaticCorpus::OwnsTreeInAncestry(
 
 void ReplayStaticCorpusCollection::Clear() {
     moving_.clear();
+    byBody_.clear();
     corpuses.clear();
 }
 
@@ -255,6 +264,27 @@ u32 ReplayStaticCorpusCollection::CheckpointCount() const {
         count += corpus->IsCheckpoint() ? 1u : 0u;
     }
     return count;
+}
+
+const ReplayStaticCorpus *ReplayStaticCorpusCollection::Find(
+        const CHmsCorpus *body) const {
+    if (byBody_.empty()) {
+        for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+            byBody_.emplace(&corpus->Corpus(), corpus.get());
+        }
+    }
+    const auto found = byBody_.find(body);
+    return found != byBody_.end() ? found->second : nullptr;
+}
+
+CGameCtnBlock *ReplayStaticCorpusCollection::CheckpointBlock(
+        u32 raceBlockId) {
+    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+        if (CGameCtnBlock *block = corpus->CheckpointBlock(raceBlockId)) {
+            return block;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<u32>

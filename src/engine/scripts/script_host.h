@@ -23,6 +23,15 @@ struct ScriptCarBox {
     geometry::Vector halfDiagonal{};
 };
 
+// What came of a block that a script used as a checkpoint or finish.
+enum class ScriptWaypoint : std::uint32_t {
+    NotSimulated,
+    Nothing,
+    CheckPoint,
+    Lap,
+    Finish,
+};
+
 // `Race` is the engine's:
 //   ScriptField Find(HostObject, std::uint32_t offset)
 //       of the car, its body and its wheels (the offset holds the number)
@@ -32,7 +41,10 @@ struct ScriptCarBox {
 //   bool Block(bool blocked)
 //   void RunAction(std::uint32_t set), std::uint32_t Setup()
 //       a parameter set, and the race's setup of the car now
-//   bool TriggerWaypoint(std::uint32_t block)
+//   ScriptWaypoint TriggerWaypoint(std::uint32_t block)
+//       the number of the block in the map's list
+//   std::uint32_t TreeName(bool car, std::uint32_t index)
+//       the shape of the collision, letter by letter, 0 behind the last
 //   bool Respawn(), GiveUp()
 //   bool Scale(const geometry::Vector &)
 //   bool SetSpawnRotation(bool respawn, const geometry::Matrix &)
@@ -643,6 +655,28 @@ private:
         }
     }
 
+    FV_SCRIPT_HD static ScriptEvent EventOf(ScriptWaypoint passed) {
+        return passed == ScriptWaypoint::Finish ? ScriptEvent::Finish
+               : passed == ScriptWaypoint::Lap  ? ScriptEvent::Lap
+                                                : ScriptEvent::CheckPoint;
+    }
+
+    // The game tells the scripts of it before it goes on.
+    template <class Machine>
+    FV_SCRIPT_HD void RaiseWaypoint(Machine &m, ScriptWaypoint passed,
+                                    std::uint32_t block) {
+        if (passed <= ScriptWaypoint::Nothing ||
+            program_.mainModule >= program_.moduleCount) {
+            return;
+        }
+        const std::uint32_t function =
+                program_.modules[program_.mainModule]
+                        .events[static_cast<std::uint32_t>(EventOf(passed))];
+        if (function != ScriptModuleInfo::None) {
+            m.RaiseEvent(function, facts_.race, block);
+        }
+    }
+
     // ---- The player -------------------------------------------------------
 
     template <class Machine>
@@ -661,12 +695,10 @@ private:
                 m.Raise();
                 break;
             }
-            const std::uint32_t waypoint =
-                    m.Load(block + block_record::WaypointType);
-            if (waypoint == 1u || waypoint == 2u || waypoint == 4u) {
-                done(race_.TriggerWaypoint(
-                        m.Load(block + block_record::Number)));
-            }
+            const ScriptWaypoint passed = race_.TriggerWaypoint(
+                    m.Load(block + block_record::Number));
+            done(passed != ScriptWaypoint::NotSimulated);
+            RaiseWaypoint(m, passed, block);
             break;
         }
         case F::PlayerScaleVehicle:
@@ -808,11 +840,26 @@ private:
         case F::PhysicalContactGetVehicleContactPart:
             m.Return(m.Load(object + contact_record::Part));
             break;
+        case F::PhysicalContactGetObjectContactTreeId:
+        case F::PhysicalContactGetVehicleContactTreeId: {
+            const bool car =
+                    function == F::PhysicalContactGetVehicleContactTreeId;
+            std::uint32_t length = 0u;
+            while (race_.TreeName(car, length) != 0u) ++length;
+            const std::uint32_t letters = m.NewText(m.Argument(1u), length);
+            for (std::uint32_t index = 0u; index < length && m.Runs();
+                 ++index) {
+                m.Store(letters + index * 2u, 2u, race_.TreeName(car, index));
+            }
+            break;
+        }
         case F::PhysicalContactGetBlock: {
             const std::uint32_t block =
                     m.Load(object + contact_record::Block);
             if (block == 0u) {
                 m.Raise();
+            } else if (block == contact_record::UnlistedBlock) {
+                m.Refuse();
             } else {
                 m.ReturnObject(block);
             }

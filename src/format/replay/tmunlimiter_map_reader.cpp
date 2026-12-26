@@ -923,6 +923,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             seen.spawnMethod = static_cast<std::uint8_t>(spawn);
             seen.triggerMethod = static_cast<std::uint8_t>(trigger);
             seen.respawnMethod = static_cast<std::uint8_t>(respawn);
+            seen.placement = static_cast<std::uint32_t>(data.blocks.size());
             scriptBlocks->push_back(std::move(seen));
         }
         data.blocks.push_back(std::move(block));

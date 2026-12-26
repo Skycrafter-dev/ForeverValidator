@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 
+#include "engine/game/trackmania_race.h"
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_vehicle_body.h"
@@ -23,7 +24,8 @@ enum class ReplayVehiclePreparationResult {
     CollisionTreeUnavailable,
 };
 
-class ReplayVehicleSimulation {
+class ReplayVehicleSimulation : private RaceWaypointObserver,
+                                private CSceneVehicleCarContactObserver {
 public:
     const ReplayVehicleCollisionModel &CollisionModel() const { return collisionModel_; }
     struct RuntimeClone {
@@ -71,6 +73,14 @@ public:
         return raceClips_->setups[raceClipProgress_.setup];
     }
 
+    // For the map's scripts, while one runs.
+    forevervalidator::scripts::ScriptWaypoint PassBlock(std::uint32_t block);
+    // The shape of the contact that a script handles, as text.
+    std::uint32_t ContactTreeLetter(bool car, std::uint32_t index) const;
+    bool RespawnByScript(ReplayVehicleBody &body);
+    const GmIso4 &SpawnLocation(bool respawn) const;
+    void SetSpawnLocation(bool respawn, const GmIso4 &location);
+
     std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
     // The gravity of the map's space now.
     GmVec3 RaceGravity() const;
@@ -109,8 +119,12 @@ private:
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
     void InstallScriptTuning(std::uint32_t setup);
+    // The step that scripts are called in from now on.
+    void BeginScripts(std::uint32_t timeMs, ReplayVehicleBody &body);
     RaceScriptPlayer ScriptPlayer(std::uint32_t timeMs,
                                   ReplayVehicleBody &body) const;
+    void OnWaypoint(RaceWaypoint waypoint, u32 raceBlockId) override;
+    bool TakeContact(CHmsPhysicalContact &contact) override;
     void SetWheelScale(float scale) noexcept;
     // Works the car's body out from a setup.
     void UpdateBody(std::uint32_t setup) noexcept;
@@ -133,6 +147,12 @@ private:
     std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
     RaceClipProgress raceClipProgress_{};
     std::unique_ptr<ReplayVehicleScripts> scripts_;
+    // What scripts need when the game calls them in the middle of a step.
+    ReplayVehicleBody *scriptBody_ = nullptr;
+    std::uint32_t scriptTimeMs_ = 0u;
+    const CHmsPhysicalContact *scriptContact_ = nullptr;
+    forevervalidator::scripts::ScriptWaypoint passed_ =
+            forevervalidator::scripts::ScriptWaypoint::Nothing;
     // The car with the numbers that scripts wrote, once they did.
     std::unique_ptr<ClipTuning> scriptTuning_;
     std::optional<std::uint32_t> raceStartTimeMs_;

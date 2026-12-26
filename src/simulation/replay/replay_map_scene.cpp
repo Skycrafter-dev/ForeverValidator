@@ -1,4 +1,5 @@
 #include "simulation/replay/replay_map_scene.h"
+#include <cstring>
 #include <utility>
 
 #include "simulation/replay/replay_challenge_construction.h"
@@ -203,6 +204,37 @@ bool ReplayMapScene::FirstStartLineSpawnLocation(GmIso4 &location) const {
 
 std::vector<GmIso4> ReplayMapScene::StartLineSpawnLocations() const {
     return blockPlacements_.StartLineSpawns();
+}
+
+namespace {
+
+// GameBlock::blockType, whose last three are in another order here.
+std::uint32_t ScriptBlockType(EBlockType type) {
+    switch (type) {
+    case EBlockType::Slope: return 5u;
+    case EBlockType::Pylon: return 6u;
+    default: return static_cast<std::uint32_t>(type);
+    }
+}
+
+}  // namespace
+
+void ReplayMapScene::DescribeBlocks(TMUnlimiterMapScripts &scripts) const {
+    for (TMUnlimiterScriptBlock &block : scripts.blocks) {
+        const ReplaySceneBlockPlacement *placement =
+                block.placement == TMUnlimiterScriptBlock::NoPlacement
+                ? nullptr
+                : blockPlacements_.Find(block.placement);
+        const CGameCtnBlockInfo *info =
+                placement != nullptr ? placement->Block().BlockInfoRef()
+                                     : nullptr;
+        if (info == nullptr) continue;
+        block.blockType = ScriptBlockType(info->Type());
+        block.waypointType = static_cast<std::uint32_t>(info->RaceRole());
+        const GmIso4 &location = placement->WorldIso();
+        static_assert(sizeof(block.location) == sizeof(location));
+        std::memcpy(block.location, &location, sizeof(location));
+    }
 }
 
 bool ReplayMapScene::StartLineSpawnLocation(std::uint32_t number,

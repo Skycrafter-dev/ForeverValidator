@@ -314,6 +314,17 @@ ReplaySceneBlockPlacements::FirstRetainedLogicalStartLineSpawn() const {
     return retainedLogicalStartPlacements_.front().spawnLocation;
 }
 
+const ReplaySceneBlockPlacement *ReplaySceneBlockPlacements::Find(
+        u32 blockInstance) const {
+    for (const ReplaySceneBlockPlacement &placement : placements_) {
+        const auto &instance = placement.Block().BlockInstanceId();
+        if (instance.has_value() && instance->Value() == blockInstance) {
+            return &placement;
+        }
+    }
+    return nullptr;
+}
+
 std::vector<GmIso4> ReplaySceneBlockPlacements::StartLineSpawns() const {
     std::vector<GmIso4> spawns;
     for (const ReplaySceneBlockPlacement &placement : placements_) {

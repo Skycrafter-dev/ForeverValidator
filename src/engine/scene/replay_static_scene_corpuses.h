@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/physics/collision/hms_collision_manager.h"
@@ -44,10 +45,13 @@ public:
             const CGameCtnBlock *block) const;
     u32 RaceBlockIdForCheckpointBlock(const CGameCtnBlock *block) const;
     bool IsCheckpoint() const;
+    CGameCtnBlock *CheckpointBlock(u32 raceBlockId);
     bool OwnsCheckpointBlock(const CGameCtnBlock *block) const;
     bool OwnsTreeInAncestry(const CPlugTree *tree) const;
     bool IsRaceTriggerMobil() const;
     u32 InstallationOrder() const;
+    // The placement it belongs to; nothing for what the game adds itself.
+    std::optional<u32> BlockInstance() const { return blockInstance_; }
     StaticScenePurpose Purpose() const;
     const CHmsItem &Item() const;
     const CHmsCorpus &Corpus() const;
@@ -66,6 +70,7 @@ private:
             checkpointIdentity;
     std::optional<GmIso4> checkpointSpawnIso;
     u32 installationOrder_ = 0u;
+    std::optional<u32> blockInstance_;
 };
 
 enum class ReplayStaticCorpusModelSelection {
@@ -89,6 +94,10 @@ public:
             const CGameCtnBlock *block) const;
     u32 RaceBlockIdForCheckpointBlock(const CGameCtnBlock *block) const;
     u32 CheckpointCount() const;
+    // Null for a body that is none of these.
+    const ReplayStaticCorpus *Find(const CHmsCorpus *body) const;
+    // Null for a block that is neither a checkpoint nor a finish.
+    CGameCtnBlock *CheckpointBlock(u32 raceBlockId);
     std::optional<u32> CheckpointSlotForBlock(
             const CGameCtnBlock *block) const;
     u32 InstallRaceTriggerHooks(ReplayCheckpointContactObserver &observer);
@@ -99,6 +108,9 @@ public:
 private:
     std::vector<std::unique_ptr<ReplayStaticCorpus>> corpuses;
     // Those that move.
+    // Filled by the first Find().
+    mutable std::unordered_map<const CHmsCorpus *, const ReplayStaticCorpus *>
+            byBody_;
     std::vector<ReplayStaticCorpus *> moving_;
 };
 

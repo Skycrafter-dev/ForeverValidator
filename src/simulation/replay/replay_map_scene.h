@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "engine/game/tmunlimiter_scripts.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/scene/replay_scene_placements.h"
 #include "engine/scene/replay_static_scene_corpuses.h"
@@ -52,6 +53,8 @@ public:
     std::vector<GmIso4> StartLineSpawnLocations() const;
     // Where the car starts at the start line with that number.
     bool StartLineSpawnLocation(std::uint32_t number, GmIso4 &location) const;
+    // Tells the map's scripts what the game knows about its blocks.
+    void DescribeBlocks(TMUnlimiterMapScripts &scripts) const;
     // The installed static models (twin world compile, docs/twin/m2-world.md).
     const StaticSceneModelCollection &Models() const noexcept { return models_; }
     const CHmsCollisionManagerSZone &PersistentCollisionZoneForTesting(

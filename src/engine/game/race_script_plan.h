@@ -20,6 +20,13 @@ struct RaceScriptPlan {
     forevervalidator::scripts::ScriptImage image;
     forevervalidator::scripts::ScriptFacts facts;
     std::vector<RaceGroupScripts> groups;
+    // For each of the map's blocks its number in the map's list, which counts
+    // trigger boxes too, and the way back, RaceScriptContact::NoBlock for a
+    // box.
+    std::vector<std::uint32_t> numberOfPlacement;
+    std::vector<std::uint32_t> placementOfNumber;
+
+    bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };
 
 // `setups` are the race's; `runSet` changes a car as a parameter set does. Null

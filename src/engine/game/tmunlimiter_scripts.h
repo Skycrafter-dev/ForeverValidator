@@ -20,6 +20,9 @@ struct TMUnlimiterScriptBlock {
     std::uint8_t direction = 0u;
     // An invisible trigger box instead of a block with a picture.
     bool trigger = false;
+    // Its number among the blocks of the map that is simulated.
+    static constexpr std::uint32_t NoPlacement = 0xffffffffu;
+    std::uint32_t placement = NoPlacement;
     TMUnlimiterBlockChange change;
     // Of the settings that `change` has no member for.
     bool hasOffset = false;

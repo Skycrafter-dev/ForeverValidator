@@ -32,6 +32,23 @@ struct RaceScriptInput {
     float analog = 0.0f;  // left is above 0, as in the game's own events
 };
 
+// A contact of the car, as its handler gets it. A script can change all but
+// the last two.
+struct RaceScriptContact {
+    std::uint32_t material = 0u;
+    GmVec3 normal{};
+    GmVec3 point{};
+    GmVec3 speed{};
+    GmVec3 replacement{};
+    std::uint32_t accepted = 0u;
+    std::uint32_t otherMaterial = 0u;
+    // The other's number in the map's list of blocks.
+    static constexpr std::uint32_t NoBlock = 0xffffffffu;
+    static constexpr std::uint32_t UnlistedBlock = 0xfffffffeu;
+    std::uint32_t block = NoBlock;
+    std::uint32_t part = 0u;  // of the car: 0 or a wheel + 1
+};
+
 // A race's scripts and triggers, the same code for every engine. `Race` is what
 // ScriptHost asks for. The words are those of ScriptProgram::memoryWords and stackWords.
 template <class Race>
@@ -94,6 +111,58 @@ public:
                      static_cast<std::uint32_t>(player.raceTimeMs));
     }
 
+    // The car has passed a block.
+    FV_SCRIPT_HD bool Waypoint(forevervalidator::scripts::ScriptEvent event,
+                               std::uint32_t block,
+                               const RaceScriptPlayer &player) {
+        return Event(event, player, BlockRecord(block), 2u);
+    }
+
+    // Before the car's own handling of a contact, which `handled` takes the
+    // place of.
+    FV_SCRIPT_HD bool Contact(RaceScriptContact &contact,
+                              const RaceScriptPlayer &player, bool *handled) {
+        namespace record = forevervalidator::scripts::contact_record;
+        using forevervalidator::scripts::math::BitsOf;
+        using forevervalidator::scripts::math::FloatOf;
+        constexpr std::uint32_t At =
+                forevervalidator::scripts::host_memory::Contact;
+        const struct {
+            std::uint32_t at;
+            GmVec3 *value;
+        } vectors[] = {{At + record::Normal, &contact.normal},
+                       {At + record::LocalDistance, &contact.point},
+                       {At + record::LocalSpeed, &contact.speed},
+                       {At + record::Replacement, &contact.replacement}};
+        for (const auto &vector : vectors) {
+            Host(vector.at) = BitsOf(vector.value->x);
+            Host(vector.at + 4u) = BitsOf(vector.value->y);
+            Host(vector.at + 8u) = BitsOf(vector.value->z);
+        }
+        Host(At + record::Material) = contact.material;
+        Host(At + record::AppliesForces) = contact.accepted;
+        Host(At + record::OtherMaterial) = contact.otherMaterial;
+        Host(At + record::Block) =
+                contact.block == RaceScriptContact::NoBlock ? 0u
+                : contact.block == RaceScriptContact::UnlistedBlock
+                        ? record::UnlistedBlock
+                        : BlockRecord(contact.block);
+        Host(At + record::Part) = contact.part;
+        const bool good =
+                Event(forevervalidator::scripts::ScriptEvent::VehicleCollision,
+                      player, facts_.hostMemory + At, 2u);
+        *handled = good && machine_.Ended() && (Returned() & 0xffu) != 0u;
+        for (const auto &vector : vectors) {
+            vector.value->x = FloatOf(Host(vector.at));
+            vector.value->y = FloatOf(Host(vector.at + 4u));
+            vector.value->z = FloatOf(Host(vector.at + 8u));
+        }
+        contact.material = Host(At + record::Material);
+        contact.accepted = Host(At + record::AppliesForces) & 0xffu;
+        contact.otherMaterial = Host(At + record::OtherMaterial);
+        return good;
+    }
+
     // A drawn frame: onTick, then the triggers. The mod takes the car's place
     // before either.
     FV_SCRIPT_HD bool Frame(const GmIso4 &car,
@@ -119,6 +188,11 @@ private:
 
     FV_SCRIPT_HD std::uint32_t &Host(std::uint32_t offset) {
         return *memory_.At(facts_.hostMemory + offset);
+    }
+
+    FV_SCRIPT_HD std::uint32_t BlockRecord(std::uint32_t number) const {
+        return facts_.blocks +
+               number * forevervalidator::scripts::block_record::Bytes;
     }
 
     FV_SCRIPT_HD void Show(const RaceScriptPlayer &player) {
@@ -187,10 +261,7 @@ private:
         for (std::uint32_t box = 0u; box < tables_.boxCount; ++box) {
             const RaceTriggerBox &trigger = tables_.boxes[box];
             if (!race_clips::IsInside(trigger, point)) continue;
-            const std::uint32_t block =
-                    facts_.blocks +
-                    trigger.block *
-                            forevervalidator::scripts::block_record::Bytes;
+            const std::uint32_t block = BlockRecord(trigger.block);
             for (std::uint32_t index = 0u; index < trigger.groupCount;
                  ++index) {
                 if (!Touch(tables_.boxGroups[trigger.firstGroup + index],

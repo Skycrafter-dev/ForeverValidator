@@ -55,6 +55,11 @@ void CTrackManiaRace::SetInitialSpawnLocation(const GmIso4 &spawnIso) {
     currentSpawnLocationInitialized_ = true;
 }
 
+void CTrackManiaRace::SetRespawnLocation(const GmIso4 &location) {
+    player.Info().SetSpawnLoc(location, 0);
+    playerSpawnLocation_ = location;
+}
+
 bool CTrackManiaRace::HasRespawnLocation() const {
     return playerSpawnLocation_.has_value();
 }
@@ -152,6 +157,7 @@ void CTrackManiaRace::OnCheckpoint(CTrackManiaPlayer *checkpointPlayer,
         return;
     }
     progress_.lastAcceptedBlockId = progress_.lastContactBlockId;
+    TellWaypoint(RaceWaypoint::Checkpoint, checkpointBlock);
 }
 
 void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
@@ -169,6 +175,7 @@ void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
     }
 
     if (replayPlayMode_ == EChallengePlayMode::Shortcut) {
+        TellWaypoint(RaceWaypoint::Finish, finishBlock);
         RecordAcceptedCheckpoint(progress_.requiredCheckpointCount,
                                  progress_.requiredCheckpointCount, true);
         ++progress_.finishCount;
@@ -186,10 +193,13 @@ void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
         return;
     }
 
+    const bool last = progress_.requiredLapCount != 0u &&
+                      progress_.completedLapCount + 1u >=
+                              progress_.requiredLapCount;
+    TellWaypoint(last ? RaceWaypoint::Finish : RaceWaypoint::Lap, finishBlock);
     ++progress_.finishCount;
     ++progress_.completedLapCount;
-    if (progress_.requiredLapCount != 0u &&
-        progress_.completedLapCount >= progress_.requiredLapCount) {
+    if (last) {
         progress_.raceCompleted = true;
         return;
     }
@@ -276,6 +286,39 @@ void CTrackManiaRace::PrepareCheckpoints() {
     }
 }
 
+void CTrackManiaRace::TellWaypoint(RaceWaypoint waypoint,
+                                   const CGameCtnBlock *block) {
+    if (waypointObserver_ != nullptr) {
+        waypointObserver_->OnWaypoint(
+                waypoint,
+                checkpointCourse->RaceBlockIdForCheckpointBlock(block));
+    }
+}
+
+const ReplayStaticCorpus *CTrackManiaRace::FindBody(
+        const CHmsCorpus *body) const {
+    return checkpointCourse != nullptr ? checkpointCourse->Find(body) : nullptr;
+}
+
+void CTrackManiaRace::PassBlock(CGameCtnBlock &block) {
+    InternalPrepareEvent(&player);
+    switch (block.BlockInfoRef()->RaceRole()) {
+    case BlockRaceRole::FinishLine:
+    case BlockRaceRole::StartFinishLine: OnFinishLine(&player, &block); return;
+    case BlockRaceRole::Checkpoint: OnCheckpoint(&player, &block); return;
+    default: return;
+    }
+}
+
+void CTrackManiaRace::TriggerWaypoint(u32 raceBlockId) {
+    CGameCtnBlock *block = checkpointCourse != nullptr
+            ? checkpointCourse->CheckpointBlock(raceBlockId)
+            : nullptr;
+    if (block != nullptr && block->BlockInfoRef() != nullptr) {
+        PassBlock(*block);
+    }
+}
+
 void CTrackManiaRace::OnCheckpointContact(
         CHmsItem &item,
         CHmsPhysicalContact &contact) {
@@ -300,18 +343,7 @@ void CTrackManiaRace::OnCheckpointContact(
         return;
     }
 
-    InternalPrepareEvent(contactPlayer);
-    switch (block->BlockInfoRef()->RaceRole()) {
-    case BlockRaceRole::FinishLine:
-    case BlockRaceRole::StartFinishLine:
-        OnFinishLine(contactPlayer, block);
-        return;
-    case BlockRaceRole::Checkpoint:
-        OnCheckpoint(contactPlayer, block);
-        return;
-    default:
-        return;
-    }
+    PassBlock(*block);
 }
 
 CTrackManiaRace::RuntimeClone

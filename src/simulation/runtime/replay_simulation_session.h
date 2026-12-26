@@ -154,6 +154,8 @@ public:
     const StaticSceneModelCollection &StaticModels() const noexcept;
     bool StartSpawnLocation(std::uint32_t startLine, GmIso4 &location) const;
     std::vector<GmIso4> StartLineSpawnLocations() const;
+    // Tells the map's scripts what the game knows about its blocks.
+    void DescribeBlocks(TMUnlimiterMapScripts &scripts) const;
     // The twin search's compiled world for this scene, under the key of what
     // it was compiled from (a search starts a twin session again for every
     // promoted best, on the same scene). Null when another key or none is

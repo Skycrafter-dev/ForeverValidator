@@ -34,6 +34,17 @@ public:
     void Input(const RaceScriptInput &input, ReplayVehicleBody &body,
                const RaceScriptPlayer &player);
 
+    // The car has passed a block, whose number is that in the map's list.
+    void Waypoint(forevervalidator::scripts::ScriptEvent event,
+                  std::uint32_t block, ReplayVehicleBody &body,
+                  const RaceScriptPlayer &player);
+    // Whether a script took the contact from the car.
+    bool Contact(RaceScriptContact &contact, ReplayVehicleBody &body,
+                 const RaceScriptPlayer &player);
+    // A script is at work.
+    bool Runs() const { return runs_; }
+    const RaceScriptPlan &Plan() const { return *plan_.scripts; }
+
     // The car gets its own numbers and the race its gravity back.
     void Respawn();
     std::uint32_t RespawnCount() const { return respawnCount_; }
@@ -61,6 +72,7 @@ private:
     std::vector<std::uint32_t> stack_;
     std::uint32_t respawnCount_ = 0u;
     bool stopped_ = false;
+    bool runs_ = false;
 
     ReplayVehicleTuningDefinition tuning_{};
     std::vector<std::uint32_t> tuningOf_;  // the setup and what scripts wrote

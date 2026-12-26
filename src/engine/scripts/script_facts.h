@@ -145,7 +145,9 @@ inline constexpr std::uint32_t LocalSpeed = 28u;
 inline constexpr std::uint32_t Replacement = 40u;
 inline constexpr std::uint32_t AppliesForces = 52u;
 inline constexpr std::uint32_t OtherMaterial = 56u;
-inline constexpr std::uint32_t Block = 60u;
+inline constexpr std::uint32_t Block = 60u;  // a record, 0 for no block
+// Ground that the game itself has added to the map's blocks.
+inline constexpr std::uint32_t UnlistedBlock = 1u;
 inline constexpr std::uint32_t Part = 64u;  // of the car: 0 or a wheel + 1
 inline constexpr std::uint32_t Bytes = 68u;
 }  // namespace contact_record

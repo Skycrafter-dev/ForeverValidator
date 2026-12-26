@@ -237,6 +237,14 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
 
 }  // namespace
 
+bool RaceScriptPlan::Handles(
+        forevervalidator::scripts::ScriptEvent event) const {
+    return image.mainModule < image.modules.size() &&
+           image.modules[image.mainModule]
+                           .events[static_cast<std::size_t>(event)] !=
+                   forevervalidator::scripts::ScriptModuleInfo::None;
+}
+
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::function<void(std::size_t set, RaceCarSetup &car)>
@@ -299,6 +307,10 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterScriptBlock &block = scripts.blocks[index];
         const std::uint32_t record =
                 facts.blocks + index * block_record::Bytes;
+        plan.placementOfNumber.push_back(block.placement);
+        if (block.placement != TMUnlimiterScriptBlock::NoPlacement) {
+            plan.numberOfPlacement.push_back(index);
+        }
         WriteBlock(out, block, record, index, groups);
         for (std::uint32_t word = 0u; word < 12u; ++word) {
             out.Set(record + block_record::Location + word * 4u,

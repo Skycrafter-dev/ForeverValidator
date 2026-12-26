@@ -66,6 +66,7 @@ public:
         value_ = 0u;
         object_ = 0u;
         frames_ = 0u;
+        event_ = ScriptModuleInfo::None;
         sp_ = program_.stackWords - 1u;
         fp_ = sp_;
         if (function >= program_.functionCount ||
@@ -81,6 +82,11 @@ public:
         Execute();
         while (state_ == ScriptResult::Exception && FreeFrames()) Execute();
         return state_;
+    }
+
+    // Whether the last event came to its end without an exception.
+    FV_SCRIPT_HD bool Ended() const {
+        return state_ == ScriptResult::Finished;
     }
 
     FV_SCRIPT_HD std::uint32_t Returned() const {
@@ -112,6 +118,15 @@ public:
     FV_SCRIPT_HD void ReturnReal(float value) { value_ = math::BitsOf(value); }
     FV_SCRIPT_HD void ReturnObject(std::uint32_t address) {
         object_ = address;
+    }
+
+    // An event that the host's function raises. It runs before the script goes
+    // on, and an exception in it ends only the event.
+    FV_SCRIPT_HD void RaiseEvent(std::uint32_t function, std::uint32_t first,
+                                 std::uint32_t second) {
+        event_ = function;
+        eventArguments_[0] = first;
+        eventArguments_[1] = second;
     }
 
     FV_SCRIPT_HD ScriptMemory &Memory() { return memory_; }
@@ -527,6 +542,8 @@ private:
     // Of a function that called another: itself, its place in the code, its
     // frame. They grow up from the bottom of the stack.
     static constexpr std::uint32_t FrameWords = 3u;
+    // In a frame's first word: what it leads back to is a host's function.
+    static constexpr std::uint32_t EventFrame = 0x80000000u;
 
     FV_SCRIPT_HD void Stop(ScriptResult result) {
         if (state_ == ScriptResult::Running) state_ = result;
@@ -669,7 +686,7 @@ private:
         return static_cast<std::int32_t>(static_cast<std::uint32_t>(value_));
     }
 
-    FV_SCRIPT_HD void Enter(std::uint32_t index) {
+    FV_SCRIPT_HD void Enter(std::uint32_t index, std::uint32_t flags = 0u) {
         const ScriptFunction &function = program_.functions[index];
         const std::uint32_t bottom = (frames_ + 1u) * FrameWords;
         if (sp_ < bottom || sp_ - bottom < function.stackWords) {
@@ -677,7 +694,7 @@ private:
             return;
         }
         std::uint32_t *frame = stack_ + frames_ * FrameWords;
-        frame[0] = function_;
+        frame[0] = function_ | flags;
         frame[1] = pc_;
         frame[2] = fp_;
         ++frames_;
@@ -694,7 +711,7 @@ private:
         --frames_;
         sp_ = fp_ + program_.functions[function_].argumentWords;
         const std::uint32_t *frame = stack_ + frames_ * FrameWords;
-        function_ = frame[0];
+        function_ = frame[0] & ~EventFrame;
         pc_ = frame[1];
         fp_ = frame[2];
         if (frames_ == 0u) {
@@ -770,6 +787,14 @@ private:
             }
             --frames_;
             const std::uint32_t *frame = stack_ + frames_ * FrameWords;
+            if ((frame[0] & EventFrame) != 0u) {
+                FreeDropped();
+                sp_ = fp_ + function.argumentWords;
+                function_ = frame[0] & ~EventFrame;
+                pc_ = frame[1];
+                fp_ = frame[2];
+                return Runs();
+            }
             function_ = frame[0];
             last = frame[1] - 1u;
             fp_ = frame[2];
@@ -816,6 +841,24 @@ private:
         host_.Call(*this, op.value, op.second);
         FreeDropped();
         sp_ += words;
+        if (event_ != ScriptModuleInfo::None && Runs()) EnterEvent();
+    }
+
+    FV_SCRIPT_HD void EnterEvent() {
+        constexpr std::uint32_t Words = 2u;
+        const std::uint32_t function = event_;
+        event_ = ScriptModuleInfo::None;
+        if (function >= program_.functionCount ||
+            program_.functions[function].argumentWords != Words ||
+            sp_ < Words + frames_ * FrameWords) {
+            Refuse();
+            return;
+        }
+        sp_ -= Words;
+        for (std::uint32_t index = 0u; index < Words; ++index) {
+            stack_[sp_ + index] = eventArguments_[index];
+        }
+        Enter(function, EventFrame);
     }
 
     const ScriptProgram &program_;
@@ -831,6 +874,8 @@ private:
     std::uint32_t sp_ = 0u;
     std::uint32_t fp_ = 0u;
     std::uint32_t frames_ = 0u;
+    std::uint32_t event_ = ScriptModuleInfo::None;
+    std::uint32_t eventArguments_[2] = {0u, 0u};
 };
 
 }  // namespace forevervalidator::scripts

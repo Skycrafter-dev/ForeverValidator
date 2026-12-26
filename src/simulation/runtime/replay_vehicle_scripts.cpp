@@ -83,15 +83,29 @@ public:
         RaceScriptCarAccess::Block(vehicle_.Car(), blocked);
         return true;
     }
-    bool TriggerWaypoint(std::uint32_t) { return false; }
-    bool Respawn() { return false; }
+    scripts::ScriptWaypoint TriggerWaypoint(std::uint32_t block) {
+        return vehicle_.PassBlock(block);
+    }
+    std::uint32_t TreeName(bool car, std::uint32_t index) const {
+        return vehicle_.ContactTreeLetter(car, index);
+    }
+    bool Respawn() { return vehicle_.RespawnByScript(body_); }
     bool GiveUp() { return false; }
     bool Scale(const scripts::geometry::Vector &) { return false; }
-    bool SetSpawnRotation(bool, const scripts::geometry::Matrix &) {
-        return false;
+    bool SetSpawnRotation(bool respawn,
+                          const scripts::geometry::Matrix &rotation) {
+        GmIso4 location = vehicle_.SpawnLocation(respawn);
+        static_assert(sizeof(location.rotation) == sizeof(rotation));
+        std::memcpy(&location.rotation, &rotation, sizeof(rotation));
+        vehicle_.SetSpawnLocation(respawn, location);
+        return true;
     }
-    bool SetSpawnPosition(bool, const scripts::geometry::Vector &) {
-        return false;
+    bool SetSpawnPosition(bool respawn,
+                          const scripts::geometry::Vector &position) {
+        GmIso4 location = vehicle_.SpawnLocation(respawn);
+        location.translation = {position.x, position.y, position.z};
+        vehicle_.SetSpawnLocation(respawn, location);
+        return true;
     }
 
 private:
@@ -114,7 +128,9 @@ void ReplayVehicleScripts::Run(ReplayVehicleBody &body, Action action) {
     RaceScripts<Race> run(program_, plan_.scripts->facts,
                           plan_.scripts->groups.data(), tables_,
                           memory_.data(), stack_.data(), race);
+    runs_ = true;
     stopped_ = !action(run);
+    runs_ = false;
 }
 
 void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body) {
@@ -144,6 +160,25 @@ void ReplayVehicleScripts::Input(const RaceScriptInput &input,
                                  const RaceScriptPlayer &player) {
     Run(body,
         [&](RaceScripts<Race> &run) { return run.Input(input, player); });
+}
+
+void ReplayVehicleScripts::Waypoint(scripts::ScriptEvent event,
+                                    std::uint32_t block,
+                                    ReplayVehicleBody &body,
+                                    const RaceScriptPlayer &player) {
+    Run(body, [&](RaceScripts<Race> &run) {
+        return run.Waypoint(event, block, player);
+    });
+}
+
+bool ReplayVehicleScripts::Contact(RaceScriptContact &contact,
+                                   ReplayVehicleBody &body,
+                                   const RaceScriptPlayer &player) {
+    bool handled = false;
+    Run(body, [&](RaceScripts<Race> &run) {
+        return run.Contact(contact, player, &handled);
+    });
+    return handled;
 }
 
 void ReplayVehicleScripts::Respawn() {

@@ -422,6 +422,7 @@ ETMUnlimiterVersion ClipVersion(const CGameCtnReplayMapInput &map) {
 
 // What the map's clips or triggers do to a car, when TMUnlimiter runs them.
 RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
+                         const ReplaySimulationSession &session,
                          const GmVec3 &cellSize,
                          const VehicleSimulationDefinition &vehicle) {
     // Version 2.0 left the world as the game builds it.
@@ -429,8 +430,16 @@ RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
         ClipVersion(map) != ETMUnlimiterVersion::V20) {
         return {};
     }
-    return BuildRaceClipPlan(map.Clips(), ClipVersion(map), map.World(),
-                             cellSize, vehicle);
+    if (map.Clips().scripts == nullptr) {
+        return BuildRaceClipPlan(map.Clips(), ClipVersion(map), map.World(),
+                                 cellSize, vehicle);
+    }
+    TMUnlimiterClips clips = map.Clips();
+    auto scripts = std::make_shared<TMUnlimiterMapScripts>(*clips.scripts);
+    session.DescribeBlocks(*scripts);
+    clips.scripts = std::move(scripts);
+    return BuildRaceClipPlan(clips, ClipVersion(map), map.World(), cellSize,
+                             vehicle);
 }
 
 void SetBlockMotion(const CGameCtnReplayMapInput &map,
@@ -1617,7 +1626,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
                 DefinitionError(definition.Error(), identity));
     }
     definition.Value().raceClips = RaceClipsOf(
-            mapInput, preload.CellSize(), definition.Value().vehicle);
+            mapInput, simulationSession, preload.CellSize(),
+            definition.Value().vehicle);
     SetBlockMotion(mapInput, definition.Value());
     definition.Value().optimizedCpuStadiumSpecializationsEnabled =
             route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
@@ -3907,7 +3917,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                             DefinitionError(definition.Error(), identity)));
         }
         definition.Value().raceClips = RaceClipsOf(
-                mapInput, preload->CellSize(), definition.Value().vehicle);
+                mapInput, *session, preload->CellSize(),
+                definition.Value().vehicle);
         SetBlockMotion(mapInput, definition.Value());
         definition.Value().optimizedCpuStadiumSpecializationsEnabled =
                 route.vehicleModel == ::ReplayVehicleModel::StadiumCar;

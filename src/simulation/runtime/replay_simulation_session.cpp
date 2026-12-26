@@ -1563,6 +1563,11 @@ bool ReplaySimulationSession::StartSpawnLocation(std::uint32_t startLine,
     return impl->mapScene.StartLineSpawnLocation(startLine, location);
 }
 
+void ReplaySimulationSession::DescribeBlocks(
+        TMUnlimiterMapScripts &scripts) const {
+    impl->mapScene.DescribeBlocks(scripts);
+}
+
 std::vector<GmIso4> ReplaySimulationSession::StartLineSpawnLocations() const {
     return impl->mapScene.StartLineSpawnLocations();
 }
