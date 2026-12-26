@@ -24,7 +24,7 @@ bool Check(bool condition, const char *message) {
 class TestBlockInfoAssetRegistry : public BlockInfoAssetRegistry {
 public:
     static BlockInfoAssetHandle Handle(u32 index) {
-        return HandleForStorageIndex(index);
+        return TestBlockInfoAssetRegistry().HandleForStorageIndex(index);
     }
 };
 

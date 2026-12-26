@@ -15,7 +15,8 @@ class StaticSolidArchiveReferenceCatalog;
 class BlockInfoAssetStore : private BlockInfoAssetRegistry {
 public:
     BlockInfoAssetStore(CPlugFilePack &pack,
-                        StaticSolidArchiveReferenceCatalog &solidReferences);
+                        StaticSolidArchiveReferenceCatalog &solidReferences,
+                        u32 packNumber = 0u);
     BlockInfoAssetStore(const BlockInfoAssetStore &) = delete;
     BlockInfoAssetStore &operator=(const BlockInfoAssetStore &) = delete;
 

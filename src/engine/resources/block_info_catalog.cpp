@@ -104,7 +104,25 @@ std::size_t BlockInfoCatalog::CollectionLandZoneHeightCount(
     return count;
 }
 
+void BlockInfoCatalog::SetFindsBlocksOfAllEnvironments(bool value) {
+    findsBlocksOfAllEnvironments_ = value;
+}
+
 const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
+        const CGameCtnReplayMapInputBlock &block,
+        bool *ambiguous) const {
+    const BlockInfoCatalogEntry *own = FindInOwnCollection(block, ambiguous);
+    if (own != nullptr || !findsBlocksOfAllEnvironments_ ||
+        !block.Identifier().HasName()) {
+        return own;
+    }
+    for (const BlockInfoCatalogEntry &entry : entries_) {
+        if (block.Identifier().NameEquals(entry.identifier)) return &entry;
+    }
+    return nullptr;
+}
+
+const BlockInfoCatalogEntry *BlockInfoCatalog::FindInOwnCollection(
         const CGameCtnReplayMapInputBlock &block,
         bool *ambiguous) const {
     if (ambiguous != nullptr) {
@@ -153,7 +171,8 @@ BlockInfoCatalog::FindForIdentifierAndCollection(
 std::optional<std::string> BlockInfoCatalog::CollectionNameForMapInput(
         const CGameCtnReplayMapInput &mapInput) const {
     for (const CGameCtnReplayMapInputBlock &block : mapInput.Blocks()) {
-        const BlockInfoCatalogEntry *entry = FindForBlock(block);
+        const BlockInfoCatalogEntry *entry =
+                FindInOwnCollection(block, nullptr);
         if (entry != nullptr && !entry->collection.empty()) {
             return entry->collection;
         }

@@ -102,6 +102,9 @@ class CGameCtnBlockInfo : public CGameCtnCollector {
         MobilVariant &Require(int family, unsigned long variantIndex);
         bool HasAny(int family) const;
         void Reset(int family, unsigned long variantCount);
+        void CopyFamily(int family, const MobilStorage &from) {
+            Family(family) = from.Family(family);
+        }
 
     private:
         static void ClearFamily(MobilVariants &variants) {
@@ -180,6 +183,10 @@ public:
                   ECardinalDir direction,
                   const GmNat3 &mapSize) const;
     void AssignSurfaceToBlockUnits(int isGround);
+
+    // TMUnlimiter: a terrain type as an ordinary block. On the ground it has the
+    // terrain's models and one unit above them, in the air one unit alone.
+    CMwNodRef<CGameCtnBlockInfo> MakeClassicTerrain(void) const;
 
     void ConfigurePlacement(EBlockType type, bool usesCustomSize,
                             BlockPlacementSource source);

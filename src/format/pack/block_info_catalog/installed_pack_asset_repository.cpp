@@ -253,6 +253,17 @@ bool InstalledPackAssetRepository::IsConfigured() const {
            !impl_->packName.empty();
 }
 
+u32 InstalledPackAssetRepository::PackNumber() const {
+    static constexpr const char *Environments[] = {
+            "Alpine", "Speed", "Rally", "Island", "Coast", "Bay", "Stadium"};
+    u32 number = 1u;
+    for (const char *environment : Environments) {
+        if (impl_->packName == environment) return number;
+        ++number;
+    }
+    return 0u;
+}
+
 bool InstalledPackAssetRepository::EnsurePack() {
     if (!IsConfigured()) {
         return false;
@@ -272,7 +283,8 @@ bool InstalledPackAssetRepository::EnsurePack() {
     }
     impl_->packReady = true;
     impl_->blockInfos = std::make_unique<BlockInfoAssetStore>(
-            impl_->pack, impl_->solidReferences);
+            impl_->pack, impl_->solidReferences, PackNumber());
+    impl_->solidReferences.SetPackNumber(PackNumber());
     impl_->materials = std::make_unique<MaterialPackRepository>(impl_->pack);
     return true;
 }

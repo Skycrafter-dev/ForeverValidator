@@ -507,7 +507,7 @@ bool SurfaceMaterials() {
 }
 
 struct TestSolidSources : StaticSolidAssetSourceRegistry {
-    static StaticSolidAssetSourceHandle First() { return HandleForStorageIndex(0u); }
+    static StaticSolidAssetSourceHandle First() { return TestSolidSources().HandleForStorageIndex(0u); }
 };
 
 bool ClipWithoutSolid() {

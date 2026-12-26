@@ -1,6 +1,7 @@
 #include "validation/planning/replay_challenge_map_preload.h"
 #include <new>
 
+#include "engine/resources/block_info_catalog.h"
 #include "simulation/replay/replay_scene_definition_factory.h"
 #include "simulation/replay/replay_challenge_factory.h"
 #include "format/assets/replay_asset_repository.h"
@@ -107,6 +108,8 @@ ReplayChallengePreloadResult CGameCtnReplayChallengeMapPreload::Preload(
     mapAssets = &mapAssetRepository;
     decorationAssets = &decorationAssetRepository;
     simulationSession = &session;
+    const BlockInfoCatalog *catalog = mapAssets->Catalog();
+    if (catalog != nullptr) mapInput.PlaceClassicTerrain(*catalog);
     ReplayChallengePreloadResult result = PreloadSceneDefinition();
     if (result != ReplayChallengePreloadResult::Success) {
         return result;

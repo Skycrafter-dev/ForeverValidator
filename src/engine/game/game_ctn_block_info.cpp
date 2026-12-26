@@ -276,6 +276,28 @@ void CGameCtnBlockInfo::AssignSurfaceToBlockUnits(int isGround) {
     }
 }
 
+CMwNodRef<CGameCtnBlockInfo> CGameCtnBlockInfo::MakeClassicTerrain(
+        void) const {
+    CMwNodRef<CGameCtnBlockInfo> classic(new CGameCtnBlockInfo());
+    classic->identifier = identifier;
+    classic->ConfigurePlacement(EBlockType::Classic,
+                                usesCustomSize_,
+                                defaultPlacementSource_);
+    classic->mobilVariants_.CopyFamily(GroundMobilFamily, mobilVariants_);
+    classic->mobilBufferViews_[GroundMobilFamily].resize(
+            mobilBufferViews_[GroundMobilFamily].size());
+    classic->sourceMobils_ = sourceMobils_;
+    classic->groundHelperMobilSource_ = groundHelperMobilSource_;
+    classic->commonHelperMobilSource_ = commonHelperMobilSource_;
+    for (const bool ground : {true, false}) {
+        auto unit = std::make_unique<CGameCtnBlockUnitInfo>();
+        unit->InitializeUnitFields(GmNat3{0u, ground ? 1u : 0u, 0u}, 0u, 0u,
+                                   classic.Get());
+        classic->AddBlockUnitInfo(ground, std::move(unit));
+    }
+    return classic;
+}
+
 void CGameCtnBlockInfo::ConfigurePlacement(
         EBlockType type,
         bool usesCustomSize,

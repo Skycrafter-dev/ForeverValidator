@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "engine/physics/geometry/gm_surface.h"
+#include "format/pack/block_info_catalog/joined_asset_repository.h"
 #include "format/assets/replay_asset_repository.h"
 #include "format/pack/default_vehicle_pack_archive.h"
 #include "format/pack/installed/installed_pack_key_catalog.h"
@@ -26,6 +27,7 @@
 #include "format/replay/replay_file.h"
 #include "format/static_solid/default_vehicle_solid_archive.h"
 #include "engine/game/game_random_sequence.h"
+#include "engine/resources/block_info_catalog.h"
 #include "engine/scene/tmunlimiter_placement.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
@@ -70,10 +72,27 @@ struct CachedVehicleAssets {
     ReplayVehicleSourceBundle vehicleSources;
 };
 
+// The blocks of a map that holds some of several environments.
+struct CachedJoinedAssets {
+    std::vector<std::string> packNames;  // the map's own first
+    std::unique_ptr<ReplayAssetRepository> repository;
+};
+
 struct PreparedAssets {
     ReplayAssetRepository *mapAssets = nullptr;
+    // Set when the map holds blocks that are from other environments: only
+    // TMUnlimiter builds those.
+    ReplayAssetRepository *allEnvironmentAssets = nullptr;
     ReplayAssetRepository *decorationAssets = nullptr;
     const ReplayVehicleSourceBundle *vehicleSources = nullptr;
+
+    ReplayAssetRepository &MapAssets(
+            const CGameCtnReplayMapInput &mapInput) const {
+        return allEnvironmentAssets != nullptr &&
+                               mapInput.HasBlocksOfAllEnvironments()
+                ? *allEnvironmentAssets
+                : *mapAssets;
+    }
 };
 
 struct ValidationState {
@@ -85,6 +104,7 @@ struct ValidationState {
     std::unique_ptr<InstalledPackKeyCatalog> packKeys;
     std::vector<std::unique_ptr<CachedInstalledPack>> installedPacks;
     std::vector<std::unique_ptr<CachedPackAssets>> assetRepositories;
+    std::vector<std::unique_ptr<CachedJoinedAssets>> joinedAssets;
     std::vector<std::unique_ptr<CachedVehicleAssets>> vehicleAssets;
 };
 
@@ -1166,9 +1186,67 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
     }
 }
 
+// The map's own pack together with those of the environments its other blocks
+// are from. Nothing when every block is the own environment's, or known to no
+// environment, or when the game that is installed has none of the others.
+ReplayAssetRepository *PrepareJoinedAssets(
+        ValidationState &context,
+        const CGameCtnReplayMapInput &mapInput,
+        const CachedPackAssets &own,
+        const ReplayIdentity &identity) {
+    const BlockInfoCatalog *catalog = own.repository->Catalog();
+    if (catalog == nullptr) return nullptr;
+    std::vector<std::string> unknown;
+    for (const CGameCtnReplayMapInputBlock &block : mapInput.Blocks()) {
+        bool ambiguous = false;
+        if (block.Identifier().HasName() &&
+            catalog->FindForBlock(block, &ambiguous) == nullptr &&
+            !ambiguous) {
+            unknown.push_back(block.Identifier().Name());
+        }
+    }
+    std::sort(unknown.begin(), unknown.end());
+    unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
+
+    std::vector<std::string> packNames{own.packName};
+    std::vector<ReplayAssetRepository *> others;
+    for (const char *packName : {"Alpine", "Speed", "Rally", "Island",
+                                 "Coast", "Bay", "Stadium"}) {
+        if (unknown.empty()) break;
+        if (own.packName == packName) continue;
+        Result<CachedPackAssets *> pack =
+                PreparePackAssets(context, packName, identity);
+        const BlockInfoCatalog *otherCatalog =
+                pack ? pack.Value()->repository->Catalog() : nullptr;
+        if (otherCatalog == nullptr) continue;
+        bool used = false;
+        for (const BlockInfoCatalogEntry &entry : otherCatalog->Entries()) {
+            const auto found = std::lower_bound(
+                    unknown.begin(), unknown.end(), entry.identifier);
+            if (found == unknown.end() || *found != entry.identifier) continue;
+            unknown.erase(found);
+            used = true;
+        }
+        if (!used) continue;
+        packNames.push_back(packName);
+        others.push_back(pack.Value()->repository.get());
+    }
+    if (others.empty()) return nullptr;
+    for (const auto &cached : context.joinedAssets) {
+        if (cached->packNames == packNames) return cached->repository.get();
+    }
+    auto joined = std::make_unique<CachedJoinedAssets>();
+    joined->packNames = std::move(packNames);
+    joined->repository = JoinedAssetRepository::Open(*own.repository, others);
+    if (!joined->repository) return nullptr;
+    context.joinedAssets.push_back(std::move(joined));
+    return context.joinedAssets.back()->repository.get();
+}
+
 Result<PreparedAssets> PrepareAssets(
         ValidationState &context,
         const ReplayAssetRoute &route,
+        const CGameCtnReplayMapInput &mapInput,
         const ReplayIdentity &identity) {
     Result<CachedPackAssets *> mapResult =
             PreparePackAssets(context, route.mapPackName, identity);
@@ -1192,6 +1270,8 @@ Result<PreparedAssets> PrepareAssets(
     }
     return Result<PreparedAssets>::Success(PreparedAssets{
             mapResult.Value()->repository.get(),
+            PrepareJoinedAssets(
+                    context, mapInput, *mapResult.Value(), identity),
             decorationResult.Value()->repository.get(),
             &vehicleResult.Value()->vehicleSources,
     });
@@ -1222,7 +1302,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     CGameCtnReplayChallengeMapPreload preload;
     const ReplayChallengePreloadResult preloadResult = preload.Preload(
             mapInput,
-            *prepared.mapAssets,
+            prepared.MapAssets(mapInput),
             *prepared.decorationAssets,
             simulationSession);
     if (preloadResult != ReplayChallengePreloadResult::Success) {
@@ -1240,7 +1320,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     }
 
     if (worldsDiffer != nullptr) {
-        *worldsDiffer = preload.WorldsDiffer();
+        *worldsDiffer = preload.WorldsDiffer() ||
+                        prepared.allEnvironmentAssets != nullptr;
     }
 
     ReplaySimulationDefinitionBuild definition =
@@ -1479,7 +1560,8 @@ Result<ValidationReport> RunReplayValidation(
     }
 
     Result<PreparedAssets> preparedResult =
-            PrepareAssets(context, route, identity);
+            PrepareAssets(
+                    context, route, replayFile.MapInput(), identity);
     if (!preparedResult) {
         return Result<ValidationReport>::Failure(
                 std::move(preparedResult).Error());
@@ -3240,7 +3322,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                                            impl_->options.backend)));
         }
         Result<PreparedAssets> prepared = PrepareAssets(
-                impl_->validationState, route, identity);
+                impl_->validationState, route, replay.MapInput(), identity);
         if (!prepared) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(
@@ -3264,13 +3346,16 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         auto preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
         ReplayChallengePreloadResult preloadResult = preload->Preload(
                 mapInput,
-                *prepared.Value().mapAssets,
+                prepared.Value().MapAssets(mapInput),
                 *prepared.Value().decorationAssets,
                 *session);
+        const bool worldsDiffer =
+                preload->WorldsDiffer() ||
+                prepared.Value().allEnvironmentAssets != nullptr;
         if (!impl_->options.mapWorld.has_value() &&
             preloadResult == ReplayChallengePreloadResult::Success &&
             !standaloneChallenge && replay.HasValidationInput() &&
-            OtherWorld(replay, preload->WorldsDiffer()).has_value()) {
+            OtherWorld(replay, worldsDiffer).has_value()) {
             const EMapWorld recorded = RecordedWorld(
                     replay, Fingerprint(replayBytes), route,
                     prepared.Value(), identity);
@@ -3283,7 +3368,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         std::make_unique<CGameCtnReplayChallengeMapPreload>();
                 preloadResult = preload->Preload(
                         mapInput,
-                        *prepared.Value().mapAssets,
+                        prepared.Value().MapAssets(mapInput),
                         *prepared.Value().decorationAssets,
                         *session);
             }
@@ -3381,7 +3466,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         : 0u;
         // A map both build alike is the game's.
         const MapWorld mapWorld =
-                preload->WorldsDiffer() || StoredWorld(replay).has_value()
+                worldsDiffer || StoredWorld(replay).has_value()
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;

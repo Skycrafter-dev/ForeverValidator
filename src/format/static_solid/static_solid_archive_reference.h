@@ -15,6 +15,8 @@ struct StaticSolidArchiveAssetSource {
 class StaticSolidArchiveReferenceCatalog
         : private StaticSolidAssetSourceRegistry {
 public:
+    using StaticSolidAssetSourceRegistry::SetPackNumber;
+
     StaticSolidAssetReference RegisterArchivePath(
             std::string_view archivePath);
     StaticSolidAssetReference RegisterMobilSource(
@@ -23,6 +25,7 @@ public:
             std::string_view selectedDescriptorPath,
             bool loadable);
 
+    // Nothing for a reference of another pack's catalog.
     const StaticSolidArchiveAssetSource *Source(
             const StaticSolidAssetReference &reference) const;
     const std::string &SelectedDescriptorPath(

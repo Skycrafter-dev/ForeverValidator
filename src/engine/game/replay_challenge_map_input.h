@@ -78,6 +78,8 @@ private:
     std::optional<TMUnlimiterBlockChange> change;
 };
 
+class BlockInfoCatalog;
+
 struct CGameCtnReplayMapInput {
 public:
     // Real maps hold blocks with a direction byte above 3 (TMUnlimiter's
@@ -99,6 +101,12 @@ public:
     EMapWorld World() const;
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
     const TMUnlimiterMapSettings &TMUnlimiter() const;
+    // TMUnlimiter: terrain types placed as ordinary blocks stand lower by their
+    // terrain's height. The mark goes from blocks that are no terrain type, and
+    // from all of them in a world without the mod.
+    void PlaceClassicTerrain(const BlockInfoCatalog &catalog);
+    // TMUnlimiter: a map can hold blocks of any environment.
+    bool HasBlocksOfAllEnvironments() const;
     // TMUnlimiter: a block type with units for the ground and none for the air
     // is on the ground whatever the terrain under it.
     bool AlwaysOnGround(const CGameCtnBlockInfo &blockInfo) const;

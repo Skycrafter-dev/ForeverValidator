@@ -1,4 +1,5 @@
 #include "engine/game/replay_challenge_map_input.h"
+#include "engine/resources/block_info_catalog.h"
 #include "engine/game/game_ctn_block_info.h"
 #include <limits>
 #include <new>
@@ -134,6 +135,30 @@ void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {
 
 EMapWorld CGameCtnReplayMapInput::World() const {
     return world;
+}
+
+void CGameCtnReplayMapInput::PlaceClassicTerrain(
+        const BlockInfoCatalog &catalog) {
+    for (CGameCtnReplayMapInputBlock &block : blocks) {
+        if (!block.Change() || !block.Change()->classicTerrain) continue;
+        const BlockInfoCatalogEntry *entry =
+                HasBlocksOfAllEnvironments() ? catalog.FindForBlock(block)
+                                             : nullptr;
+        if (entry == nullptr || entry->blockType > EBlockType::Frontier) {
+            TMUnlimiterBlockChange change = *block.Change();
+            change.classicTerrain = false;
+            block.SetChange(change);
+            continue;
+        }
+        GmNat3 coordinate = block.Coordinate();
+        coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
+        block.SetCoordinate(coordinate);
+    }
+}
+
+bool CGameCtnReplayMapInput::HasBlocksOfAllEnvironments() const {
+    return IsTMUnlimiterWorld(world) ||
+           tmunlimiter.version == ETMUnlimiterVersion::V20;
 }
 
 bool CGameCtnReplayMapInput::AlwaysOnGround(

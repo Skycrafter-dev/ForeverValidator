@@ -488,6 +488,16 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
                               placement.Placement())) {
             return Fail("block-asset", &placement, catalogEntry);
         }
+        BlockInfoCatalogEntry classicEntry;
+        CMwNodRef<CGameCtnBlockInfo> classicInfo;
+        if (placement.Change() && placement.Change()->classicTerrain) {
+            classicEntry = *catalogEntry;
+            classicEntry.blockType = EBlockType::Classic;
+            classicEntry.collectionLandZoneHeight.reset();
+            catalogEntry = &classicEntry;
+            classicInfo = blockInfo->MakeClassicTerrain();
+            blockInfo = classicInfo.Get();
+        }
         auto definition = ReplaySceneBlockDefinition::Authored(
                 placement, *catalogEntry, collectionName_, *blockInfo);
         if (!definition) {
