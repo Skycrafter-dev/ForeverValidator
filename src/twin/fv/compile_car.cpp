@@ -133,7 +133,8 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.waterBoxHalf[2] = ip.waterBoxLocal.halfExtents.z;
     k.frozenByWaterBox = ip.waterBoxLocal.halfExtents.x < 0.0f ? 1u : 0u;
 
-    // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857)
+    // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857), of the car at its usual size: the game
+    // works it out with the body, which 1.3 never does again and 2.0 with the usual wheels
     float zmin = 0.0f, zmax = 0.0f;
     const auto &wheels = original ? cfg.wheels : cfg.carSetups[setup].wheels;
     for (int w = 0; w < 4; ++w) {
@@ -147,11 +148,12 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         k.wheel[w].forcePoint[2] = d.forceApplicationPoint.z;
         k.wheel[w].front = d.axle == VehicleWheelAxle::Front ? 1u : 0u;
         k.wheel[w].killsLateral = d.killsLateralSpeedOnContact ? 1u : 0u;
+        const float z = cfg.wheels.wheels[static_cast<std::size_t>(w)].restSurfacePose.translation.z;
         if (w == 0) {
-            zmin = zmax = p.z;
+            zmin = zmax = z;
         } else {
-            if (p.z < zmin) zmin = p.z;
-            if (zmax < p.z) zmax = p.z;
+            if (z < zmin) zmin = z;
+            if (zmax < z) zmax = z;
         }
     }
     if (cfg.collisionShapes.size() != 8u) { *diag = "car collision model is not 8 shapes"; return false; }
