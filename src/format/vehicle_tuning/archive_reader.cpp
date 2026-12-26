@@ -253,17 +253,67 @@ int VehicleTuningArchiveDocument::Load(
     tuningCount = parsedTuningCount;
     activeIndex = parsedActiveIndex;
 
-    std::vector<size_t> tuningOffsets;
     if (!ScanTuningChunkOffsets(&tuningOffsets) ||
         tuningOffsets.size() != (size_t)tuningCount) {
         return 7;
     }
+    return Select(activeIndex);
+}
 
-    activeStart = tuningOffsets[activeIndex];
-    activeEnd = activeIndex + 1u < tuningCount
-        ? tuningOffsets[activeIndex + 1u]
-        : size - 8u;
+int VehicleTuningArchiveDocument::Select(u32 index) {
+    if (index >= tuningCount) {
+        return 5;
+    }
+    activeStart = tuningOffsets[index];
+    activeEnd = index + 1u < tuningCount
+        ? tuningOffsets[index + 1u]
+        : bytes.size() - 8u;
     return 0;
+}
+
+std::vector<std::string> VehicleTuningArchiveDocument::Names() const {
+    // In front of a tuning's own numbers: the class, the chunk of the name, and
+    // the name itself or the number of one written before.
+    constexpr u32 NewName = 0x40000000u;
+    std::vector<std::string> names;
+    std::vector<std::string> written;
+    int ok = 1;
+    size_t from = bodyOffset;
+    for (const size_t end : tuningOffsets) {
+        std::string name;
+        for (size_t offset = from; offset + 12u <= end; ++offset) {
+            if (ReadU32At(offset, &ok) !=
+                        ArchiveChunkIdValue(VehicleTuningChunkId::Root) ||
+                ReadU32At(offset + 4u, &ok) !=
+                        ArchiveChunkIdValue(VehicleTuningChunkId::Name)) {
+                continue;
+            }
+            size_t at = offset + 8u;
+            u32 id = ReadU32At(at, &ok);
+            // The first name of the file has its format's version before it.
+            if (id == 3u) {
+                at += 4u;
+                id = ReadU32At(at, &ok);
+            }
+            if (id == NewName) {
+                const u32 length = ReadU32At(at + 4u, &ok);
+                if (ok && length <= end - offset &&
+                    at + 8u + length <= bytes.size()) {
+                    name.assign(bytes.begin() +
+                                        static_cast<std::ptrdiff_t>(at + 8u),
+                                bytes.begin() + static_cast<std::ptrdiff_t>(
+                                                        at + 8u + length));
+                    written.push_back(name);
+                }
+            } else if (id > NewName && id - NewName <= written.size()) {
+                name = written[id - NewName - 1u];
+            }
+            break;
+        }
+        names.push_back(std::move(name));
+        from = end;
+    }
+    return names;
 }
 
 int VehicleTuningArchiveDocument::FindActiveChunk(

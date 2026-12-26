@@ -84,12 +84,16 @@ struct RaceCarUpdate {
     // is, one after the other.
     std::uint32_t carChangeCount = 0u;
     std::uint8_t carChanges[MaximumCarChanges] = {};
+    // After both.
+    ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
 };
 
-// The cars an action puts in place of each other, in `carChanges`.
+// What an action does to the car itself: the cars it puts in place of each
+// other, in `carChanges`, and what holds for the last one.
 struct RaceCarChanges {
     std::uint32_t first = 0u;
     std::uint32_t count = 0u;
+    ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
 };
 
 // A RaceClipPlan where the engine keeps it.
@@ -223,6 +227,11 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
                         ? update.carChangeCount++
                         : MaximumCarChanges - 1u;
         update.carChanges[slot] = tables.carChanges[changes.first + index];
+    }
+    // Another car comes without it.
+    if (changes.count != 0u ||
+        changes.freeWheeling != ERaceCarFreeWheeling::Stays) {
+        update.freeWheeling = changes.freeWheeling;
     }
 }
 

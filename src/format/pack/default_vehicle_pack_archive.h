@@ -9,6 +9,7 @@ struct CPlugFilePack;
 struct InstalledVehicleAssetGraph;
 struct DefaultVehiclePackData {
     ReplayVehicleTuningDefinition tuning;
+    std::vector<std::uint8_t> tuningFile;
     ReplayVehicleSourceDefinition vehicle;
 };
 

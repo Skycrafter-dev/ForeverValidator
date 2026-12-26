@@ -114,6 +114,10 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-other-car.Replay.Gbx",
          "a trigger that turns the Stadium car into the snow car",
          MapWorld::Game},
+        {"tmunlimiter-20-trigger-curve.Replay.Gbx",
+         "a trigger that gives the car a whole new curve", MapWorld::Game},
+        {"tmunlimiter-07-other-terrain.Replay.Gbx",
+         "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
          "checkpoints that count without a collision", MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-other-environments.Replay.Gbx",
@@ -127,6 +131,12 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter, true},
         {"tmunlimiter-07-inverted.Replay.Gbx",
          "blocks that only the map's own file has upside down",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-06-wide.Replay.Gbx",
+         "a map 512 cells wide that shows nothing but the sky",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-07-inverted-marked-clip.Replay.Gbx",
+         "a joint between blocks that only the map's own file has upside down",
          MapWorld::TMUnlimiter, true},
 };
 

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "engine/game/replay_vehicle_tuning_definition.h"
 #include "engine/game/tmunlimiter_map.h"
 
 // MediaTracker clips a race starts, and what TMUnlimiter lets them do to the
@@ -139,6 +140,7 @@ struct TMUnlimiterParameterChange {
     float value = 0.0f;
     std::uint32_t natural = 0u;  // instead of `value` for a whole number
     std::string text;
+    ReplayTuningCurveDefinition curve;
 };
 
 struct TMUnlimiterParameterSet {
