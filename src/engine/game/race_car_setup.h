@@ -40,6 +40,9 @@ struct RaceCarModel {
 // The parameter that asks for another car by its name.
 inline constexpr std::uint16_t ChangeCarParameter = 459u;
 
+// The most cars a race can be driven with; the game has seven.
+inline constexpr std::uint32_t MaximumRaceCars = 8u;
+
 // The most cars one frame can put in place of each other.
 inline constexpr std::uint32_t MaximumCarChanges = 6u;
 

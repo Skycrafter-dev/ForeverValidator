@@ -212,7 +212,7 @@ __global__ void RefineFinishTimesKernel(
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
             if (cuda::race_clips::Respawn(
-                        state, configuration, tick.timeMs)) {
+                        state, configuration, tick)) {
                 ++state.incrementalRespawnCount;
             }
         }
@@ -299,7 +299,7 @@ __global__ void ExecuteTimelineKernel(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++result.executedRespawnCount;
                 ++state.incrementalRespawnCount;
                 cuda::stunts::ApplyRespawnPenalty(

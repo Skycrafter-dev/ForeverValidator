@@ -4482,7 +4482,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(
@@ -4960,7 +4960,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(state.stunts);
@@ -5197,7 +5197,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 hip::stunts::ApplyRespawnPenalty(
                         state.stunts);
@@ -7104,48 +7104,73 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
             }
             return {};
         }
-        std::vector<HipVehicleCollisionShape> collisionShapes(
-                packedConfiguration.collisionShapes.count);
-        const hipError_t shapesCopyError =
-                collisionShapes.empty()
-                ? hipSuccess
-                : hipMemcpy(
-                          collisionShapes.data(),
-                          static_cast<const std::byte *>(
-                                  configuration.deviceStaticConfiguration) +
-                                  packedConfiguration.collisionShapes.offset,
-                          collisionShapes.size() *
-                                  sizeof(HipVehicleCollisionShape),
-                          hipMemcpyDeviceToHost);
-        if (shapesCopyError != hipSuccess) {
-            if (diagnostic != nullptr) {
-                *diagnostic = HipFailure(
-                        "reading HIP vehicle collision shapes",
-                        shapesCopyError);
-            }
-            return {};
-        }
         // The search kernels trust the shapes to be traversal ordered
-        // spheres and ellipsoids.
-        bool eightOrderedEllipsoids = collisionShapes.size() == 8u;
-        for (std::uint32_t index = 0u;
-             index < collisionShapes.size(); ++index) {
-            const std::uint32_t type = collisionShapes[index].surfaceType;
-            const bool ellipsoid =
-                    type == static_cast<std::uint32_t>(
-                                    GmSurf::EGmSurfType::Ellipsoid);
-            if (collisionShapes[index].traversalOrder != index ||
-                (!ellipsoid &&
-                 type != static_cast<std::uint32_t>(
-                                 GmSurf::EGmSurfType::Sphere))) {
+        // spheres and ellipsoids, of every car that can be in the race.
+        bool eightOrderedEllipsoids = true;
+        bool gearedDrive = true;
+        std::uint32_t collisionShapeCount = 0u;
+        const std::uint32_t carCount =
+                std::max(packedConfiguration.raceClips.carCount, 1u);
+        for (std::uint32_t car = 0u; car < carCount; ++car) {
+            const std::byte *const deviceCar =
+                    static_cast<const std::byte *>(
+                            configuration.deviceStaticConfiguration) +
+                    car * sizeof(HipPackedStaticConfigurationHeader);
+            HipPackedStaticConfigurationHeader carConfiguration =
+                    packedConfiguration;
+            hipError_t shapesCopyError = car == 0u
+                    ? hipSuccess
+                    : hipMemcpy(&carConfiguration, deviceCar,
+                                 sizeof(carConfiguration),
+                                 hipMemcpyDeviceToHost);
+            std::vector<HipVehicleCollisionShape> collisionShapes(
+                    shapesCopyError == hipSuccess
+                            ? carConfiguration.collisionShapes.count
+                            : 0u);
+            if (!collisionShapes.empty()) {
+                shapesCopyError = hipMemcpy(
+                        collisionShapes.data(),
+                        deviceCar + carConfiguration.collisionShapes.offset,
+                        collisionShapes.size() *
+                                sizeof(HipVehicleCollisionShape),
+                        hipMemcpyDeviceToHost);
+            }
+            if (shapesCopyError != hipSuccess) {
                 if (diagnostic != nullptr) {
-                    *diagnostic =
-                            "HIP search supports cars made of spheres "
-                            "and ellipsoids";
+                    *diagnostic = HipFailure(
+                            "reading HIP vehicle collision shapes",
+                            shapesCopyError);
                 }
                 return {};
             }
-            eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            eightOrderedEllipsoids =
+                    eightOrderedEllipsoids && collisionShapes.size() == 8u;
+            for (std::uint32_t index = 0u;
+                 index < collisionShapes.size(); ++index) {
+                const std::uint32_t type = collisionShapes[index].surfaceType;
+                const bool ellipsoid =
+                        type == static_cast<std::uint32_t>(
+                                        GmSurf::EGmSurfType::Ellipsoid);
+                if (collisionShapes[index].traversalOrder != index ||
+                    (!ellipsoid &&
+                     type != static_cast<std::uint32_t>(
+                                     GmSurf::EGmSurfType::Sphere))) {
+                    if (diagnostic != nullptr) {
+                        *diagnostic =
+                                "HIP search supports cars made of spheres "
+                                "and ellipsoids";
+                    }
+                    return {};
+                }
+                eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            }
+            collisionShapeCount =
+                    std::max(collisionShapeCount,
+                             carConfiguration.collisionShapes.count);
+            gearedDrive = gearedDrive &&
+                    carConfiguration.tuning.handlingModel ==
+                            static_cast<std::uint32_t>(
+                                    CSceneVehicleCarHandlingModel_GearedDrive);
         }
         const std::int64_t mutableFromTimeMs =
                 configuration.branchTimeMs +
@@ -7276,7 +7301,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         const std::uint64_t shapeQueryCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         const std::uint64_t surfaceHitCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
@@ -7319,10 +7344,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         // water is a third faster than the generic kernel on full GPUs; dry,
         // it is within 1% of it.
         impl->handlingSpecialization =
-                packedConfiguration.tuning.handlingModel ==
-                                static_cast<std::uint32_t>(
-                                        CSceneVehicleCarHandlingModel_GearedDrive) &&
-                        packedConfiguration.water.present
+                gearedDrive && packedConfiguration.water.present
                 ? HipHandlingSpecialization::GearedDriveWater
                 : HipHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
@@ -7336,7 +7358,7 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         impl->evaluationTickCount =
                 static_cast<std::uint32_t>(evaluationTicks);
         impl->collisionShapeCount =
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         impl->baselineInputsCanonical = CanonicalBaselineInputs(
                 preparedConfiguration.baselineInputs,
                 0);

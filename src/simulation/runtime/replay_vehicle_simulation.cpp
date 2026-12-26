@@ -67,13 +67,13 @@ void ReplayVehicleSimulation::ChangeCar(std::size_t number,
   const CSceneVehicleCar &before = vehicle_->car;
   const CSceneVehicle::RuntimeClone callbacks =
       static_cast<const CSceneVehicle &>(before).CaptureRuntimeClone();
-  parkedBodies_[numberNow] = body.CaptureDynaParameters();
+  parkedSetups_[numberNow] = static_cast<std::uint16_t>(installedSetup_);
   Exchange(number);
-  body.InstallDynaParameters(parkedBodies_[number]);
-  body.InstallPhysicalParameters(parkedBodies_[number]);
+  InstallSetup(parkedSetups_[number]);
 
-  // The mod raises the car by the centre of mass of the new one.
-  const float raised = parkedBodies_[number].localCenterOfMass.y;
+  // The mod raises the car by the centre of mass of the new one, whose body
+  // follows its setup. The caller gives the car that body.
+  const float raised = CenterHeight();
   CHmsDyna &dyna = body.Dyna();
   for (CHmsDyna::CHmsStateDyna *state :
        {&dyna.CurrentState(), &dyna.WriteState(), &dyna.TemporaryState()}) {
@@ -104,6 +104,10 @@ void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
   clipTunings_.clear();
   raceClipProgress_ = {};
   gravity_ = RaceCarSetup{}.gravity;
+  installedSetup_ = 0u;
+  for (std::size_t car = 0u; car < parkedSetups_.size(); ++car) {
+    parkedSetups_[car] = static_cast<std::uint16_t>(car);
+  }
   raceClips_ = plan.Active() ? &plan : nullptr;
   if (raceClips_ == nullptr) {
     return;
@@ -121,10 +125,10 @@ void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
   }
 }
 
-CSceneVehicleCarTuning &ReplayVehicleSimulation::CurrentTuning() noexcept {
-  return raceClipProgress_.setup == 0u
-             ? vehicles_.front()->tuning
-             : clipTunings_[raceClipProgress_.setup - 1u]->tuning;
+CSceneVehicleCarTuning &
+ReplayVehicleSimulation::TuningOf(std::size_t setup) noexcept {
+  return setup == 0u ? vehicles_.front()->tuning
+                     : clipTunings_[setup - 1u]->tuning;
 }
 
 const CSceneVehicleCarTuning &
@@ -135,12 +139,31 @@ ReplayVehicleSimulation::CurrentTuning() const noexcept {
 }
 
 void ReplayVehicleSimulation::InstallCurrentSetup() noexcept {
-  vehicle_->tuningContainer.SetActiveTuning(CurrentTuning());
-  vehicle_->car.SetLinearSpeedCap(CurrentSetup().linearSpeedCap);
+  InstallSetup(raceClipProgress_.setup);
+}
+
+void ReplayVehicleSimulation::InstallSetup(std::size_t number) noexcept {
+  const RaceCarSetup &setup = raceClips_->setups[number];
+  vehicle_->tuningContainer.SetActiveTuning(TuningOf(number));
+  vehicle_->car.SetLinearSpeedCap(setup.linearSpeedCap);
   if (raceClips_->changesScale) {
-    SetWheelScale(CurrentSetup().scale);
-    vehicle_->collisionModel.SetScale(CurrentSetup().scale);
+    SetWheelScale(setup.scale);
+    vehicle_->collisionModel.SetScale(setup.scale);
   }
+  installedSetup_ = number;
+}
+
+float ReplayVehicleSimulation::CenterHeight() noexcept {
+  std::vector<GmVec3> restPoints;
+  std::vector<float> rollingRadii;
+  for (const WheelSize &size : vehicle_->wheelSizes) {
+    restPoints.push_back(size.restPoint);
+    rollingRadii.push_back(size.rollingRadius);
+  }
+  return VehicleBodyFromTuning(TuningOf(installedSetup_).bodyAirResponse,
+                               restPoints.data(), rollingRadii.data(),
+                               static_cast<u32>(restPoints.size()))
+      .localCenterOfMass.y;
 }
 
 // The wheels take their new places at the start of the next step, when the game
@@ -312,14 +335,13 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   body_ = &body;
   Exchange(0u);
   vehicles_.resize(1u);
-  parkedBodies_.clear();
   ReplayVehiclePreparationResult result = StartVehicle(
       definition, definition.vehicle, tick, body, staticSceneReady);
   if (definition.otherCars.empty()) {
     PrepareRaceClips(definition.raceClips);
     return result;
   }
-  parkedBodies_.push_back(body.CaptureDynaParameters());
+  const ReplayDynaParameters firstBody = body.CaptureDynaParameters();
   for (const RaceCarChoice &choice : definition.otherCars) {
     const VehicleSimulationDefinition &other = choice.vehicle;
     if (result != ReplayVehiclePreparationResult::Ready) {
@@ -329,11 +351,10 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
     Exchange(vehicles_.size() - 1u);
     body.InstallDynaParameters(other.dynaParameters);
     result = StartVehicle(definition, other, tick, body, staticSceneReady);
-    parkedBodies_.push_back(other.dynaParameters);
   }
   Exchange(0u);
-  body.InstallDynaParameters(parkedBodies_.front());
-  body.InstallPhysicalParameters(parkedBodies_.front());
+  body.InstallDynaParameters(firstBody);
+  body.InstallPhysicalParameters(firstBody);
   PrepareRaceClips(definition.raceClips);
   return result;
 }
@@ -487,7 +508,7 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     clone.gravity = gravity_;
     clone.raceStartTimeMs = raceStartTimeMs_;
     clone.missesControls = missesControls_;
-    clone.parkedBodies = parkedBodies_;
+    clone.parkedSetups = parkedSetups_;
 }
 
 bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
@@ -497,8 +518,7 @@ bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
         return false;
     }
     const Vehicle &vehicle = *vehicles_[CarOf(clone)];
-    return clone.parkedBodies.size() == parkedBodies_.size() &&
-           vehicle.car.CanRestoreRuntimeClone(clone.car) &&
+    return vehicle.car.CanRestoreRuntimeClone(clone.car) &&
            vehicle.wheelSurfaces.CanRestoreRuntimeClone(
                    clone.wheelSurfaces, vehicle.car);
 }
@@ -506,14 +526,13 @@ bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
 void ReplayVehicleSimulation::RestoreRuntimeClone(
         const RuntimeClone &clone) noexcept {
     Exchange(CarOf(clone));
-    std::copy(clone.parkedBodies.begin(), clone.parkedBodies.end(),
-              parkedBodies_.begin());
     vehicle_->car.RestoreRuntimeClone(clone.car);
     vehicle_->wheelSurfaces.RestoreRuntimeClone(clone.wheelSurfaces, vehicle_->car);
     if (raceClips_ != nullptr) {
         raceClipProgress_ = clone.raceClips;
         gravity_ = clone.gravity;
         missesControls_ = clone.missesControls;
+        parkedSetups_ = clone.parkedSetups;
         raceStartTimeMs_ = clone.raceStartTimeMs;
         InstallCurrentSetup();
     }

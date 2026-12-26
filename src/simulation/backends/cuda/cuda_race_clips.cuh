@@ -44,6 +44,14 @@ __device__ inline RaceClipTables Tables(
     tables.firstCell = packed.firstCell;
     tables.cellCount = packed.cellCount;
     tables.carPointHeight = packed.carPointHeight;
+    if (packed.carChangesOfAction.count != 0u) {
+        tables.carChangesOfAction = tuning::Section<RaceCarChanges>(
+                first, packed.carChangesOfAction);
+        tables.carChanges = tuning::Section<std::uint8_t>(
+                first, packed.carChanges);
+        tables.carPointHeightOfSetup = tuning::Section<float>(
+                first, packed.carPointHeightOfSetup);
+    }
     return tables;
 }
 
@@ -93,6 +101,74 @@ __device__ inline void UpdateBody(
     transition::RefreshPhysicalParameters(candidate);
     candidate.vehicle.engine.engineInputMax =
             configuration->tuning.gearedDrive.input.engineInputMaximum;
+    candidate.vehicle.gearedDrive.wheelLongitudinalSpan =
+            configuration->wheelLongitudinalSpan;
+}
+
+// ReplayVehicleSimulation::ChangeCar. `setup` is the one the car in the race
+// has; returns the one the car that takes its place was left in. Only on maps
+// that change cars, so it stays out of the way of the others.
+template<typename Candidate>
+__device__ __noinline__ std::uint32_t ChangeCar(
+        const CudaPackedStaticConfigurationHeader *first,
+        Candidate &candidate,
+        std::uint32_t setup,
+        std::uint32_t car) {
+    CudaRaceClipState &state = candidate.raceClips;
+    const std::uint32_t before = first[setup].car;
+    if (before == car) {
+        return setup;
+    }
+    state.parkedSetups[before] = static_cast<std::uint16_t>(setup);
+    setup = state.parkedSetups[car];
+    const CudaPackedStaticConfigurationHeader *configuration = first + setup;
+
+    const float raised = configuration->dynaParameters.localCenterOfMass.y;
+    for (CHmsDyna::CHmsStateDyna *body :
+         {&candidate.body.current, &candidate.body.write,
+          &candidate.body.temporary}) {
+        const GmVec3 &up = body->rotation.basisY;
+        body->position.x += up.x * raised;
+        body->position.y += up.y * raised;
+        body->position.z += up.z * raised;
+    }
+
+    // What a car has from its model and what no reset gives back.
+    CudaVehicleState &vehicle = candidate.vehicle;
+    const VehicleInitialParameters &initial = configuration->initialParameters;
+    vehicle.reverseGearSpeedThreshold = initial.reverseGearSpeedThreshold;
+    vehicle.water.boxLocal = initial.waterBoxLocal;
+    vehicle.feedback.forwardSpring.value = 0.0f;
+    vehicle.feedback.forwardSpring.target = 0.0f;
+    vehicle.feedback.forwardSpring.velocity = 0.0f;
+    vehicle.feedback.sideSpring.value = 0.0f;
+    vehicle.feedback.sideSpring.target = 0.0f;
+    vehicle.feedback.sideSpring.velocity = 0.0f;
+    vehicle.feedback.ramp0 = 0.0f;
+    vehicle.feedback.ramp1 = 0.0f;
+    vehicle.gearedDrive.burnoutBaseRadius = 1.0f;
+    vehicle.gearedDrive.burnoutTargetRadius = 2.0f;
+    for (std::uint32_t index = 0u; index < vehicle.wheels.count; ++index) {
+        CudaWheelState &wheel = vehicle.wheels.values[index];
+        const VehicleWheelDefinition &definition =
+                facts::Wheel(configuration, index);
+        wheel.killsLateralSpeedOnContact =
+                definition.killsLateralSpeedOnContact;
+        wheel.axle = static_cast<std::uint32_t>(definition.axle);
+        wheel.forceApplicationPoint = definition.forceApplicationPoint;
+        wheel.restPose.rotation = definition.restSurfacePose.rotation;
+        wheel.previousPhysics.contactMaterial =
+                CSceneVehicleCar::SSimulationWheel::SState{}.contactMaterial;
+        wheel.currentPhysics.contactMaterial =
+                wheel.previousPhysics.contactMaterial;
+    }
+    InstallSetup(candidate, configuration);
+
+    transition::BeginRaceSimulation(vehicle.integration);
+    vehicle.turbo.rouletteTickOrigin =
+            state.raceStarted != 0u ? state.raceStartTimeMs : 0u;
+    transition::detail::ResetVehicleBetweenFrames(candidate, configuration);
+    return setup;
 }
 
 }  // namespace detail
@@ -106,15 +182,16 @@ __device__ inline std::uint32_t RaceTimeMs(
             : 0u;
 }
 
-// ReplayVehicleSimulation::RunRaceClips
-__device__ inline void Run(
+// ReplayVehicleSimulation::DrawFrame. Whether another car came.
+template<typename Candidate>
+__device__ inline bool Run(
         const CudaPackedStaticConfigurationHeader *first,
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         std::uint32_t timeMs) {
     CudaRaceClipState &state = candidate.raceClips;
     if (candidate.race.progress.raceCompleted ||
         (first->raceClips.waitsForStart != 0u && state.raceStarted == 0u)) {
-        return;
+        return false;
     }
     const std::uint32_t raceTimeMs = RaceTimeMs(state, timeMs);
     CHmsDyna::CHmsStateDyna &body = candidate.body.current;
@@ -133,6 +210,11 @@ __device__ inline void Run(
                 before->linearSpeedCap,
                 first->raceClips.strongMagnetsOf13 != 0u);
     }
+    std::uint32_t installed = state.setup;
+    for (std::uint32_t index = 0u; index < update.carChangeCount; ++index) {
+        installed = detail::ChangeCar(
+                first, candidate, installed, update.carChanges[index]);
+    }
     state.SetProgress(progress);
     const CudaPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
@@ -145,6 +227,7 @@ __device__ inline void Run(
     if (update.body) {
         detail::UpdateBody(candidate, configuration);
     }
+    return update.carChangeCount != 0u;
 }
 
 // transition::PrepareStep with the triggers that act right before the first
@@ -165,10 +248,14 @@ __device__ inline void PrepareStep(
     }
 }
 
-// The car's own setup.
+// ReplayVehicleSimulation::ResetRaceClips: the race's own car as it is made.
+template<typename Candidate>
 __device__ inline void Reset(
         const CudaPackedStaticConfigurationHeader *first,
-        CudaCandidatePhysicsState &candidate) {
+        Candidate &candidate) {
+    if (CarConfiguration(first, candidate)->car != 0u) {
+        detail::ChangeCar(first, candidate, candidate.raceClips.setup, 0u);
+    }
     RaceClipProgress progress = candidate.raceClips.Progress();
     ResetRaceClips(Tables(first), progress);
     candidate.raceClips.SetProgress(progress);
@@ -181,7 +268,7 @@ template<typename Candidate>
 __device__ inline bool Respawn(
         Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *first,
-        std::uint32_t timeMs) {
+        const CudaControlTick &tick) {
     const bool clips = first->raceClips.setupCount != 0u;
     const bool triggers = clips && first->raceClips.waitsForStart != 0u;
     if (triggers && candidate.race.playerSpawnLocation.present) {
@@ -194,14 +281,14 @@ __device__ inline bool Respawn(
         // Placing the body takes its new centre of mass.
         detail::CopyBody(candidate.body, configuration->dynaParameters);
     }
-    if (!transition::Respawn(candidate, configuration)) {
+    if (!transition::Respawn(candidate, configuration, tick.controls)) {
         return false;
     }
     if (clips) {
         if (!triggers) {
             Reset(first, candidate);
         }
-        Run(first, candidate, timeMs);
+        Run(first, candidate, tick.timeMs);
     }
     return true;
 }
@@ -230,12 +317,16 @@ __device__ inline void MoveBlocks(
 }
 
 // The end of a tick, after everything else that looks at the car.
+template<typename Candidate>
 __device__ inline void FinishStep(
         const CudaPackedStaticConfigurationHeader *first,
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         std::uint32_t timeMs) {
     if (first->raceClips.setupCount != 0u) {
-        Run(first, candidate, timeMs);
+        // The game gives the car the keys of the next step before it draws a
+        // frame. A car that comes in that frame does not get them.
+        candidate.raceClips.missesControls =
+                Run(first, candidate, timeMs) ? 1u : 0u;
     }
     if (first->blockClock != CudaBlockClock::Still) {
         MoveBlocks(first, candidate.raceClips, timeMs);

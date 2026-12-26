@@ -54,6 +54,7 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-13-magnets.Replay.Gbx"},
         {"tmunlimiter-13-speed-magnets.Replay.Gbx", 0u, 0u, 34500u},
         {"tmunlimiter-20-trigger-mass.Replay.Gbx"},
+        {"tmunlimiter-20-other-car.Replay.Gbx"},
         {"tmunlimiter-20-trigger-push.Replay.Gbx"},
         {"tmunlimiter-20-trigger-boost.Replay.Gbx"},
         {"tmunlimiter-20-moving-block.Replay.Gbx"},

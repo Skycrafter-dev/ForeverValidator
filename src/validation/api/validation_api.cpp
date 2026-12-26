@@ -473,10 +473,9 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
            backend == SimulationBackend::Twin;
 }
 
-// Another car in place of the race's.
+// Another car in place of the race's. Twin only has the Stadium car.
 constexpr bool FollowsCarChange(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
+    return FollowsMapChanges(backend) && backend != SimulationBackend::Twin;
 }
 
 // Whether all cars the triggers ask for are cars of the game.

@@ -26,6 +26,7 @@ struct RaceCarChoice {
 };
 
 struct RaceClipPlan {
+    // First each car as it is made, in the order of RaceCarSetup::car.
     std::vector<RaceCarSetup> setups;
     // What each action does besides the setup. A clip's action has its number.
     std::vector<RaceCarSideEffects> sideEffects;

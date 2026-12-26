@@ -401,6 +401,10 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
     const RaceClipPlan &plan = cfg.raceClips;
     *out = {};
     if (!plan.Active() && !always) return true;
+    if (!cfg.otherCars.empty()) {
+        if (diag) *diag = "the map turns the car into another one, and Twin only has the Stadium car";
+        return false;
+    }
     const std::size_t actions = plan.sideEffects.size();
     const std::size_t setupCount = plan.Active() ? cfg.carSetups.size() : 1u;
     constexpr std::size_t kLimit = 0xFFFFu;   // RaceClipState counts in 16 bits

@@ -257,6 +257,10 @@ struct CudaRaceClipState {
     // Whether the car looks for moving triggers in this step: it was not
     // standing when the step began.
     std::uint32_t meetsMovingTriggers = 0u;
+    // The car came during the last step and does not get the next one's keys.
+    std::uint32_t missesControls = 0u;
+    // ReplayVehicleSimulation::RuntimeClone::parkedSetups
+    std::uint16_t parkedSetups[MaximumRaceCars] = {};
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;

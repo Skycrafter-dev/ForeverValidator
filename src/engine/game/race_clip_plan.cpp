@@ -623,7 +623,10 @@ using RaceAction =
 // Follows every action from every setup it can meet. False with too many.
 bool FollowActions(const std::vector<RaceAction> &actions,
                    const std::vector<RaceCarModel> &cars, RaceClipPlan &plan) {
-    plan.setups.push_back(cars.front().original);
+    for (std::uint32_t car = 0u; car < cars.size(); ++car) {
+        plan.setups.push_back(cars[car].original);
+        plan.setups.back().car = car;
+    }
     plan.sideEffects.resize(actions.size());
     for (std::size_t setup = 0u; setup < plan.setups.size(); ++setup) {
         for (std::size_t action = 0u; action < actions.size(); ++action) {
@@ -661,8 +664,14 @@ bool FollowActions(const std::vector<RaceAction> &actions,
             }
         }
     }
-    if (plan.carChanges.empty()) plan.carChangesOfAction.clear();
-    return true;
+    if (!plan.carChanges.empty()) return true;
+    plan.carChangesOfAction.clear();
+    if (cars.size() == 1u) return true;
+    // Nothing brings the other cars into the race.
+    plan.setups.clear();
+    plan.sideEffects.clear();
+    plan.nextSetup.clear();
+    return FollowActions(actions, {cars.front()}, plan);
 }
 
 RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
@@ -694,7 +703,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                          const std::vector<RaceCarChoice> &otherCars) {
     RaceClipPlan plan;
     if (triggers.triggerGroups.size() > MaximumStartedBits ||
-        otherCars.size() >= std::numeric_limits<std::uint8_t>::max()) {
+        otherCars.size() >= MaximumRaceCars) {
         return {};
     }
     std::vector<RaceCarModel> cars{ModelOf(vehicle, vehicleName)};

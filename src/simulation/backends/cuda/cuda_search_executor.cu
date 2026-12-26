@@ -4479,7 +4479,7 @@ __global__ __launch_bounds__(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(
@@ -4957,7 +4957,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(state.stunts);
@@ -5194,7 +5194,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 cuda::stunts::ApplyRespawnPenalty(
                         state.stunts);
@@ -7101,48 +7101,73 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
             return {};
         }
-        std::vector<CudaVehicleCollisionShape> collisionShapes(
-                packedConfiguration.collisionShapes.count);
-        const cudaError_t shapesCopyError =
-                collisionShapes.empty()
-                ? cudaSuccess
-                : cudaMemcpy(
-                          collisionShapes.data(),
-                          static_cast<const std::byte *>(
-                                  configuration.deviceStaticConfiguration) +
-                                  packedConfiguration.collisionShapes.offset,
-                          collisionShapes.size() *
-                                  sizeof(CudaVehicleCollisionShape),
-                          cudaMemcpyDeviceToHost);
-        if (shapesCopyError != cudaSuccess) {
-            if (diagnostic != nullptr) {
-                *diagnostic = CudaFailure(
-                        "reading CUDA vehicle collision shapes",
-                        shapesCopyError);
-            }
-            return {};
-        }
         // The search kernels trust the shapes to be traversal ordered
-        // spheres and ellipsoids.
-        bool eightOrderedEllipsoids = collisionShapes.size() == 8u;
-        for (std::uint32_t index = 0u;
-             index < collisionShapes.size(); ++index) {
-            const std::uint32_t type = collisionShapes[index].surfaceType;
-            const bool ellipsoid =
-                    type == static_cast<std::uint32_t>(
-                                    GmSurf::EGmSurfType::Ellipsoid);
-            if (collisionShapes[index].traversalOrder != index ||
-                (!ellipsoid &&
-                 type != static_cast<std::uint32_t>(
-                                 GmSurf::EGmSurfType::Sphere))) {
+        // spheres and ellipsoids, of every car that can be in the race.
+        bool eightOrderedEllipsoids = true;
+        bool gearedDrive = true;
+        std::uint32_t collisionShapeCount = 0u;
+        const std::uint32_t carCount =
+                std::max(packedConfiguration.raceClips.carCount, 1u);
+        for (std::uint32_t car = 0u; car < carCount; ++car) {
+            const std::byte *const deviceCar =
+                    static_cast<const std::byte *>(
+                            configuration.deviceStaticConfiguration) +
+                    car * sizeof(CudaPackedStaticConfigurationHeader);
+            CudaPackedStaticConfigurationHeader carConfiguration =
+                    packedConfiguration;
+            cudaError_t shapesCopyError = car == 0u
+                    ? cudaSuccess
+                    : cudaMemcpy(&carConfiguration, deviceCar,
+                                 sizeof(carConfiguration),
+                                 cudaMemcpyDeviceToHost);
+            std::vector<CudaVehicleCollisionShape> collisionShapes(
+                    shapesCopyError == cudaSuccess
+                            ? carConfiguration.collisionShapes.count
+                            : 0u);
+            if (!collisionShapes.empty()) {
+                shapesCopyError = cudaMemcpy(
+                        collisionShapes.data(),
+                        deviceCar + carConfiguration.collisionShapes.offset,
+                        collisionShapes.size() *
+                                sizeof(CudaVehicleCollisionShape),
+                        cudaMemcpyDeviceToHost);
+            }
+            if (shapesCopyError != cudaSuccess) {
                 if (diagnostic != nullptr) {
-                    *diagnostic =
-                            "CUDA search supports cars made of spheres "
-                            "and ellipsoids";
+                    *diagnostic = CudaFailure(
+                            "reading CUDA vehicle collision shapes",
+                            shapesCopyError);
                 }
                 return {};
             }
-            eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            eightOrderedEllipsoids =
+                    eightOrderedEllipsoids && collisionShapes.size() == 8u;
+            for (std::uint32_t index = 0u;
+                 index < collisionShapes.size(); ++index) {
+                const std::uint32_t type = collisionShapes[index].surfaceType;
+                const bool ellipsoid =
+                        type == static_cast<std::uint32_t>(
+                                        GmSurf::EGmSurfType::Ellipsoid);
+                if (collisionShapes[index].traversalOrder != index ||
+                    (!ellipsoid &&
+                     type != static_cast<std::uint32_t>(
+                                     GmSurf::EGmSurfType::Sphere))) {
+                    if (diagnostic != nullptr) {
+                        *diagnostic =
+                                "CUDA search supports cars made of spheres "
+                                "and ellipsoids";
+                    }
+                    return {};
+                }
+                eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            }
+            collisionShapeCount =
+                    std::max(collisionShapeCount,
+                             carConfiguration.collisionShapes.count);
+            gearedDrive = gearedDrive &&
+                    carConfiguration.tuning.handlingModel ==
+                            static_cast<std::uint32_t>(
+                                    CSceneVehicleCarHandlingModel_GearedDrive);
         }
         const std::int64_t mutableFromTimeMs =
                 configuration.branchTimeMs +
@@ -7273,7 +7298,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         const std::uint64_t shapeQueryCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         const std::uint64_t surfaceHitCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
@@ -7316,10 +7341,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         // water is a third faster than the generic kernel on full GPUs; dry,
         // it is within 1% of it.
         impl->handlingSpecialization =
-                packedConfiguration.tuning.handlingModel ==
-                                static_cast<std::uint32_t>(
-                                        CSceneVehicleCarHandlingModel_GearedDrive) &&
-                        packedConfiguration.water.present
+                gearedDrive && packedConfiguration.water.present
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
@@ -7333,7 +7355,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         impl->evaluationTickCount =
                 static_cast<std::uint32_t>(evaluationTicks);
         impl->collisionShapeCount =
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         impl->baselineInputsCanonical = CanonicalBaselineInputs(
                 preparedConfiguration.baselineInputs,
                 0);

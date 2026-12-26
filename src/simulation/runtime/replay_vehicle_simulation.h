@@ -1,6 +1,7 @@
 #ifndef TMNF_REPLAY_VEHICLE_SIMULATION_H
 #define TMNF_REPLAY_VEHICLE_SIMULATION_H
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -35,8 +36,8 @@ public:
         GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;
         bool missesControls = false;
-        // The bodies of the cars that are not in the race now.
-        std::vector<ReplayDynaParameters> parkedBodies;
+        // For each car that is not in the race now, the setup it was left in.
+        std::array<std::uint16_t, MaximumRaceCars> parkedSetups{};
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
     ~ReplayVehicleSimulation();
@@ -130,12 +131,15 @@ private:
     void InstallActiveTuning();
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
+    void InstallSetup(std::size_t number) noexcept;
+    // The height of the centre of mass of the car with the installed setup.
+    float CenterHeight() noexcept;
     void SetWheelScale(float scale) noexcept;
     void UpdateBody() noexcept;
     // Whether another car took the place of the one in the race.
     bool DrawFrame(std::uint32_t timeMs, ReplayVehicleBody &body);
     void ResetRaceClips(ReplayVehicleBody &body);
-    CSceneVehicleCarTuning &CurrentTuning() noexcept;
+    CSceneVehicleCarTuning &TuningOf(std::size_t setup) noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
     void ApplyTransitionActions(const ReplayControlTick &tick,
@@ -146,7 +150,8 @@ private:
     // The race's own car first.
     std::vector<std::unique_ptr<Vehicle>> vehicles_;
     Vehicle *vehicle_ = nullptr;  // the one in the race
-    std::vector<ReplayDynaParameters> parkedBodies_;  // unless there is one car
+    std::array<std::uint16_t, MaximumRaceCars> parkedSetups_{};
+    std::size_t installedSetup_ = 0u;  // of the car in the race
     ReplayVehicleBody *body_ = nullptr;
     const RaceClipPlan *raceClips_ = nullptr;
     std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
