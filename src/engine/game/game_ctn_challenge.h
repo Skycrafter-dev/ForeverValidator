@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/core/engine_types.h"
+#include "engine/game/tmunlimiter_map.h"
 #include "engine/game/map_world.h"
 #include "engine/game/game_ctn_collector.h"
 #include "engine/game/game_ctn_decoration.h"
@@ -135,6 +136,7 @@ private:
     };
     std::vector<BlockSuppressionCandidate> blockSuppressionCandidates_;
     EMapWorld world_ = EMapWorld::Game;
+    ETMUnlimiterVersion tmUnlimiterVersion_ = ETMUnlimiterVersion::None;
     bool worldsDiffer_ = false;
 
     bool IsActiveBlock(const CGameCtnBlock *block) const;
@@ -147,6 +149,13 @@ public:
     void SetMapSize(const GmNat3 &size);
     void SetCollectionGrid(float squareSize, float squareHeight);
     void SetWorld(EMapWorld world);
+    // The version of TMUnlimiter whose rules place the changed blocks.
+    void SetTMUnlimiterVersion(ETMUnlimiterVersion version) {
+        tmUnlimiterVersion_ = version;
+    }
+    ETMUnlimiterVersion TMUnlimiterVersion() const {
+        return tmUnlimiterVersion_;
+    }
     // Whether the blocks placed so far make another world with TMUnlimiter
     // than with the game alone.
     bool WorldsDiffer(void) const;

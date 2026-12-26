@@ -274,6 +274,11 @@ CGameCtnBlock *CreateConstructedBlock(
     block->SetSourceAsset(
             definition.Asset(),
             CGameCtnBlock::PlacementOrigin::Authored);
+    if (placement.Change()) {
+        TMUnlimiterBlockChange change = *placement.Change();
+        change.version = challenge.TMUnlimiterVersion();
+        block->SetChange(change);
+    }
     block->SetMaterialRemaps(
             definition.UsesReplacementMaterialRemap(),
             definition.UsesDecorationSkinMaterialRemap());
@@ -517,6 +522,7 @@ bool BuildReplayChallenge(
     auto challenge = std::make_unique<CGameCtnChallenge>();
     challenge->SetMapSize(decorationSize->mapSize);
     challenge->SetWorld(mapInput.World());
+    challenge->SetTMUnlimiterVersion(mapInput.TMUnlimiter().version);
     if (scene.Collection().has_value()) {
         challenge->SetCollectionGrid(
                 scene.Collection()->squareSize,

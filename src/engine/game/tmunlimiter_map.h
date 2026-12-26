@@ -51,6 +51,8 @@ enum class ETMUnlimiterRespawn : std::uint8_t {
 
 // How a block differs from the one the game would place.
 struct TMUnlimiterBlockChange {
+    // The version whose rules place the block; the versions differ.
+    ETMUnlimiterVersion version = ETMUnlimiterVersion::V13;
     GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
     GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
     GmVec3 scale{1.0f, 1.0f, 1.0f};

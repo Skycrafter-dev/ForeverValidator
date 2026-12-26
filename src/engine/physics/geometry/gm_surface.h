@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -229,6 +230,8 @@ struct GmSurfMesh : GmSurf {
     void ClearGeometry(void);
     void TranslateVerticesAbove(float yThreshold, float yDelta);
     void TransformByNOMat(const GmIso4 &transform);
+    std::unique_ptr<GmSurfMesh> CloneScaled(
+            const GmVec3 &factor) const;
     u32 VertexCount(void) const;
     u32 TriangleCount(void) const;
     u32 OctreeCellCount(void) const;

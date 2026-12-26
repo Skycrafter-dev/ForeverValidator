@@ -1,4 +1,5 @@
 #include "engine/physics/geometry/plug_surface.h"
+#include <algorithm>
 #include <new>
 
 CPlugSurface::CPlugSurface(void) = default;
@@ -88,6 +89,40 @@ std::unique_ptr<CPlugSurface> CPlugSurface::CloneMeshSurface(void) const {
     } catch (const std::bad_alloc &) {
         return nullptr;
     }
+}
+
+std::unique_ptr<CPlugSurface> CPlugSurface::CloneScaled(
+        const GmVec3 &factor) const {
+    if (geom == nullptr) {
+        return nullptr;
+    }
+    std::unique_ptr<GmSurf> scaled;
+    if (const auto *mesh =
+                dynamic_cast<const GmSurfMesh *>(geom->Surface())) {
+        scaled = mesh->CloneScaled(factor);
+    } else if (const auto *sphere =
+                       dynamic_cast<const GmSurfSphere *>(geom->Surface())) {
+        auto copy = std::make_unique<GmSurfSphere>(*sphere);
+        copy->radius *= std::max({factor.x, factor.y, factor.z});
+        scaled = std::move(copy);
+    } else if (const auto *ellipsoid = dynamic_cast<const GmSurfEllipsoid *>(
+                       geom->Surface())) {
+        auto copy = std::make_unique<GmSurfEllipsoid>(*ellipsoid);
+        copy->radii = {copy->radii.x * factor.x, copy->radii.y * factor.y,
+                       copy->radii.z * factor.z};
+        scaled = std::move(copy);
+    }
+    if (scaled == nullptr) {
+        return nullptr;
+    }
+    auto clone = std::make_unique<CPlugSurface>();
+    auto clonedGeom = std::make_unique<CPlugSurfaceGeom>();
+    clonedGeom->SetId(geom->Id());
+    clonedGeom->SetHasDefaultData(geom->HasDefaultData());
+    clonedGeom->SetGmSurf(std::move(scaled));
+    clone->SetGeometry(clonedGeom.release());
+    clone->materials = materials;
+    return clone;
 }
 
 void CPlugSurface::TranslateMeshVerticesAbove(float yThreshold,

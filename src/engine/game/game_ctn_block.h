@@ -15,6 +15,7 @@
 #include "engine/core/cmw_nod.h"
 #include "engine/core/fast_string.h"
 #include "engine/game/game_identifier.h"
+#include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
 #include "engine/core/mw_id.h"
 class CGameCtnBlockInfo;
@@ -135,7 +136,13 @@ public:
     const CGameCtnBlock *SuppressingBlock(void) const;
     void SetInstanceId(InstanceId id);
     const std::optional<InstanceId> &BlockInstanceId(void) const;
+    GmIso4 PlacedLocation(void) const;
     void SetMobilVerticalOffset(float offset);
+    // What TMUnlimiter changed about the block. PlacedLocation follows it and
+    // MobilLocation is the game's own; the start point moves only when the
+    // change says so.
+    void SetChange(const std::optional<TMUnlimiterBlockChange> &change);
+    const std::optional<TMUnlimiterBlockChange> &Change(void) const;
     void SetTriggerMobil(CSceneMobil *mobil);
     void SetClipSourceMobils(
             const std::array<CMwNodRef<CSceneMobil>, 4> &mobils);
@@ -174,6 +181,7 @@ private:
     const CGameCtnBlock *suppressingBlock_ = nullptr;
     std::optional<InstanceId> instanceId_;
     float mobilVerticalOffset_ = 0.0f;
+    std::optional<TMUnlimiterBlockChange> change_;
     float collectionSquareSize_ = SquareSize;
     float collectionSquareHeight_ = SquareHeight;
     BlockPlacementState placement_;
