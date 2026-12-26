@@ -24,7 +24,7 @@ using namespace dev;
 __global__ void DetectKernel(DevWorld w, const DetectCase *cases, GpuContacts *out, std::uint32_t n) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    DetectAt(w, cases[i].pos, cases[i].quat, cases[i].absorb, out[i]);
+    DetectAt(w, cases[i].pos, model::rot_from_quat(cases[i].quat), cases[i].absorb, out[i]);
 }
 
 // The benchmark's timed launch: the tick's call (DetectAt, contacts in local memory, the world in global memory as the
@@ -34,7 +34,7 @@ __global__ void BenchKernel(const DevWorld *w, const DetectCase *cases, const st
     if (i >= n || idx[i] == kIdle) return;
     const DetectCase &c = cases[idx[i]];
     GpuContacts out;
-    DetectAt(*w, c.pos, c.quat, c.absorb, out);
+    DetectAt(*w, c.pos, model::rot_from_quat(c.quat), c.absorb, out);
     sink[i] = static_cast<std::uint32_t>(out.n) ^ out.rawLost ^ (out.n > 0 ? __float_as_uint(out.c[out.n - 1].P[1]) : 0u);
 }
 
@@ -51,7 +51,7 @@ __global__ void BenchStatsKernel(DevWorld w, const DevWorld *gw, const DetectCas
         GpuContacts out;
         if constexpr (kCount) {
             DetectCount k{};
-            DetectT<true>(w, c.pos, c.quat, c.absorb, out, &k);
+            DetectT<true>(w, c.pos, model::rot_from_quat(c.quat), c.absorb, out, &k);
             atomicAdd(&acc[3], static_cast<unsigned long long>(k.nodes));
             atomicAdd(&acc[4], static_cast<unsigned long long>(k.childTests));
             atomicAdd(&acc[5], static_cast<unsigned long long>(k.leafHits));
@@ -61,7 +61,7 @@ __global__ void BenchStatsKernel(DevWorld w, const DevWorld *gw, const DetectCas
             atomicAdd(&acc[9], static_cast<unsigned long long>(out.n));
         } else {
             const long long t0 = clock64();
-            DetectAt(*gw, c.pos, c.quat, c.absorb, out);
+            DetectAt(*gw, c.pos, model::rot_from_quat(c.quat), c.absorb, out);
             cyc = static_cast<unsigned>(clock64() - t0);
             if (out.n < 0) acc[0] = 0ull;   // keeps the call
             atomicAdd(&acc[0], 1ull);

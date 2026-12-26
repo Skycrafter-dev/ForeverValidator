@@ -14,7 +14,7 @@
 // shape by shape (the merge's order) over the candidates (a bit mask per window of 64): the plane prefilter and the
 // triangle's edge planes (PlaneFilter: PlaneMayTouch, EdgeOut; two candidates' loads at a time), the noise narrow phase (the per-(shape, instance) job path's operations:
 // MakeMeshToUnit once per run of one instance (with the host's 1 / rad: no division), unit-space
-// vertices, UnitContact, the point back through FV's c2w factors; a rank's plane, instance, world triangle and
+// vertices, UnitContact, the contact back through FV's c2w / n2w; a rank's plane, instance, world triangle and
 // mesh-local vertices in one 64-byte record, RankN) and MergeOutLean's merge as the contacts come (a primary goes out
 // at once; a non-primary's rank is kept, its contact made again after the shape's primaries and tested against
 // them): the raw contacts of each shape in FV order, the CPU's merge, so the same output without a raw list.
@@ -284,18 +284,11 @@ __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso,
     return L::SetMult(local, carIso);
 }
 
-// The narrow phase's payload: the unit-space contact back to world (P through FV's c2w factors, S and N through the axes).
-__device__ __forceinline__ void Payload(const DevWorld &w, const I3 &ell, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn,
-                                        const V3 &S, V3 *oP, V3 *oN, V3 *oS) {
-    const float r0 = w.car.rad[k][0], r1 = w.car.rad[k][1], r2 = w.car.rad[k][2];
-    const float ir0 = w.car.irad[k][0], ir1 = w.car.irad[k][1], ir2 = w.car.irad[k][2];
-    const V3 &a0 = ell.r.c[0], &a1 = ell.r.c[1], &a2 = ell.r.c[2];
-    auto R = [&](float u0, float u1, float u2) {
-        return V3{(a0.x * u0 + a1.x * u1) + a2.x * u2, (a0.y * u0 + a1.y * u1) + a2.y * u2, (a0.z * u0 + a1.z * u1) + a2.z * u2};
-    };
-    *oP = L::TPoint(mesh, L::TPoint(back, V3{r0 * P.x, r1 * P.y, r2 * P.z}));
-    *oS = R(r0 * S.x, r1 * S.y, r2 * S.z);
-    *oN = L::NormalizeSel<float, bool>(R(ir0 * Nn.x, ir1 * Nn.y, ir2 * Nn.z), w.k.dirEpsSq);
+// The narrow phase's payload: the unit-space contact back to world through FV's c2w / n2w (N::WorldPayload).
+__device__ __forceinline__ void Payload(const DevWorld &w, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn, const V3 &S, V3 *oP, V3 *oN,
+                                        V3 *oS) {
+    N::WorldPayload<float, bool>(mesh, back, V3{w.car.rad[k][0], w.car.rad[k][1], w.car.rad[k][2]}, V3{w.car.irad[k][0], w.car.irad[k][1], w.car.irad[k][2]}, P,
+                                 Nn, S, w.k.dirEpsSq, oP, oN, oS);
 }
 
 __device__ __forceinline__ void FillOutV(model::RespContact &o, const V3 &P, const V3 &Nw, const V3 &S, bool primary, const OutRecG &r, int k) {
@@ -633,7 +626,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, c
                 if (n >= kMax) { full = true; break; }
             }
             V3 oP, oN, oS;
-            Payload(w, ell, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
+            Payload(w, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
             if (second) {
                 int j = 0;
                 for (; j < np; ++j) {
@@ -658,8 +651,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, c
 // the ranks come out increasing); at a leaf, each rank whose quantized box meets the union box is tested exactly against
 // the 8 shape boxes, and one that meets a shape's box is a candidate (rank << 8 | shape mask); then ShapesOut.
 template <bool kCount>
-__device__ inline void DetectT(const DevWorld &w, const float pos[3], const float quat[4], const float absorb[4], GpuContacts &out, DetectCount *cnt) {
-    const model::M3 R = model::rot_from_quat(quat);
+__device__ inline void DetectT(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out, DetectCount *cnt) {
     const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
     Box box[8], u;
     {   // the 24 square roots in one block; a lane with a radicand out of SqrtP's range (none for a car: rad^2-weighted sums of
@@ -804,8 +796,8 @@ __device__ __forceinline__ unsigned FKey(float f) {
 }
 __device__ __forceinline__ float FUnkey(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
 
-__device__ inline void Detect(const DevWorld &w, const float pos[3], const float quat[4], const float absorb[4], GpuContacts &out) {
-    DetectT<false>(w, pos, quat, absorb, out, nullptr);
+__device__ inline void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+    DetectT<false>(w, pos, R, absorb, out, nullptr);
 }
 
 }  // namespace tw::gpu::dev

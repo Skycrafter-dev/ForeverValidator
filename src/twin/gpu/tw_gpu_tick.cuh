@@ -41,7 +41,7 @@ __device__ __forceinline__ const model::CarForceConsts &CarOf(const DevPacks &P,
 __device__ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, std::uint32_t control, model::CarTickIn &in,
                                      race::TwRaceEvents &ev) {
     race::TwRaceTickBegin(*P.race, s, control, 0u, s.tickMs + 10u, CarOf(P, s).restAbsorb, ev);
-    if ((control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*P.clips, s);
+    if ((control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
     race::TwRaceRespawns(*P.race, s, race::TwCtlRespawnField(control), CarOf(P, s).restAbsorb, ev);
     model::SetOldFeedback(*P.clips, s, in);
 }
@@ -66,27 +66,30 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
     const long long t0 = clock64();
     model::CarForceOut f;
     if constexpr (kInline) {
-        model::CarForces(K, P.water, s, in, h, f, P.k->fakeTextureRed);   // the texture from global memory (P.k: K's bytes)
+        // the texture from global memory (P.k: K's bytes)
+        model::CarForcesR(K, P.water, s, in, h, f, race::TwBodyRot(*P.race, s), P.k->fakeTextureRed, false);
         model::M3 R;
         std::memcpy(&R, f.poseRot, sizeof R);
+        const std::uint32_t placed = race::TwPlacedRotNext(s);
         model::CarIntegrateR(K, s, f, h, R);
+        s.placedRot = placed;
     } else {
-        ForcesIntegrate(K, P.water, s, in, h, f);
+        ForcesIntegrate(K, P.water, *P.race, s, in, h, f);
     }
     const long long t1 = clock64();
     if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for its measurements (stats, repeat)
         if (P.w.stats == nullptr && P.w.repeat == 1)
-            Detect(P.w, s.pos, s.quat, s.absorb, contacts);
+            Detect(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
         else
-            DetectAt(P.w, s.pos, s.quat, s.absorb, contacts);
+            DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
     } else {
-        DetectAt(P.w, s.pos, s.quat, s.absorb, contacts);
+        DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
     }
     const long long t2 = clock64();
     *lost += contacts.rawLost;
     model::M3 Rw;   // the substep-start pose (CarForceOut::poseRot)
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
-    const model::M3 Rpost = model::rot_from_quat(s.quat);
+    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
     model::RespOut resp;
     if constexpr (kInline)
         model::RespondR(K, s, Rpost, Rw, contacts.c, contacts.n, respTick, resp);
@@ -159,7 +162,7 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
     if (stuntContacts != nullptr) *stuntContacts = respTick;
     if (stuntEvents != nullptr) *stuntEvents = raceEv;
     if (raceEv.raceCompleted == 0u || !found) {
-        if (P.clips != nullptr) model::RunRaceClips(*P.clips, s);
+        if (P.clips != nullptr) model::RunRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
         return;
     }
     // TickEnd (R4.2): the completing substep again from its start, fresh stage state, shortened steps

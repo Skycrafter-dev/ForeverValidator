@@ -24,7 +24,8 @@ struct TwinRaceClips {
 
 // What a clip step reads and changes of a car.
 struct RaceClipCar {
-    float pos[3], quat[4], vel[3];
+    float pos[3], vel[3];
+    M3 rot;
     std::uint32_t tickMs, raceStartMs;
     bool contact;                  // any wheel
     std::uint32_t groundedPrev;    // TwinState::groundedPrev
@@ -65,7 +66,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     if (clips.waitsForStart != 0u && state.raceStarted == 0u) return false;
     const std::uint32_t raceTimeMs =
             state.raceStarted != 0u && car.tickMs > car.raceStartMs ? car.tickMs - car.raceStartMs : 0u;
-    const M3 R = rot_from_quat(car.quat);
+    const M3 &R = car.rot;
     GmIso4 pose;
     pose.rotation.basisX = {R.c0.x, R.c0.y, R.c0.z};
     pose.rotation.basisY = {R.c1.x, R.c1.y, R.c1.z};
@@ -99,11 +100,12 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     return moved || car.groundedPrev != prev;
 }
 
-TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s) {
+// rot: the car's rotation (race::TwBodyRot).
+TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s, const M3 &rot) {
     if (s.raceCompleted != 0u) return;
     RaceClipCar car;
     for (int i = 0; i < 3; ++i) car.pos[i] = s.pos[i];
-    for (int i = 0; i < 4; ++i) car.quat[i] = s.quat[i];
+    car.rot = rot;
     for (int i = 0; i < 3; ++i) car.vel[i] = s.vel[i];
     car.tickMs = s.tickMs;
     car.raceStartMs = s.trbRouletteOriginMs;   // the race-start reset sets it, nothing else does
@@ -115,9 +117,9 @@ TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s) {
 }
 
 // The race-start reset is done: triggers act right before the first race step.
-TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s) {
+TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s, const M3 &rot) {
     s.raceClips.raceStarted = 1u;
-    if (clips.waitsForStart != 0u) RunRaceClips(clips, s);
+    if (clips.waitsForStart != 0u) RunRaceClips(clips, s, rot);
 }
 
 }  // namespace tw::model

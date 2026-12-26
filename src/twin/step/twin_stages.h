@@ -28,6 +28,13 @@ namespace step {
 
 constexpr std::uint32_t kTickMs = 10u;
 
+// The collision at the state's pose, with the body's own matrix while the car has not turned since it was placed.
+TW_INLINE void DetectBody(const CollisionStage &collision, const race::TwRaceMap &race, const model::TwinState &s, CollisionCache *cache,
+                          SubstepContacts &out) {
+    if (s.placedRot != 0u) collision.DetectRotated(s, race::TwBodyRot(race, s), cache, out);
+    else collision.DetectCached(s, cache, out);
+}
+
 // The speculative policy's tick-start test (L7, n0) from the twin's own
 // collision: a detection at the tick-start pose gives K(0), and an event if a
 // contact point moves along its normal faster than q.normalSpeed (as FV's probe:
@@ -35,10 +42,11 @@ constexpr std::uint32_t kTickMs = 10u;
 // predictor is set; the detection is kept for SpeculateBegin.
 class StartPassProbe final : public ContactPredictor {
 public:
-    StartPassProbe(const CollisionStage *collision, CollisionCache *cache) : collision_(collision), cache_(cache) {}
+    StartPassProbe(const CollisionStage *collision, const race::TwRaceMap *race, CollisionCache *cache)
+        : collision_(collision), race_(race), cache_(cache) {}
     bool ContactEvent(const model::TwinState &, const PredictQuery &) const override { return true; }   // not a probe
     bool StartEvent(const model::TwinState &s, const PredictQuery &q) const override {
-        collision_->DetectCached(s, cache_, contacts);
+        DetectBody(*collision_, *race_, s, cache_, contacts);
         valid = true;
         q.startTouching = contacts.n > 0;
         float maxNormalSpeed = 0.0f, maxDepth = 0.0f;
@@ -63,6 +71,7 @@ public:
 
 private:
     const CollisionStage *collision_;
+    const race::TwRaceMap *race_;
     CollisionCache *cache_;   // per candidate, may be null (stages.h)
 };
 
@@ -90,7 +99,7 @@ struct TwinStages {
     SubstepContacts scratch;   // finish probe reruns, tick-start detection
     SubstepPlan plan{};        // this tick's plan (ballistic correction)
     bool subcycled = false;    // L8 ran this substep's forces + integration
-    StartPassProbe startProbe{p.collision, cache};
+    StartPassProbe startProbe{p.collision, p.race, cache};
     float tickDt = kTickDt;
     model::M3 Rpost{};         // post-integration rotation (Integrate -> Respond)
     // Speculative policy: contact keys (shape << 16 | material << 8 | trigger) of
@@ -136,7 +145,7 @@ struct TwinStages {
             race::TwRaceTickBegin(*p.race, s, t.control, t.respawnCount, s.tickMs + kTickMs, p.car->restAbsorb, raceEv);
         } else {   // the triggers at the race start come before the respawns
             race::TwRaceTickBegin(*p.race, s, t.control, 0u, s.tickMs + kTickMs, Car(s).restAbsorb, raceEv);
-            if ((t.control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*p.clips, s);
+            if ((t.control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));
             race::TwRaceRespawns(*p.race, s, t.respawnCount, Car(s).restAbsorb, raceEv);
         }
         const race::TwTickInputs in = race::TwCtlPhysicsInputs(t.control);
@@ -164,38 +173,41 @@ struct TwinStages {
             bool first = true;
             ForEachSubstepDt(plan.nFv, h, [&](std::uint32_t, float hi) {
                 model::CarForceOut o;
-                model::CarForces(Car(s), p.water, s, t.in, hi, o);
-                model::M3 R;
-                std::memcpy(&R, o.poseRot, sizeof R);
+                const model::M3 R = race::TwBodyRot(*p.race, s);
+                model::CarForcesR(Car(s), p.water, s, t.in, hi, o, R);
+                const std::uint32_t placed = race::TwPlacedRotNext(s);
                 model::CarIntegrateR(Car(s), s, o, hi, R);
+                s.placedRot = placed;
                 if (first) out = o;
                 first = false;
             });
             subcycled = true;
             return;
         }
-        model::CarForces(Car(s), p.water, s, t.in, h, out);
+        model::CarForcesR(Car(s), p.water, s, t.in, h, out, race::TwBodyRot(*p.race, s));
     }
     TW_INLINE void Integrate(model::TwinState &s, const model::CarForceOut &f, float h) {
         if (subcycled) {   // L8 already integrated the tick
             subcycled = false;
-            Rpost = model::rot_from_quat(s.quat);
+            Rpost = race::TwBodyRot(*p.race, s);
             return;
         }
         // the old rotation is the force stage's pose (CarForceOut::poseRot = R(q) at substep start)
         model::M3 R;
         std::memcpy(&R, f.poseRot, sizeof R);
+        const std::uint32_t placed = race::TwPlacedRotNext(s);
         model::CarIntegrateR(Car(s), s, f, h, R);
+        s.placedRot = placed;
         if (p.policy.ballistic && plan.nFv > 1u && h == tickDt) {
             // one substep for the whole tick: FV's n-substep forward-Euler term for this force,
             // F/m dt^2 (n-1)/(2n) (substep-policy.md "ballistic correction")
             const float c = (h * h) * (static_cast<float>(plan.nFv - 1u) / (2.0f * static_cast<float>(plan.nFv)));
             for (int i = 0; i < 3; ++i) s.pos[i] = s.pos[i] + (f.force[i] * Car(s).invMass) * c;
         }
-        Rpost = model::rot_from_quat(s.quat);
+        Rpost = race::TwBodyRot(*p.race, s);
     }
     TW_INLINE void Detect(const model::TwinState &s, SubstepContacts &out) {
-        p.collision->DetectCached(s, cache, out);
+        DetectBody(*p.collision, *p.race, s, cache, out);
         lastKeyCount = Keys(out, lastKeys);
     }
     // K(0): a detection at the tick-start pose (TwinState does not carry the
@@ -204,7 +216,7 @@ struct TwinStages {
         if (startProbe.valid) {
             startKeyCount = Keys(startProbe.contacts, startKeys);
         } else {
-            p.collision->DetectCached(s, cache, scratch);
+            DetectBody(*p.collision, *p.race, s, cache, scratch);
             startKeyCount = Keys(scratch, startKeys);
         }
         savedRaceEv = raceEv;
@@ -243,7 +255,7 @@ struct TwinStages {
     TW_INLINE void SubstepEnd(model::TwinState &, float) {}
     TW_INLINE void TickEnd(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
         EndRaceTick(s, t, finish);
-        if (p.clips != nullptr) model::RunRaceClips(*p.clips, s);   // after everything else that looks at the car
+        if (p.clips != nullptr) model::RunRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));   // after everything else that looks at the car
     }
     TW_INLINE void EndRaceTick(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
         t.checkpoints = raceEv.cpAccepted;

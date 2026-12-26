@@ -70,7 +70,7 @@ public:
 
     static const char *const *TickFields(int *n) {
         static const char *const f[] = {"tickMs", "pos",          "quat",         "vel",         "angVel",
-                                        "absorb", "groundedPrev", "raceCompleted", "speedBlocked", "speedBlocked2"};
+                                        "absorb", "groundedPrev", "raceCompleted", "speedBlocked", "speedBlocked2", "placedRot"};
         *n = static_cast<int>(sizeof f / sizeof f[0]);
         return f;
     }
@@ -127,6 +127,7 @@ public:
     step::SubstepPlan Plan(const model::TwinState &s, step::TickContext &t) { return St().Plan(s, t); }
     bool TrackFinish(const model::TwinState &s, const step::TickContext &) const { return !s.raceCompleted; }
     void Detect(const model::TwinState &s, step::SubstepContacts &out) { St().Detect(s, out); }
+    model::M3 BodyRot(const model::TwinState &s) const { return race::TwBodyRot(*packs_->race, s); }
     // Batch collision (Policy::detect): the lane's cache, and TwinStages::Detect's bookkeeping after
     // the stage's DetectCached (the speculation keys). Detect == DetectCached + Detected; keep the
     // two in step with TwinStages::Detect (the real identity test checks it). The keys are read by

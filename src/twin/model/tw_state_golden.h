@@ -19,6 +19,7 @@
 #include <string>
 
 #include "tw_state.h"
+#include "vec3.h"
 
 namespace tw {
 namespace model {
@@ -31,6 +32,7 @@ struct TwGoldenWords {
 // Spawn isos are 12 words (rotation basisX/Y/Z, translation), compared bitwise.
 struct TwSpawnTable {
     const std::uint32_t (*iso)[12] = nullptr;
+    const std::uint32_t *rot = nullptr;   // race::TwSpawn::rot of each (null: all 0)
     std::uint32_t count = 0u;
 };
 
@@ -186,6 +188,21 @@ inline TwGoldenError ImportGolden(Find &&find, const TwGoldenContext &ctx, TwinS
             detail::StoreElement(out, f, 0, idx);
             break;
         }
+        case TwCodec::PLACED: {   // (quat comes before it in the list)
+            if (g.count != 9u) return fail(TwGoldenStatus::BadCount, f.golden);
+            const M3 R = rot_from_quat(out->quat);
+            const float q[9] = {R.c0.x, R.c0.y, R.c0.z, R.c1.x, R.c1.y, R.c1.z, R.c2.x, R.c2.y, R.c2.z};
+            float m[9];
+            std::memcpy(m, g.words, sizeof m);
+            bool same = true;
+            for (int k = 0; k < 9; ++k) same = same && m[k] == q[k];   // (-0 == 0: no effect on the physics)
+            std::uint32_t id = 0u;
+            for (std::uint32_t s = 0; s < ctx.spawns.count && !same && id == 0u; ++s)
+                if (ctx.spawns.rot != nullptr && std::memcmp(ctx.spawns.iso[s], g.words, 36) == 0) id = ctx.spawns.rot[s];
+            // (neither the quaternion's nor a spawn's, a pose set by hand: 0, the quaternion's)
+            detail::StoreElement(out, f, 0, id);
+            break;
+        }
         case TwCodec::NONE: break;
         }
     }
@@ -254,6 +271,15 @@ inline void ExportGolden(const TwinState &s, const TwGoldenContext &ctx, Put &&p
         case TwCodec::SPAWN: {
             const std::uint32_t idx = detail::LoadElement(s, f, 0);
             if (idx < ctx.spawns.count) put(f.golden, ctx.spawns.iso[idx], 12u);
+            break;
+        }
+        case TwCodec::PLACED: {
+            const M3 R = rot_from_quat(s.quat);
+            const float q[9] = {R.c0.x, R.c0.y, R.c0.z, R.c1.x, R.c1.y, R.c1.z, R.c2.x, R.c2.y, R.c2.z};
+            std::memcpy(w, q, sizeof q);
+            for (std::uint32_t k = 0; k < ctx.spawns.count && s.placedRot != 0u && ctx.spawns.rot != nullptr; ++k)
+                if (ctx.spawns.rot[k] == s.placedRot) { std::memcpy(w, ctx.spawns.iso[k], 36); break; }
+            put(f.golden, w, 9u);
             break;
         }
         case TwCodec::FINPR:

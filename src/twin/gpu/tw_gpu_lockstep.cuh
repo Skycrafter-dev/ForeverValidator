@@ -274,7 +274,10 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         beginTick();
     };
     auto endTick = [&]() {   // the tick is over (TickEnd but for the clips done): the hook, then the next tick or job
-        if constexpr (Jobs::kClips) model::RunRaceClips(*PacksAt(packs, L.world).clips, s);
+        if constexpr (Jobs::kClips) {
+            const DevPacks &P = PacksAt(packs, L.world);
+            model::RunRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
+        }
         const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
         if (go && L.t < L.ticks) {

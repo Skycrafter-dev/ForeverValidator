@@ -48,6 +48,7 @@ struct TwinWorldPacks {
     std::vector<std::uint8_t> waterCells;
     tw::race::TwRaceMap race{};
     std::vector<std::array<std::uint32_t, 12>> spawnIsos;
+    std::vector<std::uint32_t> spawnRots;   // race::TwSpawn::rot
     tw::model::TwGoldenContext golden{};
     // M3 collision stage over `view` (collide/tw_collide.h) and the car's ellipsoids
     tw::collide::CarShapes shapes{};

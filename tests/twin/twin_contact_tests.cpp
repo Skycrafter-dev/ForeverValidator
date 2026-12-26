@@ -1,0 +1,198 @@
+// Twin contact code against the game's (no assets needed):
+//   sort     RespSortOrder gives the order of CHmsCollisionBuffer::SortForCollisionResponse, full ties included (a wheel on
+//            two coplanar surfaces: the last contact names the wheel's material and block);
+//   payload  the noise narrow phase's way back to world (noise::WorldPayload) gives the bits of FV's composed maps;
+//   levers   a contact's impulse turns the car with the game's lever (world positions rounded at map coordinates).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "cc_lanes.h"
+#include "engine/physics/collision/hms_collision.h"
+#include "impulse.h"
+#include "response.h"
+#include "tw_exact_fast.h"
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const char *what, int at) {
+    if (ok) return;
+    if (++failures <= 20) std::fprintf(stderr, "FAILED: %s (case %d)\n", what, at);
+}
+
+void TestSort() {
+    std::mt19937 random(20261226u);
+    const auto pick = [&](unsigned n) { return static_cast<int>(random() % n); };
+    int tied = 0;
+    for (int round = 0; round < 60000; ++round) {
+        const int n = 1 + pick(round % 4 == 0 ? tw::model::kRespMaxContacts : 9);
+        const int keys = 1 + pick(6);   // few distinct points: many ties
+        std::vector<tw::model::RespContact> contacts(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            tw::model::RespContact &c = contacts[static_cast<std::size_t>(i)];
+            std::memset(&c, 0, sizeof c);
+            c.P[0] = 512.0f + static_cast<float>(pick(static_cast<unsigned>(keys)));
+            c.P[1] = pick(4) == 0 ? 41.0f : 40.0f;
+            c.P[2] = pick(4) == 0 ? 17.0f : 16.0f;
+            c.N[1] = 1.0f;
+            c.Sep[1] = pick(5) == 0 ? -0.02f : -0.01f;
+            c.flags = pick(3) == 0 ? 0u : static_cast<std::uint8_t>(tw::model::kRespPrimary);
+            c.shape = static_cast<std::uint8_t>(4 * i / n + 4);
+            if (round % 2 == 0 && pick(6) == 0) c.flags = static_cast<std::uint8_t>(c.flags | tw::model::kRespTrigger);
+            if (round % 2 == 0 && pick(6) == 0) c.flags = static_cast<std::uint8_t>(c.flags | tw::model::kRespMoving);
+        }
+        // the game's list: the shapes by the first pass (triggers, not collision static, static) that touched them
+        std::vector<int> list(static_cast<std::size_t>(n)), pass(8, 2);
+        for (int i = 0; i < n; ++i) {
+            const tw::model::RespContact &c = contacts[static_cast<std::size_t>(i)];
+            list[static_cast<std::size_t>(i)] = i;
+            pass[c.shape] = std::min(pass[c.shape], (c.flags & tw::model::kRespTrigger) ? 0 : (c.flags & tw::model::kRespMoving) ? 1 : 2);
+        }
+        std::stable_sort(list.begin(), list.end(), [&](int a, int b) {
+            return pass[contacts[static_cast<std::size_t>(a)].shape] < pass[contacts[static_cast<std::size_t>(b)].shape];
+        });
+        CHmsCollisionBuffer buffer;
+        for (const int i : list) {
+            const tw::model::RespContact &c = contacts[static_cast<std::size_t>(i)];
+            SHmsPhysicalCollision collision{};
+            collision.contactPoint = {c.P[0], c.P[1], c.P[2]};
+            collision.impulseNormal = {c.N[0], c.N[1], c.N[2]};
+            collision.separation = {c.Sep[0], c.Sep[1], c.Sep[2]};
+            collision.sphereMergePrimary = (c.flags & tw::model::kRespPrimary) != 0u;
+            collision.materialA = static_cast<EPlugSurfaceMaterialId>(i);   // names the contact in the sorted list
+            buffer.AddPhysicalCollision(collision);
+        }
+        buffer.SortForCollisionResponse();
+        std::uint8_t order[tw::model::kRespMaxContacts];
+        tw::model::RespSortOrder(contacts.data(), n, order);
+        bool same = true, stable = true;
+        for (int i = 0; i < n; ++i) {
+            same = same && static_cast<int>(buffer.PhysicalCollisionAtOrNull(static_cast<u32>(i))->materialA) == order[i];
+            stable = stable && (i == 0 || order[i - 1] < order[i]);
+        }
+        tied += stable ? 0 : 1;
+        Check(same, "the contacts' order is the game's", round);
+    }
+    Check(tied > 1000, "the cases reorder contacts", tied);
+}
+
+void TestPayload() {
+    namespace L = tw::exact::lanes;
+    std::mt19937 random(7u);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f), place(0.0f, 1000.0f);
+    const auto rotation = [&](float r[9]) {
+        const tw::model::V3 x = tw::model::v3(unit(random), unit(random), unit(random)), y = tw::model::v3(unit(random), unit(random), unit(random));
+        const auto norm = [](tw::model::V3 v) { return v * (1.0f / std::sqrt(dot(v, v))); };
+        const tw::model::V3 a = norm(x), c = norm(cross(a, y)), b = cross(c, a);
+        const float v[9] = {a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z};
+        std::memcpy(r, v, sizeof v);
+    };
+    for (int round = 0; round < 20000; ++round) {
+        float car[9], mesh[12];
+        rotation(car);
+        rotation(mesh);
+        for (int i = 0; i < 3; ++i) mesh[9 + i] = place(random);
+        const float at[3] = {mesh[9] + 16.0f * unit(random), mesh[10] + 4.0f * unit(random), mesh[11] + 16.0f * unit(random)};
+        const float radii[3] = {0.182f, 0.364f, 0.364f};
+        tw::exact::Frame frame;
+        tw::exact::MakeFrameFv(car, at, radii, mesh, &frame);
+        L::I3<float> ell, iso, back;
+        std::memcpy(&ell.r, car, sizeof car);
+        std::memcpy(&ell.t, at, sizeof at);
+        std::memcpy(&iso, mesh, sizeof mesh);
+        const L::V3<float> r = {radii[0], radii[1], radii[2]}, ir = {1.0f / r.x, 1.0f / r.y, 1.0f / r.z};
+        tw::collide_c::noise::MakeMeshToUnitInv<float>(ell, ir, iso, &back);
+        const tw::exact::V p = {unit(random), unit(random), unit(random)}, n = {unit(random), unit(random), unit(random)},
+                           s = {0.05f * n.x, 0.05f * n.y, 0.05f * n.z};
+        L::V3<float> pw, nw, sw;
+        tw::collide_c::noise::WorldPayload<float, bool>(iso, back, r, ir, {p.x, p.y, p.z}, {n.x, n.y, n.z}, {s.x, s.y, s.z}, tw::exact::kDirEpsSq, &pw,
+                                                        &nw, &sw);
+        const tw::exact::V P = tw::exact::TPoint(frame.c2w, p), N = tw::exact::NormalizeForCollision(tw::exact::TDir(frame.n2w.r, n), tw::exact::kDirEpsSq),
+                           S = tw::exact::TDir(frame.c2w.r, s);
+        Check(pw.x == P.x && pw.y == P.y && pw.z == P.z, "contact point = FV's bits", round);
+        Check(nw.x == N.x && nw.y == N.y && nw.z == N.z, "contact normal = FV's bits", round);
+        Check(sw.x == S.x && sw.y == S.y && sw.z == S.z, "push-out = FV's bits", round);
+    }
+}
+
+// One wheel contact far from the map's origin: the change of the angular velocity against the game's operations
+// (AddVehicleImpulse: world point minus world centre of mass, both rounded), and against the unrounded lever, which must differ.
+void TestLevers() {
+    using namespace tw::model;
+    std::mt19937 random(11u);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    static CarForceConsts k;
+    std::memset(static_cast<void *>(&k), 0, sizeof k);
+    k.com[1] = 0.5f;
+    k.com[2] = 0.1f;
+    k.invMass = 1.0f;
+    k.inertiaInvBody[0] = 0.6f;
+    k.inertiaInvBody[1] = 0.5f;
+    k.inertiaInvBody[2] = 2.0f;
+    k.wheelImpulseOther = k.wheelImpulseMetal = k.bodyImpulseOther = k.bodyImpulseMetal = -0.5f;
+    k.angularImpulseScale = k.angularImpulseYScale = 1.0f;
+    k.growthLimitSq = 1.0e6f;
+    k.maxAngularSpeed = 100.0f;
+    k.maxAbs = 0.2f;
+    for (std::int8_t &wheel : k.wheelOfShape) wheel = 0;
+    double game = 0.0, clean = 0.0;
+    for (int round = 0; round < 4000; ++round) {
+        const float yaw = 3.0f * unit(random);
+        TwinState s;
+        std::memset(static_cast<void *>(&s), 0, sizeof s);
+        s.quat[0] = std::cos(yaw / 2.0f);
+        s.quat[2] = std::sin(yaw / 2.0f);
+        s.pos[0] = 700.0f + 100.0f * unit(random);
+        s.pos[1] = 40.0f;
+        s.pos[2] = 700.0f + 100.0f * unit(random);
+        s.vel[1] = -3.0f;
+        s.absorb[0] = 0.3f;   // the suspension is at its stop: the whole impulse at the contact point
+        const M3 R = rot_from_quat(s.quat);
+        const V3 x = v3(s.pos), com = v3(k.com), point = mul(R, V3{0.9f, 0.0f, 1.7f}) + x, up = V3{0.0f, 1.0f, 0.0f};
+        RespContact c;
+        std::memset(&c, 0, sizeof c);
+        store(c.P, point);
+        store(c.N, up);
+        c.Sep[1] = -0.001f;
+        c.flags = kRespPrimary;
+        const auto turned = [&](V3 lever) {   // the change of omega for the impulse at `lever` (world frame), K at the car-frame lever
+            const V3 n = mul_t(R, up), local = mul_t(R, point - x) - com, ln = cross(local, n);
+            const V3 a = V3{ln.x * k.inertiaInvBody[0], ln.y * k.inertiaInvBody[1], ln.z * k.inertiaInvBody[2]};
+            const float j = (0.5f - 1.0f) * -3.0f / (k.invMass + dot(a, ln));
+            const V3 t = mul_t(R, cross(lever, up * j));
+            return mul(R, V3{t.x * k.inertiaInvBody[0], t.y * k.inertiaInvBody[1], t.z * k.inertiaInvBody[2]});
+        };
+        const V3 want = turned(point - (mul(R, com) + x)), unrounded = turned(mul(R, V3{0.9f, 0.0f, 1.7f} - com));
+        RespTick tick;
+        std::memset(&tick, 0, sizeof tick);
+        RespOut out;
+        Respond(k, s, R, &c, 1, tick, out);
+        const V3 got = v3(s.angVel);
+        const double e = std::sqrt(static_cast<double>(len2(got - want))), u = std::sqrt(static_cast<double>(len2(got - unrounded)));
+        game = e > game ? e : game;
+        clean += u / 4000.0;
+        Check(e < 2.0e-6, "the impulse turns the car by the game's lever", round);
+    }
+    std::printf("levers: largest difference to the game's %.2e rad/s, mean difference to the unrounded lever %.2e rad/s\n", game, clean);
+    Check(clean > 1.0e-5, "the rounding of the world positions matters here", 0);
+}
+
+}  // namespace
+
+int main() {
+    TestSort();
+    TestPayload();
+    TestLevers();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d checks failed\n", failures);
+        return 1;
+    }
+    std::puts("twin contacts: order, world payload and levers are the game's");
+    return 0;
+}

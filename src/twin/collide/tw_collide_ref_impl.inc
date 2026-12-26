@@ -284,7 +284,7 @@ void DetectImpl(const ExactCollision &stage, const T pos[3], const T quat[4], co
             o.tri = c.tri;
             o.shape = static_cast<std::uint8_t>(k);
             o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
             out->contacts.push_back(o);
         }
     }

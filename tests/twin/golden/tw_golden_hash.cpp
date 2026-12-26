@@ -46,7 +46,7 @@ namespace {
 
 using tw::model::TwinState;
 
-constexpr const char *kComponentsId = "components-1";
+constexpr const char *kComponentsId = "components-2";
 
 struct Fnv {
     std::uint64_t h = 1469598103934665603ull;

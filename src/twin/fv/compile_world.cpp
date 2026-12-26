@@ -13,6 +13,7 @@
 #include "engine/scene/static_scene_model.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+#include "vec3.h"
 
 namespace tw::fv {
 
@@ -150,6 +151,7 @@ std::int16_t CellOf(float c, float size) {
 
 struct SpawnTable {
     std::vector<race::TwSpawn> spawns;
+    std::uint32_t rotations = 0u;   // distinct matrices that their quaternion does not give (TwSpawn::rot ids)
     std::uint16_t For(const GmIso4 &iso) {
         std::uint32_t words[12];
         float f[12];
@@ -168,6 +170,15 @@ struct SpawnTable {
         s.quat[2] = q.z;
         s.quat[3] = q.w;
         std::memcpy(s.iso, words, sizeof words);
+        const model::M3 R = model::rot_from_quat(s.quat);
+        const float r[9] = {R.c0.x, R.c0.y, R.c0.z, R.c1.x, R.c1.y, R.c1.z, R.c2.x, R.c2.y, R.c2.z};
+        bool same = true;
+        for (int k = 0; k < 9; ++k) same = same && r[k] == f[k];
+        if (!same) {
+            for (const race::TwSpawn &o : spawns)
+                if (std::memcmp(o.iso, words, 36) == 0) s.rot = o.rot;
+            if (s.rot == 0u) s.rot = ++rotations;
+        }
         spawns.push_back(s);
         return static_cast<std::uint16_t>(spawns.size() - 1u);
     }

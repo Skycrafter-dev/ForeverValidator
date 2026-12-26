@@ -58,8 +58,17 @@ void AtlasCollision::DetectCached(const model::TwinState &s, step::CollisionCach
 
 void AtlasCollision::DetectPose(const float pos[3], const float quat[4], const float absorb[4], step::SubstepContacts &out,
                                 step::CollisionCache *cache) const {
+    DetectAt(pos, model::rot_from_quat(quat), absorb, out, cache);
+}
+
+void AtlasCollision::DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const {
+    DetectAt(s.pos, R, s.absorb, out, cache);
+}
+
+void AtlasCollision::DetectAt(const float pos[3], const model::M3 &R, const float absorb[4], step::SubstepContacts &out,
+                              step::CollisionCache *cache) const {
     collide::ShapePose sp[8];
-    collide::ShapePoses(exact_.Car(), pos, quat, absorb, sp);
+    collide::ShapePoses(exact_.Car(), pos, R, absorb, sp);
     AtlasCache *c = cache != nullptr && cache->kind == &AtlasCache::kKind ? static_cast<AtlasCache *>(cache) : nullptr;
     if (c == nullptr) {
         thread_local AtlasCache local;
@@ -274,7 +283,7 @@ AtlasCollision::TryResult AtlasCollision::TryPlate(const collide::ShapePose &sp,
     c->peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
     c->shape = static_cast<std::uint8_t>(k);
     c->material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-    c->flags = static_cast<std::uint8_t>(model::kRespPrimary | (trig ? unsigned(model::kRespTrigger) : 0u));
+    c->flags = static_cast<std::uint8_t>(model::kRespPrimary | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
     c->pad = 0u;
     return kTryT1;
 }

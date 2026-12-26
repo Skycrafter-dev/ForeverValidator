@@ -150,10 +150,13 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     out->spawnIsos.resize(out->view.spawns.size());
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i)
         std::memcpy(out->spawnIsos[i].data(), out->view.spawns[i].iso, sizeof out->spawnIsos[i]);
+    out->spawnRots.resize(out->view.spawns.size());
+    for (std::size_t i = 0; i < out->view.spawns.size(); ++i) out->spawnRots[i] = out->view.spawns[i].rot;
     tw::model::TwGoldenContext &g = out->golden;
     g = tw::model::TwGoldenContext{};
     SetSolidFeedback(out->car, &g);
     g.spawns.iso = reinterpret_cast<const std::uint32_t(*)[12]>(out->spawnIsos.data());
+    g.spawns.rot = out->spawnRots.data();
     g.spawns.count = static_cast<std::uint32_t>(out->spawnIsos.size());
     g.requiredCps = out->race.requiredCps;
     g.requiredLaps = out->race.requiredLaps;

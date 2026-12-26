@@ -103,7 +103,6 @@ struct CarMaterial {
 struct WheelConsts {
     float rest[3];                // restSurfacePose.translation (car local)
     float forcePoint[3];          // forceApplicationPoint
-    float forceLever[3];          // forcePoint - com (derived)
     float halfSpanSigned;         // (front ? span : -span) * 0.5
     std::uint32_t front;
     std::uint32_t killsLateral;
@@ -128,7 +127,7 @@ struct EngineConsts {
 
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
-    static constexpr std::uint32_t kVersion = 5u;
+    static constexpr std::uint32_t kVersion = 6u;
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     std::uint32_t size = sizeof(CarForceConsts);
@@ -146,10 +145,10 @@ struct CarForceConsts {
     float slippingAccelScale;            // slipResponse.slippingAccelScale (1 for StadiumCar)
     std::uint32_t changes;               // 1: one of the cars a map's clips make (race_clip_cars.h)
     // fake-contact bump impulse in closed form (n = +y, p = rest point; derived):
-    // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = bumpW * J.y
+    // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = (bumpW[0] l.z, 0, bumpW[1] l.x) * J.y at lever l
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2
-    float bumpW[4][3];                   // D (r x (0, 1, 0)) * angularImpulseScale, y scaled by YScale
-    float spare[13];                     // room for derived constants without a layout change
+    float bumpW[2];                      // -Dx, Dz, each * angularImpulseScale
+    float spare[23];                     // room for derived constants without a layout change
     // material rows by natural surface id (derived; lane lookups of the batch kernel)
     alignas(64) float byIdBlend[4][32];
     alignas(64) float byIdFakePeriodX[32], byIdFakePeriodZ[32], byIdFakeInvX[32], byIdFakeInvZ[32];
@@ -162,8 +161,6 @@ struct CarForceConsts {
 
     WheelConsts wheel[4];
     std::int8_t wheelOfShape[8];          // collision tree shape -> board wheel (FV CudaVehicleCollisionShape::wheelIndex), -1 body
-    alignas(16) float wLeverX[4];          // forceLever x / z per wheel, lane form (derived)
-    alignas(16) float wLeverZ[4];
     alignas(16) std::uint32_t wFrontMask[4];   // ~0u for front wheels (derived)
 
     // suspension (wheel force mode 2)
@@ -218,14 +215,8 @@ struct CarForceConsts {
 
 // Derived fields and curve padding; idempotent (compile and loaders call it).
 inline void FinalizeCarForceConsts(CarForceConsts *k) {
-    for (int w = 0; w < 4; ++w)
-        for (int i = 0; i < 3; ++i) k->wheel[w].forceLever[i] = k->wheel[w].forcePoint[i] - k->com[i];
     k->gravityYOnly = (k->gravity[0] == 0.0f && k->gravity[2] == 0.0f) ? 1u : 0u;
-    for (int w = 0; w < 4; ++w) {
-        k->wLeverX[w] = k->wheel[w].forceLever[0];
-        k->wLeverZ[w] = k->wheel[w].forceLever[2];
-        k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
-    }
+    for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
     k->invAssistFullSpeed = 1.0f / k->assistFullSpeed;
     k->steerSmall = (k->wheelSpeedBase >= 2.0f && k->wheelSpeedScale >= 0.0f) ? 1u : 0u;
     for (auto &m : k->material) {
@@ -246,10 +237,9 @@ inline void FinalizeCarForceConsts(CarForceConsts *k) {
     for (int w = 0; w < 4; ++w) {
         const float rx = k->wheel[w].rest[0] - k->com[0], rz = k->wheel[w].rest[2] - k->com[2];
         k->bumpDenom[w] = k->invMass + (k->inertiaInvBody[2] * (rx * rx) + k->inertiaInvBody[0] * (rz * rz));
-        k->bumpW[w][0] = k->inertiaInvBody[0] * -rz * k->angularImpulseScale;
-        k->bumpW[w][1] = 0.0f;
-        k->bumpW[w][2] = k->inertiaInvBody[2] * rx * k->angularImpulseScale;
     }
+    k->bumpW[0] = -k->inertiaInvBody[0] * k->angularImpulseScale;
+    k->bumpW[1] = k->inertiaInvBody[2] * k->angularImpulseScale;
     for (int w = 3; w >= 0; --w) (k->wheel[w].front ? k->halfSpanFront : k->halfSpanRear) = k->wheel[w].halfSpanSigned;
     for (auto &c : k->curve)
         for (std::uint32_t j = c.thresholds; j < 16u; ++j) c.thr[j] = __builtin_inff();

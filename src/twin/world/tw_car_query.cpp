@@ -80,7 +80,8 @@ void BuildMemo(const world::WorldPackView &view, const Bvh4 &bvh, const exact::F
             o.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : ac.peerId;
             o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
             o.trigger = trig ? 1u : 0u;
-            o.pad[0] = o.pad[1] = 0u;
+            o.stat = (ac.flags & world::kActorCollisionStatic) ? 1u : 0u;
+            o.pad = 0u;
         }
         // plane j: world normal R n_m (the triangle plane times the mirror sign: the world winding normal),
         // offset relative to the origin d_m + n_w . (t_m - o)

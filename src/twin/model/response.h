@@ -52,7 +52,12 @@ constexpr int kRespMaxContacts = 64;   // FV CUDA caps 64 replacements; observed
 enum : std::uint8_t {
     kRespPrimary = 1u << 0,   // FACE contact (FV sphereMergePrimary): sort tie-break only
     kRespTrigger = 1u << 1,   // race trigger (group 1): FV runs no car handler for it
+    kRespMoving = 1u << 2,    // a block tested ahead of the static ones (not collision static): sort tie-break only
 };
+// The flags of a contact that come from the touched block.
+TW_INLINE std::uint8_t RespPeerFlags(bool trigger, bool collisionStatic) {
+    return static_cast<std::uint8_t>((trigger ? unsigned(kRespTrigger) : 0u) | (collisionStatic ? 0u : unsigned(kRespMoving)));
+}
 
 // One merged contact as the collision stage hands it over (world frame).
 struct RespContact {
@@ -64,7 +69,7 @@ struct RespContact {
                               // kRespTrigger contact: race trigger id (index into TwRaceMap::triggers)
     std::uint8_t shape;       // car collision tree index 0..7
     std::uint8_t material;    // surface id of the triangle (FV materialB)
-    std::uint8_t flags;       // kRespPrimary | kRespTrigger
+    std::uint8_t flags;       // kRespPrimary | kRespTrigger | kRespMoving
     std::uint8_t pad;
 };
 
@@ -130,27 +135,139 @@ constexpr float kSkin2 = kSkin * kSkin;          // float product, as FV
 TW_INLINE float dotYXZ(V3 a, V3 b) { return a.y * b.y + a.x * b.x + a.z * b.z; }
 TW_INLINE float len2YXZ(V3 a) { return a.y * a.y + a.x * a.x + a.z * a.z; }
 
-// FV board 20 §3.5 comparator, as "a is processed before b". Distinct keys:
-// descending lexicographic on (P, N, Sep). Full tie: non-primary first, then
-// (shape, input index) so the order is total and deterministic.
-TW_INLINE bool Before(const RespContact &a, int ia, const RespContact &b, int ib) {
+// FV board 20 §3.5 comparator: 1 a is processed before b, 0 after, -1 full tie. Distinct keys: descending
+// lexicographic on (P, N, Sep); equal keys: non-primary first. A full tie (a wheel on two coplanar surfaces of
+// different blocks, or on the same block placed twice) has no order of its own: GameSortOrder decides it.
+TW_INLINE int Before(const RespContact &a, const RespContact &b) {
     const float *ka[3] = {a.P, a.N, a.Sep}, *kb[3] = {b.P, b.N, b.Sep};
     for (int g = 0; g < 3; ++g)
         for (int i = 0; i < 3; ++i) {
-            if (ka[g][i] > kb[g][i]) return true;
-            if (ka[g][i] < kb[g][i]) return false;
+            if (ka[g][i] > kb[g][i]) return 1;
+            if (ka[g][i] < kb[g][i]) return 0;
         }
     const bool pa = (a.flags & kRespPrimary) != 0u, pb = (b.flags & kRespPrimary) != 0u;
-    if (pa != pb) return pb;
-    if (a.shape != b.shape) return a.shape < b.shape;
-    return ia < ib;
+    return pa != pb ? (pb ? 1 : 0) : -1;
+}
+
+// The game's sort of the contact list (collision_sorting.cpp SortForCollisionResponse: the C runtime's qsort, not
+// stable) on indices, for the lists with full ties: the tied contacts come out as in the game, and the last one of a
+// wheel names its material and block. Its comparator: > 0 when a goes after b, also on a full tie.
+// `order` comes in sorted, tied contacts next to each other, with bit i of `tied` set when contact i ties with the one
+// before it: that gives every contact its rank, and the sort compares ranks instead of the keys.
+// The list it sorts holds the car shapes' contacts in the order the shapes first touched something, and the game tests
+// the triggers first, then the blocks that are not collision static, then the static ones (FV's CUDA backend:
+// OrderContactBlocks): `c` comes shape by shape, so the shapes are taken in that order.
+inline TW_NOINLINE_COLD void GameSortOrder(const RespContact *c, int n, std::uint64_t tied, std::uint8_t *order) {
+    constexpr int kCutoff = 8, kStack = 8;   // (the larger part waits: at most 4 deep for 64 contacts)
+    std::uint16_t rank[kRespMaxContacts], key[kRespMaxContacts];   // rank * 256; key: the sorted list, rank * 256 + index
+    std::uint32_t next = 0u, flags = 0u;
+    TW_DEVICE_ROLLED
+    for (int i = 0; i < n; ++i) {
+        const int o = order[i];
+        if (((tied >> o) & 1u) == 0u) next += 256u;
+        rank[o] = static_cast<std::uint16_t>(next);
+        flags |= c[i].flags;
+    }
+    const auto after = [&](int l, int r) { return (key[l] >> 8) >= (key[r] >> 8); };
+    const auto swapAt = [&](int l, int r) {
+        const std::uint16_t t = key[l];
+        key[l] = key[r];
+        key[r] = t;
+    };
+    int m = 0;
+    if ((flags & (kRespTrigger | kRespMoving)) == 0u) {   // static blocks only: one pass, the list as it is
+        TW_DEVICE_ROLLED
+        for (; m < n; ++m) key[m] = static_cast<std::uint16_t>(rank[m] + m);
+    } else {
+        TW_DEVICE_ROLLED
+        for (int pass = 0; pass < 3; ++pass)
+            TW_DEVICE_ROLLED
+            for (int i = 0, end = 0; i < n; i = end) {   // the contacts [i, end) of one shape
+                int first = 2;
+                TW_DEVICE_ROLLED
+                for (end = i; end < n && c[end].shape == c[i].shape; ++end) {
+                    const int p = (c[end].flags & kRespTrigger) ? 0 : (c[end].flags & kRespMoving) ? 1 : 2;
+                    if (p < first) first = p;
+                }
+                TW_DEVICE_ROLLED
+                for (int j = i; j < end && first == pass; ++j) key[m++] = static_cast<std::uint16_t>(rank[j] + j);
+            }
+    }
+    std::uint8_t lowStack[kStack], highStack[kStack];
+    int depth = 0, low = 0, high = n - 1;
+    for (;;) {
+        bool pop = true;
+        const int count = high - low + 1;
+        if (count <= kCutoff) {
+            for (; high > low; --high) {
+                // the last one of the highest rank: (rank, position) in one number, so the choice needs no branch
+                std::uint32_t selected = 0u;
+                TW_DEVICE_ROLLED
+                for (int cursor = low; cursor <= high; ++cursor) {
+                    const std::uint32_t k = ((key[cursor] & 0xFF00u) << 8) | static_cast<std::uint32_t>(cursor);
+                    selected = k > selected ? k : selected;
+                }
+                swapAt(static_cast<int>(selected & 255u), high);
+            }
+        } else {
+            int middle = low + count / 2;
+            if (after(low, middle)) swapAt(low, middle);
+            if (after(low, high)) swapAt(low, high);
+            if (after(middle, high)) swapAt(middle, high);
+            int lo = low, hi = high;
+            for (;;) {
+                if (middle > lo) {
+                    do ++lo;
+                    while (lo < middle && !after(lo, middle));
+                }
+                if (middle <= lo) {
+                    do ++lo;
+                    while (lo <= high && !after(lo, middle));
+                }
+                do --hi;
+                while (hi > middle && after(hi, middle));
+                if (hi < lo) break;
+                swapAt(lo, hi);
+                if (middle == hi) middle = lo;
+                else if (middle == lo) middle = hi;
+            }
+            if (hi == middle) --hi;   // (the game skips keys equal to the middle here: its comparator never returns 0)
+            const bool left = low < hi, right = lo < high;
+            if (hi - low >= high - lo) {
+                if (left) {
+                    lowStack[depth] = static_cast<std::uint8_t>(low);
+                    highStack[depth++] = static_cast<std::uint8_t>(hi);
+                }
+                if (right) {
+                    low = lo;
+                    pop = false;
+                }
+            } else {
+                if (right) {
+                    lowStack[depth] = static_cast<std::uint8_t>(lo);
+                    highStack[depth++] = static_cast<std::uint8_t>(high);
+                }
+                if (left) {
+                    high = hi;
+                    pop = false;
+                }
+            }
+        }
+        if (!pop) continue;
+        if (depth == 0) break;
+        --depth;
+        low = lowStack[depth];
+        high = highStack[depth];
+    }
+    TW_DEVICE_ROLLED
+    for (int i = 0; i < n; ++i) order[i] = static_cast<std::uint8_t>(key[i] & 255u);
 }
 
 // Order of N = 2..4 contacts by rank (fully unrolled): rank_i = number of
 // contacts processed before i. P.x decides each pair without branching; a pair
-// with equal P.x takes the full comparator (FV's key, then non-primary,
-// shape, index: a strict total order, so the ranks are a permutation and
-// equal the insertion sort's order). NaN keys return false (insertion sort).
+// with equal P.x takes the full comparator (a strict order, so the ranks are a
+// permutation and equal the insertion sort's order). NaN keys and full ties
+// return false (insertion sort).
 template <int N>
 TW_INLINE bool SortOrderRank(const RespContact *c, std::uint8_t *order) {
     float kx[N];
@@ -165,7 +282,10 @@ TW_INLINE bool SortOrderRank(const RespContact *c, std::uint8_t *order) {
     for (int i = 0; i < N; ++i)
         for (int j = i + 1; j < N; ++j) {
             int jFirst = kx[j] > kx[i];
-            if (__builtin_expect(kx[j] == kx[i], 0)) jFirst = Before(c[j], j, c[i], i);
+            if (__builtin_expect(kx[j] == kx[i], 0)) {
+                jFirst = Before(c[j], c[i]);
+                if (jFirst < 0) return false;
+            }
             rank[i] += jFirst;
             rank[j] += 1 - jFirst;
         }
@@ -175,9 +295,12 @@ TW_INLINE bool SortOrderRank(const RespContact *c, std::uint8_t *order) {
 
 // Insertion sort of indices (n is 1-4 in 99.5% of contact substeps). The first
 // key (P.x) decides almost always; the full comparator runs only when the two
-// P.x are not ordered (equal or NaN), which gives exactly Before's order.
+// P.x are not ordered (equal or NaN), which gives exactly Before's order. A
+// contact meets its full tie before any contact it comes after, and goes right
+// behind it; GameSortOrder then orders the tied ones.
 TW_INLINE void SortOrderInsertion(const RespContact *c, int n, std::uint8_t *order) {
     float kx[kRespMaxContacts];
+    std::uint64_t tied = 0u;
     TW_DEVICE_ROLLED
     for (int i = 0; i < n; ++i) {
         const float xi = c[i].P[0];
@@ -186,8 +309,12 @@ TW_INLINE void SortOrderInsertion(const RespContact *c, int n, std::uint8_t *ord
         while (j > 0) {
             const int o = order[j - 1];
             const float xo = kx[j - 1];
-            const bool before = xi > xo || (!(xi < xo) && Before(c[i], i, c[o], o));
-            if (!before) break;
+            if (!(xi > xo)) {
+                if (xi < xo) break;
+                const int before = Before(c[i], c[o]);
+                if (before < 0) tied |= std::uint64_t{1} << i;
+                if (before <= 0) break;
+            }
             order[j] = order[j - 1];
             kx[j] = xo;
             --j;
@@ -195,13 +322,14 @@ TW_INLINE void SortOrderInsertion(const RespContact *c, int n, std::uint8_t *ord
         order[j] = static_cast<std::uint8_t>(i);
         kx[j] = xi;
     }
+    if (tied != 0u) GameSortOrder(c, n, tied, order);
 }
 
 // FV CSceneVehicleCar::ComputeAndApplyContactImpulse (local u, n, point).
-TW_INLINE void Impulse(const CarForceConsts &k, const M3 &R, float e, V3 u, V3 n, V3 p, V3 &v, V3 &w,
+TW_INLINE void Impulse(const CarForceConsts &k, const M3 &R, V3 x, float e, V3 u, V3 n, V3 p, V3 &v, V3 &w,
                        std::uint32_t &arms) {
     const V3 J = ComputeImpulseLocal(k, e, u, n, p - v3(k.com));
-    ApplyPointImpulseLocal(k, R, J, p, v, w);
+    ApplyPointImpulseLocal(k, R, x, J, p, v, w);
     arms |= kRespArmImpulse;
     if (v.x == 0.0f && v.y == 0.0f && v.z == 0.0f) arms |= kRespArmGrowthGuard;
 }
@@ -250,20 +378,20 @@ TW_INLINE void WheelContact(const CarForceConsts &k, TwinState &s, const M3 &R, 
         const float ny = n.y * vn;
         if (blocked || !(ny < 0.0f)) {
             if (blocked) arms |= kRespArmBlocked;
-            Impulse(k, R, e, u, n, p, v, w, arms);
+            Impulse(k, R, v3(s.pos), e, u, n, p, v, w, arms);
             return;
         }
         const V3 u2 = V3{u.x, u.y - ny, u.z};   // vertical normal approach goes to the spring
         arms |= kRespArmAbsorbed;
         if (dotYXZ(n, u2) < 0.0f) {
             const V3 cur = V3{k.wheel[wi].rest[0], k.wheel[wi].rest[1] - s.absorb[wi], k.wheel[wi].rest[2]};
-            Impulse(k, R, e, u2, n, cur, v, w, arms);
+            Impulse(k, R, v3(s.pos), e, u2, n, cur, v, w, arms);
         }
         return;
     }
     arms |= kRespArmWheelSide;   // side hit on a wheel: body coefficient, at the COM height
     const float e = -(ct.material == kMatMetal ? k.bodyImpulseMetal : k.bodyImpulseOther);
-    if (dotYXZ(n, u) < 0.0f) Impulse(k, R, e, u, n, V3{p.x, k.com[1], p.z}, v, w, arms);
+    if (dotYXZ(n, u) < 0.0f) Impulse(k, R, v3(s.pos), e, u, n, V3{p.x, k.com[1], p.z}, v, w, arms);
 }
 
 // FV AbsorbContact body branch (:616-635) + AbsorbBodyContactWithImpulse (:527-580).
@@ -297,7 +425,7 @@ TW_INLINE void BodyContact(const CarForceConsts &k, TwinState &s, RespTick &tick
     const float dl = tw::math::sqrt(len2YXZ(d));
     if (kEps < dl) {
         d = d * (1.0f / dl);
-        Impulse(k, R, e, u, d, p, v, w, arms);
+        Impulse(k, R, v3(s.pos), e, u, d, p, v, w, arms);
     }
 }
 
@@ -326,6 +454,8 @@ TW_INLINE void FoldReplacement(V3 &S, V3 r, std::uint32_t &arms) {
 //   un = n.v + (l x n).w      (= n . (v + w x l), the normal speed at the point)
 //   s  = un * (e - 1) / K     (FV's impulse magnitude, J = n s)
 //   v += n s / m;  w += I^-1 (L x n) s * angularScale   (L = impulse point lever)
+// The levers l and L are the game's (impulse.h GameLever); K uses the lever in
+// car coordinates, as FV does.
 // then FV's growth guard (|v|^2 is frame-invariant) and the |w| clamp.
 // Rounding differs from FV by a few ulp (v, w round-trip one rotation).
 struct LocalBody {
@@ -366,11 +496,12 @@ TW_INLINE void ApplyLocal(const CarForceConsts &k, const M3 &R, LocalBody &b, V3
     TW_RESP_ARM(arms, kRespArmImpulse);
 }
 
-// Impulse magnitude factor for direction d at lever L: (e - 1) / K, K = 1/m + (I^-1 (L x d)).(L x d).
-TW_INLINE float ImpulseFactor(const CarForceConsts &k, float e, V3 d, V3 L, V3 *aL) {
+// Impulse magnitude factor for direction d: (e - 1) / K, K = 1/m + (I^-1 (L x d)).(L x d) at the car-frame lever L (FV
+// computes K from car-local points), and the angular response per unit impulse at the game's rounded lever G.
+TW_INLINE float ImpulseFactor(const CarForceConsts &k, float e, V3 d, V3 L, V3 G, V3 *aL) {
     const V3 ld = cross(L, d);
-    *aL = DiagMul(k.inertiaInvBody, ld);
-    return (e - 1.0f) / (k.invMass + dot(*aL, ld));
+    *aL = DiagMul(k.inertiaInvBody, cross(G, d));
+    return (e - 1.0f) / (k.invMass + dot(DiagMul(k.inertiaInvBody, ld), ld));
 }
 
 // Wheel state writes + suspension clamp of the push-out (same as WheelContact). Returns blocked.
@@ -499,7 +630,7 @@ TW_INLINE void RespondOrdered(const CarForceConsts &k, TwinState &s, const M3 &R
     using namespace resp_detail;
     std::uint32_t arms = 0u;
     out.triggerCount = 0u;
-    const V3 x = v3(s.pos), com = v3(k.com);
+    const V3 x = v3(s.pos), com = v3(k.com), comW = GameComW(R, x, com), comG = mul_t(R, comW - x);
     LocalBody b;
     b.v = mul_t(R, v3(s.vel));
     b.w = mul_t(R, v3(s.angVel));
@@ -527,7 +658,7 @@ TW_INLINE void RespondOrdered(const CarForceConsts &k, TwinState &s, const M3 &R
         const V3 N = v3(ct.N), Sep = v3(ct.Sep);
         const V3 nrm = mul_t(R, N);
         const V3 p = mul_t(R, v3(ct.P) - x);
-        const V3 lp = p - com;
+        const V3 lp = p - comG;   // the game's lever of the contact point
         const V3 lnp = cross(lp, nrm);
         V3 rw;   // world push-out of this contact
         s.airRefresh = 1u;
@@ -576,16 +707,17 @@ TW_INLINE void RespondOrdered(const CarForceConsts &k, TwinState &s, const M3 &R
                 const float e = -(metal ? k.wheelImpulseMetal : k.wheelImpulseOther);
                 full = blocked || !(nrm.y > 0.0f);   // FV: blocked || !(n.y * un < 0) with un < 0
                 if (full) {
+                    const V3 ln = cross(p - com, nrm);
                     aL = DiagMul(k.inertiaInvBody, lnp);
-                    f = (e - 1.0f) / (k.invMass + dot(aL, lnp));
+                    f = (e - 1.0f) / (k.invMass + dot(DiagMul(k.inertiaInvBody, ln), ln));
                 } else {
                     const V3 cur = V3{k.wheel[wi].rest[0], k.wheel[wi].rest[1] - s.absorb[wi], k.wheel[wi].rest[2]};
-                    f = ImpulseFactor(k, e, nrm, cur - com, &aL);
+                    f = ImpulseFactor(k, e, nrm, cur - com, GameLever(R, x, comW, cur), &aL);
                 }
             } else {
                 TW_RESP_ARM(arms, kRespArmWheelSide);
                 const float e = -(metal ? k.bodyImpulseMetal : k.bodyImpulseOther);
-                f = ImpulseFactor(k, e, nrm, V3{lp.x, 0.0f, lp.z}, &aL);   // point (p.x, com.y, p.z)
+                f = ImpulseFactor(k, e, nrm, V3{p.x - com.x, 0.0f, p.z - com.z}, GameLever(R, x, comW, V3{p.x, com.y, p.z}), &aL);
             }
             const float un = dot(nrm, b.v) + dot(lnp, b.w);
             if (un < 0.0f) {
@@ -630,7 +762,7 @@ TW_INLINE void RespondOrdered(const CarForceConsts &k, TwinState &s, const M3 &R
                 if (kEps < dl) {
                     d = d * (1.0f / dl);
                     V3 aL;
-                    const float f = ImpulseFactor(k, e, d, lp, &aL);
+                    const float f = ImpulseFactor(k, e, d, p - com, lp, &aL);
                     ApplyLocal(k, R, b, d, aL, dot(u, d) * f, arms);
                 }
             }
@@ -775,10 +907,10 @@ TW_INLINE void ApplyLocalX(const CarForceConsts &k, const XM &R, LocalBodyX &b, 
     (void)arms;
 }
 
-TW_INLINE float ImpulseFactorX(X3 I3, float invMass, float e, X3 d, X3 L, X3 *aL) {
+TW_INLINE float ImpulseFactorX(X3 I3, float invMass, float e, X3 d, X3 L, X3 G, X3 *aL) {
     const X3 ld = cross(L, d);
-    *aL = ld * I3;
-    return (e - 1.0f) / (invMass + dot(*aL, ld));
+    *aL = cross(G, d) * I3;
+    return (e - 1.0f) / (invMass + dot(ld * I3, ld));
 }
 
 TW_INLINE float sqrtx(float a) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(a))); }
@@ -793,7 +925,8 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
     std::uint32_t arms = 0u;
     out.triggerCount = 0u;
     const XM R = loadM(Rm);
-    const X3 x = load3(s.pos), com = load3(k.com), I3 = load3(k.inertiaInvBody);
+    const X3 x = load3(s.pos), I3 = load3(k.inertiaInvBody);
+    const X3 com = load3(k.com), comW = mul(R, com) + x, comG = mul_t(R, comW - x);   // GameComW
     const X3 rwc2 = make3(Rw.c2.x, Rw.c2.y, Rw.c2.z);
     LocalBodyX b;
     b.v = mul_t(R, load3(s.vel));
@@ -818,7 +951,7 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
         const X3 N = load3(ct.N), Sep = load3(ct.Sep);
         const X3 nrm = mul_t(R, N);
         const X3 p = mul_t(R, load3(ct.P) - x);
-        const X3 lp = p - com;
+        const X3 lp = p - comG;
         const X3 lnp = cross(lp, nrm);
         X3 rw;
         s.airRefresh = 1u;
@@ -864,16 +997,18 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
                 const float e = -(metal ? k.wheelImpulseMetal : k.wheelImpulseOther);
                 full = blocked || !(ny > 0.0f);
                 if (full) {
+                    const X3 ln = cross(p - com, nrm);
                     aL = lnp * I3;
-                    f = (e - 1.0f) / (k.invMass + dot(aL, lnp));
+                    f = (e - 1.0f) / (k.invMass + dot(ln * I3, ln));
                 } else {
                     const X3 cur = make3(k.wheel[wi].rest[0], k.wheel[wi].rest[1] - s.absorb[wi], k.wheel[wi].rest[2]);
-                    f = ImpulseFactorX(I3, k.invMass, e, nrm, cur - com, &aL);
+                    f = ImpulseFactorX(I3, k.invMass, e, nrm, cur - com, mul_t(R, (mul(R, cur) + x) - comW), &aL);
                 }
             } else {
                 TW_RESP_ARM(arms, kRespArmWheelSide);
                 const float e = -(metal ? k.bodyImpulseMetal : k.bodyImpulseOther);
-                f = ImpulseFactorX(I3, k.invMass, e, nrm, X3{_mm_blend_ps(lp.v, _mm_setzero_ps(), 2 | 8)}, &aL);
+                const X3 side = make3(X(p), k.com[1], Z(p));
+                f = ImpulseFactorX(I3, k.invMass, e, nrm, side - com, mul_t(R, (mul(R, side) + x) - comW), &aL);
             }
             const float un = dot(nrm, b.v) + dot(lnp, b.w);
             if (un < 0.0f) {
@@ -916,7 +1051,7 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
                 if (kEps < dl) {
                     d = d * (1.0f / dl);
                     X3 aL;
-                    const float f = ImpulseFactorX(I3, k.invMass, e, d, lp, &aL);
+                    const float f = ImpulseFactorX(I3, k.invMass, e, d, p - com, lp, &aL);
                     ApplyLocalX(k, R, b, d, aL, dot(u, d) * f, arms);
                 }
             }
@@ -978,7 +1113,7 @@ namespace resp_dev {
 // nibbles: contact order[k] in bits 4k..4k+3. P.x decides each pair from registers; the pairs with equal P.x (an edge
 // contact found on two triangles: common) go through Before in one rolled loop, so its code (the keys' loads, the
 // branches) is there once instead of once a pair and a size. bm bit 4i + j: j is processed before i; rank i =
-// popcount of row i. False: a NaN key (insertion sort, as on the CPU). (Up to 8 contacts on this path: the 28
+// popcount of row i. False: a NaN key or a full tie (insertion sort, as on the CPU). (Up to 8 contacts on this path: the 28
 // pairs cost more than the insertion sort they replace.)
 constexpr int kPackMax = 4;
 TW_INLINE bool SortRankPacked(const RespContact *c, int n, std::uint32_t *ord) {
@@ -1005,7 +1140,9 @@ TW_INLINE bool SortRankPacked(const RespContact *c, int n, std::uint32_t *ord) {
         const int t = __ffs(ties) - 1;
         ties &= ties - 1u;
         const int i = t >> 2, j = t & 3;
-        bm |= resp_detail::Before(c[j], j, c[i], i) ? 1u << (4 * i + j) : 1u << (4 * j + i);
+        const int jFirst = resp_detail::Before(c[j], c[i]);
+        if (jFirst < 0) return false;
+        bm |= jFirst != 0 ? 1u << (4 * i + j) : 1u << (4 * j + i);
     }
     std::uint32_t o = 0u;
     for (int i = 0; i < kPackMax; ++i)
@@ -1047,7 +1184,7 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
                                  const std::uint8_t *order, std::uint32_t ord, bool packed, int n, RespTick &tick, RespOut &out) {
     using namespace resp_detail;
     std::uint32_t arms = 0u, triggers = 0u;
-    const V3 x = v3(s.pos), com = v3(k.com);
+    const V3 x = v3(s.pos), com = v3(k.com), comW = GameComW(R, x, com), comG = mul_t(R, comW - x);
     std::uint64_t wheelOf;   // k.wheelOfShape as one word (byte k: shape k)
     static_assert(sizeof k.wheelOfShape == sizeof wheelOf, "wheelOfShape: 8 bytes");
     __builtin_memcpy(&wheelOf, k.wheelOfShape, sizeof wheelOf);
@@ -1092,7 +1229,7 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
         const V3 N = v3(ct.N), Sep = v3(ct.Sep);
         const V3 nrm = mul_t(R, N);
         const V3 p = mul_t(R, v3(ct.P) - x);
-        const V3 lp = p - com;
+        const V3 lp = p - comG;   // the game's lever of the contact point
         const V3 lnp = cross(lp, nrm);
         V3 rw;   // world push-out of this contact
         bool apply = false;   // the contact's impulse (one ApplyLocal call site for every arm: one copy of its code)
@@ -1142,16 +1279,17 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
                 const float e = -(metal ? k.wheelImpulseMetal : k.wheelImpulseOther);
                 full = blocked || !(nrm.y > 0.0f);   // FV: blocked || !(n.y * un < 0) with un < 0
                 if (full) {
+                    const V3 ln = cross(p - com, nrm);
                     aL = DiagMul(k.inertiaInvBody, lnp);
-                    f = (e - 1.0f) / (k.invMass + dot(aL, lnp));
+                    f = (e - 1.0f) / (k.invMass + dot(DiagMul(k.inertiaInvBody, ln), ln));
                 } else {
                     const V3 cur = V3{k.wheel[wi].rest[0], k.wheel[wi].rest[1] - absorbW, k.wheel[wi].rest[2]};
-                    f = ImpulseFactor(k, e, nrm, cur - com, &aL);
+                    f = ImpulseFactor(k, e, nrm, cur - com, GameLever(R, x, comW, cur), &aL);
                 }
             } else {
                 TW_RESP_ARM(arms, kRespArmWheelSide);
                 const float e = -(metal ? k.bodyImpulseMetal : k.bodyImpulseOther);
-                f = ImpulseFactor(k, e, nrm, V3{lp.x, 0.0f, lp.z}, &aL);   // point (p.x, com.y, p.z)
+                f = ImpulseFactor(k, e, nrm, V3{p.x - com.x, 0.0f, p.z - com.z}, GameLever(R, x, comW, V3{p.x, com.y, p.z}), &aL);
             }
             const float un = dot(nrm, b.v) + dot(lnp, b.w);
             if (un < 0.0f) {
@@ -1204,7 +1342,7 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
                 if (kEps < dl) {
                     d = d * (1.0f / dl);
                     V3 aL;
-                    const float f = ImpulseFactor(k, e, d, lp, &aL);
+                    const float f = ImpulseFactor(k, e, d, p - com, lp, &aL);
                     apply = true;
                     ad = d;
                     aaL = aL;

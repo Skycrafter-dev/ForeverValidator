@@ -358,7 +358,7 @@ void ExactCollisionLanes::DetectShapesLanes(int L, const ShapePose *const *shape
                 rc.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
                 rc.shape = static_cast<std::uint8_t>(k);
                 rc.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-                rc.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+                rc.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
                 rc.pad = 0u;
             }
             r0 = r1;

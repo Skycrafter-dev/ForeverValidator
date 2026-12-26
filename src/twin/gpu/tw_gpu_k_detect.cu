@@ -14,10 +14,10 @@ namespace tw::gpu::dev {
 // ranks, plane prefilter rejects [22] behind and [23] in front, [24] box pairs of candidate ranks the prefilter rejects for
 // every shape, [25] those ranks, [26] edge rejects, [27] merged contacts, [28] leaf hits, [29] box pairs the phase-2 plane tests drop, [30] ranks UnionFront drops, [31] pairs the edge planes reject (sums over the lanes).
 // One call site of Detect (one inlined copy: two copies of the walk in the hot code cost instruction cache).
-__device__ void DetectAt(const DevWorld &w, const float pos[3], const float quat[4], const float absorb[4], GpuContacts &out) {
+__device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
     const bool st = w.stats != nullptr;
     if (!st) {
-        for (int i = 0; i < w.repeat; ++i) Detect(w, pos, quat, absorb, out);   // repeat (measurement): the same output each time
+        for (int i = 0; i < w.repeat; ++i) Detect(w, pos, R, absorb, out);   // repeat (measurement): the same output each time
         return;
     }
     const unsigned m = __activemask();
@@ -28,7 +28,7 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const float quat
     }
     const long long t0 = clock64();
     DetectCount c{};
-    DetectT<true>(w, pos, quat, absorb, out, &c);
+    DetectT<true>(w, pos, R, absorb, out, &c);
     const unsigned cyc = static_cast<unsigned>(clock64() - t0);
     const unsigned mx = __reduce_max_sync(m, cyc), sum = __reduce_add_sync(m, cyc);
     unsigned v[32];
