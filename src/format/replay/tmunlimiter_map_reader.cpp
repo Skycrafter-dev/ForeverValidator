@@ -271,7 +271,7 @@ EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
         switch (ValueOf(entry.effect)) {
         case EffectValue::None: break;
         case EffectValue::Number: entry.value = cursor.Real(); break;
-        case EffectValue::Blocks: entry.blocks = cursor.Text(); break;
+        case EffectValue::Blocks: entry.blocks = cursor.ShortText(); break;
         }
         set.push_back(std::move(entry));
     }
@@ -349,7 +349,7 @@ bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
             return false;
         }
         if (value) entry.value = cursor.Real();
-        if (text) entry.blocks = cursor.Text();
+        if (text) entry.blocks = cursor.ShortText();
         if (effect) {
             entry.effect = *effect;
             out->push_back(std::move(entry));
@@ -963,13 +963,15 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
     for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
          ++index) {
-        std::string ignored;
+        // Its name, its environment and its author.
+        std::string name;
         std::size_t offset = cursor.Offset();
-        if (!archive.readName(&offset, &ignored)) {
+        if (!archive.readName(&offset, &name)) {
             cursor.Fail();
             break;
         }
         cursor.SetOffset(offset);
+        if (index % 3u == 0u) data.clips.cars.push_back(std::move(name));
     }
     ReadBlocks20(cursor, archive, triggerGroups, data);
     return cursor.Good() && cursor.AtEnd();

@@ -177,6 +177,8 @@ struct TMUnlimiterClips {
     std::vector<TMUnlimiterParameterSet> parameterSets;
     std::vector<TMUnlimiterTriggerGroup> triggerGroups;
     std::vector<TMUnlimiterTriggerBlock> triggerBlocks;
+    // The names of the cars the triggers may turn the player's car into.
+    std::vector<std::string> cars;
 
     // Whether anything here can change a car.
     bool Any() const { return !clips.empty() || !triggerBlocks.empty(); }

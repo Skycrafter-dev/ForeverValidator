@@ -100,6 +100,12 @@ struct AssetProviders {
     BlockTextureCheck blockTextures;
 };
 
+// A car that triggers of the map can put in place of the player's.
+struct OtherCarSources {
+    std::string name;
+    const ReplayVehicleSourceBundle *sources = nullptr;
+};
+
 struct PreparedAssets {
     ReplayAssetRepository *mapAssets = nullptr;
     // Set when the map holds blocks that are from other environments: only
@@ -107,6 +113,9 @@ struct PreparedAssets {
     ReplayAssetRepository *allEnvironmentAssets = nullptr;
     ReplayAssetRepository *decorationAssets = nullptr;
     const ReplayVehicleSourceBundle *vehicleSources = nullptr;
+    // The name the map's triggers have for that car, if any does.
+    std::string vehicleName;
+    std::vector<OtherCarSources> otherCars;
     // The names of the map's blocks that are in none of them.
     std::vector<std::string> missingBlocks;
     // Of the textures of its blocks, those that the player does not have.
@@ -422,16 +431,22 @@ ETMUnlimiterVersion ClipVersion(const CGameCtnReplayMapInput &map) {
 }
 
 // What the map's clips or triggers do to a car, when TMUnlimiter runs them.
-RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
-                         const GmVec3 &cellSize,
-                         const VehicleSimulationDefinition &vehicle) {
+// What the map's clips and triggers do to the car, and the cars they need.
+void SetRaceClips(const CGameCtnReplayMapInput &map, const GmVec3 &cellSize,
+                  const std::string &vehicleName,
+                  std::vector<RaceCarChoice> otherCars,
+                  ReplaySimulationDefinition &definition) {
     // Version 2.0 left the world as the game builds it.
     if (map.World() == EMapWorld::Game &&
         ClipVersion(map) != ETMUnlimiterVersion::V20) {
-        return {};
+        return;
     }
-    return BuildRaceClipPlan(map.Clips(), ClipVersion(map), map.World(),
-                             cellSize, vehicle);
+    definition.raceClips =
+            BuildRaceClipPlan(map.Clips(), ClipVersion(map), map.World(),
+                              cellSize, definition.vehicle, vehicleName,
+                              otherCars);
+    if (definition.raceClips.carChanges.empty()) return;
+    definition.otherCars = std::move(otherCars);
 }
 
 void SetBlockMotion(const CGameCtnReplayMapInput &map,
@@ -458,6 +473,20 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
            backend == SimulationBackend::Twin;
 }
 
+// Another car in place of the race's.
+constexpr bool FollowsCarChange(SimulationBackend backend) {
+    return backend == SimulationBackend::Reference ||
+           backend == SimulationBackend::OptimizedCpu;
+}
+
+// Whether all cars the triggers ask for are cars of the game.
+bool KnowsCarsOf(const TMUnlimiterClips &clips) {
+    const std::vector<std::string> names = CarsOfRaceClips(clips);
+    return std::none_of(names.begin(), names.end(), [](const auto &name) {
+        return DecodeReplayVehicleModel(name) == ::ReplayVehicleModel::Unknown;
+    });
+}
+
 // What a map has that `backend` does not simulate.
 std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
                                              SimulationBackend backend) {
@@ -482,7 +511,9 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     const ETMUnlimiterVersion version = ClipVersion(replay.MapInput());
     const bool magnets = clips.Any() && RaceClipsUseMagnets(clips, version);
     if (clips.Any() && FollowsMapChanges(backend) &&
-        RaceClipsAreSimulated(clips, version)) {
+        RaceClipsAreSimulated(clips, version) &&
+        (FollowsCarChange(backend) || !RaceClipsChangeCar(clips, version)) &&
+        KnowsCarsOf(clips)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
     if (FollowsMapChanges(backend)) {
@@ -1499,6 +1530,21 @@ Result<PreparedAssets> PrepareAssets(
     prepared.mapAssets = mapResult.Value()->repository.get();
     prepared.decorationAssets = decorationResult.Value()->repository.get();
     prepared.vehicleSources = &vehicleResult.Value()->vehicleSources;
+    for (std::string &name : CarsOfRaceClips(mapInput.Clips())) {
+        const ::ReplayVehicleModel model = DecodeReplayVehicleModel(name);
+        if (model == route.vehicleModel) {
+            prepared.vehicleName = std::move(name);
+        } else if (model != ::ReplayVehicleModel::Unknown) {
+            Result<CachedVehicleAssets *> other = PrepareVehicleAssets(
+                    context, model, VehiclePackName(model), identity);
+            if (!other) {
+                return Result<PreparedAssets>::Failure(
+                        std::move(other).Error());
+            }
+            prepared.otherCars.push_back(
+                    {std::move(name), &other.Value()->vehicleSources});
+        }
+    }
     if (const BlockInfoCatalog *catalog = prepared.mapAssets->Catalog()) {
         prepared.missingBlocks = UnknownBlocks(*catalog, mapInput);
     }
@@ -1560,6 +1606,33 @@ void SetRecordedDrive(RecordedDrive drive,
     definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
 }
 
+// Adds to a definition with the car what the map makes of the race.
+std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
+        const CGameCtnReplayMapInput &mapInput,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const GmVec3 &cellSize,
+        SimulationBackend backend,
+        ReplaySimulationDefinition &definition) {
+    std::vector<RaceCarChoice> otherCars;
+    if (FollowsCarChange(backend)) {
+        for (const OtherCarSources &other : prepared.otherCars) {
+            ReplaySimulationDefinitionBuild car =
+                    BuildReplaySimulationDefinition(*other.sources,
+                                                    std::nullopt);
+            if (!car) return car.Error();
+            otherCars.push_back({other.name, std::move(car.Value().vehicle)});
+        }
+    }
+    SetRaceClips(mapInput, cellSize, prepared.vehicleName, std::move(otherCars),
+                 definition);
+    SetBlockMotion(mapInput, definition);
+    definition.optimizedCpuStadiumSpecializationsEnabled =
+            route.vehicleModel == ::ReplayVehicleModel::StadiumCar &&
+            definition.otherCars.empty();
+    return std::nullopt;
+}
+
 // Builds the map and drives the recorded input on it, compared with the ghost.
 Result<ReplayFileValidationResult> ValidateInWorld(
         const ReplayFile &replayFile,
@@ -1605,11 +1678,12 @@ Result<ReplayFileValidationResult> ValidateInWorld(
         return Result<ReplayFileValidationResult>::Failure(
                 DefinitionError(definition.Error(), identity));
     }
-    definition.Value().raceClips = RaceClipsOf(
-            mapInput, preload.CellSize(), definition.Value().vehicle);
-    SetBlockMotion(mapInput, definition.Value());
-    definition.Value().optimizedCpuStadiumSpecializationsEnabled =
-            route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
+    if (const auto error = SetMapOfRace(mapInput, route, prepared,
+                                        preload.CellSize(), options.backend,
+                                        definition.Value())) {
+        return Result<ReplayFileValidationResult>::Failure(
+                DefinitionError(*error, identity));
+    }
 
     simulationSession.ActivateStaticScene();
     ReplayValidationConfiguration configuration = requestedConfiguration;
@@ -2134,6 +2208,51 @@ GmVec3 ToEngineVector(const Vector3 &value) {
     return {value.x, value.y, value.z};
 }
 
+// The car's shapes and engine. The caller knows which model it is.
+PhysicsSandboxOtherCar SandboxCar(const VehicleSimulationDefinition &vehicle) {
+    PhysicsSandboxOtherCar car;
+    const std::vector<VehicleCollisionShapeEntry> &shapes =
+            vehicle.collisionModel.ShapesInArchiveOrder();
+    std::vector<GmIso4> absolutePoses;
+    absolutePoses.reserve(shapes.size());
+    car.carEllipsoids.reserve(shapes.size());
+    car.engineRevsMaximum = vehicle.tuning.gearedDrive.input.engineInputMaximum;
+    for (const VehicleCollisionShapeEntry &entry : shapes) {
+        GmIso4 absolutePose = entry.shape.localPose;
+        if (entry.parentShapeIndex.has_value()) {
+            absolutePose.Mult(absolutePoses[*entry.parentShapeIndex]);
+        }
+        absolutePoses.push_back(absolutePose);
+
+        GmVec3 center;
+        center.SetMult(entry.shape.localBounds.center, absolutePose);
+        GmQuat rotation;
+        rotation.Set(absolutePose.rotation);
+        rotation.Normalize();
+        const GmVec3 &halfExtents = entry.shape.localBounds.halfExtents;
+        car.carEllipsoids.push_back({
+                rotation.x,
+                rotation.y,
+                rotation.z,
+                rotation.w,
+                ToPublicVector(center),
+                {std::fabs(halfExtents.x),
+                 std::fabs(halfExtents.y),
+                 std::fabs(halfExtents.z)}});
+    }
+    // the wheels' (FillWheelShapes' order)
+    const auto &wheels = vehicle.wheels.wheels;
+    for (std::size_t wheel = 0u; wheel < car.carWheelShapes.size() && wheel < wheels.size(); ++wheel) {
+        for (std::size_t index = 0u; index < shapes.size(); ++index) {
+            if (shapes[index].wheelRole.has_value() && *shapes[index].wheelRole == wheels[wheel].collisionRole) {
+                car.carWheelShapes[wheel] = static_cast<std::int32_t>(index);
+                break;
+            }
+        }
+    }
+    return car;
+}
+
 PhysicsSandboxSceneView BuildSandboxScene(
         const ReplaySimulationSession &session,
         const ReplaySimulationDefinition &definition) {
@@ -2181,44 +2300,14 @@ PhysicsSandboxSceneView BuildSandboxScene(
         scene.checkpointTriggers.push_back(std::move(trigger));
     }
 
-    const std::vector<VehicleCollisionShapeEntry> &shapes =
-            definition.vehicle.collisionModel.ShapesInArchiveOrder();
-    std::vector<GmIso4> absolutePoses;
-    absolutePoses.reserve(shapes.size());
-    scene.carEllipsoids.reserve(shapes.size());
-    scene.engineRevsMaximum = definition.vehicle.tuning.gearedDrive.input.engineInputMaximum;
-    for (const VehicleCollisionShapeEntry &entry : shapes) {
-        GmIso4 absolutePose = entry.shape.localPose;
-        if (entry.parentShapeIndex.has_value()) {
-            absolutePose.Mult(absolutePoses[*entry.parentShapeIndex]);
-        }
-        absolutePoses.push_back(absolutePose);
-
-        GmVec3 center;
-        center.SetMult(entry.shape.localBounds.center, absolutePose);
-        GmQuat rotation;
-        rotation.Set(absolutePose.rotation);
-        rotation.Normalize();
-        const GmVec3 &halfExtents = entry.shape.localBounds.halfExtents;
-        scene.carEllipsoids.push_back({
-                rotation.x,
-                rotation.y,
-                rotation.z,
-                rotation.w,
-                ToPublicVector(center),
-                {std::fabs(halfExtents.x),
-                 std::fabs(halfExtents.y),
-                 std::fabs(halfExtents.z)}});
-    }
-    // the wheels' (FillWheelShapes' order)
-    const auto &wheels = definition.vehicle.wheels.wheels;
-    for (std::size_t wheel = 0u; wheel < scene.carWheelShapes.size() && wheel < wheels.size(); ++wheel) {
-        for (std::size_t index = 0u; index < shapes.size(); ++index) {
-            if (shapes[index].wheelRole.has_value() && *shapes[index].wheelRole == wheels[wheel].collisionRole) {
-                scene.carWheelShapes[wheel] = static_cast<std::int32_t>(index);
-                break;
-            }
-        }
+    PhysicsSandboxOtherCar own = SandboxCar(definition.vehicle);
+    scene.carEllipsoids = std::move(own.carEllipsoids);
+    scene.carWheelShapes = own.carWheelShapes;
+    scene.engineRevsMaximum = own.engineRevsMaximum;
+    for (const RaceCarChoice &other : definition.otherCars) {
+        scene.otherCars.push_back(SandboxCar(other.vehicle));
+        scene.otherCars.back().model =
+                ToPublicVehicleModel(DecodeReplayVehicleModel(other.name));
     }
     return scene;
 }
@@ -2782,6 +2871,7 @@ struct PhysicsSandbox::Impl {
         }
         view.carScale = state->carScale;
         view.blockClockMs = state->blockClockMs;
+        view.carNumber = state->car;
         const std::size_t shapeCount = state->contactCheckShapeCount;
         view.contactChecks.resize(state->contactCheckBodies.size());
         for (std::size_t check = 0u; check < view.contactChecks.size(); ++check) {
@@ -2794,6 +2884,7 @@ struct PhysicsSandbox::Impl {
             out.rotationW = placed.rotation.w;
             out.carScale = placed.carScale;
             out.blockClockMs = placed.blockClockMs;
+            out.carNumber = placed.car;
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
                  (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {
@@ -3943,11 +4034,15 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                             "sandbox vehicle definition could not be built",
                             DefinitionError(definition.Error(), identity)));
         }
-        definition.Value().raceClips = RaceClipsOf(
-                mapInput, preload->CellSize(), definition.Value().vehicle);
-        SetBlockMotion(mapInput, definition.Value());
-        definition.Value().optimizedCpuStadiumSpecializationsEnabled =
-                route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
+        if (const auto error = SetMapOfRace(
+                    mapInput, route, prepared.Value(), preload->CellSize(),
+                    impl_->options.backend, definition.Value())) {
+            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+                    SandboxError(
+                            PhysicsSandboxErrorCode::MapLoadingFailed,
+                            "sandbox vehicle definition could not be built",
+                            DefinitionError(*error, identity)));
+        }
         session->ActivateStaticScene();
         session->SetRecordContactChecks(impl_->options.recordContactChecks);
         std::uint32_t prestartDurationMs = impl_->requestedPrestartDurationMs;

@@ -417,6 +417,15 @@ struct PhysicsSandboxRecordedFrames {
     std::vector<std::int32_t> ticksWithoutFrame;
 };
 
+// A car that a TMUnlimiter map can put in place of the race's own, as
+// PhysicsSandboxSceneView has that one.
+struct PhysicsSandboxOtherCar {
+    VehicleModel model = VehicleModel::Unknown;
+    std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
+    std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
+    float engineRevsMaximum = 0.0f;
+};
+
 struct PhysicsSandboxSceneView {
     // The parts of the map that move, on a clock that starts with the race
     // (blockClockWaitsForStart) or runs on from recordedFrames' (see
@@ -435,6 +444,7 @@ struct PhysicsSandboxSceneView {
     // The car's engine at full revs: the most PhysicsSandboxCarState::rpm
     // reaches (its tuning's engine input maximum).
     float engineRevsMaximum = 0.0f;
+    std::vector<PhysicsSandboxOtherCar> otherCars;
 };
 
 // The clock of the scene's moving blocks at a race time (negative in the
@@ -475,6 +485,8 @@ struct PhysicsSandboxContactCheck {
     // PhysicsSandboxStateView::blockClockMs then: a check meets the blocks
     // where the tick before left them.
     std::uint32_t blockClockMs = 0u;
+    // PhysicsSandboxStateView::carNumber at the check.
+    std::uint32_t carNumber = 0u;
     std::vector<PhysicsSandboxTransform> shapes;
 };
 
@@ -520,6 +532,9 @@ struct PhysicsSandboxStateView {
     float carScale = 1.0f;
     // The clock of the scene's moving blocks (BlockMotionTransform).
     std::uint32_t blockClockMs = 0u;
+    // The car in the race: 0 its own, else one more than its number in
+    // PhysicsSandboxSceneView::otherCars. CPU backends.
+    std::uint32_t carNumber = 0u;
 };
 
 struct PhysicsSandboxCudaModifierWindow {

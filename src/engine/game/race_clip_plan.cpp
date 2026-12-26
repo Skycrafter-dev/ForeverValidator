@@ -547,6 +547,11 @@ RaceClipTables RaceClipPlan::Tables() const {
     RaceClipTables tables;
     tables.sideEffects = sideEffects.data();
     tables.nextSetup = nextSetup.data();
+    if (!carChanges.empty()) {
+        tables.carChangesOfAction = carChangesOfAction.data();
+        tables.carChanges = carChanges.data();
+        tables.carPointHeightOfSetup = carPointHeightOfSetup.data();
+    }
     tables.clips = clips.data();
     tables.clipAtCell = clipAtCell.data();
     tables.boxes = boxes.data();
@@ -587,13 +592,15 @@ constexpr std::uint16_t RunParameterSet = 56u;
 
 bool ApplyParameterSet(const std::vector<TMUnlimiterParameterSet> &sets,
                        const TMUnlimiterParameterSet &set, int nesting,
-                       const RaceCarSetup &original, RaceCarSetup &car,
-                       RaceCarSideEffects &effects) {
+                       const std::vector<RaceCarModel> &cars,
+                       RaceCarSetup &car, RaceCarSideEffects &effects,
+                       std::vector<std::uint32_t> &carChanges) {
     if (nesting == MaximumNesting) return false;
     bool simulated = true;
     for (const TMUnlimiterParameterChange &change : set.changes) {
         if (change.parameter != RunParameterSet) {
-            simulated &= ApplyParameter(change, original, car, effects);
+            simulated &= ApplyParameter(change, cars, car, effects,
+                                        carChanges);
             continue;
         }
         const auto named = std::find_if(
@@ -601,36 +608,44 @@ bool ApplyParameterSet(const std::vector<TMUnlimiterParameterSet> &sets,
                 [&](const auto &other) { return other.name == change.text; });
         if (change.operation == ETMUnlimiterParameterOperation::None &&
             named != sets.end()) {
-            simulated &= ApplyParameterSet(sets, *named, nesting + 1, original,
-                                           car, effects);
+            simulated &= ApplyParameterSet(sets, *named, nesting + 1, cars,
+                                           car, effects, carChanges);
         }
     }
     return simulated;
 }
 
 // An action of a plan: what it does to a car.
-using RaceAction = 
-        std::function<void(RaceCarSetup &car, RaceCarSideEffects &effects)>;
+using RaceAction =
+        std::function<void(RaceCarSetup &car, RaceCarSideEffects &effects,
+                           std::vector<std::uint32_t> &carChanges)>;
 
 // Follows every action from every setup it can meet. False with too many.
 bool FollowActions(const std::vector<RaceAction> &actions,
-                   const VehicleSimulationDefinition &vehicle,
-                   RaceClipPlan &plan) {
-    RaceCarSetup original;
-    original.tuning = vehicle.tuning;
-    original.linearSpeedCap = vehicle.initialParameters.linearSpeedCap;
-    plan.setups.push_back(original);
+                   const std::vector<RaceCarModel> &cars, RaceClipPlan &plan) {
+    plan.setups.push_back(cars.front().original);
     plan.sideEffects.resize(actions.size());
     for (std::size_t setup = 0u; setup < plan.setups.size(); ++setup) {
         for (std::size_t action = 0u; action < actions.size(); ++action) {
+            RaceCarChanges changes;
+            changes.first = static_cast<std::uint32_t>(plan.carChanges.size());
             if (!actions[action]) {
                 plan.nextSetup.push_back(static_cast<std::uint32_t>(setup));
+                plan.carChangesOfAction.push_back(changes);
                 continue;
             }
             RaceCarSetup car = plan.setups[setup];
             RaceCarSideEffects effects;
-            actions[action](car, effects);
+            std::vector<std::uint32_t> carChanges;
+            actions[action](car, effects, carChanges);
+            // An action works on the body or not, whatever car it finds.
+            effects.updatesBody |= plan.sideEffects[action].updatesBody;
             plan.sideEffects[action] = effects;
+            for (const std::uint32_t model : carChanges) {
+                plan.carChanges.push_back(static_cast<std::uint8_t>(model));
+            }
+            changes.count = static_cast<std::uint32_t>(carChanges.size());
+            plan.carChangesOfAction.push_back(changes);
             const auto known = std::find_if(
                     plan.setups.begin(), plan.setups.end(),
                     [&](const RaceCarSetup &other) {
@@ -646,7 +661,17 @@ bool FollowActions(const std::vector<RaceAction> &actions,
             }
         }
     }
+    if (plan.carChanges.empty()) plan.carChangesOfAction.clear();
     return true;
+}
+
+RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
+                     const std::string &name) {
+    RaceCarModel model;
+    model.name = name;
+    model.original.tuning = vehicle.tuning;
+    model.original.linearSpeedCap = vehicle.initialParameters.linearSpeedCap;
+    return model;
 }
 
 // Half the height of a box around the car's collision shapes, each with its
@@ -664,20 +689,30 @@ float CarPointHeight(const VehicleCollisionModelDefinition &model) {
 
 RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                          const GmVec3 &cellSize,
-                         const VehicleSimulationDefinition &vehicle) {
+                         const VehicleSimulationDefinition &vehicle,
+                         const std::string &vehicleName,
+                         const std::vector<RaceCarChoice> &otherCars) {
     RaceClipPlan plan;
-    if (triggers.triggerGroups.size() > MaximumStartedBits) return {};
-    plan.carPointHeight = CarPointHeight(vehicle.collisionModel);
-    RaceCarSetup original;
-    original.tuning = vehicle.tuning;
-    original.linearSpeedCap = vehicle.initialParameters.linearSpeedCap;
+    if (triggers.triggerGroups.size() > MaximumStartedBits ||
+        otherCars.size() >= std::numeric_limits<std::uint8_t>::max()) {
+        return {};
+    }
+    std::vector<RaceCarModel> cars{ModelOf(vehicle, vehicleName)};
+    std::vector<float> heights{CarPointHeight(vehicle.collisionModel)};
+    for (const RaceCarChoice &other : otherCars) {
+        cars.push_back(ModelOf(other.vehicle, other.name));
+        heights.push_back(CarPointHeight(other.vehicle.collisionModel));
+    }
+    plan.carPointHeight = heights.front();
 
     // One action for each parameter set.
     std::vector<RaceAction> actions;
     for (const TMUnlimiterParameterSet &set : triggers.parameterSets) {
-        actions.push_back([&](RaceCarSetup &car, RaceCarSideEffects &effects) {
+        actions.push_back([&](RaceCarSetup &car, RaceCarSideEffects &effects,
+                              std::vector<std::uint32_t> &carChanges) {
             static_cast<void>(ApplyParameterSet(triggers.parameterSets, set, 0,
-                                                original, car, effects));
+                                                cars, car, effects,
+                                                carChanges));
         });
     }
     const auto action = [&](std::uint32_t set) {
@@ -714,7 +749,12 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                          box.firstGroup;
         if (box.groupCount != 0u) plan.boxes.push_back(box);
     }
-    if (plan.boxes.empty() || !FollowActions(actions, vehicle, plan)) return {};
+    if (plan.boxes.empty() || !FollowActions(actions, cars, plan)) return {};
+    if (!plan.carChanges.empty()) {
+        for (const RaceCarSetup &setup : plan.setups) {
+            plan.carPointHeightOfSetup.push_back(heights[setup.car]);
+        }
+    }
     return plan;
 }
 
@@ -726,13 +766,18 @@ bool TriggersAreSimulated(const TMUnlimiterClips &triggers) {
         }
     }
     const RaceCarSetup original = AnyRaceCar();
+    std::vector<RaceCarModel> cars{{{}, original}};
+    for (const std::string &name : CarsOfRaceClips(triggers)) {
+        cars.push_back({name, original});
+    }
     const auto simulated = [&](std::uint32_t number, bool everyFrame) {
         if (number >= triggers.parameterSets.size()) return true;
         RaceCarSetup car = original;
         RaceCarSideEffects effects;
+        std::vector<std::uint32_t> carChanges;
         return ApplyParameterSet(triggers.parameterSets,
-                                 triggers.parameterSets[number], 0, original,
-                                 car, effects) &&
+                                 triggers.parameterSets[number], 0, cars, car,
+                                 effects, carChanges) &&
                // A push in every frame depends on how many are drawn.
                (!everyFrame ||
                 (effects.addedSpeed.x == 0.0f &&
@@ -784,8 +829,12 @@ RaceClipPlan PlanForAnyCar(const TMUnlimiterClips &clips,
     VehicleSimulationDefinition vehicle;
     vehicle.tuning = any.tuning;
     vehicle.initialParameters.linearSpeedCap = any.linearSpeedCap;
+    std::vector<RaceCarChoice> otherCars;
+    for (const std::string &name : CarsOfRaceClips(clips)) {
+        otherCars.push_back({name, vehicle});
+    }
     return BuildRaceClipPlan(clips, version, EMapWorld::TMUnlimiter,
-                             {1.0f, 1.0f, 1.0f}, vehicle);
+                             {1.0f, 1.0f, 1.0f}, vehicle, {}, otherCars);
 }
 
 }  // namespace
@@ -815,6 +864,26 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
     return PlanForAnyCar(clips, version).hasMagnets;
 }
 
+bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
+                        ETMUnlimiterVersion version) {
+    return !PlanForAnyCar(clips, version).carChanges.empty();
+}
+
+std::vector<std::string> CarsOfRaceClips(const TMUnlimiterClips &clips) {
+    std::vector<std::string> names;
+    for (const TMUnlimiterParameterSet &set : clips.parameterSets) {
+        for (const TMUnlimiterParameterChange &change : set.changes) {
+            if (change.parameter == ChangeCarParameter &&
+                std::count(clips.cars.begin(), clips.cars.end(),
+                           change.text) != 0 &&
+                std::count(names.begin(), names.end(), change.text) == 0) {
+                names.push_back(change.text);
+            }
+        }
+    }
+    return names;
+}
+
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
     for (const TMUnlimiterClip &clip : clips.clips) {
         for (const TMUnlimiterClipEffect &effect : clip.effects) {
@@ -832,14 +901,16 @@ bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
                                ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
-                               const VehicleSimulationDefinition &vehicle) {
+                               const VehicleSimulationDefinition &vehicle,
+                               const std::string &vehicleName,
+                               const std::vector<RaceCarChoice> &otherCars) {
     RaceClipPlan plan;
     if (!clips.Any() || !(cellSize.x > 0.0f) || !(cellSize.y > 0.0f) ||
         !(cellSize.z > 0.0f)) {
         return plan;
     }
     if (!clips.triggerBlocks.empty()) {
-        return TriggerPlan(clips, cellSize, vehicle);
+        return TriggerPlan(clips, cellSize, vehicle, vehicleName, otherCars);
     }
     plan.cellSize = cellSize;
     plan.clips.resize(clips.triggers.size());
@@ -850,9 +921,9 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
         return {};
     }
 
-    RaceCarSetup original;
-    original.tuning = vehicle.tuning;
-    original.linearSpeedCap = vehicle.initialParameters.linearSpeedCap;
+    // Only triggers change into another car.
+    const std::vector<RaceCarModel> cars{ModelOf(vehicle, vehicleName)};
+    const RaceCarSetup &original = cars.front().original;
     std::vector<RaceAction> actions(plan.clips.size());
     for (const TMUnlimiterClip &clip : clips.clips) {
         if (clip.clip >= actions.size() || actions[clip.clip]) continue;
@@ -861,7 +932,8 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
         actions[clip.clip] = [&original, version, world,
                               changes = std::move(changes)](
                                      RaceCarSetup &car,
-                                     RaceCarSideEffects &effects) {
+                                     RaceCarSideEffects &effects,
+                                     std::vector<std::uint32_t> &) {
             for (const TMUnlimiterClipEffect &effect : changes) {
                 static_cast<void>(
                         Apply(effect, version, world, original, car,
@@ -869,7 +941,7 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
             }
         };
     }
-    if (!FollowActions(actions, vehicle, plan)) return {};
+    if (!FollowActions(actions, cars, plan)) return {};
     plan.strongMagnetsOf13 = IsTMUnlimiter13World(world);
     return plan;
 }
@@ -930,6 +1002,7 @@ std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips) {
             text(change.text);
         }
     }
+    for (const std::string &name : clips.cars) text(name);
     number(clips.triggerGroups.size());
     for (const TMUnlimiterTriggerGroup &group : clips.triggerGroups) {
         number(static_cast<std::uint64_t>(group.condition));

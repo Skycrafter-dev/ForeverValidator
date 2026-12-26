@@ -240,6 +240,7 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.started);
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
+        if (vehicle.missesControls) hash.Add(true);
     }
     return hash.Value();
 }
@@ -394,7 +395,9 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
                                       body.Dyna().CurrentState().position,
                                       vehicle.CarScale(),
-                                      world.BlockClockMs()});
+                                      world.BlockClockMs(),
+                                      static_cast<std::uint32_t>(
+                                              vehicle.CarNumber())});
         const std::size_t first = contactCheckShapes.size();
         GmIso4 identity;
         identity.SetIdentity();
@@ -1101,8 +1104,16 @@ float ReplaySimulationRuntime::CarScale() const {
     return state_->vehicle.CarScale();
 }
 
+std::uint32_t ReplaySimulationRuntime::CarNumber() const {
+    return static_cast<std::uint32_t>(state_->vehicle.CarNumber());
+}
+
 std::size_t ReplaySimulationRuntime::ContactCheckShapeCount() const {
-    return state_->vehicle.CollisionModel().ShapesInArchiveOrder().size();
+    // Of the car the checks were made with; another one may have come since.
+    return state_->contactCheckBodies.empty()
+                   ? 0u
+                   : state_->contactCheckShapes.size() /
+                             state_->contactCheckBodies.size();
 }
 
 std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::CurrentWheelShapes() const {

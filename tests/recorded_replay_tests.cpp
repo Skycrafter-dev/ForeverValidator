@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,9 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-moving-clock.Replay.Gbx",
          "moving blocks whose clock ran for an unknown time before the race",
          MapWorld::Game},
+        {"tmunlimiter-20-other-car.Replay.Gbx",
+         "a trigger that turns the Stadium car into the snow car",
+         MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
          "checkpoints that count without a collision", MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-other-environments.Replay.Gbx",
@@ -141,6 +145,7 @@ const NamedContent NamedContents[] = {
         // Its map brings the model of one of its blocks along.
         {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", {}},
+        {"tmunlimiter-20-other-car.Replay.Gbx", {}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 
@@ -233,7 +238,19 @@ bool SandboxFollows(const std::string &packs,
             {trajectory.SampleCount(), 100u,
              loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
-    for (std::size_t sample = 1u; sample < samples; ++sample) {
+    // Driven once, and once more from a state saved on the way.
+    const std::size_t savedSample = std::min<std::size_t>(samples - 1u, 10u);
+    std::optional<PhysicsSandboxState> saved;
+    for (std::size_t step = 1u; step + savedSample + 1u < 2u * samples;
+         ++step) {
+        const bool again = step >= samples;
+        const std::size_t sample =
+                again ? step - samples + savedSample + 1u : step;
+        if (step == samples) {
+            const auto restored = sandbox.RestoreState(*saved);
+            if (!restored) return Fail(replay, restored.Error().diagnostic);
+            tick = restored.Value().tick;
+        }
         const std::uint64_t sampleTick =
                 sample * trajectory.FixedStepMs() / options.tickDurationMs -
                 1u;
@@ -249,7 +266,13 @@ bool SandboxFollows(const std::string &packs,
                                         std::to_string(
                                                 sample *
                                                 trajectory.FixedStepMs()) +
-                                        " ms");
+                                        (again ? " ms the second time"
+                                               : " ms"));
+        }
+        if (step == savedSample) {
+            auto state = sandbox.CaptureState();
+            if (!state) return Fail(replay, state.Error().diagnostic);
+            saved = std::move(state).Value();
         }
     }
     return true;
