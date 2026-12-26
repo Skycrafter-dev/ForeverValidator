@@ -202,7 +202,9 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
+    // <replays folder> [reference|optimized-cpu]
     if (argc < 2) return 1;
+    const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
     for (const NamedContent &content : NamedContents) {
         const AssetBytes bytes =
@@ -227,11 +229,15 @@ int main(int argc, char **argv) {
             passed = Fail(replay, "file missing");
             continue;
         }
-        for (const SimulationBackend backend :
-             {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
-            passed = Validates(packs, replay, bytes, backend) && passed;
+        if (only != "optimized-cpu") {
+            passed = Validates(packs, replay, bytes,
+                               SimulationBackend::Reference) && passed;
         }
-        passed = SandboxFollows(packs, replay, bytes) && passed;
+        if (only != "reference") {
+            passed = Validates(packs, replay, bytes,
+                               SimulationBackend::OptimizedCpu) && passed;
+            passed = SandboxFollows(packs, replay, bytes) && passed;
+        }
     }
     if (passed) std::cout << "recorded replays repeat exactly\n";
     return passed ? 0 : 1;
