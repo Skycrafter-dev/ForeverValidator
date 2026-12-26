@@ -253,6 +253,8 @@ void AppendValidationResultJson(
         json.Append(",\"map_world\":\"tmunlimiter\"");
     } else if (report.mapWorld == MapWorld::TMUnlimiter1302) {
         json.Append(",\"map_world\":\"tmunlimiter-1.3.0.2\"");
+    } else if (report.mapWorld == MapWorld::TMUnlimiter13) {
+        json.Append(",\"map_world\":\"tmunlimiter-1.3\"");
     }
     if (!report.notSimulated.empty()) {
         json.Append(",\"tmunlimiter_not_simulated\":[");

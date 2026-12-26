@@ -392,6 +392,7 @@ MapWorld ToPublicMapWorld(EMapWorld world) noexcept {
     switch (world) {
     case EMapWorld::TMUnlimiter: return MapWorld::TMUnlimiter;
     case EMapWorld::TMUnlimiter1302: return MapWorld::TMUnlimiter1302;
+    case EMapWorld::TMUnlimiter13: return MapWorld::TMUnlimiter13;
     case EMapWorld::Game: break;
     }
     return MapWorld::Game;
@@ -401,6 +402,7 @@ EMapWorld FromPublicMapWorld(MapWorld world) noexcept {
     switch (world) {
     case MapWorld::TMUnlimiter: return EMapWorld::TMUnlimiter;
     case MapWorld::TMUnlimiter1302: return EMapWorld::TMUnlimiter1302;
+    case MapWorld::TMUnlimiter13: return EMapWorld::TMUnlimiter13;
     case MapWorld::Game: break;
     }
     return EMapWorld::Game;
@@ -1560,25 +1562,25 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             std::move(validation).Value());
 }
 
-// The world a map can only be built as, when TMUnlimiter stored something in
-// it. Up to 1.3 the mod had its own rules for every block; 2.0 kept the game's.
-std::optional<EMapWorld> StoredWorld(const ReplayFile &replay) noexcept {
+// Whether TMUnlimiter stored something in the map that only the mod builds.
+bool HoldsTMUnlimiterContents(const ReplayFile &replay) noexcept {
     const TMUnlimiterMapSettings &stored = replay.MapInput().TMUnlimiter();
-    if (stored.version == ETMUnlimiterVersion::V20) return EMapWorld::Game;
-    if (stored.version == ETMUnlimiterVersion::None ||
-        stored.contents == 0u) {
-        return std::nullopt;
-    }
-    return EMapWorld::TMUnlimiter;
+    return stored.version != ETMUnlimiterVersion::None &&
+           stored.contents != 0u;
 }
 
-// The world to build a scenario's map as when no recording tells: TMUnlimiter's
-// for a map saved while one of its older versions was running, or that holds
-// blocks of other environments or made by players.
+// The world to build a scenario's map as when no recording tells: the mod's for
+// a map saved while one of its versions up to 1.3 was running, or that holds
+// blocks of other environments or made by players. Those versions had their own
+// rules for every block; 2.0 kept the game's.
 EMapWorld ExpectedWorld(const ReplayFile &replay,
                         const PreparedAssets &prepared) noexcept {
     const ETMUnlimiterVersion version =
             replay.MapInput().TMUnlimiter().version;
+    if (version == ETMUnlimiterVersion::V13 &&
+        HoldsTMUnlimiterContents(replay)) {
+        return EMapWorld::TMUnlimiter13;
+    }
     if (replay.MapInput().Clips().storedInTriggers) {
         return EMapWorld::TMUnlimiter;
     }
@@ -1591,32 +1593,48 @@ EMapWorld ExpectedWorld(const ReplayFile &replay,
                                                : EMapWorld::TMUnlimiter;
 }
 
-// The world, other than the expected one, that a file can have been recorded
-// in. worldsDiffer tells whether the map is another one with TMUnlimiter.
-std::optional<EMapWorld> OtherWorld(const ReplayFile &replay,
-                                    const PreparedAssets &prepared,
-                                    bool worldsDiffer) {
-    if (!StoredWorld(replay).has_value()) {
-        if (!worldsDiffer) return std::nullopt;
-        return ExpectedWorld(replay, prepared) == EMapWorld::Game
-                ? EMapWorld::TMUnlimiter
-                : EMapWorld::Game;
-    }
-    // The mod saves its version with the map, but not which 1.3 it is.
-    if (replay.MapInput().TMUnlimiter().version != ETMUnlimiterVersion::V13) {
-        return std::nullopt;
-    }
+// Whether version 1.3.0.2 makes another world of the map than 1.3.0.1.
+bool TMUnlimiter1302Differs(const ReplayFile &replay) {
     if (TMUnlimiter1302RunsClipsDifferently(replay.MapInput().Clips())) {
-        return EMapWorld::TMUnlimiter1302;
+        return true;
     }
-    for (const CGameCtnReplayMapInputBlock &block :
-         replay.MapInput().Blocks()) {
-        if (block.Change() &&
-            TMUnlimiter1302TurnsDifferently(*block.Change())) {
-            return EMapWorld::TMUnlimiter1302;
+    const std::vector<CGameCtnReplayMapInputBlock> &blocks =
+            replay.MapInput().Blocks();
+    return std::any_of(
+            blocks.begin(), blocks.end(),
+            [](const CGameCtnReplayMapInputBlock &block) {
+                return block.Change() &&
+                       TMUnlimiter1302TurnsDifferently(*block.Change());
+            });
+}
+
+// The worlds, other than the expected one, that a file can have been recorded
+// in, the likelier first. A map says at most which version saved it, not which
+// one was running when it was driven.
+std::vector<EMapWorld> OtherWorlds(const ReplayFile &replay,
+                                   const PreparedAssets &prepared,
+                                   const MapWorldDifference &difference) {
+    const ETMUnlimiterVersion version =
+            replay.MapInput().TMUnlimiter().version;
+    // 2.0 stores everything it does, and builds the rest like the game.
+    if (version == ETMUnlimiterVersion::V20) return {};
+    if (HoldsTMUnlimiterContents(replay)) {
+        if (version != ETMUnlimiterVersion::V13) {
+            return {EMapWorld::TMUnlimiter13};
         }
+        if (TMUnlimiter1302Differs(replay)) {
+            return {EMapWorld::TMUnlimiter1302};
+        }
+        return {};
     }
-    return std::nullopt;
+    std::vector<EMapWorld> worlds;
+    if (difference.any) {
+        worlds.push_back(ExpectedWorld(replay, prepared) == EMapWorld::Game
+                                 ? EMapWorld::TMUnlimiter
+                                 : EMapWorld::Game);
+    }
+    worlds.push_back(EMapWorld::TMUnlimiter13);
+    return worlds;
 }
 
 // Most files do not say whether TMUnlimiter was running while they were
@@ -1635,33 +1653,30 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
     CGameCtnReplayMapInput map = replayFile.MapInput();
     map.SetWorld(*world);
     MapWorldDifference difference;
-    Result<ReplayFileValidationResult> expected = ValidateInWorld(
+    Result<ReplayFileValidationResult> best = ValidateInWorld(
             replayFile, map, route, prepared, identity, options,
             configuration, &difference);
-    if (!expected) return expected;
-    if (!difference.any && !StoredWorld(replayFile).has_value()) {
+    if (!best) return best;
+    if (!difference.any && !HoldsTMUnlimiterContents(replayFile)) {
+        // The older versions of the mod build this map as the game does.
         *world = EMapWorld::Game;
-        return expected;
     }
-    const std::optional<EMapWorld> other =
-            OtherWorld(replayFile, prepared, difference.any);
     // Only TMUnlimiter can have made a map that the game removes blocks from,
     // so it is the mod's as soon as the recording fits that too.
-    const bool otherIsLikelier = difference.gameRemovesBlocks &&
-                                 other == EMapWorld::TMUnlimiter;
-    if (!other.has_value() ||
-        (!otherIsLikelier &&
-         ReproducesRecording(expected.Value().validation))) {
-        return expected;
-    }
-    if (options.backend == SimulationBackend::Twin) {
+    const bool gameIsUnlikely =
+            difference.gameRemovesBlocks && *world == EMapWorld::Game;
+    const bool approximate = options.backend == SimulationBackend::Twin;
+    const auto fits = [approximate](const ReplayValidationResult &result) {
+        return approximate ? result.status == ReplayValidationStatus::Valid
+                           : ReproducesRecording(result);
+    };
+    if (!gameIsUnlikely && fits(best.Value().validation)) return best;
+
+    std::vector<EMapWorld> others =
+            OtherWorlds(replayFile, prepared, difference);
+    if (approximate && !others.empty()) {
         // The twin only follows a recording approximately: the exact engine
-        // tells the two worlds apart.
-        if (!otherIsLikelier &&
-            expected.Value().validation.status ==
-                    ReplayValidationStatus::Valid) {
-            return expected;
-        }
+        // tells the worlds apart.
         ValidationOptions exactOptions = options;
         exactOptions.backend = SimulationBackend::OptimizedCpu;
         EMapWorld recorded = *world;
@@ -1670,24 +1685,28 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
                                      exactOptions, configuration,
                                      &recorded) ||
             recorded == *world) {
-            return expected;
+            return best;
+        }
+        others = {recorded};
+    }
+    for (const EMapWorld other : others) {
+        map.SetWorld(other);
+        tmnf::simulation::ResetGameRandomSequence();
+        Result<ReplayFileValidationResult> next = ValidateInWorld(
+                replayFile, map, route, prepared, identity, options,
+                configuration, nullptr);
+        if (!next) continue;
+        const ReplayValidationResult &result = next.Value().validation;
+        if (approximate || ReproducesRecording(result)) {
+            *world = other;
+            return next;
+        }
+        if (result.reproducedSamples > best.Value().validation.reproducedSamples) {
+            *world = other;
+            best = std::move(next);
         }
     }
-    map.SetWorld(*other);
-    tmnf::simulation::ResetGameRandomSequence();
-    Result<ReplayFileValidationResult> second = ValidateInWorld(
-            replayFile, map, route, prepared, identity, options,
-            configuration, nullptr);
-    if (!second ||
-        (options.backend != SimulationBackend::Twin &&
-         !(otherIsLikelier &&
-           ReproducesRecording(second.Value().validation)) &&
-         second.Value().validation.reproducedSamples <=
-                 expected.Value().validation.reproducedSamples)) {
-        return expected;
-    }
-    *world = *other;
-    return second;
+    return best;
 }
 
 // Whether TMUnlimiter 0.6 or 0.7 can have stored more of the replay's map in the
@@ -3665,26 +3684,27 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         const std::uint64_t replayFingerprint = Fingerprint(replayBytes);
         const std::optional<RecordedMap> known =
                 KnownMaps().Find(replayFingerprint);
-        const std::optional<EMapWorld> other =
-                OtherWorld(replay, prepared.Value(), difference.any);
         const bool asksForMap =
                 recordingDecidesMap &&
                 preloadResult == ReplayChallengePreloadResult::Success &&
-                (other.has_value() ||
-                 (known.has_value() && known->playerFile.has_value()));
+                (known.has_value()
+                         ? known->playerFile.has_value() ||
+                                   known->world != mapInput.World()
+                         : difference.any &&
+                                   !OtherWorlds(replay, prepared.Value(),
+                                                difference).empty());
         bool usesPlayerMapFile = false;
         std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
-            !impl_->options.mapWorld.has_value() &&
-            (asksForMap || other.has_value())) {
+            !impl_->options.mapWorld.has_value()) {
             RecordedMap recorded{mapInput.World(), std::nullopt};
             if (asksForMap) {
                 recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
                         route, prepared.Value(), identity);
-            } else if (difference.gameRemovesBlocks &&
-                       *other == EMapWorld::TMUnlimiter) {
-                recorded.world = *other;
+            } else if (!recordingDecidesMap && difference.gameRemovesBlocks &&
+                       mapInput.World() == EMapWorld::Game) {
+                recorded.world = EMapWorld::TMUnlimiter;
             }
             usesPlayerMapFile = recorded.playerFile.has_value();
             if (usesPlayerMapFile) {
@@ -3752,23 +3772,29 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     {std::numeric_limits<std::uint32_t>::max(),
                      impl_->options.tickDurationMs, prestartDurationMs, {},
                      SandboxInputTimeBaseMs});
-            const bool couldNeedPlayerFile =
-                    recordingDecidesMap && !asksForMap &&
-                    CouldNeedPlayerFile(impl_->validationState, replay);
+            // An ordinary recording shows by its own drive that the map is
+            // right; only one that does not needs the search for another.
+            const bool checksMap = recordingDecidesMap && !asksForMap &&
+                                   !known.has_value();
             RecordedDrive drive = FindRecordedDrive(
                     replay, route.validationMode, *session, definition.Value(),
                     {std::numeric_limits<std::uint32_t>::max(),
                      impl_->options.tickDurationMs, prestartDurationMs, {},
                      SandboxInputTimeBaseMs},
-                    couldNeedPlayerFile);
-            if (couldNeedPlayerFile && !drive.repeats &&
-                MapOfRecording(impl_->validationState, replay,
-                               replayFingerprint, route, prepared.Value(),
-                               identity)
-                        .playerFile.has_value()) {
-                // Now the answer is known: the next load starts with it.
-                return LoadScenarioFile(replayBytes, identity,
-                                        acceptStandaloneChallenge);
+                    checksMap);
+            if (checksMap && drive.repeats) {
+                KnownMaps().Add(replayFingerprint,
+                                {mapInput.World(), std::nullopt});
+            } else if (checksMap) {
+                const RecordedMap recorded = MapOfRecording(
+                        impl_->validationState, replay, replayFingerprint,
+                        route, prepared.Value(), identity);
+                if (recorded.playerFile.has_value() ||
+                    recorded.world != mapInput.World()) {
+                    // Now the answer is known: the next load starts with it.
+                    return LoadScenarioFile(replayBytes, identity,
+                                            acceptStandaloneChallenge);
+                }
             }
             SetRecordedDrive(std::move(drive), definition.Value());
         }
@@ -3823,7 +3849,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         : 0u;
         // A map both build alike is the game's.
         const MapWorld mapWorld =
-                difference.any || StoredWorld(replay).has_value()
+                difference.any || HoldsTMUnlimiterContents(replay) ||
+                                CreatesLastBlockFirst(mapInput.World())
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;

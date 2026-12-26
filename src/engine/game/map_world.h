@@ -13,10 +13,19 @@ enum class EMapWorld : std::uint8_t {
     // twice: some turned blocks stand differently in the last digits. And a
     // clip that turns the gravity in the air around leaves the ground's alone.
     TMUnlimiter1302,
+    // Version 1.3 (as 1.3.0.2 does too) creates the blocks of a map from the
+    // last to the first. The order decides which one a wheel stands on where
+    // two blocks have a surface in the same place, such as a boost on a road.
+    TMUnlimiter13,
 };
 
 constexpr bool IsTMUnlimiterWorld(EMapWorld world) {
     return world != EMapWorld::Game;
+}
+
+constexpr bool CreatesLastBlockFirst(EMapWorld world) {
+    return world == EMapWorld::TMUnlimiter13 ||
+           world == EMapWorld::TMUnlimiter1302;
 }
 
 #endif
