@@ -1,5 +1,6 @@
 #include "simulation/replay/replay_scene_definition_factory.h"
 #include <cstdio>
+#include <numeric>
 #include <optional>
 #include <string>
 
@@ -465,7 +466,14 @@ bool ReplaySceneDefinitionFactory::LoadZoneClips() {
 }
 
 bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
-    for (const CGameCtnReplayMapInputBlock &placement : mapInput_.Blocks()) {
+    // The game takes a block whose file is missing out of its list by moving
+    // the last block to its place, and the order of the list decides how the
+    // blocks join.
+    std::vector<u32> order(mapInput_.BlockCount());
+    std::iota(order.begin(), order.end(), 0u);
+    for (std::size_t index = 0u; index < order.size();) {
+        const CGameCtnReplayMapInputBlock &placement =
+                *mapInput_.BlockAt(order[index]);
         bool ambiguous = false;
         const BlockInfoCatalogEntry *catalogEntry =
                 catalog_->FindForBlock(placement, &ambiguous);
@@ -482,6 +490,8 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
             if (!scene_.SkipAuthoredBlock(placement.Id())) {
                 return Fail("block-storage", &placement);
             }
+            order[index] = order.back();
+            order.pop_back();
             continue;
         }
         if (!catalogEntry->asset.IsValid()) {
@@ -522,6 +532,7 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
         if (!scene_.Add(std::move(*definition))) {
             return Fail("block-storage", &placement, catalogEntry);
         }
+        ++index;
     }
     return true;
 }

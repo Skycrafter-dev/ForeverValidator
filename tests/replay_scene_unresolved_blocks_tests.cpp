@@ -174,6 +174,38 @@ CGameCtnReplayMapInputBlock Placement(
             BlockPlacementState());
 }
 
+// The game takes a missing block out of its list by moving the last block to
+// its place.
+bool TestLastBlockTakesThePlaceOfAMissingOne() {
+    const char *const names[] = {"Known", "Missing", "Known", "Missing",
+                                 "Known", "Known",   "Missing"};
+    std::vector<CGameCtnReplayMapInputBlock> blocks;
+    for (u32 index = 0u; index < 7u; ++index) {
+        blocks.push_back(
+                Placement(index, names[index], "Test", {index, 0u, 0u}));
+    }
+    CGameCtnReplayMapInput mapInput;
+    TestCatalogRepository assets;
+    ReplaySceneDefinition scene;
+    if (!CGameCtnReplayMapInput::Create(
+                {7u, 1u, 7u},
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                std::move(blocks),
+                &mapInput) ||
+        !BuildReplaySceneDefinition(mapInput, assets, scene)) {
+        return Check(false, "could not build a map with missing blocks");
+    }
+    std::vector<u32> order;
+    for (const ReplaySceneBlockDefinition &block : scene.Blocks()) {
+        if (block.PlacementId()) order.push_back(block.PlacementId()->Ordinal());
+    }
+    return Check(order == std::vector<u32>{0u, 5u, 2u, 4u},
+                 "blocks are not in the game's order");
+}
+
 bool TestUnresolvedAuthoredBlocksAreSkipped() {
     std::vector<CGameCtnReplayMapInputBlock> blocks;
     blocks.push_back(Placement(0u, "Known", "Test", {0u, 0u, 0u}));
@@ -444,9 +476,10 @@ bool TestGroundRemovalTakesTheBottomBlock() {
 
 int main() {
     const bool skipped = TestUnresolvedAuthoredBlocksAreSkipped();
+    const bool order = TestLastBlockTakesThePlaceOfAMissingOne();
     const bool ground = TestSkippedBlockKeepsGroundRemoval();
     const bool air = TestGroundOnlyBlockInTheAir();
     const bool edge = TestBlockAcrossTheMapEdge();
     const bool bottom = TestGroundRemovalTakesTheBottomBlock();
-    return skipped && ground && air && edge && bottom ? 0 : 1;
+    return skipped && order && ground && air && edge && bottom ? 0 : 1;
 }

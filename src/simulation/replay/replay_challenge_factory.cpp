@@ -544,37 +544,39 @@ bool BuildReplayChallenge(
                 scene.Collection()->squareHeight);
     }
 
+    // Field units name their block by its place in the file's list.
+    std::vector<CGameCtnBlock *> authoredByOrdinal(mapInput.BlockCount(),
+                                                   nullptr);
     std::vector<CGameCtnBlock *> authored;
     authored.reserve(mapInput.BlockCount());
     std::vector<ReplaySceneLogicalStartPlacement> logicalStarts;
-    u32 missingBlocks = 0u;
-    for (const auto &placement : mapInput.Blocks()) {
-        const ReplaySceneBlockDefinition *definition =
-                scene.FindAuthoredBlock(placement.Id());
-        if (definition == nullptr) {
-            if (!scene.IsAuthoredBlockSkipped(placement.Id())) {
-                return false;
-            }
-            missingBlocks++;
-            // Field units name their block by its place in the map's list.
-            authored.push_back(nullptr);
+    for (const ReplaySceneBlockDefinition &definition : scene.Blocks()) {
+        if (!definition.PlacementId().has_value()) {
             continue;
         }
+        const u32 ordinal = definition.PlacementId()->Ordinal();
+        const CGameCtnReplayMapInputBlock *placement =
+                mapInput.BlockAt(ordinal);
+        if (placement == nullptr) {
+            return false;
+        }
         CGameCtnBlock *block = CreateConstructedBlock(
-                *challenge, placement, *definition);
+                *challenge, *placement, definition);
         if (block == nullptr) {
             return false;
         }
+        authoredByOrdinal[ordinal] = block;
         authored.push_back(block);
         const CGameCtnBlockInfo *blockInfo = block->BlockInfoRef();
         if (blockInfo != nullptr && ::IsStartLine(blockInfo->RaceRole())) {
             const GmIso4 spawnLocation = block->SpawnLocation(0u, 0u);
             if (IsFiniteLogicalStart(spawnLocation)) {
-                logicalStarts.push_back(
-                        {placement.Id().Ordinal(), spawnLocation});
+                logicalStarts.push_back({ordinal, spawnLocation});
             }
         }
     }
+    const u32 missingBlocks =
+            mapInput.BlockCount() - static_cast<u32>(authored.size());
 
     std::vector<CGameCtnBlock *> automaticBase;
     const ReplaySceneBlockDefinition *base = scene.AutomaticBaseBlock();
@@ -599,7 +601,7 @@ bool BuildReplayChallenge(
     }
 
     ApplyFieldUnitRemoval(
-            *challenge, fieldUnits, authored, automaticBase);
+            *challenge, fieldUnits, authoredByOrdinal, automaticBase);
     std::vector<CGameCtnBlock *> removedInitialBlocks;
     std::vector<CGameCtnBlock *> immediateInitialMobils;
     for (CGameCtnBlock *block : authored) {
@@ -641,8 +643,7 @@ bool BuildReplayChallenge(
         return false;
     }
     construction.SetCounts(
-            static_cast<u32>(authored.size()) - missingBlocks -
-                    rejectedAuthored,
+            static_cast<u32>(authored.size()) - rejectedAuthored,
             static_cast<u32>(automaticBase.size()) - rejectedAutomaticBase,
             0u,
             missingBlocks);
