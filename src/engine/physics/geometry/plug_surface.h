@@ -66,6 +66,9 @@ struct CPlugSurface : CPlug {
     CPlugSurfaceGeom *GeometryNode(void) const;
     const GmSurf *Geometry(void) const;
     std::unique_ptr<CPlugSurface> CloneMeshSurface(void) const;
+    // The same surface, scaled along the axes that `location` leads to.
+    // Nothing for a shape that is neither a mesh, a sphere nor an ellipsoid.
+    std::unique_ptr<CPlugSurface> CloneScaled(const GmVec3 &factor) const;
     int SetMaterialCount(u32 materialCount);
     void ClearMaterials(void);
     void AttachSingleMaterial(CPlugMaterial &material);

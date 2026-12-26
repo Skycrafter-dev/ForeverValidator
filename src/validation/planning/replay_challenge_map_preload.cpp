@@ -1,6 +1,8 @@
 #include "validation/planning/replay_challenge_map_preload.h"
 #include <new>
 
+#include "engine/resources/block_info_catalog.h"
+#include "engine/scene/tmunlimiter_decoration.h"
 #include "simulation/replay/replay_scene_definition_factory.h"
 #include "simulation/replay/replay_challenge_factory.h"
 #include "format/assets/replay_asset_repository.h"
@@ -25,6 +27,10 @@ CGameCtnReplayChallengeMapPreload::PreloadMapInput(
 const std::optional<ReplayWaterDefinition> &
 CGameCtnReplayChallengeMapPreload::WaterDefinition(void) const {
     return waterDefinition;
+}
+
+bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
+    return worldsDiffer;
 }
 
 ReplayChallengePreloadResult
@@ -60,6 +66,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
     if (challengeBuilt && load.construction.Challenge() != nullptr &&
         simulationSession != nullptr) {
         CGameCtnChallenge *challenge = load.construction.Challenge();
+        worldsDiffer = challenge->WorldsDiffer();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(
@@ -91,6 +98,9 @@ ReplayChallengePreloadResult CGameCtnReplayChallengeMapPreload::Preload(
         ReplayAssetRepository &mapAssetRepository,
         ReplayAssetRepository &decorationAssetRepository,
         ReplaySimulationSession &session) {
+    if (input.TMUnlimiter().blocksMissing) {
+        return ReplayChallengePreloadResult::BlocksMissing;
+    }
     try {
         mapInput = input;
     } catch (const std::bad_alloc &) {
@@ -99,6 +109,8 @@ ReplayChallengePreloadResult CGameCtnReplayChallengeMapPreload::Preload(
     mapAssets = &mapAssetRepository;
     decorationAssets = &decorationAssetRepository;
     simulationSession = &session;
+    const BlockInfoCatalog *catalog = mapAssets->Catalog();
+    if (catalog != nullptr) mapInput.PlaceClassicTerrain(*catalog);
     ReplayChallengePreloadResult result = PreloadSceneDefinition();
     if (result != ReplayChallengePreloadResult::Success) {
         return result;
@@ -123,6 +135,12 @@ CGameCtnReplayChallengeMapPreload::PreloadStaticSolidSources(
                 *placements,
                 &sceneModels)) {
         return ReplayChallengePreloadResult::StaticSceneFailed;
+    }
+    if (mapInput.BuiltByTMUnlimiter() &&
+        !ApplyTMUnlimiterDecoration(mapInput.TMUnlimiter(),
+                                    mapInput.DecorationCollection().Name(),
+                                    &sceneModels)) {
+        return ReplayChallengePreloadResult::AllocationFailed;
     }
     const auto &collection = sceneDefinition.Collection();
     const auto &decoration = sceneDefinition.DecorationSize();

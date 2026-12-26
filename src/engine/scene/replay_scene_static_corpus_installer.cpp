@@ -1,9 +1,12 @@
 #include "engine/scene/replay_static_scene_corpuses.h"
+#include <algorithm>
 #include <utility>
 
 #include "engine/scene/replay_scene_composite_asset.h"
 #include "engine/scene/replay_scene_placements.h"
 #include "engine/game/game_ctn_block.h"
+#include "engine/game/game_ctn_block_info.h"
+#include "engine/scene/tmunlimiter_placement.h"
 namespace {
 
 std::string IdName(const CMwId &id) {
@@ -40,7 +43,45 @@ StaticScenePurpose BlockPurpose(
             : defaultPurpose;
 }
 
+TMUnlimiterBlockShape BlockShape(const CGameCtnBlock &block) {
+    TMUnlimiterBlockShape shape;
+    if (const CGameCtnBlockInfo *info = block.BlockInfoRef()) {
+        GmNat3 size = info->SizeForMobilFamily(block.UsesGroundMobilSize());
+        // Version 2.0 takes the larger of the block's two sizes.
+        if (block.Change() &&
+            block.Change()->version == ETMUnlimiterVersion::V20) {
+            const GmNat3 &other =
+                    info->SizeForMobilFamily(!block.UsesGroundMobilSize());
+            size.x = std::max(size.x, other.x);
+            size.y = std::max(size.y, other.y);
+        }
+        shape.width =
+                static_cast<float>(size.x) * block.CollectionSquareSize();
+        shape.height =
+                static_cast<float>(size.y) * block.CollectionSquareHeight();
+    }
+    const std::string collection = IdName(block.Identifier().collection);
+    shape.invertsChildren = collection == "Alpine" || collection == "Speed" ||
+                            collection == "Rally";
+    const std::string name = IdName(block.Identifier().id);
+    shape.turboCurve = name == "StadiumCircuitTurboRight" ||
+                       name == "StadiumCircuitTurboLeft";
+    return shape;
+}
+
+// The solid of one of the block's parts, as TMUnlimiter changes it.
+StaticSolidPrototype PlacedSolid(const ReplaySceneBlockPlacement &placement,
+                                 TMUnlimiterBlockPart part,
+                                 StaticSolidPrototype prototype) {
+    const CGameCtnBlock &block = placement.Block();
+    return block.Change()
+            ? ChangedTMUnlimiterSolid(*block.Change(), BlockShape(block), part,
+                                      prototype)
+            : prototype;
+}
+
 bool AddCompositeModel(
+        const ReplaySceneBlockPlacement &placement,
         ReplaySceneCompositeAsset &composite,
         const GmIso4 &worldIso,
         StaticScenePurpose purpose,
@@ -49,7 +90,12 @@ bool AddCompositeModel(
     if (composite.Empty()) {
         return true;
     }
-    StaticSolidPrototype prototype = composite.TakePrototype();
+    StaticSolidPrototype prototype =
+            PlacedSolid(placement,
+                        purpose == StaticScenePurpose::Helper
+                                ? TMUnlimiterBlockPart::Helper
+                                : TMUnlimiterBlockPart::Model,
+                        composite.TakePrototype());
     if (!prototype.IsValid()) {
         return false;
     }
@@ -73,8 +119,9 @@ bool AddHelperModel(
     if (!composite.IsComplete()) {
         complete = false;
     }
-    return AddCompositeModel(composite,
-                             placement.WorldIso(),
+    return AddCompositeModel(placement,
+                             composite,
+                             placement.HelperWorldIso(),
                              StaticScenePurpose::Helper,
                              BlockProvenance(placement),
                              models);
@@ -89,7 +136,8 @@ bool AddClipModel(
     if (!composite.IsComplete()) {
         complete = false;
     }
-    return AddCompositeModel(composite,
+    return AddCompositeModel(placement,
+                             composite,
                              placement.WorldIso(),
                              StaticScenePurpose::Clip,
                              BlockProvenance(placement),
@@ -106,7 +154,9 @@ bool AddCheckpointTriggerModel(
         return true;
     }
 
-    const StaticSolidPrototype prototype = triggerAsset->Prototype();
+    const StaticSolidPrototype prototype =
+            PlacedSolid(placement, TMUnlimiterBlockPart::Trigger,
+                        triggerAsset->Prototype());
     const std::optional<GmIso4> worldIso =
             placement.CheckpointTriggerWorldIso();
     if (!prototype.IsValid() || !worldIso.has_value()) {
@@ -131,7 +181,9 @@ bool AddSubMobilModels(
     u32 componentIndex = 0u;
     for (const ReplaySceneAssetPlacement &asset :
          placement.SubMobilAssetPlacements()) {
-        const StaticSolidPrototype prototype = asset.Prototype();
+        const StaticSolidPrototype prototype =
+                PlacedSolid(placement, TMUnlimiterBlockPart::Model,
+                            asset.Prototype());
         if (!prototype.IsValid()) {
             complete = false;
             continue;
@@ -169,7 +221,9 @@ bool AddBlockPlacement(
                 dedicatedCollisionAsset.has_value();
         const ReplaySceneAssetPlacement &selectedAsset =
                 isDedicatedCollision ? *dedicatedCollisionAsset : *mainAsset;
-        const StaticSolidPrototype prototype = selectedAsset.Prototype();
+        const StaticSolidPrototype prototype =
+                PlacedSolid(placement, TMUnlimiterBlockPart::Model,
+                            selectedAsset.Prototype());
         if (!prototype.IsValid()) {
             complete = false;
         } else {

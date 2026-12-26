@@ -1,0 +1,701 @@
+#include "format/replay/tmunlimiter_map_reader.h"
+
+#include <cstring>
+#include <optional>
+
+namespace {
+
+constexpr std::uint32_t MaximumBlocks = 0x00020000u;
+constexpr std::uint32_t MaximumEntries = 0x00010000u;
+constexpr std::uint32_t BlockHasSkin = 0x8000u;
+constexpr std::uint32_t Facade = 0xfacade01u;
+
+// What each of 2.0's parameters is stored as, by its number: f a real, c a
+// curve, l a list of reals, n a natural, b a flag, s a text, . nothing.
+constexpr char ParameterKinds[] =
+        "fffffffffcffcfffcfffcffffffff...........................ssfssssf"
+        "ffffffffcncfffffffffcffffffffffffffffffffffffffnfffffbfcffffcfff"
+        "ffcfcfffccfffnnnnfcfccfnffffffffffnfcffcfcffffffffcfflffffffflff"
+        "lfcllfffflfffffffffncbffccfnffffffffffnffffnffcfnnfnffcfffccffcf"
+        "fff............................................................."
+        "................................................................"
+        "................................................................"
+        ".....f..fnss.......";
+constexpr std::uint32_t ParameterCount = sizeof(ParameterKinds) - 1u;
+constexpr std::uint8_t OperationMultiply = 2u;
+
+// The parameters of 1.3 that name something instead of holding a number.
+bool NamesSomething13(std::uint32_t parameter) {
+    switch (parameter) {
+    case 56u:
+    case 57u:
+    case 59u:
+    case 60u:
+    case 61u:
+    case 62u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+class Cursor {
+public:
+    Cursor(const std::uint8_t *data, std::size_t offset, std::size_t end)
+        : data_(data), offset_(offset), end_(end) {}
+
+    // Reads give 0 after the first failure; Good() tells.
+    bool Good() const { return good_; }
+    void Fail() { good_ = false; }
+    std::size_t Offset() const { return offset_; }
+    bool AtEnd() const { return offset_ == end_; }
+    void SetOffset(std::size_t offset) {
+        if (offset < offset_ || offset > end_) {
+            Fail();
+        } else {
+            offset_ = offset;
+        }
+    }
+
+    std::uint8_t U8() { return static_cast<std::uint8_t>(Little(1u)); }
+    std::uint16_t U16() { return static_cast<std::uint16_t>(Little(2u)); }
+    std::uint32_t U32() { return Little(4u); }
+    float Real() {
+        const std::uint32_t bits = U32();
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    GmVec3 Real3() {
+        const float x = Real();
+        const float y = Real();
+        const float z = Real();
+        return {x, y, z};
+    }
+    void Skip(std::size_t count) {
+        if (!good_ || count > end_ - offset_) {
+            Fail();
+        } else {
+            offset_ += count;
+        }
+    }
+    // An element takes at least `size` bytes, which bounds a damaged count.
+    std::uint32_t Count(std::uint32_t maximum, std::size_t size) {
+        const std::uint32_t count = U32();
+        if (count > maximum || count > (end_ - offset_) / size) {
+            Fail();
+            return 0u;
+        }
+        return good_ ? count : 0u;
+    }
+    void SkipText() { Skip(U32()); }
+    void SkipShortText() { Skip(U8()); }
+
+private:
+    std::uint32_t Little(std::size_t count) {
+        if (!good_ || count > end_ - offset_) {
+            Fail();
+            return 0u;
+        }
+        std::uint32_t value = 0u;
+        for (std::size_t index = 0u; index < count; ++index) {
+            value |= static_cast<std::uint32_t>(data_[offset_ + index])
+                    << (8u * index);
+        }
+        offset_ += count;
+        return value;
+    }
+
+    const std::uint8_t *data_;
+    std::size_t offset_;
+    std::size_t end_;
+    bool good_ = true;
+};
+
+// 1.1 stores whole metres and steps of 5 degrees, 1.2 tenths of both.
+float Tenths(std::uint32_t value) {
+    return static_cast<float>(
+            static_cast<double>(static_cast<std::int32_t>(value)) *
+            static_cast<double>(0.1f));
+}
+float Whole(std::uint32_t value) {
+    return static_cast<float>(static_cast<std::int32_t>(value));
+}
+GmVec3 Offset(Cursor &cursor, bool tenths) {
+    const std::uint32_t x = cursor.U32();
+    const std::uint32_t y = cursor.U32();
+    const std::uint32_t z = cursor.U32();
+    return tenths ? GmVec3{Tenths(x), Tenths(y), Tenths(z)}
+                  : GmVec3{Whole(x), Whole(y), Whole(z)};
+}
+GmVec3 FiveDegreeSteps(Cursor &cursor) {
+    const float x = static_cast<float>(cursor.U8()) * 5.0f;
+    const float y = static_cast<float>(cursor.U8()) * 5.0f;
+    const float z = static_cast<float>(cursor.U8()) * 5.0f;
+    return {x, y, z};
+}
+
+bool Changed(const TMUnlimiterMapSettings &settings) {
+    const GmVec3 &offset = settings.decorationOffset;
+    const GmVec3 &scale = settings.decorationScale;
+    return settings.decoration != ETMUnlimiterDecoration::Everything ||
+           offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
+           scale.x != 1.0f || scale.y != 1.0f || scale.z != 1.0f ||
+           settings.noPylons || settings.emptyTrackBase;
+}
+
+void NoteContents(TMUnlimiterMapData &data) {
+    bool changed = false;
+    for (const TMUnlimiterMapBlock &block : data.blocks) {
+        changed = changed || block.change.Any();
+    }
+    for (const TMUnlimiterMapData::Change &change : data.changes) {
+        changed = changed || change.change.Any();
+    }
+    if (changed) {
+        data.settings.contents |= TMUnlimiterChangedBlocks;
+    }
+    if (Changed(data.settings)) {
+        data.settings.contents |= TMUnlimiterChangedDecoration;
+    }
+}
+
+// Which clips of the map run a parameter set (kind 0) or a script (1).
+void ReadClipResources(Cursor &cursor, TMUnlimiterMapData &data) {
+    const std::uint32_t count = cursor.Count(MaximumEntries, 9u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        cursor.U32();
+        const std::uint8_t kind = cursor.U8();
+        cursor.U32();
+        data.settings.contents |=
+                kind == 0u ? TMUnlimiterTriggers : TMUnlimiterScripts;
+    }
+}
+
+void ReadGameBlock(Cursor &cursor, bool shortCoordinate,
+                   const TMUnlimiterArchive &archive,
+                   TMUnlimiterMapBlock &block) {
+    const auto name = [&](std::string *out) {
+        std::size_t offset = cursor.Offset();
+        if (!cursor.Good() || !archive.readName(&offset, out)) {
+            cursor.Fail();
+            return;
+        }
+        cursor.SetOffset(offset);
+    };
+    name(&block.name);
+    name(&block.collection);
+    for (std::uint32_t &coordinate : block.coordinate) {
+        coordinate = shortCoordinate ? cursor.U8() : cursor.U32();
+    }
+    block.direction = cursor.U8();
+    block.flags = cursor.U32();
+    if ((block.flags & BlockHasSkin) != 0u) {
+        std::string author;
+        name(&author);
+        std::size_t offset = cursor.Offset();
+        if (!cursor.Good() || !archive.skipNode(&offset)) {
+            cursor.Fail();
+            return;
+        }
+        cursor.SetOffset(offset);
+    }
+}
+
+// The block changes of 0.7 to 1.3, as 2.0 stores them.
+void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
+                   TMUnlimiterBlockChange &change) {
+    const bool v13 = version == ETMUnlimiterVersion::V13;
+    const std::uint32_t flags = v13 ? cursor.U16() : cursor.U8();
+    change.inverted = (flags & 1u) != 0u;
+    if (version == ETMUnlimiterVersion::V07) {
+        change.classicTerrain = (flags & 2u) != 0u;
+        return;
+    }
+    if (v13) {
+        if ((flags & 2u) != 0u) change.offset = cursor.Real3();
+        if ((flags & 4u) != 0u) change.rotation = cursor.Real3();
+        if ((flags & 8u) != 0u) change.scale = cursor.Real3();
+        change.noCollision = (flags & 0x40u) != 0u;
+        if ((flags & 0x80u) != 0u) change.spawn = ETMUnlimiterSpawn::WithBlock;
+        if ((flags & 0x100u) != 0u) cursor.U32();  // its group
+        change.classicTerrain = (flags & 0x200u) != 0u;
+        return;
+    }
+    const bool tenths = version == ETMUnlimiterVersion::V12;
+    if ((flags & 2u) != 0u) change.offset = Offset(cursor, tenths);
+    if ((flags & 4u) != 0u) {
+        change.rotation = tenths ? Offset(cursor, true)
+                                 : FiveDegreeSteps(cursor);
+    }
+    change.classicTerrain = (flags & 8u) != 0u;
+}
+
+void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
+                   TMUnlimiterMapData &data) {
+    const ETMUnlimiterVersion version = data.settings.version;
+    const bool hasType = version >= ETMUnlimiterVersion::V11;
+    const bool hasChange = version >= ETMUnlimiterVersion::V07;
+    const std::uint32_t count = cursor.Count(MaximumBlocks, 16u);
+    data.blocks.reserve(count);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterMapBlock block;
+        const std::uint8_t type = hasType ? cursor.U8() : 0u;
+        if (type == 2u) {
+            // A block of a file beside the game: name and author.
+            data.settings.contents |= TMUnlimiterCustomBlocks;
+            std::size_t offset = cursor.Offset();
+            std::string author;
+            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
+                !archive.readName(&offset, &author)) {
+                cursor.Fail();
+                return;
+            }
+            cursor.SetOffset(offset);
+            cursor.Skip(12u + 1u + 4u);
+            ReadOldChange(cursor, version, block.change);
+            continue;
+        }
+        if (type != 0u) {
+            cursor.Fail();
+            return;
+        }
+        ReadGameBlock(cursor, version == ETMUnlimiterVersion::V04, archive,
+                      block);
+        if (hasChange) ReadOldChange(cursor, version, block.change);
+        data.blocks.push_back(std::move(block));
+    }
+}
+
+bool ReadOldVersions(Cursor &cursor, bool stadium,
+                     const TMUnlimiterArchive &archive,
+                     TMUnlimiterMapData &data) {
+    TMUnlimiterMapSettings &settings = data.settings;
+    const ETMUnlimiterVersion version = settings.version;
+    data.replacesBlocks = true;
+    if (version == ETMUnlimiterVersion::V06 ||
+        version == ETMUnlimiterVersion::V07) {
+        if (stadium && (cursor.U8() & 1u) != 0u) {
+            settings.decoration = ETMUnlimiterDecoration::SkyOnly;
+        }
+    } else if (version >= ETMUnlimiterVersion::V11) {
+        const std::uint8_t flags = cursor.U8();
+        if (version == ETMUnlimiterVersion::V13) {
+            settings.decoration =
+                    static_cast<ETMUnlimiterDecoration>((flags >> 2u) & 3u);
+            settings.noPylons = (flags & 0x10u) != 0u;
+            settings.emptyTrackBase = (flags & 0x20u) != 0u;
+            if (settings.decoration != ETMUnlimiterDecoration::Nothing) {
+                if ((flags & 1u) != 0u) {
+                    settings.decorationOffset = cursor.Real3();
+                }
+                if ((flags & 2u) != 0u) {
+                    settings.decorationScale = cursor.Real3();
+                }
+            }
+        } else {
+            if ((flags & 1u) != 0u) {
+                settings.decorationOffset = Offset(cursor, false);
+            }
+            if ((flags & 2u) != 0u) {
+                settings.decoration = ETMUnlimiterDecoration::SkyOnly;
+            }
+        }
+        const std::uint32_t scripts = cursor.Count(MaximumEntries, 8u);
+        for (std::uint32_t index = 0u; index < scripts && cursor.Good();
+             ++index) {
+            cursor.SkipText();  // name
+            cursor.SkipText();  // byte code
+        }
+    }
+    if (version >= ETMUnlimiterVersion::V07) {
+        const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
+        for (std::uint32_t set = 0u; set < sets && cursor.Good(); ++set) {
+            cursor.SkipText();
+            const std::uint32_t count = cursor.Count(MaximumEntries, 4u);
+            for (std::uint32_t index = 0u; index < count && cursor.Good();
+                 ++index) {
+                const std::uint32_t parameter = cursor.U32();
+                if (version == ETMUnlimiterVersion::V07) continue;
+                if (version == ETMUnlimiterVersion::V13 &&
+                    NamesSomething13(parameter)) {
+                    cursor.SkipShortText();
+                } else {
+                    cursor.Real();
+                }
+            }
+        }
+        ReadClipResources(cursor, data);
+        if (version == ETMUnlimiterVersion::V13) {
+            const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
+            for (std::uint32_t index = 0u; index < groups && cursor.Good();
+                 ++index) {
+                cursor.SkipText();
+            }
+        }
+    }
+    ReadOldBlocks(cursor, archive, data);
+    return cursor.Good() && cursor.AtEnd();
+}
+
+void SkipParameterSet20(Cursor &cursor, const TMUnlimiterArchive &archive) {
+    cursor.SkipText();
+    const std::uint32_t count = cursor.Count(MaximumEntries, 5u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        const std::uint32_t parameter = cursor.U32();
+        const std::uint8_t operation = cursor.U8();
+        if (parameter >= ParameterCount) {
+            cursor.Fail();
+            return;
+        }
+        const char kind = ParameterKinds[parameter];
+        if (kind == '.') continue;
+        if (kind == 's') {
+            cursor.SkipText();
+        } else if (kind == 'b') {
+            cursor.U8();
+        } else if (kind == 'f' || kind == 'n' ||
+                   operation == OperationMultiply) {
+            cursor.U32();
+        } else if (kind == 'l') {
+            cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
+        } else {
+            std::size_t offset = cursor.Offset();
+            if (!cursor.Good() || !archive.skipNode(&offset)) {
+                cursor.Fail();
+                return;
+            }
+            cursor.SetOffset(offset);
+        }
+    }
+}
+
+// What a trigger group does on entering, inside and leaving.
+std::uint32_t ReadTriggerGroup(Cursor &cursor) {
+    std::uint32_t contents = 0u;
+    cursor.SkipText();
+    const std::uint8_t flags = cursor.U8();
+    if ((flags & 1u) != 0u) {
+        if (cursor.U8() == 0u) {
+            if (cursor.U8() != 0u) cursor.Real();
+        } else {
+            cursor.Skip(8u);
+            contents |= TMUnlimiterScripts;
+        }
+    }
+    for (const std::uint8_t event : {2u, 4u, 8u}) {
+        if ((flags & event) == 0u) continue;
+        if (cursor.U8() == 0u) {
+            cursor.U32();
+            contents |= TMUnlimiterTriggers;
+        } else {
+            cursor.Skip(8u);
+            contents |= TMUnlimiterScripts;
+        }
+    }
+    return contents;
+}
+
+void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
+                     TMUnlimiterBlockChange &change,
+                     std::uint32_t &contents) {
+    if ((flags & 1u) != 0u) change.offset = cursor.Real3();
+    if ((flags & 2u) != 0u) change.rotation = cursor.Real3();
+    if ((flags & 4u) != 0u) change.scale = cursor.Real3();
+    if ((flags & 8u) != 0u) {
+        const bool byScript = (cursor.U8() & 8u) != 0u;
+        contents |= TMUnlimiterMovingBlocks;
+        if (!byScript) {
+            cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 28u)} * 28u);
+        }
+    }
+}
+
+void SkipIndices(Cursor &cursor) {
+    cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
+}
+
+void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
+                  const std::vector<std::uint32_t> &triggerGroups,
+                  TMUnlimiterMapData &data) {
+    std::uint32_t &contents = data.settings.contents;
+    const std::uint32_t count = cursor.Count(MaximumBlocks, 14u);
+    data.blocks.reserve(count);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterMapBlock block;
+        const std::uint8_t type = cursor.U8();
+        if (type == 1u) {
+            cursor.Skip(12u + 1u);
+            const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
+            for (std::uint32_t group = 0u; group < groups && cursor.Good();
+                 ++group) {
+                const std::uint32_t number = cursor.U32();
+                if (number >= triggerGroups.size()) {
+                    cursor.Fail();
+                    return;
+                }
+                contents |= triggerGroups[number];
+            }
+            const std::uint8_t flags = cursor.U8();
+            std::uint32_t moves = 0u;
+            ReadPlacement20(cursor, flags, block.change, moves);
+            if ((flags & 0x10u) != 0u) SkipIndices(cursor);
+            if (groups != 0u) contents |= moves;
+            continue;
+        }
+        if (type == 0u) {
+            ReadGameBlock(cursor, false, archive, block);
+        } else if (type == 2u) {
+            contents |= TMUnlimiterCustomBlocks;
+            std::size_t offset = cursor.Offset();
+            std::string author;
+            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
+                !archive.readName(&offset, &author)) {
+                cursor.Fail();
+                return;
+            }
+            cursor.SetOffset(offset);
+            cursor.Skip(12u + 1u + 4u);
+        } else {
+            cursor.Fail();
+            return;
+        }
+        const std::uint32_t flags = cursor.U16();
+        TMUnlimiterBlockChange &change = block.change;
+        ReadPlacement20(cursor, flags, change, contents);
+        if ((flags & 0x10u) != 0u) change.origin = cursor.Real3();
+        if ((flags & 0x20u) != 0u) SkipIndices(cursor);  // its groups
+        change.noCollision = (flags & 0x100u) != 0u;
+        const std::uint32_t spawn = (flags >> 9u) & 3u;
+        if (spawn == 1u) {
+            change.spawn = ETMUnlimiterSpawn::OwnPoint;
+            change.spawnPosition = cursor.Real3();
+            change.spawnRotation = cursor.Real3();
+        } else if (spawn == 2u) {
+            change.spawn = ETMUnlimiterSpawn::WithBlock;
+        }
+        const std::uint32_t respawn = (flags >> 11u) & 3u;
+        if (respawn == 1u) change.respawn = ETMUnlimiterRespawn::Always;
+        if (respawn == 2u) change.respawn = ETMUnlimiterRespawn::Never;
+        const std::uint32_t trigger = (flags >> 13u) & 3u;
+        change.noTrigger = trigger == 1u || trigger == 2u;
+        change.noCheckpoint = trigger == 1u;
+        if (type == 0u) data.blocks.push_back(std::move(block));
+    }
+}
+
+bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
+                   TMUnlimiterMapData &data) {
+    TMUnlimiterMapSettings &settings = data.settings;
+    data.replacesBlocks = true;
+    const std::uint16_t flags = cursor.U16();
+    settings.decoration = static_cast<ETMUnlimiterDecoration>(flags & 3u);
+    settings.noPylons = (flags & 0x10u) != 0u;
+    settings.emptyTrackBase = (flags & 0x20u) != 0u;
+    if ((flags & 0x80u) != 0u) settings.contents |= TMUnlimiterRandomStart;
+    if (settings.decoration != ETMUnlimiterDecoration::Nothing) {
+        if ((flags & 4u) != 0u) settings.decorationOffset = cursor.Real3();
+        if ((flags & 8u) != 0u) settings.decorationScale = cursor.Real3();
+    }
+    const std::uint32_t modules = cursor.Count(MaximumEntries, 1u);
+    for (std::uint32_t index = 0u; index < modules && cursor.Good();
+         ++index) {
+        const std::uint8_t module = cursor.U8();
+        if ((module & 2u) == 0u) cursor.SkipText();
+        if (cursor.Good() && (module & 1u) == 0u) {
+            // Compiled code, which has no length.
+            settings.contents |= TMUnlimiterScripts;
+            settings.blocksMissing = true;
+            return true;
+        }
+    }
+    const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
+    for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
+        SkipParameterSet20(cursor, archive);
+    }
+    std::vector<std::uint32_t> triggerGroups(
+            cursor.Count(MaximumEntries, 5u));
+    for (std::uint32_t &group : triggerGroups) {
+        group = ReadTriggerGroup(cursor);
+    }
+    const std::uint32_t blockGroups = cursor.Count(MaximumEntries, 4u);
+    for (std::uint32_t index = 0u; index < blockGroups && cursor.Good();
+         ++index) {
+        cursor.SkipText();
+    }
+    if (cursor.U32() != 0u && cursor.Good()) {
+        settings.contents |= TMUnlimiterCustomBlocks;
+        settings.blocksMissing = true;
+        return true;
+    }
+    const std::uint32_t materials = cursor.Count(MaximumEntries, 8u);
+    for (std::uint32_t index = 0u; index < materials && cursor.Good();
+         ++index) {
+        cursor.U32();
+        cursor.SkipText();
+    }
+    const std::uint8_t textures = cursor.U8();
+    for (const std::uint8_t texture : {1u, 2u, 4u, 8u}) {
+        if ((textures & texture) != 0u) cursor.U32();
+    }
+    const std::uint32_t images = cursor.Count(MaximumEntries, 16u);
+    for (std::uint32_t index = 0u; index < images && cursor.Good(); ++index) {
+        cursor.U32();
+        cursor.SkipText();
+        cursor.SkipText();
+        cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 6u)} * 6u);
+    }
+    const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
+    for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
+         ++index) {
+        std::string ignored;
+        std::size_t offset = cursor.Offset();
+        if (!archive.readName(&offset, &ignored)) {
+            cursor.Fail();
+            break;
+        }
+        cursor.SetOffset(offset);
+    }
+    ReadBlocks20(cursor, archive, triggerGroups, data);
+    return cursor.Good() && cursor.AtEnd();
+}
+
+// 1.3's chunk is scrambled with its own length.
+std::vector<std::uint8_t> Unscramble(const std::uint8_t *data,
+                                     std::size_t size) {
+    std::vector<std::uint8_t> plain(size);
+    const std::uint32_t length = static_cast<std::uint32_t>(size);
+    for (std::uint32_t index = 0u; index < length; ++index) {
+        std::uint32_t mask = length * (length * 2u - index);
+        mask ^= 0xead9c8b3u;
+        mask += index * 3u % 0x7fu;
+        if (index % 5u < 2u) mask = ~mask;
+        plain[index] = static_cast<std::uint8_t>(~(data[index] ^ mask));
+    }
+    return plain;
+}
+
+bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
+    TMUnlimiterMapSettings &settings = data.settings;
+    settings.version = ETMUnlimiterVersion::V13;
+    const std::uint16_t flags = cursor.U16();
+    settings.vanillaMode = (flags & 0x20u) != 0u;
+    settings.emptyTrackBase = (flags & 0x10u) != 0u;
+    settings.noPylons = (flags & 0x200u) != 0u;
+    if ((flags & 1u) != 0u) {
+        settings.decoration = ETMUnlimiterDecoration::SkyOnly;
+    }
+    if ((flags & 0x100u) != 0u) {
+        settings.decoration = ETMUnlimiterDecoration::Background;
+    }
+    if ((flags & 4u) != 0u) {
+        settings.decoration = ETMUnlimiterDecoration::Nothing;
+    } else {
+        if ((flags & 2u) != 0u) settings.decorationOffset = cursor.Real3();
+        if ((flags & 8u) != 0u) settings.decorationScale = cursor.Real3();
+    }
+    const std::uint32_t count = cursor.Count(MaximumBlocks, 6u);
+    data.changes.reserve(count);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterMapData::Change entry;
+        entry.block = cursor.U32();
+        const std::uint16_t block = cursor.U16();
+        if ((block & 1u) != 0u) {
+            for (std::uint8_t &step : entry.farther) step = cursor.U8();
+        }
+        TMUnlimiterBlockChange &change = entry.change;
+        change.vanillaTerrain = (block & 0x20u) != 0u;
+        if (!change.vanillaTerrain) {
+            if ((block & 2u) != 0u) change.offset = cursor.Real3();
+            if ((block & 4u) != 0u) change.rotation = cursor.Real3();
+            if ((block & 8u) != 0u) change.scale = cursor.Real3();
+            if ((block & 0x4000u) != 0u) cursor.SkipText();
+            change.inverted = (block & 0x10u) != 0u;
+            if ((block & 0x40u) != 0u) {
+                change.spawn = ETMUnlimiterSpawn::WithBlock;
+            }
+            change.noTrigger = change.noCheckpoint = (block & 0x1000u) != 0u;
+            change.noCollision = (block & 0x200u) != 0u;
+            change.classicMode = (block & 0x400u) != 0u;
+            change.classicTerrain = (block & 0x800u) != 0u;
+        }
+        data.changes.push_back(entry);
+    }
+    return cursor.Good();
+}
+
+}  // namespace
+
+bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
+                          std::size_t size, std::uint32_t chunkId,
+                          bool stadium, const TMUnlimiterArchive &archive,
+                          TMUnlimiterMapData *out) {
+    TMUnlimiterMapData data;
+    if (chunkId == TMUnlimiter13Chunk) {
+        const std::vector<std::uint8_t> plain =
+                Unscramble(body + offset, size);
+        Cursor cursor(plain.data(), 0u, plain.size());
+        if (!ReadVersion13(cursor, data)) return false;
+    } else {
+        Cursor cursor(body, offset, offset + size);
+        const std::uint8_t version = cursor.U8();
+        if (!cursor.Good() ||
+            version > static_cast<std::uint8_t>(ETMUnlimiterVersion::V20)) {
+            return false;
+        }
+        data.settings.version = static_cast<ETMUnlimiterVersion>(version);
+        const bool read =
+                data.settings.version == ETMUnlimiterVersion::None ||
+                (data.settings.version == ETMUnlimiterVersion::V20
+                         ? ReadVersion20(cursor, archive, data)
+                         : ReadOldVersions(cursor, stadium, archive, data));
+        if (!read) return false;
+    }
+    NoteContents(data);
+    *out = std::move(data);
+    return true;
+}
+
+bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
+                             std::size_t *offset, TMUnlimiterMapData *out) {
+    TMUnlimiterMapData data;
+    TMUnlimiterMapSettings &settings = data.settings;
+    Cursor cursor(body, *offset, bodySize);
+    const std::uint8_t version = cursor.U8();
+    if (version != 1u && version != 2u) return false;
+    const bool tenths = version == 2u;
+    settings.version =
+            tenths ? ETMUnlimiterVersion::V12 : ETMUnlimiterVersion::V11;
+    settings.decorationOffset = Offset(cursor, false);
+    if (cursor.U8() != 0u) {
+        settings.decoration = ETMUnlimiterDecoration::SkyOnly;
+    }
+    const std::uint32_t count = cursor.Count(MaximumBlocks, 23u);
+    data.changes.reserve(count);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterMapData::Change entry;
+        entry.block = cursor.U32();
+        for (std::uint8_t &step : entry.farther) step = cursor.U8();
+        entry.change.inverted = cursor.U8() != 0u;
+        entry.change.offset = Offset(cursor, tenths);
+        entry.change.rotation =
+                tenths ? Offset(cursor, true) : FiveDegreeSteps(cursor);
+        data.changes.push_back(entry);
+    }
+    const std::uint32_t clips = cursor.Count(MaximumEntries, 9u);
+    for (std::uint32_t index = 0u; index < clips && cursor.Good(); ++index) {
+        cursor.U32();
+        if (cursor.U8() == 0u) {
+            settings.contents |= TMUnlimiterTriggers;
+            cursor.Skip(4u * 6u);
+        } else {
+            settings.contents |= TMUnlimiterScripts;
+            cursor.SkipText();
+        }
+    }
+    if (cursor.U32() != Facade || !cursor.Good()) return false;
+    NoteContents(data);
+    *offset = cursor.Offset();
+    *out = std::move(data);
+    return true;
+}

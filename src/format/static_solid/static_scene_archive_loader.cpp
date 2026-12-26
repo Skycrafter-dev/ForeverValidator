@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <utility>
 
+#include "format/static_solid/static_solid_archive_assembler.h"
 #include "format/pack/installed/plug_file_pack.h"
 #include "format/static_solid/static_scene_archive_loader.h"
 #include "format/pack/block_info_catalog/installed_pack_asset_repository.h"
@@ -879,6 +880,30 @@ int StaticSceneArchiveLoad::BuildDecoration(
                                        sceneModels);
 }
 
+int StaticSceneArchiveLoad::LinkPlacements(
+        InstalledPackAssetRepository &installedPackAssets,
+        const CGameCtnReplayMapInput &mapInput,
+        const ReplaySceneBlockPlacements &placements) {
+    Free();
+    const StaticSolidArchiveLoadSession::ReplayArchiveResult archiveResult =
+            archive.LoadReplayArchives({
+                    installedPackAssets,
+                    mapInput,
+                    placements,
+                    archiveModels,
+                    ReplayStaticArchiveRole::Map});
+    selectedMissing = archiveResult.selectedMissing;
+    StaticSolidArchiveAssembler assembler;
+    return archiveResult.loaded && selectedMissing == 0u &&
+           archive.SolidReferences() != nullptr &&
+           assembler.Assemble(archive.ArchiveGraph(), archive) &&
+           LinkStaticSceneAssets(archive,
+                                 assembler,
+                                 archiveModels,
+                                 placements,
+                                 *archive.SolidReferences());
+}
+
 namespace {
 
 bool MergeRoutedStaticSceneModels(
@@ -925,6 +950,13 @@ bool InstalledPackAssetRepository::BuildStaticScene(
     }
     *out = std::move(load.sceneModels);
     return true;
+}
+
+bool InstalledPackAssetRepository::LinkPlacements(
+        const CGameCtnReplayMapInput &mapInput,
+        const ReplaySceneBlockPlacements &placements) {
+    StaticSceneArchiveLoad load;
+    return load.LinkPlacements(*this, mapInput, placements) != 0;
 }
 
 bool InstalledPackAssetRepository::BuildStaticSceneWithDecorationAssets(

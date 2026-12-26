@@ -61,6 +61,8 @@ enum class PhysicsSandboxTimelineMode : std::uint8_t {
 struct PhysicsSandboxOptions {
     SimulationBackend backend = SimulationBackend::Reference;
     std::uint32_t tickDurationMs = 10u;
+    // The countdown before the race. A replay whose recorded start shows that
+    // its own was some ticks longer or shorter is simulated with that one.
     std::uint32_t prestartDurationMs = 2600u;
     PhysicsSandboxTimelineMode timelineMode =
             PhysicsSandboxTimelineMode::RecordedReplay;
@@ -72,6 +74,9 @@ struct PhysicsSandboxOptions {
     // Each tick's state lists the car's pose at the tick's contact checks
     // (PhysicsSandboxStateView::contactChecks; CPU backends).
     bool recordContactChecks = false;
+    // The world to build the map as. Unset takes the one that reproduces the
+    // replay's recording, and the game's for a map without one.
+    std::optional<MapWorld> mapWorld;
 };
 
 enum class PhysicsSandboxInputAction : std::uint8_t {
@@ -355,6 +360,10 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t requiredLaps = 1u;
     // A stunts race's time limit; 0 in the other modes.
     std::uint32_t stuntsTimeLimitMs = 0u;
+    // The world the map is built as, on every backend.
+    MapWorld mapWorld = MapWorld::Game;
+    // What the map holds that is not simulated: the race runs without it.
+    std::vector<TMUnlimiterFeature> notSimulated;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

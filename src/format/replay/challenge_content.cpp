@@ -90,6 +90,10 @@ ContentResult ToContent(const ReplayFile &file, bool replay) {
         return Failure(ChallengeContentErrorCode::UnsupportedContent,
                        "the map's collection differs from its identifier");
     }
+    if (input.TMUnlimiter().contents != 0u) {
+        return Failure(ChallengeContentErrorCode::UnsupportedContent,
+                       "the map holds content of TMUnlimiter");
+    }
     content.blocks.reserve(input.BlockCount());
     for (std::uint32_t index = 0u; index < input.BlockCount(); ++index) {
         const CGameCtnReplayMapInputBlock &block = *input.BlockAt(index);

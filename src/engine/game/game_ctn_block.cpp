@@ -1,4 +1,5 @@
 #include "engine/game/game_ctn_block.h"
+#include "engine/scene/tmunlimiter_placement.h"
 #include <algorithm>
 #include <utility>
 
@@ -169,6 +170,14 @@ GmIso4 CGameCtnBlock::MobilLocation(void) const {
     return location;
 }
 
+GmIso4 CGameCtnBlock::PlacedLocation(void) const {
+    GmIso4 location = MobilLocation();
+    if (change_) {
+        ApplyTMUnlimiterChange(*change_, direction, location);
+    }
+    return location;
+}
+
 void CGameCtnBlock::GetSpawnLoc(
         GmIso4 &out,
         unsigned long spawnCount,
@@ -190,6 +199,20 @@ GmIso4 CGameCtnBlock::SpawnLocation(
     location = local.value_or(GmIso4{});
     if (!local) {
         location.SetIdentity();
+    }
+    if (change_ && change_->spawn != ETMUnlimiterSpawn::Game) {
+        const GmNat3 size = blockInfo->SizeForMobilFamily(ground);
+        TMUnlimiterSpawnBlock block;
+        block.localSpawn = location;
+        BuildMobilLocation(block.grid, coord, direction, size,
+                           collectionSquareSize_, collectionSquareHeight_);
+        block.corner = {NaturalAsFloat(coord.x) * collectionSquareSize_,
+                        NaturalAsFloat(coord.y) * collectionSquareHeight_,
+                        NaturalAsFloat(coord.z) * collectionSquareSize_};
+        block.sizeX = NaturalAsFloat(size.x) * collectionSquareSize_;
+        block.sizeZ = NaturalAsFloat(size.z) * collectionSquareSize_;
+        block.direction = direction;
+        return TMUnlimiterSpawn(*change_, block);
     }
     location.Mult(MobilLocation());
     if (spawnCount != 0u) {
@@ -291,6 +314,16 @@ void CGameCtnBlock::SetInstanceId(InstanceId id) {
 const std::optional<CGameCtnBlock::InstanceId> &
 CGameCtnBlock::BlockInstanceId(void) const {
     return instanceId_;
+}
+
+void CGameCtnBlock::SetChange(
+        const std::optional<TMUnlimiterBlockChange> &change) {
+    change_ = change;
+}
+
+const std::optional<TMUnlimiterBlockChange> &CGameCtnBlock::Change(
+        void) const {
+    return change_;
 }
 
 void CGameCtnBlock::SetMobilVerticalOffset(float offset) {
@@ -405,6 +438,7 @@ CGameCtnBlock::CGameCtnBlock(CGameCtnBlock *source)
     suppressingBlock_ = source->suppressingBlock_;
     instanceId_ = source->instanceId_;
     mobilVerticalOffset_ = source->mobilVerticalOffset_;
+    change_ = source->change_;
     collectionSquareSize_ = source->collectionSquareSize_;
     collectionSquareHeight_ = source->collectionSquareHeight_;
 

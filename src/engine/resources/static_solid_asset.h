@@ -78,11 +78,18 @@ public:
 private:
     friend class StaticSolidAssetSourceRegistry;
 
+    // A map can use the packs of several environments: a handle says which one
+    // it is from.
+    static constexpr u32 IndexBits = 24u;
+    static constexpr u32 IndexMask = (1u << IndexBits) - 1u;
+
     static constexpr StaticSolidAssetSourceHandle FromStorageIndex(
-            u32 index) {
-        return StaticSolidAssetSourceHandle(index + 1u);
+            u32 index, u32 packNumber) {
+        return StaticSolidAssetSourceHandle(
+                (packNumber << IndexBits) | (index + 1u));
     }
-    constexpr u32 StorageIndex() const { return value_ - 1u; }
+    constexpr u32 StorageIndex() const { return (value_ & IndexMask) - 1u; }
+    constexpr u32 PackNumber() const { return value_ >> IndexBits; }
 
     explicit constexpr StaticSolidAssetSourceHandle(u32 value)
             : value_(value) {}
@@ -92,14 +99,24 @@ private:
 
 class StaticSolidAssetSourceRegistry {
 protected:
-    static constexpr StaticSolidAssetSourceHandle HandleForStorageIndex(
-            u32 index) {
-        return StaticSolidAssetSourceHandle::FromStorageIndex(index);
+    static constexpr u32 MaximumCount = StaticSolidAssetSourceHandle::IndexMask - 1u;
+
+    void SetPackNumber(u32 number) { packNumber_ = number; }
+
+    constexpr StaticSolidAssetSourceHandle HandleForStorageIndex(u32 index) const {
+        return StaticSolidAssetSourceHandle::FromStorageIndex(index, packNumber_);
+    }
+
+    constexpr bool IsOwn(StaticSolidAssetSourceHandle handle) const {
+        return handle.IsValid() && handle.PackNumber() == packNumber_;
     }
 
     static constexpr u32 StorageIndex(StaticSolidAssetSourceHandle handle) {
         return handle.StorageIndex();
     }
+
+private:
+    u32 packNumber_ = 0u;
 };
 
 class StaticSolidAssetReference {

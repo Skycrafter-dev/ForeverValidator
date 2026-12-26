@@ -522,7 +522,12 @@ int BuildReplayWaterDefinition(
             }
             CGameCtnZone *zone = block != nullptr
                     ? challenge.GetRealZone({x, 0u, z})
-                    : challenge.GetZone({x, 0u, z});
+                    : nullptr;
+            // The ground units of a placed block can take the column's bottom
+            // place from its terrain; the zone is then the column's own.
+            if (zone == nullptr) {
+                zone = challenge.GetZone({x, 0u, z});
+            }
             if (zone == nullptr) {
                 return 4;
             }

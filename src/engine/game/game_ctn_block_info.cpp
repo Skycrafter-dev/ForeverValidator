@@ -210,6 +210,27 @@ const GmNat3 *CGameCtnBlockInfo::UnitFamilySize(int isGround) const {
     return isGround != 0 ? &groundSize_ : &airSize_;
 }
 
+bool CGameCtnBlockInfo::OnlyStandsOnGround(void) const {
+    return !groundBlockUnitInfos_.empty() && airBlockUnitInfos_.empty();
+}
+
+bool CGameCtnBlockInfo::UnitsFit(
+        int isGround,
+        const GmNat3 &coord,
+        ECardinalDir direction,
+        const GmNat3 &mapSize) const {
+    for (const auto &unit : BlockUnitInfos(isGround)) {
+        const GmNat3 offset = RotatedUnitOffset(*unit, direction, isGround);
+        // Unsigned: a unit below or before the map wraps past its size.
+        if (coord.x + offset.x >= mapSize.x ||
+            coord.y + offset.y >= mapSize.y ||
+            coord.z + offset.z >= mapSize.z) {
+            return false;
+        }
+    }
+    return true;
+}
+
 GmNat3 CGameCtnBlockInfo::RotatedUnitOffset(
         const CGameCtnBlockUnitInfo &unit,
         ECardinalDir direction,
@@ -253,6 +274,28 @@ void CGameCtnBlockInfo::AssignSurfaceToBlockUnits(int isGround) {
          BlockUnitInfos(isGround)) {
         unit->CopySurfaceIdFrom(blockUnitSurfaceId_);
     }
+}
+
+CMwNodRef<CGameCtnBlockInfo> CGameCtnBlockInfo::MakeClassicTerrain(
+        void) const {
+    CMwNodRef<CGameCtnBlockInfo> classic(new CGameCtnBlockInfo());
+    classic->identifier = identifier;
+    classic->ConfigurePlacement(EBlockType::Classic,
+                                usesCustomSize_,
+                                defaultPlacementSource_);
+    classic->mobilVariants_.CopyFamily(GroundMobilFamily, mobilVariants_);
+    classic->mobilBufferViews_[GroundMobilFamily].resize(
+            mobilBufferViews_[GroundMobilFamily].size());
+    classic->sourceMobils_ = sourceMobils_;
+    classic->groundHelperMobilSource_ = groundHelperMobilSource_;
+    classic->commonHelperMobilSource_ = commonHelperMobilSource_;
+    for (const bool ground : {true, false}) {
+        auto unit = std::make_unique<CGameCtnBlockUnitInfo>();
+        unit->InitializeUnitFields(GmNat3{0u, ground ? 1u : 0u, 0u}, 0u, 0u,
+                                   classic.Get());
+        classic->AddBlockUnitInfo(ground, std::move(unit));
+    }
+    return classic;
 }
 
 void CGameCtnBlockInfo::ConfigurePlacement(

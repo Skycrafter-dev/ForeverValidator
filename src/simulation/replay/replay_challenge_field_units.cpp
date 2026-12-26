@@ -27,8 +27,10 @@ std::optional<CMwId> TerrainModifier(
 bool IsBlockOnGround(CGameCtnBlockInfo &blockInfo,
                      const TerrainTopMarkers &terrainMarkers,
                      const CGameCtnReplayMapInputBlock &block,
-                     EBlockType blockType) {
-    if (blockType <= EBlockType::Frontier) {
+                     EBlockType blockType,
+                     const CGameCtnReplayMapInput &mapInput) {
+    if (blockType <= EBlockType::Frontier ||
+        mapInput.AlwaysOnGround(blockInfo)) {
         return true;
     }
     const auto &groundUnits = blockInfo.BlockUnitInfos(1);
@@ -192,9 +194,11 @@ bool ChallengeFieldUnits::AddBlockUnits(
             IsBlockOnGround(*blockInfo,
                             terrainMarkers,
                             *placement,
-                            definition.Type());
+                            definition.Type(),
+                            mapInput);
     const auto &selectedUnits = blockInfo->BlockUnitInfos(ground ? 1 : 0);
     return selectedUnits.empty() ||
+           mapInput.StaysWithoutUnits(*placement, *blockInfo, ground) ||
            AddPlacementUnits(*placement, definition, *blockInfo, ground);
 }
 

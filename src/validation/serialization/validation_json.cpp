@@ -249,6 +249,21 @@ void AppendValidationResultJson(
                       report.wrongSimulation ? "true" : "false");
     json.Append(",\"input_ghost_match\":");
     json.AppendJsonString(InputGhostMatchName(report.inputGhostMatch));
+    if (report.mapWorld == MapWorld::TMUnlimiter) {
+        json.Append(",\"map_world\":\"tmunlimiter\"");
+    } else if (report.mapWorld == MapWorld::TMUnlimiter1302) {
+        json.Append(",\"map_world\":\"tmunlimiter-1.3.0.2\"");
+    }
+    if (!report.notSimulated.empty()) {
+        json.Append(",\"tmunlimiter_not_simulated\":[");
+        for (std::size_t index = 0u; index < report.notSimulated.size();
+             ++index) {
+            if (index != 0u) json.Append(",");
+            json.AppendJsonString(
+                    TMUnlimiterFeatureName(report.notSimulated[index]));
+        }
+        json.Append("]");
+    }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);
     json.Append(",\"first_exact_deviation\":");

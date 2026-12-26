@@ -36,6 +36,8 @@ public:
                    const char *packName);
     void Clear();
     bool IsConfigured() const;
+    // The number its asset handles carry: one for each environment's pack.
+    u32 PackNumber() const;
 
     const BlockInfoCatalog *Catalog() override;
     CGameCtnBlockInfo *BlockInfo(BlockInfoAssetHandle asset) override;
@@ -65,6 +67,9 @@ public:
             const CGameCtnReplayMapInput &mapInput,
             const ReplaySceneBlockPlacements &placements,
             StaticSceneModelCollection *out) override;
+    // Gives this pack's solids to the placed blocks that are from it.
+    bool LinkPlacements(const CGameCtnReplayMapInput &mapInput,
+                        const ReplaySceneBlockPlacements &placements);
 
 private:
     struct Impl;

@@ -1,0 +1,249 @@
+#include "validation/evaluation/replay_recorded_countdown.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "engine/game/game_random_sequence.h"
+#include "format/replay/replay_file.h"
+#include "simulation/control/replay_control_plan.h"
+#include "simulation/runtime/replay_deterministic_execution.h"
+#include "simulation/runtime/replay_simulation_session.h"
+#include "validation/evaluation/replay_validation_result.h"
+#include "validation/evaluation/replay_validation_session.h"
+namespace {
+
+// The recorded positions that tell countdowns apart: a car that starts even
+// one tick off never has the same positions again once it drives.
+constexpr std::uint32_t StartSamples = 20u;
+
+struct CountdownState {
+    std::uint32_t timeMs = 0u;
+    ReplayDynaFrameState frame{};
+};
+
+bool SamePosition(const GmVec3 &left, const GmVec3 &right) {
+    return left.x == right.x && left.y == right.y && left.z == right.z;
+}
+
+bool SameMotion(const ReplayDynaFrameState &left,
+                const ReplayDynaFrameState &right) {
+    return SamePosition(left.position, right.position) &&
+           SamePosition(left.linearSpeed, right.linearSpeed) &&
+           SamePosition(left.angularSpeed, right.angularSpeed) &&
+           left.rotationQuaternion.w == right.rotationQuaternion.w &&
+           left.rotationQuaternion.x == right.rotationQuaternion.x &&
+           left.rotationQuaternion.y == right.rotationQuaternion.y &&
+           left.rotationQuaternion.z == right.rotationQuaternion.z;
+}
+
+class CountdownSearch {
+public:
+    CountdownSearch(const ReplayFile &replayFile,
+                    ReplayValidationMode validationMode,
+                    ReplaySimulationSession &session,
+                    const ReplaySimulationDefinition &definition,
+                    const ReplayValidationConfiguration &configuration)
+        : replayFile_(replayFile),
+          validationMode_(validationMode),
+          session_(session),
+          definition_(definition),
+          configuration_(configuration) {
+        const ReplayChallengeMetadata &challenge =
+                replayFile.ChallengeMetadata();
+        session_.ConfigureReplayRace(
+                challenge.playMode.value_or(EChallengePlayMode::Race),
+                challenge.isLapRace,
+                challenge.isLapRace ? challenge.lapCount : 1u);
+    }
+
+    // How many of the first `samples` recorded positions the inputs give
+    // exactly, up to the first that differs.
+    std::uint32_t ExactSamples(std::uint32_t countdownMs,
+                               std::uint32_t samples) {
+        ReplayControlPlan plan;
+        if (!BuildPlan(countdownMs, samples, &plan)) return 0u;
+        const ReplaySimulationTimelineResult result =
+                session_.SimulateTimeline(definition_, plan.ticks, Seed());
+        std::uint32_t exact = 0u;
+        for (const ReplayTrajectoryObservation &observation :
+             result.observations) {
+            if (!observation.comparison.has_value()) continue;
+            if (!(observation.comparison->distance == 0.0f)) break;
+            ++exact;
+        }
+        return exact;
+    }
+
+    // The car after every tick of a countdown that long.
+    std::vector<CountdownState> Countdown(std::uint32_t countdownMs) {
+        std::vector<CountdownState> states;
+        ReplayControlPlan plan;
+        if (!BuildPlan(countdownMs, 1u, &plan) || plan.ticks.empty() ||
+            session_.StartIncremental(definition_, plan.ticks.front(),
+                                      Seed()) !=
+                    ReplaySimulationRunResult::Success) {
+            return states;
+        }
+        states.reserve(plan.ticks.size());
+        for (std::size_t tick = 0u; tick < plan.ticks.size(); ++tick) {
+            if (session_.AdvanceIncremental(plan.ticks, tick, 1u).result !=
+                ReplaySimulationRunResult::Success) {
+                break;
+            }
+            const std::optional<ReplaySimulationStateView> state =
+                    session_.CurrentState();
+            if (!state.has_value()) break;
+            states.push_back({plan.ticks[tick].timeMs, state->frame});
+        }
+        return states;
+    }
+
+private:
+    std::uint32_t Seed() const {
+        return replayFile_.InputTimeline().Metadata().validationSeed;
+    }
+
+    bool BuildPlan(std::uint32_t countdownMs,
+                   std::uint32_t samples,
+                   ReplayControlPlan *plan) const {
+        ReplayValidationReplay replay(
+                replayFile_.InputTimeline(),
+                replayFile_.GhostTrajectory(),
+                replayFile_.ChallengeMetadata().stuntsTimeLimitMs);
+        ReplayValidationConfiguration configuration = configuration_;
+        configuration.validationPrestartMs = countdownMs;
+        const ReplayValidationPlan validation =
+                replay.BuildStreamPlan(configuration, validationMode_);
+        ReplayControlPlanRequest request(replayFile_.InputTimeline());
+        request.controlTickMs = validation.controlTickMs;
+        request.requestedSamples = samples;
+        request.validationDurationMs = -1;
+        request.validationPrestartMs = countdownMs;
+        request.inputTimeBaseMs = validation.inputTimeBaseMs;
+        request.baseActions = validation.baseActions;
+        request.enableRaceSimulationAfterMs =
+                validation.enableRaceSimulationAfterMs;
+        request.establishRaceSpawnAtMs = validation.establishRaceSpawnAtMs;
+        request.trajectory = std::cref(replayFile_.GhostTrajectory());
+        return BuildReplayControlPlan(request, plan) ==
+               ReplayControlPlanBuildResult::Success;
+    }
+
+    const ReplayFile &replayFile_;
+    ReplayValidationMode validationMode_;
+    ReplaySimulationSession &session_;
+    const ReplaySimulationDefinition &definition_;
+    const ReplayValidationConfiguration &configuration_;
+};
+
+std::uint32_t FindCountdownMs(CountdownSearch &search,
+                              const ReplayGhostTrajectory &trajectory,
+                              std::uint32_t validationMs,
+                              std::uint32_t tickMs) {
+    const std::uint32_t allSamples = static_cast<std::uint32_t>(
+            std::min<std::size_t>(trajectory.SampleCount(), 0xffffffffu));
+    const std::uint32_t startSamples = std::min(allSamples, StartSamples);
+    if (search.ExactSamples(validationMs, startSamples) == startSamples) {
+        return validationMs;
+    }
+
+    // The countdown only waits, so one twice as long passes through the start
+    // of every shorter one.
+    const std::vector<CountdownState> states =
+            search.Countdown(validationMs * 2u);
+    // The game records the position the last tick started from.
+    const auto startOf = [&](std::uint32_t countdownMs) {
+        const std::size_t index = countdownMs / tickMs;
+        return index >= 2u && index - 2u < states.size()
+                       ? &states[index - 2u]
+                       : nullptr;
+    };
+    std::vector<std::uint32_t> countdowns;
+    const CountdownState *validationStart = startOf(validationMs);
+    for (std::uint32_t countdownMs = 2u * tickMs;
+         startOf(countdownMs) != nullptr; countdownMs += tickMs) {
+        const CountdownState &start = *startOf(countdownMs);
+        if (!SamePosition(start.frame.position, trajectory.PositionAt(0u)) ||
+            (validationStart != nullptr &&
+             SameMotion(start.frame, validationStart->frame))) {
+            continue;
+        }
+        countdowns.push_back(countdownMs);
+    }
+    const auto away = [&](std::uint32_t countdownMs) {
+        return countdownMs > validationMs ? countdownMs - validationMs
+                                          : validationMs - countdownMs;
+    };
+    std::stable_sort(countdowns.begin(), countdowns.end(),
+                     [&](std::uint32_t left, std::uint32_t right) {
+                         return away(left) < away(right);
+                     });
+
+    std::vector<std::uint32_t> exact;
+    for (const std::uint32_t countdownMs : countdowns) {
+        if (search.ExactSamples(countdownMs, startSamples) == startSamples) {
+            exact.push_back(countdownMs);
+        }
+    }
+    if (exact.empty()) return validationMs;
+    if (exact.size() == 1u) return exact.front();
+    // Creeping slower than a position can show: the whole recording decides.
+    std::uint32_t best = exact.front();
+    std::uint32_t bestSamples = 0u;
+    for (const std::uint32_t countdownMs : exact) {
+        const std::uint32_t samples =
+                search.ExactSamples(countdownMs, allSamples);
+        if (samples > bestSamples) {
+            best = countdownMs;
+            bestSamples = samples;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+std::uint32_t RecordedCountdownMs(
+        const ReplayFile &replayFile,
+        ReplayValidationMode validationMode,
+        const ReplaySimulationSession &prepared,
+        const ReplaySimulationDefinition &simulationDefinition,
+        const ReplayValidationConfiguration &configuration) {
+    const std::uint32_t validationMs = configuration.validationPrestartMs;
+    if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
+        !replayFile.CompatibilityMetadata().IsCompatible() ||
+        replayFile.GhostTrajectory().Empty() ||
+        validationMs % configuration.controlTickMs != 0u ||
+        validationMs > 60000u) {
+        return validationMs;
+    }
+    const std::unique_ptr<ReplaySimulationSession> session =
+            prepared.ClonePrepared(
+                    forevervalidator::SimulationBackend::OptimizedCpu);
+    if (!session) return validationMs;
+    // A validation runs in its own scope already, and scopes do not nest.
+    std::optional<tmnf::simulation::DeterministicExecutionScope>
+            deterministicScope;
+    if (!tmnf::simulation::DeterministicExecutionScope::IsActive()) {
+        deterministicScope.emplace();
+        if (!deterministicScope->Established()) return validationMs;
+    }
+    const std::uint32_t randomState =
+            tmnf::simulation::CaptureGameRandomState();
+    CountdownSearch search(replayFile, validationMode, *session,
+                           simulationDefinition, configuration);
+    const std::uint32_t countdownMs = FindCountdownMs(
+            search, replayFile.GhostTrajectory(), validationMs,
+            configuration.controlTickMs);
+    tmnf::simulation::RestoreGameRandomState(randomState);
+    return countdownMs;
+}
+
+bool LeavesRecordingAtStart(const ReplayValidationResult &validation) {
+    return validation.firstExactDeviation.has_value() &&
+           validation.firstExactDeviation->comparisonOrdinal < StartSamples;
+}

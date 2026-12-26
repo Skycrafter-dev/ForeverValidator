@@ -10,7 +10,11 @@
 #include <vector>
 
 #include "engine/game/block_placement_state.h"
+#include "engine/game/map_world.h"
+#include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
+class CGameCtnBlockInfo;
+
 class CGameCtnReplayMapIdentifier {
 public:
     CGameCtnReplayMapIdentifier() = default;
@@ -59,6 +63,10 @@ public:
     void NormalizeDirection();
     const GmNat3 &Coordinate() const;
     const BlockPlacementState &Placement() const;
+    // What TMUnlimiter changed about the block; nothing for the game's own.
+    const std::optional<TMUnlimiterBlockChange> &Change() const;
+    void SetChange(const TMUnlimiterBlockChange &value);
+    void SetCoordinate(const GmNat3 &value);
 
 private:
     CGameCtnReplayBlockPlacementId id;
@@ -67,7 +75,10 @@ private:
     ECardinalDir direction = ECardinalDir::North;
     GmNat3 coordinate{};
     BlockPlacementState placement;
+    std::optional<TMUnlimiterBlockChange> change;
 };
+
+class BlockInfoCatalog;
 
 struct CGameCtnReplayMapInput {
 public:
@@ -84,6 +95,27 @@ public:
             CGameCtnReplayMapInput *out);
 
     void Clear();
+
+    // Not part of the map file: the world to build from it.
+    void SetWorld(EMapWorld value);
+    EMapWorld World() const;
+    void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
+    const TMUnlimiterMapSettings &TMUnlimiter() const;
+    // TMUnlimiter: terrain types placed as ordinary blocks stand lower by their
+    // terrain's height. The mark goes from blocks that are no terrain type, and
+    // from all of them in a world without the mod.
+    void PlaceClassicTerrain(const BlockInfoCatalog &catalog);
+    // Whether TMUnlimiter builds the map, in an old version or in 2.0. Only then
+    // it can hold blocks of other environments and other such content.
+    bool BuiltByTMUnlimiter() const;
+    // TMUnlimiter: a block type with units for the ground and none for the air
+    // is on the ground whatever the terrain under it.
+    bool AlwaysOnGround(const CGameCtnBlockInfo &blockInfo) const;
+    // TMUnlimiter: a block with a unit outside the map stays, and attaches
+    // none of its units. The game alone removes the block.
+    bool StaysWithoutUnits(const CGameCtnReplayMapInputBlock &block,
+                           const CGameCtnBlockInfo &blockInfo,
+                           bool ground) const;
 
     const GmNat3 &Size() const;
     u32 BlockCount() const;
@@ -104,6 +136,8 @@ private:
     CGameCtnReplayMapIdentifier decorationCollection;
     CGameCtnReplayMapIdentifier decorationAuthor;
     std::vector<CGameCtnReplayMapInputBlock> blocks;
+    EMapWorld world = EMapWorld::Game;
+    TMUnlimiterMapSettings tmunlimiter;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(

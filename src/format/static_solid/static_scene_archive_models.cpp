@@ -76,6 +76,7 @@ int StaticSceneArchiveModelRecord::ConfigureFromSceneObject(
     model.worldIso_ = GmWire::DecodeIso4(sceneIso);
     source.selectedDescriptorPath = selectedDescriptorPath;
     source.sceneObjectId = sceneObjectId != nullptr ? sceneObjectId : "";
+    source.sceneObject = true;
     if (itemProperties != nullptr) {
         model.itemProperties_ = *itemProperties;
     } else {

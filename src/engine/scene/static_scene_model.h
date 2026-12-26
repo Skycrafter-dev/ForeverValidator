@@ -32,6 +32,8 @@ struct StaticSceneProvenance {
     std::optional<std::uint32_t> blockInstanceId;
     std::optional<std::uint32_t> variant;
     std::uint32_t componentIndex = 0u;
+    // For a part of the decoration: which one of its scene it is.
+    std::optional<std::uint32_t> decorationPart;
     bool authored = false;
 };
 

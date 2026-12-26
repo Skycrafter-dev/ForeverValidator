@@ -6,7 +6,14 @@
 #include "engine/game/game_ctn_block.h"
 #include "engine/game/game_ctn_block_info.h"
 #include "engine/scene/scene_mobil.h"
+#include "engine/scene/tmunlimiter_placement.h"
 namespace {
+
+GmIso4 IdentityLocation() {
+    GmIso4 location;
+    location.SetIdentity();
+    return location;
+}
 
 StaticSolidAssetHandle Asset(CSceneMobil *mobil) {
     return mobil != nullptr
@@ -57,10 +64,18 @@ CheckpointIdentityForBlock(const CGameCtnBlock &block) {
     const u32 blockId = block.BlockInstanceId()
             ? block.BlockInstanceId()->Value() + 1u
             : 0u;
+    BlockRaceRole role = blockInfo->RaceRole();
+    bool respawnUsesCurrentTransform =
+            blockInfo->RespawnUsesCurrentTransform();
+    if (const auto &change = block.Change()) {
+        if (change->noCheckpoint) role = BlockRaceRole::None;
+        if (change->respawn != ETMUnlimiterRespawn::Game) {
+            respawnUsesCurrentTransform =
+                    change->respawn == ETMUnlimiterRespawn::Never;
+        }
+    }
     return CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity::
-            FromRaceBlock(blockInfo->RaceRole(),
-                          blockId,
-                          blockInfo->RespawnUsesCurrentTransform());
+            FromRaceBlock(role, blockId, respawnUsesCurrentTransform);
 }
 
 std::optional<GmIso4> ClipSideTransform(u32 side, float squareSize) {
@@ -194,6 +209,19 @@ const CGameCtnBlock &ReplaySceneBlockPlacement::Block() const {
 
 const GmIso4 &ReplaySceneBlockPlacement::WorldIso() const {
     return worldIso_;
+}
+
+GmIso4 ReplaySceneBlockPlacement::LinkWorldIso(GmIso4 link) const {
+    GmIso4 location = worldIso_;
+    if (block_->Change()) {
+        ApplyTMUnlimiterLinkChange(*block_->Change(), location, link);
+    }
+    link.Mult(location);
+    return link;
+}
+
+GmIso4 ReplaySceneBlockPlacement::HelperWorldIso() const {
+    return LinkWorldIso(IdentityLocation());
 }
 
 ReplaySceneInstallationOrdinal
@@ -436,12 +464,10 @@ ReplaySceneBlockPlacement::CheckpointTriggerWorldIso() const {
     }
     for (const CMwNodRef<CSceneObjectLink> &link : main->Links()) {
         if (link != nullptr && link->Object() == trigger) {
-            GmIso4 worldIso = link->RelativeLocation();
-            worldIso.Mult(worldIso_);
-            return worldIso;
+            return LinkWorldIso(link->RelativeLocation());
         }
     }
-    return worldIso_;
+    return LinkWorldIso(IdentityLocation());
 }
 
 ReplaySceneInstallation::ReplaySceneInstallation(

@@ -365,8 +365,11 @@ CMwNodRef<CGameCtnBlockInfo> MaterializeBlockInfo(
 
 BlockInfoAssetStore::BlockInfoAssetStore(
         CPlugFilePack &sourcePack,
-        StaticSolidArchiveReferenceCatalog &sourceReferences)
-        : pack(sourcePack), solidReferences(sourceReferences) {}
+        StaticSolidArchiveReferenceCatalog &sourceReferences,
+        u32 packNumber)
+        : pack(sourcePack), solidReferences(sourceReferences) {
+    SetPackNumber(packNumber);
+}
 
 BlockInfoAssetHandle BlockInfoAssetStore::Register(
         std::string_view archivePath) {
@@ -378,7 +381,7 @@ BlockInfoAssetHandle BlockInfoAssetStore::Register(
             return HandleForStorageIndex(index);
         }
     }
-    if (assets.size() >= UINT32_MAX) {
+    if (assets.size() >= MaximumCount) {
         return {};
     }
     try {
@@ -396,7 +399,7 @@ CGameCtnBlockInfo *BlockInfoAssetStore::Load(
         BlockInfoAssetHandle asset,
         bool includeArchiveModels) {
     lastLoadFailureReason = "none";
-    if (!asset.IsValid() || StorageIndex(asset) >= assets.size()) {
+    if (!IsOwn(asset) || StorageIndex(asset) >= assets.size()) {
         lastLoadFailureReason = "unknown-asset";
         return nullptr;
     }

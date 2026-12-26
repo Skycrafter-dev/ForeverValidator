@@ -37,6 +37,9 @@ enum class BlockInfoCatalogLandZoneHeightResult {
 class BlockInfoCatalog {
 public:
     void Clear();
+    // TMUnlimiter: a block type the map's own environment does not have is
+    // looked for in all the others, by its name.
+    void SetFindsBlocksOfAllEnvironments(bool value);
     bool Add(BlockInfoCatalogEntry entry);
     BlockInfoCatalogLandZoneHeightResult ApplyCollectionLandZoneHeights(
             const std::vector<BlockInfoCatalogLandZoneHeightAssignment> &
@@ -56,5 +59,10 @@ public:
             const CGameCtnReplayMapInput &mapInput) const;
 
 private:
+    const BlockInfoCatalogEntry *FindInOwnCollection(
+            const CGameCtnReplayMapInputBlock &block,
+            bool *ambiguous) const;
+
     std::vector<BlockInfoCatalogEntry> entries_;
+    bool findsBlocksOfAllEnvironments_ = false;
 };

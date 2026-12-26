@@ -14,6 +14,7 @@ class ReplaySimulationSession;
 enum class ReplayChallengePreloadResult {
     Success,
     InvalidRequest,
+    BlocksMissing,
     AllocationFailed,
     WaterDefinitionFailed,
     SceneDefinitionFailed,
@@ -39,6 +40,7 @@ public:
             ReplayAssetRepository &decorationAssets,
             ReplaySimulationSession &simulationSession);
     const std::optional<ReplayWaterDefinition> &WaterDefinition(void) const;
+    bool WorldsDiffer(void) const;
 
 private:
     ReplayAssetRepository *mapAssets = nullptr;
@@ -47,6 +49,7 @@ private:
     CGameCtnReplayMapInput mapInput{};
     ReplaySceneDefinition sceneDefinition{};
     bool sceneDefinitionReady = false;
+    bool worldsDiffer = false;
     std::optional<ReplayWaterDefinition> waterDefinition;
 
     ReplayChallengePreloadResult PreloadMapInput(

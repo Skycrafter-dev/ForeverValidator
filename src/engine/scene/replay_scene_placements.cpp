@@ -51,7 +51,7 @@ void ReplaySceneBlockPlacements::AppendBlock(
         return;
     }
     ReplaySceneBlockPlacement placement(
-            block, block.MobilLocation(), ordinal);
+            block, block.PlacedLocation(), ordinal);
     const bool hasPublic = placement.HasPublicSceneRepresentation();
     const bool hasDedicated =
             placement.HasDedicatedCollisionRepresentation();
@@ -83,7 +83,7 @@ void ReplaySceneBlockPlacements::AppendLogicalStart(
     });
     if (!alreadyPresent) {
         placements_.emplace_back(
-                block, block.MobilLocation(), nextInstallationOrdinal_++);
+                block, block.PlacedLocation(), nextInstallationOrdinal_++);
     }
 }
 

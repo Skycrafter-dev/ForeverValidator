@@ -138,6 +138,7 @@ const char *ValidationFailureReasonName(
                 "challenge_construction_failed");
     REASON_NAME(ChallengeStaticSceneFailed,
                 "challenge_static_scene_failed");
+    REASON_NAME(ChallengeBlocksMissing, "challenge_blocks_missing");
     REASON_NAME(SimulationMissingVehicleDefinition,
                 "simulation_missing_vehicle_definition");
     REASON_NAME(SimulationInvalidVehiclePhysics,
@@ -204,6 +205,20 @@ const char *ValidationFailureReasonName(
     }
 #undef REASON_NAME
     return "unexpected_failure";
+}
+
+const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept {
+    switch (feature) {
+    case TMUnlimiterFeature::ChangedBlocks: return "changed-blocks";
+    case TMUnlimiterFeature::ChangedDecoration: return "changed-decoration";
+    case TMUnlimiterFeature::MovingBlocks: return "moving-blocks";
+    case TMUnlimiterFeature::CustomBlocks: return "custom-blocks";
+    case TMUnlimiterFeature::Triggers: return "triggers";
+    case TMUnlimiterFeature::Scripts: return "scripts";
+    case TMUnlimiterFeature::RandomStart: return "random-start";
+    case TMUnlimiterFeature::Unknown: return "unknown";
+    }
+    return "unknown";
 }
 
 const char *MapEnvironmentName(MapEnvironment environment) noexcept {

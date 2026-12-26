@@ -323,4 +323,9 @@ struct StaticSceneArchiveLoad {
     int BuildDecoration(
             InstalledPackAssetRepository &installedPackAssets,
             const CGameCtnReplayMapInput &mapInput);
+    // Only links the placed blocks that are from this pack; no scene model.
+    int LinkPlacements(
+            InstalledPackAssetRepository &installedPackAssets,
+            const CGameCtnReplayMapInput &mapInput,
+            const ReplaySceneBlockPlacements &placements);
 };

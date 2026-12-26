@@ -1,4 +1,5 @@
 #include "engine/physics/geometry/gm_surface.h"
+#include "engine/core/binary32_math.h"
 #include <cmath>
 #include <cstddef>
 #include <new>
@@ -334,6 +335,40 @@ void GmSurfMesh::TranslateVerticesAbove(float yThreshold, float yDelta) {
         }
     }
     RefreshDerivedGeometry();
+}
+
+std::unique_ptr<GmSurfMesh> GmSurfMesh::CloneScaled(
+        const GmVec3 &factor) const {
+    const auto scaled = [&factor](const GmVec3 &value) {
+        return GmVec3{value.x * factor.x, value.y * factor.y,
+                      value.z * factor.z};
+    };
+    auto clone = std::make_unique<GmSurfMesh>(*this);
+    for (GmVec3 &vertex : clone->vertices) {
+        vertex = scaled(vertex);
+    }
+    // TMUnlimiter's own normal: it divides by the length where the game
+    // multiplies by its inverse, and leaves the plane's distance.
+    for (GmSurfMeshTriangle &triangle : clone->triangles) {
+        const GmVec3 &corner = clone->vertices[triangle.vertexIndex[0]];
+        const GmVec3 a = GmMath::Subtract(
+                clone->vertices[triangle.vertexIndex[1]], corner);
+        const GmVec3 b = GmMath::Subtract(
+                clone->vertices[triangle.vertexIndex[2]], corner);
+        const float x = a.y * b.z - a.z * b.y;
+        const float y = a.z * b.x - a.x * b.z;
+        const float z = a.x * b.y - a.y * b.x;
+        const float length = CIsqrt(x * x + y * y + z * z);
+        triangle.normal = {x / length, y / length, z / length};
+    }
+    // The boxes keep their order and grow with the vertices.
+    for (GmMeshOctreeCell &cell : clone->octreeCells) {
+        GmBoxAligned bounds = cell.Bounds();
+        bounds.center = scaled(bounds.center);
+        bounds.halfExtents = scaled(bounds.halfExtents);
+        cell.SetBounds(bounds);
+    }
+    return clone;
 }
 
 void GmSurfMesh::TransformByNOMat(const GmIso4 &transform) {

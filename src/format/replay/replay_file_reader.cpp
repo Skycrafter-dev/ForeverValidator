@@ -15,6 +15,7 @@
 #include "format/archive/mw_id_archive_codec.h"
 #include "format/archive/mw_deprecated.h"
 #include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/replay/tmunlimiter_map_reader.h"
 #include <new>
 
 namespace {
@@ -475,6 +476,35 @@ public:
         return true;
     }
 
+    // Takes in the names that a part of the archive defines without reading
+    // what they belong to, so that later references to names stay right.
+    bool ReadDefinitions(Bytes bytes, std::size_t begin, std::size_t end) {
+        for (std::size_t offset = begin; offset + 8u < end;) {
+            Nat32 word = 0u;
+            Nat32 length = 0u;
+            if (!bytes.ReadU32(offset, &word) ||
+                !bytes.ReadU32(offset + 4u, &length)) {
+                return false;
+            }
+            const TmnfFormat::ArchiveIdentifierWord parsed =
+                    TmnfFormat::CMwIdArchiveCodec::ParseWord(word);
+            if (!parsed.IsNamed() || parsed.payload != 0u || length == 0u ||
+                length > MaximumIdentifierBytes ||
+                !IsText(bytes, offset + 8u, length)) {
+                ++offset;
+                continue;
+            }
+            ArchiveCursor cursor(bytes);
+            cursor.SetOffset(offset);
+            ArchiveIdentifier ignored;
+            if (!Read(&cursor, &ignored)) {
+                return false;
+            }
+            offset = cursor.Offset();
+        }
+        return true;
+    }
+
     bool ReadTriple(
             ArchiveCursor *cursor,
             ArchiveIdentifier (&parts)[3]) {
@@ -484,6 +514,20 @@ public:
     }
 
 private:
+    static bool IsText(Bytes bytes, std::size_t offset, std::size_t length) {
+        if (!bytes.Contains(offset, length)) {
+            return false;
+        }
+        for (std::size_t index = 0u; index < length; ++index) {
+            const Byte character = bytes.data[offset + index];
+            if (character < 0x20u && character != '\n' && character != '\r' &&
+                character != '\t') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Nat32 mode_ = 3u;
     std::vector<ArchiveIdentifier> entries_;
 };
@@ -927,7 +971,10 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
     return blocks;
 }
 
-bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
+bool ReadChallengePostBlocks(
+        Bytes bytes,
+        std::size_t offset,
+        TMUnlimiterMapData *tmunlimiter) {
     while (bytes.Contains(offset, 4u)) {
         Nat32 archivedChunkId = 0u;
         if (!bytes.ReadU32(offset, &archivedChunkId)) {
@@ -937,11 +984,128 @@ bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
         if (chunkId == ChallengePostBlocksChunk) {
             return true;
         }
-        if (!SkipWrapped(bytes, offset, &offset)) {
+        std::size_t next = offset + 4u;
+        if (!SkipWrapped(bytes, offset, &next) &&
+            (chunkId != TMUnlimiterOldChunk ||
+             !ReadTMUnlimiterOldChunk(
+                     bytes.data, bytes.size, &next, tmunlimiter))) {
             return false;
         }
+        offset = next;
     }
     return false;
+}
+
+bool IsTMUnlimiterChunk(Nat32 chunkId) {
+    return chunkId == TMUnlimiter13Chunk ||
+           (chunkId >= TMUnlimiter20FirstChunk &&
+            chunkId <= TMUnlimiter20LastChunk);
+}
+
+bool IsEnvironmentName(std::string_view name) {
+    return DecodeReplayMapEnvironment(name) != ReplayMapEnvironment::Unknown;
+}
+
+// The mod's chunks, which can be anywhere behind the blocks: 1.3's, and the
+// one of 2.0, which counts when a map has both.
+void ReadTMUnlimiterChunks(
+        Bytes bytes,
+        std::size_t begin,
+        bool stadium,
+        const ArchiveIdentifierTable &identifiers,
+        ChallengeNodeTable &nodes,
+        TMUnlimiterMapData *data) {
+    std::size_t end = 0u;
+    bool has13 = false;
+    for (std::size_t offset = begin; bytes.Contains(offset, 12u); ++offset) {
+        Nat32 chunkId = 0u;
+        if (!bytes.ReadU32(offset, &chunkId) || !IsTMUnlimiterChunk(chunkId) ||
+            (has13 && chunkId == TMUnlimiter13Chunk) ||
+            !SkipWrapped(bytes, offset, &end)) {
+            continue;
+        }
+        ArchiveIdentifierTable names = identifiers;
+        TMUnlimiterArchive archive;
+        archive.readName = [&](std::size_t *position, std::string *name) {
+            ArchiveCursor cursor(bytes);
+            cursor.SetOffset(*position);
+            ArchiveIdentifier identifier;
+            if (!names.Read(&cursor, &identifier)) {
+                return false;
+            }
+            *position = cursor.Offset();
+            *name = std::move(identifier.name);
+            return true;
+        };
+        archive.skipNode = [&](std::size_t *position) {
+            ArchiveCursor cursor(bytes);
+            cursor.SetOffset(*position);
+            if (!SkipSkinArchiveNode(&cursor, &nodes)) {
+                return false;
+            }
+            *position = cursor.Offset();
+            return true;
+        };
+        const std::size_t payload = offset + 12u;
+        TMUnlimiterMapData read;
+        bool good = names.ReadDefinitions(bytes, begin, offset) &&
+                    ReadTMUnlimiterChunk(
+                            bytes.data, payload, end - payload, chunkId,
+                            stadium, archive, &read);
+        for (const TMUnlimiterMapBlock &block : read.blocks) {
+            good = good && IsEnvironmentName(block.collection);
+        }
+        if (!good) {
+            data->settings.contents |= TMUnlimiterUnknown;
+        } else if (read.settings.version != ETMUnlimiterVersion::None) {
+            *data = std::move(read);
+        }
+        if (chunkId != TMUnlimiter13Chunk) {
+            return;
+        }
+        has13 = true;
+        offset = end - 1u;
+    }
+}
+
+// Puts what the mod stored into the map's blocks.
+bool ApplyTMUnlimiterData(
+        TMUnlimiterMapData &data,
+        std::vector<CGameCtnReplayMapInputBlock> &blocks) {
+    if (data.replacesBlocks && !data.settings.blocksMissing) {
+        blocks.clear();
+        blocks.reserve(data.blocks.size());
+        for (TMUnlimiterMapBlock &block : data.blocks) {
+            blocks.emplace_back(
+                    CGameCtnReplayBlockPlacementId(
+                            static_cast<Nat32>(blocks.size())),
+                    CGameCtnReplayMapIdentifier(std::move(block.name)),
+                    CGameCtnReplayMapIdentifier(std::move(block.collection)),
+                    static_cast<ECardinalDir>(block.direction),
+                    GmNat3{block.coordinate[0], block.coordinate[1],
+                           block.coordinate[2]},
+                    DecodeBlockPlacement(block.flags));
+            if (block.change.Any()) {
+                blocks.back().SetChange(block.change);
+            }
+        }
+        return true;
+    }
+    for (const TMUnlimiterMapData::Change &entry : data.changes) {
+        if (entry.block >= blocks.size()) {
+            return false;
+        }
+        CGameCtnReplayMapInputBlock &block = blocks[entry.block];
+        GmNat3 coordinate = block.Coordinate();
+        coordinate.x += 256u * entry.farther[0];
+        coordinate.y += 256u * entry.farther[1];
+        coordinate.z += 256u * entry.farther[2];
+        block.SetCoordinate(coordinate);
+        if (entry.change.Any()) {
+            block.SetChange(entry.change);
+        }
+    }
+    return true;
 }
 
 ReplayFileReadError ParseChallengeBody(
@@ -971,8 +1135,20 @@ ReplayFileReadError ParseChallengeBody(
     }
     auto blocks = ReadChallengeBlocks(
             challengeBody, cursor, identifiers, nodes, *header);
+    TMUnlimiterMapData tmunlimiter;
     if (!blocks.has_value() ||
-        !HasChallengePostBlocks(challengeBody, cursor.Offset())) {
+        !ReadChallengePostBlocks(
+                challengeBody, cursor.Offset(), &tmunlimiter)) {
+        return ReplayFileReadError::InvalidMap;
+    }
+    const std::string &decorationCollection =
+            header->decorationIdentifiers[1].name;
+    ReadTMUnlimiterChunks(
+            challengeBody, cursor.Offset(),
+            (decorationCollection.empty() ? header->mapIdentifiers[1].name
+                                          : decorationCollection) == "Stadium",
+            identifiers, nodes, &tmunlimiter);
+    if (!ApplyTMUnlimiterData(tmunlimiter, *blocks)) {
         return ReplayFileReadError::InvalidMap;
     }
 
@@ -987,6 +1163,7 @@ ReplayFileReadError ParseChallengeBody(
     if (!created) {
         return ReplayFileReadError::InvalidMap;
     }
+    outMap->SetTMUnlimiter(tmunlimiter.settings);
     outMetadata->mapName = std::move(header->mapName);
     outMetadata->mapIdentifier = ToReplayIdentifier(header->mapIdentifiers);
     return ReplayFileReadError::Success;

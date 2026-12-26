@@ -19,6 +19,7 @@
 #include "format/pack/block_info_catalog/blockinfo_archive_stream.h"
 #include "format/pack/installed/plug_file_pack.h"
 #include "format/replay/replay_file.h"
+#include "format/replay/tmunlimiter_map_reader.h"
 #include "format/static_solid/static_solid_archive_graph.h"
 #include "format/static_solid/static_solid_archive_node_graph.h"
 #include "format/static_solid/static_solid_archive_shader_chunk_ids.h"
@@ -200,6 +201,38 @@ bool ReplayBodySizes() {
     largestAllocation = 0u;
     okay &= Check(read(0x40000000u) != ReplayFileReadError::Success, "the replay is read");
     return Check(largestAllocation < 16u * kMegabyte, "200 bytes make the reader allocate a gigabyte") && okay;
+}
+
+// TMUnlimiter's map data of every version, cut short and with any value for any count.
+bool TMUnlimiterChunks() {
+    TMUnlimiterArchive archive;
+    const auto pass = [](std::size_t *offset) {
+        *offset += 4u;
+        return true;
+    };
+    archive.readName = [&](std::size_t *offset, std::string *name) {
+        *name = "Stadium";
+        return pass(offset);
+    };
+    archive.skipNode = pass;
+    std::uint32_t random = 1u;
+    const auto next = [&] { return (random = random * 1664525u + 1013904223u) >> 16u; };
+    bool okay = true;
+    unsigned read = 0u;
+    for (unsigned run = 0u; run < 40000u; ++run) {
+        Bytes chunk;
+        chunk.U8(run % 9u);
+        for (unsigned byte = next() % 200u; byte != 0u; --byte) chunk.U8(next() % 3u == 0u ? next() & 0xffu : 0u);
+        largestAllocation = 0u;
+        TMUnlimiterMapData data;
+        const std::uint32_t id = run % 4u == 0u ? TMUnlimiter13Chunk : TMUnlimiter20LastChunk;
+        read += ReadTMUnlimiterChunk(chunk.data.data(), 0u, chunk.data.size(), id, true, archive, &data) ? 1u : 0u;
+        std::size_t offset = 0u;
+        read += ReadTMUnlimiterOldChunk(chunk.data.data(), chunk.data.size(), &offset, &data) ? 1u : 0u;
+        okay = okay && offset <= chunk.data.size() && largestAllocation < kMegabyte;
+    }
+    return Check(okay, "a damaged chunk is read past its end or fills the memory") &
+           Check(read != 0u, "no chunk is read");
 }
 
 bool LongIdentifiers() {
@@ -474,7 +507,7 @@ bool SurfaceMaterials() {
 }
 
 struct TestSolidSources : StaticSolidAssetSourceRegistry {
-    static StaticSolidAssetSourceHandle First() { return HandleForStorageIndex(0u); }
+    static StaticSolidAssetSourceHandle First() { return TestSolidSources().HandleForStorageIndex(0u); }
 };
 
 bool ClipWithoutSolid() {
@@ -520,6 +553,7 @@ constexpr Test kTests[] = {
         {"map-sizes", MapSizes},
         {"zones-outside-the-map", ZonesOutsideTheMap},
         {"replay-body-sizes", ReplayBodySizes},
+        {"tmunlimiter-chunks", TMUnlimiterChunks},
         {"long-identifiers", LongIdentifiers},
         {"many-external-references", ManyExternalReferences},
         {"pack-folders", PackFolders},

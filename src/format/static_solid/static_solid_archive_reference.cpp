@@ -38,7 +38,7 @@ StaticSolidAssetReference StaticSolidArchiveReferenceCatalog::Register(
                     HandleForStorageIndex(index));
         }
     }
-    if (sources_.size() >= UINT32_MAX) {
+    if (sources_.size() >= MaximumCount) {
         return {};
     }
     try {
@@ -55,7 +55,7 @@ const StaticSolidArchiveAssetSource *
 StaticSolidArchiveReferenceCatalog::Source(
         const StaticSolidAssetReference &reference) const {
     const StaticSolidAssetSourceHandle source = reference.Source();
-    return source.IsValid() && StorageIndex(source) < sources_.size()
+    return IsOwn(source) && StorageIndex(source) < sources_.size()
             ? &sources_[StorageIndex(source)]
             : nullptr;
 }

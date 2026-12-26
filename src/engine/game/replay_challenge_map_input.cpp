@@ -1,4 +1,6 @@
 #include "engine/game/replay_challenge_map_input.h"
+#include "engine/resources/block_info_catalog.h"
+#include "engine/game/game_ctn_block_info.h"
 #include <limits>
 #include <new>
 
@@ -48,6 +50,20 @@ const GmNat3 &CGameCtnReplayMapInputBlock::Coordinate() const {
 
 const BlockPlacementState &CGameCtnReplayMapInputBlock::Placement() const {
     return placement;
+}
+
+const std::optional<TMUnlimiterBlockChange> &
+CGameCtnReplayMapInputBlock::Change() const {
+    return change;
+}
+
+void CGameCtnReplayMapInputBlock::SetChange(
+        const TMUnlimiterBlockChange &value) {
+    change = value;
+}
+
+void CGameCtnReplayMapInputBlock::SetCoordinate(const GmNat3 &value) {
+    coordinate = value;
 }
 
 CGameCtnReplayMapInputBlock::CGameCtnReplayMapInputBlock(
@@ -100,6 +116,65 @@ void CGameCtnReplayMapInput::Clear() {
     decorationCollection = {};
     decorationAuthor = {};
     blocks.clear();
+    world = EMapWorld::Game;
+    tmunlimiter = {};
+}
+
+void CGameCtnReplayMapInput::SetTMUnlimiter(
+        const TMUnlimiterMapSettings &value) {
+    tmunlimiter = value;
+}
+
+const TMUnlimiterMapSettings &CGameCtnReplayMapInput::TMUnlimiter() const {
+    return tmunlimiter;
+}
+
+void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {
+    world = value;
+}
+
+EMapWorld CGameCtnReplayMapInput::World() const {
+    return world;
+}
+
+void CGameCtnReplayMapInput::PlaceClassicTerrain(
+        const BlockInfoCatalog &catalog) {
+    for (CGameCtnReplayMapInputBlock &block : blocks) {
+        if (!block.Change() || !block.Change()->classicTerrain) continue;
+        const BlockInfoCatalogEntry *entry =
+                BuiltByTMUnlimiter() ? catalog.FindForBlock(block)
+                                             : nullptr;
+        if (entry == nullptr || entry->blockType > EBlockType::Frontier) {
+            TMUnlimiterBlockChange change = *block.Change();
+            change.classicTerrain = false;
+            block.SetChange(change);
+            continue;
+        }
+        GmNat3 coordinate = block.Coordinate();
+        coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
+        block.SetCoordinate(coordinate);
+    }
+}
+
+bool CGameCtnReplayMapInput::BuiltByTMUnlimiter() const {
+    return IsTMUnlimiterWorld(world) ||
+           tmunlimiter.version == ETMUnlimiterVersion::V20;
+}
+
+bool CGameCtnReplayMapInput::AlwaysOnGround(
+        const CGameCtnBlockInfo &blockInfo) const {
+    return IsTMUnlimiterWorld(world) && blockInfo.OnlyStandsOnGround();
+}
+
+bool CGameCtnReplayMapInput::StaysWithoutUnits(
+        const CGameCtnReplayMapInputBlock &block,
+        const CGameCtnBlockInfo &blockInfo,
+        bool ground) const {
+    return IsTMUnlimiterWorld(world) &&
+           !blockInfo.UnitsFit(ground ? 1 : 0,
+                               block.Coordinate(),
+                               block.Direction(),
+                               size);
 }
 
 const GmNat3 &CGameCtnReplayMapInput::Size() const {
