@@ -389,6 +389,25 @@ struct AssetRequest {
 using AssetProvider =
         std::function<Result<AssetBytes>(const AssetRequest &request)>;
 
+// Gives each block file (Model.Block.Gbx) that the player has for the mod
+// TMUnlimiter to `add`, in the order in which the mod finds them. Only asked
+// for a map with blocks that no pack of the game has.
+using CustomBlockProvider =
+        std::function<void(const std::function<void(ByteView file)> &add)>;
+
+// Gives each of the player's map files that holds the map with this identifier
+// to `add`, with its path (UTF-8). Only asked for a replay whose recording is not reproduced: versions
+// 0.6 and 0.7 of TMUnlimiter store things in the map's own file that the copy
+// in a replay has lost.
+using MapFileProvider = std::function<void(
+        const std::string &mapIdentifier,
+        const std::function<void(ByteView file, const std::string &path)>
+                &add)>;
+
+// Whether the player has this texture for the blocks of CustomBlockProvider.
+// Nothing is simulated differently without it: the blocks look plain.
+using BlockTextureCheck = std::function<bool(const std::string &name)>;
+
 bool IsNormalizedAssetIdentifier(std::string_view identifier) noexcept;
 
 enum class ValidationStatus {
@@ -445,6 +464,8 @@ enum class MapWorld : std::uint8_t {
     TMUnlimiter,
     // As its version 1.3.0.2, whose turned blocks differ in the last digits.
     TMUnlimiter1302,
+    // As its version 1.3, which creates the blocks in the opposite order.
+    TMUnlimiter13,
 };
 
 // What TMUnlimiter can put into a map beyond the game's own content.
@@ -525,6 +546,11 @@ struct ValidationReport {
     MapWorld mapWorld = MapWorld::Game;
     // What the map holds that is not simulated: the race runs without it.
     std::vector<TMUnlimiterFeature> notSimulated;
+    // The names of its blocks that neither the game's packs nor the player's
+    // own block files have: the race runs without them.
+    std::vector<std::string> missingBlocks;
+    // The map was completed from the player's own file of it (MapFileProvider).
+    bool usesPlayerMapFile = false;
 };
 
 struct ReplayValidationRequest {
@@ -552,13 +578,20 @@ private:
     struct Impl;
     explicit AssetSource(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
-    friend Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept;
+    friend Result<AssetSource> CreateAssetSource(
+            AssetProvider provider, CustomBlockProvider customBlocks,
+            MapFileProvider mapFiles,
+            BlockTextureCheck blockTextures) noexcept;
     friend Result<ValidationContext> CreateValidationContext(
             AssetSource source) noexcept;
     friend struct detail::PhysicsSandboxAssetSourceAccess;
 };
 
-Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept;
+Result<AssetSource> CreateAssetSource(
+        AssetProvider provider,
+        CustomBlockProvider customBlocks = {},
+        MapFileProvider mapFiles = {},
+        BlockTextureCheck blockTextures = {}) noexcept;
 
 class ValidationContext {
 public:

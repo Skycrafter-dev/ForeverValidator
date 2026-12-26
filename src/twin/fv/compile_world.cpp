@@ -210,9 +210,9 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
     for (std::uint32_t a = 0; a < nActors; ++a) {
         const CudaSceneActor &src = scene.actors[a];
         w::Actor &dst = actors[a];
-        dst.peerZ[0] = src.worldPose.rotation.basisZ.x;
-        dst.peerZ[1] = src.worldPose.rotation.basisZ.y;
-        dst.peerZ[2] = src.worldPose.rotation.basisZ.z;
+        dst.peerZ[0] = src.boostAxis.x;
+        dst.peerZ[1] = src.boostAxis.y;
+        dst.peerZ[2] = src.boostAxis.z;
         dst.peerId = src.installationOrder + 1u;
         dst.group = static_cast<std::uint8_t>(src.itemProperties.collisionGroup);
         dst.purpose = static_cast<std::uint8_t>(src.purpose);

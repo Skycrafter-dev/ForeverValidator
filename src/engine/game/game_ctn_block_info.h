@@ -185,8 +185,9 @@ public:
     void AssignSurfaceToBlockUnits(int isGround);
 
     // TMUnlimiter: a terrain type as an ordinary block. On the ground it has the
-    // terrain's models and one unit above them, in the air one unit alone.
-    CMwNodRef<CGameCtnBlockInfo> MakeClassicTerrain(void) const;
+    // terrain's models and one unit above them, in the air one unit alone, or
+    // nothing when it only stands on the ground.
+    CMwNodRef<CGameCtnBlockInfo> MakeClassicTerrain(bool standsInAir) const;
 
     void ConfigurePlacement(EBlockType type, bool usesCustomSize,
                             BlockPlacementSource source);

@@ -32,9 +32,13 @@ enum ETMUnlimiterContent : std::uint32_t {
     TMUnlimiterUnknown = 1u << 7,
 };
 
+// Block types that players made count as this environment's in every map.
+inline constexpr char TMUnlimiterCustomBlockCollection[] = "Stadium";
+
 // The contents that the world build and the race follow.
 inline constexpr std::uint32_t SimulatedTMUnlimiterContents =
-        TMUnlimiterChangedBlocks | TMUnlimiterChangedDecoration;
+        TMUnlimiterChangedBlocks | TMUnlimiterChangedDecoration |
+        TMUnlimiterCustomBlocks;
 
 // Where a car starts from a start or checkpoint block.
 enum class ETMUnlimiterSpawn : std::uint8_t {
@@ -73,6 +77,8 @@ struct TMUnlimiterBlockChange {
     // The block does not count as a checkpoint to pass.
     bool noCheckpoint = false;
     bool noCollision = false;
+    // Only the picture is gone.
+    bool invisible = false;
 
     bool Any() const {
         return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
@@ -82,7 +88,7 @@ struct TMUnlimiterBlockChange {
                vanillaTerrain || classicMode ||
                spawn != ETMUnlimiterSpawn::Game ||
                respawn != ETMUnlimiterRespawn::Game || noTrigger ||
-               noCheckpoint || noCollision;
+               noCheckpoint || noCollision || invisible;
     }
 };
 
@@ -95,12 +101,18 @@ enum class ETMUnlimiterDecoration : std::uint8_t {
 
 struct TMUnlimiterMapSettings {
     ETMUnlimiterVersion version = ETMUnlimiterVersion::None;
+    // Version 2.0 saved the map and stored the version it is for: None for a
+    // plain map.
+    bool savedByVersion20 = false;
     ETMUnlimiterDecoration decoration = ETMUnlimiterDecoration::Everything;
     GmVec3 decorationOffset{0.0f, 0.0f, 0.0f};
     GmVec3 decorationScale{1.0f, 1.0f, 1.0f};
     bool vanillaMode = false;
     bool noPylons = false;
     bool emptyTrackBase = false;
+    // Terrain placed as blocks is stored where it goes. Otherwise its zone's
+    // height has to be taken off first.
+    bool terrainStoredInPlace = false;
     // ETMUnlimiterContent bits.
     std::uint32_t contents = 0u;
     // The blocks come behind something that cannot be read (compiled scripts,

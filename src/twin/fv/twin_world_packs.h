@@ -21,8 +21,12 @@
 #include <vector>
 
 #include "car_force_consts.h"
+#include "compile_car.h"
+#include "engine/game/race_clip_plan.h"
+#include "race_clip_cars.h"
 #include "atlas_stage.h"
 #include "cc_stage.h"
+#include "tw_sized_collision.h"
 #include "tw_collide.h"
 #include "tw_race.h"
 #include "tw_state_golden.h"
@@ -38,6 +42,14 @@ struct TwinWorldPacks {
     tw::world::WorldPack pack;
     tw::world::WorldPackView view;
     tw::model::CarForceConsts car{};
+    // A map whose clips or triggers change the car: its cars (cars[0] == car) and the plan the tables point into
+    std::vector<tw::model::CarForceConsts> clipCars;
+    std::vector<RaceClipCars::Car> clipCarOrigins;      // of each: the setups in the plan that it is made of
+    std::vector<std::uint32_t> clipCarsAfterRespawn;    // of each; none: always cars[0]
+    std::vector<tw::collide::CarShapes> clipShapes;   // one of clipCars each when their sizes differ, else none
+    std::vector<float> clipScales;
+    RaceClipPlan clipPlan;
+    tw::model::TwinRaceClips clips{};
     tw::model::WaterZone water{};
     std::vector<std::uint8_t> waterCells;
     tw::race::TwRaceMap race{};
@@ -54,7 +66,9 @@ struct TwinWorldPacks {
     bool useC = false;
     std::string collisionName;   // the stage's name (tw_collision_choice.h)
     std::unique_ptr<tw::atlas::AtlasCollision> collisionAtlas;   // E's atlas stage ("atlas", gen2 S1)
+    std::unique_ptr<tw::collision_choice::SizedCollision> collisionSized;   // clipShapes: that stage for each size
     const tw::step::CollisionStage *Stage() const {
+        if (collisionSized) return collisionSized.get();
         if (collisionAtlas) return collisionAtlas.get();
         return useC ? static_cast<const tw::step::CollisionStage *>(&collisionC) : static_cast<const tw::step::CollisionStage *>(&collision);
     }
@@ -62,6 +76,7 @@ struct TwinWorldPacks {
     double sceneMs = 0.0, worldMs = 0.0, carMs = 0.0;
 
     const tw::model::WaterZone *Water() const { return water.enabled ? &water : nullptr; }
+    const tw::model::TwinRaceClips *Clips() const { return clipCars.empty() ? nullptr : &clips; }
 };
 
 }  // namespace tw::fv

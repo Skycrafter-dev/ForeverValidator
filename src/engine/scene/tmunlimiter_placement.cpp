@@ -88,6 +88,11 @@ void Turn(GmMat3 &rotation, const TMUnlimiterBlockChange &change) {
     }
 }
 
+bool HasOffset(const TMUnlimiterBlockChange &change) {
+    return change.offset.x != 0.0f || change.offset.y != 0.0f ||
+           change.offset.z != 0.0f;
+}
+
 bool HasRotation(const TMUnlimiterBlockChange &change) {
     return change.rotation.x != 0.0f || change.rotation.y != 0.0f ||
            change.rotation.z != 0.0f;
@@ -189,6 +194,24 @@ void MoveAndTurn(const TMUnlimiterBlockChange &change, GmIso4 &location) {
     }
 }
 
+// A mirrored block keeps its sign in the location; its size is in its mesh.
+void Mirror(const TMUnlimiterBlockChange &change, GmMat3 &rotation) {
+    if (change.scale.x < 0.0f) {
+        rotation.basisX = GmMath::Negate(rotation.basisX);
+    }
+    if (change.scale.y < 0.0f) {
+        rotation.basisY = GmMath::Negate(rotation.basisY);
+    }
+    if (change.scale.z < 0.0f) {
+        rotation.basisZ = GmMath::Negate(rotation.basisZ);
+    }
+}
+
+bool RewritesTurn(const TMUnlimiterBlockChange &change) {
+    return HasScale(change) && change.version == ETMUnlimiterVersion::V13 &&
+           !OnlyInverted(change);
+}
+
 }  // namespace
 
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
@@ -206,34 +229,52 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
     if (OnlyInverted(change)) {
         return;
     }
-    if (HasScale(change) && change.version == ETMUnlimiterVersion::V13) {
+    if (RewritesTurn(change)) {
         location.rotation = DirectionV13(direction);
     }
     MoveAndTurn(change, location);
-    // A mirrored block keeps its sign here; its size is in its mesh.
-    if (change.scale.x < 0.0f) {
-        location.rotation.basisX = GmMath::Negate(location.rotation.basisX);
-    }
-    if (change.scale.y < 0.0f) {
-        location.rotation.basisY = GmMath::Negate(location.rotation.basisY);
-    }
-    if (change.scale.z < 0.0f) {
-        location.rotation.basisZ = GmMath::Negate(location.rotation.basisZ);
-    }
+    Mirror(change, location.rotation);
 }
 
-void ApplyTMUnlimiterLinkChange(const TMUnlimiterBlockChange &change,
-                                GmIso4 &blockLocation,
-                                GmIso4 &link) {
+std::optional<GmMat3> TMUnlimiterBoundsRotation(
+        const TMUnlimiterBlockChange &change,
+        const GmIso4 &gameLocation) {
+    if (!RewritesTurn(change)) return std::nullopt;
+    GmIso4 location = gameLocation;
+    MoveAndTurn(change, location);
+    Mirror(change, location.rotation);
+    return location.rotation;
+}
+
+float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change) {
+    return OnlyInverted(change) ? 1.0f : std::fabs(change.scale.z);
+}
+
+GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
+                                 const GmIso4 &blockLocation) {
+    GmIso4 location = blockLocation;
     if (change.version == ETMUnlimiterVersion::V11) {
-        MoveAndTurn(change, blockLocation);
-    } else if (change.version == ETMUnlimiterVersion::V13 &&
-               !OnlyInverted(change)) {
+        MoveAndTurn(change, location);
+    }
+    return location;
+}
+
+GmIso4 TMUnlimiterTriggerLocation(const TMUnlimiterBlockChange &change,
+                                  const GmIso4 &blockLocation,
+                                  GmIso4 link,
+                                  bool linkIsActive) {
+    if (change.version == ETMUnlimiterVersion::V11 && !linkIsActive &&
+        (HasOffset(change) || HasRotation(change))) {
+        return TMUnlimiterHelperLocation(change, blockLocation);
+    }
+    if (change.version == ETMUnlimiterVersion::V13 && !OnlyInverted(change)) {
         link.translation = Scaled(
                 link.translation,
                 {std::fabs(change.scale.x), std::fabs(change.scale.y),
                  std::fabs(change.scale.z)});
     }
+    link.Mult(blockLocation);
+    return link;
 }
 
 StaticSolidPrototype ChangedTMUnlimiterSolid(
@@ -241,12 +282,14 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         const TMUnlimiterBlockShape &shape,
         TMUnlimiterBlockPart part,
         const StaticSolidPrototype &prototype) {
-    // Version 2.0 leaves the triggers and the helper as the game has them.
+    // Version 2.0 only scales the triggers, around their own origin, and leaves
+    // the helper as the game has it.
     const bool model = part == TMUnlimiterBlockPart::Model ||
                        change.version != ETMUnlimiterVersion::V20;
     const bool only = OnlyInverted(change);
     const bool invert = change.inverted && model;
-    const bool scale = HasScale(change) && !only && model;
+    const bool scale = HasScale(change) && !only &&
+                       (model || part == TMUnlimiterBlockPart::Trigger);
     const bool noCollision =
             (change.noCollision && !only) ||
             (change.noTrigger && part == TMUnlimiterBlockPart::Trigger);
@@ -262,17 +305,7 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         return prototype;
     }
     if (invert) {
-        if (change.version >= ETMUnlimiterVersion::V13) {
-            InvertSolidTree(*tree, shape);
-        } else {
-            // Before 1.3 the root kept its place: a block whose road is on the
-            // root itself does not turn over.
-            for (u32 index = 0u; index < tree->GetChildCount(); ++index) {
-                if (CPlugTree *child = tree->GetChild(index)) {
-                    InvertSolidTree(*child, shape);
-                }
-            }
-        }
+        InvertSolidTree(*tree, shape);
     }
     if (origin) {
         GmIso4 location;
@@ -391,4 +424,18 @@ GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
         TurnUpToV13(spawn.rotation, change);
     }
     return spawn;
+}
+
+GmMat3 TMUnlimiterTypeSpawnRotation(const GmVec3 &degrees) {
+    GmMat3 rotation = IdentityRotation();
+    GmMat3 turn = IdentityRotation();
+    turn.RotateX(AngleFromDegrees(degrees.x));
+    rotation.LeftMult(turn);
+    turn = IdentityRotation();
+    turn.RotateY(AngleFromDegrees(degrees.y));
+    rotation.LeftMult(turn);
+    turn = IdentityRotation();
+    turn.RotateZ(AngleFromDegrees(degrees.z));
+    rotation.LeftMult(turn);
+    return rotation;
 }

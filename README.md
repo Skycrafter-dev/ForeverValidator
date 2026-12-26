@@ -106,6 +106,17 @@ Nations Forever (TMNF) replays are Stadium replays and validate the same way
 with United game files.
 No game files are included in this repository.
 
+Some TMUnlimiter maps need two more folders of the player's own TrackMania
+documents folder (`Documents/TmForever`). They are found by themselves when
+they are in the usual place, or can be given:
+
+- `--blocks-dir`: the `Blocks` folder, with the blocks players made. A replay
+  only names them. Blocks that are not found are listed in the report as
+  `missing_blocks`.
+- `--tracks-dir`: the `Tracks` folder. TMUnlimiter 0.6 and 0.7 keep some block
+  changes only in the map's own file, so such a replay can only be followed
+  with that map in the folder.
+
 ## Supported content
 
 | Environment | Snow | Desert | Rally | Island | Coast | Bay | Stadium |
@@ -115,7 +126,16 @@ No game files are included in this repository.
 Any car on any environment (all 49 combinations), picked from the replay
 itself. Race, Platform, Puzzle and Stunts modes, including shortcut and
 multilap maps. Stunt scores are simulated, not copied from the replay.
-TMUnlimiter, custom cars and custom physics are not supported.
+Custom cars and custom physics are not supported.
+
+Replays driven with the mod TMUnlimiter and maps made with it are recognised:
+their blocks are placed as the mod places them, and the clips and triggers that
+change the car run on every backend but Vulkan. Block types made by players are
+read from the `Blocks` folder of the player's TrackMania documents. Scripts,
+moving blocks and random starts are not simulated; the report names what a map
+has of them (`tmunlimiter_not_simulated`) and the blocks that were not found
+(`missing_blocks`). Textures that players drew for them only matter to a viewer:
+the sandbox names those that the folder `Blocks/Textures` does not have.
 
 Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as

@@ -39,6 +39,29 @@ StaticSceneModel::ItemProperties() const {
     return itemProperties_;
 }
 
+void StaticSceneModel::SetForwardLength(float length) {
+    forwardLength_ = length;
+}
+
+void StaticSceneModel::SetBoundsRotation(
+        const std::optional<GmMat3> &rotation) {
+    boundsRotation_ = rotation;
+}
+
+const std::optional<GmMat3> &StaticSceneModel::BoundsRotation() const {
+    return boundsRotation_;
+}
+
+float StaticSceneModel::ForwardLength() const {
+    return forwardLength_;
+}
+
+GmVec3 StaticSceneModel::BoostAxis() const {
+    const GmVec3 &forward = worldIso_.rotation.basisZ;
+    return {forward.x * forwardLength_, forward.y * forwardLength_,
+            forward.z * forwardLength_};
+}
+
 void StaticSceneModel::SetCheckpoint(
         CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity identity,
         std::optional<GmIso4> spawnIso) {

@@ -1,11 +1,14 @@
 #include "simulation/runtime/replay_vehicle_simulation.h"
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "engine/physics/geometry/plug_surface_material_library.h"
 #include "simulation/runtime/replay_vehicle_assembly.h"
 #include "simulation/runtime/replay_validation_spawn.h"
+#include "engine/game/replay_vehicle_dyna_definition.h"
 #include "engine/game/trackmania_race.h"
+#include "engine/scene/scene_vehicle_math.h"
 ReplayVehicleSimulation::ReplayVehicleSimulation(CTrackManiaRace &race)
     : race_(race) {
   tuning_.ResetToDefaults();
@@ -24,6 +27,108 @@ ReplayVehicleSimulation::~ReplayVehicleSimulation() {
 void ReplayVehicleSimulation::InstallActiveTuning() {
   tuningContainer_.SetActiveTuning(tuning_);
   car_.TuningsSet(&tuningContainer_);
+}
+
+void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
+  clipTunings_.clear();
+  raceClipProgress_ = {};
+  raceClips_ = plan.Active() ? &plan : nullptr;
+  if (raceClips_ == nullptr) {
+    return;
+  }
+  // The first setup is the original car, which tuning_ holds.
+  clipTunings_.reserve(plan.setups.size() - 1u);
+  for (std::size_t index = 1u; index < plan.setups.size(); ++index) {
+    auto clipTuning = std::make_unique<ClipTuning>();
+    clipTuning->tuning.ResetToDefaults();
+    clipTuning->unusedStruct.ResetSimulationState();
+    clipTuning->installation.Install(plan.setups[index].tuning,
+                                     clipTuning->tuning,
+                                     clipTuning->unusedStruct);
+    clipTunings_.push_back(std::move(clipTuning));
+  }
+}
+
+CSceneVehicleCarTuning &ReplayVehicleSimulation::CurrentTuning() noexcept {
+  return raceClipProgress_.setup == 0u
+             ? tuning_
+             : clipTunings_[raceClipProgress_.setup - 1u]->tuning;
+}
+
+const CSceneVehicleCarTuning &
+ReplayVehicleSimulation::CurrentTuning() const noexcept {
+  return raceClipProgress_.setup == 0u
+             ? tuning_
+             : clipTunings_[raceClipProgress_.setup - 1u]->tuning;
+}
+
+void ReplayVehicleSimulation::InstallCurrentSetup() noexcept {
+  tuningContainer_.SetActiveTuning(CurrentTuning());
+  car_.SetLinearSpeedCap(CurrentSetup().linearSpeedCap);
+  if (raceClips_->changesScale) {
+    SetWheelScale(CurrentSetup().scale);
+    collisionModel_.SetScale(CurrentSetup().scale);
+  }
+}
+
+// The wheels take their new places at the start of the next step, when the game
+// puts each at its rest point less its damper's travel.
+void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
+  for (u32 index = 0u; index < wheelSizes_.size(); ++index) {
+    CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
+    const WheelSize &size = wheelSizes_[index];
+    wheel.surfaceHandler.SetRestPose(
+        wheel.surfaceHandler.RestRotation(),
+        {size.restPoint.x * scale, size.restPoint.y * scale,
+         size.restPoint.z * scale});
+    if (raceClips_->WaitsForStart()) {
+      // Only version 2.0, which has the triggers.
+      wheel.rollingRadius = size.rollingRadius * scale;
+    }
+  }
+}
+
+void ReplayVehicleSimulation::UpdateBody() noexcept {
+  // Version 2.0 works it out with the wheels of a car of the usual size.
+  const bool usualSize =
+      raceClips_->changesScale && raceClips_->WaitsForStart();
+  if (usualSize) {
+    SetWheelScale(1.0f);
+  }
+  car_.UpdateBodyFromTuning();
+  if (usualSize) {
+    SetWheelScale(CurrentSetup().scale);
+  }
+}
+void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
+                                           ReplayVehicleBody &body) {
+  if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
+      (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
+    return;
+  }
+  // The race's time is 0 during the countdown.
+  const std::uint32_t raceTimeMs =
+      raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
+          ? timeMs - *raceStartTimeMs_
+          : 0u;
+  CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
+  GmVec3 localSpeed;
+  body.Dyna().GetLocalLinearSpeed(localSpeed);
+  const RaceCarUpdate update = raceClips_->Advance(
+      {state.rotation, state.position},
+      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale, raceTimeMs,
+      raceClipProgress_, state.linearSpeed);
+  if (update.setup) {
+    InstallCurrentSetup();
+  }
+  if (update.body) {
+    UpdateBody();
+  }
+}
+
+void ReplayVehicleSimulation::ResetRaceClips() {
+  raceClips_->Reset(raceClipProgress_);
+  InstallCurrentSetup();
 }
 
 void ReplayVehicleSimulation::ApplyControls(
@@ -62,57 +167,16 @@ ReplayVehicleSimulation::BuildDynaParameters() const {
   if (wheelCount == 0u) {
     return std::nullopt;
   }
-
-  GmVec3 minimum = car_.WheelAt(0u).surfaceHandler.RestPoint();
-  GmVec3 maximum = minimum;
-  float bottomYSum = minimum.y - car_.WheelAt(0u).rollingRadius;
-  for (u32 index = 1u; index < wheelCount; ++index) {
+  std::vector<GmVec3> restPoints;
+  std::vector<float> rollingRadii;
+  for (u32 index = 0u; index < wheelCount; ++index) {
     const CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
-    const GmVec3 point = wheel.surfaceHandler.RestPoint();
-    if (point.x < minimum.x)
-      minimum.x = point.x;
-    if (point.y < minimum.y)
-      minimum.y = point.y;
-    if (point.z < minimum.z)
-      minimum.z = point.z;
-    if (maximum.x < point.x)
-      maximum.x = point.x;
-    if (maximum.y < point.y)
-      maximum.y = point.y;
-    if (maximum.z < point.z)
-      maximum.z = point.z;
-    bottomYSum = bottomYSum + (point.y - wheel.rollingRadius);
+    restPoints.push_back(wheel.surfaceHandler.RestPoint());
+    rollingRadii.push_back(wheel.rollingRadius);
   }
-
-  GmBoxAligned wheelBounds;
-  wheelBounds.SetMinMax(minimum, maximum);
-
-  ReplayDynaParameters parameters;
-  parameters.mass = tuning_.bodyAirResponse.solidPhysicalMass;
-  parameters.linearDampingScale = 0.0f;
-  parameters.angularDampingScale = 0.0f;
-  parameters.maxStepDistance =
-      tuning_.bodyAirResponse.solidPhysicalResponseCoefB;
-  parameters.forceScale = tuning_.bodyAirResponse.groundedSolidFeedback1;
-  parameters.localCenterOfMass = wheelBounds.center;
-  parameters.localCenterOfMass.y =
-      (1.0f / static_cast<float>(wheelCount)) * bottomYSum +
-      tuning_.bodyAirResponse.solidCenterYOffset;
-  parameters.localCenterOfMass.z =
-      wheelBounds.center.z +
-      tuning_.bodyAirResponse.solidCenterZHalfExtentScale *
-          wheelBounds.halfExtents.z;
-
-  const float width = tuning_.bodyAirResponse.solidInertiaBoxSize.x * 2.0f;
-  const float height = tuning_.bodyAirResponse.solidInertiaBoxSize.y * 2.0f;
-  const float length = 2.0f * tuning_.bodyAirResponse.solidInertiaBoxSize.z;
-  const float inertiaScale =
-      (1.0f / tuning_.bodyAirResponse.solidInertiaMass) * 12.0f;
-  parameters.inverseBodyInertia.SetDiagonal(
-      inertiaScale / (height * height + length * length),
-      inertiaScale / (length * length + width * width),
-      inertiaScale / (width * width + height * height));
-  return parameters;
+  return VehicleBodyFromTuning(CurrentTuning().bodyAirResponse,
+                               restPoints.data(), rollingRadii.data(),
+                               wheelCount);
 }
 
 void ReplayVehicleSimulation::ApplyTransitionActions(
@@ -127,6 +191,7 @@ void ReplayVehicleSimulation::ApplyTransitionActions(
     car_.BeginRaceSimulation();
   }
   if (tick.actions.resetAtRaceStart) {
+    raceStartTimeMs_ = tick.timeMs;
     car_.SetTurboRouletteTickOrigin(tick.timeMs);
     car_.VehicleBlockSpeedSet(0);
     car_.VehicleReset();
@@ -143,6 +208,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   const VehicleSimulationDefinition &vehicleDefinition = definition.vehicle;
   InstallReplayVehicleInitialParameters(vehicleDefinition.initialParameters,
                                         car_);
+  car_.SetRaceClock(definition.raceClockMs);
   ApplyControls(tick.controls);
   if (tick.actions.establishRaceSpawn) {
     const GmIso4 initialSpawn = body.CaptureCurrentFrame().Location();
@@ -156,6 +222,8 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
                               vehicleStruct_);
   InstallReplayVehicleWheels(vehicleDefinition.wheels, car_, vehicleStruct_);
   InstallActiveTuning();
+  PrepareRaceClips(definition.raceClips);
+  raceStartTimeMs_.reset();
 
   for (u32 index = 0u; index < car_.WheelGetCount(); ++index) {
     CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
@@ -163,6 +231,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
     wheel.realTimeState.peerCorpusId = {};
   }
   if (tick.actions.resetAtRaceStart) {
+    raceStartTimeMs_ = tick.timeMs;
     car_.SetTurboRouletteTickOrigin(tick.timeMs);
     car_.VehicleBlockSpeedSet(0);
     car_.VehicleReset();
@@ -184,6 +253,13 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
                                        vehicleDefinition.wheels, car_);
   }
 
+  wheelSizes_.clear();
+  for (u32 index = 0u; index < car_.WheelGetCount(); ++index) {
+    const CSceneVehicleCar::SSimulationWheel &wheel = car_.WheelAt(index);
+    wheelSizes_.push_back(
+        {wheel.surfaceHandler.RestPoint(), wheel.rollingRadius});
+  }
+
   car_.AttachPhysicsItem(body.Item());
   car_.BindVehicleStruct(vehicleStruct_);
   materials_.Install(car_, vehicleDefinition.materials);
@@ -198,13 +274,28 @@ void ReplayVehicleSimulation::PrepareStep(
     const ReplayControlTick &tick, ReplayVehicleBody &body) {
   ApplyTransitionActions(tick, body);
   body.InstallPhysicalParameters(body.CaptureDynaParameters());
+  RunStartTriggers(tick, body);
 }
 
-bool ReplayVehicleSimulation::Respawn(ReplayVehicleBody &body) {
+void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
+                                               ReplayVehicleBody &body) {
+  if (tick.actions.resetAtRaceStart && raceClips_ != nullptr &&
+      raceClips_->WaitsForStart()) {
+    RunRaceClips(tick.timeMs, body);
+  }
+}
+
+bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
+                                      ReplayVehicleBody &body) {
   if (!race_.HasRespawnLocation()) {
     return false;
   }
 
+  const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
+  if (triggers) {
+    ResetRaceClips();
+    UpdateBody();
+  }
   const CSceneVehicleCar::SControlInput controls = car_.ControlInput();
   car_.VehicleReset();
 
@@ -221,6 +312,10 @@ bool ReplayVehicleSimulation::Respawn(ReplayVehicleBody &body) {
   }
   dyna.SetLocation(race_.RespawnLocation());
   car_.ApplyControlInput(controls);
+  if (raceClips_ != nullptr && !triggers) {
+    ResetRaceClips();
+  }
+  RunRaceClips(timeMs, body);
   return true;
 }
 
@@ -242,11 +337,16 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
         RuntimeClone &clone) const {
     car_.CaptureRuntimeClone(clone.car);
     wheelSurfaces_.CaptureRuntimeClone(clone.wheelSurfaces);
+    clone.raceClips = raceClipProgress_;
+    clone.carScale = CarScale();
+    clone.raceStartTimeMs = raceStartTimeMs_;
 }
 
 bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
         const RuntimeClone &clone) const noexcept {
-    return car_.CanRestoreRuntimeClone(clone.car) &&
+    return (raceClips_ == nullptr ||
+            clone.raceClips.setup < raceClips_->setups.size()) &&
+           car_.CanRestoreRuntimeClone(clone.car) &&
            wheelSurfaces_.CanRestoreRuntimeClone(
                    clone.wheelSurfaces, car_);
 }
@@ -255,4 +355,9 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
         const RuntimeClone &clone) noexcept {
     car_.RestoreRuntimeClone(clone.car);
     wheelSurfaces_.RestoreRuntimeClone(clone.wheelSurfaces, car_);
+    if (raceClips_ != nullptr) {
+        raceClipProgress_ = clone.raceClips;
+        raceStartTimeMs_ = clone.raceStartTimeMs;
+        InstallCurrentSetup();
+    }
 }

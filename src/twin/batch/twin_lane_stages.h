@@ -146,7 +146,7 @@ public:
     bool SpeculateChanged(const model::TwinState &s, step::TickContext &t) { return St().SpeculateChanged(s, t); }
     void SpeculateEnd(model::TwinState &s, step::TickContext &t, bool keep) { St().SpeculateEnd(s, t, keep); }
     void TickEnd(model::TwinState &s, step::TickContext &t, const step::FinishSubstep &f) {
-        St().TickEnd(s, t, f);
+        St().EndRaceTick(s, t, f);   // the runner runs the map's clips after it (Policy::clips)
         ++tick_;
     }
 

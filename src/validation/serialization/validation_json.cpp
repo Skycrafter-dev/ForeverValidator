@@ -253,6 +253,8 @@ void AppendValidationResultJson(
         json.Append(",\"map_world\":\"tmunlimiter\"");
     } else if (report.mapWorld == MapWorld::TMUnlimiter1302) {
         json.Append(",\"map_world\":\"tmunlimiter-1.3.0.2\"");
+    } else if (report.mapWorld == MapWorld::TMUnlimiter13) {
+        json.Append(",\"map_world\":\"tmunlimiter-1.3\"");
     }
     if (!report.notSimulated.empty()) {
         json.Append(",\"tmunlimiter_not_simulated\":[");
@@ -263,6 +265,18 @@ void AppendValidationResultJson(
                     TMUnlimiterFeatureName(report.notSimulated[index]));
         }
         json.Append("]");
+    }
+    if (!report.missingBlocks.empty()) {
+        json.Append(",\"missing_blocks\":[");
+        for (std::size_t index = 0u; index < report.missingBlocks.size();
+             ++index) {
+            if (index != 0u) json.Append(",");
+            json.AppendJsonString(report.missingBlocks[index].c_str());
+        }
+        json.Append("]");
+    }
+    if (report.usesPlayerMapFile) {
+        json.Append(",\"uses_player_map_file\":true");
     }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);

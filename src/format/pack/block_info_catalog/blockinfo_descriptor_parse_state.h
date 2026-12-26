@@ -82,6 +82,7 @@ struct BlockInfoParsedMobil {
     u32 collisionUsesInitialTransform = 0u;
     u32 isSceneObjectLinkMobil = 0u;
     u32 hasSceneLinkIso4 = 0u;
+    u32 sceneLinkIsActive = 1u;
     float blockInfoIso4A[12]{};
     float blockInfoIso4B[12]{};
     float sceneLinkIso4[12]{};
@@ -118,7 +119,8 @@ public:
                        const BlockInfoParsedHmsState *hmsState);
     void ApplySceneLinkIso4ToAppendedRaceTriggerModels(
             u32 firstMobil,
-            const float iso[12]);
+            const float iso[12],
+            u32 isActive);
     void MarkAppendedRaceTrigger(u32 firstMobil);
     void MarkAppendedSceneObjectLink(u32 firstMobil);
     void MarkAppendedMotionChangesLocations(u32 firstMobil);

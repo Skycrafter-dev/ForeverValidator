@@ -8,6 +8,7 @@
 
 #include <forevervalidator/finish_time.h>
 
+#include "engine/game/race_clip_steps.h"
 #include "engine/game/trackmania_race.h"
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_physics_world.h"
@@ -233,6 +234,36 @@ struct HipRaceState : HipRacePhysicsState {
     HipFixedArray<ReplayStuntEvent, 2048u> stuntEvents{};
 };
 
+// What the map's race clips did to the car so far: RaceClipProgress and the
+// start of the race, without padding.
+struct HipRaceClipState {
+    std::uint64_t started = 0u;
+    std::uint32_t setup = 0u;
+    std::int32_t lastClip = RaceClipProgress::None;
+    std::uint16_t crossing = 0u;
+    std::uint16_t waited = 0u;
+    std::uint32_t raceStarted = 0u;
+    std::uint32_t raceStartTimeMs = 0u;
+    float carScale = 1.0f;  // of the setup
+
+    FV_RACE_CLIP_HD RaceClipProgress Progress() const {
+        RaceClipProgress progress;
+        progress.setup = setup;
+        progress.lastClip = lastClip;
+        progress.started = started;
+        progress.crossing = crossing;
+        progress.waited = waited;
+        return progress;
+    }
+    FV_RACE_CLIP_HD void SetProgress(const RaceClipProgress &progress) {
+        setup = progress.setup;
+        lastClip = progress.lastClip;
+        started = progress.started;
+        crossing = progress.crossing;
+        waited = progress.waited;
+    }
+};
+
 struct HipCandidatePhysicsState {
     static constexpr std::uint32_t SchemaVersion = 11u;
 
@@ -250,6 +281,8 @@ struct HipCandidatePhysicsState {
     bool firstStep = true;
     bool stuntsEnabled = false;
     std::uint8_t reserved[5]{};
+    // The Vulkan programs know the state without it (VulkanCandidateState).
+    HipRaceClipState raceClips{};
 };
 
 struct HipCandidateState : HipCandidatePhysicsState {

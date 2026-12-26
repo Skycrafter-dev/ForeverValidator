@@ -111,6 +111,17 @@ void BlockInfoCatalog::SetFindsBlocksOfAllEnvironments(bool value) {
 const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
         const CGameCtnReplayMapInputBlock &block,
         bool *ambiguous) const {
+    if (block.CustomAuthor().has_value()) {
+        if (ambiguous != nullptr) *ambiguous = false;
+        for (const BlockInfoCatalogEntry &entry : entries_) {
+            if (!entry.author.empty() &&
+                entry.author == *block.CustomAuthor() &&
+                block.Identifier().NameEquals(entry.identifier)) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
     const BlockInfoCatalogEntry *own = FindInOwnCollection(block, ambiguous);
     if (own != nullptr || !findsBlocksOfAllEnvironments_ ||
         !block.Identifier().HasName()) {
@@ -118,6 +129,37 @@ const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
     }
     for (const BlockInfoCatalogEntry &entry : entries_) {
         if (block.Identifier().NameEquals(entry.identifier)) return &entry;
+    }
+    return nullptr;
+}
+
+TerrainBlockName ReadTerrainBlockName(const std::string &blockName) {
+    constexpr std::uint32_t variants = 14u;
+    TerrainBlockName result;
+    const std::size_t line = blockName.rfind('_');
+    if (line == std::string::npos || line == 0u) return result;
+    const std::string ending = blockName.substr(line + 1u);
+    if (ending != "Custom") {
+        for (std::uint32_t variant = 0u; variant < variants; ++variant) {
+            if (ending == std::to_string(variant)) result.variant = variant;
+        }
+        if (!result.variant) return result;
+    }
+    result.terrain = blockName.substr(0u, line);
+    return result;
+}
+
+const BlockInfoCatalogEntry *BlockInfoCatalog::FindTerrainOfCustomBlock(
+        const CGameCtnReplayMapInputBlock &block) const {
+    const TerrainBlockName name =
+            ReadTerrainBlockName(block.Identifier().Name());
+    if (name.terrain.empty()) return nullptr;
+    for (const BlockInfoCatalogEntry &entry : entries_) {
+        if (entry.identifier == name.terrain &&
+            (name.variant ? entry.blockType == EBlockType::Frontier
+                          : entry.blockType <= EBlockType::Frontier)) {
+            return &entry;
+        }
     }
     return nullptr;
 }

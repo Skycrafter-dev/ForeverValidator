@@ -141,6 +141,7 @@ std::shared_ptr<const TwinWorld> TwinWorldFactory::Make(std::unique_ptr<TwinWorl
             in.shapes = &impl->packs->shapes;
             in.collisionStage = impl->packs->collisionName.c_str();
             in.car = impl->model.car;
+            in.clips = impl->model.clips;
             in.water = impl->model.water;
             in.race = impl->model.race;
             in.policy = impl->model.policy;

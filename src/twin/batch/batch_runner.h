@@ -59,6 +59,7 @@
 
 #include "forces.h"
 #include "policy.h"
+#include "race_clip_cars.h"
 #include "response.h"
 #include "response_lanes.h"
 #include "stages.h"
@@ -90,6 +91,7 @@ template <int L>
 struct LaneRead {
     const model::TwinState *aos = nullptr;     // current AoS copy, or null
     const model::TwinLanes<L> *lanes = nullptr;
+    const model::RaceClipState *raceClips = nullptr;   // no lane field: always from here
     int lane = 0;
 
     static int Field(const char *member) {     // index into TwinFields(), -1 if unknown
@@ -172,6 +174,7 @@ struct Policy {
     int forcesMinLanes = 3;    // forces + integrate: lanes in a wide tick
     int respondMinLanes = 4;   // response: those of them with contacts this substep
     const LaneDetect *detect = nullptr;   // batch collision; null: LS::Detect per lane
+    const model::TwinRaceClips *clips = nullptr;   // a map's clips change the car: its constants per lane (null: k)
     // Idea 5 (docs/twin/collision-ideas-x2.md), 16 lanes with a detector that proves (FreeLever() >= 0): a lane whose
     // detection has no candidate asks for a proof that the region its shapes sweep along v * (the rest of the tick +
     // freeTicksAhead ticks), grown by an allowance, holds no candidate either (DetectRows16); while its pose provably
@@ -236,6 +239,7 @@ template <class LS>
 struct AloneStages {
     LS &ls;
     const model::CarForceConsts &k;
+    const model::TwinRaceClips *clips;
     const model::WaterZone *water;
     model::RespTick &respTick;
     model::M3 Rpost{};
@@ -246,8 +250,12 @@ struct AloneStages {
     float tickDt = step::kTickDt;
     bool subcycled = false;                    // L8 ran this substep's forces + integration
 
-    AloneStages(LS &l, const model::CarForceConsts &kk, const model::WaterZone *w, model::RespTick &rt)
-        : ls(l), k(kk), water(w), respTick(rt) {}
+    AloneStages(LS &l, const model::CarForceConsts &kk, const model::WaterZone *w, model::RespTick &rt,
+                const model::TwinRaceClips *c = nullptr)
+        : ls(l), k(kk), clips(c), water(w), respTick(rt) {}
+    TW_INLINE const model::CarForceConsts &Car(const model::TwinState &s) const {
+        return clips == nullptr ? k : clips->cars[s.raceClips.setup];
+    }
 
     TW_INLINE void TickBegin(model::TwinState &s, step::TickContext &t) {
         ls.TickBegin(s, t);
@@ -266,31 +274,31 @@ struct AloneStages {
             bool first = true;
             step::ForEachSubstepDt(planned.nFv, h, [&](std::uint32_t, float hi) {
                 model::CarForceOut o;
-                model::CarForcesR(k, water, s, t.in, hi, o, ls.BodyRot(s));
-                IntegrateBody(k, s, o, hi, &Rpost);
+                model::CarForcesR(Car(s), water, s, t.in, hi, o, ls.BodyRot(s));
+                IntegrateBody(Car(s), s, o, hi, &Rpost);
                 if (first) out = o;
                 first = false;
             });
             subcycled = true;
             return;
         }
-        model::CarForcesR(k, water, s, t.in, h, out, ls.BodyRot(s));
+        model::CarForcesR(Car(s), water, s, t.in, h, out, ls.BodyRot(s));
     }
     TW_INLINE void Integrate(model::TwinState &s, const model::CarForceOut &f, float h) {
         if (subcycled) {   // L8 already integrated the tick
             subcycled = false;
             return;
         }
-        IntegrateBody(k, s, f, h, &Rpost);
+        IntegrateBody(Car(s), s, f, h, &Rpost);
         if (BallisticApplies(ls.Ballistic(), nFv, h, tickDt)) {
             const float c = BallisticScale(nFv, h);
-            for (int i = 0; i < 3; ++i) s.pos[i] = s.pos[i] + (f.force[i] * k.invMass) * c;
+            for (int i = 0; i < 3; ++i) s.pos[i] = s.pos[i] + (f.force[i] * Car(s).invMass) * c;
         }
     }
     TW_INLINE void Detect(const model::TwinState &s, step::SubstepContacts &out) { ls.Detect(s, out); }
     TW_INLINE void Respond(model::TwinState &s, const step::SubstepPose &pose, const step::SubstepContacts &c,
                            model::RespOut &out) {
-        model::RespondR(k, s, Rpost, RotOfColumns(pose.rot), c.c, c.n, respTick, out);
+        model::RespondR(Car(s), s, Rpost, RotOfColumns(pose.rot), c.c, c.n, respTick, out);
     }
     TW_INLINE void RaceHits(model::TwinState &s, const step::SubstepContacts &c, const model::RespOut &r, step::TickContext &t) {
         ls.RaceHits(s, c, r, t);
@@ -307,6 +315,7 @@ struct AloneStages {
     }
     TW_INLINE void TickEnd(model::TwinState &s, step::TickContext &t, const step::FinishSubstep &finish) {
         ls.TickEnd(s, t, finish);
+        if (clips != nullptr) model::RunRaceClips(*clips, s, ls.BodyRot(s));
     }
 };
 
@@ -314,11 +323,12 @@ struct AloneStages {
 // state, TickContext) after every tick; false stops. Returns the substeps run.
 template <class LS, class Evaluate>
 inline std::uint64_t RunAlone(const model::CarForceConsts &k, const model::WaterZone *water, LS &ls, const Candidate &c,
-                              model::TwinState &s, LaneStatus *status, Evaluate &&evaluate) {
+                              model::TwinState &s, LaneStatus *status, Evaluate &&evaluate,
+                              const model::TwinRaceClips *clips = nullptr) {
     std::memcpy(&s, &c.start, sizeof s);
     ls.Bind(c);
     model::RespTick respTick{};
-    AloneStages<LS> st(ls, k, water, respTick);
+    AloneStages<LS> st(ls, k, water, respTick, clips);
     std::uint64_t substeps = 0u;
     *status = LaneStatus::Ok;
     for (std::uint32_t tick = 0; tick < c.ticks; ++tick) {
@@ -467,6 +477,10 @@ public:
                     in_.brake[l] = ctx_[l].in.brake;
                     in_.steer[l] = ctx_[l].in.steer;
                     in_.tickMs[l] = ctx_[l].in.tickMs;
+                    if (policy_.clips != nullptr) {
+                        in_.oldScale[l] = ctx_[l].in.oldScale;
+                        in_.oldDamping[l] = ctx_[l].in.oldDamping;
+                    }
                     wasCompleted_[l] = RaceCompleted(l);
                     tick_.wheelContacts[l] = 0u;
                     tick_.bodyContacts[l] = 0u;
@@ -498,7 +512,12 @@ public:
             // lanes whose car has not turned since it was placed (TwinState::placedRot: the first ticks after a start or a
             // respawn) use the spawn's matrix: one by one, after the wide kernels, which store every lane
             const std::uint32_t placed = wide & placed_, turned = wide & ~placed;
-            if (nWide >= policy_.forcesMinLanes && turned != 0u) {
+            if (nWide >= policy_.forcesMinLanes && turned != 0u && policy_.clips != nullptr) {
+                ToLanes(turned);
+                ForcesByCar(turned);
+                ++stats_.forcesWide;
+                if (placed != 0u) ForcesNarrow(placed);
+            } else if (nWide >= policy_.forcesMinLanes && turned != 0u) {
                 ToLanes(turned);
                 std::uint32_t sc = 0u;   // L8 lanes this substep: the first micro-step runs with the others
                 for (std::uint32_t m = turned & subcycle_; m != 0u; m &= m - 1u) {
@@ -540,6 +559,7 @@ public:
                         for (int a = 0; a < 4; ++a) v.quat[a] = s_.quat[a][l];
                         for (int w = 0; w < 4; ++w) v.absorb[w] = s_.absorb[w][l];
                         v.placedRot = 0u;   // (a lane of `rows`)
+                        if (policy_.clips != nullptr) v.raceClips = aos_[l].raceClips;   // the car's size
                         pose = &v;
                     }
                     poses_[l] = pose;
@@ -563,7 +583,10 @@ public:
             if (touching != 0u) {
                 if (__builtin_popcount(touching) >= policy_.respondMinLanes) {
                     ToLanes(touching);
-                    model::RespondLanes<L>(k_, s_, postRot_, fout_.poseRot, touching, cont_, ncont_, tick_, out_);
+                    if (policy_.clips == nullptr)
+                        model::RespondLanes<L>(k_, s_, postRot_, fout_.poseRot, touching, cont_, ncont_, tick_, out_);
+                    else
+                        RespondByCar(touching);
                     ++stats_.respondWide;
                 } else {
                     RespondNarrow(touching);
@@ -590,6 +613,7 @@ public:
                 if ((finSoa_ >> l) & 1u) {   // padding bytes as the lane's own copy (the candidate's start)
                     std::memcpy(&f.start, &lane_[l].c->start, sizeof f.start);
                     model::TwinStoreLane(finLanes_, l, &f.start);
+                    f.start.raceClips = aos_[l].raceClips;   // changes between ticks only
                 }
             }
             for (std::uint32_t m = wide & track_; m != 0u; m &= m - 1u) {
@@ -689,6 +713,7 @@ private:
     bool EndTick(int l, Evaluate &evaluate, Done &done, const step::FinishSubstep *finish) {
         Lane &ln = lane_[l];
         static const step::FinishSubstep kNone{};
+        if (policy_.clips != nullptr && ((placed_ >> l) & 1u) != 0u) ToAos(l);   // StepClips: the spawn's matrix
         const bool partial = !InAos(l);   // lanes current: TickEnd sees the tick fields only
         // (an LS whose partial TickEnd touches no state: no sync, unless hooks wrote the AoS copy since the last
         // SyncTickIn (a kept speculation): their writes go back)
@@ -696,12 +721,14 @@ private:
         if (partial && kSync) SyncTickIn(l);
         ls_[l].TickEnd(aos_[l], ctx_[l], finish != nullptr ? *finish : kNone);
         if (partial && (kSync || ((tfSync_ >> l) & 1u))) SyncTickOut(l);
+        if (policy_.clips != nullptr) StepClips(l);
         ++stats_.ticks;
         ln.inTick = false;
         const std::uint32_t tickIndex = ln.tick++;
         LaneRead<L> view;
         view.aos = partial ? nullptr : &aos_[l];
         view.lanes = &s_;
+        view.raceClips = &aos_[l].raceClips;
         view.lane = l;
         const bool go = evaluate(*ln.c, tickIndex, view, ctx_[l]);
         if (go && !ln.untracked && ln.tick < ln.c->ticks) return false;
@@ -827,32 +854,119 @@ private:
         tfSync_ |= 1u << l;
     }
 
+    // ---- a map whose clips change the car (Policy::clips) ----
+    const model::CarForceConsts &CarAt(int l) const {
+        return policy_.clips == nullptr ? k_ : policy_.clips->cars[aos_[l].raceClips.setup];
+    }
+    // The lanes of `mask`, one call for each car they have: each(car, its lanes, whether it is the only one).
+    template <class Each>
+    void ByCar(std::uint32_t mask, Each &&each) {
+        for (std::uint32_t left = mask; left != 0u;) {
+            const std::uint32_t setup = aos_[__builtin_ctz(left)].raceClips.setup;
+            std::uint32_t same = 0u;
+            for (std::uint32_t m = left; m != 0u; m &= m - 1u)
+                if (aos_[__builtin_ctz(m)].raceClips.setup == setup) same |= m & (~m + 1u);
+            each(policy_.clips->cars[setup], same, same == mask);
+            left &= ~same;
+        }
+    }
+    void BlendForces(std::uint32_t mask) {   // foutMicro_ / postMicro_ (every lane stored) into fout_ / postRot_
+        using F = tw::math::vf<L>;
+        const auto mk = model::MaskOf<F>(mask);
+        const auto rows = [&](const float (*from)[L], float (*to)[L], int n) {
+            for (int i = 0; i < n; ++i) select(mk, F::load(from[i]), F::load(to[i])).store(to[i]);
+        };
+        rows(foutMicro_.force, fout_.force, 3);
+        rows(foutMicro_.torque, fout_.torque, 3);
+        rows(foutMicro_.posePos, fout_.posePos, 3);
+        rows(foutMicro_.poseRot, fout_.poseRot, 9);
+        rows(postMicro_, postRot_, 9);
+    }
+    // The wide forces + integration of Run, car by car.
+    TW_NOINLINE void ForcesByCar(std::uint32_t wide) {
+        std::uint32_t sc = 0u;
+        for (std::uint32_t m = wide & subcycle_; m != 0u; m &= m - 1u) {
+            const int l = __builtin_ctz(m);
+            if (h_[l] == ctx_[l].dt) sc |= 1u << l;
+        }
+        const float(&h0)[L] = sc != 0u ? MicroFirst(sc) : h_;
+        ByCar(wide, [&](const model::CarForceConsts &k, std::uint32_t lanes, bool only) {
+            model::CarForceOutL<L> &out = only ? fout_ : foutMicro_;
+            float(&post)[9][L] = only ? postRot_ : postMicro_;
+            model::CarForcesL<L>(k, water_, s_, in_, h0, out, lanes);
+            model::CarIntegrateL<L>(k, s_, out, h0, lanes, post);
+            if (!only) BlendForces(lanes);
+        });
+        if (sc != 0u) MicroRest(sc);
+        for (std::uint32_t m = wide & ballistic_ & ~sc; m != 0u; m &= m - 1u) {
+            const int l = __builtin_ctz(m);
+            if (!(h_[l] == ctx_[l].dt)) continue;
+            const float c = BallisticScale(ctx_[l].plan.nFv, h_[l]);
+            for (int i = 0; i < 3; ++i) s_.pos[i][l] = s_.pos[i][l] + (fout_.force[i][l] * CarAt(l).invMass) * c;
+            ++stats_.ballisticLanes;
+        }
+    }
+    TW_NOINLINE void RespondByCar(std::uint32_t touching) {
+        ByCar(touching, [&](const model::CarForceConsts &k, std::uint32_t lanes, bool only) {
+            if (only) {
+                model::RespondLanes<L>(k, s_, postRot_, fout_.poseRot, lanes, cont_, ncont_, tick_, out_);
+                return;
+            }
+            // RespondLanes writes every lane's RespOut
+            model::RespondLanes<L>(k, s_, postRot_, fout_.poseRot, lanes, cont_, ncont_, tick_, outByCar_);
+            for (std::uint32_t m = lanes; m != 0u; m &= m - 1u) out_[__builtin_ctz(m)] = outByCar_[__builtin_ctz(m)];
+        });
+    }
+    // The end of lane l's tick: TwinStages::TickEnd's clips, without a full AoS copy.
+    void StepClips(int l) {
+        if (RaceCompleted(l)) return;
+        if (InAos(l)) {
+            model::RunRaceClips(*policy_.clips, aos_[l], ls_[l].BodyRot(aos_[l]));
+            return;
+        }
+        model::RaceClipCar car;
+        for (int a = 0; a < 3; ++a) car.pos[a] = s_.pos[a][l];
+        float quat[4];
+        for (int a = 0; a < 4; ++a) quat[a] = s_.quat[a][l];
+        car.rot = model::rot_from_quat(quat);
+        for (int a = 0; a < 3; ++a) car.vel[a] = s_.vel[a][l];
+        car.tickMs = s_.tickMs[0][l];
+        car.raceStartMs = s_.trbRouletteOriginMs[0][l];
+        car.contact = (s_.contact[0][l] | s_.contact[1][l] | s_.contact[2][l] | s_.contact[3][l]) != 0u;
+        car.groundedPrev = s_.groundedPrev[0][l];
+        if (!model::RunRaceClips(*policy_.clips, aos_[l].raceClips, car)) return;
+        for (int a = 0; a < 3; ++a) s_.vel[a][l] = car.vel[a];
+        s_.groundedPrev[0][l] = car.groundedPrev;
+        tfSync_ &= ~(1u << l);
+    }
+
     // The narrow paths, out of Run's hot code (few lanes): forces + integration per lane (AoS), rare; the
     // response per touching lane.
     TW_NOINLINE_COLD void ForcesNarrow(std::uint32_t wide) {
         for (int l = 0; l < L; ++l) {
             if (!((wide >> l) & 1u)) continue;
             ToAos(l);
+            const model::CarForceConsts &k = CarAt(l);
             model::CarForceOut f;
             model::M3 post;
             if (((subcycle_ >> l) & 1u) && h_[l] == ctx_[l].dt) {   // L8 (TwinStages::Forces)
                 bool first = true;
                 step::ForEachSubstepDt(ctx_[l].plan.nFv, h_[l], [&](std::uint32_t, float hi) {
                     model::CarForceOut o;
-                    model::CarForcesR(k_, water_, aos_[l], ctx_[l].in, hi, o, ls_[l].BodyRot(aos_[l]));
-                    IntegrateBody(k_, aos_[l], o, hi, &post);
+                    model::CarForcesR(k, water_, aos_[l], ctx_[l].in, hi, o, ls_[l].BodyRot(aos_[l]));
+                    IntegrateBody(k, aos_[l], o, hi, &post);
                     if (first) f = o;
                     first = false;
                 });
                 ++stats_.subcycledLanes;
             } else {
-                model::CarForcesR(k_, water_, aos_[l], ctx_[l].in, h_[l], f, ls_[l].BodyRot(aos_[l]));
-                IntegrateBody(k_, aos_[l], f, h_[l], &post);
+                model::CarForcesR(k, water_, aos_[l], ctx_[l].in, h_[l], f, ls_[l].BodyRot(aos_[l]));
+                IntegrateBody(k, aos_[l], f, h_[l], &post);
             }
             SetPlaced(l, aos_[l].placedRot);
             if (((ballistic_ >> l) & 1u) && !((subcycle_ >> l) & 1u) && h_[l] == ctx_[l].dt) {   // no b1 on L8
                 const float c = BallisticScale(ctx_[l].plan.nFv, h_[l]);
-                for (int i = 0; i < 3; ++i) aos_[l].pos[i] = aos_[l].pos[i] + (f.force[i] * k_.invMass) * c;
+                for (int i = 0; i < 3; ++i) aos_[l].pos[i] = aos_[l].pos[i] + (f.force[i] * k.invMass) * c;
                 ++stats_.ballisticLanes;
             }
             for (int i = 0; i < 9; ++i) fout_.poseRot[i][l] = f.poseRot[i];
@@ -874,7 +988,7 @@ private:
                 rc[i] = postRot_[i][l];
                 wc[i] = fout_.poseRot[i][l];
             }
-            model::RespondR(k_, aos_[l], RotOfColumns(rc), RotOfColumns(wc), cont_[l], ncont_[l], t, out_[l]);
+            model::RespondR(CarAt(l), aos_[l], RotOfColumns(rc), RotOfColumns(wc), cont_[l], ncont_[l], t, out_[l]);
             tick_.wheelContacts[l] = t.wheelContacts;
             tick_.bodyContacts[l] = t.bodyContacts;
             for (int a = 0; a < 3; ++a) tick_.bodyNormalSum[a][l] = t.bodyNormalSum[a];
@@ -913,11 +1027,15 @@ private:
                     hMicro_[l] = microRem_[l];
                 }
             }
-            model::CarForcesL<L>(k_, water_, s_, in_, hMicro_, foutMicro_, act);
-            model::CarIntegrateL<L>(k_, s_, foutMicro_, hMicro_, act, postMicro_);
-            using F = tw::math::vf<L>;
-            const auto mk = model::MaskOf<F>(act);
-            for (int i = 0; i < 9; ++i) select(mk, F::load(postMicro_[i]), F::load(postRot_[i])).store(postRot_[i]);
+            const auto step = [&](const model::CarForceConsts &k, std::uint32_t lanes) {
+                model::CarForcesL<L>(k, water_, s_, in_, hMicro_, foutMicro_, lanes);
+                model::CarIntegrateL<L>(k, s_, foutMicro_, hMicro_, lanes, postMicro_);
+                using F = tw::math::vf<L>;
+                const auto mk = model::MaskOf<F>(lanes);
+                for (int i = 0; i < 9; ++i) select(mk, F::load(postMicro_[i]), F::load(postRot_[i])).store(postRot_[i]);
+            };
+            if (policy_.clips == nullptr) step(k_, act);
+            else ByCar(act, [&](const model::CarForceConsts &k, std::uint32_t lanes, bool) { step(k, lanes); });
         }
         stats_.subcycledLanes += static_cast<std::uint64_t>(__builtin_popcount(sc));
     }
@@ -1099,7 +1217,9 @@ private:
     }
     void ToAos(int l) {
         if (InAos(l)) return;
+        const model::RaceClipState clips = aos_[l].raceClips;   // no lane field: the AoS copy's is always current
         model::TwinStoreLane(s_, l, &aos_[l]);
+        aos_[l].raceClips = clips;
         aosMask_ |= 1u << l;
         ++stats_.toAos;
     }
@@ -1128,6 +1248,7 @@ private:
     model::RespTick respTick_[L];       // per-lane counters (speculation save / restore)
     model::RespTick respTickAos_[L];    // last completed tick (evaluator)
     model::RespOut out_[L];
+    model::RespOut outByCar_[L];
     const model::RespContact *cont_[L];
     int ncont_[L];
     model::TwinState aos_[L];

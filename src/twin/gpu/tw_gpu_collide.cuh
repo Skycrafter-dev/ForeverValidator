@@ -285,9 +285,9 @@ __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso,
 }
 
 // The narrow phase's payload: the unit-space contact back to world through FV's c2w / n2w (N::WorldPayload).
-__device__ __forceinline__ void Payload(const DevWorld &w, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn, const V3 &S, V3 *oP, V3 *oN,
+__device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn, const V3 &S, V3 *oP, V3 *oN,
                                         V3 *oS) {
-    N::WorldPayload<float, bool>(mesh, back, V3{w.car.rad[k][0], w.car.rad[k][1], w.car.rad[k][2]}, V3{w.car.irad[k][0], w.car.irad[k][1], w.car.irad[k][2]}, P,
+    N::WorldPayload<float, bool>(mesh, back, V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]}, V3{car.irad[k][0], car.irad[k][1], car.irad[k][2]}, P,
                                  Nn, S, w.k.dirEpsSq, oP, oN, oS);
 }
 
@@ -534,7 +534,7 @@ __device__ __forceinline__ unsigned long long PlaneFilter(unsigned long long m, 
 // Shape by shape over the candidates (rank << 8 | shape mask, in rank order): the plane prefilter, the narrow phase and
 // the merge on the fly.
 template <bool kCount>
-__device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, const float absorb[4], const std::uint32_t *cand, int nc, unsigned shapes,
+__device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &car, const I3 &carIso, const float absorb[4], const std::uint32_t *cand, int nc, unsigned shapes,
                                           std::uint32_t lost, GpuContacts &out, DetectCount *cnt) {
     constexpr int kMax = model::kRespMaxContacts;
     int n = 0;
@@ -545,9 +545,9 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, c
 #pragma unroll 1   // not 8 copies of the narrow phase: the kernel is instruction-fetch bound
     for (int k = 0; k < 8 && !overflow; ++k) {
         if (!(shapes >> k & 1u)) continue;
-        const I3 ell = ShapePose(w.car, carIso, absorb, k);
-        const float radA[3] = {w.car.rad[k][0], w.car.rad[k][1], w.car.rad[k][2]};
-        const V3 irad{w.car.irad[k][0], w.car.irad[k][1], w.car.irad[k][2]};
+        const I3 ell = ShapePose(car, carIso, absorb, k);
+        const float radA[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]};
+        const V3 irad{car.irad[k][0], car.irad[k][1], car.irad[k][2]};
         const float rm = fmaxf(radA[0], fmaxf(radA[1], radA[2])) * 1.0001f;   // EdgeOut's bound and margin base for this shape
         const float mb = 0.01f + 1e-5f * ((fabsf(ell.t.x) + fabsf(ell.t.y)) + fabsf(ell.t.z));
         const V3 cs{ell.t.x * 0x1p-15f, ell.t.y * 0x1p-15f, ell.t.z * 0x1p-15f};   // EdgeOut's centre, 2^-15 c (exact)
@@ -626,7 +626,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, c
                 if (n >= kMax) { full = true; break; }
             }
             V3 oP, oN, oS;
-            Payload(w, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
+            Payload(w, car, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
             if (second) {
                 int j = 0;
                 for (; j < np; ++j) {
@@ -650,16 +650,17 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const I3 &carIso, c
 // The walk with the union box over NodeQ nodes (children pushed last first; the leaves' records sorted by first rank, so
 // the ranks come out increasing); at a leaf, each rank whose quantized box meets the union box is tested exactly against
 // the 8 shape boxes, and one that meets a shape's box is a candidate (rank << 8 | shape mask); then ShapesOut.
+// car: w.car, or the shapes of a car of another size (DevPacks::shapes).
 template <bool kCount>
-__device__ inline void DetectT(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out, DetectCount *cnt) {
+__device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out, DetectCount *cnt) {
     const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
     Box box[8], u;
     {   // the 24 square roots in one block; a lane with a radicand out of SqrtP's range (none for a car: rad^2-weighted sums of
         // a rotation's squared entries, >= the least rad^2) makes its boxes again with the library's
         bool ok = true;
-        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(w.car, k, ShapePose(w.car, carIso, absorb, k), ok);
+        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose(car, carIso, absorb, k), ok);
         if (!ok)
-            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(w.car, k, ShapePose(w.car, carIso, absorb, k), ok);
+            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose(car, carIso, absorb, k), ok);
     }
     u = box[0];
     for (int k = 1; k < 8; ++k)
@@ -763,7 +764,7 @@ __device__ inline void DetectT(const DevWorld &w, const float pos[3], const mode
                     if (sm != 0u && front) { cnt->boxPairs += __popc(sm); cnt->boxPlaneRej += __popc(sm); ++cnt->unionFront; }
                 }
                 if ((sm == 0u) | front) continue;
-                const unsigned pm = BoxPlaneMask(pl, box, mPlane, carIso, w.car);
+                const unsigned pm = BoxPlaneMask(pl, box, mPlane, carIso, car);
                 if constexpr (kCount) {
                     cnt->boxPairs += __popc(sm);
                     cnt->boxPlaneRej += __popc(sm & ~pm);
@@ -772,7 +773,7 @@ __device__ inline void DetectT(const DevWorld &w, const float pos[3], const mode
                     const float4 pl = make_float4(rn.plane[0], rn.plane[1], rn.plane[2], rn.plane[3]);
                     bool any = false;
                     for (int k = 0; k < 8; ++k)
-                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose(w.car, carIso, absorb, k), w.car.rad[k]);
+                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose(car, carIso, absorb, k), car.rad[k]);
                     if (!any) { cnt->rankRejPairs += __popc(sm); ++cnt->rankRej; }
                 }
                 sm &= pm;
@@ -786,7 +787,7 @@ __device__ inline void DetectT(const DevWorld &w, const float pos[3], const mode
             }
         }
     }
-    ShapesOut<kCount>(w, carIso, absorb, cand, nc, shapes, lost, out, cnt);
+    ShapesOut<kCount>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
 }
 
 // Order-preserving keys for float min / max with __reduce_*_sync (integers); no NaN here.
@@ -797,7 +798,7 @@ __device__ __forceinline__ unsigned FKey(float f) {
 __device__ __forceinline__ float FUnkey(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
 
 __device__ inline void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
-    DetectT<false>(w, pos, R, absorb, out, nullptr);
+    DetectT<false>(w, w.car, pos, R, absorb, out, nullptr);
 }
 
 }  // namespace tw::gpu::dev

@@ -62,6 +62,7 @@ TW_STEP_NOINLINE Status StepKernel(const Model &m, model::TwinState &state, Cont
                                    std::uint32_t respawns, Events *events, CollisionCache *cache) {
     TwinPacks packs;
     packs.car = m.car;
+    packs.clips = m.clips;
     packs.water = m.water;
     packs.collision = m.collision;
     packs.race = m.race;

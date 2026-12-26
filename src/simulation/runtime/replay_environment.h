@@ -12,6 +12,7 @@
 class ReplayForceFieldSet {
 public:
     void BuildFromDefinition(const ReplayEnvironmentDefinition &definition);
+    void SetGravity(const GmVec3 &acceleration);
     void InstallOnZone(CHmsZoneDynamic &zone,
                        bool itemHooksEnabled,
                        float linearDamping,
@@ -24,6 +25,8 @@ private:
 class ReplayEnvironment {
 public:
     void Build(const ReplayEnvironmentDefinition &definition);
+    // Of the uniform fields.
+    void SetGravity(const GmVec3 &acceleration);
     void InstallOnZone(CHmsZoneDynamic &zone,
                        const ReplayEnvironmentDefinition &definition,
                        bool itemHooksEnabled) const;

@@ -2,7 +2,9 @@
 #define TMNF_REPLAY_VEHICLE_SIMULATION_H
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <vector>
 
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_simulation_definition.h"
@@ -26,6 +28,9 @@ public:
     struct RuntimeClone {
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
+        RaceClipProgress raceClips;
+        float carScale = 1.0f;  // of the setup in raceClips
+        std::optional<std::uint32_t> raceStartTimeMs;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
     ~ReplayVehicleSimulation();
@@ -40,7 +45,22 @@ public:
             bool staticSceneReady);
     void PrepareStep(const ReplayControlTick &tick,
                      ReplayVehicleBody &body);
-    bool Respawn(ReplayVehicleBody &body);
+    // Lets the clip or the triggers at the car's place change it, after every
+    // step.
+    void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // The triggers the car stands in when `tick` starts the race.
+    void RunStartTriggers(const ReplayControlTick &tick,
+                          ReplayVehicleBody &body);
+    bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
+    bool HasRaceClips() const { return raceClips_ != nullptr; }
+    // Of the setup the car drives with now.
+    const RaceCarSetup &CurrentSetup() const {
+        return raceClips_->setups[raceClipProgress_.setup];
+    }
+
+    float CarScale() const {
+        return HasRaceClips() ? CurrentSetup().scale : 1.0f;
+    }
 
     CSceneVehicleCar &Car() { return car_; }
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
@@ -51,7 +71,25 @@ public:
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:
+    // The car as one setup of the race's clips has it.
+    struct ClipTuning {
+        CSceneVehicleCarTuning tuning;
+        ReplayVehicleTuningInstallation installation;
+        CSceneVehicleStruct unusedStruct;
+    };
+    struct WheelSize {
+        GmVec3 restPoint;
+        float rollingRadius = 0.0f;
+    };
+
     void InstallActiveTuning();
+    void PrepareRaceClips(const RaceClipPlan &plan);
+    void InstallCurrentSetup() noexcept;
+    void SetWheelScale(float scale) noexcept;
+    void UpdateBody() noexcept;
+    void ResetRaceClips();
+    CSceneVehicleCarTuning &CurrentTuning() noexcept;
+    const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
     void ApplyTransitionActions(const ReplayControlTick &tick,
                                 ReplayVehicleBody &body);
@@ -63,10 +101,15 @@ private:
     CSceneVehicleTunings tuningContainer_;
     CSceneVehicleStruct vehicleStruct_;
     ReplayVehicleTuningInstallation tuningInstallation_;
+    const RaceClipPlan *raceClips_ = nullptr;
+    std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
+    RaceClipProgress raceClipProgress_{};
+    std::optional<std::uint32_t> raceStartTimeMs_;
     ReplayVehicleWheelSurfaces wheelSurfaces_;
     ReplayVehicleMaterials materials_;
     ReplayVehicleTurboSound turboSound_;
     ReplayVehicleCollisionModel collisionModel_;
+    std::vector<WheelSize> wheelSizes_;  // of the car as it starts
 };
 
 #endif

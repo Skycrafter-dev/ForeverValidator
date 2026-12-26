@@ -1,6 +1,8 @@
 #ifndef TMNF_TMUNLIMITER_PLACEMENT_H
 #define TMNF_TMUNLIMITER_PLACEMENT_H
 
+#include <optional>
+
 #include "engine/core/gm_types.h"
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/resources/static_solid_asset.h"
@@ -29,12 +31,29 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
                             GmIso4 &location);
 
-// What a version adds for a block's triggers and helper, which hang on the
-// block by a link: 1.1 moves and turns them a second time, 1.3 scales how far
-// they are from the block.
-void ApplyTMUnlimiterLinkChange(const TMUnlimiterBlockChange &change,
-                                GmIso4 &blockLocation,
-                                GmIso4 &link);
+// The rotation the boxes around a block's shapes are made with, when it is not
+// the one of its location. 1.3 writes the location of a scaled block again,
+// with a rounded quarter turn, after the game has made the boxes.
+std::optional<GmMat3> TMUnlimiterBoundsRotation(
+        const TMUnlimiterBlockChange &change,
+        const GmIso4 &gameLocation);
+
+// How long the block's own forward axis is in the race: 1.3 and 2.0 leave the
+// scale in it, so a boost of a block stretched to five times its length is five
+// times as strong. The older versions have no scale.
+float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change);
+
+// Where a trigger goes that hangs on a block by a link. 1.1 moves and turns the
+// block a second time for a link that is not active, and puts the trigger there
+// whatever the link says. 1.3 scales how far the trigger is from the block.
+GmIso4 TMUnlimiterTriggerLocation(const TMUnlimiterBlockChange &change,
+                                  const GmIso4 &blockLocation,
+                                  GmIso4 link,
+                                  bool linkIsActive);
+
+// The same for a block's helper, which 1.1 always moves and turns twice.
+GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
+                                 const GmIso4 &blockLocation);
 
 // A copy of a block's solid, upside down for an inverted block, with the
 // change's scale in its collision meshes, and without collision when the
@@ -60,6 +79,10 @@ struct TMUnlimiterSpawnBlock {
 };
 GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
                         const TMUnlimiterSpawnBlock &block);
+
+// How the start point of a block type that a map brings along is turned: about
+// x, y and z in this order, in degrees.
+GmMat3 TMUnlimiterTypeSpawnRotation(const GmVec3 &degrees);
 
 // A copy of a solid that stands with this rotation, its collision meshes
 // scaled along the world's axes.

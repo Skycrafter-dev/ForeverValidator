@@ -240,11 +240,10 @@ int StaticSolidArchiveVisualReader::
     }
     CGameCtnReplayStaticSolidVisualGeometryDefinition &geometry =
             state->ActiveGeometry();
-    u32 stride = geometry.FaceRecordStride();
-    if (classId == TMNF_CLASS_CPlugVisualSprite) {
-        // CPlugVisualSprite serializes eight additional bytes per vertex.
-        stride += 8u;
-    }
+    // A sprite never packs its normals.
+    const u32 stride = geometry.FaceRecordStride(
+            classId == TMNF_CLASS_CPlugVisualSprite);
+    const u32 tangentStride = geometry.TangentStride();
     const u32 vertexCount = geometry.VertexCount();
     if (vertexCount > UINT32_MAX / stride) {
         return 0;
@@ -267,7 +266,7 @@ int StaticSolidArchiveVisualReader::
         return 0;
     }
     const u32 tangentOffset = byteStream->Offset();
-    if (!byteStream->SkipCounted(tangentCount, 4u)) {
+    if (!byteStream->SkipCounted(tangentCount, tangentStride)) {
         return 0;
     }
     u32 binormalCount = 0u;
@@ -275,14 +274,14 @@ int StaticSolidArchiveVisualReader::
         return 0;
     }
     const u32 binormalOffset = byteStream->Offset();
-    if (!byteStream->SkipCounted(binormalCount, 4u)) {
+    if (!byteStream->SkipCounted(binormalCount, tangentStride)) {
         return 0;
     }
     geometry.BindTangents(
             CGameCtnReplayStaticSolidArchivePayloadSlice::FromRecords(
-                    tangentOffset, tangentCount, 4u),
+                    tangentOffset, tangentCount, tangentStride),
             CGameCtnReplayStaticSolidArchivePayloadSlice::FromRecords(
-                    binormalOffset, binormalCount, 4u));
+                    binormalOffset, binormalCount, tangentStride));
     return state->CommitActiveGeometry(store);
 }
 

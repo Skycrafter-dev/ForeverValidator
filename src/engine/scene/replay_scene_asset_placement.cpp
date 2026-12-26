@@ -9,12 +9,6 @@
 #include "engine/scene/tmunlimiter_placement.h"
 namespace {
 
-GmIso4 IdentityLocation() {
-    GmIso4 location;
-    location.SetIdentity();
-    return location;
-}
-
 StaticSolidAssetHandle Asset(CSceneMobil *mobil) {
     return mobil != nullptr
             ? mobil->StaticSolidAsset().Asset()
@@ -146,6 +140,7 @@ ReplaySceneBlockPlacement::ReplaySceneBlockPlacement(
         ReplaySceneInstallationOrdinal installationOrdinal)
         : block_(&block),
           worldIso_(worldIso),
+          boundsRotation_(block.BoundsRotation()),
           installationOrdinal_(installationOrdinal),
           mainMobil_(block.MainMobil()),
           helperMobil_(block.HelperMobil()),
@@ -211,17 +206,16 @@ const GmIso4 &ReplaySceneBlockPlacement::WorldIso() const {
     return worldIso_;
 }
 
-GmIso4 ReplaySceneBlockPlacement::LinkWorldIso(GmIso4 link) const {
-    GmIso4 location = worldIso_;
-    if (block_->Change()) {
-        ApplyTMUnlimiterLinkChange(*block_->Change(), location, link);
-    }
-    link.Mult(location);
-    return link;
+const std::optional<GmMat3> &
+ReplaySceneBlockPlacement::BoundsRotation() const {
+    return boundsRotation_;
 }
 
 GmIso4 ReplaySceneBlockPlacement::HelperWorldIso() const {
-    return LinkWorldIso(IdentityLocation());
+    if (block_->Change()) {
+        return TMUnlimiterHelperLocation(*block_->Change(), worldIso_);
+    }
+    return worldIso_;
 }
 
 ReplaySceneInstallationOrdinal
@@ -464,10 +458,17 @@ ReplaySceneBlockPlacement::CheckpointTriggerWorldIso() const {
     }
     for (const CMwNodRef<CSceneObjectLink> &link : main->Links()) {
         if (link != nullptr && link->Object() == trigger) {
-            return LinkWorldIso(link->RelativeLocation());
+            if (block_->Change()) {
+                return TMUnlimiterTriggerLocation(
+                        *block_->Change(), worldIso_,
+                        link->RelativeLocation(), link->IsActive());
+            }
+            GmIso4 location = link->RelativeLocation();
+            location.Mult(worldIso_);
+            return location;
         }
     }
-    return LinkWorldIso(IdentityLocation());
+    return worldIso_;
 }
 
 ReplaySceneInstallation::ReplaySceneInstallation(

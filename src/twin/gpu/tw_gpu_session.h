@@ -19,6 +19,7 @@ namespace tw::stunts { struct TickInputs; }
 
 namespace tw::model {
 struct CarForceConsts;
+struct TwinRaceClips;
 struct WaterZone;
 }  // namespace tw::model
 namespace tw::race {
@@ -69,6 +70,7 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    const float *carScales = nullptr;  // set by Submit: TwinRaceClips::scales on the device
     // Native Stunts: seed and metadata for this submission, one mutable
     // sidecar per job (not per physical lane).
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
@@ -142,10 +144,12 @@ public:
     ~SearchEngine();
     SearchEngine(const SearchEngine &) = delete;
     SearchEngine &operator=(const SearchEngine &) = delete;
-    // world: BuildHostWorld's result for view and shapes, made earlier (null: built here)
+    // world: BuildHostWorld's result for view and shapes, made earlier (null: built here); clips: null on a map without
+    // clips that change the car
     bool Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
               const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
-              std::size_t startCount, std::string *error, const HostWorld *world = nullptr);
+              std::size_t startCount, std::string *error, const HostWorld *world = nullptr,
+              const model::TwinRaceClips *clips = nullptr);
     // Other start states (a promoted baseline's branch and snapshots) for the later submissions; the sets in flight keep
     // the ones they were submitted with if those are the last ones (two at a time: none in flight reads older ones).
     bool SetStarts(const model::TwinState *starts, std::size_t startCount, std::string *error);

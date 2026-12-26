@@ -1,0 +1,455 @@
+// What a TMUnlimiter map's MediaTracker clips and triggers do to a car: which
+// ones act where and when, and the cars they lead to.
+#include "engine/game/race_clip_plan.h"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Effect = ETMUnlimiterEffect;
+using Condition = EMediaClipCondition;
+
+int failures = 0;
+
+void Check(bool holds, const char *what) {
+    if (holds) return;
+    std::cerr << "FAILED: " << what << '\n';
+    ++failures;
+}
+
+VehicleSimulationDefinition Car() {
+    VehicleSimulationDefinition vehicle;
+    vehicle.initialParameters.linearSpeedCap = 277.0f;
+    vehicle.tuning.bodyAirResponse.groundedSolidFeedback1 = 1.0f;
+    vehicle.tuning.bodyAirResponse.airborneSolidFeedback1 = 1.0f;
+    vehicle.tuning.turbo.impulseScaleA = 5.0f;
+    vehicle.tuning.turbo.impulseScaleB = 20.0f;
+    vehicle.tuning.turbo.durationA = 250u;
+    vehicle.tuning.turbo.durationB = 250u;
+    return vehicle;
+}
+
+// A clip in one cell, with its effects.
+void Add(TMUnlimiterClips &clips, GmNat3 cell,
+         std::vector<TMUnlimiterClipEffect> effects,
+         Condition condition = Condition::None, float value = 0.0f) {
+    if (!effects.empty()) {
+        clips.clips.push_back(
+                {static_cast<std::uint32_t>(clips.triggers.size()),
+                 std::move(effects)});
+    }
+    clips.triggers.push_back({{cell}, condition, value});
+}
+
+RaceClipPlan Plan(const TMUnlimiterClips &clips,
+                  ETMUnlimiterVersion version = ETMUnlimiterVersion::V12,
+                  EMapWorld world = EMapWorld::TMUnlimiter) {
+    return BuildRaceClipPlan(clips, version, world, {32.0f, 8.0f, 32.0f},
+                             Car());
+}
+
+GmVec3 speedOfCar;
+RaceCarUpdate updateOfCar;
+
+bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
+             std::uint32_t raceTimeMs, RaceClipProgress &progress) {
+    GmIso4 car;
+    car.SetIdentity();
+    car.translation = position;
+    const GmVec3 before{1.0f, 2.0f, 3.0f};
+    speedOfCar = before;
+    updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, speedOfCar);
+    return updateOfCar.setup || updateOfCar.body || speedOfCar.x != before.x ||
+           speedOfCar.y != before.y || speedOfCar.z != before.z;
+}
+
+const GmVec3 InCell1{33.0f, 9.0f, 33.0f};
+const GmVec3 InCell2{65.0f, 9.0f, 33.0f};
+const GmVec3 Nowhere{500.0f, 9.0f, 33.0f};
+
+void Cells() {
+    TMUnlimiterClips clips;
+    Add(clips, {0u, 1u, 1u}, {{Effect::SetGravity, 2.0f, {}}});
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetGravity, 3.0f, {}}});
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetGravity, 4.0f, {}}});
+    const RaceClipPlan plan = Plan(clips);
+    Check(plan.Active(), "a map with effects has a plan");
+    Check(plan.ClipAt({31.99f, 9.0f, 33.0f}) == 0 &&
+                  plan.ClipAt({32.0f, 9.0f, 33.0f}) == 1,
+          "a cell starts at a multiple of its size");
+    Check(plan.ClipAt({-31.0f, 9.0f, 33.0f}) == 0,
+          "cell 0 goes one cell below the map, as the game rounds");
+    Check(plan.ClipAt({33.0f, 9.0f, 33.0f}) == 1,
+          "the first clip of a shared cell wins");
+    Check(plan.ClipAt(Nowhere) == RaceClipProgress::None, "no clip elsewhere");
+}
+
+void Starts() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetAirGravity, -2.0f, {}}});
+    Add(clips, {2u, 1u, 1u}, {{Effect::ResetEverything, 0.0f, {}}});
+    const RaceClipPlan plan = Plan(clips);
+    RaceClipProgress car;
+    Check(!Advance(plan, Nowhere, 0.0f, 0u, car) &&
+                  car == RaceClipProgress{},
+          "nothing starts outside the cells");
+    Check(Advance(plan, InCell1, 0.0f, 10u, car) && car.lastClip == 0,
+          "a clip starts in its cell");
+    const auto &body = plan.setups[car.setup].tuning.bodyAirResponse;
+    Check(body.airborneSolidFeedback1 == -2.0f &&
+                  body.groundedSolidFeedback1 == -1.0f,
+          "air gravity: the ground's keeps its size and takes the sign");
+    Check(!Advance(plan, InCell1, 0.0f, 20u, car),
+          "the last clip does not start again");
+    Check(Advance(plan, InCell2, 0.0f, 30u, car) && car.setup == 0u,
+          "a reset gives the original car back");
+    Check(Advance(plan, InCell1, 0.0f, 40u, car),
+          "a clip starts again after another one");
+}
+
+void ClipsThatStartClips() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u},
+        {{Effect::SetGravity, 3.0f, {}}, {Effect::StartClip, 1.0f, {}},
+         {Effect::StartClip, 9.0f, {}}});
+    Add(clips, {2u, 1u, 1u}, {{Effect::SetAirGravity, 4.0f, {}}});
+    Check(RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
+          "a clip that starts another one is followed");
+    const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13);
+    RaceClipProgress car;
+    Check(Advance(plan, InCell1, 0.0f, 0u, car) && car.lastClip == 0,
+          "the clip that starts another one stays the last clip");
+    const auto &body = plan.setups[car.setup].tuning.bodyAirResponse;
+    Check(body.airborneSolidFeedback1 == 4.0f,
+          "the other clip acts in its place");
+
+    TMUnlimiterClips conditional = clips;
+    conditional.triggers[1].condition = Condition::SpeedAbove;
+    Check(!RaceClipsAreSimulated(conditional, ETMUnlimiterVersion::V13),
+          "not when the other clip has a condition of its own");
+    TMUnlimiterClips endless;
+    Add(endless, {1u, 1u, 1u}, {{Effect::StartClip, 0.0f, {}}});
+    Check(!RaceClipsAreSimulated(endless, ETMUnlimiterVersion::V13),
+          "nor when it starts itself");
+}
+
+void Conditions() {
+    const auto starts = [](Condition condition, float value, float speed,
+                           std::uint32_t timeMs) {
+        TMUnlimiterClips clips;
+        Add(clips, {1u, 1u, 1u}, {{Effect::SetGravity, 2.0f, {}}}, condition,
+            value);
+        RaceClipProgress car;
+        return Advance(Plan(clips), InCell1, speed, timeMs, car);
+    };
+    Check(starts(Condition::SpeedAbove, 100.0f, 101.0f, 0u) &&
+                  !starts(Condition::SpeedAbove, 100.0f, 100.0f, 0u),
+          "speed above");
+    Check(starts(Condition::SpeedBelow, 100.0f, 99.0f, 0u) &&
+                  !starts(Condition::SpeedBelow, 100.0f, 100.0f, 0u),
+          "speed below");
+    Check(starts(Condition::TimeBelow, 5.0f, 0.0f, 4990u) &&
+                  !starts(Condition::TimeBelow, 5.0f, 0.0f, 5010u),
+          "time below");
+    Check(!starts(Condition::TimeAbove, 5.0f, 0.0f, 4990u) &&
+                  starts(Condition::TimeAbove, 5.0f, 0.0f, 5010u),
+          "time above");
+
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetGravity, 2.0f, {}}});
+    Add(clips, {2u, 1u, 1u}, {{Effect::SetGravity, 3.0f, {}}},
+        Condition::AlreadyStarted, 0.0f);
+    const RaceClipPlan plan = Plan(clips);
+    RaceClipProgress car;
+    Check(!Advance(plan, InCell2, 0.0f, 0u, car), "the other has not started");
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(Advance(plan, InCell2, 0.0f, 0u, car), "the other has started");
+}
+
+void Frames() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetGravity, 2.0f, {}}});
+    Add(clips, {2u, 1u, 1u}, {{Effect::SetGravity, 3.0f, {}}});
+    RaceClipPlan plan = Plan(clips);
+    plan.startDelays = {2u, 3u, 0u};
+    RaceClipProgress car;
+    Check(!Advance(plan, InCell1, 0.0f, 0u, car) &&
+                  !Advance(plan, InCell1, 0.0f, 10u, car) &&
+                  Advance(plan, InCell1, 0.0f, 20u, car),
+          "a clip starts with the frame, two ticks later");
+    Check(!Advance(plan, InCell2, 0.0f, 30u, car) &&
+                  !Advance(plan, Nowhere, 0.0f, 40u, car) &&
+                  car.lastClip == 0 && car.crossing == 2u,
+          "a cell left before the next frame starts nothing");
+    Check(Advance(plan, InCell2, 0.0f, 50u, car), "the next one has its own");
+    Check(Advance(plan, InCell1, 0.0f, 60u, car) &&
+                  Advance(plan, InCell2, 0.0f, 70u, car) && car.crossing == 3u,
+          "later clips start at once");
+}
+
+void Versions() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetRedBoost, 40.0f, {}}});
+    RaceClipProgress car;
+    RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V12);
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(plan.setups[car.setup].tuning.turbo.impulseScaleB == 40.0f,
+          "1.2 sets the red boost");
+    car = {};
+    plan = Plan(clips, ETMUnlimiterVersion::V13);
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(plan.setups[car.setup].tuning.turbo.impulseScaleB == 20.0f &&
+                  plan.setups[car.setup].tuning.turbo.durationA == 0x42200000u,
+          "1.3 writes it over the yellow boost's duration");
+}
+
+// What the first clip turns the car into in version 1.3.
+RaceCarSetup After(Effect effect, float value,
+                   EMapWorld world = EMapWorld::TMUnlimiter) {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{effect, value, {}}});
+    const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13, world);
+    Check(plan.Active() && RaceClipsAreSimulated(clips,
+                                                 ETMUnlimiterVersion::V13),
+          "an effect of 1.3 is followed");
+    if (!plan.Active()) return {};
+    return plan.setups[plan.nextSetup[0]];
+}
+
+void Version1302() {
+    const auto ground = [](const RaceCarSetup &car) {
+        return car.tuning.bodyAirResponse.groundedSolidFeedback1;
+    };
+    const auto air = [](const RaceCarSetup &car) {
+        return car.tuning.bodyAirResponse.airborneSolidFeedback1;
+    };
+    const RaceCarSetup flipped = After(Effect::SetAirGravity, -7.0f);
+    Check(air(flipped) == -7.0f && ground(flipped) == -1.0f,
+          "a negative gravity in the air turns the ground's around");
+    const RaceCarSetup kept = After(Effect::SetAirGravity, -7.0f,
+                                    EMapWorld::TMUnlimiter1302);
+    Check(air(kept) == -7.0f && ground(kept) == 1.0f,
+          "but not in 1.3.0.2");
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetAirGravity, 7.0f, {}}});
+    Check(!TMUnlimiter1302RunsClipsDifferently(clips),
+          "both 1.3 do the same with a positive gravity");
+    clips.clips[0].effects[0].value = -7.0f;
+    Check(TMUnlimiter1302RunsClipsDifferently(clips),
+          "a negative one tells them apart");
+}
+
+void Multiplied() {
+    Check(After(Effect::ScaleGravity, 3.0f)
+                          .tuning.bodyAirResponse.airborneSolidFeedback1 ==
+                  3.0f,
+          "a multiplied gravity");
+    Check(After(Effect::ScaleGravity, 0.0f)
+                          .tuning.bodyAirResponse.airborneSolidFeedback1 ==
+                  1.0f,
+          "no gravity is ignored");
+    const float cap = Car().initialParameters.linearSpeedCap;
+    const RaceCarSetup fast = After(Effect::ScaleMaximumSpeedForward, 2.0f);
+    Check(fast.linearSpeedCap == 2.0f * cap &&
+                  fast.tuning.engineSpeedNorm == 2.0f * cap,
+          "a higher maximum speed moves the car's limit");
+    const RaceCarSetup slow = After(Effect::ScaleMaximumSpeedForward, 0.5f);
+    Check(slow.linearSpeedCap == cap &&
+                  slow.tuning.engineSpeedNorm == 0.5f * cap,
+          "a lower one does not");
+    Check(After(Effect::ScaleRedBoostDuration, 2.0f).tuning.turbo.durationB ==
+                  500000u,
+          "milliseconds taken for seconds");
+}
+
+void Followed() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::InvertGravity, 0.0f, {}}});
+    Check(RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
+          "gravity is followed");
+    Add(clips, {2u, 1u, 1u}, {{Effect::MagnetsOn, 0.0f, {}}});
+    Check(!RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
+          "magnets are named");
+
+    // However many clips there are, only different cars count.
+    TMUnlimiterClips many;
+    for (std::uint32_t clip = 0u; clip < 13u; ++clip) {
+        Add(many, {clip, 0u, 0u},
+            {{Effect::AddSpeedX, 1.0f, {}},
+             {Effect::InvertGravity, 0.0f, {}}});
+    }
+    Check(RaceClipsAreSimulated(many, ETMUnlimiterVersion::V13),
+          "the same change in many clips stays two cars");
+}
+
+void Sizes() {
+    const auto scale = [](float value, ETMUnlimiterVersion version) {
+        TMUnlimiterClips clips;
+        Add(clips, {1u, 1u, 1u}, {{Effect::SetCarScale, value, {}}});
+        const RaceClipPlan plan = Plan(clips, version);
+        RaceClipProgress car;
+        Advance(plan, InCell1, 0.0f, 0u, car);
+        Check(plan.changesScale == (plan.setups[car.setup].scale != 1.0f),
+              "a plan tells whether it changes the car's size");
+        return plan.setups[car.setup].scale;
+    };
+    Check(scale(0.75f, ETMUnlimiterVersion::V13) == 0.75f &&
+                  scale(0.1f, ETMUnlimiterVersion::V13) == 0.5f &&
+                  scale(9.0f, ETMUnlimiterVersion::V13) == 2.0f,
+          "1.3 makes a car half to twice as large");
+    Check(scale(0.75f, ETMUnlimiterVersion::V12) == 1.0f,
+          "older versions do not change its size");
+}
+
+using Operation = ETMUnlimiterParameterOperation;
+
+constexpr std::uint16_t YellowBoost = 5u;
+constexpr std::uint16_t ScaleOfCar = 23u;
+constexpr std::uint16_t AddSpeedY = 27u;
+constexpr std::uint16_t ResetYellowBoost = 35u;
+constexpr std::uint16_t RunSet = 56u;
+constexpr std::uint16_t Mass = 206u;
+constexpr std::uint16_t ResetMass = 400u;
+
+// A trigger block at cell 1 with one group.
+TMUnlimiterClips Trigger(std::vector<TMUnlimiterParameterSet> sets,
+                         TMUnlimiterTriggerGroup group) {
+    TMUnlimiterClips triggers;
+    triggers.parameterSets = std::move(sets);
+    triggers.triggerGroups.push_back(group);
+    TMUnlimiterTriggerBlock block;
+    for (std::uint32_t &axis : block.coordinate) axis = 1u;
+    block.groups = {0u};
+    triggers.triggerBlocks.push_back(block);
+    return triggers;
+}
+
+void Triggers() {
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    group.leave = 1u;
+    TMUnlimiterClips triggers = Trigger(
+            {{"in", {{YellowBoost, Operation::Multiply, 100.0f, 0u, {}},
+                     {AddSpeedY, Operation::None, 40.0f, 0u, {}}}},
+             {"out", {{ResetYellowBoost, Operation::None, 0.0f, 0u, {}}}}},
+            group);
+    RaceClipPlan plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    RaceClipProgress car;
+    Check(!Advance(plan, Nowhere, 0.0f, 0u, car), "outside the block");
+    Check(Advance(plan, InCell1, 0.0f, 10u, car) && speedOfCar.y == 42.0f &&
+                  plan.setups[car.setup].tuning.turbo.impulseScaleA == 500.0f,
+          "entering multiplies the original boost and pushes the car once");
+    Check(!Advance(plan, InCell1, 0.0f, 20u, car) && speedOfCar.y == 2.0f,
+          "staying inside does nothing more");
+    Check(Advance(plan, InCell2, 0.0f, 30u, car) && car.setup == 0u,
+          "leaving resets the boost");
+    Check(!updateOfCar.body, "a boost leaves the car's body alone");
+
+    triggers.triggerBlocks[0].change.version = ETMUnlimiterVersion::V20;
+    triggers.triggerBlocks[0].change.offset = {0.0f, 100.0f, 0.0f};
+    plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    car = {};
+    Check(!Advance(plan, InCell1, 0.0f, 0u, car) &&
+                  Advance(plan, {33.0f, 109.0f, 33.0f}, 0.0f, 0u, car),
+          "a moved block acts where it is");
+
+    plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    plan.startDelays = {2u, 0u};
+    car = {};
+    const GmVec3 in{33.0f, 109.0f, 33.0f};
+    Check(!Advance(plan, in, 0.0f, 0u, car) &&
+                  !Advance(plan, in, 0.0f, 10u, car) &&
+                  Advance(plan, in, 0.0f, 20u, car),
+          "a trigger waits for the next frame too");
+
+    triggers.triggerGroups[0].condition = Condition::SpeedAbove;
+    triggers.triggerGroups[0].value = 100.0f;
+    plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    car = {};
+    Check(!Advance(plan, in, 99.0f, 0u, car) &&
+                  Advance(plan, in, 101.0f, 10u, car) &&
+                  !Advance(plan, in, 99.0f, 20u, car) && car.setup != 0u,
+          "nothing runs on leaving while the condition does not hold");
+}
+
+void ParameterSets() {
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    TMUnlimiterClips triggers = Trigger(
+            {{"first", {{RunSet, Operation::None, 0.0f, 0u, "second"}}},
+             {"second", {{Mass, Operation::Set, 0.5f, 0u, {}}}}},
+            group);
+    RaceClipProgress car;
+    const RaceClipPlan plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(plan.setups[car.setup].tuning.bodyAirResponse.solidPhysicalMass ==
+                  0.5f,
+          "a set runs another one by its name");
+    Check(updateOfCar.body, "another mass changes the car's body");
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "the car's numbers are followed");
+
+    RaceCarSetup changed = AnyRaceCar();
+    changed.tuning.bodyAirResponse.solidPhysicalMass = 7.0f;
+    RaceCarSideEffects effects;
+    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}},
+                         AnyRaceCar(), changed, effects) &&
+                  effects.updatesBody &&
+                  SameRaceCar(changed, AnyRaceCar()),
+          "every reset finds its parameter");
+
+    triggers.parameterSets[1].changes[0] = {ScaleOfCar, Operation::Set, 0.5f,
+                                            0u, {}};
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a car of another size is followed");
+    triggers.parameterSets[1].changes[0] = {AddSpeedY, Operation::None, 1.0f,
+                                            0u, {}};
+    triggers.triggerGroups[0] = {};
+    triggers.triggerGroups[0].inside = 0u;
+    Check(!RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a push in every drawn frame is named");
+}
+
+}  // namespace
+
+// Maps whose clips or triggers do something else never share a number.
+void Fingerprints() {
+    TMUnlimiterClips clips;
+    Check(RaceClipsFingerprint(clips) != 0u, "a number without clips");
+    Add(clips, {1u, 2u, 3u}, {{Effect::SetGravity, 2.0f, {}}});
+    const std::uint64_t first = RaceClipsFingerprint(clips);
+    TMUnlimiterClips same = clips;
+    Check(RaceClipsFingerprint(same) == first, "the same clips");
+    TMUnlimiterClips other = clips;
+    other.clips[0].effects[0].value = 3.0f;
+    Check(RaceClipsFingerprint(other) != first, "another value");
+    other = clips;
+    other.triggers[0].cells[0].x = 4u;
+    Check(RaceClipsFingerprint(other) != first, "another cell");
+    other = clips;
+    other.triggers[0].condition = Condition::SpeedAbove;
+    Check(RaceClipsFingerprint(other) != first, "another condition");
+    other = clips;
+    other.triggerBlocks.push_back({});
+    Check(RaceClipsFingerprint(other) != first, "one more trigger block");
+}
+
+int main() {
+    Fingerprints();
+    Cells();
+    Starts();
+    ClipsThatStartClips();
+    Conditions();
+    Frames();
+    Versions();
+    Version1302();
+    Multiplied();
+    Followed();
+    Sizes();
+    Triggers();
+    ParameterSets();
+    if (failures == 0) std::cout << "race clip plan: ok\n";
+    return failures == 0 ? 0 : 1;
+}

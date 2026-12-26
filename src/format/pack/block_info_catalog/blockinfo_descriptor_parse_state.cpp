@@ -163,7 +163,8 @@ void BlockInfoParsedMobilCollection::ApplyHmsState(
 void BlockInfoParsedMobilCollection::
         ApplySceneLinkIso4ToAppendedRaceTriggerModels(
                 u32 firstMobil,
-                const float iso[12]) {
+                const float iso[12],
+                u32 isActive) {
     if (iso == nullptr) {
         return;
     }
@@ -173,6 +174,7 @@ void BlockInfoParsedMobilCollection::
             continue;
         }
         mobil.hasSceneLinkIso4 = 1u;
+        mobil.sceneLinkIsActive = isActive;
         std::copy(iso, iso + 12u, mobil.sceneLinkIso4);
     }
 }

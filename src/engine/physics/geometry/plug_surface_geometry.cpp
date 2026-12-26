@@ -27,6 +27,18 @@ void CPlugSurfaceGeom::SetGmSurf(std::unique_ptr<GmSurf> surf) {
     }
 }
 
+void CPlugSurfaceGeom::SetRadii(const GmVec3 &radii) {
+    if (auto *sphere = dynamic_cast<GmSurfSphere *>(gmSurf.get())) {
+        sphere->radius = radii.y;
+    } else if (auto *ellipsoid =
+                       dynamic_cast<GmSurfEllipsoid *>(gmSurf.get())) {
+        ellipsoid->radii = radii;
+    } else {
+        return;
+    }
+    ComputeBoundingBox();
+}
+
 const GmSurf *CPlugSurfaceGeom::Surface(void) const {
     return gmSurf.get();
 }

@@ -160,6 +160,8 @@ public:
     // Whether the blocks placed so far make another world with TMUnlimiter
     // than with the game alone.
     bool WorldsDiffer(void) const;
+    // Whether the game alone would remove blocks of the map: it cannot have
+    // been made without TMUnlimiter.
     GmNat3 MapSize(void) const;
     u32 MapHeight(void) const;
     float CollectionSquareSize(void) const;

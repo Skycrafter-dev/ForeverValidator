@@ -93,6 +93,8 @@ enum : std::uint32_t {
 template <class F> struct TickInT {
     F gas, brake, steer;
     LaneI<F> T;
+    // A value a lane; read if CarForceConsts::changes. Null: a car no clip changes.
+    const float *oldScale = nullptr, *oldDamping = nullptr;
 };
 template <class F> struct ForceOutT {
     V3L<F> force, torque, posePos;   // force world, torque car frame
@@ -1118,6 +1120,22 @@ template <class F, class S> TW_INLINE void Turbo(const CarForceConsts &k, S &s, 
     StIM<F>(SF(s.trbType), expire, I(kTurboOff));
 }
 
+// The body's force scale and linear damping in S1: the pair of the previous grounded state.
+template <class F, class S>
+TW_INLINE void BodyFeedback(const CarForceConsts &k, const S &s, const TickInT<F> &in, F &fs, F &lds) {
+    LaneI<F> prev = LdI<F>(SF(s.groundedPrev));
+    if (in.oldScale != nullptr && k.changes != 0u) {
+        const LaneM<F> old = NzI<F>(prev & LaneI<F>(static_cast<std::int32_t>(kOldFeedback)));
+        const LaneM<F> g = NzI<F>(prev & LaneI<F>(1));
+        fs = select(old, F::load(in.oldScale), select(g, F(k.fsGrounded), F(k.fsAirborne)));
+        lds = select(old, F::load(in.oldDamping), select(g, F(0.0f), F(k.ldsAirborne)));
+        return;
+    }
+    const LaneM<F> gp = NzI<F>(prev);
+    fs = select(gp, F(k.fsGrounded), F(k.fsAirborne));
+    lds = select(gp, F(0.0f), F(k.ldsAirborne));
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -1147,9 +1165,8 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     out.poseRot = c.R;
 
     // S1: gravity and air drag for the previous grounded state; zone angular damping (scale 0)
-    const M gp = NzI<F>(LdI<F>(SF(s.groundedPrev)));
-    const F fs = select(gp, F(k.fsGrounded), F(k.fsAirborne));
-    const F lds = select(gp, F(0.0f), F(k.ldsAirborne));
+    F fs, lds;
+    BodyFeedback(k, s, in, fs, lds);
     const V3L<F> Fs1 = v3l<F>(k.gravity) * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
     const V3L<F> vS1 = c.vw;
 
@@ -1443,9 +1460,8 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     out.posePos = c.pos;
     out.poseRot = c.R;
     // S1
-    const M gp = NzI<F>(LdI<F>(SF(s.groundedPrev)));
-    const F fs = select(gp, F(k.fsGrounded), F(k.fsAirborne));
-    const F lds = select(gp, F(0.0f), F(k.ldsAirborne));
+    F fs, lds;
+    BodyFeedback(k, s, in, fs, lds);
     const V3L<F> Fs1 = v3l<F>(k.gravity) * (fs * F(k.mass)) + c.vw * (F(-k.zoneLinDamp) * lds);
     const V3L<F> vS1 = c.vw;
     const V3L<F> zero = v3l(F(0.0f), F(0.0f), F(0.0f));
@@ -1562,10 +1578,17 @@ TW_INLINE V3 ToV3(V3L<f32x1> a) { return V3{a.x.v, a.y.v, a.z.v}; }
 TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinState &s, const CarTickIn &in, float h,
                           CarForceOut &out, const M3 &R
 #if defined(__CUDACC__) || defined(__HIPCC__)
-                          , const std::uint8_t *fakeTex = nullptr
+                          , const std::uint8_t *fakeTex = nullptr, bool changes = true
 #endif
 ) {
     TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs))};
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    if (changes)
+#endif
+    {
+        inl.oldScale = &in.oldScale;
+        inl.oldDamping = &in.oldDamping;
+    }
     ForceOutT<f32x1> o;
 #if defined(__CUDACC__) || defined(__HIPCC__)
     CarForcesT<f32x1>(k, water, s, inl, f32x1(h), o, detail::ToLane(R), MaskTrue<f32x1>(), fakeTex);
@@ -1588,10 +1611,10 @@ TW_INLINE void CarForces(const CarForceConsts &k, const WaterZone *water, TwinSt
 }
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // GPU: fakeTex, the fake-contact texture to read (the copy in global memory: a warp's lanes read different texels, which
-// constant memory serves one address at a time).
+// constant memory serves one address at a time). Only for a car that no clip changes.
 TW_INLINE void CarForces(const CarForceConsts &k, const WaterZone *water, TwinState &s, const CarTickIn &in, float h,
                          CarForceOut &out, const std::uint8_t *fakeTex) {
-    CarForcesR(k, water, s, in, h, out, rot_from_quat(s.quat), fakeTex);
+    CarForcesR(k, water, s, in, h, out, rot_from_quat(s.quat), fakeTex, false);
 }
 #endif
 
@@ -1716,7 +1739,8 @@ TW_INLINE void CarForcesAirR(const CarForceConsts &k, const WaterZone *water, Tw
         CarForcesR(k, water, s, in, h, out, R);
         return;
     }
-    TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs))};
+    TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs)), &in.oldScale,
+                       &in.oldDamping};
     ForceOutT<f32x1> o;
     CarForcesAirT<f32x1>(k, water, s, inl, f32x1(h), o, detail::ToLane(R), MaskTrue<f32x1>());
     store(out.force, detail::ToV3(o.force));
@@ -1765,6 +1789,8 @@ template <int L> struct CarTickInL {
     alignas(64) float brake[L];
     alignas(64) float steer[L];
     alignas(64) std::uint32_t tickMs[L];
+    alignas(64) float oldScale[L];
+    alignas(64) float oldDamping[L];
 };
 template <int L> struct CarForceOutL {
     alignas(64) float force[3][L];      // world
@@ -1795,7 +1821,7 @@ TW_INLINE void CarForcesL(const CarForceConsts &k, const WaterZone *water, TwinL
     using F = detail::LaneF<L>;
     using I = LaneI<F>;
     TickInT<F> inl{F::load(in.gas), F::load(in.brake), F::load(in.steer),
-                   I::load(reinterpret_cast<const std::int32_t *>(in.tickMs))};
+                   I::load(reinterpret_cast<const std::int32_t *>(in.tickMs)), in.oldScale, in.oldDamping};
     const M3L<F> R = RotFromQuatL(F::load(s.quat[0]), F::load(s.quat[1]), F::load(s.quat[2]), F::load(s.quat[3]));
     ForceOutT<F> o;
     CarForcesT<F>(k, water, s, inl, F::load(h), o, R, MaskOf<F>(active));
@@ -1838,7 +1864,8 @@ TW_INLINE void CarForcesAirL(const CarForceConsts &k, const WaterZone *water, Tw
         CarForcesL<L>(k, water, s, in, h, out, active);
         return;
     }
-    TickInT<F> inl{F::load(in.gas), F::load(in.brake), F::load(in.steer), I::load(reinterpret_cast<const std::int32_t *>(in.tickMs))};
+    TickInT<F> inl{F::load(in.gas), F::load(in.brake), F::load(in.steer), I::load(reinterpret_cast<const std::int32_t *>(in.tickMs)),
+                   in.oldScale, in.oldDamping};
     const M3L<F> R = RotFromQuatL(F::load(s.quat[0]), F::load(s.quat[1]), F::load(s.quat[2]), F::load(s.quat[3]));
     ForceOutT<F> o;
     CarForcesAirT<F>(k, water, s, inl, F::load(h), o, R, act);

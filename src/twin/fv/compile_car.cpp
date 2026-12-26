@@ -1,6 +1,7 @@
 // Twin FV adapter: CarForceConsts from CudaHostStaticConfiguration.
 #include "compile_car.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -20,10 +21,12 @@ namespace {
 float LowerBound(float key) { return static_cast<float>(static_cast<double>(key) - static_cast<double>(1.0e-5f)); }
 float UpperBound(float key) { return static_cast<float>(static_cast<double>(key) + static_cast<double>(1.0e-5f)); }
 
-bool CompileCurve(const CudaHostStaticConfiguration &cfg, CudaTuningCurveId id, float scale, CompiledCurve *out,
+using forevervalidator::simulation::CudaVehicleTuning;
+
+bool CompileCurve(const CudaHostStaticConfiguration &cfg, const CudaVehicleTuning &tuning, CudaTuningCurveId id, float scale, CompiledCurve *out,
                   std::string *diag, const char *name) {
     *out = CompiledCurve{};
-    const auto &d = cfg.tuning.curves[static_cast<std::size_t>(id)];
+    const auto &d = tuning.curves[static_cast<std::size_t>(id)];
     const std::uint32_t n = d.keyCount;
     if (n == 0u) return true;                 // empty curve evaluates to 0
     if (n > static_cast<std::uint32_t>(CompiledCurve::kMaxKeys) || d.firstKey + n > cfg.curveKeys.size()) {
@@ -67,16 +70,22 @@ bool IsPow2(float v) {
 
 }  // namespace
 
-bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConsts *out, std::string *diag) {
+bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConsts *out, std::string *diag,
+                           std::size_t setup) {
     std::string local;
     if (diag == nullptr) diag = &local;
+    // the car as the map's clips leave it (the original car first), and its slice of the force fields
+    const bool original = cfg.carSetups.empty();
+    if (setup >= (original ? 1u : cfg.carSetups.size())) { *diag = "no such car setup"; return false; }
+    const std::size_t fieldCount = original ? cfg.forceFields.size() : cfg.forceFields.size() / cfg.carSetups.size();
     CarForceConsts k{};
-    const auto &t = cfg.tuning;
+    const auto &t = original ? cfg.tuning : cfg.carSetups[setup].tuning;
     const auto &gd = t.gearedDrive;
-    const auto &dp = cfg.dynaParameters;
+    const auto &dp = original ? cfg.dynaParameters : cfg.carSetups[setup].dynaParameters;
     if (t.handlingModel != 5u) { *diag = "handling model is not GearedDrive (5)"; return false; }
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
+    k.changes = original ? 0u : 1u;
     k.mass = dp.mass;
     k.invMass = 1.0f / dp.mass;
     const auto &I = dp.inverseBodyInertia;
@@ -94,7 +103,8 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     const float maxW = t.contactResponse.pointImpulseAngularSpeedMax;
     k.maxAngularSpeed = maxW > 1.0e-5f ? maxW : 0.0f;
     k.gravity[0] = k.gravity[1] = k.gravity[2] = 0.0f;
-    for (const auto &f : cfg.forceFields) {
+    for (std::size_t i = 0; i < fieldCount; ++i) {
+        const auto &f = cfg.forceFields[setup * fieldCount + i];
         if (f.type != forevervalidator::simulation::CudaForceFieldType::Uniform) {
             *diag = "Ball force field (position dependent) not modelled";
             return false;
@@ -111,7 +121,7 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.fsAirborne = air.airborneSolidFeedback1;
     k.ldsAirborne = air.airborneSolidFeedback0;
     const auto &ip = cfg.initialParameters;
-    k.linearSpeedCap = ip.linearSpeedCap;
+    k.linearSpeedCap = original ? ip.linearSpeedCap : cfg.carSetups[setup].linearSpeedCap;
     k.reverseGearSpeedThreshold = ip.reverseGearSpeedThreshold;
     k.waterBoxCenter[0] = ip.waterBoxLocal.center.x;
     k.waterBoxCenter[1] = ip.waterBoxLocal.center.y;
@@ -123,8 +133,9 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
 
     // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857)
     float zmin = 0.0f, zmax = 0.0f;
+    const auto &wheels = original ? cfg.wheels : cfg.carSetups[setup].wheels;
     for (int w = 0; w < 4; ++w) {
-        const auto &d = cfg.wheels.wheels[static_cast<std::size_t>(w)];
+        const auto &d = wheels.wheels[static_cast<std::size_t>(w)];
         const auto &p = d.restSurfacePose.translation;
         k.wheel[w].rest[0] = p.x;
         k.wheel[w].rest[1] = p.y;
@@ -357,10 +368,82 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
             {tw::model::kCurveLatSlowDown, CudaTuningCurveId::LateralContactSlowDownFromSpeed, 1.0f, "lateralSlowDown"},
     };
     for (const auto &c : curves)
-        if (!CompileCurve(cfg, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
+        if (!CompileCurve(cfg, t, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
 
     tw::model::FinalizeCarForceConsts(&k);
     *out = k;
+    return true;
+}
+
+namespace {
+
+bool SameBody(const CarForceConsts &a, const CarForceConsts &b) {
+    return a.mass == b.mass && a.angularDampingScale == b.angularDampingScale &&
+           std::memcmp(a.com, b.com, sizeof a.com) == 0 &&
+           std::memcmp(a.inertiaInvBody, b.inertiaInvBody, sizeof a.inertiaInvBody) == 0;
+}
+
+void TakeBody(const CarForceConsts &from, CarForceConsts *car) {
+    car->mass = from.mass;
+    car->invMass = from.invMass;
+    car->angularDampingScale = from.angularDampingScale;
+    std::memcpy(car->com, from.com, sizeof car->com);
+    std::memcpy(car->inertiaInvBody, from.inertiaInvBody, sizeof car->inertiaInvBody);
+}
+
+}  // namespace
+
+bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, RaceClipCars *out, std::string *diag) {
+    const RaceClipPlan &plan = cfg.raceClips;
+    *out = {};
+    if (!plan.Active()) return true;
+    const std::size_t actions = plan.sideEffects.size();
+    const std::size_t setupCount = cfg.carSetups.size();
+    constexpr std::size_t kLimit = 0xFFFFu;   // RaceClipState counts in 16 bits
+    const auto refuse = [&] {
+        if (diag) *diag = "race clips: tables outside the twin's limits";
+        return false;
+    };
+    if (setupCount == 0u || setupCount > kLimit || plan.clips.size() >= kLimit || plan.startDelays.size() > kLimit ||
+        plan.nextSetup.size() != setupCount * actions)
+        return refuse();
+    std::vector<CarForceConsts> setups(setupCount);
+    // the first setup with the same body, and with the same engine limit
+    std::vector<std::uint32_t> bodyOf(setupCount), engineOf(setupCount);
+    for (std::size_t setup = 0; setup < setupCount; ++setup) {
+        if (!CompileCarForceConsts(cfg, &setups[setup], diag, setup)) return false;
+        std::uint32_t &body = bodyOf[setup], &engine = engineOf[setup];
+        while (!SameBody(setups[body], setups[setup])) ++body;
+        while (setups[engine].engine.rpmMax != setups[setup].engine.rpmMax) ++engine;
+    }
+    const auto carNumber = [&](const RaceClipCars::Car &car) {
+        const std::size_t number = static_cast<std::size_t>(
+                std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
+        if (number == out->cars.size()) out->cars.push_back(car);
+        return static_cast<std::uint32_t>(number);
+    };
+    carNumber({0u, bodyOf[0], engineOf[0]});
+    bool original = true;
+    for (std::size_t i = 0; i < out->cars.size(); ++i) {
+        if (out->cars.size() > kLimit) return refuse();
+        const RaceClipCars::Car car = out->cars[i];
+        CarForceConsts constants = setups[car.setup];
+        TakeBody(setups[car.body], &constants);
+        constants.engine.rpmMax = setups[car.engine].engine.rpmMax;
+        out->constants.push_back(constants);
+        for (std::size_t action = 0; action < actions; ++action) {
+            const std::uint32_t setup = plan.nextSetup[car.setup * actions + action];
+            if (setup >= setupCount) return refuse();
+            out->next.push_back(plan.sideEffects[action].updatesBody
+                                        ? carNumber({setup, bodyOf[setup], engineOf[setup]})
+                                        : carNumber({setup, car.body, car.engine}));
+        }
+        // ReplayVehicleSimulation::Respawn: triggers update the original car, clips give the body of the car as it is
+        const std::uint32_t after = plan.WaitsForStart() ? 0u : carNumber({0u, bodyOf[car.setup], car.engine});
+        out->afterRespawn.push_back(after);
+        original = original && after == 0u;
+    }
+    if (original) out->afterRespawn.clear();
     return true;
 }
 

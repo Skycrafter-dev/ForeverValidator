@@ -30,6 +30,8 @@ struct RecordedReplay {
     const char *file;
     const char *shows;
     MapWorld world;
+    // Only the map's own file (in the folder Tracks) has all of the map.
+    bool playerMapFile = false;
 };
 
 constexpr RecordedReplay Replays[] = {
@@ -41,32 +43,78 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-20-blocks.Replay.Gbx",
          "the blocks of a TMUnlimiter 2.0 map", MapWorld::Game},
+        {"tmunlimiter-11-clip-frames.Replay.Gbx",
+         "MediaTracker clips that change the car, each from the frame drawn "
+         "after the car reached it",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-12-clip-start.Replay.Gbx",
+         "a MediaTracker clip that changes the car in the countdown",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-20-trigger-mass.Replay.Gbx",
+         "a trigger that halves the car's mass at the start", MapWorld::Game},
+        {"tmunlimiter-20-trigger-push.Replay.Gbx",
+         "a trigger that pushes the car as the race starts", MapWorld::Game},
+        {"tmunlimiter-20-trigger-boost.Replay.Gbx",
+         "trigger blocks that make the boosts stronger", MapWorld::Game},
+        {"tmunlimiter-20-car-size.Replay.Gbx",
+         "a trigger that makes the car half as large at the start",
+         MapWorld::Game},
+        {"tmunlimiter-13-car-size.Replay.Gbx",
+         "a clip that makes the car half as large", MapWorld::TMUnlimiter13},
         {"tmunlimiter-07-inverted-clip.Replay.Gbx",
          "an inverted clip, which stays inverted when the race rebuilds it",
          MapWorld::TMUnlimiter},
         {"tmunlimiter-11-moved.Replay.Gbx",
          "blocks moved and turned with TMUnlimiter 1.1", MapWorld::TMUnlimiter},
+        {"tmunlimiter-11-rings.Replay.Gbx",
+         "checkpoint rings that 1.1 moves once, not twice like the others",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-12-moved.Replay.Gbx",
          "blocks moved and turned with 1.2, and no land around the map",
          MapWorld::TMUnlimiter},
         {"tmunlimiter-12-inverted.Replay.Gbx",
-         "inverted blocks that 1.2 leaves as they are", MapWorld::TMUnlimiter},
+         "inverted blocks of 1.2 in a map with terrain, which it does not number",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-11-inverted-checkpoint.Replay.Gbx",
+         "a checkpoint that is upside down with its block",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-13-clip-actions.Replay.Gbx",
+         "actions that 1.3 stores in the clips", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-moved.Replay.Gbx",
-         "blocks moved and turned with 1.3", MapWorld::TMUnlimiter},
+         "blocks moved and turned with 1.3", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-scaled.Replay.Gbx",
-         "blocks moved and scaled with 1.3", MapWorld::TMUnlimiter},
+         "blocks moved and scaled with 1.3", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-terrain.Replay.Gbx",
-         "terrain placed as blocks with 1.3", MapWorld::TMUnlimiter},
+         "terrain placed as blocks with 1.3", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-empty-base.Replay.Gbx",
          "blocks of other environments over an empty track base",
-         MapWorld::TMUnlimiter},
+         MapWorld::TMUnlimiter13},
         {"tmunlimiter-1302-turned.Replay.Gbx",
          "blocks turned as TMUnlimiter 1.3.0.2 rounds the angles",
          MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-1302-respawn.Replay.Gbx",
+         "a respawn at a checkpoint whose clip changes the car",
+         MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-11-race-clock.Replay.Gbx",
+         "respawns that give the original car back, in a race whose clock had "
+         "long been running",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
+        {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
+         "checkpoints that count without a collision", MapWorld::TMUnlimiter13},
+        {"tmunlimiter-04-other-environments.Replay.Gbx",
+         "blocks of another environment far from the car: both worlds fit the "
+         "recording, but only the mod places them",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-environments.Replay.Gbx",
          "blocks of another environment", MapWorld::TMUnlimiter},
+        {"tmunlimiter-06-high.Replay.Gbx",
+         "blocks above the 256 cells a map file has room for",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-07-inverted.Replay.Gbx",
+         "blocks that only the map's own file has upside down",
+         MapWorld::TMUnlimiter, true},
 };
 
 struct NamedContent {
@@ -76,11 +124,14 @@ struct NamedContent {
 
 const NamedContent NamedContents[] = {
         {"tmunlimiter-20-blocks.Replay.Gbx", {}},
-        {"tmunlimiter-11-clips.Replay.Gbx", {TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-11-clips.Replay.Gbx", {}},
+        {"tmunlimiter-20-trigger-mass.Replay.Gbx", {}},
         {"tmunlimiter-13-map.Replay.Gbx",
-         {TMUnlimiterFeature::Triggers}},
-        {"tmunlimiter-20-triggers.Replay.Gbx",
-         {TMUnlimiterFeature::Triggers}},
+         {}},
+        {"tmunlimiter-20-car-size.Replay.Gbx", {}},
+        // Its map brings the model of one of its blocks along.
+        {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
+        {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {
@@ -99,10 +150,11 @@ bool Fail(const RecordedReplay &replay, const std::string &problem) {
 }
 
 bool Validates(const std::string &packs,
+               const std::string &tracks,
                const RecordedReplay &replay,
                const AssetBytes &bytes,
                SimulationBackend backend) {
-    auto source = OpenInstalledPackDirectory(packs);
+    auto source = OpenInstalledPackDirectory(packs, {}, tracks);
     if (!source) return Fail(replay, source.Error().diagnostic);
     auto context = CreateValidationContext(std::move(source).Value());
     if (!context) return Fail(replay, context.Error().diagnostic);
@@ -124,12 +176,18 @@ bool Validates(const std::string &packs,
     if (report.Value().mapWorld != replay.world) {
         return Fail(replay, "wrong world");
     }
+    if (report.Value().usesPlayerMapFile != replay.playerMapFile) {
+        return Fail(replay, replay.playerMapFile
+                                    ? "does not use the map's own file"
+                                    : "uses a map file for no reason");
+    }
     return true;
 }
 
 // A sandbox starts the race as the recording does. The game records the
 // position the last tick started from.
 bool SandboxFollows(const std::string &packs,
+                    const std::string &tracks,
                     const RecordedReplay &replay,
                     const AssetBytes &bytes) {
     ReplayFile recorded;
@@ -140,7 +198,7 @@ bool SandboxFollows(const std::string &packs,
         return Fail(replay, "not readable");
     }
     const ReplayGhostTrajectory &trajectory = recorded.GhostTrajectory();
-    auto source = OpenInstalledPackDirectory(packs);
+    auto source = OpenInstalledPackDirectory(packs, {}, tracks);
     if (!source) return Fail(replay, source.Error().diagnostic);
     PhysicsSandboxOptions options;
     options.backend = SimulationBackend::OptimizedCpu;
@@ -152,8 +210,18 @@ bool SandboxFollows(const std::string &packs,
     const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
                                            identity);
     if (!loaded) return Fail(replay, loaded.Error().diagnostic);
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return Fail(replay, scene.Error().diagnostic);
+    const PhysicsSandboxRaceRules &rules = scene.Value().raceRules;
+    if (rules.usesPlayerMapFile != replay.playerMapFile ||
+        (rules.playerMapFile.rfind(tracks, 0u) == 0u) !=
+                replay.playerMapFile) {
+        return Fail(replay, "the player's map file it was completed from");
+    }
+    // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
-            trajectory.SampleCount(), 100u);
+            {trajectory.SampleCount(), 100u,
+             loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
     for (std::size_t sample = 1u; sample < samples; ++sample) {
         const std::uint64_t sampleTick =
@@ -177,10 +245,56 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
+struct MapAlone {
+    const char *file;
+    MapWorld world;
+};
+
+// Maps without any recording.
+const MapAlone MapsAlone[] = {
+        {"plain.Challenge.Gbx", MapWorld::Game},
+        {"tmunlimiter-04-other-environments.Challenge.Gbx",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-12-moved.Challenge.Gbx", MapWorld::TMUnlimiter},
+        {"tmunlimiter-13-moved.Challenge.Gbx", MapWorld::TMUnlimiter13},
+        {"tmunlimiter-20-scaled.Challenge.Gbx", MapWorld::Game},
+};
+
+bool Recognizes(const std::string &packs, const std::string &maps,
+                const MapAlone &map) {
+    const auto fail = [&map](const std::string &problem) {
+        std::cerr << map.file << ": " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(maps + "/" + map.file);
+    if (bytes.empty()) return fail("file missing");
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+    options.simulationHorizonMs = 1000u;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = map.file;
+    const auto loaded =
+            sandbox.LoadScenario({bytes.data(), bytes.size()}, identity);
+    if (!loaded) return fail(loaded.Error().diagnostic);
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return fail(scene.Error().diagnostic);
+    return scene.Value().raceRules.mapWorld == map.world ||
+           fail("recognised for another world");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -4:
+    // a quarter of the replays, so that no test takes long]
     if (argc < 2) return 1;
+    const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
     for (const NamedContent &content : NamedContents) {
         const AssetBytes bytes =
@@ -198,18 +312,36 @@ int main(int argc, char **argv) {
     }
     const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (packs == nullptr) return passed ? 77 : 1;
+    const std::string tracks = std::string(argv[1]) + "/Tracks";
+    if (only.empty() || only == "maps") {
+        for (const MapAlone &map : MapsAlone) {
+            passed = Recognizes(packs, std::string(argv[1]) + "/../maps",
+                                map) && passed;
+        }
+    }
+    std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
+        const std::string quarter = "-" + std::to_string(next++ % 4u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
             passed = Fail(replay, "file missing");
             continue;
         }
-        for (const SimulationBackend backend :
-             {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
-            passed = Validates(packs, replay, bytes, backend) && passed;
+        const auto runs = [&](const char *part) {
+            return only.empty() || only == part + quarter;
+        };
+        if (runs("reference")) {
+            passed = Validates(packs, tracks, replay, bytes,
+                               SimulationBackend::Reference) && passed;
         }
-        passed = SandboxFollows(packs, replay, bytes) && passed;
+        if (runs("optimized-cpu")) {
+            passed = Validates(packs, tracks, replay, bytes,
+                               SimulationBackend::OptimizedCpu) && passed;
+        }
+        if (runs("sandbox")) {
+            passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
+        }
     }
     if (passed) std::cout << "recorded replays repeat exactly\n";
     return passed ? 0 : 1;

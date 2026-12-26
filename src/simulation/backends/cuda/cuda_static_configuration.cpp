@@ -9,6 +9,8 @@
 #include <utility>
 #include <variant>
 
+#include "engine/game/replay_vehicle_dyna_definition.h"
+
 namespace forevervalidator::simulation {
 namespace {
 
@@ -147,12 +149,13 @@ void CopyTuningScalars(const ReplayVehicleTuningDefinition &source,
 CudaStaticConfigurationBuildResult AddCurve(
         const std::optional<ReplayTuningCurveDefinition> &source,
         CudaTuningCurveId id,
-        CudaHostStaticConfiguration &target,
-        const CudaStaticConfigurationBuildLimits &limits) {
+        CudaVehicleTuning &tuning,
+        std::vector<CudaTuningCurveKey> &keys,
+        std::size_t maximumKeys) {
     CudaTuningCurve &curve =
-            target.tuning.curves[static_cast<std::size_t>(id)];
-    curve.firstKey =
-            static_cast<std::uint32_t>(target.curveKeys.size());
+            tuning.curves[static_cast<std::size_t>(id)];
+    curve = {};
+    curve.firstKey = static_cast<std::uint32_t>(keys.size());
     curve.interpolation = source.has_value()
             ? static_cast<std::uint32_t>(source->interpolation)
             : 0u;
@@ -160,8 +163,7 @@ CudaStaticConfigurationBuildResult AddCurve(
     if (!source.has_value()) {
         return CudaStaticConfigurationBuildResult::Success;
     }
-    if (source->keys.size() >
-                limits.maximumCurveKeys - target.curveKeys.size()) {
+    if (source->keys.size() > maximumKeys - keys.size()) {
         return CudaStaticConfigurationBuildResult::CurveOverflow;
     }
     curve.keyCount = static_cast<std::uint32_t>(source->keys.size());
@@ -176,7 +178,7 @@ CudaStaticConfigurationBuildResult AddCurve(
         }
         previousPosition = key.position;
         hasPreviousPosition = true;
-        target.curveKeys.push_back({key.position, key.value});
+        keys.push_back({key.position, key.value});
     }
     if (positionsNondecreasing) {
         curve.reserved |=
@@ -187,13 +189,14 @@ CudaStaticConfigurationBuildResult AddCurve(
 
 CudaStaticConfigurationBuildResult AddCurves(
         const ReplayVehicleTuningCurves &source,
-        CudaHostStaticConfiguration &target,
-        const CudaStaticConfigurationBuildLimits &limits) {
+        CudaVehicleTuning &tuning,
+        std::vector<CudaTuningCurveKey> &keys,
+        std::size_t maximumKeys) {
 #define ADD_CURVE(field, id)                                                   \
     do {                                                                       \
         const CudaStaticConfigurationBuildResult result =                      \
                 AddCurve(source.field, CudaTuningCurveId::id,                  \
-                         target, limits);                                       \
+                         tuning, keys, maximumKeys);                           \
         if (result != CudaStaticConfigurationBuildResult::Success) {           \
             return result;                                                     \
         }                                                                      \
@@ -284,7 +287,95 @@ CudaStaticConfigurationBuildResult AddTransmission(
     return CudaStaticConfigurationBuildResult::Success;
 }
 
+// ReplayVehicleSimulation::SetWheelScale
+VehicleWheelSetDefinition ScaledWheels(VehicleWheelSetDefinition wheels,
+                                       float scale, bool rollingRadius) {
+    if (scale == 1.0f) return wheels;
+    for (VehicleWheelDefinition &wheel : wheels.wheels) {
+        GmVec3 &point = wheel.restSurfacePose.translation;
+        point = {point.x * scale, point.y * scale, point.z * scale};
+        if (rollingRadius) wheel.rollingRadius *= scale;
+    }
+    return wheels;
+}
+
+// Every setup the clips can bring the car into. `result` has the original one.
+CudaStaticConfigurationBuildResult AddRaceClips(
+        const ReplaySimulationDefinition &source,
+        CudaHostStaticConfiguration &result,
+        const CudaStaticConfigurationBuildLimits &limits) {
+    if (!source.raceClips.Active()) {
+        return CudaStaticConfigurationBuildResult::Success;
+    }
+    result.raceClips = source.raceClips;
+    result.raceClips.setups.clear();
+    const std::vector<CudaForceField> fields = result.forceFields;
+    result.forceFields.clear();
+    const std::size_t maximumKeys =
+            static_cast<std::size_t>(limits.maximumCurveKeys) *
+            source.raceClips.setups.size();
+    for (const RaceCarSetup &car : source.raceClips.setups) {
+        CudaCarSetup setup;
+        setup.tuning = result.tuning;
+        setup.linearSpeedCap = car.linearSpeedCap;
+        setup.scale = car.scale;
+        // Only version 2.0, which has the triggers, makes the wheels roll with
+        // another radius, and works the body out with a car of the usual size.
+        const bool triggers = source.raceClips.WaitsForStart();
+        setup.wheels = ScaledWheels(source.vehicle.wheels, car.scale, triggers);
+        setup.dynaParameters = VehicleBodyFromTuning(
+                car.tuning.bodyAirResponse,
+                triggers ? source.vehicle.wheels : setup.wheels);
+        CopyTuningScalars(car.tuning, setup.tuning);
+        if (!result.carSetups.empty()) {
+            const CudaStaticConfigurationBuildResult build = AddCurves(
+                    car.tuning.curves, setup.tuning, result.curveKeys,
+                    maximumKeys);
+            if (build != CudaStaticConfigurationBuildResult::Success) {
+                return build;
+            }
+        }
+        result.carSetups.push_back(setup);
+        for (CudaForceField field : fields) {
+            if (field.type == CudaForceFieldType::Uniform) {
+                field.vector = car.gravity;
+            }
+            result.forceFields.push_back(field);
+        }
+    }
+    return CudaStaticConfigurationBuildResult::Success;
+}
+
 }  // namespace
+
+std::vector<CudaVehicleCollisionShape> ScaledCollisionShapes(
+        std::vector<CudaVehicleCollisionShape> shapes, float scale) {
+    if (scale == 1.0f) return shapes;
+    std::vector<const CudaVehicleCollisionShape *> inArchiveOrder(
+            shapes.size());
+    for (const CudaVehicleCollisionShape &shape : shapes) {
+        inArchiveOrder[shape.archiveOrder] = &shape;
+    }
+    // A shape comes behind the one it hangs on in the archive's order.
+    for (const CudaVehicleCollisionShape *const entry : inArchiveOrder) {
+        CudaVehicleCollisionShape &shape = shapes[static_cast<std::size_t>(
+                entry - shapes.data())];
+        GmVec3 &radii = shape.localBounds.halfExtents;
+        radii = {radii.x * scale, radii.y * scale, radii.z * scale};
+        if (shape.wheelIndex == UINT32_MAX) {
+            GmVec3 &position = shape.localPose.translation;
+            position = {position.x * scale, position.y * scale,
+                        position.z * scale};
+        }
+        if (shape.parentShapeIndex == UINT32_MAX) {
+            shape.bodyPose = shape.localPose;
+        } else {
+            shape.bodyPose.SetMult(shape.localPose,
+                                   shapes[shape.parentShapeIndex].bodyPose);
+        }
+    }
+    return shapes;
+}
 
 void CudaHostStaticConfiguration::Clear() noexcept {
     *this = {};
@@ -292,14 +383,17 @@ void CudaHostStaticConfiguration::Clear() noexcept {
 
 bool CudaHostStaticConfiguration::Valid(
         const CudaStaticConfigurationBuildLimits &limits) const noexcept {
+    const std::size_t setupCount = std::max<std::size_t>(carSetups.size(), 1u);
     if (schemaVersion != SchemaVersion ||
-        !Fits(curveKeys, limits.maximumCurveKeys) ||
+        raceClips.Active() == carSetups.empty() ||
+        curveKeys.size() > limits.maximumCurveKeys * setupCount ||
         !Fits(transmissionValues, limits.maximumTransmissionValues) ||
         !Fits(materials, limits.maximumMaterials) ||
         !Fits(materialIndexByNaturalId,
               limits.maximumMaterialRemapEntries) ||
         !Fits(collisionShapes, limits.maximumCollisionShapes) ||
-        !Fits(forceFields, limits.maximumForceFields) ||
+        forceFields.size() > limits.maximumForceFields * setupCount ||
+        forceFields.size() % setupCount != 0u ||
         !Fits(waterOccupancy, limits.maximumWaterCells) ||
         !Fits(waterPlaneIndices, limits.maximumWaterCells) ||
         !Fits(waterPlanes, limits.maximumWaterPlanes)) {
@@ -382,7 +476,8 @@ CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
         CopyTuningScalars(source.vehicle.tuning, result.tuning);
 
         CudaStaticConfigurationBuildResult build = AddCurves(
-                source.vehicle.tuning.curves, result, limits);
+                source.vehicle.tuning.curves, result.tuning,
+                result.curveKeys, limits.maximumCurveKeys);
         if (build != CudaStaticConfigurationBuildResult::Success) {
             return build;
         }
@@ -559,6 +654,12 @@ CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
             result.waterPlanes = grid.planes;
         }
 
+        result.raceClockMs = source.raceClockMs;
+        build = AddRaceClips(source, result, limits);
+        if (build != CudaStaticConfigurationBuildResult::Success) {
+            return build;
+        }
+
         std::vector<std::byte> canonical;
         if (!PackCudaStaticConfiguration(result, &canonical)) {
             return CudaStaticConfigurationBuildResult::InvalidSource;
@@ -575,6 +676,63 @@ CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
         return CudaStaticConfigurationBuildResult::InvalidSource;
     }
 }
+
+namespace {
+
+bool AppendRaceClips(const RaceClipPlan &plan,
+                     std::vector<std::byte> &bytes,
+                     CudaPackedRaceClips &packed) {
+    return AppendSection(plan.sideEffects, bytes, packed.sideEffects) &&
+           AppendSection(plan.nextSetup, bytes, packed.nextSetup) &&
+           AppendSection(plan.clips, bytes, packed.clips) &&
+           AppendSection(plan.clipAtCell, bytes, packed.clipAtCell) &&
+           AppendSection(plan.boxes, bytes, packed.boxes) &&
+           AppendSection(plan.boxGroups, bytes, packed.boxGroups) &&
+           AppendSection(plan.groups, bytes, packed.groups) &&
+           AppendSection(plan.startDelays, bytes, packed.startDelays);
+}
+
+// The header at place `index`: sections are counted from their own header.
+CudaPackedStaticConfigurationHeader HeaderOfSetup(
+        const CudaPackedStaticConfigurationHeader &first,
+        const CudaCarSetup &setup,
+        std::size_t index,
+        std::size_t setupCount,
+        bool ownShapes) {
+    CudaPackedStaticConfigurationHeader header = first;
+    header.dynaParameters = setup.dynaParameters;
+    header.tuning = setup.tuning;
+    header.linearSpeedCap = setup.linearSpeedCap;
+    header.wheels = setup.wheels;
+    header.carScale = setup.scale;
+    const std::uint64_t before = index * sizeof(header);
+    header.totalSize -= before;
+    for (CudaStaticConfigurationSection *section :
+         {&header.curveKeys, &header.transmissionValues,
+          &header.collisionShapes, &header.materials,
+          &header.materialIndexByNaturalId, &header.fakeContactTextureRgb,
+          &header.forceFields, &header.waterOccupancy,
+          &header.waterPlaneIndices, &header.waterPlanes,
+          &header.raceClips.sideEffects, &header.raceClips.nextSetup,
+          &header.raceClips.clips, &header.raceClips.clipAtCell,
+          &header.raceClips.boxes, &header.raceClips.boxGroups,
+          &header.raceClips.groups, &header.raceClips.startDelays}) {
+        section->offset -= before;
+    }
+    if (ownShapes) {
+        header.collisionShapes.count /= static_cast<std::uint32_t>(setupCount);
+        header.collisionShapes.offset += static_cast<std::uint64_t>(index) *
+                                         header.collisionShapes.count *
+                                         header.collisionShapes.stride;
+    }
+    header.forceFields.count /= static_cast<std::uint32_t>(setupCount);
+    header.forceFields.offset += static_cast<std::uint64_t>(index) *
+                                 header.forceFields.count *
+                                 header.forceFields.stride;
+    return header;
+}
+
+}  // namespace
 
 bool PackCudaStaticConfiguration(
         const CudaHostStaticConfiguration &source,
@@ -623,7 +781,33 @@ bool PackCudaStaticConfiguration(
                                 shape.parentShapeIndex];
             }
         }
-        std::vector<std::byte> bytes(sizeof(packed), std::byte{0});
+        // Cars of several sizes have a block of shapes each.
+        const bool ownShapes =
+                !source.carSetups.empty() && source.raceClips.changesScale;
+        if (ownShapes) {
+            const std::vector<CudaVehicleCollisionShape> usual =
+                    std::move(packedCollisionShapes);
+            packedCollisionShapes.clear();
+            for (const CudaCarSetup &setup : source.carSetups) {
+                const std::vector<CudaVehicleCollisionShape> scaled =
+                        ScaledCollisionShapes(usual, setup.scale);
+                packedCollisionShapes.insert(packedCollisionShapes.end(),
+                                             scaled.begin(), scaled.end());
+            }
+        }
+        packed.raceClockMs = source.raceClockMs;
+        const std::size_t setupCount =
+                std::max<std::size_t>(source.carSetups.size(), 1u);
+        packed.raceClips.setupCount =
+                static_cast<std::uint32_t>(source.carSetups.size());
+        packed.raceClips.waitsForStart =
+                source.raceClips.WaitsForStart() ? 1u : 0u;
+        packed.raceClips.cellSize = source.raceClips.cellSize;
+        packed.raceClips.firstCell = source.raceClips.firstCell;
+        packed.raceClips.cellCount = source.raceClips.cellCount;
+        packed.raceClips.carPointHeight = source.raceClips.carPointHeight;
+        std::vector<std::byte> bytes(sizeof(packed) * setupCount,
+                                     std::byte{0});
         if (!AppendSection(source.curveKeys, bytes, packed.curveKeys) ||
             !AppendSection(source.transmissionValues, bytes,
                            packed.transmissionValues) ||
@@ -644,7 +828,24 @@ bool PackCudaStaticConfiguration(
                            packed.waterPlanes)) {
             return false;
         }
+        if (!source.carSetups.empty() &&
+            !AppendRaceClips(source.raceClips, bytes, packed.raceClips)) {
+            return false;
+        }
         packed.totalSize = bytes.size();
+        for (std::size_t setup = 1u; setup < source.carSetups.size();
+             ++setup) {
+            CudaPackedStaticConfigurationHeader other = HeaderOfSetup(
+                    packed, source.carSetups[setup], setup, setupCount,
+                    ownShapes);
+            ClearPadding(other);
+            std::memcpy(bytes.data() + setup * sizeof(other), &other,
+                        sizeof(other));
+        }
+        if (!source.carSetups.empty()) {
+            packed = HeaderOfSetup(packed, source.carSetups[0], 0u,
+                                   setupCount, ownShapes);
+        }
         ClearPadding(packed);
         std::memcpy(bytes.data(), &packed, sizeof(packed));
         *destination = std::move(bytes);

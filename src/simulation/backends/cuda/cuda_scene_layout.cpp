@@ -565,6 +565,7 @@ struct Builder {
         }
         CudaSceneActor actor;
         actor.worldPose = model.WorldIso();
+        actor.boostAxis = model.BoostAxis();
         actor.itemProperties =
                 model.ItemProperties().value_or(defaultProperties);
         if (model.Purpose() == StaticScenePurpose::CheckpointTrigger) {
@@ -599,10 +600,16 @@ struct Builder {
         if (!solid) {
             return CudaSceneBuildResult::PrototypeConstructionFailed;
         }
-        const CPlugTree *tree =
-                solid->CollisionTree();
+        CPlugTree *tree = solid->CollisionTree();
         if (tree == nullptr) {
             return CudaSceneBuildResult::Success;
+        }
+        if (model.Purpose() == StaticScenePurpose::CheckpointTrigger &&
+            model.CheckpointIdentity().has_value()) {
+            // The race turns its triggers' collision on
+            // (ReplayStaticCorpusBody::MarkCollisionTreeAsTrigger); the model
+            // of a checkpoint may come with it off.
+            tree->SetCollisionEnabled(true);
         }
         return AddTree(actorIndex, *tree, model.WorldIso(), true);
     }

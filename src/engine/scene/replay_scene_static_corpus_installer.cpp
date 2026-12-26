@@ -80,6 +80,12 @@ StaticSolidPrototype PlacedSolid(const ReplaySceneBlockPlacement &placement,
             : prototype;
 }
 
+float ForwardLength(const ReplaySceneBlockPlacement &placement) {
+    const std::optional<TMUnlimiterBlockChange> &change =
+            placement.Block().Change();
+    return change ? TMUnlimiterForwardLength(*change) : 1.0f;
+}
+
 bool AddCompositeModel(
         const ReplaySceneBlockPlacement &placement,
         ReplaySceneCompositeAsset &composite,
@@ -101,6 +107,8 @@ bool AddCompositeModel(
     }
     StaticSceneModel model(std::move(prototype), worldIso, purpose);
     model.SetProvenance(std::move(provenance));
+    model.SetForwardLength(ForwardLength(placement));
+    model.SetBoundsRotation(placement.BoundsRotation());
     return models.Add(std::move(model));
 }
 
@@ -194,6 +202,8 @@ bool AddSubMobilModels(
                 BlockPurpose(placement, StaticScenePurpose::SubMobil));
         model.SetProvenance(
                 BlockProvenance(placement, componentIndex++));
+        model.SetForwardLength(ForwardLength(placement));
+        model.SetBoundsRotation(placement.BoundsRotation());
         if (!models.Add(std::move(model))) {
             return false;
         }
@@ -236,6 +246,8 @@ bool AddBlockPlacement(
                                       placement,
                                       StaticScenePurpose::PlacedBlock));
             model.SetProvenance(BlockProvenance(placement));
+            model.SetForwardLength(ForwardLength(placement));
+            model.SetBoundsRotation(placement.BoundsRotation());
             if (isDedicatedCollision) {
                 const std::optional<CHmsItem::Properties> properties =
                         placement.DedicatedCollisionProperties();

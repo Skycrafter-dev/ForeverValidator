@@ -64,6 +64,13 @@ const BlockPlacementState &ReplaySceneBlockDefinition::Placement() const {
     return placement_;
 }
 
+void ReplaySceneBlockDefinition::UseVariant(u32 variant) {
+    placement_ = BlockPlacementState::Create(
+            variant, placement_.MobilSelection(), placement_.MobilFamily(),
+            placement_.CreatesMobil(), placement_.UsesCustomSize(),
+            placement_.Source());
+}
+
 BlockInfoAssetHandle ReplaySceneBlockDefinition::Asset() const {
     return asset_;
 }

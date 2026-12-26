@@ -27,11 +27,6 @@ namespace {
 double MsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
-std::uint32_t Bits(float f) {
-    std::uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return u;
-}
 }  // namespace
 
 bool TwinWorldSourceFromSession(const ReplaySimulationSession &session, const ReplaySimulationDefinition &definition,
@@ -65,6 +60,34 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     if (!CompileCarForceConsts(*cfg, &out->car, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
+    }
+    RaceClipCars cars;
+    if (!CompileRaceClipCars(*cfg, &cars, &why)) {
+        if (diag) *diag = "twin car: " + why;
+        return false;
+    }
+    if (!CompileRaceClipShapes(*cfg, cars.cars, &out->clipShapes, &out->clipScales, &why)) {
+        if (diag) *diag = "twin car shapes: " + why;
+        return false;
+    }
+    out->clipCars = std::move(cars.constants);
+    if (!out->clipCars.empty()) {
+        out->clipCarOrigins = std::move(cars.cars);
+        out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
+        if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
+        if (!out->clipShapes.empty()) {
+            out->clips.shapes = out->clipShapes.data();
+            out->clips.scales = out->clipScales.data();
+        }
+        out->clipPlan = cfg->raceClips;
+        out->clipPlan.nextSetup = std::move(cars.next);
+        out->clips.cars = out->clipCars.data();
+        out->clips.tables = out->clipPlan.Tables();
+        out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
+        out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
+        out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
+        out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
+        out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
     }
     if (!CompileWaterZone(*cfg, &out->water, &out->waterCells, &why)) {
         if (diag) *diag = "twin water: " + why;
@@ -128,12 +151,20 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
             return false;
         }
     }
+    if (out->clips.shapes != nullptr) {
+        out->collisionSized = std::make_unique<cch::SizedCollision>();
+        if (!out->collisionSized->Init(out->view, out->clips, choice, out->collision, out->collisionC, &why)) {
+            if (diag) *diag = "twin collision (car sizes): " + why;
+            return false;
+        }
+    }
     out->useC = choice.useC;
     out->collisionName = choice.name;
     out->worldMs = MsSince(t0);
 
     // race map + import context
     out->race = out->view.RaceMap();
+    out->race.raceClockMs = cfg->raceClockMs;
     if (!tw::race::TwRaceMapValid(out->race)) {
         if (diag) *diag = "twin race map: limits exceeded (TwRaceMapValid)";
         return false;
@@ -145,10 +176,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i) out->spawnRots[i] = out->view.spawns[i].rot;
     tw::model::TwGoldenContext &g = out->golden;
     g = tw::model::TwGoldenContext{};
-    g.fsGroundedBits = Bits(out->car.fsGrounded);   // bodyAirResponse.groundedSolidFeedback1
-    g.ldsGroundedBits = 0u;                          // grounded linear damping scale is 0 (M1 TwCarPack)
-    g.fsAirborneBits = Bits(out->car.fsAirborne);   // airborneSolidFeedback1
-    g.ldsAirborneBits = Bits(out->car.ldsAirborne); // airborneSolidFeedback0
+    SetSolidFeedback(out->car, &g);
     g.spawns.iso = reinterpret_cast<const std::uint32_t(*)[12]>(out->spawnIsos.data());
     g.spawns.rot = out->spawnRots.data();
     g.spawns.count = static_cast<std::uint32_t>(out->spawnIsos.size());
@@ -173,6 +201,7 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorld(const TwinWorldSource &src
         impl->info.worldPackReady = true;
         impl->model.policy = twin::internal::ToStepPolicy(policy);
         impl->model.car = &packs->car;
+        impl->model.clips = packs->Clips();
         impl->model.water = packs->Water();
         impl->model.race = &packs->race;
         impl->model.world = nullptr;      // step::Model::world is B's bench form; M3's stage reads packs->view

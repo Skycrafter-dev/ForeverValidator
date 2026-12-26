@@ -4,9 +4,11 @@
 #include <cuda_runtime.h>
 
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "car_force_consts.h"
+#include "race_clip_cars.h"
 #include "response.h"
 #include "tw_race.h"
 #include "tw_gpu_packs.cuh"
@@ -19,7 +21,7 @@ CarPacks::CarPacks() = default;
 CarPacks::~CarPacks() = default;
 
 bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
-                      std::string *error) {
+                      std::string *error, const model::TwinRaceClips *clips) {
     auto d = std::make_unique<Dev>();
     if (!d->car.Put(&car, sizeof car, error)) return false;
     d->k = static_cast<const model::CarForceConsts *>(d->car.ptr);
@@ -40,6 +42,39 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
     r.spawns = static_cast<const race::TwSpawn *>(d->spawns.ptr);
     if (!d->race.Put(&r, sizeof r, error)) return false;
     d->r = static_cast<const race::TwRaceMap *>(d->race.ptr);
+    if (clips != nullptr) {
+        model::TwinRaceClips c = *clips;
+        RaceClipTables &t = c.tables;
+        int used = 0;
+        auto put = [&](auto &array, std::size_t count) {
+            using T = std::remove_reference_t<decltype(*array)>;
+            DevBuffer &b = d->clipTables[used++];
+            if (count == 0u) return true;   // (never read)
+            if (!b.Put(array, sizeof(T) * count, error)) return false;
+            array = static_cast<T *>(b.ptr);
+            return true;
+        };
+        const std::size_t cells = static_cast<std::size_t>(t.cellCount.x) * static_cast<std::size_t>(t.cellCount.y) *
+                                  static_cast<std::size_t>(t.cellCount.z);
+        if (!d->clipCars.Put(c.cars, sizeof(model::CarForceConsts) * c.carCount, error) || !put(t.sideEffects, t.sideEffectCount) ||
+            !put(t.nextSetup, static_cast<std::size_t>(c.carCount) * t.sideEffectCount) || !put(t.clips, c.clipCount) ||
+            !put(t.clipAtCell, cells) || !put(t.boxes, t.boxCount) || !put(t.boxGroups, c.boxGroupCount) ||
+            !put(t.groups, c.groupCount) || !put(t.startDelays, t.startDelayCount) ||
+            !put(c.afterRespawn, c.afterRespawn != nullptr ? c.carCount : 0u))
+            return false;
+        c.cars = static_cast<const model::CarForceConsts *>(d->clipCars.ptr);
+        if (c.shapes != nullptr) {
+            const std::vector<CarShapesG> shapes = DeviceShapes(c.shapes, c.carCount);
+            if (!d->clipShapes.Put(shapes.data(), sizeof(CarShapesG) * shapes.size(), error) ||
+                !d->clipScales.Put(c.scales, sizeof(float) * c.carCount, error))
+                return false;
+            d->shapes = static_cast<const CarShapesG *>(d->clipShapes.ptr);
+            d->scales = static_cast<const float *>(d->clipScales.ptr);
+            c.scales = d->scales;
+        }
+        if (!d->clips.Put(&c, sizeof c, error)) return false;
+        d->c = static_cast<const model::TwinRaceClips *>(d->clips.ptr);
+    }
     dev_ = std::move(d);
     return true;
 }

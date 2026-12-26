@@ -33,6 +33,7 @@ public:
     ReplaySceneBlockOrigin Origin() const;
     EBlockType Type() const;
     const BlockPlacementState &Placement() const;
+    void UseVariant(u32 variant);
     BlockInfoAssetHandle Asset() const;
     CGameCtnBlockInfo *BlockInfo() const;
     const std::optional<u32> &CollectionLandZoneHeight() const;

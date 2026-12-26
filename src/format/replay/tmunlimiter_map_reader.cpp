@@ -1,7 +1,10 @@
 #include "format/replay/tmunlimiter_map_reader.h"
 
+#include <cmath>
 #include <cstring>
 #include <optional>
+#include <set>
+#include <string_view>
 
 namespace {
 
@@ -24,19 +27,90 @@ constexpr char ParameterKinds[] =
 constexpr std::uint32_t ParameterCount = sizeof(ParameterKinds) - 1u;
 constexpr std::uint8_t OperationMultiply = 2u;
 
-// The parameters of 1.3 that name something instead of holding a number.
-bool NamesSomething13(std::uint32_t parameter) {
-    switch (parameter) {
-    case 56u:
-    case 57u:
-    case 59u:
-    case 60u:
-    case 61u:
-    case 62u:
-        return true;
-    default:
+using Effect = ETMUnlimiterEffect;
+
+enum class EffectValue { None, Number, Blocks };
+
+EffectValue ValueOf(Effect effect) {
+    if (effect >= Effect::ShowBlocks &&
+        effect <= Effect::BlocksWithCollision) {
+        return EffectValue::Blocks;
+    }
+    const bool none = effect == Effect::InvertGravity ||
+                      (effect >= Effect::ResetEverything &&
+                       effect <= Effect::ResetGravityAxes) ||
+                      effect == Effect::MoodTimeRuns ||
+                      effect == Effect::MoodTimeStops ||
+                      (effect >= Effect::MagnetsOn &&
+                       effect <= Effect::MagnetsFollowSpeed);
+    return none ? EffectValue::None : EffectValue::Number;
+}
+
+// How many effects of the car, resets and others a version knows. Its numbers
+// run through the three lists in the order of the enumeration.
+struct EffectLists {
+    std::uint32_t car;
+    std::uint32_t resets;
+    std::uint32_t others;
+};
+
+EffectLists ListsOf(ETMUnlimiterVersion version) {
+    switch (version) {
+    case ETMUnlimiterVersion::V07: return {8u, 9u, 2u};
+    case ETMUnlimiterVersion::V11: return {19u, 20u, 3u};
+    case ETMUnlimiterVersion::V12: return {21u, 22u, 4u};
+    default: return {29u, 25u, 15u};
+    }
+}
+
+// Where version 1.3's list of multipliers starts.
+constexpr std::uint32_t FirstMultiplier = 29u + 25u + 15u;
+
+bool EffectByList(ETMUnlimiterVersion version, std::uint32_t list,
+                  std::uint32_t index, Effect *out) {
+    const EffectLists lists = ListsOf(version);
+    const std::uint32_t counts[] = {lists.car, lists.resets, lists.others};
+    constexpr Effect first[] = {Effect::SetAirGravity, Effect::ResetEverything,
+                                Effect::StartClip};
+    if (list >= 3u || index >= counts[list]) return false;
+    *out = static_cast<Effect>(static_cast<std::uint32_t>(first[list]) + index);
+    return true;
+}
+
+bool EffectByNumber(ETMUnlimiterVersion version, std::uint32_t number,
+                    Effect *out) {
+    // 1.3 repeats some in its list of multipliers.
+    constexpr Effect multipliers[] = {
+            Effect::ScaleGravity, Effect::ScaleMaximumSpeedForward,
+            Effect::ScaleMaximumSpeedBackward, Effect::ScaleYellowBoost,
+            Effect::ScaleRedBoost, Effect::ScaleAcceleration,
+            Effect::ScaleYellowBoostDuration, Effect::ScaleRedBoostDuration,
+            Effect::ScaleDriftDeceleration, Effect::ScaleAirDeceleration,
+            Effect::ScaleSteering, Effect::ScaleSlopeAcceleration,
+            Effect::ScaleBodyFriction, Effect::ScaleGrip, Effect::ScaleIdling,
+            Effect::ScaleBraking, Effect::ScaleWaterBounce,
+            Effect::ScaleAirStability};
+    const EffectLists lists = ListsOf(version);
+    std::uint32_t index = number;
+    for (std::uint32_t list = 0u; list < 3u; ++list) {
+        const std::uint32_t count = list == 0u   ? lists.car
+                                    : list == 1u ? lists.resets
+                                                 : lists.others;
+        if (index < count) return EffectByList(version, list, index, out);
+        index -= count;
+    }
+    if (version != ETMUnlimiterVersion::V13 ||
+        index >= sizeof(multipliers) / sizeof(multipliers[0])) {
         return false;
     }
+    *out = multipliers[index];
+    return true;
+}
+
+std::uint32_t ContentOf(Effect effect) {
+    return effect == Effect::AddScript || effect == Effect::RemoveScript
+                   ? TMUnlimiterScripts
+                   : TMUnlimiterTriggers;
 }
 
 class Cursor {
@@ -48,6 +122,7 @@ public:
     bool Good() const { return good_; }
     void Fail() { good_ = false; }
     std::size_t Offset() const { return offset_; }
+    std::size_t End() const { return end_; }
     bool AtEnd() const { return offset_ == end_; }
     void SetOffset(std::size_t offset) {
         if (offset < offset_ || offset > end_) {
@@ -89,9 +164,19 @@ public:
         return good_ ? count : 0u;
     }
     void SkipText() { Skip(U32()); }
-    void SkipShortText() { Skip(U8()); }
+    std::string Text() { return TextOf(U32()); }
+    std::string ShortText() { return TextOf(U8()); }
 
 private:
+    std::string TextOf(std::size_t length) {
+        const std::size_t begin = offset_;
+        Skip(length);
+        return good_ ? std::string(reinterpret_cast<const char *>(data_) +
+                                           begin,
+                                   length)
+                     : std::string();
+    }
+
     std::uint32_t Little(std::size_t count) {
         if (!good_ || count > end_ - offset_) {
             Fail();
@@ -160,15 +245,132 @@ void NoteContents(TMUnlimiterMapData &data) {
     }
 }
 
-// Which clips of the map run a parameter set (kind 0) or a script (1).
-void ReadClipResources(Cursor &cursor, TMUnlimiterMapData &data) {
+using EffectSet = std::vector<TMUnlimiterClipEffect>;
+
+void AddClip(std::uint32_t clip, EffectSet effects, TMUnlimiterMapData &data) {
+    for (const TMUnlimiterClipEffect &effect : effects) {
+        data.settings.contents |= ContentOf(effect.effect);
+    }
+    if (!effects.empty()) {
+        data.clips.clips.push_back({clip, std::move(effects)});
+    }
+}
+
+EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
+    EffectSet set;
+    cursor.SkipText();
+    const std::uint32_t count = cursor.Count(MaximumEntries, 4u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterClipEffect entry;
+        if (!EffectByNumber(version, cursor.U32(), &entry.effect)) {
+            cursor.Fail();
+            break;
+        }
+        switch (ValueOf(entry.effect)) {
+        case EffectValue::None: break;
+        case EffectValue::Number: entry.value = cursor.Real(); break;
+        case EffectValue::Blocks: entry.blocks = cursor.ShortText(); break;
+        }
+        set.push_back(std::move(entry));
+    }
+    return set;
+}
+
+// 1.3 has five lists of actions when it is running. Some of them do nothing,
+// and numbers start at 1. `out` is empty for an action without effect on a race.
+bool ReadRunningAction(std::uint32_t list, std::uint32_t number, bool *text,
+                       bool *value, std::optional<Effect> *out) {
+    constexpr std::uint32_t lengths[] = {31u, 26u, 13u, 13u, 19u};
+    if (list >= 5u || number >= lengths[list]) return false;
+    constexpr Effect world[] = {
+            Effect::StartClip, Effect::StartAndShowClip, Effect::AddScript,
+            Effect::RemoveScript, Effect::StartClip, Effect::StartClip,
+            Effect::SetMoodTime, Effect::MoodTimeRuns, Effect::MoodTimeStops,
+            Effect::SetMoodTimeSpeed, Effect::MagnetsOn, Effect::MagnetsOff};
+    constexpr std::uint32_t enginePitch = 23u;
+    out->reset();
+    *text = *value = false;
+    if (number == 0u) return true;
+    Effect effect = Effect::ResetEverything;
+    switch (list) {
+    case 0u:
+        *value = number != 3u;
+        if (number == enginePitch) return true;
+        if (!EffectByList(ETMUnlimiterVersion::V13, 0u,
+                          number - (number > enginePitch ? 2u : 1u),
+                          &effect)) {
+            return false;
+        }
+        break;
+    case 1u:
+        if (!EffectByList(ETMUnlimiterVersion::V13, 1u, number - 1u,
+                          &effect)) {
+            return false;
+        }
+        break;
+    case 2u:
+        *value = number < 8u || number == 10u;
+        if (number == 5u || number == 6u) return true;
+        effect = world[number - 1u];
+        break;
+    case 3u:
+        *value = number == 10u || number == 11u;
+        *text = !*value;
+        if (number > 4u) return true;
+        effect = static_cast<Effect>(
+                static_cast<std::uint32_t>(Effect::ShowBlocks) + number - 1u);
+        break;
+    default:
+        *value = true;
+        if (!EffectByNumber(ETMUnlimiterVersion::V13,
+                            FirstMultiplier + number - 1u, &effect)) {
+            return false;
+        }
+        break;
+    }
+    *out = effect;
+    return true;
+}
+
+bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
+                        EffectSet *out) {
+    Cursor cursor(plain.data(), 0u, plain.size());
+    const std::uint32_t count = cursor.Count(MaximumEntries, 2u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        const std::uint32_t list = cursor.U8();
+        const std::uint32_t number = cursor.U8();
+        TMUnlimiterClipEffect entry;
+        std::optional<Effect> effect;
+        bool text = false;
+        bool value = false;
+        if (!ReadRunningAction(list, number, &text, &value, &effect)) {
+            return false;
+        }
+        if (value) entry.value = cursor.Real();
+        if (text) entry.blocks = cursor.Text();
+        if (effect) {
+            entry.effect = *effect;
+            out->push_back(std::move(entry));
+        }
+    }
+    return cursor.Good() && cursor.AtEnd();
+}
+
+// Which clips of the map run an effect set (kind 0) or a script (1).
+void ReadClipResources(Cursor &cursor, const std::vector<EffectSet> &sets,
+                       TMUnlimiterMapData &data) {
     const std::uint32_t count = cursor.Count(MaximumEntries, 9u);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
-        cursor.U32();
+        const std::uint32_t clip = cursor.U32();
         const std::uint8_t kind = cursor.U8();
-        cursor.U32();
-        data.settings.contents |=
-                kind == 0u ? TMUnlimiterTriggers : TMUnlimiterScripts;
+        const std::uint32_t resource = cursor.U32();
+        if (kind != 0u) {
+            data.settings.contents |= TMUnlimiterScripts;
+        } else if (resource < sets.size()) {
+            AddClip(clip, sets[resource], data);
+        } else {
+            cursor.Fail();
+        }
     }
 }
 
@@ -191,9 +393,9 @@ void ReadGameBlock(Cursor &cursor, bool shortCoordinate,
     block.direction = cursor.U8();
     block.flags = cursor.U32();
     if ((block.flags & BlockHasSkin) != 0u) {
-        std::string author;
-        name(&author);
+        name(&block.skinAuthor);
         std::size_t offset = cursor.Offset();
+        block.skin = offset;
         if (!cursor.Good() || !archive.skipNode(&offset)) {
             cursor.Fail();
             return;
@@ -216,6 +418,7 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
         if ((flags & 2u) != 0u) change.offset = cursor.Real3();
         if ((flags & 4u) != 0u) change.rotation = cursor.Real3();
         if ((flags & 8u) != 0u) change.scale = cursor.Real3();
+        change.invisible = (flags & 0x20u) != 0u;
         change.noCollision = (flags & 0x40u) != 0u;
         if ((flags & 0x80u) != 0u) change.spawn = ETMUnlimiterSpawn::WithBlock;
         if ((flags & 0x100u) != 0u) cursor.U32();  // its group
@@ -231,6 +434,44 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
     change.classicTerrain = (flags & 8u) != 0u;
 }
 
+// A block type of a file beside the game: its name and author, in place of the
+// name and environment of the game's own.
+void ReadCustomBlockPlace(Cursor &cursor, TMUnlimiterMapBlock &block) {
+    block.custom = true;
+    block.collection = TMUnlimiterCustomBlockCollection;
+    for (std::uint32_t &coordinate : block.coordinate) {
+        coordinate = cursor.U32();
+    }
+    block.direction = cursor.U8();
+    block.flags = cursor.U32();
+}
+
+void ReadCustomBlock(Cursor &cursor, const TMUnlimiterArchive &archive,
+                     TMUnlimiterMapBlock &block) {
+    std::size_t offset = cursor.Offset();
+    if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
+        !archive.readName(&offset, &block.author)) {
+        cursor.Fail();
+        return;
+    }
+    cursor.SetOffset(offset);
+    ReadCustomBlockPlace(cursor, block);
+}
+
+// A block of a type that the map brings along itself.
+void ReadEmbeddedBlock(Cursor &cursor, const TMUnlimiterMapData &data,
+                       TMUnlimiterMapBlock &block) {
+    const std::uint32_t type = cursor.U32();
+    if (data.embeddedBlocks == nullptr ||
+        type >= data.embeddedBlocks->types.size()) {
+        cursor.Fail();
+        return;
+    }
+    block.name = data.embeddedBlocks->types[type].name;
+    block.author = data.embeddedBlocks->types[type].author;
+    ReadCustomBlockPlace(cursor, block);
+}
+
 void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
                    TMUnlimiterMapData &data) {
     const ETMUnlimiterVersion version = data.settings.version;
@@ -242,18 +483,10 @@ void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
         TMUnlimiterMapBlock block;
         const std::uint8_t type = hasType ? cursor.U8() : 0u;
         if (type == 2u) {
-            // A block of a file beside the game: name and author.
             data.settings.contents |= TMUnlimiterCustomBlocks;
-            std::size_t offset = cursor.Offset();
-            std::string author;
-            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
-                !archive.readName(&offset, &author)) {
-                cursor.Fail();
-                return;
-            }
-            cursor.SetOffset(offset);
-            cursor.Skip(12u + 1u + 4u);
+            ReadCustomBlock(cursor, archive, block);
             ReadOldChange(cursor, version, block.change);
+            data.blocks.push_back(std::move(block));
             continue;
         }
         if (type != 0u) {
@@ -273,6 +506,7 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     TMUnlimiterMapSettings &settings = data.settings;
     const ETMUnlimiterVersion version = settings.version;
     data.replacesBlocks = true;
+    settings.terrainStoredInPlace = true;
     if (version == ETMUnlimiterVersion::V06 ||
         version == ETMUnlimiterVersion::V07) {
         if (stadium && (cursor.U8() & 1u) != 0u) {
@@ -309,23 +543,9 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
         }
     }
     if (version >= ETMUnlimiterVersion::V07) {
-        const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
-        for (std::uint32_t set = 0u; set < sets && cursor.Good(); ++set) {
-            cursor.SkipText();
-            const std::uint32_t count = cursor.Count(MaximumEntries, 4u);
-            for (std::uint32_t index = 0u; index < count && cursor.Good();
-                 ++index) {
-                const std::uint32_t parameter = cursor.U32();
-                if (version == ETMUnlimiterVersion::V07) continue;
-                if (version == ETMUnlimiterVersion::V13 &&
-                    NamesSomething13(parameter)) {
-                    cursor.SkipShortText();
-                } else {
-                    cursor.Real();
-                }
-            }
-        }
-        ReadClipResources(cursor, data);
+        std::vector<EffectSet> sets(cursor.Count(MaximumEntries, 8u));
+        for (EffectSet &set : sets) set = ReadEffectSet(cursor, version);
+        ReadClipResources(cursor, sets, data);
         if (version == ETMUnlimiterVersion::V13) {
             const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
             for (std::uint32_t index = 0u; index < groups && cursor.Good();
@@ -338,62 +558,84 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
-void SkipParameterSet20(Cursor &cursor, const TMUnlimiterArchive &archive) {
-    cursor.SkipText();
+TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
+                                           const TMUnlimiterArchive &archive) {
+    TMUnlimiterParameterSet set;
+    set.name = cursor.Text();
     const std::uint32_t count = cursor.Count(MaximumEntries, 5u);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterParameterChange change;
         const std::uint32_t parameter = cursor.U32();
         const std::uint8_t operation = cursor.U8();
-        if (parameter >= ParameterCount) {
+        if (parameter >= ParameterCount || operation > OperationMultiply) {
             cursor.Fail();
-            return;
+            break;
         }
+        change.parameter = static_cast<std::uint16_t>(parameter);
+        change.operation =
+                static_cast<ETMUnlimiterParameterOperation>(operation);
         const char kind = ParameterKinds[parameter];
-        if (kind == '.') continue;
-        if (kind == 's') {
-            cursor.SkipText();
+        if (kind == '.') {
+            // Nothing stored.
+        } else if (kind == 's') {
+            change.text = cursor.Text();
         } else if (kind == 'b') {
-            cursor.U8();
-        } else if (kind == 'f' || kind == 'n' ||
-                   operation == OperationMultiply) {
-            cursor.U32();
+            change.natural = cursor.U8();
+        } else if (kind == 'f' || operation == OperationMultiply) {
+            change.value = cursor.Real();
+        } else if (kind == 'n') {
+            change.natural = cursor.U32();
         } else if (kind == 'l') {
             cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
         } else {
             std::size_t offset = cursor.Offset();
             if (!cursor.Good() || !archive.skipNode(&offset)) {
                 cursor.Fail();
-                return;
+                break;
             }
             cursor.SetOffset(offset);
         }
+        set.changes.push_back(std::move(change));
     }
+    return set;
 }
 
-// What a trigger group does on entering, inside and leaving.
-std::uint32_t ReadTriggerGroup(Cursor &cursor) {
-    std::uint32_t contents = 0u;
+// What a trigger group does on entering, inside and leaving. The kinds of
+// thing the group holds are added to `contents`.
+TMUnlimiterTriggerGroup ReadTriggerGroup(Cursor &cursor,
+                                         std::uint32_t &contents) {
+    TMUnlimiterTriggerGroup group;
     cursor.SkipText();
     const std::uint8_t flags = cursor.U8();
     if ((flags & 1u) != 0u) {
         if (cursor.U8() == 0u) {
-            if (cursor.U8() != 0u) cursor.Real();
+            const std::uint8_t condition = cursor.U8();
+            if (condition > static_cast<std::uint8_t>(
+                                    EMediaClipCondition::NotYetStarted)) {
+                cursor.Fail();
+                return group;
+            }
+            group.condition = static_cast<EMediaClipCondition>(condition);
+            if (condition != 0u) group.value = cursor.Real();
         } else {
             cursor.Skip(8u);
             contents |= TMUnlimiterScripts;
         }
     }
-    for (const std::uint8_t event : {2u, 4u, 8u}) {
-        if ((flags & event) == 0u) continue;
+    const auto readEvent = [&](std::uint8_t event, std::uint32_t &set) {
+        if ((flags & event) == 0u) return;
         if (cursor.U8() == 0u) {
-            cursor.U32();
+            set = cursor.U32();
             contents |= TMUnlimiterTriggers;
         } else {
             cursor.Skip(8u);
             contents |= TMUnlimiterScripts;
         }
-    }
-    return contents;
+    };
+    readEvent(2u, group.enter);
+    readEvent(4u, group.inside);
+    readEvent(8u, group.leave);
+    return group;
 }
 
 void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
@@ -425,7 +667,9 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         TMUnlimiterMapBlock block;
         const std::uint8_t type = cursor.U8();
         if (type == 1u) {
-            cursor.Skip(12u + 1u);
+            TMUnlimiterTriggerBlock trigger;
+            for (std::uint32_t &axis : trigger.coordinate) axis = cursor.U32();
+            trigger.direction = cursor.U8();
             const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
             for (std::uint32_t group = 0u; group < groups && cursor.Good();
                  ++group) {
@@ -435,27 +679,26 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
                     return;
                 }
                 contents |= triggerGroups[number];
+                trigger.groups.push_back(number);
             }
             const std::uint8_t flags = cursor.U8();
             std::uint32_t moves = 0u;
-            ReadPlacement20(cursor, flags, block.change, moves);
+            trigger.change.version = ETMUnlimiterVersion::V20;
+            ReadPlacement20(cursor, flags, trigger.change, moves);
             if ((flags & 0x10u) != 0u) SkipIndices(cursor);
-            if (groups != 0u) contents |= moves;
+            if (groups != 0u) {
+                contents |= moves;
+                data.clips.triggerBlocks.push_back(std::move(trigger));
+            }
             continue;
         }
         if (type == 0u) {
             ReadGameBlock(cursor, false, archive, block);
         } else if (type == 2u) {
             contents |= TMUnlimiterCustomBlocks;
-            std::size_t offset = cursor.Offset();
-            std::string author;
-            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
-                !archive.readName(&offset, &author)) {
-                cursor.Fail();
-                return;
-            }
-            cursor.SetOffset(offset);
-            cursor.Skip(12u + 1u + 4u);
+            ReadCustomBlock(cursor, archive, block);
+        } else if (type == 3u) {
+            ReadEmbeddedBlock(cursor, data, block);
         } else {
             cursor.Fail();
             return;
@@ -465,6 +708,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         ReadPlacement20(cursor, flags, change, contents);
         if ((flags & 0x10u) != 0u) change.origin = cursor.Real3();
         if ((flags & 0x20u) != 0u) SkipIndices(cursor);  // its groups
+        change.invisible = (flags & 0x80u) != 0u;
         change.noCollision = (flags & 0x100u) != 0u;
         const std::uint32_t spawn = (flags >> 9u) & 3u;
         if (spawn == 1u) {
@@ -480,11 +724,151 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         const std::uint32_t trigger = (flags >> 13u) & 3u;
         change.noTrigger = trigger == 1u || trigger == 2u;
         change.noCheckpoint = trigger == 1u;
-        if (type == 0u) data.blocks.push_back(std::move(block));
+        data.blocks.push_back(std::move(block));
     }
 }
 
-bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
+// The mod's own archive has a version, which the chunk's number gives.
+constexpr std::uint32_t FlagsVersion20 = 1u;
+constexpr std::uint32_t ModelBytesVersion20 = 2u;
+
+struct EmbeddedBlockReader {
+    Cursor &cursor;
+    const TMUnlimiterArchive &archive;
+    std::uint32_t version;
+    StaticSolidLooseTreeReader trees;
+    StaticSolidLooseTrees &solids;
+    // Where `solids.bytes` starts in the map's body.
+    std::size_t begin;
+
+    // The number of the solid's tree.
+    std::uint32_t Solid(bool required) {
+        if (!cursor.Good()) return TMUnlimiterEmbeddedBlocks::NoSolid;
+        std::vector<std::string> names = archive.names();
+        std::size_t offset = cursor.Offset();
+        StaticSolidLooseTrees::Tree tree;
+        tree.offset = offset - begin;
+        tree.nameCount = names.size();
+        const std::optional<std::uint32_t> node = trees.Read(&offset, &names);
+        if (!node.has_value() || !archive.setNames(names) ||
+            (required && *node == StaticSolidLooseTrees::NoNode)) {
+            cursor.Fail();
+            return TMUnlimiterEmbeddedBlocks::NoSolid;
+        }
+        cursor.SetOffset(offset);
+        if (*node == StaticSolidLooseTrees::NoNode) {
+            return TMUnlimiterEmbeddedBlocks::NoSolid;
+        }
+        tree.node = *node;
+        solids.trees.push_back(tree);
+        return static_cast<std::uint32_t>(solids.trees.size() - 1u);
+    }
+
+    std::vector<TMUnlimiterEmbeddedBlocks::Model> Models(BlockRaceRole role) {
+        constexpr std::uint32_t maximum = 64u;
+        const std::uint32_t count = cursor.U8();
+        if (count > maximum) cursor.Fail();
+        std::vector<TMUnlimiterEmbeddedBlocks::Model> models;
+        for (std::uint32_t i = 0u; i < count && cursor.Good(); ++i) {
+            const bool triggers = role == BlockRaceRole::FinishLine ||
+                                  role == BlockRaceRole::Checkpoint ||
+                                  role == BlockRaceRole::StartFinishLine;
+            TMUnlimiterEmbeddedBlocks::Model model;
+            model.solid = Solid(triggers);
+            if (triggers) model.trigger = Solid(true);
+            if (version >= ModelBytesVersion20 &&
+                model.solid != TMUnlimiterEmbeddedBlocks::NoSolid) {
+                cursor.U8();
+            }
+            models.push_back(model);
+        }
+        return models;
+    }
+
+    std::vector<GmNat3> Cells(std::uint32_t count) {
+        std::vector<GmNat3> cells;
+        for (std::uint32_t i = 0u; i < count && cursor.Good(); ++i) {
+            const std::uint32_t x = cursor.U32();
+            const std::uint32_t y = cursor.U32();
+            const std::uint32_t z = cursor.U32();
+            constexpr std::uint32_t farthest = 255u;
+            if (x > farthest || y > farthest || z > farthest) cursor.Fail();
+            cells.push_back({x, y, z});
+        }
+        return cells;
+    }
+
+    TMUnlimiterEmbeddedBlocks::Type Type() {
+        TMUnlimiterEmbeddedBlocks::Type type;
+        std::size_t offset = cursor.Offset();
+        if (!cursor.Good() || !archive.readName(&offset, &type.name) ||
+            !archive.readName(&offset, &type.author)) {
+            cursor.Fail();
+            return type;
+        }
+        cursor.SetOffset(offset);
+        constexpr std::uint32_t classic = 2u;
+        constexpr std::uint32_t road = 3u;
+        std::uint32_t kind = classic;
+        if (version >= FlagsVersion20) {
+            const std::uint32_t flags = cursor.U8();
+            kind = flags & 7u;
+            const std::uint32_t role = (flags >> 3u) & 7u;
+            if (role > static_cast<std::uint32_t>(
+                               BlockRaceRole::StartFinishLine)) {
+                cursor.Fail();
+            }
+            type.role = static_cast<BlockRaceRole>(role);
+            if ((flags & 0x40u) != 0u) {  // its picture
+                const std::size_t width = cursor.U8();
+                cursor.Skip(width * cursor.U8() * 4u);
+            }
+        } else {
+            cursor.Skip(4u);
+            const std::uint32_t role = cursor.U8();
+            kind = cursor.U8();
+            if (role > static_cast<std::uint32_t>(
+                               BlockRaceRole::StartFinishLine)) {
+                cursor.Fail();
+            }
+            type.role = static_cast<BlockRaceRole>(role);
+        }
+        if (kind != classic && kind != road) cursor.Fail();
+        type.road = kind == road;
+        for (int i = 0; i < (type.road ? 6 : 1) && cursor.Good(); ++i) {
+            type.ground.variants.push_back(Models(type.role));
+            type.air.variants.push_back(Models(type.role));
+        }
+        for (TMUnlimiterEmbeddedBlocks::Placed *placed :
+             {&type.ground, &type.air}) {
+            placed->spawnPosition = cursor.Real3();
+            placed->spawnRotation = cursor.Real3();
+        }
+        if (version >= FlagsVersion20) {
+            const std::uint32_t ground = cursor.Count(MaximumEntries, 12u);
+            const std::uint32_t air = cursor.Count(MaximumEntries, 12u);
+            type.ground.cells = Cells(ground);
+            type.air.cells = Cells(air);
+        } else {
+            type.ground.cells = type.air.cells = {{0u, 0u, 0u}};
+        }
+        return type;
+    }
+};
+
+// The files of the game that an archive of the mod uses.
+std::vector<StaticSolidLooseTrees::File> ReadFiles20(Cursor &cursor) {
+    std::vector<StaticSolidLooseTrees::File> files(
+            cursor.Count(MaximumEntries, 8u));
+    for (StaticSolidLooseTrees::File &file : files) {
+        file.node = cursor.U32();
+        file.path = cursor.Text();
+    }
+    return files;
+}
+
+bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
+                   std::uint32_t version, const TMUnlimiterArchive &archive,
                    TMUnlimiterMapData &data) {
     TMUnlimiterMapSettings &settings = data.settings;
     data.replacesBlocks = true;
@@ -511,29 +895,20 @@ bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
-        SkipParameterSet20(cursor, archive);
+        data.clips.parameterSets.push_back(ReadParameterSet20(cursor, archive));
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
-    for (std::uint32_t &group : triggerGroups) {
-        group = ReadTriggerGroup(cursor);
+    for (std::uint32_t &contents : triggerGroups) {
+        data.clips.triggerGroups.push_back(ReadTriggerGroup(cursor, contents));
     }
     const std::uint32_t blockGroups = cursor.Count(MaximumEntries, 4u);
     for (std::uint32_t index = 0u; index < blockGroups && cursor.Good();
          ++index) {
         cursor.SkipText();
     }
-    if (cursor.U32() != 0u && cursor.Good()) {
-        settings.contents |= TMUnlimiterCustomBlocks;
-        settings.blocksMissing = true;
-        return true;
-    }
-    const std::uint32_t materials = cursor.Count(MaximumEntries, 8u);
-    for (std::uint32_t index = 0u; index < materials && cursor.Good();
-         ++index) {
-        cursor.U32();
-        cursor.SkipText();
-    }
+    const std::uint32_t embedded = cursor.Count(MaximumEntries, 16u);
+    std::vector<StaticSolidLooseTrees::File> files = ReadFiles20(cursor);
     const std::uint8_t textures = cursor.U8();
     for (const std::uint8_t texture : {1u, 2u, 4u, 8u}) {
         if ((textures & texture) != 0u) cursor.U32();
@@ -544,6 +919,24 @@ bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
         cursor.SkipText();
         cursor.SkipText();
         cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 6u)} * 6u);
+    }
+    if (embedded != 0u) {
+        settings.contents |= TMUnlimiterCustomBlocks;
+        auto blocks = std::make_shared<TMUnlimiterEmbeddedBlocks>();
+        blocks->solids.files = std::move(files);
+        const std::size_t begin = cursor.Offset();
+        EmbeddedBlockReader reader{
+                cursor, archive, version,
+                {body, cursor.End(), blocks->solids.files},
+                blocks->solids, begin};
+        for (std::uint32_t index = 0u; index < embedded && cursor.Good();
+             ++index) {
+            blocks->types.push_back(reader.Type());
+        }
+        if (!cursor.Good()) return false;
+        blocks->solids.names = archive.names();
+        blocks->solids.bytes.assign(body + begin, body + cursor.Offset());
+        data.embeddedBlocks = std::move(blocks);
     }
     const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
     for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
@@ -615,6 +1008,7 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
                 change.spawn = ETMUnlimiterSpawn::WithBlock;
             }
             change.noTrigger = change.noCheckpoint = (block & 0x1000u) != 0u;
+            change.invisible = (block & 0x100u) != 0u;
             change.noCollision = (block & 0x200u) != 0u;
             change.classicMode = (block & 0x400u) != 0u;
             change.classicTerrain = (block & 0x800u) != 0u;
@@ -622,6 +1016,72 @@ bool ReadVersion13(Cursor &cursor, TMUnlimiterMapData &data) {
         data.changes.push_back(entry);
     }
     return cursor.Good();
+}
+
+constexpr std::uint32_t ClipGroupClass = 0x0307a000u;
+constexpr std::uint32_t ClipGroupChunk = 0x0307a003u;
+constexpr std::uint32_t ClipListVersion = 10u;
+constexpr std::uint32_t FirstPlainChunk = 0x01000000u;
+constexpr std::uint32_t NoReference = 0xffffffffu;
+
+// A trigger as the game stores it. TMUnlimiter 0.7 puts two effects into the
+// reference block of the editor: x and y, z and the direction.
+struct StoredTrigger {
+    MediaClipTrigger trigger;
+    std::uint32_t effect[2] = {};
+    float value[2] = {};
+};
+
+bool ReadTriggers(Cursor &cursor, std::uint32_t count,
+                  std::vector<StoredTrigger> *out) {
+    out->clear();
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        StoredTrigger stored;
+        for (int slot = 0; slot < 2; ++slot) {
+            stored.effect[slot] = cursor.U32();
+            stored.value[slot] = cursor.Real();
+        }
+        const std::uint32_t condition = cursor.U32();
+        if (condition > static_cast<std::uint32_t>(
+                                EMediaClipCondition::NotYetStarted)) {
+            return false;
+        }
+        stored.trigger.condition = static_cast<EMediaClipCondition>(condition);
+        stored.trigger.value = cursor.Real();
+        std::vector<GmNat3> cells(cursor.Count(MaximumBlocks, 12u));
+        for (GmNat3 &cell : cells) {
+            cell.x = cursor.U32();
+            cell.y = cursor.U32();
+            cell.z = cursor.U32();
+        }
+        stored.trigger.cells = std::move(cells);
+        out->push_back(std::move(stored));
+    }
+    return cursor.Good() && cursor.U32() == Facade && cursor.Good();
+}
+
+// The editor's block coordinates, read as the value of an effect, are numbers
+// far below any that a map would use.
+bool IsEffectValue(float value) {
+    return value == 0.0f ||
+           (std::isfinite(value) && std::fabs(value) > 1.0e-30f);
+}
+
+bool EffectsOfTrigger(const StoredTrigger &stored, EffectSet *out) {
+    out->clear();
+    for (int slot = 0; slot < 2; ++slot) {
+        if (stored.effect[slot] == NoReference) continue;
+        TMUnlimiterClipEffect entry;
+        entry.value = stored.value[slot];
+        if (!IsEffectValue(entry.value) ||
+            !EffectByList(ETMUnlimiterVersion::V07,
+                          stored.effect[slot] & 0xffffu,
+                          stored.effect[slot] >> 16u, &entry.effect)) {
+            return false;
+        }
+        out->push_back(std::move(entry));
+    }
+    return !out->empty();
 }
 
 }  // namespace
@@ -644,10 +1104,13 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
             return false;
         }
         data.settings.version = static_cast<ETMUnlimiterVersion>(version);
+        data.settings.savedByVersion20 = true;
         const bool read =
                 data.settings.version == ETMUnlimiterVersion::None ||
                 (data.settings.version == ETMUnlimiterVersion::V20
-                         ? ReadVersion20(cursor, archive, data)
+                         ? ReadVersion20(cursor, body,
+                                         chunkId - TMUnlimiter20FirstChunk,
+                                         archive, data)
                          : ReadOldVersions(cursor, stadium, archive, data));
         if (!read) return false;
     }
@@ -670,6 +1133,7 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     if (cursor.U8() != 0u) {
         settings.decoration = ETMUnlimiterDecoration::SkyOnly;
     }
+    data.oldIndices = true;
     const std::uint32_t count = cursor.Count(MaximumBlocks, 23u);
     data.changes.reserve(count);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
@@ -684,10 +1148,25 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     }
     const std::uint32_t clips = cursor.Count(MaximumEntries, 9u);
     for (std::uint32_t index = 0u; index < clips && cursor.Good(); ++index) {
-        cursor.U32();
+        const std::uint32_t clip = cursor.U32();
         if (cursor.U8() == 0u) {
-            settings.contents |= TMUnlimiterTriggers;
-            cursor.Skip(4u * 6u);
+            EffectSet effects;
+            for (int slot = 0; slot < 4; ++slot) {
+                const std::uint32_t list = cursor.U8();
+                const std::uint32_t number = cursor.U8();
+                TMUnlimiterClipEffect entry;
+                entry.value = cursor.Real();
+                // Both count from 1; no effect of the car has the number 12.
+                const std::uint32_t skipped =
+                        list == 1u && number > 12u ? 2u : 1u;
+                if (list != 0u && number != 0u &&
+                    !(list == 1u && number == 12u) &&
+                    EffectByList(settings.version, list - 1u,
+                                 number - skipped, &entry.effect)) {
+                    effects.push_back(std::move(entry));
+                }
+            }
+            AddClip(clip, std::move(effects), data);
         } else {
             settings.contents |= TMUnlimiterScripts;
             cursor.SkipText();
@@ -697,5 +1176,143 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     NoteContents(data);
     *offset = cursor.Offset();
     *out = std::move(data);
+    return true;
+}
+
+bool CountsForOldIndex(const std::string &name, const std::string &collection,
+                       const std::string &mapCollection) {
+    // Block types the game places by itself: pylons and joined fields.
+    static const std::set<std::string_view> automatic = {
+            "AlpinePylonWood", "SpeedPylon", "IslandPylonMetal",
+            "PylonStadium", "RallyFieldFenceAutoTShaped",
+            "RallyFieldFenceAutoCorner", "RallyFieldFenceAutoCenter",
+            "RallyFieldAuto", "BayBuilding2Pillar", "BayBuilding2",
+            "BayBuilding1Pillar", "BayBuilding1", "BayAdvertBuilding1Pillar",
+            "StadiumInflatableTube", "StadiumInflatableSupport",
+            "StadiumInflatablePillar", "StadiumInflatableAdvert"};
+    static const std::set<std::string_view> terrain = {
+            "TundraHills", "SnowToSnow1", "SnowToSnow", "SnowToIce",
+            "Snow2ToSnow3", "Snow1ToSnow2", "Ice0ToIce", "Hills",
+            "AlpineTundra", "Snow3", "Snow2", "Snow1", "AlpineSnowBase",
+            "Ice0", "Ice",
+            "RockToRock", "DesertToRock", "DesertToRiver", "DesertToDesert2",
+            "DesertToDesert", "SpeedToCanyon", "Desert2ToDesert3", "SpeedRock",
+            "River", "Desert3", "Desert2", "SpeedBase", "Canyon",
+            "RallyRockyGrassHills", "RallyRockyGrassCliffs", "HillsToHills",
+            "Hills2ToHills3", "Hills1ToHills2", "ForestToLake",
+            "ForestToHills1", "RallyRockyGrass", "RallyHills3", "RallyHills2",
+            "RallyHills1", "RallyFlat", "Lake",
+            "IslandHills6", "IslandHills", "IslandBeach", "IslandSea",
+            "IslandGrass",
+            "CoastWaterCliff", "CoastQuay", "CoastDirtCliff", "CoastSea",
+            "CoastHarbor", "CoastDirt",
+            "BayEsplanade", "BayDocks", "BaySea", "BayHarbor",
+            "StadiumPool", "StadiumDirtHill", "StadiumDirtBorder",
+            "StadiumWater", "StadiumGrass", "StadiumDirt"};
+    return automatic.count(name) == 0u &&
+           (collection != mapCollection || terrain.count(name) == 0u);
+}
+
+constexpr std::uint32_t ClipClass = 0x03079000u;
+constexpr std::uint32_t ClipFirstChunk = 0x03079004u;
+constexpr std::uint32_t ClipActionsChunk = 0x3f00300fu;
+constexpr std::uint32_t ClipScriptChunk = 0x3f00400fu;
+constexpr std::uint32_t SkippableChunk = 0x534b4950u;
+
+// Version 1.3 saves the actions of a clip inside the clip, right behind its
+// first chunk. `begin` to `end` holds the clips of one group in their order.
+bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
+                     std::size_t end, std::uint32_t count,
+                     TMUnlimiterMapData *out) {
+    std::uint32_t clip = 0u;
+    bool found = false;
+    for (std::size_t at = begin; at + 24u <= end; ++at) {
+        if (body[at] != (ClipClass & 0xffu)) continue;
+        Cursor cursor(body, at, end);
+        if (cursor.U32() != ClipClass || cursor.U32() != ClipFirstChunk) {
+            continue;
+        }
+        cursor.Skip(4u);
+        const std::uint32_t chunk = cursor.U32();
+        if ((chunk == ClipActionsChunk || chunk == ClipScriptChunk) &&
+            cursor.U32() == SkippableChunk) {
+            found = true;
+            const std::uint32_t size = cursor.U32();
+            const std::size_t start = cursor.Offset();
+            cursor.Skip(size);
+            if (!cursor.Good()) return false;
+            if (chunk == ClipScriptChunk) {
+                out->settings.contents |= TMUnlimiterScripts;
+            } else {
+                EffectSet effects;
+                if (!ReadRunningActions(Unscramble(body + start, size),
+                                        &effects)) {
+                    return false;
+                }
+                AddClip(clip, std::move(effects), *out);
+            }
+        }
+        ++clip;
+    }
+    return !found || clip == count;
+}
+
+// The clips of a group have no length and hold every kind of MediaTracker
+// block. The triggers close the group, so they are found from there: the one
+// place behind the clips where as many triggers as clips end the group.
+bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
+                   std::size_t offset, TMUnlimiterMapData *map) {
+    TMUnlimiterClips *out = &map->clips;
+    out->triggers.clear();
+    const auto word = [&](std::size_t at) {
+        Cursor cursor(body, at, bodySize);
+        return cursor.U32();
+    };
+    std::size_t group = offset;
+    const auto isGroup = [&](std::size_t at) {
+        return body[at] == (ClipGroupClass & 0xffu) &&
+               word(at) == ClipGroupClass && word(at + 4u) == ClipGroupChunk &&
+               word(at + 8u) == ClipListVersion;
+    };
+    while (group + 16u <= bodySize && !isGroup(group)) ++group;
+    if (group + 16u > bodySize) return true;
+    const std::uint32_t count = word(group + 12u);
+    if (count == 0u) return true;
+    if (count > MaximumEntries) return false;
+    std::vector<StoredTrigger> stored;
+    std::size_t clipsEnd = 0u;
+    std::size_t end = 0u;
+    for (std::size_t at = group + 16u; at + 4u <= bodySize && end == 0u;
+         ++at) {
+        if (body[at] != (count & 0xffu) || word(at) != count) continue;
+        Cursor cursor(body, at + 4u, bodySize);
+        if (ReadTriggers(cursor, count, &stored)) {
+            clipsEnd = at;
+            end = cursor.Offset();
+        }
+    }
+    if (end == 0u) return false;
+    // The group for the end of the race has the next chunk behind it, the one
+    // of the race a reference to that group.
+    const std::uint32_t next = word(end);
+    if (next >= FirstPlainChunk && next != NoReference) return true;
+
+    const std::size_t known = out->clips.size();
+    if (!ReadClipActions(body, group + 16u, clipsEnd, count, map)) {
+        return false;
+    }
+    if (out->clips.size() != known &&
+        map->settings.version == ETMUnlimiterVersion::None) {
+        map->settings.version = ETMUnlimiterVersion::V13;
+    }
+    const bool readsTriggers = !out->Any();
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        EffectSet effects;
+        if (readsTriggers && EffectsOfTrigger(stored[index], &effects)) {
+            out->clips.push_back({index, std::move(effects)});
+            out->storedInTriggers = true;
+        }
+        out->triggers.push_back(std::move(stored[index].trigger));
+    }
     return true;
 }

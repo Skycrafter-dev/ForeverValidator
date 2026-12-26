@@ -21,6 +21,7 @@
 #include "policy.h"
 #include "twin_lane_stages.h"
 #include "tw_collision_choice.h"
+#include "tw_sized_collision.h"
 #include "tw_exact_fast.h"
 #include "tw_fpenv.h"
 #include "tw_math.h"
@@ -41,6 +42,7 @@ struct Instance {
     collide::ExactCollision collision;
     collide_c::CcCollision collisionC;   // C's stage: "c" (the product default) or a C experiment (tw_collision_choice.h)
     std::unique_ptr<atlas::AtlasCollision> collisionAtlas;   // E's atlas stage ("atlas")
+    std::unique_ptr<collision_choice::SizedCollision> collisionSized;   // a car whose size changes: that stage for each
     const step::CollisionStage *stage = nullptr;
     step::Model model;
 };
@@ -95,6 +97,7 @@ void *Create(const isa::TickInputs &in, const char **diagnostic) {
     }
     instance->model.policy = in.policy;
     instance->model.car = in.car;
+    instance->model.clips = in.clips;
     instance->model.water = in.water;
     instance->model.race = in.race;
     instance->stage = &instance->collision;
@@ -114,6 +117,16 @@ void *Create(const isa::TickInputs &in, const char **diagnostic) {
             return nullptr;
         }
         instance->stage = instance->collisionAtlas.get();
+    }
+    if (in.clips != nullptr && in.clips->shapes != nullptr) {
+        instance->collisionSized.reset(new (std::nothrow) collision_choice::SizedCollision());
+        if (!instance->collisionSized ||
+            !instance->collisionSized->Init(*in.view, *in.clips, choice, instance->collision, instance->collisionC, &error)) {
+            delete instance;
+            if (diagnostic) *diagnostic = "twin isa: collision stage (car sizes) init failed";
+            return nullptr;
+        }
+        instance->stage = instance->collisionSized.get();
     }
     instance->model.collision = instance->stage;
     return instance;
@@ -179,7 +192,7 @@ class Batch final : public BatchBase {
 public:
     Batch(const Instance &in, const isa::BatchPolicy &policy)
         : fullState_(policy.fullState), packs_(MakePacks(in)), proto_(&packs_),
-          runner_(*in.model.car, in.model.water, proto_, RunnerPolicy(policy, CcLaneDetect::For(in, &laneDetect_))) {
+          runner_(*in.model.car, in.model.water, proto_, RunnerPolicy(policy, CcLaneDetect::For(in, &laneDetect_), in.model.clips)) {
         fPos_ = batch::LaneRead<L>::Field("pos");
         fVel_ = batch::LaneRead<L>::Field("vel");
         fQuat_ = batch::LaneRead<L>::Field("quat");
@@ -224,6 +237,7 @@ private:
     static step::TwinPacks MakePacks(const Instance &in) {
         step::TwinPacks p;
         p.car = in.model.car;
+        p.clips = in.model.clips;
         p.water = in.model.water;
         p.collision = in.model.collision;
         p.race = in.model.race;
@@ -231,9 +245,11 @@ private:
         p.policy = step::ModelPolicyConfig(in.model);
         return p;
     }
-    static batch::Policy RunnerPolicy(const isa::BatchPolicy &p, const batch::LaneDetect *detect) {
+    static batch::Policy RunnerPolicy(const isa::BatchPolicy &p, const batch::LaneDetect *detect,
+                                      const model::TwinRaceClips *clips) {
         batch::Policy r;
         r.detect = detect;
+        r.clips = clips;
         // Idea 5 (batch::Policy::freeTicks): FOREVERVALIDATOR_TWIN_FREE_TICKS=1 skips proven contact-free substeps,
         // =check detects them anyway and counts the non-empty ones (BatchStats::freeViolations, must be 0)
         if (const char *env = std::getenv("FOREVERVALIDATOR_TWIN_FREE_TICKS")) {
@@ -330,6 +346,7 @@ private:
                 } else {
                     std::memcpy(&full_, &c.start, sizeof full_);   // padding bytes as the lane's own copy
                     model::TwinStoreLane(*v.lanes, v.lane, &full_);
+                    full_.raceClips = *v.raceClips;
                 }
                 tick.state = &full_;
             }

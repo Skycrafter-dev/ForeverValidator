@@ -44,9 +44,8 @@ public:
 
     const CGameCtnBlock &Block() const;
     const GmIso4 &WorldIso() const;
-    // Where something that hangs on the block by a link goes.
-    GmIso4 LinkWorldIso(GmIso4 link) const;
     GmIso4 HelperWorldIso() const;
+    const std::optional<GmMat3> &BoundsRotation() const;
     ReplaySceneInstallationOrdinal InstallationOrdinal() const;
     bool ContainsMobilGeneration(const CSceneMobil *mobil) const;
     bool RemoveMobilFromGeneration(const CSceneMobil *mobil);
@@ -78,6 +77,7 @@ public:
 private:
     const CGameCtnBlock *block_;
     GmIso4 worldIso_{};
+    std::optional<GmMat3> boundsRotation_;
     ReplaySceneInstallationOrdinal installationOrdinal_ = 0u;
     CMwNodRef<CSceneMobil> mainMobil_;
     CMwNodRef<CSceneMobil> helperMobil_;

@@ -1,11 +1,14 @@
 // Generated from tests/cuda_static_configuration_tests.cpp by tools/hipify_backend.py. Do not edit.
+#include "engine/game/replay_vehicle_dyna_definition.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_static_configuration_storage.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -63,7 +66,8 @@ ReplaySimulationDefinition BuildDefinition() {
     }
 
     VehicleCollisionShapeDefinition bodyShape;
-    bodyShape.localPose = IdentityAt(0.0f, 0.0f, 0.0f);
+    bodyShape.localPose = IdentityAt(0.0f, 0.25f, 0.0f);
+    bodyShape.localBounds.halfExtents = {1.0f, 0.5f, 2.0f};
     result.vehicle.collisionModel.AddBodyShape(bodyShape);
     for (std::size_t index = 0u; index < 4u; ++index) {
         VehicleCollisionShapeDefinition wheelShape;
@@ -83,6 +87,122 @@ ReplaySimulationDefinition BuildDefinition() {
             VehicleFakeContactTexturePixelBytes, 0x5au);
     result.vehicle.materials.fakeContactTexture = std::move(texture);
     return result;
+}
+
+// A map whose clips change the car: one header for each setup, each with its
+// own car and gravity, all finding the same shared tables.
+bool CheckRaceClips() {
+    using namespace forevervalidator::simulation;
+    ReplaySimulationDefinition source = BuildDefinition();
+    TMUnlimiterClips clips;
+    for (const auto &[cell, effect, value] :
+         {std::tuple{1u, ETMUnlimiterEffect::SetGravity, 5.0f},
+          std::tuple{2u, ETMUnlimiterEffect::SetYellowBoostDuration, 500.0f},
+          std::tuple{3u, ETMUnlimiterEffect::SetMaximumSpeedForward,
+                     200.0f}}) {
+        clips.clips.push_back(
+                {static_cast<std::uint32_t>(clips.triggers.size()),
+                 {{effect, value, {}}}});
+        clips.triggers.push_back(
+                {{{cell, 1u, 1u}}, EMediaClipCondition::None, 0.0f});
+    }
+    source.raceClips = BuildRaceClipPlan(
+            clips, ETMUnlimiterVersion::V12, EMapWorld::TMUnlimiter,
+            {32.0f, 8.0f, 32.0f}, source.vehicle);
+    HipHostStaticConfiguration configuration;
+    std::vector<std::byte> packed;
+    HipPackedStaticConfigurationHeader first;
+    if (BuildHipHostStaticConfiguration(source, &configuration) !=
+                HipStaticConfigurationBuildResult::Success ||
+        !configuration.Valid() ||
+        !PackHipStaticConfiguration(configuration, &packed, &first) ||
+        source.raceClips.setups.size() < 2u ||
+        first.raceClips.setupCount != source.raceClips.setups.size()) {
+        std::cerr << "race clips were not packed\n";
+        return false;
+    }
+    for (std::size_t index = 0u; index < source.raceClips.setups.size();
+         ++index) {
+        const RaceCarSetup &car = source.raceClips.setups[index];
+        const std::byte *at =
+                packed.data() +
+                index * sizeof(HipPackedStaticConfigurationHeader);
+        HipPackedStaticConfigurationHeader header;
+        std::memcpy(&header, at, sizeof(header));
+        HipForceField field;
+        HipVehicleCollisionShape shape;
+        HipTuningCurveKey key;
+        std::memcpy(&field, at + header.forceFields.offset, sizeof(field));
+        std::memcpy(&shape, at + header.collisionShapes.offset, sizeof(shape));
+        const HipTuningCurve &curve = header.tuning.curves[
+                static_cast<std::size_t>(
+                        HipTuningCurveId::MaxSideFrictionFromSpeed)];
+        std::memcpy(&key,
+                    at + header.curveKeys.offset +
+                            (curve.firstKey + 1u) * sizeof(key),
+                    sizeof(key));
+        const ReplayDynaParameters body = VehicleBodyFromTuning(
+                car.tuning.bodyAirResponse, source.vehicle.wheels);
+        if (header.forceFields.count != 2u ||
+            field.vector.y != car.gravity.y || shape.parentShapeIndex != 4u ||
+            curve.keyCount != 2u || key.value != 0.5f ||
+            header.linearSpeedCap != car.linearSpeedCap ||
+            header.dynaParameters.mass != body.mass) {
+            std::cerr << "car " << index << " of the race clips is wrong\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+// A map whose clips change the car's size: the wheels stand closer, the body's
+// shape is smaller, and the shapes of the wheels only have another radius.
+bool CheckCarSize() {
+    using namespace forevervalidator::simulation;
+    ReplaySimulationDefinition source = BuildDefinition();
+    TMUnlimiterClips clips;
+    clips.clips.push_back({0u, {{ETMUnlimiterEffect::SetCarScale, 0.5f, {}}}});
+    clips.triggers.push_back(
+            {{{1u, 1u, 1u}}, EMediaClipCondition::None, 0.0f});
+    source.raceClips = BuildRaceClipPlan(
+            clips, ETMUnlimiterVersion::V13, EMapWorld::TMUnlimiter13,
+            {32.0f, 8.0f, 32.0f}, source.vehicle);
+    HipHostStaticConfiguration configuration;
+    std::vector<std::byte> packed;
+    HipPackedStaticConfigurationHeader first;
+    if (!source.raceClips.changesScale ||
+        BuildHipHostStaticConfiguration(source, &configuration) !=
+                HipStaticConfigurationBuildResult::Success ||
+        !PackHipStaticConfiguration(configuration, &packed, &first)) {
+        std::cerr << "a car of another size was not packed\n";
+        return false;
+    }
+    for (std::size_t index = 0u; index < source.raceClips.setups.size();
+         ++index) {
+        const float scale = source.raceClips.setups[index].scale;
+        const std::byte *at =
+                packed.data() +
+                index * sizeof(HipPackedStaticConfigurationHeader);
+        HipPackedStaticConfigurationHeader header;
+        std::memcpy(&header, at, sizeof(header));
+        HipVehicleCollisionShape wheelShape;
+        HipVehicleCollisionShape body;
+        const std::byte *const shapes = at + header.collisionShapes.offset;
+        std::memcpy(&wheelShape, shapes + sizeof(body), sizeof(wheelShape));
+        std::memcpy(&body, shapes + 4u * sizeof(body), sizeof(body));
+        const VehicleWheelDefinition &wheel = header.wheels.wheels[1];
+        if (header.collisionShapes.count != 5u || header.carScale != scale ||
+            wheel.restSurfacePose.translation.y != -0.5f * scale ||
+            wheel.rollingRadius != 0.4f ||
+            body.localBounds.halfExtents.z != 2.0f * scale ||
+            body.bodyPose.translation.y != 0.25f * scale ||
+            wheelShape.localPose.translation.y != -0.5f ||
+            wheelShape.bodyPose.translation.y != -0.5f + 0.25f * scale) {
+            std::cerr << "car " << index << " has a wrong size\n";
+            return false;
+        }
+    }
+    return source.raceClips.setups.size() == 2u;
 }
 
 }  // namespace
@@ -151,6 +271,10 @@ int main() {
     if (packedShapes[4].wheelIndex != UINT32_MAX ||
         packedShapes[4].archiveOrder != 0u) {
         std::cerr << "packed body collision mapping changed\n";
+        return 1;
+    }
+
+    if (!CheckRaceClips() || !CheckCarSize()) {
         return 1;
     }
 

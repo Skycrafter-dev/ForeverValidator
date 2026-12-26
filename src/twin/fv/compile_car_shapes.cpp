@@ -17,14 +17,14 @@ void CopyIso(const GmIso4 &a, tw::collide::Iso *o) {
     for (int c = 0; c < 3; ++c) { o->r[3 * c] = cols[c]->x; o->r[3 * c + 1] = cols[c]->y; o->r[3 * c + 2] = cols[c]->z; }
     o->t[0] = a.translation.x; o->t[1] = a.translation.y; o->t[2] = a.translation.z;
 }
-}  // namespace
 
-bool CompileCarShapes(const CudaHostStaticConfiguration &cfg, tw::collide::CarShapes *out, std::string *diag) {
+bool Compile(const std::vector<CudaVehicleCollisionShape> &shapes, const VehicleWheelSetDefinition &wheels,
+             tw::collide::CarShapes *out, std::string *diag) {
     tw::collide::CarShapes k;
-    if (cfg.collisionShapes.size() != 8u) { *diag = "car collision model is not 8 shapes"; return false; }
+    if (shapes.size() != 8u) { *diag = "car collision model is not 8 shapes"; return false; }
     bool seen[8] = {};
     for (std::size_t i = 0; i < 8u; ++i) {
-        const CudaVehicleCollisionShape &sh = cfg.collisionShapes[i];
+        const CudaVehicleCollisionShape &sh = shapes[i];
         if (sh.traversalOrder >= 8u || seen[sh.traversalOrder]) { *diag = "collision shapes: bad traversal order"; return false; }
         if (sh.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) { *diag = "collision shape is not an ellipsoid"; return false; }
         seen[sh.traversalOrder] = true;
@@ -38,8 +38,30 @@ bool CompileCarShapes(const CudaHostStaticConfiguration &cfg, tw::collide::CarSh
             o.wheel = static_cast<std::int32_t>(sh.wheelIndex);
         }
     }
-    for (int w = 0; w < 4; ++w) CopyIso(cfg.wheels.wheels[static_cast<std::size_t>(w)].restSurfacePose, &k.wheelRest[w]);
+    for (int w = 0; w < 4; ++w) CopyIso(wheels.wheels[static_cast<std::size_t>(w)].restSurfacePose, &k.wheelRest[w]);
     *out = k;
+    return true;
+}
+
+}  // namespace
+
+bool CompileCarShapes(const CudaHostStaticConfiguration &cfg, tw::collide::CarShapes *out, std::string *diag) {
+    return Compile(cfg.collisionShapes, cfg.wheels, out, diag);
+}
+
+bool CompileRaceClipShapes(const CudaHostStaticConfiguration &cfg, const std::vector<RaceClipCars::Car> &cars,
+                           std::vector<tw::collide::CarShapes> *out, std::vector<float> *scales, std::string *diag) {
+    out->clear();
+    scales->clear();
+    if (!cfg.raceClips.changesScale) return true;
+    out->resize(cars.size());
+    for (std::size_t i = 0; i < cars.size(); ++i) {
+        const auto &setup = cfg.carSetups[cars[i].setup];
+        if (!Compile(forevervalidator::simulation::ScaledCollisionShapes(cfg.collisionShapes, setup.scale), setup.wheels,
+                     &(*out)[i], diag))
+            return false;
+        scales->push_back(setup.scale);
+    }
     return true;
 }
 

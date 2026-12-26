@@ -273,6 +273,7 @@ private:
   SEngine engine;
   float reverseGearSpeedThreshold;
   STurbo turbo;
+  u32 raceClockMs = 0u;
   SAirControl airControl;
   SContacts contacts;
   SRadiusSteeringState radiusSteering;
@@ -304,6 +305,8 @@ public:
   virtual void OtherVehicleForces(void);
   virtual void OtherVehiclePhysics(void);
   void UpdateParamsFromTuning(void) override;
+  // The same for a car on the track, whose wheels may touch the ground.
+  void UpdateBodyFromTuning();
   const CSceneVehicle::SVehicleState &VehicleStateAsyncGet(void) const override;
   const CSceneVehicle::SVehicleState &
   VehicleStatePrevAsyncGet(void) const override;
@@ -321,6 +324,9 @@ public:
   const SVehicleCarState &ReplayPhysicsState(void) const {
     return frameHistory.physicsCurrent;
   }
+  void SetLinearSpeedCap(float speed) { linearSpeedCap = speed; }
+  // The race's clock when tick 0 is (ReplaySimulationDefinition::raceClockMs).
+  void SetRaceClock(u32 timeMs) { raceClockMs = timeMs; }
   void ConfigureSimulationLimits(float maximumLinearSpeed,
                                  float reverseTransitionSpeed);
   void EstablishRaceSpawnFrame(const GmIso4 &spawnFrame);

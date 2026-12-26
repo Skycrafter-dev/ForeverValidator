@@ -1,14 +1,20 @@
 #include "format/pack/block_info_catalog/joined_asset_repository.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "engine/game/game_ctn_block.h"
 #include "engine/scene/replay_scene_placements.h"
+#include "format/custom_blocks/custom_block_assets.h"
 #include "format/pack/block_info_catalog/installed_pack_asset_repository.h"
+
+JoinedAssetRepository::JoinedAssetRepository() = default;
+JoinedAssetRepository::~JoinedAssetRepository() = default;
 
 std::unique_ptr<JoinedAssetRepository> JoinedAssetRepository::Open(
         ReplayAssetRepository &own,
-        const std::vector<ReplayAssetRepository *> &others) {
+        const std::vector<ReplayAssetRepository *> &others,
+        std::unique_ptr<CustomBlockAssets> customBlocks) {
     std::unique_ptr<JoinedAssetRepository> joined(new JoinedAssetRepository());
     joined->own_ = dynamic_cast<InstalledPackAssetRepository *>(&own);
     if (joined->own_ == nullptr || joined->own_->Catalog() == nullptr) {
@@ -27,6 +33,12 @@ std::unique_ptr<JoinedAssetRepository> JoinedAssetRepository::Open(
             if (!joined->catalog_.Add(entry)) return nullptr;
         }
     }
+    if (customBlocks != nullptr) {
+        for (const BlockInfoCatalogEntry &entry : customBlocks->Entries()) {
+            if (!joined->catalog_.Add(entry)) return nullptr;
+        }
+        joined->customBlocks_ = std::move(customBlocks);
+    }
     return joined;
 }
 
@@ -44,17 +56,29 @@ const BlockInfoCatalog *JoinedAssetRepository::Catalog() {
 
 CGameCtnBlockInfo *JoinedAssetRepository::BlockInfo(
         BlockInfoAssetHandle asset) {
+    if (asset.PackNumber() == CustomBlockAssets::PackNumber) {
+        return customBlocks_ != nullptr ? customBlocks_->BlockInfo(asset)
+                                        : nullptr;
+    }
     return Owner(asset).BlockInfo(asset);
 }
 
 CSceneMobil *JoinedAssetRepository::Mobil(BlockInfoAssetHandle asset,
                                           bool ground,
                                           u32 variant) {
+    if (asset.PackNumber() == CustomBlockAssets::PackNumber) {
+        CGameCtnBlockInfo *info = BlockInfo(asset);
+        return info != nullptr ? info->GetMobil(ground ? 1 : 0, variant, 0u)
+                               : nullptr;
+    }
     return Owner(asset).Mobil(asset, ground, variant);
 }
 
 std::optional<std::string> JoinedAssetRepository::FirstGroundSurface(
         BlockInfoAssetHandle asset) {
+    if (asset.PackNumber() == CustomBlockAssets::PackNumber) {
+        return std::nullopt;
+    }
     return Owner(asset).FirstGroundSurface(asset);
 }
 

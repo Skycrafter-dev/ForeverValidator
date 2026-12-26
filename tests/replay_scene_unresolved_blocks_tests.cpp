@@ -5,6 +5,7 @@
 #include "simulation/replay/replay_challenge_factory.h"
 #include "simulation/replay/replay_scene_definition_factory.h"
 
+#include <algorithm>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -172,6 +173,38 @@ CGameCtnReplayMapInputBlock Placement(
             ECardinalDir::North,
             coordinate,
             BlockPlacementState());
+}
+
+// The game takes a missing block out of its list by moving the last block to
+// its place.
+bool TestLastBlockTakesThePlaceOfAMissingOne() {
+    const char *const names[] = {"Known", "Missing", "Known", "Missing",
+                                 "Known", "Known",   "Missing"};
+    std::vector<CGameCtnReplayMapInputBlock> blocks;
+    for (u32 index = 0u; index < 7u; ++index) {
+        blocks.push_back(
+                Placement(index, names[index], "Test", {index, 0u, 0u}));
+    }
+    CGameCtnReplayMapInput mapInput;
+    TestCatalogRepository assets;
+    ReplaySceneDefinition scene;
+    if (!CGameCtnReplayMapInput::Create(
+                {7u, 1u, 7u},
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                std::move(blocks),
+                &mapInput) ||
+        !BuildReplaySceneDefinition(mapInput, assets, scene)) {
+        return Check(false, "could not build a map with missing blocks");
+    }
+    std::vector<u32> order;
+    for (const ReplaySceneBlockDefinition &block : scene.Blocks()) {
+        if (block.PlacementId()) order.push_back(block.PlacementId()->Ordinal());
+    }
+    return Check(order == std::vector<u32>{0u, 5u, 2u, 4u},
+                 "blocks are not in the game's order");
 }
 
 bool TestUnresolvedAuthoredBlocksAreSkipped() {
@@ -380,6 +413,50 @@ bool TestGroundOnlyBlockInTheAir() {
     return okay;
 }
 
+// The cells of a map's blocks in the order the scene gets them.
+std::vector<GmNat3> CreationOrder(EMapWorld world) {
+    BuiltWorld map;
+    BuildWorld(world,
+               {Placement(0u, "Known", "Test", {0u, 1u, 0u}),
+                Placement(1u, "Known", "Test", {1u, 1u, 1u}),
+                Placement(2u, "Known", "Test", {2u, 1u, 2u})},
+               false, &map);
+    std::vector<GmNat3> cells;
+    if (!map.built) return cells;
+    CGameCtnChallenge &challenge = *map.construction.Challenge();
+    while (const CGameCtnBlock *block = challenge.GetBlockFromAddList()) {
+        cells.push_back(block->BaseCoord());
+        challenge.RemoveBlockFromAddList();
+    }
+    return cells;
+}
+
+// Version 1.3 of TMUnlimiter creates the last block of a map first; the older
+// ones keep the game's order. It decides which of two surfaces in the same
+// place a wheel stands on.
+bool TestCreationOrder() {
+    const std::vector<GmNat3> game = CreationOrder(EMapWorld::Game);
+    std::vector<GmNat3> reversed = game;
+    std::reverse(reversed.begin(), reversed.end());
+    const auto same = [](const std::vector<GmNat3> &a,
+                         const std::vector<GmNat3> &b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                          [](const GmNat3 &left, const GmNat3 &right) {
+                              return left.x == right.x && left.y == right.y &&
+                                     left.z == right.z;
+                          });
+    };
+    bool okay = Check(game.size() >= 3u && !same(game, reversed),
+                      "the map has too few blocks to have an order");
+    okay &= Check(same(CreationOrder(EMapWorld::TMUnlimiter), game),
+                  "an old TMUnlimiter changed the order of the blocks");
+    okay &= Check(same(CreationOrder(EMapWorld::TMUnlimiter13), reversed) &&
+                          same(CreationOrder(EMapWorld::TMUnlimiter1302),
+                               reversed),
+                  "TMUnlimiter 1.3 does not create the last block first");
+    return okay;
+}
+
 // With TMUnlimiter a block with a unit outside the map stays without units;
 // the game alone removes one on the ground.
 bool TestBlockAcrossTheMapEdge() {
@@ -440,13 +517,53 @@ bool TestGroundRemovalTakesTheBottomBlock() {
                  "the block on the ground was removed");
 }
 
+// "<terrain>_Custom" is any terrain as a block, "<terrain>_<n>" one variant of
+// a terrain between two others.
+bool TestTerrainBlockNames() {
+    const auto add = [](BlockInfoCatalog *catalog, const char *name,
+                        EBlockType type, u32 asset) {
+        BlockInfoCatalogEntry entry;
+        entry.identifier = name;
+        entry.collection = "Test";
+        entry.blockType = type;
+        entry.asset = TestBlockInfoAssetRegistry::Handle(asset);
+        return catalog->Add(std::move(entry));
+    };
+    BlockInfoCatalog catalog;
+    if (!add(&catalog, "River", EBlockType::Flat, 1u) ||
+        !add(&catalog, "DesertToRiver", EBlockType::Frontier, 2u) ||
+        !add(&catalog, "Road", EBlockType::Classic, 3u)) {
+        return Check(false, "could not fill the catalog");
+    }
+    const auto terrain = [&](const char *name) {
+        const BlockInfoCatalogEntry *entry = catalog.FindTerrainOfCustomBlock(
+                Placement(0u, name, "Test", {0u, 0u, 0u}));
+        return entry != nullptr ? entry->identifier : std::string();
+    };
+    return Check(terrain("River_Custom") == "River" &&
+                         terrain("DesertToRiver_Custom") == "DesertToRiver" &&
+                         terrain("DesertToRiver_13") == "DesertToRiver",
+                 "a terrain block was not found by its name") &&
+           Check(ReadTerrainBlockName("DesertToRiver_13").variant == 13u &&
+                         !ReadTerrainBlockName("River_Custom").variant,
+                 "a terrain block has the wrong variant") &&
+           Check(terrain("River_3").empty() && terrain("Road_Custom").empty() &&
+                         terrain("DesertToRiver_14").empty() &&
+                         terrain("DesertToRiver_03").empty() &&
+                         terrain("DesertToRiver_").empty(),
+                 "another block was taken for a terrain block");
+}
+
 }  // namespace
 
 int main() {
+    const bool names = TestTerrainBlockNames();
     const bool skipped = TestUnresolvedAuthoredBlocksAreSkipped();
+    const bool order = TestLastBlockTakesThePlaceOfAMissingOne();
     const bool ground = TestSkippedBlockKeepsGroundRemoval();
     const bool air = TestGroundOnlyBlockInTheAir();
     const bool edge = TestBlockAcrossTheMapEdge();
+    const bool creation = TestCreationOrder();
     const bool bottom = TestGroundRemovalTakesTheBottomBlock();
-    return skipped && ground && air && edge && bottom ? 0 : 1;
+    return names && skipped && order && ground && air && edge && creation && bottom ? 0 : 1;
 }

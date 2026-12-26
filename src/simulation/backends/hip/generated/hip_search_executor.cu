@@ -41,6 +41,7 @@
 #include "simulation/backends/hip/generated/hip_finish_time_refinement.cuh"
 #include "simulation/backends/hip/generated/hip_modifier_event_ops.cuh"
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
+#include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_scene_layout.h"
 #include "simulation/backends/hip/generated/hip_search_branch_state.cuh"
@@ -2139,6 +2140,12 @@ __device__ DeviceConditionValue ConditionAngles(
             atan2(sinRoll, cosRoll), true};
 }
 
+// A length of the car's shapes on a car `scale` times as large
+// (HipRaceClipState::carScale), as the physics multiplies it.
+__device__ inline double ForCarScale(double length, float scale) {
+    return static_cast<double>(static_cast<float>(length) * scale);
+}
+
 __device__ DeviceConditionValue ConditionSource(
         HipSearchConditionValue source,
         const HipCandidatePhysicsState &state,
@@ -2281,6 +2288,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     const metric::Vec position = asVec(body.position);
     const auto &q = body.rotationQuat;
     const metric::Quat rotation{q.x, q.y, q.z, q.w};
+    const float carScale = state.raceClips.carScale;
     double best = DBL_MAX;
     for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
         const double *trigger = evaluator.distanceTriggers[i];
@@ -2291,7 +2299,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         const auto count = static_cast<std::uint32_t>(trigger[2]);
         for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
             const double *shape = evaluator.distanceShapes[s];
-            const metric::Vec radii{shape[7], shape[8], shape[9]};
+            const metric::Vec radii{ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                    ForCarScale(shape[9], carScale)};
             const auto wheel = evaluator.distanceShapeWheels[s];
             metric::Pose pose{};
             if (wheel >= 0) {
@@ -2302,7 +2311,9 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                                          asVec(local.rotation.basisX), asVec(local.rotation.basisY),
                                          asVec(local.rotation.basisZ), radii);
             } else {
-                pose = metric::BodyPose(position, rotation, {shape[0], shape[1], shape[2]},
+                pose = metric::BodyPose(position, rotation,
+                                        {ForCarScale(shape[0], carScale), ForCarScale(shape[1], carScale),
+                                         ForCarScale(shape[2], carScale)},
                                         {shape[3], shape[4], shape[5], shape[6]}, radii);
             }
             const auto &c = pose.center;
@@ -2484,7 +2495,9 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
                                       shift.x, shift.y, shift.z};
             const DeviceConditionValue point = stack[size - 1u];
             stack[size - 1u] = {forevervalidator::experimental::WheelShapeDistance(
-                    body, onBody, instruction.x, instruction.y, instruction.z, point.x, point.y, point.z)};
+                    body, onBody, ForCarScale(instruction.x, state.raceClips.carScale),
+                    ForCarScale(instruction.y, state.raceClips.carScale),
+                    ForCarScale(instruction.z, state.raceClips.carScale), point.x, point.y, point.z)};
             continue;
         }
         if (instruction.opcode == HipSearchConditionOpcode::Absolute ||
@@ -2788,14 +2801,17 @@ __device__ inline double TriggerDistance(
         const HipSearchEvaluatorConfiguration &evaluator,
         const double *trigger,
         const Vec &p,
-        const GmQuat &rotation) {
+        const GmQuat &rotation,
+        float carScale) {
     double best = 1e300;
     const std::uint32_t first = static_cast<std::uint32_t>(trigger[1]);
     const std::uint32_t count = static_cast<std::uint32_t>(trigger[2]);
     for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
         const double *shape = evaluator.distanceShapes[s];
         const Vec center = Add(p, Rotate(rotation.x, rotation.y, rotation.z,
-                                         rotation.w, {shape[0], shape[1], shape[2]}));
+                                         rotation.w, {ForCarScale(shape[0], carScale),
+                                                      ForCarScale(shape[1], carScale),
+                                                      ForCarScale(shape[2], carScale)}));
         // orientation = rotation * shape rotation
         const double ax = rotation.x, ay = rotation.y, az = rotation.z, aw = rotation.w;
         const double bx = shape[3], by = shape[4], bz = shape[5], bw = shape[6];
@@ -2803,7 +2819,9 @@ __device__ inline double TriggerDistance(
         const double oy = aw * by - ax * bz + ay * bw + az * bx;
         const double oz = aw * bz + ax * by - ay * bx + az * bw;
         const double ow = aw * bw - ax * bx - ay * by - az * bz;
-        const Vec inverseRadii{1.0 / shape[7], 1.0 / shape[8], 1.0 / shape[9]};
+        const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                 ForCarScale(shape[9], carScale)};
+        const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
         for (std::uint32_t t = first; t < first + count; ++t) {
             const double *triangle = evaluator.distanceTriangles[t];
             Vec corners[3];
@@ -2814,7 +2832,7 @@ __device__ inline double TriggerDistance(
                 corners[c] = {local.x * inverseRadii.x, local.y * inverseRadii.y,
                               local.z * inverseRadii.z};
             }
-            best = fmin(best, UnitTriangleDistance(corners, shape + 7));
+            best = fmin(best, UnitTriangleDistance(corners, radii));
         }
     }
     return best;
@@ -2829,15 +2847,17 @@ __device__ inline bool SlotPassed(const HipCheckpointSlots &slots,
 // How far the car's shapes reach from its body centre along a unit
 // direction (support function of the ellipsoids; ForeverTAS's Reach).
 __device__ inline double BodyReach(const HipSearchEvaluatorConfiguration &evaluator,
-                                   const GmQuat &rotation, Vec direction) {
+                                   const GmQuat &rotation, Vec direction, float carScale) {
     const Vec local = Rotate(-rotation.x, -rotation.y, -rotation.z, rotation.w, direction);
     double farthest = 0.0;
     for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
         const double *shape = evaluator.distanceShapes[s];
         const Vec inShape = Rotate(-shape[3], -shape[4], -shape[5], shape[6], local);
-        const Vec scaled{inShape.x * shape[7], inShape.y * shape[8], inShape.z * shape[9]};
-        const Vec offset{shape[0] - evaluator.bodyCenter[0], shape[1] - evaluator.bodyCenter[1],
-                         shape[2] - evaluator.bodyCenter[2]};
+        const Vec scaled{inShape.x * ForCarScale(shape[7], carScale), inShape.y * ForCarScale(shape[8], carScale),
+                         inShape.z * ForCarScale(shape[9], carScale)};
+        const Vec offset{ForCarScale(shape[0], carScale) - evaluator.bodyCenter[0] * carScale,
+                         ForCarScale(shape[1], carScale) - evaluator.bodyCenter[1] * carScale,
+                         ForCarScale(shape[2], carScale) - evaluator.bodyCenter[2] * carScale};
         farthest = fmax(farthest, Dot(offset, local) + sqrt(Dot(scaled, scaled)));
     }
     return farthest;
@@ -2847,10 +2867,10 @@ __device__ inline double BodyReach(const HipSearchEvaluatorConfiguration &evalua
 // (ForeverTAS's DistanceSession::Observe).
 __device__ inline double AroundDistance(const HipSearchEvaluatorConfiguration &evaluator,
                                         std::uint32_t trigger, double straight,
-                                        const Vec &p, const GmQuat &rotation) {
+                                        const Vec &p, const GmQuat &rotation, float carScale) {
     const Vec body = Add(p, Rotate(rotation.x, rotation.y, rotation.z, rotation.w,
-                                   {evaluator.bodyCenter[0], evaluator.bodyCenter[1],
-                                    evaluator.bodyCenter[2]}));
+                                   {evaluator.bodyCenter[0] * carScale, evaluator.bodyCenter[1] * carScale,
+                                    evaluator.bodyCenter[2] * carScale}));
     const experimental::around_walls::Path path = experimental::around_walls::PathTo(
             evaluator.aroundWalls + evaluator.aroundWallsOffsets[trigger], body.x, body.y,
             body.z);
@@ -2860,7 +2880,7 @@ __device__ inline double AroundDistance(const HipSearchEvaluatorConfiguration &e
     // where it first bends (or the trigger).
     const Vec toward = Sub({path.via[0], path.via[1], path.via[2]}, body);
     const double span = sqrt(Dot(toward, toward));
-    const double reach = span > 1e-9 ? BodyReach(evaluator, rotation, Mul(toward, 1.0 / span))
+    const double reach = span > 1e-9 ? BodyReach(evaluator, rotation, Mul(toward, 1.0 / span), carScale)
                                      : evaluator.bodyRadius;
     const double around = path.length - fmin(span, fmax(0.0, reach - evaluator.bodyRadius));
     return fmax(straight, around);
@@ -2876,6 +2896,7 @@ __device__ inline double NearestTrigger(
         const HipCheckpointSlots &passed,
         const Vec &p,
         const GmQuat &rotation,
+        float carScale,
         const StraightTo &straightTo) {
     const bool anySlot = evaluator.values[0] == 0.0 && evaluator.values[3] < 0.0;
     bool anyOpen = false;
@@ -2909,7 +2930,7 @@ __device__ inline double NearestTrigger(
             }
         }
         if (next == evaluator.distanceTriggerCount || straight[next] >= best) break;
-        best = fmin(best, AroundDistance(evaluator, next, straight[next], p, rotation));
+        best = fmin(best, AroundDistance(evaluator, next, straight[next], p, rotation, carScale));
         straight[next] = 1e300;
     }
     return best;
@@ -2921,14 +2942,15 @@ __device__ inline double CarDistance(
         const HipSearchEvaluatorConfiguration &evaluator,
         const HipCheckpointSlots &passed,
         const GmVec3 &position,
-        const GmQuat &rotation) {
+        const GmQuat &rotation,
+        float carScale) {
     const Vec p{position.x, position.y, position.z};
-    return NearestTrigger(evaluator, passed, p, rotation, [&](const double *trigger) {
+    return NearestTrigger(evaluator, passed, p, rotation, carScale, [&](const double *trigger) {
         const double dx = fmax(fmax(trigger[3] - p.x, 0.0), p.x - trigger[6]);
         const double dy = fmax(fmax(trigger[4] - p.y, 0.0), p.y - trigger[7]);
         const double dz = fmax(fmax(trigger[5] - p.z, 0.0), p.z - trigger[8]);
-        const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - evaluator.values[6];
-        return coarse > 4.0 ? coarse : TriggerDistance(evaluator, trigger, p, rotation);
+        const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - evaluator.values[6] * carScale;
+        return coarse > 4.0 ? coarse : TriggerDistance(evaluator, trigger, p, rotation, carScale);
     });
 }
 
@@ -3117,7 +3139,7 @@ __device__ DeviceSample EvaluateState(
                 ? *checkDistance
                 : distance_target::CarDistance(
                           evaluator, state.race.checkpointSlotsPassed, position,
-                          state.body.current.rotationQuat);
+                          state.body.current.rotationQuat, state.raceClips.carScale);
         // (no trigger face the car could meet from here: inside one)
         if (distance >= 1e300) return result;
         result.score = 1e12 +
@@ -3300,7 +3322,8 @@ __device__ __noinline__ double DistanceAtCheck(
         return hip::collision::detail::ShapeWorldPose(
                 evaluator.distanceShapeSources[s], shapes, candidate, body);
     };
-    return NearestTrigger(evaluator, passed, p, candidate.body.current.rotationQuat,
+    const float carScale = candidate.raceClips.carScale;
+    return NearestTrigger(evaluator, passed, p, candidate.body.current.rotationQuat, carScale,
                           [&](const double *trigger) {
         double coarse = 1e300;
         for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
@@ -3310,7 +3333,7 @@ __device__ __noinline__ double DistanceAtCheck(
             const double dz = fmax(fmax(trigger[5] - c.z, 0.0), c.z - trigger[8]);
             const double *shape = evaluator.distanceShapes[s];
             coarse = fmin(coarse, sqrt(dx * dx + dy * dy + dz * dz) -
-                                          fmax(fmax(shape[7], shape[8]), shape[9]));
+                                          ForCarScale(fmax(fmax(shape[7], shape[8]), shape[9]), carScale));
         }
         if (coarse > 4.0) return coarse;
         double best = 1e300;
@@ -3323,7 +3346,9 @@ __device__ __noinline__ double DistanceAtCheck(
             const Vec axisY{world.rotation.basisY.x, world.rotation.basisY.y, world.rotation.basisY.z};
             const Vec axisZ{world.rotation.basisZ.x, world.rotation.basisZ.y, world.rotation.basisZ.z};
             const Vec centre{world.translation.x, world.translation.y, world.translation.z};
-            const Vec inverseRadii{1.0 / shape[7], 1.0 / shape[8], 1.0 / shape[9]};
+            const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                     ForCarScale(shape[9], carScale)};
+            const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
             for (std::uint32_t t = first; t < first + count; ++t) {
                 const double *triangle = evaluator.distanceTriangles[t];
                 Vec corners[3];
@@ -3332,7 +3357,7 @@ __device__ __noinline__ double DistanceAtCheck(
                     corners[c] = {Dot(axisX, d) * inverseRadii.x, Dot(axisY, d) * inverseRadii.y,
                                   Dot(axisZ, d) * inverseRadii.z};
                 }
-                best = fmin(best, UnitTriangleDistance(corners, shape + 7));
+                best = fmin(best, UnitTriangleDistance(corners, radii));
             }
         }
         return best;
@@ -4388,7 +4413,7 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 state.race.progress.finishCount};
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -4401,11 +4426,12 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(
@@ -4420,7 +4446,9 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         DistanceCheckObserver checkObserver;
         if (configuredEvaluator.kind == HipSearchEvaluatorKind::Distance) {
             checkObserver = {&configuredEvaluator,
-                             static_cast<const HipPackedStaticConfigurationHeader *>(configurationData),
+                             hip::race_clips::CarConfiguration(
+                                     static_cast<const HipPackedStaticConfigurationHeader *>(configurationData),
+                                     state),
                              &slotsBeforeStep, &checkDistance, &checks};
         }
         const hip::physics::Status physicsStatus =
@@ -4435,9 +4463,11 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         Handling>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch, checkObserver);
         if (tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
@@ -4465,6 +4495,10 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
         std::int64_t stuntPoints = -1;
@@ -4858,7 +4892,7 @@ __global__ void RefineSearchFinishTimesKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -4870,11 +4904,12 @@ __global__ void RefineSearchFinishTimesKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(state.stunts);
@@ -4887,9 +4922,11 @@ __global__ void RefineSearchFinishTimesKernel(
                         EightOrderedEllipsoids, true>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, tick, candidateScratch, refinement,
                         1u,
                         incumbentUpperNs);
@@ -4926,6 +4963,10 @@ __global__ void RefineSearchFinishTimesKernel(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }
@@ -5088,7 +5129,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
         if (!state.firstStep) {
-            hip::transition::PrepareStep(
+            hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
                             HipPackedStaticConfigurationHeader *>(
@@ -5100,11 +5141,12 @@ __global__ void CaptureSearchWinnerStateKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::transition::Respawn(
+            if (hip::race_clips::Respawn(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 hip::stunts::ApplyRespawnPenalty(
                         state.stunts);
@@ -5114,9 +5156,11 @@ __global__ void CaptureSearchWinnerStateKernel(
                 hip::physics::Step<false, false, true>(
                         static_cast<const HipPackedSceneHeader *>(
                                 sceneData),
-                        static_cast<const
-                                HipPackedStaticConfigurationHeader *>(
-                                configurationData),
+                        hip::race_clips::CarConfiguration(
+                                static_cast<const
+                                        HipPackedStaticConfigurationHeader *>(
+                                        configurationData),
+                                state),
                         state, candidateScratch);
         if (physicsStatus != hip::physics::Status::Success) {
             statuses[slot] =
@@ -5132,6 +5176,10 @@ __global__ void CaptureSearchWinnerStateKernel(
                 return;
             }
         }
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
         state.firstStep = false;
         ++state.controlCursor;
     }

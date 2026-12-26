@@ -29,8 +29,38 @@ CGameCtnReplayChallengeMapPreload::WaterDefinition(void) const {
     return waterDefinition;
 }
 
+GmVec3 CGameCtnReplayChallengeMapPreload::CellSize(void) const {
+    const auto &collection = sceneDefinition.Collection();
+    if (!collection) return {0.0f, 0.0f, 0.0f};
+    return {collection->squareSize, collection->squareHeight,
+            collection->squareSize};
+}
+
 bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
     return worldsDiffer;
+}
+
+bool CGameCtnReplayChallengeMapPreload::BlockOutsideMap(void) const {
+    return blockOutsideMap;
+}
+
+bool CGameCtnReplayChallengeMapPreload::FindBlockOutsideMap() const {
+    for (const ReplaySceneBlockDefinition &definition :
+         sceneDefinition.Blocks()) {
+        const CGameCtnBlockInfo *info = definition.BlockInfo();
+        const CGameCtnReplayMapInputBlock *block =
+                info != nullptr && definition.IsAuthored()
+                        ? mapInput.FindBlock(*definition.PlacementId())
+                        : nullptr;
+        if (block == nullptr) continue;
+        const bool ground =
+                block->Placement().MobilFamily() == BlockMobilFamily::Ground;
+        if (!info->UnitsFit(ground ? 1 : 0, block->Coordinate(),
+                            block->Direction(), mapInput.Size())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ReplayChallengePreloadResult
@@ -67,6 +97,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
         simulationSession != nullptr) {
         CGameCtnChallenge *challenge = load.construction.Challenge();
         worldsDiffer = challenge->WorldsDiffer();
+        blockOutsideMap = FindBlockOutsideMap();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(

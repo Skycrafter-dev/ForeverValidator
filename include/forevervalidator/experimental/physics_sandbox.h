@@ -75,7 +75,7 @@ struct PhysicsSandboxOptions {
     // (PhysicsSandboxStateView::contactChecks; CPU backends).
     bool recordContactChecks = false;
     // The world to build the map as. Unset takes the one that reproduces the
-    // replay's recording, and the game's for a map without one.
+    // replay's recording. A map without one is recognised as TMUnlimiter does.
     std::optional<MapWorld> mapWorld;
 };
 
@@ -362,8 +362,21 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t stuntsTimeLimitMs = 0u;
     // The world the map is built as, on every backend.
     MapWorld mapWorld = MapWorld::Game;
+    // The clips and triggers of the map that change the car, as a number that
+    // differs when they do; 0 without any.
+    std::uint64_t carChanges = 0u;
     // What the map holds that is not simulated: the race runs without it.
     std::vector<TMUnlimiterFeature> notSimulated;
+    // The names of its blocks that neither the game's packs nor the player's
+    // own block files have: the race runs without them.
+    std::vector<std::string> missingBlocks;
+    // The textures of its blocks that the player does not have: only what is
+    // drawn is plain there (BlockTextureCheck).
+    std::vector<std::string> missingTextures;
+    // The map was completed from the player's own file of it (MapFileProvider).
+    bool usesPlayerMapFile = false;
+    // Its path (UTF-8) then. A viewer of the map has to read this file.
+    std::string playerMapFile;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,
@@ -408,6 +421,9 @@ struct PhysicsSandboxContactCheck {
     float rotationY = 0.0f;
     float rotationZ = 0.0f;
     float rotationW = 1.0f;
+    // The ellipsoids are this many times as large as carEllipsoids has them:
+    // a TMUnlimiter map can change the car's size during the race.
+    float carScale = 1.0f;
     std::vector<PhysicsSandboxTransform> shapes;
 };
 
@@ -448,6 +464,9 @@ struct PhysicsSandboxStateView {
     // front right, rear left, rear right). CPU backends.
     PhysicsSandboxTransform body{};
     std::array<PhysicsSandboxWheelShape, 4> wheelShapes{};
+    // The car's size, 1 unless a TMUnlimiter map changed it. The wheel shapes
+    // have it. CPU backends.
+    float carScale = 1.0f;
 };
 
 struct PhysicsSandboxCudaModifierWindow {

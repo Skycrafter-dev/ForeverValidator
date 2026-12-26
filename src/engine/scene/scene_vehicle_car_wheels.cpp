@@ -486,6 +486,9 @@ void CSceneVehicleCar::WheelAbsorbContact(
   if (contact.peer != nullptr) {
     const GmIso4 *peerIso = contact.peer->GetLocation();
     peerIso->GetDir(wheel.realTimeState.peerZAxisInCarLocal);
+    wheel.realTimeState.peerZAxisInCarLocal = SceneVehicleMath::Scale(
+        wheel.realTimeState.peerZAxisInCarLocal,
+        contact.peer->ForwardLength());
     wheel.realTimeState.peerCorpusId = contact.peer->Id();
 
     CHmsCorpus *selfCorpus = HmsItem()->CorpusAt(0u);

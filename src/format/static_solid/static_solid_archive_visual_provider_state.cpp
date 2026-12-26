@@ -8,6 +8,10 @@ namespace {
 
 constexpr u32 kArchiveVertexHasNormal = 0x20u;
 constexpr u32 kArchiveVertexHasColor = 0x40u;
+constexpr u32 kArchiveVertexNormalPacked = 0x80u;
+constexpr u32 kArchiveVertexColorPacked = 0x100u;
+// Else a vertex has a normal and a colour whatever the flags say.
+constexpr u32 kArchiveVertexLeavesOut = 0x200u;
 
 u32 ReadU32(const uint8_t *bytes) {
     return TmnfArchiveBinary32::ReadU32LittleEndian(bytes);
@@ -38,24 +42,27 @@ void WriteColorFromBgra(float (&color)[4], u32 bgra) {
 
 CGameCtnReplayStaticSolidVisualVertexFormat
 CGameCtnReplayStaticSolidVisualVertexFormat::FromSerializedFlags(
-        u32 serializedFlags) {
-    return CGameCtnReplayStaticSolidVisualVertexFormat(
-            (serializedFlags & kArchiveVertexHasNormal) != 0u,
-            (serializedFlags & kArchiveVertexHasColor) != 0u);
+        u32 serializedFlags,
+        bool isSprite) {
+    CGameCtnReplayStaticSolidVisualVertexFormat format;
+    const bool leavesOut = (serializedFlags & kArchiveVertexLeavesOut) != 0u;
+    format.hasNormal = !leavesOut ||
+                       (serializedFlags & kArchiveVertexHasNormal) != 0u;
+    format.hasColor =
+            !leavesOut || (serializedFlags & kArchiveVertexHasColor) != 0u;
+    format.packedNormal = !isSprite &&
+                          (serializedFlags & kArchiveVertexNormalPacked) != 0u;
+    format.packedColor = (serializedFlags & kArchiveVertexColorPacked) != 0u;
+    return format;
 }
-
-CGameCtnReplayStaticSolidVisualVertexFormat::
-CGameCtnReplayStaticSolidVisualVertexFormat(bool newHasNormal,
-                                            bool newHasColor)
-        : hasNormal(newHasNormal), hasColor(newHasColor) {}
 
 u32 CGameCtnReplayStaticSolidVisualVertexFormat::FaceRecordStride() const {
     u32 stride = 12u;
     if (hasNormal) {
-        stride += 4u;
+        stride += packedNormal ? 4u : 12u;
     }
     if (hasColor) {
-        stride += 4u;
+        stride += packedColor ? 4u : 16u;
     }
     return stride;
 }
@@ -86,7 +93,12 @@ int CGameCtnReplayStaticSolidVisualVertexFormat::CopyArchiveVerticesToGx(
         vertex.position.z = ReadF32(src + srcOffset + 8u);
         srcOffset += 12u;
 
-        if (hasNormal) {
+        if (hasNormal && !packedNormal) {
+            vertex.normal.x = ReadF32(src + srcOffset + 0u);
+            vertex.normal.y = ReadF32(src + srcOffset + 4u);
+            vertex.normal.z = ReadF32(src + srcOffset + 8u);
+            srcOffset += 12u;
+        } else if (hasNormal) {
             UnpackSnorm10(ReadU32(src + srcOffset),
                           &vertex.normal.x,
                           &vertex.normal.y,
@@ -98,7 +110,12 @@ int CGameCtnReplayStaticSolidVisualVertexFormat::CopyArchiveVerticesToGx(
             vertex.normal.z = 0.0f;
         }
 
-        if (hasColor) {
+        if (hasColor && !packedColor) {
+            for (u32 channel = 0u; channel < 4u; ++channel) {
+                vertex.color[channel] =
+                        ReadF32(src + srcOffset + channel * 4u);
+            }
+        } else if (hasColor) {
             WriteColorFromBgra(vertex.color, ReadU32(src + srcOffset));
         } else {
             vertex.color[0] = 1.0f;
@@ -137,10 +154,16 @@ u32 CGameCtnReplayStaticSolidVisualGeometryDefinition::VertexCount() const {
     return definition.VertexCount();
 }
 
-u32 CGameCtnReplayStaticSolidVisualGeometryDefinition::FaceRecordStride()
-        const {
+u32 CGameCtnReplayStaticSolidVisualGeometryDefinition::FaceRecordStride(
+        bool isSprite) const {
     return CGameCtnReplayStaticSolidVisualVertexFormat::FromSerializedFlags(
-            definition.SerializedFlags()).FaceRecordStride();
+            definition.SerializedFlags(), isSprite).FaceRecordStride();
+}
+
+u32 CGameCtnReplayStaticSolidVisualGeometryDefinition::TangentStride() const {
+    return (definition.SerializedFlags() & kArchiveVertexNormalPacked) != 0u
+                   ? 4u
+                   : 12u;
 }
 
 void CGameCtnReplayStaticSolidVisualGeometryDefinition::BindVertexRecords(

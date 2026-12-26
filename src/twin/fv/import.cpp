@@ -28,7 +28,30 @@ const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> &WordIndex(
     return index;
 }
 
+// The car of the map's clips that a clone has: its setup, with the body and the engine's limit that it has right now.
+std::size_t CarOfClone(const TwinWorldPacks &packs, const ReplaySimulationInstanceClone &clone) {
+    const auto &body = clone.runtime.body.dynaParams;
+    std::size_t car = 0u;
+    for (; car < packs.clipCars.size(); ++car) {
+        const tw::model::CarForceConsts &k = packs.clipCars[car];
+        if (packs.clipCarOrigins[car].setup == clone.runtime.vehicle.raceClips.setup && k.mass == body.mass &&
+            k.com[0] == body.localCenterOfMass.x && k.com[1] == body.localCenterOfMass.y &&
+            k.com[2] == body.localCenterOfMass.z && k.inertiaInvBody[0] == body.bodyInertiaLike.basisX.x &&
+            k.inertiaInvBody[1] == body.bodyInertiaLike.basisY.y && k.inertiaInvBody[2] == body.bodyInertiaLike.basisZ.z &&
+            k.engine.rpmMax == clone.runtime.vehicle.car.engine.engineInputMax)
+            break;
+    }
+    return car;
+}
+
 }  // namespace
+
+void SetSolidFeedback(const tw::model::CarForceConsts &car, tw::model::TwGoldenContext *context) {
+    std::memcpy(&context->fsGroundedBits, &car.fsGrounded, 4u);     // bodyAirResponse.groundedSolidFeedback1
+    context->ldsGroundedBits = 0u;                                  // grounded linear damping scale is 0 (M1 TwCarPack)
+    std::memcpy(&context->fsAirborneBits, &car.fsAirborne, 4u);     // airborneSolidFeedback1
+    std::memcpy(&context->ldsAirborneBits, &car.ldsAirborne, 4u);   // airborneSolidFeedback0
+}
 
 bool ImportFvClone(const ReplaySimulationInstanceClone &clone, const tw::model::TwGoldenContext &context,
                    std::uint32_t seed, tw::model::TwinState *out, std::string *diag) {
@@ -60,7 +83,37 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
         if (diag) *diag = "twin import: the world has no compiled packs";
         return false;
     }
-    return ImportFvClone(clone, packs->golden, seed, out, diag);
+    const auto &vehicle = clone.runtime.vehicle;
+    if (packs->clipCars.empty()) return ImportFvClone(clone, packs->golden, seed, out, diag);
+    const std::size_t setup = CarOfClone(*packs, clone);
+    if (setup >= packs->clipCars.size()) {
+        if (diag) *diag = "twin import: no such car";
+        return false;
+    }
+    // right after a clip the body may still have the force scale and damping of the car before
+    tw::model::TwGoldenContext context = packs->golden;
+    std::size_t body = setup;
+    SetSolidFeedback(packs->clipCars[body], &context);
+    if (!ImportFvClone(clone, context, seed, out, diag)) {
+        for (body = 0u; body < packs->clipCars.size(); ++body) {
+            SetSolidFeedback(packs->clipCars[body], &context);
+            if (ImportFvClone(clone, context, seed, out, nullptr)) break;
+        }
+        if (body == packs->clipCars.size()) return false;
+    }
+    RaceClipProgress progress = vehicle.raceClips;
+    progress.setup = static_cast<std::uint32_t>(setup);
+    tw::model::SetProgress(out->raceClips, progress);
+    if (body != setup) {
+        out->raceClips.oldSetup = static_cast<std::uint16_t>(body);
+        out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kOldFeedback);
+    }
+    out->raceClips.raceStarted = vehicle.raceStartTimeMs.has_value() ? 1u : 0u;
+    if (vehicle.raceStartTimeMs.has_value() && *vehicle.raceStartTimeMs != out->trbRouletteOriginMs) {
+        if (diag) *diag = "twin import: the race start is not the roulette's origin";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace tw::fv

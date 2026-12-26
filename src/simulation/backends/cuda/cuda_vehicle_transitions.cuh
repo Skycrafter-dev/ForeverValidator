@@ -233,7 +233,7 @@ __device__ inline void VehicleReset(
             CSceneVehicleCar::ETurboType_Inactive;
     vehicle.turbo.impulseScale = 0.0f;
     vehicle.airControl.refreshMemory = false;
-    vehicle.airControl.memoryTick = 0u;
+    vehicle.airControl.memoryTick = 0u - configuration->raceClockMs;
     vehicle.airControl.memoryAngular = {};
     vehicle.radiusSteering.steerAngle = 0.0f;
     vehicle.radiusSteering.phase =

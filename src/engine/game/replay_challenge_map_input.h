@@ -3,6 +3,7 @@
 
 #include "engine/core/engine_types.h"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,9 +12,11 @@
 
 #include "engine/game/block_placement_state.h"
 #include "engine/game/map_world.h"
+#include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/core/gm_types.h"
 class CGameCtnBlockInfo;
+struct TMUnlimiterEmbeddedBlocks;
 
 class CGameCtnReplayMapIdentifier {
 public:
@@ -66,7 +69,12 @@ public:
     // What TMUnlimiter changed about the block; nothing for the game's own.
     const std::optional<TMUnlimiterBlockChange> &Change() const;
     void SetChange(const TMUnlimiterBlockChange &value);
+    void ClearChange();
     void SetCoordinate(const GmNat3 &value);
+    // TMUnlimiter: the author of a block type that is known to be no game's
+    // own. Most maps only have the type's name.
+    const std::optional<std::string> &CustomAuthor() const;
+    void SetCustomAuthor(std::string value);
 
 private:
     CGameCtnReplayBlockPlacementId id;
@@ -76,6 +84,7 @@ private:
     GmNat3 coordinate{};
     BlockPlacementState placement;
     std::optional<TMUnlimiterBlockChange> change;
+    std::optional<std::string> customAuthor;
 };
 
 class BlockInfoCatalog;
@@ -96,11 +105,33 @@ public:
 
     void Clear();
 
-    // Not part of the map file: the world to build from it.
+    // Not part of the map file: the world to build from it. The game knows
+    // nothing of what TMUnlimiter up to 1.3 stored: in its world the map loses
+    // that. Version 2.0 does not work without the mod, and keeps it.
     void SetWorld(EMapWorld value);
     EMapWorld World() const;
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
     const TMUnlimiterMapSettings &TMUnlimiter() const;
+    // Takes from the file the map was made in what TMUnlimiter 0.6 and 0.7 only
+    // store there and a replay's copy of the map has lost: which blocks are
+    // upside down, and heights above 255. False, and nothing changes, when
+    // `original` holds none of it or has other blocks (clips aside).
+    bool TakeBlockMarks(const CGameCtnReplayMapInput &original);
+    // The race's clips; only kept when TMUnlimiter gives them effects.
+    void SetClips(TMUnlimiterClips value);
+    const TMUnlimiterClips &Clips() const;
+    // The block types the map brings along; null when there are none.
+    void SetEmbeddedBlocks(
+            std::shared_ptr<const TMUnlimiterEmbeddedBlocks> value) {
+        embeddedBlocks = std::move(value);
+    }
+    const TMUnlimiterEmbeddedBlocks *EmbeddedBlocks() const {
+        return embeddedBlocks.get();
+    }
+    const std::shared_ptr<const TMUnlimiterEmbeddedBlocks> &
+    SharedEmbeddedBlocks() const {
+        return embeddedBlocks;
+    }
     // TMUnlimiter: terrain types placed as ordinary blocks stand lower by their
     // terrain's height. The mark goes from blocks that are no terrain type, and
     // from all of them in a world without the mod.
@@ -138,6 +169,8 @@ private:
     std::vector<CGameCtnReplayMapInputBlock> blocks;
     EMapWorld world = EMapWorld::Game;
     TMUnlimiterMapSettings tmunlimiter;
+    TMUnlimiterClips clips;
+    std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embeddedBlocks;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(

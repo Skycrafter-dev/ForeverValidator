@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "engine/core/engine_types.h"
 #include "engine/core/gm_types.h"
 #include "engine/physics/collision/hms_collision_manager.h"
@@ -24,6 +26,17 @@ struct CHmsCorpus {
     const GmIso4 &LocalLocation(void) const { return localIso; }
     void RestoreLocalLocation(const GmIso4 &location) noexcept {
         localIso = location;
+    }
+    // How long the forward axis counts for a boost. Not part of the location.
+    void SetForwardLength(float length) { forwardLength_ = length; }
+    float ForwardLength(void) const { return forwardLength_; }
+    // The rotation the boxes of its static surfaces are made with, when it is
+    // not the location's.
+    void SetBoundsRotation(const std::optional<GmMat3> &rotation) {
+        boundsRotation_ = rotation;
+    }
+    const std::optional<GmMat3> &BoundsRotation(void) const {
+        return boundsRotation_;
     }
     void DetachFromWorld(void);
     CHmsZone *OwningZone(void) const;
@@ -87,6 +100,8 @@ private:
     CHmsCollisionManagerSGroup *collisionManagerGroup = nullptr;
     mutable GmIso4 queriedLocation{};
     CHmsZone *zone_ = nullptr;
+    float forwardLength_ = 1.0f;
+    std::optional<GmMat3> boundsRotation_;
 
     friend struct CHmsZone;
 };

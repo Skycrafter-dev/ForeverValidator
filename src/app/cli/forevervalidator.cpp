@@ -116,6 +116,8 @@ void PrintUsage(const char *program) {
                  "usage:\n"
                  "  %s --pak-dir DIR [--backend BACKEND] [--batch-size N] [--requested-samples N] REPLAY [--out PATH]\n"
                  "  %s --pak-dir DIR [--backend BACKEND] [--batch-size N] [--requested-samples N] --out-dir DIR REPLAY_OR_DIRECTORY [REPLAY_OR_DIRECTORY ...]\n"
+                 "  [--blocks-dir DIR]: blocks that players made for TMUnlimiter (default: Blocks in the TrackMania documents)\n"
+                 "  [--tracks-dir DIR]: the player's map files, for maps of old TMUnlimiter versions (default: Tracks in the TrackMania documents)\n"
                  "  BACKEND: reference, optimized-cpu, speculative-ticking, vulkan, cuda, hip, twin, batched; batch size defaults to 10\n"
                  "  twin (experimental, Stadium/StadiumCar): [--twin-policy fv|contact-full|contact|cap3] [--twin-collision noise|exact]\n"
                  "    [--twin-debug-delegate-optimized-cpu]\n"
@@ -332,6 +334,8 @@ int main(int argc, char **argv) {
     std::vector<fs::path> replays;
     bool repeatSameProcess = false;
     std::size_t batchSize = 10u;
+    std::optional<fs::path> blocksDirectory;
+    std::optional<fs::path> tracksDirectory;
     std::optional<std::uint32_t> requestedSamples;
     std::optional<forevervalidator::SimulationBackend> selectedBackend;
     forevervalidator::TwinValidationOptions twinOptions;
@@ -346,6 +350,12 @@ int main(int argc, char **argv) {
         } else if (std::strcmp(argv[index], "--pak-dir") == 0 &&
                    index + 1 < argc) {
             packDirectory.emplace(argv[++index]);
+        } else if (std::strcmp(argv[index], "--blocks-dir") == 0 &&
+                   index + 1 < argc) {
+            blocksDirectory.emplace(argv[++index]);
+        } else if (std::strcmp(argv[index], "--tracks-dir") == 0 &&
+                   index + 1 < argc) {
+            tracksDirectory.emplace(argv[++index]);
         } else if (std::strcmp(argv[index], "--repeat-same-process") == 0) {
             repeatSameProcess = true;
         } else if (std::strcmp(argv[index], "--backend") == 0 &&
@@ -439,7 +449,12 @@ int main(int argc, char **argv) {
 
     const std::string packDirectoryText = packDirectory->string();
     Result<forevervalidator::AssetSource> source =
-            forevervalidator::OpenInstalledPackDirectory(packDirectoryText);
+            forevervalidator::OpenInstalledPackDirectory(
+                    packDirectoryText,
+                    blocksDirectory.has_value() ? blocksDirectory->string()
+                                                : std::string(),
+                    tracksDirectory.has_value() ? tracksDirectory->string()
+                                                : std::string());
     if (!source) {
         ReportValidationError(source.Error());
         if (outputDirectory.has_value()) {

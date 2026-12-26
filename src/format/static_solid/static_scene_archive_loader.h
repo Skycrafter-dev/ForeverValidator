@@ -27,6 +27,7 @@ enum class ReplayStaticArchiveRole {
 };
 class ReplaySceneBlockPlacements;
 class StaticSolidArchiveLoadSession;
+struct StaticSolidLooseTrees;
 class MaterialAssetRepository;
 class StaticSolidDecodedPayloads;
 class ReplaySimulationSession;
@@ -294,6 +295,10 @@ public:
 
     ReplayArchiveResult LoadReplayArchives(
             const ReplayArchiveRequest &request);
+    // Trees that a map brings along, and what they use of this pack. The
+    // archive they are is the first one.
+    int LoadLooseTrees(InstalledPackAssetRepository &installedPackAssets,
+                       const StaticSolidLooseTrees &trees);
     StaticSolidArchiveRollback
     MarkDecodedArchiveTail(
             const CGameCtnReplayArchiveStaticModelCollection *archiveModels =

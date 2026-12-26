@@ -467,6 +467,10 @@ target_include_directories(forevervalidator_native
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(forevervalidator_native PUBLIC forevervalidator_core)
+if(WIN32)
+    # Where the player's documents are.
+    target_link_libraries(forevervalidator_native PUBLIC shell32 ole32)
+endif()
 forevervalidator_configure_target(forevervalidator_native)
 
 if(FOREVERVALIDATOR_BUILD_CLI)
@@ -602,6 +606,34 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-pack-provider-isolation COMMAND forevervalidator-pack-provider-isolation-tests)
     set_tests_properties(forevervalidator-pack-provider-isolation PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-custom-block-tests
+        tests/custom_block_tests.cpp)
+    target_link_libraries(forevervalidator-custom-block-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-custom-block-tests)
+    target_include_directories(forevervalidator-custom-block-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-custom-blocks
+             COMMAND forevervalidator-custom-block-tests)
+
+    add_executable(forevervalidator-tmunlimiter-map-version-tests
+        tests/tmunlimiter_map_version_tests.cpp)
+    target_link_libraries(forevervalidator-tmunlimiter-map-version-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-tmunlimiter-map-version-tests)
+    target_include_directories(forevervalidator-tmunlimiter-map-version-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-tmunlimiter-map-version
+             COMMAND forevervalidator-tmunlimiter-map-version-tests)
+
+    add_executable(forevervalidator-race-clip-plan-tests
+        tests/race_clip_plan_tests.cpp)
+    target_link_libraries(forevervalidator-race-clip-plan-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-race-clip-plan-tests)
+    target_include_directories(forevervalidator-race-clip-plan-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-race-clip-plan
+             COMMAND forevervalidator-race-clip-plan-tests)
+
     add_executable(forevervalidator-recorded-replay-tests
         tests/recorded_replay_tests.cpp)
     target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE
@@ -609,10 +641,27 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    add_test(NAME forevervalidator-recorded-replay
-             COMMAND forevervalidator-recorded-replay-tests
-                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
-    set_tests_properties(forevervalidator-recorded-replay PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(part reference-1 reference-2 reference-3 reference-4
+                 optimized-cpu-1 optimized-cpu-2 optimized-cpu-3 optimized-cpu-4
+                 sandbox-1 sandbox-2 sandbox-3 sandbox-4 maps)
+        add_test(NAME forevervalidator-recorded-replay-${part}
+                 COMMAND forevervalidator-recorded-replay-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${part})
+        set_tests_properties(forevervalidator-recorded-replay-${part} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
+    add_executable(forevervalidator-search-race-clips-tests
+        tests/search_race_clips_tests.cpp)
+    target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
+    foreach(engine cuda hip twin)
+        add_test(NAME forevervalidator-search-race-clips-${engine}
+                 COMMAND forevervalidator-search-race-clips-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
+        set_tests_properties(forevervalidator-search-race-clips-${engine} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
 
     add_executable(forevervalidator-concurrent-load-tests
         tests/concurrent_load_tests.cpp)

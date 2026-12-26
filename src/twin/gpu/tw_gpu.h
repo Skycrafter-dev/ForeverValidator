@@ -21,6 +21,7 @@
 
 namespace tw::model {
 struct CarForceConsts;
+struct TwinRaceClips;
 struct WaterZone;
 }  // namespace tw::model
 namespace tw::race {
@@ -41,7 +42,8 @@ struct HostWorld;
 bool DeviceInfo(std::string *info);
 
 // Device copies of one world's car packs: CarForceConsts, WaterZone (and its cells), TwRaceMap (and
-// its triggers and spawns), with the device pointers patched in.
+// its triggers and spawns) and, for a map whose clips change the car, TwinRaceClips (and its cars and tables), with the
+// device pointers patched in.
 class CarPacks {
 public:
     CarPacks();
@@ -49,7 +51,7 @@ public:
     CarPacks(const CarPacks &) = delete;
     CarPacks &operator=(const CarPacks &) = delete;
     bool Upload(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
-                std::string *error);
+                std::string *error, const model::TwinRaceClips *clips = nullptr);
 
     struct Dev;
     const Dev *dev() const { return dev_.get(); }

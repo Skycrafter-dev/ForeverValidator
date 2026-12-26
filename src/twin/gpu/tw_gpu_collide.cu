@@ -51,7 +51,7 @@ __global__ void BenchStatsKernel(DevWorld w, const DevWorld *gw, const DetectCas
         GpuContacts out;
         if constexpr (kCount) {
             DetectCount k{};
-            DetectT<true>(w, c.pos, model::rot_from_quat(c.quat), c.absorb, out, &k);
+            DetectT<true>(w, w.car, c.pos, model::rot_from_quat(c.quat), c.absorb, out, &k);
             atomicAdd(&acc[3], static_cast<unsigned long long>(k.nodes));
             atomicAdd(&acc[4], static_cast<unsigned long long>(k.childTests));
             atomicAdd(&acc[5], static_cast<unsigned long long>(k.leafHits));

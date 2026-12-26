@@ -17,6 +17,7 @@
 #include "forces.h"
 #include "policy.h"
 #include "response.h"
+#include "race_clip_cars.h"
 #include "stages.h"
 #include "tick.h"
 #include "tw_race.h"
@@ -77,6 +78,7 @@ private:
 // Everything the all-twin tick reads (immutable, shared).
 struct TwinPacks {
     const model::CarForceConsts *car = nullptr;
+    const model::TwinRaceClips *clips = nullptr;   // null: `car` for the whole race
     const model::WaterZone *water = nullptr;       // null: no water on the map
     const CollisionStage *collision = nullptr;
     const race::TwRaceMap *race = nullptr;
@@ -127,19 +129,32 @@ struct TwinStages {
     explicit TwinStages(const TwinPacks &packs, CollisionCache *collisionCache = nullptr)
         : p(packs), cache(collisionCache) {}
 
+    // the car's constants now
+    TW_INLINE const model::CarForceConsts &Car(const model::TwinState &s) const {
+        return p.clips == nullptr ? *p.car : p.clips->cars[s.raceClips.setup];
+    }
     TW_INLINE float GravityY(const model::TwinState &s) const {
-        return p.car->gravity[1] * (s.groundedPrev ? p.car->fsGrounded : p.car->fsAirborne);
+        const model::CarForceConsts &k = Car(s);
+        return k.gravity[1] * ((s.groundedPrev & 1u) != 0u ? k.fsGrounded : k.fsAirborne);
     }
 
     TW_INLINE void TickBegin(model::TwinState &s, TickContext &t) {
         race::TwRaceEventsClear(raceEv);
         std::memset(&respTick, 0, sizeof respTick);
-        race::TwRaceTickBegin(*p.race, s, t.control, t.respawnCount, s.tickMs + kTickMs, p.car->restAbsorb, raceEv);
+        if (p.clips == nullptr) {
+            race::TwRaceTickBegin(*p.race, s, t.control, t.respawnCount, s.tickMs + kTickMs, p.car->restAbsorb, raceEv);
+        } else {   // the triggers at the race start come before the respawns
+            race::TwRaceTickBegin(*p.race, s, t.control, 0u, s.tickMs + kTickMs, Car(s).restAbsorb, raceEv);
+            if ((t.control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));
+            race::TwRaceRespawns(*p.race, s, t.respawnCount, Car(s).restAbsorb, raceEv,
+                                 model::RaceClipsAtRespawn<race::TwRaceMap>{*p.clips, *p.race, s});
+        }
         const race::TwTickInputs in = race::TwCtlPhysicsInputs(t.control);
         t.in.gas = in.gas;
         t.in.brake = in.brake;
         t.in.steer = in.steer;
         t.in.tickMs = s.tickMs;
+        if (p.clips != nullptr) model::SetOldFeedback(*p.clips, s, t.in);
         t.respawned = raceEv.respawned;
     }
     TW_INLINE SubstepPlan Plan(const model::TwinState &s, TickContext &t) {
@@ -160,9 +175,9 @@ struct TwinStages {
             ForEachSubstepDt(plan.nFv, h, [&](std::uint32_t, float hi) {
                 model::CarForceOut o;
                 const model::M3 R = race::TwBodyRot(*p.race, s);
-                model::CarForcesR(*p.car, p.water, s, t.in, hi, o, R);
+                model::CarForcesR(Car(s), p.water, s, t.in, hi, o, R);
                 const std::uint32_t placed = race::TwPlacedRotNext(s);
-                model::CarIntegrateR(*p.car, s, o, hi, R);
+                model::CarIntegrateR(Car(s), s, o, hi, R);
                 s.placedRot = placed;
                 if (first) out = o;
                 first = false;
@@ -170,7 +185,7 @@ struct TwinStages {
             subcycled = true;
             return;
         }
-        model::CarForcesR(*p.car, p.water, s, t.in, h, out, race::TwBodyRot(*p.race, s));
+        model::CarForcesR(Car(s), p.water, s, t.in, h, out, race::TwBodyRot(*p.race, s));
     }
     TW_INLINE void Integrate(model::TwinState &s, const model::CarForceOut &f, float h) {
         if (subcycled) {   // L8 already integrated the tick
@@ -182,13 +197,13 @@ struct TwinStages {
         model::M3 R;
         std::memcpy(&R, f.poseRot, sizeof R);
         const std::uint32_t placed = race::TwPlacedRotNext(s);
-        model::CarIntegrateR(*p.car, s, f, h, R);
+        model::CarIntegrateR(Car(s), s, f, h, R);
         s.placedRot = placed;
         if (p.policy.ballistic && plan.nFv > 1u && h == tickDt) {
             // one substep for the whole tick: FV's n-substep forward-Euler term for this force,
             // F/m dt^2 (n-1)/(2n) (substep-policy.md "ballistic correction")
             const float c = (h * h) * (static_cast<float>(plan.nFv - 1u) / (2.0f * static_cast<float>(plan.nFv)));
-            for (int i = 0; i < 3; ++i) s.pos[i] = s.pos[i] + (f.force[i] * p.car->invMass) * c;
+            for (int i = 0; i < 3; ++i) s.pos[i] = s.pos[i] + (f.force[i] * Car(s).invMass) * c;
         }
         Rpost = race::TwBodyRot(*p.race, s);
     }
@@ -225,7 +240,7 @@ struct TwinStages {
                            model::RespOut &out) {
         model::M3 Rw;
         std::memcpy(&Rw, pose.rot, sizeof Rw);
-        model::RespondR(*p.car, s, Rpost, Rw, c.c, c.n, respTick, out);
+        model::RespondR(Car(s), s, Rpost, Rw, c.c, c.n, respTick, out);
     }
     TW_INLINE void RaceHits(model::TwinState &s, const SubstepContacts &c, const model::RespOut &r, TickContext &t) {
         race::TwTriggerHit hits[model::kRespMaxContacts];
@@ -240,6 +255,10 @@ struct TwinStages {
     }
     TW_INLINE void SubstepEnd(model::TwinState &, float) {}
     TW_INLINE void TickEnd(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
+        EndRaceTick(s, t, finish);
+        if (p.clips != nullptr) model::RunRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));   // after everything else that looks at the car
+    }
+    TW_INLINE void EndRaceTick(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
         t.checkpoints = raceEv.cpAccepted;
         t.cpLastSlot = raceEv.cpLastSlot;
         t.wheelContacts = respTick.wheelContacts;

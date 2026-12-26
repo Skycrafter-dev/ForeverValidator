@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <string>
 
+#include "car_force_consts.h"
 #include "tw_state.h"
 #include "tw_state_golden.h"
 
@@ -28,6 +29,9 @@ class TwinWorld;
 }
 
 namespace tw::fv {
+
+// The pairs of body force scale and linear damping of a car (TwinState::groundedPrev stands for them).
+void SetSolidFeedback(const tw::model::CarForceConsts &car, tw::model::TwGoldenContext *context);
 
 bool ImportFvClone(const ReplaySimulationInstanceClone &clone, const tw::model::TwGoldenContext &context,
                    std::uint32_t seed, tw::model::TwinState *out, std::string *diag);

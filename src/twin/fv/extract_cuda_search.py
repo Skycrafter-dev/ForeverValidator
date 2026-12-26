@@ -61,6 +61,7 @@ ENTITIES = (
     "ConditionLength",
     "ConditionLocalSpeed",
     "ConditionAngles",
+    "ForCarScale",
     "ConditionSource",
     "ReadPreviousValues",
     "CarTriggerDistanceAtState",
