@@ -10,7 +10,8 @@ enum class EMapWorld : std::uint8_t {
     Game,
     TMUnlimiter,
     // Its version 1.3.0.2 rounds the angle of a turned block once, all others
-    // twice: some turned blocks stand differently in the last digits.
+    // twice: some turned blocks stand differently in the last digits. And a
+    // clip that turns the gravity in the air around leaves the ground's alone.
     TMUnlimiter1302,
 };
 

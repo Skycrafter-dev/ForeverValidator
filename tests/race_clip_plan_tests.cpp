@@ -44,8 +44,10 @@ void Add(TMUnlimiterClips &clips, GmNat3 cell,
 }
 
 RaceClipPlan Plan(const TMUnlimiterClips &clips,
-                  ETMUnlimiterVersion version = ETMUnlimiterVersion::V12) {
-    return BuildRaceClipPlan(clips, version, {32.0f, 8.0f, 32.0f}, Car());
+                  ETMUnlimiterVersion version = ETMUnlimiterVersion::V12,
+                  EMapWorld world = EMapWorld::TMUnlimiter) {
+    return BuildRaceClipPlan(clips, version, world, {32.0f, 8.0f, 32.0f},
+                             Car());
 }
 
 GmVec3 speedOfCar;
@@ -105,6 +107,32 @@ void Starts() {
           "a reset gives the original car back");
     Check(Advance(plan, InCell1, 0.0f, 40u, car),
           "a clip starts again after another one");
+}
+
+void ClipsThatStartClips() {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u},
+        {{Effect::SetGravity, 3.0f, {}}, {Effect::StartClip, 1.0f, {}},
+         {Effect::StartClip, 9.0f, {}}});
+    Add(clips, {2u, 1u, 1u}, {{Effect::SetAirGravity, 4.0f, {}}});
+    Check(RaceClipsAreSimulated(clips, ETMUnlimiterVersion::V13),
+          "a clip that starts another one is followed");
+    const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13);
+    RaceClipProgress car;
+    Check(Advance(plan, InCell1, 0.0f, 0u, car) && car.lastClip == 0,
+          "the clip that starts another one stays the last clip");
+    const auto &body = plan.setups[car.setup].tuning.bodyAirResponse;
+    Check(body.airborneSolidFeedback1 == 4.0f,
+          "the other clip acts in its place");
+
+    TMUnlimiterClips conditional = clips;
+    conditional.triggers[1].condition = Condition::SpeedAbove;
+    Check(!RaceClipsAreSimulated(conditional, ETMUnlimiterVersion::V13),
+          "not when the other clip has a condition of its own");
+    TMUnlimiterClips endless;
+    Add(endless, {1u, 1u, 1u}, {{Effect::StartClip, 0.0f, {}}});
+    Check(!RaceClipsAreSimulated(endless, ETMUnlimiterVersion::V13),
+          "nor when it starts itself");
 }
 
 void Conditions() {
@@ -175,6 +203,65 @@ void Versions() {
     Check(plan.setups[car.setup].tuning.turbo.impulseScaleB == 20.0f &&
                   plan.setups[car.setup].tuning.turbo.durationA == 0x42200000u,
           "1.3 writes it over the yellow boost's duration");
+}
+
+// What the first clip turns the car into in version 1.3.
+RaceCarSetup After(Effect effect, float value,
+                   EMapWorld world = EMapWorld::TMUnlimiter) {
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{effect, value, {}}});
+    const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13, world);
+    Check(plan.Active() && RaceClipsAreSimulated(clips,
+                                                 ETMUnlimiterVersion::V13),
+          "an effect of 1.3 is followed");
+    if (!plan.Active()) return {};
+    return plan.setups[plan.nextSetup[0]];
+}
+
+void Version1302() {
+    const auto ground = [](const RaceCarSetup &car) {
+        return car.tuning.bodyAirResponse.groundedSolidFeedback1;
+    };
+    const auto air = [](const RaceCarSetup &car) {
+        return car.tuning.bodyAirResponse.airborneSolidFeedback1;
+    };
+    const RaceCarSetup flipped = After(Effect::SetAirGravity, -7.0f);
+    Check(air(flipped) == -7.0f && ground(flipped) == -1.0f,
+          "a negative gravity in the air turns the ground's around");
+    const RaceCarSetup kept = After(Effect::SetAirGravity, -7.0f,
+                                    EMapWorld::TMUnlimiter1302);
+    Check(air(kept) == -7.0f && ground(kept) == 1.0f,
+          "but not in 1.3.0.2");
+    TMUnlimiterClips clips;
+    Add(clips, {1u, 1u, 1u}, {{Effect::SetAirGravity, 7.0f, {}}});
+    Check(!TMUnlimiter1302RunsClipsDifferently(clips),
+          "both 1.3 do the same with a positive gravity");
+    clips.clips[0].effects[0].value = -7.0f;
+    Check(TMUnlimiter1302RunsClipsDifferently(clips),
+          "a negative one tells them apart");
+}
+
+void Multiplied() {
+    Check(After(Effect::ScaleGravity, 3.0f)
+                          .tuning.bodyAirResponse.airborneSolidFeedback1 ==
+                  3.0f,
+          "a multiplied gravity");
+    Check(After(Effect::ScaleGravity, 0.0f)
+                          .tuning.bodyAirResponse.airborneSolidFeedback1 ==
+                  1.0f,
+          "no gravity is ignored");
+    const float cap = Car().initialParameters.linearSpeedCap;
+    const RaceCarSetup fast = After(Effect::ScaleMaximumSpeedForward, 2.0f);
+    Check(fast.linearSpeedCap == 2.0f * cap &&
+                  fast.tuning.engineSpeedNorm == 2.0f * cap,
+          "a higher maximum speed moves the car's limit");
+    const RaceCarSetup slow = After(Effect::ScaleMaximumSpeedForward, 0.5f);
+    Check(slow.linearSpeedCap == cap &&
+                  slow.tuning.engineSpeedNorm == 0.5f * cap,
+          "a lower one does not");
+    Check(After(Effect::ScaleRedBoostDuration, 2.0f).tuning.turbo.durationB ==
+                  500000u,
+          "milliseconds taken for seconds");
 }
 
 void Followed() {
@@ -311,9 +398,12 @@ void ParameterSets() {
 int main() {
     Cells();
     Starts();
+    ClipsThatStartClips();
     Conditions();
     Frames();
     Versions();
+    Version1302();
+    Multiplied();
     Followed();
     Triggers();
     ParameterSets();

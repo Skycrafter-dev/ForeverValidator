@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "engine/game/map_world.h"
 #include "engine/game/replay_vehicle_simulation_definition.h"
 #include "engine/game/race_car_setup.h"
 #include "engine/game/race_clip_steps.h"
@@ -63,9 +64,13 @@ struct RaceClipPlan {
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
 
+// Whether version 1.3.0.2 (EMapWorld::TMUnlimiter1302) does something else to
+// the car in these clips of a map of version 1.3.
+bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
+
 // An inactive plan when nothing changes the car. The cells are the map's.
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
-                               ETMUnlimiterVersion version,
+                               ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
                                const VehicleSimulationDefinition &vehicle);
 

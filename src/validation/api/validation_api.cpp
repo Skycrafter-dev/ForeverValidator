@@ -410,7 +410,8 @@ RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
         ClipVersion(map) != ETMUnlimiterVersion::V20) {
         return {};
     }
-    return BuildRaceClipPlan(map.Clips(), ClipVersion(map), cellSize, vehicle);
+    return BuildRaceClipPlan(map.Clips(), ClipVersion(map), map.World(),
+                             cellSize, vehicle);
 }
 
 // Whether an engine lets a map's clips change the car.
@@ -1547,6 +1548,9 @@ std::optional<EMapWorld> OtherWorld(const ReplayFile &replay,
     // The mod saves its version with the map, but not which 1.3 it is.
     if (replay.MapInput().TMUnlimiter().version != ETMUnlimiterVersion::V13) {
         return std::nullopt;
+    }
+    if (TMUnlimiter1302RunsClipsDifferently(replay.MapInput().Clips())) {
+        return EMapWorld::TMUnlimiter1302;
     }
     for (const CGameCtnReplayMapInputBlock &block :
          replay.MapInput().Blocks()) {

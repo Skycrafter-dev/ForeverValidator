@@ -105,8 +105,8 @@ bool CheckRaceClips() {
                 {{{cell, 1u, 1u}}, EMediaClipCondition::None, 0.0f});
     }
     source.raceClips = BuildRaceClipPlan(
-            clips, ETMUnlimiterVersion::V12, {32.0f, 8.0f, 32.0f},
-            source.vehicle);
+            clips, ETMUnlimiterVersion::V12, EMapWorld::TMUnlimiter,
+            {32.0f, 8.0f, 32.0f}, source.vehicle);
     CudaHostStaticConfiguration configuration;
     std::vector<std::byte> packed;
     CudaPackedStaticConfigurationHeader first;

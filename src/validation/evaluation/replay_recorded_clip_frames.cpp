@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "engine/game/game_random_sequence.h"
 #include "format/replay/replay_file.h"
@@ -60,36 +61,58 @@ public:
         ClipRun best = Follow(0u, 0u, {});
         std::vector<std::uint8_t> delays;
         while (best.exactSamples < samples_.size()) {
-            std::optional<std::vector<std::uint8_t>> better;
-            ClipRun betterRun;
             const std::size_t reached = best.crossings.size();
+            Improvement better;
             for (std::size_t back = 1u;
                  back <= std::min(reached, CrossingsBack); ++back) {
-                const std::size_t crossing = reached - back;
-                std::vector<std::uint8_t> tried = delays;
-                tried.resize(crossing + 1u, 0u);
-                const std::uint8_t current = tried[crossing];
-                for (std::uint8_t ticks = 0u; ticks <= MostTicksToFrame;
-                     ++ticks) {
-                    if (ticks == current) continue;
-                    tried[crossing] = ticks;
-                    ClipRun run = Continue(best, crossing, tried);
-                    if (run.exactSamples >
-                        std::max(best.exactSamples, betterRun.exactSamples)) {
-                        betterRun = std::move(run);
-                        better = tried;
-                    }
-                }
+                TryDelays(best, delays, reached - back, 1u, better);
             }
-            if (!better.has_value()) break;
-            delays = std::move(*better);
-            best = std::move(betterRun);
+            // Two clips can start between the same two recorded positions.
+            if (!better.found && reached >= 2u) {
+                TryDelays(best, delays, reached - 2u, 2u, better);
+            }
+            if (!better.found) break;
+            delays = std::move(better.delays);
+            best = std::move(better.run);
         }
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
         return delays;
     }
 
 private:
+    struct Improvement {
+        bool found = false;
+        std::vector<std::uint8_t> delays;
+        ClipRun run;
+    };
+
+    // Every delay of the crossings from first on, count of them.
+    void TryDelays(const ClipRun &best, const std::vector<std::uint8_t> &delays,
+                   std::size_t first, std::size_t count,
+                   Improvement &better) {
+        std::vector<std::uint8_t> tried = delays;
+        tried.resize(first + count, 0u);
+        const std::vector<std::uint8_t> current = tried;
+        std::fill(tried.begin() + static_cast<std::ptrdiff_t>(first),
+                  tried.end(), std::uint8_t{0u});
+        for (;;) {
+            if (tried != current) {
+                ClipRun run = Continue(best, first, tried);
+                if (run.exactSamples >
+                    std::max(best.exactSamples, better.run.exactSamples)) {
+                    better = {true, tried, std::move(run)};
+                }
+            }
+            std::size_t crossing = first;
+            while (crossing < tried.size() &&
+                   tried[crossing] == MostTicksToFrame) {
+                tried[crossing++] = 0u;
+            }
+            if (crossing == tried.size()) break;
+            ++tried[crossing];
+        }
+    }
+
     bool Start() {
         return session_.StartIncremental(definition_, plan_.ticks.front(),
                                          seed_) ==

@@ -31,13 +31,16 @@ void OffsetCurve(const Curve &original, float amount, Curve &curve) {
     for (ReplayTuningCurveKey &key : curve->keys) key.value += amount;
 }
 
-std::int32_t BoostMilliseconds(float seconds) {
+std::uint32_t BoostMilliseconds(float seconds, EMapWorld world) {
     const double value = static_cast<double>(std::max(seconds, 0.0f) *
                                              MilliPerUnit);
+    if (world == EMapWorld::TMUnlimiter1302 && value >= 4294967296.0) {
+        return std::numeric_limits<std::uint32_t>::max();
+    }
     // As the low half of a 64-bit conversion.
-    if (!(value < 9.2e18)) return 0;
-    return static_cast<std::int32_t>(static_cast<std::uint32_t>(
-            static_cast<std::uint64_t>(static_cast<std::int64_t>(value))));
+    if (!(value < 9.2e18)) return 0u;
+    return static_cast<std::uint32_t>(
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
 }
 
 float FloatFromBits(std::uint32_t bits) {
@@ -57,7 +60,7 @@ std::uint32_t BitsFromFloat(float value) {
 
 // Applies one effect as the mod's version does. False: not followed yet.
 bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
-           const RaceCarSetup &original, RaceCarSetup &car,
+           EMapWorld world, const RaceCarSetup &original, RaceCarSetup &car,
            GmVec3 &addedSpeed) {
     using Effect = ETMUnlimiterEffect;
     const float value = change.value;
@@ -80,13 +83,23 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
         }
     };
     const auto setYellowDuration = [&](float seconds) {
-        const auto duration =
-                static_cast<std::uint32_t>(BoostMilliseconds(seconds));
+        const std::uint32_t duration = BoostMilliseconds(seconds, world);
         if (swapped) {
             turbo.impulseScaleB = FloatFromBits(duration);
         } else {
             turbo.durationA = duration;
         }
+    };
+    const auto setMaximumSpeedForward = [&](float thousandths) {
+        const float speed = thousandths / MilliPerUnit * original.linearSpeedCap;
+        car.linearSpeedCap =
+                thousandths > MilliPerUnit ? speed : original.linearSpeedCap;
+        tuning.engineSpeedNorm = speed;
+    };
+    const auto setMaximumSpeedBackward = [&](float thousandths) {
+        drive.transmission.reverseSpeedNorm =
+                thousandths / MilliPerUnit *
+                from.gearedDrive.transmission.reverseSpeedNorm;
     };
     const auto resetGravityAxes = [&] {
         car.gravity = original.gravity;
@@ -95,8 +108,12 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
     switch (change.effect) {
     case Effect::SetAirGravity:
         if (value == 0.0f) return true;
+        // Version 1.3.0.2 works the sign out and then loses it.
         body.groundedSolidFeedback1 =
-                std::copysign(fromBody.groundedSolidFeedback1, value);
+                world == EMapWorld::TMUnlimiter1302
+                        ? fromBody.groundedSolidFeedback1
+                        : std::copysign(fromBody.groundedSolidFeedback1,
+                                        value);
         body.airborneSolidFeedback1 = value;
         return true;
     case Effect::SetGravity:
@@ -108,17 +125,11 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
         body.groundedSolidFeedback1 = -body.groundedSolidFeedback1;
         body.airborneSolidFeedback1 = -body.airborneSolidFeedback1;
         return true;
-    case Effect::SetMaximumSpeedForward: {
-        const float speed = value / MilliPerUnit * original.linearSpeedCap;
-        car.linearSpeedCap =
-                value > MilliPerUnit ? speed : original.linearSpeedCap;
-        tuning.engineSpeedNorm = speed;
+    case Effect::SetMaximumSpeedForward:
+        setMaximumSpeedForward(value);
         return true;
-    }
     case Effect::SetMaximumSpeedBackward:
-        drive.transmission.reverseSpeedNorm =
-                value / MilliPerUnit *
-                from.gearedDrive.transmission.reverseSpeedNorm;
+        setMaximumSpeedBackward(value);
         return true;
     case Effect::SetYellowBoost:
         turbo.impulseScaleA = value;
@@ -138,7 +149,7 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
         setYellowDuration(value);
         return true;
     case Effect::SetRedBoostDuration:
-        turbo.durationB = static_cast<std::uint32_t>(BoostMilliseconds(value));
+        turbo.durationB = BoostMilliseconds(value, world);
         return true;
     case Effect::SetDriftDeceleration:
         drive.forwardAccelCapWhenSlipping = value;
@@ -306,12 +317,47 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
         car.gravityMode = ERaceGravity::Fixed;
         return true;
 
+    // The multiplying forms, which only version 1.3 has.
     case Effect::ScaleGravity:
+        if (value == 0.0f) return true;
         body.groundedSolidFeedback1 = fromBody.groundedSolidFeedback1 * value;
         body.airborneSolidFeedback1 = fromBody.airborneSolidFeedback1 * value;
         return true;
     case Effect::ScaleYellowBoost:
         turbo.impulseScaleA = fromTurbo.impulseScaleA * value;
+        return true;
+    case Effect::ScaleRedBoost:
+        setRedBoost(FloatFromBits(fromTurbo.durationA) * value);
+        return true;
+    // These two take the milliseconds of the car for seconds.
+    case Effect::ScaleYellowBoostDuration:
+        setYellowDuration(
+                static_cast<float>(BitsFromFloat(fromTurbo.impulseScaleB)) *
+                std::max(value, 0.0f));
+        return true;
+    case Effect::ScaleRedBoostDuration:
+        turbo.durationB = BoostMilliseconds(
+                static_cast<float>(fromTurbo.durationB) * std::max(value, 0.0f),
+                world);
+        return true;
+    case Effect::ScaleMaximumSpeedForward:
+        setMaximumSpeedForward(value * MilliPerUnit);
+        return true;
+    case Effect::ScaleMaximumSpeedBackward:
+        setMaximumSpeedBackward(value * MilliPerUnit);
+        return true;
+    case Effect::ScaleBodyFriction: {
+        auto &contact = tuning.contactResponse;
+        contact.bodyContactTangentLimitOther =
+                from.contactResponse.bodyContactTangentLimitOther * value;
+        contact.bodyContactTangentLimitMetal =
+                from.contactResponse.bodyContactTangentLimitMetal * value;
+        return true;
+    }
+    case Effect::ScaleIdling:
+        tuning.lowSpeedFrictionMagnitude =
+                from.lowSpeedFrictionMagnitude * value;
+        tuning.lowSpeedLinearDamping = from.lowSpeedLinearDamping * value;
         return true;
     case Effect::ScaleDriftDeceleration:
         drive.forwardAccelCapWhenSlipping =
@@ -350,13 +396,6 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
     case Effect::MagnetsFollowSpeed:
     case Effect::BlocksWithoutCollision:
     case Effect::BlocksWithCollision:
-    case Effect::ScaleMaximumSpeedForward:
-    case Effect::ScaleMaximumSpeedBackward:
-    case Effect::ScaleRedBoost:
-    case Effect::ScaleYellowBoostDuration:
-    case Effect::ScaleRedBoostDuration:
-    case Effect::ScaleBodyFriction:
-    case Effect::ScaleIdling:
         return false;
     }
     return false;
@@ -726,7 +765,10 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
         for (const TMUnlimiterClipEffect &effect : effects) {
             RaceCarSetup car = original;
             GmVec3 speed{0.0f, 0.0f, 0.0f};
-            if (!Apply(effect, version, original, car, speed)) return false;
+            if (!Apply(effect, version, EMapWorld::TMUnlimiter, original, car,
+                       speed)) {
+                return false;
+            }
         }
     }
     // And few enough different cars for a plan, whatever the car's own numbers.
@@ -734,12 +776,27 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
     VehicleSimulationDefinition vehicle;
     vehicle.tuning = any.tuning;
     vehicle.initialParameters.linearSpeedCap = any.linearSpeedCap;
-    return BuildRaceClipPlan(clips, version, {1.0f, 1.0f, 1.0f}, vehicle)
+    return BuildRaceClipPlan(clips, version, EMapWorld::TMUnlimiter,
+                             {1.0f, 1.0f, 1.0f}, vehicle)
             .Active();
 }
 
+bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
+    for (const TMUnlimiterClip &clip : clips.clips) {
+        for (const TMUnlimiterClipEffect &effect : clip.effects) {
+            if ((effect.effect == ETMUnlimiterEffect::SetAirGravity &&
+                 effect.value < 0.0f) ||
+                effect.effect ==
+                        ETMUnlimiterEffect::ScaleYellowBoostDuration) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
-                               ETMUnlimiterVersion version,
+                               ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
                                const VehicleSimulationDefinition &vehicle) {
     RaceClipPlan plan;
@@ -767,12 +824,13 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
         if (clip.clip >= actions.size() || actions[clip.clip]) continue;
         std::vector<TMUnlimiterClipEffect> changes;
         static_cast<void>(AddEffects(clips, clip, 0, changes));
-        actions[clip.clip] = [&original, version, changes = std::move(changes)](
+        actions[clip.clip] = [&original, version, world,
+                              changes = std::move(changes)](
                                      RaceCarSetup &car,
                                      RaceCarSideEffects &effects) {
             for (const TMUnlimiterClipEffect &effect : changes) {
                 static_cast<void>(
-                        Apply(effect, version, original, car,
+                        Apply(effect, version, world, original, car,
                               effects.addedSpeed));
             }
         };
