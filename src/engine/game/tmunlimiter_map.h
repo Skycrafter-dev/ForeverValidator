@@ -33,7 +33,8 @@ enum ETMUnlimiterContent : std::uint32_t {
 };
 
 // The contents that the world build and the race follow.
-inline constexpr std::uint32_t SimulatedTMUnlimiterContents = 0u;
+inline constexpr std::uint32_t SimulatedTMUnlimiterContents =
+        TMUnlimiterChangedBlocks | TMUnlimiterChangedDecoration;
 
 // Where a car starts from a start or checkpoint block.
 enum class ETMUnlimiterSpawn : std::uint8_t {

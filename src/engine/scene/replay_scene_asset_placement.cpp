@@ -64,10 +64,18 @@ CheckpointIdentityForBlock(const CGameCtnBlock &block) {
     const u32 blockId = block.BlockInstanceId()
             ? block.BlockInstanceId()->Value() + 1u
             : 0u;
+    BlockRaceRole role = blockInfo->RaceRole();
+    bool respawnUsesCurrentTransform =
+            blockInfo->RespawnUsesCurrentTransform();
+    if (const auto &change = block.Change()) {
+        if (change->noCheckpoint) role = BlockRaceRole::None;
+        if (change->respawn != ETMUnlimiterRespawn::Game) {
+            respawnUsesCurrentTransform =
+                    change->respawn == ETMUnlimiterRespawn::Never;
+        }
+    }
     return CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity::
-            FromRaceBlock(blockInfo->RaceRole(),
-                          blockId,
-                          blockInfo->RespawnUsesCurrentTransform());
+            FromRaceBlock(role, blockId, respawnUsesCurrentTransform);
 }
 
 std::optional<GmIso4> ClipSideTransform(u32 side, float squareSize) {

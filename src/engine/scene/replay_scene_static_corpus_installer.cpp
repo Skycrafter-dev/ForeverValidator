@@ -61,8 +61,8 @@ TMUnlimiterBlockShape BlockShape(const CGameCtnBlock &block) {
                 static_cast<float>(size.y) * block.CollectionSquareHeight();
     }
     const std::string collection = IdName(block.Identifier().collection);
-    shape.invertsChildren = collection != "Alpine" && collection != "Speed" &&
-                            collection != "Rally";
+    shape.invertsChildren = collection == "Alpine" || collection == "Speed" ||
+                            collection == "Rally";
     const std::string name = IdName(block.Identifier().id);
     shape.turboCurve = name == "StadiumCircuitTurboRight" ||
                        name == "StadiumCircuitTurboLeft";

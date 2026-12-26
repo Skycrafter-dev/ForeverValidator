@@ -2,6 +2,7 @@
 #include <new>
 
 #include "engine/resources/block_info_catalog.h"
+#include "engine/scene/tmunlimiter_decoration.h"
 #include "simulation/replay/replay_scene_definition_factory.h"
 #include "simulation/replay/replay_challenge_factory.h"
 #include "format/assets/replay_asset_repository.h"
@@ -134,6 +135,12 @@ CGameCtnReplayChallengeMapPreload::PreloadStaticSolidSources(
                 *placements,
                 &sceneModels)) {
         return ReplayChallengePreloadResult::StaticSceneFailed;
+    }
+    if (mapInput.BuiltByTMUnlimiter() &&
+        !ApplyTMUnlimiterDecoration(mapInput.TMUnlimiter(),
+                                    mapInput.DecorationCollection().Name(),
+                                    &sceneModels)) {
+        return ReplayChallengePreloadResult::AllocationFailed;
     }
     const auto &collection = sceneDefinition.Collection();
     const auto &decoration = sceneDefinition.DecorationSize();

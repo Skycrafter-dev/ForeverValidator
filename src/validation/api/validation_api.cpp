@@ -89,7 +89,7 @@ struct PreparedAssets {
     ReplayAssetRepository &MapAssets(
             const CGameCtnReplayMapInput &mapInput) const {
         return allEnvironmentAssets != nullptr &&
-                               mapInput.HasBlocksOfAllEnvironments()
+                               mapInput.BuiltByTMUnlimiter()
                 ? *allEnvironmentAssets
                 : *mapAssets;
     }

@@ -105,8 +105,9 @@ public:
     // terrain's height. The mark goes from blocks that are no terrain type, and
     // from all of them in a world without the mod.
     void PlaceClassicTerrain(const BlockInfoCatalog &catalog);
-    // TMUnlimiter: a map can hold blocks of any environment.
-    bool HasBlocksOfAllEnvironments() const;
+    // Whether TMUnlimiter builds the map, in an old version or in 2.0. Only then
+    // it can hold blocks of other environments and other such content.
+    bool BuiltByTMUnlimiter() const;
     // TMUnlimiter: a block type with units for the ground and none for the air
     // is on the ground whatever the terrain under it.
     bool AlwaysOnGround(const CGameCtnBlockInfo &blockInfo) const;

@@ -136,7 +136,7 @@ private:
     };
     std::vector<BlockSuppressionCandidate> blockSuppressionCandidates_;
     EMapWorld world_ = EMapWorld::Game;
-    ETMUnlimiterVersion tmUnlimiterVersion_ = ETMUnlimiterVersion::None;
+    TMUnlimiterMapSettings tmUnlimiter_;
     bool worldsDiffer_ = false;
 
     bool IsActiveBlock(const CGameCtnBlock *block) const;
@@ -151,11 +151,11 @@ public:
     void SetWorld(EMapWorld world);
     EMapWorld World(void) const;
     // The version of TMUnlimiter whose rules place the changed blocks.
-    void SetTMUnlimiterVersion(ETMUnlimiterVersion version) {
-        tmUnlimiterVersion_ = version;
+    void SetTMUnlimiter(const TMUnlimiterMapSettings &settings) {
+        tmUnlimiter_ = settings;
     }
-    ETMUnlimiterVersion TMUnlimiterVersion() const {
-        return tmUnlimiterVersion_;
+    const TMUnlimiterMapSettings &TMUnlimiter() const {
+        return tmUnlimiter_;
     }
     // Whether the blocks placed so far make another world with TMUnlimiter
     // than with the game alone.
