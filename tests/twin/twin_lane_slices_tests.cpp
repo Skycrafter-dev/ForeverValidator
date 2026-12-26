@@ -168,6 +168,8 @@ struct alignas(16) TwinState {
 struct CarForceConsts { bool restAbsorb; };
 struct RespTick { unsigned contacts; };
 struct CarTickIn { float gas, brake, steer; unsigned tickMs; };
+struct ToyClips { unsigned seed; };   // (a map's clips: something at each tick's end)
+inline void EndClipTick(const ToyClips &c, TwinState &s, unsigned rotation) { s.hash = Mix(Mix(s.hash, c.seed), rotation); }
 }  // namespace tw::model
 namespace tw::step {
 constexpr float kTickDt = 0.01f;
@@ -185,6 +187,7 @@ inline void TwRaceTickBegin(const TwRaceMap &m, model::TwinState &s, unsigned co
     s.hash = Mix(Mix(s.hash, control), m.seed);
     s.tickMs = time;
 }
+inline unsigned TwBodyRot(const TwRaceMap &m, const model::TwinState &s) { return m.seed ^ s.tickMs; }
 inline void TwStoreFinish(model::TwinState &s, std::uint64_t ns) { s.finishLow = static_cast<unsigned>(ns); }
 }  // namespace tw::race
 namespace tw::gpu {
@@ -210,8 +213,17 @@ struct DevBuffer {
 };
 }  // namespace tw::gpu
 namespace tw::gpu::dev {
-struct DevPacks { const race::TwRaceMap *race; };
-template <bool kInline>
+struct DevPacks { const race::TwRaceMap *race; const model::ToyClips *clips; };
+inline const model::CarForceConsts &CarOf(const DevPacks &, const model::TwinState &) {
+    static const model::CarForceConsts car{false};
+    return car;
+}
+inline void BeginClipTick(const DevPacks &P, model::TwinState &s, unsigned control, model::CarTickIn &, race::TwRaceEvents &ev, unsigned *) {
+    race::TwRaceTickBegin(*P.race, s, control, false, s.tickMs + 10u, false, ev);
+    if (s.raceCompleted == 0u && s.hash % 101u == 0u) s.raceCompleted = ev.raceCompleted = 1u;   // (a finish that comes to the car)
+}
+inline void FinishAtTickStart(model::TwinState &s) { race::TwStoreFinish(s, s.tickMs * 1000000ull - 1u); }
+template <bool kInline, bool kClips = false>
 void RunSubstepK(const DevPacks &, const model::CarForceConsts &, model::TwinState &s, const model::CarTickIn &in, float h, model::RespTick &,
                  race::TwRaceEvents &ev, GpuContacts &, unsigned *, unsigned long long *) {
     emu::now += 20u;
@@ -221,7 +233,8 @@ void RunSubstepK(const DevPacks &, const model::CarForceConsts &, model::TwinSta
     s.hash = Mix(s.hash, bits ^ static_cast<unsigned>(in.steer));
     if (s.raceCompleted == 0u && s.hash % 97u == 0u) s.raceCompleted = ev.raceCompleted = 1u;
 }
-inline void RunSubstep(const DevPacks &, model::TwinState &, const model::CarTickIn &, float, model::RespTick &, race::TwRaceEvents &,
+template <bool kInline, bool kClips>
+void RunSubstep(const DevPacks &, model::TwinState &, const model::CarTickIn &, float, model::RespTick &, race::TwRaceEvents &,
                        GpuContacts &, unsigned *, unsigned long long *) { std::abort(); }
 }  // namespace tw::gpu::dev
 
@@ -246,8 +259,10 @@ struct ToyResult {
     unsigned hash, ticks, substeps, extra, done;
     bool operator==(const ToyResult &o) const { return std::memcmp(this, &o, sizeof o) == 0; }
 };
+template <bool Clips>
 struct ToyJobs {
     static constexpr bool kSlices = true;
+    static constexpr bool kClips = Clips;
     static constexpr int kSaveQuads = 1;
     std::uint32_t count;
     const ToyJob *jobs;
@@ -276,7 +291,8 @@ struct ToyJobs {
     const model::CarForceConsts &Car(const gpu::dev::DevPacks &) const { return car; }
 };
 
-struct Setup { unsigned jobs, ticks, resident, quantum, maxRounds; };
+constexpr int kToySaveQuads = ToyJobs<false>::kSaveQuads;
+struct Setup { unsigned jobs, ticks, resident, quantum, maxRounds; bool clips = false; };
 
 bool Run(const Setup &c, unsigned long long sliceTime, unsigned planned, std::vector<ToyResult> *out, unsigned *launches) {
     std::vector<ToyJob> jobs(c.jobs);
@@ -289,13 +305,14 @@ bool Run(const Setup &c, unsigned long long sliceTime, unsigned planned, std::ve
     }
     const model::TwinState start{12345u, 0u, 0u, 0u, {}};
     const race::TwRaceMap map{99u};
-    const gpu::dev::DevPacks packs{&map};
+    const model::ToyClips clips{77u};
+    const gpu::dev::DevPacks packs{&map, &clips};
     std::string error;
     gpu::LaneSpace space;
     const auto kernel = [] {};
     if (!space.Prepare(kernel, emu::kBlock, c.jobs, 0u, &error) ||
-        !space.PreparePark(c.jobs, ToyJobs::kSaveQuads, c.quantum, c.quantum / 2u, 2u, 2u, c.maxRounds, &error) ||
-        !space.PrepareSlices(ToyJobs::kSaveQuads, sliceTime, &error) || !space.ResetPool(0, &error)) return false;
+        !space.PreparePark(c.jobs, kToySaveQuads, c.quantum, c.quantum / 2u, 2u, 2u, c.maxRounds, &error) ||
+        !space.PrepareSlices(kToySaveQuads, sliceTime, &error) || !space.ResetPool(0, &error)) return false;
     out->assign(c.jobs, ToyResult{});
     unsigned order = 0u;
     gpu::dev::SliceWords words{};
@@ -304,8 +321,11 @@ bool Run(const Setup &c, unsigned long long sliceTime, unsigned planned, std::ve
         for (unsigned k = 0u; k < queued; ++k, ++*launches) {
             words.start = words.open = 0ull;
             const std::function<void()> body = [&] {
-                ToyJobs J{c.jobs, jobs.data(), &start, controls.data(), out->data(), &order, 0u, 0u};
-                gpu::dev::RunLanes<ToyJobs, false>(&packs, J, space.Rows(*launches, &words), space.Next(), 0u, nullptr);
+                const auto run = [&](auto J) {
+                    gpu::dev::RunLanes<decltype(J), false>(&packs, J, space.Rows(*launches, &words), space.Next(), 0u, nullptr);
+                };
+                if (c.clips) run(ToyJobs<true>{c.jobs, jobs.data(), &start, controls.data(), out->data(), &order, 0u, 0u});
+                else run(ToyJobs<false>{c.jobs, jobs.data(), &start, controls.data(), out->data(), &order, 0u, 0u});
             };
             if (!emu::Launch(space.blocks, c.resident, body)) return std::fprintf(stderr, "a launch hangs\n"), false;
         }
@@ -327,6 +347,7 @@ int main() {
     const Setup setups[] = {
             {1u, 40u, 4u, 0u, 3u},   {31u, 25u, 4u, 4u, 3u},  {200u, 30u, 4u, 0u, 3u},  {200u, 30u, 4u, 4u, 3u},
             {500u, 60u, 4u, 4u, 9u}, {500u, 60u, 2u, 4u, 9u}, {900u, 12u, 3u, 4u, 2u},  {300u, 90u, 1u, 3u, 9u},
+            {200u, 30u, 4u, 4u, 3u, true}, {500u, 60u, 2u, 4u, 9u, true},
     };
     unsigned runs = 0u, most = 0u;
     const auto check = [&](const Setup &c, const std::vector<ToyResult> &whole, unsigned long long time, unsigned planned) {
@@ -344,7 +365,7 @@ int main() {
     std::vector<ToyResult> whole;
     unsigned launches = 0u;
     for (const Setup &c : setups) {
-        if (!Run({c.jobs, c.ticks, c.resident, 0u, c.maxRounds}, 0ull, 1u, &whole, &launches)) return 1;
+        if (!Run({c.jobs, c.ticks, c.resident, 0u, c.maxRounds, c.clips}, 0ull, 1u, &whole, &launches)) return 1;
         for (const unsigned long long time : {0ull, 1ull, 3000ull, 20000ull, 77777ull, 300000ull, 1ull << 60}) {
             for (const unsigned planned : {1u, 3u}) {
                 if (time == 0ull && planned != 1u) continue;
@@ -356,9 +377,9 @@ int main() {
     unsigned h = 1u;
     for (unsigned k = 0u; k < 1500u; ++k) {
         const auto pick = [&h](unsigned n) { return (h = Mix(h, n)) % n; };
-        Setup c{1u + pick(260u), 1u + pick(20u), 1u + pick(4u), pick(4u), 1u + pick(9u)};
+        Setup c{1u + pick(260u), 1u + pick(20u), 1u + pick(4u), pick(4u), 1u + pick(9u), k % 2u == 1u};
         const unsigned long long time = 1ull + pick(60000u);
-        if (!Run({c.jobs, c.ticks, c.resident, 0u, c.maxRounds}, 0ull, 1u, &whole, &launches)) return 1;
+        if (!Run({c.jobs, c.ticks, c.resident, 0u, c.maxRounds, c.clips}, 0ull, 1u, &whole, &launches)) return 1;
         if (!check(c, whole, time, 1u + pick(2u))) return 1;
     }
     std::printf("PASS %u batches, up to %u launches each\n", runs, most);
