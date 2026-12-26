@@ -50,7 +50,7 @@ public:
     // The triggers the car stands in when `tick` starts the race.
     void RunStartTriggers(const ReplayControlTick &tick,
                           ReplayVehicleBody &body);
-    bool Respawn(ReplayVehicleBody &body);
+    bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
     // Of the setup the car drives with now.
     const RaceCarSetup &CurrentSetup() const {
@@ -76,6 +76,7 @@ private:
     void InstallActiveTuning();
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
+    void ResetRaceClips();
     CSceneVehicleCarTuning &CurrentTuning() noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);

@@ -122,6 +122,33 @@ TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s, const
     if (clips.waitsForStart != 0u) RunRaceClips(clips, s, rot);
 }
 
+// ReplayVehicleSimulation::Respawn after the car is placed (race::TwRaceRespawns). Triggers give the car its own setup
+// back before the game resets it, clips after that: the first step still has the force scale of the car before then.
+TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) {
+    const std::uint16_t before = s.raceClips.setup;
+    RaceClipProgress progress = ProgressOf(s.raceClips);
+    ResetRaceClips(clips.tables, progress);
+    SetProgress(s.raceClips, progress);
+    if (clips.waitsForStart != 0u || before == 0u) return;
+    float oldScale, oldDamping, scale, damping;
+    Feedback(clips.cars[before], true, &oldScale, &oldDamping);
+    Feedback(clips.cars[0], true, &scale, &damping);
+    if (oldScale == scale && oldDamping == damping) return;
+    s.raceClips.oldSetup = before;
+    s.groundedPrev = static_cast<std::uint8_t>(s.groundedPrev | kOldFeedback);
+}
+// RaceMap: race::TwRaceMap.
+template <class RaceMap>
+struct RaceClipsAtRespawn {
+    const TwinRaceClips &clips;
+    const RaceMap &map;
+    TwinState &car;
+    TW_HD void operator()() const {
+        ResetClipsAtRespawn(clips, car);
+        RunRaceClips(clips, car, TwBodyRot(map, car));
+    }
+};
+
 }  // namespace tw::model
 
 #endif

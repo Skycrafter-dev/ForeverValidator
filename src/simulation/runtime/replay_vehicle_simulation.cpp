@@ -93,6 +93,11 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
   }
 }
 
+void ReplayVehicleSimulation::ResetRaceClips() {
+  raceClips_->Reset(raceClipProgress_);
+  InstallCurrentSetup();
+}
+
 void ReplayVehicleSimulation::ApplyControls(
     const ReplayVehicleControlState &controls) {
   car_.ApplyControlInput(
@@ -170,6 +175,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   const VehicleSimulationDefinition &vehicleDefinition = definition.vehicle;
   InstallReplayVehicleInitialParameters(vehicleDefinition.initialParameters,
                                         car_);
+  car_.SetRaceClock(definition.raceClockMs);
   ApplyControls(tick.controls);
   if (tick.actions.establishRaceSpawn) {
     const GmIso4 initialSpawn = body.CaptureCurrentFrame().Location();
@@ -239,11 +245,17 @@ void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
   }
 }
 
-bool ReplayVehicleSimulation::Respawn(ReplayVehicleBody &body) {
+bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
+                                      ReplayVehicleBody &body) {
   if (!race_.HasRespawnLocation()) {
     return false;
   }
 
+  const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
+  if (triggers) {
+    ResetRaceClips();
+    car_.UpdateBodyFromTuning();
+  }
   const CSceneVehicleCar::SControlInput controls = car_.ControlInput();
   car_.VehicleReset();
 
@@ -260,6 +272,10 @@ bool ReplayVehicleSimulation::Respawn(ReplayVehicleBody &body) {
   }
   dyna.SetLocation(race_.RespawnLocation());
   car_.ApplyControlInput(controls);
+  if (raceClips_ != nullptr && !triggers) {
+    ResetRaceClips();
+  }
+  RunRaceClips(timeMs, body);
   return true;
 }
 

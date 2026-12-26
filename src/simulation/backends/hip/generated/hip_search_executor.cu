@@ -4406,7 +4406,8 @@ __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(
@@ -4881,7 +4882,8 @@ __global__ void RefineSearchFinishTimesKernel(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     hip::stunts::ApplyRespawnPenalty(state.stunts);
@@ -5117,7 +5119,8 @@ __global__ void CaptureSearchWinnerStateKernel(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 hip::stunts::ApplyRespawnPenalty(
                         state.stunts);

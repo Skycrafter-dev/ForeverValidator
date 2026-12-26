@@ -211,7 +211,8 @@ __global__ void RefineFinishTimesKernel(
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (cuda::race_clips::Respawn(state, configuration)) {
+            if (cuda::race_clips::Respawn(
+                        state, configuration, tick.timeMs)) {
                 ++state.incrementalRespawnCount;
             }
         }
@@ -297,7 +298,8 @@ __global__ void ExecuteTimelineKernel(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++result.executedRespawnCount;
                 ++state.incrementalRespawnCount;
                 cuda::stunts::ApplyRespawnPenalty(

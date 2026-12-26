@@ -12,6 +12,7 @@
 #include "format/custom_blocks/custom_block_file.h"
 #include "platform/native/player_block_files.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -173,6 +174,26 @@ void Files() {
     }
 }
 
+// The highest point of a block's part when 2.0 makes the block 5 times as high.
+float HeightOfPart(const StaticSolidPrototype &prototype,
+                   TMUnlimiterBlockPart part) {
+    TMUnlimiterBlockChange change;
+    change.version = ETMUnlimiterVersion::V20;
+    change.scale = {1.0f, 5.0f, 1.0f};
+    const std::unique_ptr<CPlugTree> tree =
+            ChangedTMUnlimiterSolid(change, {}, part, prototype)
+                    .CreateTreeInstance();
+    const auto *mesh = dynamic_cast<const GmSurfMesh *>(
+            tree->GetChild(0u)->Surface()->Geometry());
+    float height = 0.0f;
+    for (u32 i = 0u; mesh != nullptr && i < mesh->TriangleCount(); ++i) {
+        for (const u32 vertex : mesh->Triangle(i).vertexIndex) {
+            height = std::max(height, mesh->Vertex(vertex).y);
+        }
+    }
+    return height;
+}
+
 void BlockTypes() {
     std::vector<CustomBlockModel> models;
     models.push_back(*Read(BlockFile("TestRoad", RoadWithPole()).bytes));
@@ -193,6 +214,17 @@ void BlockTypes() {
             info->GetMobil(CGameCtnBlockInfo::GroundMobilFamily, 0u, 0u);
     Check(mobil != nullptr, "the block type has a model");
     if (mobil == nullptr) return;
+    const StaticSolidPrototype &prototype =
+            mobil->StaticSolidAsset().Asset()->Prototype(
+                    StaticSolidMaterialVariant::BlockMobil);
+    const float height =
+            HeightOfPart(prototype, TMUnlimiterBlockPart::Helper);
+    Check(height > 0.0f &&
+                  HeightOfPart(prototype, TMUnlimiterBlockPart::Model) ==
+                          5.0f * height &&
+                  HeightOfPart(prototype, TMUnlimiterBlockPart::Trigger) ==
+                          5.0f * height,
+          "2.0 scales a block's model and trigger, not its helper");
     const std::unique_ptr<CPlugTree> tree =
             mobil->StaticSolidAsset()
                     .Asset()
@@ -217,7 +249,7 @@ void BlockTypes() {
     }
 }
 
-// 1.3 leaves the scale in the block's location, which boosts are measured by.
+// 1.3 and 2.0 leave the scale in the block's location, which boosts are measured by.
 void Boosts() {
     TMUnlimiterBlockChange change;
     change.version = ETMUnlimiterVersion::V13;
@@ -232,8 +264,8 @@ void Boosts() {
                                                   -1.0f,
           "a boost five times as long is five times as strong");
     change.version = ETMUnlimiterVersion::V20;
-    Check(TMUnlimiterForwardLength(change) == 1.0f,
-          "2.0 takes the scale out");
+    Check(TMUnlimiterForwardLength(change) == 5.0f,
+          "2.0 leaves the scale in as well");
 }
 
 // 1.3 turns a scaled block by a rounded quarter turn, after the game has made

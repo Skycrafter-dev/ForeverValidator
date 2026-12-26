@@ -143,6 +143,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
 
     // race map + import context
     out->race = out->view.RaceMap();
+    out->race.raceClockMs = cfg->raceClockMs;
     if (!tw::race::TwRaceMapValid(out->race)) {
         if (diag) *diag = "twin race map: limits exceeded (TwRaceMapValid)";
         return false;

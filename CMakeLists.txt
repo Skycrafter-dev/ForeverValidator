@@ -632,7 +632,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    foreach(backend reference optimized-cpu)
+    foreach(backend reference optimized-cpu sandbox)
         add_test(NAME forevervalidator-recorded-replay-${backend}
                  COMMAND forevervalidator-recorded-replay-tests
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${backend})

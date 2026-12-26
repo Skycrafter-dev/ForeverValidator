@@ -557,6 +557,10 @@ RaceCarUpdate RaceClipPlan::Advance(const GmIso4 &car, float speedKmh,
                             speed);
 }
 
+void RaceClipPlan::Reset(RaceClipProgress &progress) const {
+    ResetRaceClips(Tables(), progress);
+}
+
 namespace {
 
 // The changes of a set with those of the sets it runs by name.

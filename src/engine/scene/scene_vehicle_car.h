@@ -273,6 +273,7 @@ private:
   SEngine engine;
   float reverseGearSpeedThreshold;
   STurbo turbo;
+  u32 raceClockMs = 0u;
   SAirControl airControl;
   SContacts contacts;
   SRadiusSteeringState radiusSteering;
@@ -324,6 +325,8 @@ public:
     return frameHistory.physicsCurrent;
   }
   void SetLinearSpeedCap(float speed) { linearSpeedCap = speed; }
+  // The race's clock when tick 0 is (ReplaySimulationDefinition::raceClockMs).
+  void SetRaceClock(u32 timeMs) { raceClockMs = timeMs; }
   void ConfigureSimulationLimits(float maximumLinearSpeed,
                                  float reverseTransitionSpeed);
   void EstablishRaceSpawnFrame(const GmIso4 &spawnFrame);

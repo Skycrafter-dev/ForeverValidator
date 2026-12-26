@@ -85,10 +85,17 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-1302-turned.Replay.Gbx",
          "blocks turned as TMUnlimiter 1.3.0.2 rounds the angles",
          MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-1302-respawn.Replay.Gbx",
+         "a respawn at a checkpoint whose clip changes the car",
+         MapWorld::TMUnlimiter1302},
+        {"tmunlimiter-11-race-clock.Replay.Gbx",
+         "respawns that give the original car back, in a race whose clock had "
+         "long been running",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
-        {"tmunlimiter-20-checkpoint-no-collision.Replay.Gbx",
-         "checkpoints that count without a collision", MapWorld::Game},
+        {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
+         "checkpoints that count without a collision", MapWorld::TMUnlimiter},
         {"tmunlimiter-04-other-environments.Replay.Gbx",
          "blocks of another environment far from the car: both worlds fit the "
          "recording, but only the mod places them",
@@ -211,7 +218,7 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [reference|optimized-cpu]
+    // <replays folder> [reference|optimized-cpu|sandbox]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -238,13 +245,15 @@ int main(int argc, char **argv) {
             passed = Fail(replay, "file missing");
             continue;
         }
-        if (only != "optimized-cpu") {
+        if (only.empty() || only == "reference") {
             passed = Validates(packs, replay, bytes,
                                SimulationBackend::Reference) && passed;
         }
-        if (only != "reference") {
+        if (only.empty() || only == "optimized-cpu") {
             passed = Validates(packs, replay, bytes,
                                SimulationBackend::OptimizedCpu) && passed;
+        }
+        if (only.empty() || only == "sandbox") {
             passed = SandboxFollows(packs, replay, bytes) && passed;
         }
     }
