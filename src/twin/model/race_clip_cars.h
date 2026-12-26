@@ -96,8 +96,12 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     // changes them (CompileRaceClipCars checks it). The pair of force scale and damping follows the wheels' contacts of
     // this moment then, and else stays what it was until the car's next forces.
     const std::uint32_t prev = car.groundedPrev;
-    if (update.body) {
+    if (update.body != RaceCarUpdate::NoBody) {
         car.groundedPrev = car.contact ? 1u : 0u;
+        if (update.body != state.setup) {   // changed again since, which the body has not taken yet
+            state.oldSetup = static_cast<std::uint16_t>(update.body);
+            car.groundedPrev |= kOldFeedback;
+        }
     } else if (state.setup != before && (prev & kOldFeedback) == 0u) {
         float oldScale, oldDamping, scale, damping;
         Feedback(clips.cars[before], prev != 0u, &oldScale, &oldDamping);

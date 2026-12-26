@@ -47,12 +47,72 @@ void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
                                      clipTuning->unusedStruct);
     clipTunings_.push_back(std::move(clipTuning));
   }
+  scripts_.reset();
+  if (plan.scripts != nullptr) {
+    scripts_ = std::make_unique<ReplayVehicleScripts>(plan, *this);
+  }
+}
+
+// Installs a setup's tuning with what the scripts wrote over it.
+void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
+  const ReplayVehicleTuningDefinition *written =
+      scripts_ == nullptr ? nullptr : scripts_->Tuning(setup);
+  if (written == nullptr) {
+    tuningContainer_.SetActiveTuning(TuningOf(setup));
+    return;
+  }
+  auto tuning = std::make_unique<ClipTuning>();
+  tuning->tuning.ResetToDefaults();
+  tuning->unusedStruct.ResetSimulationState();
+  tuning->installation.Install(*written, tuning->tuning, tuning->unusedStruct);
+  tuningContainer_.SetActiveTuning(tuning->tuning);
+  scriptTuning_ = std::move(tuning);
+}
+
+GmVec3 ReplayVehicleSimulation::RaceGravity() const {
+  const GmVec3 *set = scripts_ == nullptr ? nullptr : scripts_->Gravity();
+  return set != nullptr ? *set : CurrentSetup().gravity;
+}
+
+void ReplayVehicleSimulation::RunAction(std::uint32_t action,
+                                        ReplayVehicleBody &body) {
+  RaceCarUpdate update;
+  race_clips::Run(raceClips_->Tables(), action, raceClipProgress_,
+                  body.Dyna().CurrentState().linearSpeed, update);
+  if (update.setup) {
+    InstallCurrentSetup();
+  }
+  InstallScriptTuning(raceClipProgress_.setup);
+  if (update.body != RaceCarUpdate::NoBody) {
+    UpdateBody(update.body);
+  }
+}
+
+RaceScriptPlayer
+ReplayVehicleSimulation::ScriptPlayer(std::uint32_t timeMs,
+                                      ReplayVehicleBody &body) const {
+  namespace scripts = forevervalidator::scripts;
+  RaceScriptPlayer player;
+  GmVec3 localSpeed;
+  body.Dyna().GetLocalLinearSpeed(localSpeed);
+  player.speedKmh =
+      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale;
+  player.raceTimeMs = static_cast<std::int32_t>(RaceTimeMs(timeMs));
+  player.raceState = race_.Progress().raceCompleted ? scripts::RaceFinished
+                     : raceStartTimeMs_.has_value() ? scripts::RaceRunning
+                                                    : scripts::RaceBeforeStart;
+  player.respawnCount = scripts_->RespawnCount();
+  player.lap = race_.Progress().completedLapCount;
+  return player;
+}
+
+CSceneVehicleCarTuning &
+ReplayVehicleSimulation::TuningOf(std::uint32_t setup) noexcept {
+  return setup == 0u ? tuning_ : clipTunings_[setup - 1u]->tuning;
 }
 
 CSceneVehicleCarTuning &ReplayVehicleSimulation::CurrentTuning() noexcept {
-  return raceClipProgress_.setup == 0u
-             ? tuning_
-             : clipTunings_[raceClipProgress_.setup - 1u]->tuning;
+  return TuningOf(raceClipProgress_.setup);
 }
 
 const CSceneVehicleCarTuning &
@@ -88,18 +148,25 @@ void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
   }
 }
 
-void ReplayVehicleSimulation::UpdateBody() noexcept {
+void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup) noexcept {
   // Version 2.0 works it out with the wheels of a car of the usual size.
   const bool usualSize =
       raceClips_->changesScale && raceClips_->WaitsForStart();
   if (usualSize) {
     SetWheelScale(1.0f);
   }
+  if (setup != raceClipProgress_.setup) {
+    InstallScriptTuning(setup);
+  }
   car_.UpdateBodyFromTuning();
+  if (setup != raceClipProgress_.setup) {
+    InstallScriptTuning(raceClipProgress_.setup);
+  }
   if (usualSize) {
     SetWheelScale(CurrentSetup().scale);
   }
 }
+
 std::uint32_t
 ReplayVehicleSimulation::RaceTimeMs(std::uint32_t timeMs) const noexcept {
   return raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
@@ -109,7 +176,7 @@ ReplayVehicleSimulation::RaceTimeMs(std::uint32_t timeMs) const noexcept {
 
 void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
                                            ReplayVehicleBody &body) {
-  if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
+  if (raceClips_ == nullptr || scripts_ != nullptr || race_.Progress().raceCompleted ||
       (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
     return;
   }
@@ -124,8 +191,21 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
   if (update.setup) {
     InstallCurrentSetup();
   }
-  if (update.body) {
-    UpdateBody();
+  if (update.body != RaceCarUpdate::NoBody) {
+    UpdateBody(update.body);
+  }
+}
+
+void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
+                                              ReplayVehicleBody &body,
+                                              std::uint32_t frames) {
+  if (scripts_ == nullptr || race_.Progress().raceCompleted ||
+      !raceStartTimeMs_.has_value()) {
+    return;
+  }
+  for (std::uint32_t frame = 0u; frame < frames; ++frame) {
+    scripts_->Frame(body, ScriptPlayer(timeMs, body));
+    InstallScriptTuning(raceClipProgress_.setup);
   }
 }
 
@@ -284,6 +364,11 @@ void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
                                                ReplayVehicleBody &body) {
   if (tick.actions.resetAtRaceStart && raceClips_ != nullptr &&
       raceClips_->WaitsForStart()) {
+    if (scripts_ != nullptr) {
+      scripts_->Initialise(body);
+      scripts_->Event(forevervalidator::scripts::ScriptEvent::Start, body,
+                      ScriptPlayer(tick.timeMs, body));
+    }
     RunRaceClips(tick.timeMs, body);
   }
 }
@@ -294,10 +379,13 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
     return false;
   }
 
+  if (scripts_ != nullptr) {
+    scripts_->Respawn();
+  }
   const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
   if (triggers) {
     ResetRaceClips();
-    UpdateBody();
+    UpdateBody(0u);
   }
   const CSceneVehicleCar::SControlInput controls = car_.ControlInput();
   car_.VehicleReset();
@@ -343,6 +431,9 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     clone.raceClips = raceClipProgress_;
     clone.carScale = CarScale();
     clone.raceStartTimeMs = raceStartTimeMs_;
+    if (scripts_ != nullptr) {
+        scripts_->Capture(clone.scripts);
+    }
 }
 
 bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
@@ -362,5 +453,9 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
         raceClipProgress_ = clone.raceClips;
         raceStartTimeMs_ = clone.raceStartTimeMs;
         InstallCurrentSetup();
+        if (scripts_ != nullptr) {
+            scripts_->Restore(clone.scripts);
+            InstallScriptTuning(raceClipProgress_.setup);
+        }
     }
 }

@@ -241,6 +241,11 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
     }
+    if (!vehicle.scripts.memory.empty()) {
+        hash.AddVector(vehicle.scripts.memory);
+        hash.Add(vehicle.scripts.respawnCount);
+        hash.Add(vehicle.scripts.stopped);
+    }
     return hash.Value();
 }
 
@@ -366,12 +371,24 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     std::vector<GmIso4> contactCheckShapes;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
 
+    // How many frames the game drew between a tick and the next one.
+    std::uint32_t FramesAfter(std::uint32_t timeMs) const noexcept {
+        const std::vector<std::uint32_t> &without =
+                definition->ticksWithoutFrame;
+        if (std::binary_search(without.begin(), without.end(), timeMs)) {
+            return 0u;
+        }
+        const std::vector<std::uint32_t> &more =
+                definition->ticksWithMoreFrames;
+        const auto found =
+                std::equal_range(more.begin(), more.end(), timeMs);
+        return 1u + static_cast<std::uint32_t>(found.second - found.first);
+    }
+
     // The game draws after a frame's ticks, and moves the blocks then.
     void MoveBlocks(const ReplayControlTick &tick) noexcept {
         if (definition->blockPeriodsMs.empty() ||
-            std::binary_search(definition->ticksWithoutFrame.begin(),
-                               definition->ticksWithoutFrame.end(),
-                               tick.timeMs)) {
+            FramesAfter(tick.timeMs) == 0u) {
             return;
         }
         world.MoveBlocks(definition->blocksMoveFromRaceStart
@@ -604,7 +621,10 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.vehicle.RunScriptFrames(
+                tick.timeMs, state.body,
+                state.FramesAfter(tick.timeMs - tick.periodMs));
+        state.environment.SetGravity(state.vehicle.RaceGravity());
     }
 
     state.BeginContactChecks();
@@ -682,7 +702,10 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.vehicle.RunScriptFrames(
+                tick.timeMs, state.body,
+                state.FramesAfter(tick.timeMs - tick.periodMs));
+        state.environment.SetGravity(state.vehicle.RaceGravity());
     }
 
     state.BeginContactChecks();
@@ -780,7 +803,10 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.vehicle.RunScriptFrames(
+                tick.timeMs, state.body,
+                state.FramesAfter(tick.timeMs - tick.periodMs));
+        state.environment.SetGravity(state.vehicle.RaceGravity());
     }
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {

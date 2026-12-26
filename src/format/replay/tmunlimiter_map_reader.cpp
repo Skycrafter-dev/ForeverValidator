@@ -3,10 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
+#include <utility>
+
+#include "format/scripts/script_linker.h"
+#include "format/scripts/script_module.h"
+
+namespace scripts = forevervalidator::scripts;
 
 namespace {
 
@@ -560,6 +568,41 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
+// A CFuncKeysReal without its number and class.
+std::shared_ptr<const ReplayTuningCurveDefinition> ReadCurve20(
+        Cursor &cursor, const TMUnlimiterArchive &archive) {
+    constexpr std::uint32_t positions = 0x05002001u;
+    constexpr std::uint32_t identifier = 0x05002003u;
+    constexpr std::uint32_t values = 0x0501a001u;
+    std::vector<float> read[2];
+    std::uint32_t mode = 0u;
+    for (std::uint32_t chunk = cursor.U32(); chunk != Facade && cursor.Good();
+         chunk = cursor.U32()) {
+        if (chunk == identifier) {
+            std::string ignored;
+            std::size_t offset = cursor.Offset();
+            if (!archive.readName(&offset, &ignored)) cursor.Fail();
+            cursor.SetOffset(offset);
+        } else if (chunk == positions || chunk == values) {
+            std::vector<float> &list = read[chunk == values ? 1 : 0];
+            list.resize(cursor.Count(MaximumEntries, 4u));
+            for (float &number : list) number = cursor.Real();
+            if (chunk == values) mode = cursor.U32();
+        } else {
+            cursor.Fail();
+        }
+    }
+    if (read[0].size() != read[1].size()) cursor.Fail();
+    if (!cursor.Good()) return nullptr;
+    auto curve = std::make_shared<ReplayTuningCurveDefinition>();
+    curve->interpolation = mode == 1u ? ReplayTuningCurveInterpolation::Constant
+                                      : ReplayTuningCurveInterpolation::Linear;
+    for (std::size_t index = 0u; index < read[0].size(); ++index) {
+        curve->keys.push_back({read[0][index], read[1][index]});
+    }
+    return curve;
+}
+
 TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
                                            const TMUnlimiterArchive &archive) {
     TMUnlimiterParameterSet set;
@@ -590,25 +633,115 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
         } else if (kind == 'l') {
             cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
         } else {
-            std::size_t offset = cursor.Offset();
-            if (!cursor.Good() || !archive.skipNode(&offset)) {
-                cursor.Fail();
-                break;
-            }
-            cursor.SetOffset(offset);
+            change.curve = ReadCurve20(cursor, archive);
         }
         set.changes.push_back(std::move(change));
     }
     return set;
 }
 
+// A function of the map's scripts as a trigger group names it: the module, 0
+// for the one without a name or that of the named ones + 1, and which of the
+// module's functions outside classes. Without a script the module is -1.
+struct ScriptReference {
+    std::uint32_t module = 0u;
+    std::uint32_t function = 0u;
+};
+
+// A map's modules once they are linked.
+class ScriptModules {
+public:
+    // Its length is not stored: what follows cannot be found when it cannot be
+    // read. Moves the cursor behind the module.
+    bool Read(Cursor &cursor, const std::uint8_t *body) {
+        const std::uint8_t flags = cursor.U8();
+        const bool main = (flags & 2u) != 0u;
+        std::string name = main ? std::string{} : cursor.Text();
+        if (!cursor.Good()) return true;
+        std::unique_ptr<scripts::ScriptModule> code;
+        if ((flags & 1u) == 0u) {  // else the map only names it
+            code = std::make_unique<scripts::ScriptModule>();
+            std::size_t offset = cursor.Offset();
+            if (!scripts::ReadScriptModule(body, cursor.End(), &offset,
+                                           code.get())) {
+                return false;
+            }
+            cursor.SetOffset(offset);
+        }
+        if (main) {
+            main_ = modules_.size();
+        } else {
+            named_.push_back(modules_.size());
+        }
+        modules_.push_back({std::move(name), std::move(code)});
+        return true;
+    }
+
+    bool Any() const { return !modules_.empty(); }
+
+    // Null when they need something that is not known here.
+    std::shared_ptr<TMUnlimiterMapScripts> Link() {
+        std::vector<scripts::LinkedModule> linked;
+        for (std::size_t index = 0u; index < modules_.size(); ++index) {
+            Module &module = modules_[index];
+            if (module.code == nullptr) return nullptr;
+            linked.push_back({module.code.get(), index == main_});
+        }
+        scripts::LinkedScripts program;
+        std::string problem;
+        if (!scripts::LinkScripts(linked, &program, &problem)) return nullptr;
+        auto result = std::make_shared<TMUnlimiterMapScripts>();
+        result->image = std::move(program.image);
+        result->functions = std::move(program.functions);
+        result->properties = std::move(program.properties);
+        for (const Module &module : modules_) {
+            result->moduleNames.push_back(module.name);
+        }
+        firstFunctions_ = std::move(program.firstFunctions);
+        return result;
+    }
+
+    // The number of a function in the linked program.
+    std::uint32_t Find(const ScriptReference &reference) const {
+        constexpr std::uint32_t none = TMUnlimiterTriggerGroup::None;
+        if (reference.module > named_.size()) return none;
+        const std::size_t index = reference.module == 0u
+                                          ? main_
+                                          : named_[reference.module - 1u];
+        if (index >= firstFunctions_.size()) return none;
+        const std::vector<std::int32_t> &functions =
+                modules_[index].code->globalFunctions;
+        if (reference.function >= functions.size()) return none;
+        return firstFunctions_[index] +
+               static_cast<std::uint32_t>(functions[reference.function]);
+    }
+
+private:
+    struct Module {
+        std::string name;
+        std::unique_ptr<scripts::ScriptModule> code;
+    };
+    std::vector<Module> modules_;
+    std::size_t main_ = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> named_;
+    std::vector<std::uint32_t> firstFunctions_;
+};
+
 // What a trigger group does on entering, inside and leaving. The kinds of
 // thing the group holds are added to `contents`.
 TMUnlimiterTriggerGroup ReadTriggerGroup(Cursor &cursor,
+                                         const ScriptModules &modules,
                                          std::uint32_t &contents) {
     TMUnlimiterTriggerGroup group;
-    cursor.SkipText();
+    group.name = cursor.Text();
     const std::uint8_t flags = cursor.U8();
+    const auto readScript = [&](std::uint32_t &script) {
+        ScriptReference reference;
+        reference.module = cursor.U32();
+        reference.function = cursor.U32();
+        script = modules.Find(reference);
+        contents |= TMUnlimiterScripts;
+    };
     if ((flags & 1u) != 0u) {
         if (cursor.U8() == 0u) {
             const std::uint8_t condition = cursor.U8();
@@ -620,23 +753,22 @@ TMUnlimiterTriggerGroup ReadTriggerGroup(Cursor &cursor,
             group.condition = static_cast<EMediaClipCondition>(condition);
             if (condition != 0u) group.value = cursor.Real();
         } else {
-            cursor.Skip(8u);
-            contents |= TMUnlimiterScripts;
+            readScript(group.conditionScript);
         }
     }
-    const auto readEvent = [&](std::uint8_t event, std::uint32_t &set) {
+    const auto readEvent = [&](std::uint8_t event, std::uint32_t &set,
+                               std::uint32_t &script) {
         if ((flags & event) == 0u) return;
         if (cursor.U8() == 0u) {
             set = cursor.U32();
             contents |= TMUnlimiterTriggers;
         } else {
-            cursor.Skip(8u);
-            contents |= TMUnlimiterScripts;
+            readScript(script);
         }
     };
-    readEvent(2u, group.enter);
-    readEvent(4u, group.inside);
-    readEvent(8u, group.leave);
+    readEvent(2u, group.enter, group.enterScript);
+    readEvent(4u, group.inside, group.insideScript);
+    readEvent(8u, group.leave, group.leaveScript);
     return group;
 }
 
@@ -674,12 +806,29 @@ void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
     }
 }
 
-void SkipIndices(Cursor &cursor) {
-    cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
+std::vector<std::uint32_t> ReadIndices(Cursor &cursor) {
+    std::vector<std::uint32_t> indices(cursor.Count(MaximumEntries, 4u));
+    for (std::uint32_t &index : indices) index = cursor.U32();
+    return indices;
 }
 
+// A block as the map's scripts see it.
+TMUnlimiterScriptBlock ScriptBlock(std::uint32_t flags,
+                                   const TMUnlimiterBlockChange &change,
+                                   std::vector<std::uint32_t> groups) {
+    TMUnlimiterScriptBlock block;
+    block.change = change;
+    block.hasOffset = (flags & 1u) != 0u;
+    block.hasRotation = (flags & 2u) != 0u;
+    block.hasScale = (flags & 4u) != 0u;
+    block.groups = std::move(groups);
+    return block;
+}
+
+// `scriptBlocks` is null in a map without scripts.
 void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
                   const std::vector<std::uint32_t> &triggerGroups,
+                  std::vector<TMUnlimiterScriptBlock> *scriptBlocks,
                   TMUnlimiterMapData &data) {
     std::uint32_t &contents = data.settings.contents;
     const std::uint32_t count = cursor.Count(MaximumBlocks, 14u);
@@ -706,7 +855,21 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             std::uint32_t moves = 0u;
             trigger.change.version = ETMUnlimiterVersion::V20;
             ReadPlacement20(cursor, flags, trigger.change, moves);
-            if ((flags & 0x10u) != 0u) SkipIndices(cursor);
+            if (scriptBlocks != nullptr) {
+                std::vector<std::uint32_t> blockGroups;
+                if ((flags & 0x10u) != 0u) blockGroups = ReadIndices(cursor);
+                TMUnlimiterScriptBlock seen = ScriptBlock(
+                        flags, trigger.change, std::move(blockGroups));
+                std::copy(std::begin(trigger.coordinate),
+                          std::end(trigger.coordinate), seen.coordinate);
+                seen.direction = trigger.direction;
+                seen.trigger = true;
+                trigger.block =
+                        static_cast<std::uint32_t>(scriptBlocks->size());
+                scriptBlocks->push_back(std::move(seen));
+            } else if ((flags & 0x10u) != 0u) {
+                static_cast<void>(ReadIndices(cursor));
+            }
             if (groups != 0u) {
                 if (moves != 0u) contents |= TMUnlimiterMovingTriggers;
                 data.clips.triggerBlocks.push_back(std::move(trigger));
@@ -728,7 +891,8 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         TMUnlimiterBlockChange &change = block.change;
         ReadPlacement20(cursor, flags, change, contents);
         if ((flags & 0x10u) != 0u) change.origin = cursor.Real3();
-        if ((flags & 0x20u) != 0u) SkipIndices(cursor);  // its groups
+        std::vector<std::uint32_t> blockGroups;
+        if ((flags & 0x20u) != 0u) blockGroups = ReadIndices(cursor);
         change.invisible = (flags & 0x80u) != 0u;
         change.noCollision = (flags & 0x100u) != 0u;
         const std::uint32_t spawn = (flags >> 9u) & 3u;
@@ -745,6 +909,21 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         const std::uint32_t trigger = (flags >> 13u) & 3u;
         change.noTrigger = trigger == 1u || trigger == 2u;
         change.noCheckpoint = trigger == 1u;
+        if (scriptBlocks != nullptr) {
+            TMUnlimiterScriptBlock seen =
+                    ScriptBlock(flags, change, std::move(blockGroups));
+            seen.name = block.name;
+            seen.collection = block.collection;
+            seen.author = block.custom ? block.author : "Nadeo";
+            std::copy(std::begin(block.coordinate), std::end(block.coordinate),
+                      seen.coordinate);
+            seen.direction = block.direction;
+            seen.hasOrigin = (flags & 0x10u) != 0u;
+            seen.spawnMethod = static_cast<std::uint8_t>(spawn);
+            seen.triggerMethod = static_cast<std::uint8_t>(trigger);
+            seen.respawnMethod = static_cast<std::uint8_t>(respawn);
+            scriptBlocks->push_back(std::move(seen));
+        }
         data.blocks.push_back(std::move(block));
     }
 }
@@ -903,17 +1082,20 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
         if ((flags & 4u) != 0u) settings.decorationOffset = cursor.Real3();
         if ((flags & 8u) != 0u) settings.decorationScale = cursor.Real3();
     }
-    const std::uint32_t modules = cursor.Count(MaximumEntries, 1u);
-    for (std::uint32_t index = 0u; index < modules && cursor.Good();
+    const std::uint32_t moduleCount = cursor.Count(MaximumEntries, 1u);
+    ScriptModules modules;
+    for (std::uint32_t index = 0u; index < moduleCount && cursor.Good();
          ++index) {
-        const std::uint8_t module = cursor.U8();
-        if ((module & 2u) == 0u) cursor.SkipText();
-        if (cursor.Good() && (module & 1u) == 0u) {
-            // Compiled code, which has no length.
+        if (!modules.Read(cursor, body)) {
             settings.contents |= TMUnlimiterScripts;
             settings.blocksMissing = true;
             return true;
         }
+    }
+    std::shared_ptr<TMUnlimiterMapScripts> mapScripts;
+    if (cursor.Good() && modules.Any()) {
+        settings.contents |= TMUnlimiterScripts;
+        mapScripts = modules.Link();
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
@@ -922,12 +1104,14 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
     for (std::uint32_t &contents : triggerGroups) {
-        data.clips.triggerGroups.push_back(ReadTriggerGroup(cursor, contents));
+        data.clips.triggerGroups.push_back(
+                ReadTriggerGroup(cursor, modules, contents));
     }
     const std::uint32_t blockGroups = cursor.Count(MaximumEntries, 4u);
     for (std::uint32_t index = 0u; index < blockGroups && cursor.Good();
          ++index) {
-        cursor.SkipText();
+        std::string name = cursor.Text();
+        if (mapScripts != nullptr) mapScripts->blockGroups.push_back(std::move(name));
     }
     const std::uint32_t embedded = cursor.Count(MaximumEntries, 16u);
     std::vector<StaticSolidLooseTrees::File> files = ReadFiles20(cursor);
@@ -971,8 +1155,11 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
         }
         cursor.SetOffset(offset);
     }
-    ReadBlocks20(cursor, archive, triggerGroups, data);
-    return cursor.Good() && cursor.AtEnd();
+    ReadBlocks20(cursor, archive, triggerGroups,
+                 mapScripts != nullptr ? &mapScripts->blocks : nullptr, data);
+    if (!cursor.Good() || !cursor.AtEnd()) return false;
+    data.clips.scripts = std::move(mapScripts);
+    return true;
 }
 
 // 1.3's chunk is scrambled with its own length.

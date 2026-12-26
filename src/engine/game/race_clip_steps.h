@@ -41,6 +41,7 @@ struct RaceTriggerBox {
     // In RaceClipPlan::boxGroups.
     std::uint32_t firstGroup = 0u;
     std::uint32_t groupCount = 0u;
+    std::uint32_t block = 0u;  // in TMUnlimiterMapScripts::blocks
 };
 
 // What happens to a car in the boxes of a group. A group whose condition does
@@ -52,6 +53,16 @@ struct RaceTriggerGroup {
     std::uint32_t enter = NoAction;
     std::uint32_t inside = NoAction;
     std::uint32_t leave = NoAction;
+};
+
+// The scripts that a trigger group runs in place of its condition and its
+// parameter sets: functions of the map's program.
+struct RaceGroupScripts {
+    static constexpr std::uint32_t None = 0xffffffffu;
+    std::uint32_t condition = None;
+    std::uint32_t enter = None;
+    std::uint32_t inside = None;
+    std::uint32_t leave = None;
 };
 
 struct RaceClipProgress {
@@ -78,14 +89,17 @@ struct RaceClipProgress {
 
 // What the caller has to do to a car after AdvanceRaceClips.
 struct RaceCarUpdate {
+    static constexpr std::uint32_t NoBody = 0xffffffffu;
     bool setup = false;  // install the setup with the new number
-    bool body = false;   // work the car's body out again from its tuning
+    // Work the car's body out again, from the setup with this number.
+    std::uint32_t body = NoBody;
 };
 
 // A RaceClipPlan where the engine keeps it.
 struct RaceClipTables {
     const RaceCarSideEffects *sideEffects = nullptr;
     const std::uint32_t *nextSetup = nullptr;
+    const std::uint32_t *bodySetup = nullptr;
     const RaceClip *clips = nullptr;
     const std::int32_t *clipAtCell = nullptr;
     const RaceTriggerBox *boxes = nullptr;
@@ -178,10 +192,12 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     speed.x += effects.addedSpeed.x;
     speed.y += effects.addedSpeed.y;
     speed.z += effects.addedSpeed.z;
-    update.body = update.body || effects.updatesBody;
     const std::uint32_t before = progress.setup;
-    progress.setup =
-            tables.nextSetup[before * tables.sideEffectCount + action];
+    const std::uint32_t entry = before * tables.sideEffectCount + action;
+    progress.setup = tables.nextSetup[entry];
+    if (tables.bodySetup[entry] != RaceCarUpdate::NoBody) {
+        update.body = tables.bodySetup[entry];
+    }
     update.setup = update.setup || progress.setup != before;
 }
 
@@ -275,7 +291,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
     }
     const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
                        afterSpeed.z != speed.z;
-    if (!moved && !update.setup && !update.body &&
+    if (!moved && !update.setup && update.body == RaceCarUpdate::NoBody &&
         after.started == progress.started) {
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return {};

@@ -1,0 +1,86 @@
+#ifndef TMNF_TMUNLIMITER_SCRIPTS_H
+#define TMNF_TMUNLIMITER_SCRIPTS_H
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "engine/game/tmunlimiter_map.h"
+#include "engine/scripts/script_image.h"
+#include "engine/scripts/script_interface.h"
+
+// The scripts of a TMUnlimiter 2.0 map, linked, and what they can ask about the
+// map. Texts are UTF-8.
+
+struct TMUnlimiterScriptBlock {
+    std::string name;
+    std::string collection;
+    std::string author;
+    std::uint32_t coordinate[3] = {};
+    std::uint8_t direction = 0u;
+    // An invisible trigger box instead of a block with a picture.
+    bool trigger = false;
+    TMUnlimiterBlockChange change;
+    // Of the settings that `change` has no member for.
+    bool hasOffset = false;
+    bool hasRotation = false;
+    bool hasScale = false;
+    bool hasOrigin = false;
+    std::uint8_t spawnMethod = 0u;
+    std::uint8_t triggerMethod = 0u;
+    std::uint8_t respawnMethod = 0u;
+    std::vector<std::uint32_t> groups;  // of TMUnlimiterMapScripts::blockGroups
+    // What the game knows about the block's type, 3 without a waypoint.
+    std::uint32_t blockType = 0u;
+    std::uint32_t waypointType = 3u;
+    // Where its picture is: three axes and a position.
+    float location[12] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                          0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct TMUnlimiterMediaBlock {
+    std::uint32_t type = 0u;  // scripts::ClipBlockType
+    float start = 0.0f;       // seconds
+    float end = 0.0f;
+    std::string text;
+    std::uint32_t vertexCount = 0u;
+};
+
+struct TMUnlimiterMediaTrack {
+    std::string name;
+    std::vector<TMUnlimiterMediaBlock> blocks;
+};
+
+struct TMUnlimiterMediaClip {
+    std::string name;
+    std::vector<TMUnlimiterMediaTrack> tracks;
+};
+
+struct TMUnlimiterMapScripts {
+    static constexpr std::uint32_t None = 0xffffffffu;
+
+    forevervalidator::scripts::ScriptImage image;
+    // What the scripts use of the mod: its functions, and the properties of
+    // its objects as "type.name".
+    std::vector<forevervalidator::scripts::HostFunction> functions;
+    std::vector<std::string> properties;
+    // In the order of the program's modules; the main one has no name.
+    std::vector<std::string> moduleNames;
+
+    std::vector<std::string> blockGroups;
+    // Every block in the map's order, trigger boxes too.
+    std::vector<TMUnlimiterScriptBlock> blocks;
+
+    std::vector<TMUnlimiterMediaClip> clips;  // of the race
+    std::vector<TMUnlimiterMediaClip> endClips;
+    std::vector<TMUnlimiterMediaClip> introClip;   // one or none
+    std::vector<TMUnlimiterMediaClip> globalClip;  // one or none
+
+    std::string mapName;
+    // The identifier, collection and author of the map, its decoration and its
+    // vehicle.
+    std::string identifiers[9];
+    std::uint32_t size[3] = {};
+};
+
+#endif

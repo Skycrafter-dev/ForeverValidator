@@ -1,0 +1,392 @@
+#include "engine/game/race_script_plan.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <string>
+
+#include "engine/scripts/script_memory.h"
+
+namespace {
+
+using namespace forevervalidator::scripts;
+
+// Of 4 bytes, for a race on the processor.
+constexpr std::uint32_t HeapWords = 1u << 18;
+constexpr std::uint32_t StackWords = 1u << 16;
+
+std::uint32_t Bits(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// UTF-8 as UTF-16; what is no UTF-8 is taken for Latin letters.
+std::string Wide(const std::string &text) {
+    std::string wide;
+    const auto add = [&wide](std::uint32_t unit) {
+        wide += static_cast<char>(unit & 0xffu);
+        wide += static_cast<char>(unit >> 8u);
+    };
+    for (std::size_t at = 0u; at < text.size();) {
+        const auto byte = [&](std::size_t index) {
+            return static_cast<std::uint32_t>(
+                    static_cast<std::uint8_t>(text[index]));
+        };
+        const std::uint32_t first = byte(at);
+        const std::size_t length = first < 0xc0u   ? 1u
+                                   : first < 0xe0u ? 2u
+                                   : first < 0xf0u ? 3u
+                                                   : 4u;
+        std::uint32_t letter = length == 1u ? first
+                                            : first & (0xffu >> (length + 1u));
+        bool good = at + length <= text.size();
+        for (std::size_t index = 1u; index < length && good; ++index) {
+            good = (byte(at + index) & 0xc0u) == 0x80u;
+            letter = letter << 6u | (byte(at + index) & 0x3fu);
+        }
+        if (!good) letter = first;
+        at += good ? length : 1u;
+        if (letter >= 0x10000u) {
+            letter -= 0x10000u;
+            add(0xd800u + (letter >> 10u & 0x3ffu));
+            letter = 0xdc00u + (letter & 0x3ffu);
+        }
+        add(letter);
+    }
+    return wide;
+}
+
+// Writes records among a program's constants.
+class FactWriter {
+public:
+    explicit FactWriter(ScriptImage &image) : image_(image) {}
+
+    std::uint32_t Reserve(std::uint32_t bytes) {
+        const auto address = static_cast<std::uint32_t>(
+                ConstantBase + image_.constants.size() * 4u);
+        image_.constants.resize(image_.constants.size() + bytes / 4u, 0u);
+        return address;
+    }
+    void Set(std::uint32_t address, std::uint32_t word) {
+        image_.constants[(address - ConstantBase) / 4u] = word;
+    }
+    std::uint32_t Get(std::uint32_t address) const {
+        return image_.constants[(address - ConstantBase) / 4u];
+    }
+    void Set(std::uint32_t address, const GmVec3 &vector) {
+        Set(address, Bits(vector.x));
+        Set(address + 4u, Bits(vector.y));
+        Set(address + 8u, Bits(vector.z));
+    }
+    void SetText(std::uint32_t address, const std::string &text) {
+        const std::uint32_t added = AddScriptText(image_, Wide(text));
+        Set(address, Get(added));
+        Set(address + 4u, Get(added + 4u));
+    }
+    void SetList(std::uint32_t address,
+                 const std::vector<std::uint32_t> &elements) {
+        const std::uint32_t list =
+                Reserve(static_cast<std::uint32_t>(elements.size()) * 4u);
+        for (std::size_t index = 0u; index < elements.size(); ++index) {
+            Set(list + static_cast<std::uint32_t>(index) * 4u,
+                elements[index]);
+        }
+        Set(address, static_cast<std::uint32_t>(elements.size()));
+        Set(address + 4u, elements.empty() ? 0u : list);
+    }
+
+private:
+    ScriptImage &image_;
+};
+
+std::vector<std::uint32_t> Addresses(std::uint32_t first, std::size_t count,
+                                     std::uint32_t bytes) {
+    std::vector<std::uint32_t> addresses(count);
+    for (std::size_t index = 0u; index < count; ++index) {
+        addresses[index] = first + static_cast<std::uint32_t>(index) * bytes;
+    }
+    return addresses;
+}
+
+template <class Named, class NameOf>
+std::uint32_t WriteNames(FactWriter &out, const std::vector<Named> &list,
+                         NameOf name) {
+    const std::uint32_t first = out.Reserve(
+            static_cast<std::uint32_t>(list.size()) * named_record::Bytes);
+    for (std::size_t index = 0u; index < list.size(); ++index) {
+        const std::uint32_t record =
+                first + static_cast<std::uint32_t>(index) * named_record::Bytes;
+        out.SetText(record + named_record::Name, name(list[index]));
+        out.Set(record + named_record::Number,
+                static_cast<std::uint32_t>(index));
+    }
+    return first;
+}
+
+std::uint32_t WriteClip(FactWriter &out, const TMUnlimiterMediaClip &clip) {
+    const std::uint32_t record = out.Reserve(clip_record::Bytes);
+    out.SetText(record + clip_record::Name, clip.name);
+    std::vector<std::uint32_t> tracks;
+    for (const TMUnlimiterMediaTrack &track : clip.tracks) {
+        tracks.push_back(out.Reserve(track_record::Bytes));
+        out.SetText(tracks.back() + track_record::Name, track.name);
+        std::vector<std::uint32_t> blocks;
+        for (const TMUnlimiterMediaBlock &block : track.blocks) {
+            const std::uint32_t at = out.Reserve(clip_block_record::Bytes);
+            out.Set(at + clip_block_record::Type, block.type);
+            out.Set(at + clip_block_record::Start, Bits(block.start));
+            out.Set(at + clip_block_record::End, Bits(block.end));
+            out.SetText(at + clip_block_record::Text, block.text);
+            out.Set(at + clip_block_record::VertexCount, block.vertexCount);
+            out.Set(at + clip_block_record::Clip, record);
+            blocks.push_back(at);
+        }
+        out.SetList(tracks.back() + track_record::Blocks, blocks);
+    }
+    out.SetList(record + clip_record::Tracks, tracks);
+    return record;
+}
+
+std::uint32_t WriteClips(FactWriter &out,
+                         const std::vector<TMUnlimiterMediaClip> &clips) {
+    const std::uint32_t record = out.Reserve(clip_group_record::Bytes);
+    std::vector<std::uint32_t> list;
+    for (const TMUnlimiterMediaClip &clip : clips) {
+        list.push_back(WriteClip(out, clip));
+    }
+    out.SetList(record + clip_group_record::Clips, list);
+    return record;
+}
+
+void WriteBlock(FactWriter &out, const TMUnlimiterScriptBlock &block,
+                std::uint32_t record, std::uint32_t number,
+                std::uint32_t groups) {
+    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+        out.Set(record + block_record::Coordinate + axis * 4u,
+                block.coordinate[axis]);
+    }
+    out.Set(record + block_record::Direction, block.direction);
+    out.Set(record + block_record::BlockType, block.blockType);
+    out.Set(record + block_record::WaypointType, block.waypointType);
+    out.SetText(record + block_record::Identifiers, block.name);
+    out.SetText(record + block_record::Identifiers + 8u, block.collection);
+    out.SetText(record + block_record::Identifiers + 16u, block.author);
+
+    const TMUnlimiterBlockChange &change = block.change;
+    std::uint32_t applied = 0u;
+    const auto mark = [&](bool holds, std::uint32_t bit) {
+        if (holds) applied |= bit;
+    };
+    mark(block.hasOffset, BlockHasOffset);
+    mark(block.hasRotation, BlockHasRotation);
+    mark(block.hasScale, BlockHasScale);
+    mark(change.motion != nullptr && !change.motion->keys.empty(), BlockMoves);
+    mark(block.hasOrigin, BlockHasOrigin);
+    mark(change.motion != nullptr, BlockIsDynamic);
+    mark(change.invisible, BlockIsInvisible);
+    mark(change.noCollision, BlockHasNoCollision);
+    mark(!block.trigger, BlockHasPicture);
+    mark(applied != BlockHasPicture || !block.groups.empty() ||
+                 block.spawnMethod != 0u || block.triggerMethod != 0u ||
+                 block.respawnMethod != 0u,
+         BlockHasSettings);
+    out.Set(record + block_record::Applied, applied);
+    out.Set(record + block_record::Offset, change.offset);
+    out.Set(record + block_record::Rotation, change.rotation);
+    out.Set(record + block_record::Scale, change.scale);
+    out.Set(record + block_record::OriginOffset, change.origin);
+    std::vector<std::uint32_t> list;
+    for (const std::uint32_t group : block.groups) {
+        list.push_back(groups + group * named_record::Bytes);
+    }
+    out.SetList(record + block_record::Groups, list);
+    out.Set(record + block_record::SpawnMethod, block.spawnMethod);
+    out.Set(record + block_record::TriggerMethod, block.triggerMethod);
+    out.Set(record + block_record::RespawnMethod, block.respawnMethod);
+    out.Set(record + block_record::Number, number);
+}
+
+// The offsets of the tuning's numbers among what the scripts use.
+std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
+    struct Property {
+        const char *type;
+        const char *name;
+        std::uint32_t offset;
+    };
+    static constexpr Property Properties[] = {
+#define FV_SCRIPT_PROPERTY(type, name, offset) {type, name, offset},
+            FOREVERVALIDATOR_SCRIPT_PROPERTIES(FV_SCRIPT_PROPERTY)
+#undef FV_SCRIPT_PROPERTY
+    };
+    std::vector<std::uint32_t> offsets;
+    for (const Property &property : Properties) {
+        const std::string type = property.type;
+        if (type != "VehicleCarTuning") continue;
+        const std::string name = type + "." + property.name;
+        if (std::find(scripts.properties.begin(), scripts.properties.end(),
+                      name) != scripts.properties.end() &&
+            std::find(offsets.begin(), offsets.end(), property.offset) ==
+                    offsets.end()) {
+            offsets.push_back(property.offset);
+        }
+    }
+    return offsets;
+}
+
+}  // namespace
+
+std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
+        const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
+        const std::function<void(std::size_t set, RaceCarSetup &car)>
+                &runSet) {
+    auto result = std::make_shared<RaceScriptPlan>();
+    RaceScriptPlan &plan = *result;
+    const TMUnlimiterMapScripts none;
+    const TMUnlimiterMapScripts &scripts =
+            clips.scripts != nullptr ? *clips.scripts : none;
+    plan.image = scripts.image;
+    FactWriter out(plan.image);
+    ScriptFacts &facts = plan.facts;
+
+    const std::vector<std::uint32_t> offsets = TuningOffsets(scripts);
+    if (offsets.size() > host_memory::MaximumTunings) return nullptr;
+    facts.tuningCount = static_cast<std::uint32_t>(offsets.size());
+    facts.tuningOffsets = out.Reserve(facts.tuningCount * 4u);
+    facts.tuningValues = out.Reserve(
+            facts.tuningCount * static_cast<std::uint32_t>(setups.size()) * 4u);
+    for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
+        out.Set(facts.tuningOffsets + index * 4u, offsets[index]);
+        for (std::size_t setup = 0u; setup < setups.size(); ++setup) {
+            std::uint32_t word = 0u;
+            if (!ReadTuningWord(setups[setup].tuning, offsets[index], &word)) {
+                return nullptr;
+            }
+            out.Set(facts.tuningValues +
+                            (static_cast<std::uint32_t>(setup) *
+                                     facts.tuningCount +
+                             index) * 4u,
+                    word);
+        }
+    }
+
+    // The race's memory: the scripts' variables, then the host's.
+    std::uint32_t words = plan.image.globalWords;
+    const auto reserveMemory = [&words](std::uint32_t count) {
+        const std::uint32_t address =
+                ScriptMemory::Address(ScriptMemory::HeaderWords + words);
+        words += count;
+        return address;
+    };
+    facts.hostMemory = reserveMemory(host_memory::Bytes / 4u);
+    facts.tunings = reserveMemory(facts.tuningCount);
+    facts.triggerGroupCount =
+            static_cast<std::uint32_t>(clips.triggerGroups.size());
+    facts.groupsInside = reserveMemory(1u + 2u * facts.triggerGroupCount);
+
+    const auto textItself = [](const std::string &name) { return name; };
+    const auto nameOf = [](const auto &named) { return named.name; };
+    const std::uint32_t groups =
+            WriteNames(out, scripts.blockGroups, textItself);
+    const std::uint32_t sets = WriteNames(out, clips.parameterSets, nameOf);
+    facts.triggerGroups = WriteNames(out, clips.triggerGroups, nameOf);
+
+    facts.blockCount = static_cast<std::uint32_t>(scripts.blocks.size());
+    facts.blocks = out.Reserve(facts.blockCount * block_record::Bytes);
+    std::vector<std::uint32_t> blocks;
+    for (std::uint32_t index = 0u; index < facts.blockCount; ++index) {
+        const TMUnlimiterScriptBlock &block = scripts.blocks[index];
+        const std::uint32_t record =
+                facts.blocks + index * block_record::Bytes;
+        WriteBlock(out, block, record, index, groups);
+        for (std::uint32_t word = 0u; word < 12u; ++word) {
+            out.Set(record + block_record::Location + word * 4u,
+                    Bits(block.location[word]));
+        }
+        if (block.change.motion != nullptr) {
+            out.Set(record + block_record::State,
+                    reserveMemory(block_state::Bytes / 4u));
+        }
+        blocks.push_back(record);
+    }
+
+    facts.challenge = out.Reserve(challenge_record::Bytes);
+    const std::uint32_t challenge = facts.challenge;
+    out.SetList(challenge + challenge_record::Blocks, blocks);
+    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+        out.Set(challenge + challenge_record::Size + axis * 4u,
+                scripts.size[axis]);
+    }
+    out.SetText(challenge + challenge_record::Name, scripts.mapName);
+    if (!scripts.introClip.empty()) {
+        out.Set(challenge + challenge_record::IntroClip,
+                WriteClip(out, scripts.introClip.front()));
+    }
+    if (!scripts.globalClip.empty()) {
+        out.Set(challenge + challenge_record::GlobalClip,
+                WriteClip(out, scripts.globalClip.front()));
+    }
+    out.Set(challenge + challenge_record::InGameClips,
+            WriteClips(out, scripts.clips));
+    out.Set(challenge + challenge_record::EndRaceClips,
+            WriteClips(out, scripts.endClips));
+    for (std::uint32_t index = 0u; index < std::size(scripts.identifiers);
+         ++index) {
+        out.SetText(challenge + challenge_record::Identifiers + index * 8u,
+                    scripts.identifiers[index]);
+    }
+    out.SetList(challenge + challenge_record::BlockGroups,
+                Addresses(groups, scripts.blockGroups.size(),
+                          named_record::Bytes));
+    out.SetList(challenge + challenge_record::ParameterSets,
+                Addresses(sets, clips.parameterSets.size(),
+                          named_record::Bytes));
+    out.SetList(challenge + challenge_record::TriggerGroups,
+                Addresses(facts.triggerGroups, clips.triggerGroups.size(),
+                          named_record::Bytes));
+
+    facts.race = out.Reserve(race_record::Bytes);
+    out.Set(facts.race + race_record::Challenge, challenge);
+    out.Set(facts.race + race_record::InGameClipPlayer,
+            facts.hostMemory + host_memory::InGameClipPlayer);
+    out.Set(facts.race + race_record::GlobalClipPlayer,
+            facts.hostMemory + host_memory::GlobalClipPlayer);
+
+    // Which of the scripts' numbers a set writes: those that come out the same
+    // from two different cars.
+    facts.tuningsOfSets = out.Reserve(
+            static_cast<std::uint32_t>(clips.parameterSets.size()) * 4u);
+    for (std::size_t set = 0u; set < clips.parameterSets.size(); ++set) {
+        std::uint32_t mask = 0u;
+        for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
+            std::uint32_t words[2] = {0u, 1u};
+            for (std::uint32_t &word : words) {
+                RaceCarSetup car;
+                WriteTuningWord(offsets[index], word, car.tuning);
+                runSet(set, car);
+                ReadTuningWord(car.tuning, offsets[index], &word);
+            }
+            if (words[0] == words[1]) mask |= 1u << index;
+        }
+        RaceCarSetup cars[2];
+        cars[1].gravity = {1.0f, 1.0f, 1.0f};
+        for (RaceCarSetup &car : cars) runSet(set, car);
+        if (cars[0].gravity.x == cars[1].gravity.x ||
+            cars[0].gravity.y == cars[1].gravity.y ||
+            cars[0].gravity.z == cars[1].gravity.z) {
+            mask |= host_memory::SetsGravity;
+        }
+        out.Set(facts.tuningsOfSets + static_cast<std::uint32_t>(set) * 4u,
+                mask);
+    }
+
+    for (const TMUnlimiterTriggerGroup &group : clips.triggerGroups) {
+        plan.groups.push_back({group.conditionScript, group.enterScript,
+                               group.insideScript, group.leaveScript});
+    }
+    plan.image.globalWords = words;
+    plan.image.memoryWords = ScriptMemory::HeaderWords + words + HeapWords;
+    plan.image.stackWords = StackWords;
+    return result;
+}

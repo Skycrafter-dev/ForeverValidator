@@ -22,6 +22,8 @@ struct RecordedDrive {
     std::vector<std::uint8_t> clipStartDelays;
     // ReplaySimulationDefinition::ticksWithoutFrame.
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // ReplaySimulationDefinition::ticksWithMoreFrames.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
     // Whether the drive gives every recorded position that was looked at.
     bool repeats = false;
 };

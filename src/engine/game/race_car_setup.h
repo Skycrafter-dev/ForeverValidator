@@ -2,6 +2,7 @@
 #define TMNF_RACE_CAR_SETUP_H
 
 #include <cstdint>
+#include <optional>
 
 #include "engine/core/gm_types.h"
 #include "engine/game/replay_vehicle_tuning_definition.h"
@@ -27,9 +28,6 @@ struct RaceCarSetup {
 // What a change does to a car besides its setup.
 struct RaceCarSideEffects {
     GmVec3 addedSpeed{0.0f, 0.0f, 0.0f};  // in the map's axes
-    // The mod works out the car's body (mass, inertia, centre and such) again.
-    // Changes that do not affect the body leave it as it is.
-    bool updatesBody = false;
 };
 
 // Whether two setups agree in everything a map can change, bit for bit.
@@ -40,8 +38,23 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b);
 RaceCarSetup AnyRaceCar();
 
 // Applies one change of a version 2.0 parameter set. False: not simulated.
+// Right after some changes the mod works out the car's body (mass, inertia,
+// centre and such) again: `body` is then the car as it is at that moment.
 bool ApplyParameter(const TMUnlimiterParameterChange &change,
                     const RaceCarSetup &original, RaceCarSetup &car,
-                    RaceCarSideEffects &effects);
+                    RaceCarSideEffects &effects,
+                    std::optional<RaceCarSetup> &body);
+
+// Whether the body of `a` is that of `b`, of which only what belongs to the
+// body itself is known to be the same: the gravity and the air's friction, that
+// the body also takes, can have changed since.
+bool SameBodyInAir(const RaceCarSetup &a, const RaceCarSetup &b);
+
+// The numbers of a tuning by where the game keeps them in its own, in bytes.
+// False for a place whose number is not simulated or no number.
+bool ReadTuningWord(const ReplayVehicleTuningDefinition &tuning,
+                    std::uint32_t offset, std::uint32_t *word);
+bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
+                     ReplayVehicleTuningDefinition &tuning);
 
 #endif

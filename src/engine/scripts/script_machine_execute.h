@@ -1,0 +1,639 @@
+#ifndef FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_MACHINE_EXECUTE_H
+#define FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_MACHINE_EXECUTE_H
+
+#include "engine/scripts/script_machine.h"
+
+namespace forevervalidator::scripts {
+
+// Both functions follow asCContext::ExecuteNext of AngelScript 2.37 on 32 bit
+// processors. The frame's place n is fp - n; the stack grows down.
+template <class Host>
+FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
+    std::uint32_t left = Budget;
+    while (state_ == ScriptResult::Running) {
+        if (left-- == 0u) {
+            Stop(ScriptResult::TooLong);
+            return;
+        }
+        const ScriptOp &op = program_.code[pc_];
+        ++pc_;
+        switch (static_cast<Op>(op.code)) {
+        case Op::PopPtr: ++sp_; break;
+        case Op::PshGPtr:
+        case Op::PshG4: Push(Load(op.value)); break;
+        case Op::PshC4:
+        case Op::TYPEID:
+        case Op::OBJTYPE:
+        case Op::PGA:
+        case Op::FuncPtr: Push(op.value); break;
+        case Op::PshV4:
+        case Op::PshVPtr: Push(Word(op.a)); break;
+        case Op::PSF: Push(AddressOf(op.a)); break;
+        case Op::VAR:
+            Push(static_cast<std::uint32_t>(std::int32_t{op.a}));
+            break;
+        case Op::PshNull: Push(0u); break;
+        case Op::PshRPtr: Push(static_cast<std::uint32_t>(value_)); break;
+        case Op::PopRPtr: value_ = Pop(); break;
+        case Op::PshC8:
+            Push(op.second);
+            Push(op.value);
+            break;
+        case Op::PshV8: {
+            const std::uint64_t value = Wide(op.a);
+            Push(static_cast<std::uint32_t>(value >> 32u));
+            Push(static_cast<std::uint32_t>(value));
+            break;
+        }
+        case Op::SwapPtr: {
+            const std::uint32_t word = Top();
+            Top() = Top(1u);
+            Top(1u) = word;
+            break;
+        }
+        case Op::RDSPtr: Top() = Load(Top()); break;
+        case Op::ADDSi:
+            if (Top() == 0u) {
+                Raise();
+            } else {
+                Top() += static_cast<std::uint32_t>(std::int32_t{op.a});
+            }
+            break;
+        case Op::CHKREF:
+            if (Top() == 0u) Raise();
+            break;
+        case Op::ChkRefS:
+            if (Load(Top()) == 0u) Raise();
+            break;
+        case Op::ChkNullS:
+            if (Top(static_cast<std::uint16_t>(op.a)) == 0u) Raise();
+            break;
+        case Op::ChkNullV:
+            if (Word(op.a) == 0u) Raise();
+            break;
+        case Op::GETOBJ: {
+            std::uint32_t &at = Top(static_cast<std::uint16_t>(op.a));
+            std::uint32_t &variable = Word(static_cast<std::int32_t>(at));
+            at = variable;
+            variable = 0u;
+            break;
+        }
+        case Op::GETOBJREF: {
+            std::uint32_t &at = Top(static_cast<std::uint16_t>(op.a));
+            at = Word(static_cast<std::int32_t>(at));
+            break;
+        }
+        case Op::GETREF: {
+            std::uint32_t &at = Top(static_cast<std::uint16_t>(op.a));
+            at = AddressOf(static_cast<std::int32_t>(at));
+            break;
+        }
+        case Op::ClrVPtr: Word(op.a) = 0u; break;
+        case Op::STOREOBJ:
+            Word(op.a) = object_;
+            object_ = 0u;
+            break;
+        case Op::LOADOBJ:
+            object_ = Word(op.a);
+            Word(op.a) = 0u;
+            break;
+
+        case Op::CALL: Enter(op.value); break;
+        case Op::CALLINTF: EnterMethod(op.value, op.second); break;
+        case Op::RET: Leave(); break;
+        case Op::CALLSYS:
+        case Op::Thiscall1:
+            if (op.b != 0 && Top() == 0u) {
+                Raise();
+            } else {
+                CallHost(op, static_cast<std::uint16_t>(op.a));
+            }
+            break;
+
+        case Op::JMP: pc_ = op.value; break;
+        case Op::JZ:
+            if (Order() == 0) pc_ = op.value;
+            break;
+        case Op::JNZ:
+            if (Order() != 0) pc_ = op.value;
+            break;
+        case Op::JS:
+            if (Order() < 0) pc_ = op.value;
+            break;
+        case Op::JNS:
+            if (Order() >= 0) pc_ = op.value;
+            break;
+        case Op::JP:
+            if (Order() > 0) pc_ = op.value;
+            break;
+        case Op::JNP:
+            if (Order() <= 0) pc_ = op.value;
+            break;
+        case Op::JLowZ:
+            if ((value_ & 0xffu) == 0u) pc_ = op.value;
+            break;
+        case Op::JLowNZ:
+            if ((value_ & 0xffu) != 0u) pc_ = op.value;
+            break;
+        case Op::JMPP:
+            // The linker has counted the jumps that follow.
+            if (Word(op.a) < op.value) {
+                pc_ += Word(op.a);
+            } else {
+                Refuse();
+            }
+            break;
+
+        case Op::TZ: value_ = Order() == 0 ? 1u : 0u; break;
+        case Op::TNZ: value_ = Order() != 0 ? 1u : 0u; break;
+        case Op::TS: value_ = Order() < 0 ? 1u : 0u; break;
+        case Op::TNS: value_ = Order() >= 0 ? 1u : 0u; break;
+        case Op::TP: value_ = Order() > 0 ? 1u : 0u; break;
+        case Op::TNP: value_ = Order() <= 0 ? 1u : 0u; break;
+        case Op::ClrHi: value_ &= ~std::uint64_t{0xffffff00u}; break;
+
+        case Op::CMPi: Compare(Whole(op.a), Whole(op.b)); break;
+        case Op::CMPu:
+        case Op::CmpPtr: Compare(Word(op.a), Word(op.b)); break;
+        case Op::CMPf: Compare(Real(op.a), Real(op.b)); break;
+        case Op::CMPIi:
+            Compare(Whole(op.a), static_cast<std::int32_t>(op.value));
+            break;
+        case Op::CMPIu: Compare(Word(op.a), op.value); break;
+        case Op::CMPIf:
+            Compare(Real(op.a), math::FloatOf(op.value));
+            break;
+
+        case Op::SetV1:
+        case Op::SetV2:
+        case Op::SetV4: Word(op.a) = op.value; break;
+        case Op::SetV8:
+            Word(op.a) = op.value;
+            Word(op.a - 1) = op.second;
+            break;
+        case Op::SetG4: Store(op.value, 4u, op.second); break;
+        case Op::CpyVtoV4: Word(op.a) = Word(op.b); break;
+        case Op::CpyVtoV8: SetWide(op.a, Wide(op.b)); break;
+        case Op::CpyVtoR4:
+            value_ = (value_ & ~std::uint64_t{0xffffffffu}) | Word(op.a);
+            break;
+        case Op::CpyVtoR8: value_ = Wide(op.a); break;
+        case Op::CpyVtoG4: Store(op.value, 4u, Word(op.a)); break;
+        case Op::CpyRtoV4:
+            Word(op.a) = static_cast<std::uint32_t>(value_);
+            break;
+        case Op::CpyRtoV8: SetWide(op.a, value_); break;
+        case Op::CpyGtoV4: Word(op.a) = Load(op.value); break;
+        case Op::LdGRdR4:
+            value_ = op.value;
+            Word(op.a) = Load(op.value);
+            break;
+        case Op::LDG: value_ = op.value; break;
+        case Op::LDV: value_ = AddressOf(op.a); break;
+        case Op::LoadThisR:
+        case Op::LoadRObjR: {
+            const bool own = static_cast<Op>(op.code) == Op::LoadThisR;
+            const std::uint32_t object = own ? Word(0) : Word(op.a);
+            if (object == 0u) {
+                Raise();
+            } else {
+                value_ = object + static_cast<std::uint32_t>(
+                                          std::int32_t{own ? op.a : op.b});
+            }
+            break;
+        }
+        case Op::LoadVObjR:
+            value_ = AddressOf(op.a) +
+                     static_cast<std::uint32_t>(std::int32_t{op.b});
+            break;
+        case Op::WRTV1:
+            Store(static_cast<std::uint32_t>(value_), 1u, Word(op.a));
+            break;
+        case Op::WRTV2:
+            Store(static_cast<std::uint32_t>(value_), 2u, Word(op.a));
+            break;
+        case Op::WRTV4:
+            Store(static_cast<std::uint32_t>(value_), 4u, Word(op.a));
+            break;
+        case Op::RDR1:
+            Word(op.a) = Load(static_cast<std::uint32_t>(value_), 1u);
+            break;
+        case Op::RDR2:
+            Word(op.a) = Load(static_cast<std::uint32_t>(value_), 2u);
+            break;
+        case Op::RDR4:
+            Word(op.a) = Load(static_cast<std::uint32_t>(value_));
+            break;
+
+        case Op::NOT: Word(op.a) = Word(op.a) == 0u ? 1u : 0u; break;
+        case Op::NEGi: Word(op.a) = 0u - Word(op.a); break;
+        case Op::NEGf: Word(op.a) ^= 0x80000000u; break;
+        case Op::IncVi: ++Word(op.a); break;
+        case Op::DecVi: --Word(op.a); break;
+        case Op::INCi:
+        case Op::DECi: {
+            const std::uint32_t at = static_cast<std::uint32_t>(value_);
+            const std::uint32_t old = Load(at);
+            Store(at, 4u,
+                  static_cast<Op>(op.code) == Op::INCi ? old + 1u : old - 1u);
+            break;
+        }
+        case Op::ADDi: Word(op.a) = Word(op.b) + Word(op.c); break;
+        case Op::SUBi: Word(op.a) = Word(op.b) - Word(op.c); break;
+        case Op::MULi: Word(op.a) = Word(op.b) * Word(op.c); break;
+        case Op::ADDIi: Word(op.a) = Word(op.b) + op.value; break;
+        case Op::SUBIi: Word(op.a) = Word(op.b) - op.value; break;
+        case Op::MULIi: Word(op.a) = Word(op.b) * op.value; break;
+        case Op::ADDf: SetReal(op.a, Real(op.b) + Real(op.c)); break;
+        case Op::SUBf: SetReal(op.a, Real(op.b) - Real(op.c)); break;
+        case Op::MULf: SetReal(op.a, Real(op.b) * Real(op.c)); break;
+        case Op::DIVf:
+            if (Real(op.c) == 0.0f) {
+                Raise();
+            } else {
+                SetReal(op.a, Real(op.b) / Real(op.c));
+            }
+            break;
+        case Op::ADDIf:
+            SetReal(op.a, Real(op.b) + math::FloatOf(op.value));
+            break;
+        case Op::SUBIf:
+            SetReal(op.a, Real(op.b) - math::FloatOf(op.value));
+            break;
+        case Op::MULIf:
+            SetReal(op.a, Real(op.b) * math::FloatOf(op.value));
+            break;
+        case Op::BAND: Word(op.a) = Word(op.b) & Word(op.c); break;
+        case Op::BOR: Word(op.a) = Word(op.b) | Word(op.c); break;
+        case Op::BXOR: Word(op.a) = Word(op.b) ^ Word(op.c); break;
+        case Op::BNOT: Word(op.a) = ~Word(op.a); break;
+        case Op::iTOf:
+            SetReal(op.a, static_cast<float>(Whole(op.a)));
+            break;
+        case Op::uTOf: SetReal(op.a, static_cast<float>(Word(op.a))); break;
+        case Op::fTOi:
+        case Op::fTOu:
+            Word(op.a) = static_cast<std::uint32_t>(
+                    math::ToInt32(static_cast<double>(Real(op.a))));
+            break;
+
+        case Op::SUSPEND:
+        case Op::JitEntry: break;
+        default: ExecuteRare(op); break;
+        }
+    }
+}
+
+namespace detail {
+
+// False if the result does not fit, as in AngelScript.
+template <class Whole>
+FV_SCRIPT_HD bool WholePower(bool negativePower, std::uint64_t size,
+                             bool negativeBase, Whole power,
+                             std::uint64_t limit, std::uint64_t *result) {
+    *result = 0u;
+    if (negativePower) return size != 0u;
+    if (power == Whole{0}) {
+        *result = 1u;
+        return size != 0u;
+    }
+    if (size == 0u) return true;
+    std::uint64_t product = 1u;
+    const bool odd = (power & Whole{1}) != Whole{0};
+    if (size > 1u) {
+        for (Whole count = Whole{0}; count < power; ++count) {
+            if (product > limit / size) return false;
+            product *= size;
+        }
+    }
+    *result = negativeBase && odd ? 0u - product : product;
+    return true;
+}
+
+}  // namespace detail
+
+// Numbers of 64 bits, divisions of whole numbers, objects.
+template <class Host>
+FV_SCRIPT_CALL void ScriptMachine<Host>::ExecuteRare(const ScriptOp &op) {
+    constexpr std::uint32_t lowest32 = 0x80000000u;
+    constexpr std::uint64_t lowest64 = std::uint64_t{1} << 63u;
+    const std::uint32_t at = static_cast<std::uint32_t>(value_);
+    switch (static_cast<Op>(op.code)) {
+    case Op::ALLOC: {
+        const std::uint32_t words = static_cast<std::uint16_t>(op.a);
+        if (op.b != 0) {
+            const std::uint32_t object = NewObject(Type(op.value).element);
+            if (!Runs()) break;
+            const std::uint32_t place = Top(words - 1u);
+            if (place != 0u) Store(place, 4u, object);
+            Push(object);
+            Enter(op.second - 1u);
+            break;
+        }
+        const std::uint32_t memory = Allocate(Type(op.value).bytes);
+        if (!Runs()) break;
+        if (op.second != 0u) {
+            Push(memory);
+            host_.Call(*this, op.second - 1u, op.value);
+            sp_ += words;
+        }
+        const std::uint32_t place = Pop();
+        if (place != 0u) Store(place, 4u, Runs() ? memory : 0u);
+        break;
+    }
+    case Op::FREE: FreeVariable(op.a, op.value); break;
+    case Op::REFCPY: {
+        const std::uint32_t place = Pop();
+        const std::uint32_t object = Top();
+        CopyHandle(op.value, Load(place), object);
+        Store(place, 4u, object);
+        break;
+    }
+    case Op::RefCpyV: {
+        const std::uint32_t object = Top();
+        CopyHandle(op.value, Word(op.a), object);
+        Word(op.a) = object;
+        break;
+    }
+    case Op::COPY: {
+        const std::uint32_t to = Pop();
+        const std::uint32_t from = Top();
+        if (to == 0u || from == 0u) {
+            Raise();
+            break;
+        }
+        Copy(to, from, static_cast<std::uint16_t>(op.a) * 4u);
+        Top() = to;
+        break;
+    }
+    case Op::Cast: {
+        const std::uint32_t place = Pop();
+        const std::uint32_t object = place == 0u ? 0u : Load(place);
+        const std::uint32_t type = object == 0u ? 0u : Load(object);
+        if (type != 0u && type <= program_.classCount && Runs() &&
+            IsA(type - 1u, op.value)) {
+            Keep(object);
+            object_ = object;
+        }
+        break;
+    }
+    case Op::CallPtr: {
+        const std::uint32_t function = Word(op.a);
+        if (function < FunctionBase ||
+            function - FunctionBase >= program_.functionCount) {
+            Raise();
+        } else {
+            Enter(function - FunctionBase);
+        }
+        break;
+    }
+    case Op::AllocMem: Word(op.a) = Allocate(op.value); break;
+    case Op::SetListSize:
+        Store(Word(op.a) + op.value, 4u, op.second);
+        break;
+    case Op::PshListElmnt: Push(Word(op.a) + op.value); break;
+
+    case Op::WRTV8: StoreWide(at, Wide(op.a)); break;
+    case Op::RDR8: SetWide(op.a, LoadWide(at)); break;
+    case Op::INCi8: Store(at, 1u, Load(at, 1u) + 1u); break;
+    case Op::DECi8: Store(at, 1u, Load(at, 1u) - 1u); break;
+    case Op::INCi16: Store(at, 2u, Load(at, 2u) + 1u); break;
+    case Op::DECi16: Store(at, 2u, Load(at, 2u) - 1u); break;
+    case Op::INCi64: StoreWide(at, LoadWide(at) + 1u); break;
+    case Op::DECi64: StoreWide(at, LoadWide(at) - 1u); break;
+    case Op::INCf: StoreReal(at, LoadReal(at) + 1.0f); break;
+    case Op::DECf: StoreReal(at, LoadReal(at) - 1.0f); break;
+    case Op::INCd:
+    case Op::DECd: {
+        const double step = static_cast<Op>(op.code) == Op::INCd ? 1.0 : -1.0;
+        const double old = math::DoubleOf(LoadWide(at));
+        StoreWide(at, math::BitsOf(math::Round24(old + step)));
+        break;
+    }
+
+    // The processor uses the lowest five or six bits of what it shifts by.
+    case Op::BSLL: Word(op.a) = Word(op.b) << (Word(op.c) & 31u); break;
+    case Op::BSRL: Word(op.a) = Word(op.b) >> (Word(op.c) & 31u); break;
+    case Op::BSRA: {
+        const std::uint32_t value = Word(op.b);
+        const std::uint32_t by = Word(op.c) & 31u;
+        const std::uint32_t sign = 0u - (value >> 31u);
+        Word(op.a) = by == 0u ? value : (value >> by) | (sign << (32u - by));
+        break;
+    }
+    case Op::DIVi:
+    case Op::MODi: {
+        const std::int32_t left = Whole(op.b);
+        const std::int32_t right = Whole(op.c);
+        if (right == 0 || (right == -1 && Word(op.b) == lowest32)) {
+            Raise();
+            break;
+        }
+        Word(op.a) = static_cast<std::uint32_t>(
+                static_cast<Op>(op.code) == Op::DIVi ? left / right
+                                                     : left % right);
+        break;
+    }
+    case Op::DIVu:
+    case Op::MODu: {
+        const std::uint32_t left = Word(op.b);
+        const std::uint32_t right = Word(op.c);
+        if (right == 0u) {
+            Raise();
+            break;
+        }
+        Word(op.a) = static_cast<Op>(op.code) == Op::DIVu ? left / right
+                                                          : left % right;
+        break;
+    }
+    case Op::MODf:
+        if (Real(op.c) == 0.0f) {
+            Raise();
+            break;
+        }
+        SetReal(op.a, static_cast<float>(math::Remainder(
+                              static_cast<double>(Real(op.b)),
+                              static_cast<double>(Real(op.c)))));
+        break;
+    case Op::POWf: {
+        const float result = math::Pow(Real(op.b), Real(op.c));
+        SetReal(op.a, result);
+        if (math::BitsOf(result) == 0x7f800000u) Raise();
+        break;
+    }
+    case Op::POWi:
+    case Op::POWu: {
+        const bool sign = static_cast<Op>(op.code) == Op::POWi;
+        const bool negative = sign && Whole(op.b) < 0;
+        const std::uint32_t size = negative ? 0u - Word(op.b) : Word(op.b);
+        std::uint64_t result = 0u;
+        const bool fits = detail::WholePower(
+                sign && Whole(op.c) < 0, size, negative, Word(op.c),
+                sign ? std::uint64_t{0x7fffffffu} : std::uint64_t{0xffffffffu},
+                &result);
+        Word(op.a) = static_cast<std::uint32_t>(fits ? result : 0u);
+        if (!fits) Raise();
+        break;
+    }
+
+    case Op::sbTOi:
+        Word(op.a) = ((Word(op.a) & 0xffu) ^ 0x80u) - 0x80u;
+        break;
+    case Op::swTOi:
+        Word(op.a) = ((Word(op.a) & 0xffffu) ^ 0x8000u) - 0x8000u;
+        break;
+    case Op::ubTOi:
+    case Op::iTOb: Word(op.a) &= 0xffu; break;
+    case Op::uwTOi:
+    case Op::iTOw: Word(op.a) &= 0xffffu; break;
+    case Op::dTOi:
+    case Op::dTOu:
+        Word(op.a) = static_cast<std::uint32_t>(math::ToInt32(Double(op.b)));
+        break;
+    case Op::dTOf: SetReal(op.a, static_cast<float>(Double(op.b))); break;
+    case Op::iTOd: SetDouble(op.a, static_cast<double>(Whole(op.b))); break;
+    case Op::uTOd: {
+        const std::uint32_t value = Word(op.b);
+        const double wide = static_cast<double>(value);
+        SetDouble(op.a, value < lowest32 ? wide : math::Round24(wide));
+        break;
+    }
+    case Op::fTOd: SetDouble(op.a, static_cast<double>(Real(op.b))); break;
+    case Op::i64TOi: Word(op.a) = Word(op.b); break;
+    case Op::uTOi64: SetWide(op.a, Word(op.b)); break;
+    case Op::iTOi64:
+        SetWide(op.a, static_cast<std::uint64_t>(std::int64_t{Whole(op.b)}));
+        break;
+    case Op::fTOi64:
+    case Op::fTOu64:
+        SetWide(op.a, static_cast<std::uint64_t>(math::ToInt64(
+                              static_cast<double>(Real(op.b)))));
+        break;
+    case Op::dTOi64:
+    case Op::dTOu64:
+        SetWide(op.a,
+                static_cast<std::uint64_t>(math::ToInt64(Double(op.a))));
+        break;
+    case Op::i64TOf:
+        SetReal(op.a, static_cast<float>(
+                              static_cast<std::int64_t>(Wide(op.b))));
+        break;
+    case Op::u64TOf: SetReal(op.a, static_cast<float>(Wide(op.b))); break;
+    case Op::i64TOd:
+        SetDouble(op.a, static_cast<double>(
+                                static_cast<std::int64_t>(Wide(op.a))));
+        break;
+    case Op::u64TOd: {
+        const std::uint64_t value = Wide(op.a);
+        const double wide = static_cast<double>(value);
+        SetDouble(op.a, value < lowest64 ? wide : math::Round24(wide));
+        break;
+    }
+
+    case Op::NEGd: Word(op.a - 1) ^= 0x80000000u; break;
+    case Op::ADDd:
+        SetDouble(op.a, math::Round24(Double(op.b) + Double(op.c)));
+        break;
+    case Op::SUBd:
+        SetDouble(op.a, math::Round24(Double(op.b) - Double(op.c)));
+        break;
+    case Op::MULd:
+        SetDouble(op.a, math::Round24(Double(op.b) * Double(op.c)));
+        break;
+    case Op::DIVd:
+        if (Double(op.c) == 0.0) {
+            Raise();
+            break;
+        }
+        SetDouble(op.a, math::Round24(Double(op.b) / Double(op.c)));
+        break;
+    case Op::MODd:
+        if (Double(op.c) == 0.0) {
+            Raise();
+            break;
+        }
+        SetDouble(op.a, math::Remainder(Double(op.b), Double(op.c)));
+        break;
+    case Op::POWd:
+    case Op::POWdi: {
+        const double power = static_cast<Op>(op.code) == Op::POWd
+                                     ? Double(op.c)
+                                     : static_cast<double>(Whole(op.c));
+        const double result = math::PowWide(Double(op.b), power);
+        SetDouble(op.a, result);
+        if (result == math::Infinity()) Raise();
+        break;
+    }
+    case Op::CMPd: Compare(Double(op.a), Double(op.b)); break;
+    case Op::CMPi64:
+        Compare(static_cast<std::int64_t>(Wide(op.a)),
+                static_cast<std::int64_t>(Wide(op.b)));
+        break;
+    case Op::CMPu64: Compare(Wide(op.a), Wide(op.b)); break;
+
+    case Op::NEGi64: SetWide(op.a, 0u - Wide(op.a)); break;
+    case Op::BNOT64: SetWide(op.a, ~Wide(op.a)); break;
+    case Op::ADDi64: SetWide(op.a, Wide(op.b) + Wide(op.c)); break;
+    case Op::SUBi64: SetWide(op.a, Wide(op.b) - Wide(op.c)); break;
+    case Op::MULi64: SetWide(op.a, Wide(op.b) * Wide(op.c)); break;
+    case Op::BAND64: SetWide(op.a, Wide(op.b) & Wide(op.c)); break;
+    case Op::BOR64: SetWide(op.a, Wide(op.b) | Wide(op.c)); break;
+    case Op::BXOR64: SetWide(op.a, Wide(op.b) ^ Wide(op.c)); break;
+    case Op::BSLL64: SetWide(op.a, Wide(op.b) << (Word(op.c) & 63u)); break;
+    case Op::BSRL64: SetWide(op.a, Wide(op.b) >> (Word(op.c) & 63u)); break;
+    case Op::BSRA64: {
+        const std::uint64_t value = Wide(op.b);
+        const std::uint32_t by = Word(op.c) & 63u;
+        const std::uint64_t sign = std::uint64_t{0} - (value >> 63u);
+        SetWide(op.a,
+                by == 0u ? value : (value >> by) | (sign << (64u - by)));
+        break;
+    }
+    case Op::DIVi64:
+    case Op::MODi64: {
+        const std::int64_t left = static_cast<std::int64_t>(Wide(op.b));
+        const std::int64_t right = static_cast<std::int64_t>(Wide(op.c));
+        if (right == 0 || (right == -1 && Wide(op.b) == lowest64)) {
+            Raise();
+            break;
+        }
+        SetWide(op.a, static_cast<std::uint64_t>(
+                              static_cast<Op>(op.code) == Op::DIVi64
+                                      ? left / right
+                                      : left % right));
+        break;
+    }
+    case Op::DIVu64:
+    case Op::MODu64: {
+        const std::uint64_t left = Wide(op.b);
+        const std::uint64_t right = Wide(op.c);
+        if (right == 0u) {
+            Raise();
+            break;
+        }
+        SetWide(op.a, static_cast<Op>(op.code) == Op::DIVu64 ? left / right
+                                                             : left % right);
+        break;
+    }
+    case Op::POWi64:
+    case Op::POWu64: {
+        const bool sign = static_cast<Op>(op.code) == Op::POWi64;
+        const std::uint64_t base = Wide(op.b);
+        const std::uint64_t power = Wide(op.c);
+        const bool negative = sign && base >= lowest64;
+        std::uint64_t result = 0u;
+        const bool fits = detail::WholePower(
+                sign && power >= lowest64, negative ? 0u - base : base,
+                negative, power,
+                sign ? lowest64 - 1u : ~std::uint64_t{0}, &result);
+        SetWide(op.a, fits ? result : 0u);
+        if (!fits) Raise();
+        break;
+    }
+    default: Refuse(); break;
+    }
+}
+
+}  // namespace forevervalidator::scripts
+
+#endif

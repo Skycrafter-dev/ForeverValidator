@@ -1,0 +1,227 @@
+#ifndef TMNF_RACE_SCRIPT_FRAME_H
+#define TMNF_RACE_SCRIPT_FRAME_H
+
+#include <cstdint>
+
+#include "engine/core/gm_types.h"
+#include "engine/game/race_clip_steps.h"
+#include "engine/scripts/script_facts.h"
+#include "engine/scripts/script_host.h"
+#include "engine/scripts/script_machine.h"
+
+// What a script sees of the player when an event starts.
+struct RaceScriptPlayer {
+    std::int32_t raceTimeMs = 0;
+    std::uint32_t raceState = 0u;
+    std::uint32_t respawnCount = 0u;
+    std::uint32_t lap = 0u;
+    std::uint32_t stuntsScore = 0u;
+    float speedKmh = 0.0f;  // forwards
+};
+
+// A race's scripts and triggers, the same code for every engine. `Race` is what
+// ScriptHost asks for. The words are those of ScriptProgram::memoryWords and stackWords.
+template <class Race>
+class RaceScripts {
+public:
+    FV_SCRIPT_HD RaceScripts(
+            const forevervalidator::scripts::ScriptProgram &program,
+            const forevervalidator::scripts::ScriptFacts &facts,
+            const RaceGroupScripts *groupScripts, const RaceClipTables &tables,
+            std::uint32_t *memory, std::uint32_t *stack, Race &race)
+        : program_(program), facts_(facts), groupScripts_(groupScripts),
+          tables_(tables), memory_(memory, program.memoryWords), race_(race),
+          host_(program, facts, memory_, race),
+          machine_(program, memory_, stack, host_) {}
+
+    // Before the first event of a race, and when it starts again.
+    FV_SCRIPT_HD bool Initialise() {
+        return Good(machine_.Initialise());
+    }
+
+    // One of the events that the game itself calls, only in the module without
+    // a name.
+    FV_SCRIPT_HD bool Event(forevervalidator::scripts::ScriptEvent event,
+                            const RaceScriptPlayer &player,
+                            std::uint32_t second = 0u,
+                            std::uint32_t arguments = 1u) {
+        if (program_.mainModule >= program_.moduleCount) return true;
+        const std::uint32_t function =
+                program_.modules[program_.mainModule]
+                        .events[static_cast<std::uint32_t>(event)];
+        if (function ==
+            forevervalidator::scripts::ScriptModuleInfo::None) {
+            return true;
+        }
+        Show(player);
+        const std::uint32_t words[2] = {facts_.race, second};
+        return Good(machine_.Run(function, words, arguments));
+    }
+
+    // A drawn frame: onTick, then the triggers. The mod takes the car's place
+    // before either.
+    FV_SCRIPT_HD bool Frame(const GmIso4 &car,
+                            const RaceScriptPlayer &player) {
+        if (!Event(forevervalidator::scripts::ScriptEvent::Tick, player)) {
+            return false;
+        }
+        if (tables_.boxCount == 0u) return true;
+        return Triggers(race_clips::CarPoint(tables_, car), player);
+    }
+
+    FV_SCRIPT_HD std::uint32_t Returned() const {
+        return machine_.Returned();
+    }
+
+private:
+    using Result = forevervalidator::scripts::ScriptResult;
+
+    FV_SCRIPT_HD bool Good(Result result) const {
+        return result == Result::Finished ||
+               (result == Result::Exception && !host_.MetUnknown());
+    }
+
+    FV_SCRIPT_HD std::uint32_t &Host(std::uint32_t offset) {
+        return *memory_.At(facts_.hostMemory + offset);
+    }
+
+    FV_SCRIPT_HD void Show(const RaceScriptPlayer &player) {
+        namespace host = forevervalidator::scripts::host_memory;
+        Host(host::RaceTime) = static_cast<std::uint32_t>(player.raceTimeMs);
+        Host(host::RaceState) = player.raceState;
+        Host(host::RespawnCount) = player.respawnCount;
+        Host(host::Lap) = player.lap;
+        Host(host::StuntsScore) = player.stuntsScore;
+        const float speed = std::fabs(player.speedKmh);
+        Host(host::DisplaySpeed) =
+                speed < 1.0e9f ? static_cast<std::uint32_t>(speed) : 0u;
+        Host(host::Setup) = race_.Setup();
+    }
+
+    // The block a box belongs to is given to the scripts; when the car leaves
+    // a group there is none.
+    FV_SCRIPT_HD bool Holds(std::uint32_t number, std::uint32_t block,
+                            const RaceScriptPlayer &player, bool *holds) {
+        const std::uint32_t script = groupScripts_[number].condition;
+        if (script == RaceGroupScripts::None) {
+            *holds = race_clips::ConditionHolds(
+                    tables_.groups[number].condition, player.speedKmh,
+                    player.raceTimeMs > 0
+                            ? static_cast<std::uint32_t>(player.raceTimeMs)
+                            : 0u,
+                    0u);
+            return true;
+        }
+        if (!RunGroup(script, number, block, player, 3u)) return false;
+        *holds = (machine_.Returned() & 0xffu) != 0u;
+        return true;
+    }
+
+    FV_SCRIPT_HD bool RunGroup(std::uint32_t script, std::uint32_t number,
+                               std::uint32_t block,
+                               const RaceScriptPlayer &player,
+                               std::uint32_t arguments) {
+        Show(player);
+        const std::uint32_t words[3] = {
+                facts_.race,
+                facts_.triggerGroups +
+                        number * forevervalidator::scripts::named_record::Bytes,
+                block};
+        return Good(machine_.Run(script, words, arguments));
+    }
+
+    FV_SCRIPT_HD bool Act(std::uint32_t action, std::uint32_t script,
+                          std::uint32_t number, std::uint32_t block,
+                          const RaceScriptPlayer &player,
+                          std::uint32_t arguments) {
+        if (script != RaceGroupScripts::None) {
+            return RunGroup(script, number, block, player, arguments);
+        }
+        if (action != RaceTriggerGroup::NoAction) host_.RunSet(action);
+        return true;
+    }
+
+    FV_SCRIPT_HD bool Triggers(const GmVec3 &point,
+                               const RaceScriptPlayer &player) {
+        // {how many, then a number and a count for each}.
+        std::uint32_t *inside = memory_.At(facts_.groupsInside);
+        for (std::uint32_t index = 0u; index < inside[0]; ++index) {
+            inside[2u + index * 2u] = 0u;
+        }
+        for (std::uint32_t box = 0u; box < tables_.boxCount; ++box) {
+            const RaceTriggerBox &trigger = tables_.boxes[box];
+            if (!race_clips::IsInside(trigger, point)) continue;
+            const std::uint32_t block =
+                    facts_.blocks +
+                    trigger.block *
+                            forevervalidator::scripts::block_record::Bytes;
+            for (std::uint32_t index = 0u; index < trigger.groupCount;
+                 ++index) {
+                if (!Touch(tables_.boxGroups[trigger.firstGroup + index],
+                           block, inside, player)) {
+                    return false;
+                }
+            }
+        }
+        std::uint32_t place = 0u;
+        while (place < inside[0]) {
+            if (inside[2u + place * 2u] != 0u) {
+                ++place;
+                continue;
+            }
+            const std::uint32_t number = inside[1u + place * 2u];
+            bool holds = false;
+            if (!Holds(number, 0u, player, &holds) ||
+                (holds && !Act(tables_.groups[number].leave,
+                               groupScripts_[number].leave, number, 0u, player,
+                               2u))) {
+                return false;
+            }
+            --inside[0];
+            for (std::uint32_t index = place; index < inside[0]; ++index) {
+                inside[1u + index * 2u] = inside[3u + index * 2u];
+                inside[2u + index * 2u] = inside[4u + index * 2u];
+            }
+        }
+        return true;
+    }
+
+    // The car is in a box of a group.
+    FV_SCRIPT_HD bool Touch(std::uint32_t number, std::uint32_t block,
+                            std::uint32_t *inside,
+                            const RaceScriptPlayer &player) {
+        bool holds = false;
+        if (!Holds(number, block, player, &holds)) return false;
+        if (!holds) return true;
+        std::uint32_t place = 0u;
+        while (place < inside[0] && inside[1u + place * 2u] != number) ++place;
+        const bool entered = place == inside[0];
+        if (entered) {
+            inside[1u + place * 2u] = number;
+            inside[2u + place * 2u] = 0u;
+            ++inside[0];
+        }
+        const RaceTriggerGroup &group = tables_.groups[number];
+        const RaceGroupScripts &scripts = groupScripts_[number];
+        if (!Act(entered ? group.enter : group.inside,
+                 entered ? scripts.enter : scripts.inside, number, block,
+                 player, 3u)) {
+            return false;
+        }
+        ++inside[2u + place * 2u];
+        return true;
+    }
+
+    const forevervalidator::scripts::ScriptProgram &program_;
+    const forevervalidator::scripts::ScriptFacts &facts_;
+    const RaceGroupScripts *groupScripts_;
+    const RaceClipTables &tables_;
+    forevervalidator::scripts::ScriptMemory memory_;
+    Race &race_;
+    forevervalidator::scripts::ScriptHost<Race> host_;
+    forevervalidator::scripts::ScriptMachine<
+            forevervalidator::scripts::ScriptHost<Race>>
+            machine_;
+};
+
+#endif

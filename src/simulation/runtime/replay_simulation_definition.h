@@ -28,6 +28,9 @@ struct ReplaySimulationDefinition {
     // The game puts moving blocks in place once per frame, after the frame's
     // ticks. These ticks, in order, were not the last one of theirs.
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // The game runs a map's scripts and triggers in every frame. After these
+    // ticks, in order, it drew more than one: an entry for each further one.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
     // Blocks move by the time of the race and not by its clock.
     bool blocksMoveFromRaceStart = false;
     // Only Stadium's vehicle and stunt-sensitive kernels are certified exact.

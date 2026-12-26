@@ -81,6 +81,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         }
         out->clipPlan = cfg->raceClips;
         out->clipPlan.nextSetup = std::move(cars.next);
+        out->clipPlan.bodySetup = std::move(cars.body);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;

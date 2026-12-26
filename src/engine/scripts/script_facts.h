@@ -1,0 +1,224 @@
+#ifndef FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_FACTS_H
+#define FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_FACTS_H
+
+#include <cstdint>
+
+#include "engine/scripts/script_program.h"
+
+// What scripts read of a map and of its MediaTracker clips are records among
+// the program's constants, and what they can change besides the car is in the
+// race's memory. A script's pointer to such an object is the record's address.
+// These are the records' members, in bytes. Texts take 8 bytes and lists 12
+// (count, address of the elements, unused), as everywhere in a program.
+namespace forevervalidator::scripts {
+
+namespace race_record {
+inline constexpr std::uint32_t Challenge = 0u;
+inline constexpr std::uint32_t InGameClipPlayer = 4u;
+inline constexpr std::uint32_t GlobalClipPlayer = 8u;
+inline constexpr std::uint32_t Bytes = 12u;
+}  // namespace race_record
+
+namespace challenge_record {
+inline constexpr std::uint32_t Blocks = 0u;
+inline constexpr std::uint32_t Size = 12u;
+inline constexpr std::uint32_t Name = 24u;
+inline constexpr std::uint32_t IntroClip = 32u;
+inline constexpr std::uint32_t GlobalClip = 36u;
+inline constexpr std::uint32_t InGameClips = 40u;
+inline constexpr std::uint32_t EndRaceClips = 44u;
+// The identifier, collection and author of the map, the decoration and the
+// vehicle.
+inline constexpr std::uint32_t Identifiers = 48u;
+inline constexpr std::uint32_t BlockGroups = 120u;
+inline constexpr std::uint32_t ParameterSets = 132u;
+inline constexpr std::uint32_t TriggerGroups = 144u;
+inline constexpr std::uint32_t Bytes = 156u;
+}  // namespace challenge_record
+
+// A group of blocks, a parameter set or a trigger group.
+namespace named_record {
+inline constexpr std::uint32_t Name = 0u;
+inline constexpr std::uint32_t Number = 8u;
+inline constexpr std::uint32_t Bytes = 12u;
+}  // namespace named_record
+
+// A block, which is its own settings and its own state too.
+namespace block_record {
+inline constexpr std::uint32_t Coordinate = 0u;
+inline constexpr std::uint32_t Direction = 12u;
+inline constexpr std::uint32_t BlockType = 16u;
+inline constexpr std::uint32_t WaypointType = 20u;
+inline constexpr std::uint32_t Identifiers = 24u;  // itself, collection, author
+inline constexpr std::uint32_t Applied = 48u;      // bits of BlockChanges
+inline constexpr std::uint32_t Offset = 52u;
+inline constexpr std::uint32_t Rotation = 64u;
+inline constexpr std::uint32_t Scale = 76u;
+inline constexpr std::uint32_t OriginOffset = 88u;
+inline constexpr std::uint32_t Groups = 100u;  // a list of named records
+inline constexpr std::uint32_t SpawnMethod = 112u;
+inline constexpr std::uint32_t TriggerMethod = 116u;
+inline constexpr std::uint32_t RespawnMethod = 120u;
+inline constexpr std::uint32_t SpawnPosition = 124u;
+inline constexpr std::uint32_t SpawnRotation = 136u;
+inline constexpr std::uint32_t Location = 148u;  // an Iso4
+// A block_state in the race's memory, 0 for a block that cannot change.
+inline constexpr std::uint32_t State = 196u;
+inline constexpr std::uint32_t Number = 200u;  // in the map's list
+inline constexpr std::uint32_t Bytes = 204u;
+}  // namespace block_record
+
+enum BlockChanges : std::uint32_t {
+    BlockHasOffset = 1u << 0,
+    BlockHasRotation = 1u << 1,
+    BlockHasScale = 1u << 2,
+    BlockMoves = 1u << 3,
+    BlockHasOrigin = 1u << 4,
+    BlockIsDynamic = 1u << 5,
+    BlockIsInvisible = 1u << 6,
+    BlockHasNoCollision = 1u << 7,
+    BlockHasPicture = 1u << 8,  // a mobil: trigger boxes have none
+    // The map has something to say about it: any of the above, a group.
+    BlockHasSettings = 1u << 9,
+};
+
+namespace block_state {
+// What differs from the record.
+inline constexpr std::uint32_t Changed = 0u;
+inline constexpr std::uint32_t Location = 4u;  // an Iso4
+inline constexpr std::uint32_t Bytes = 52u;
+inline constexpr std::uint32_t MovedBit = 1u;
+inline constexpr std::uint32_t VisibilityBit = 2u;
+inline constexpr std::uint32_t CollisionBit = 4u;
+}  // namespace block_state
+
+namespace clip_group_record {
+inline constexpr std::uint32_t Clips = 0u;
+inline constexpr std::uint32_t Bytes = 12u;
+}  // namespace clip_group_record
+
+namespace clip_record {
+inline constexpr std::uint32_t Tracks = 0u;
+inline constexpr std::uint32_t Name = 12u;
+inline constexpr std::uint32_t Bytes = 20u;
+}  // namespace clip_record
+
+namespace track_record {
+inline constexpr std::uint32_t Name = 0u;
+inline constexpr std::uint32_t Blocks = 8u;
+inline constexpr std::uint32_t Bytes = 20u;
+}  // namespace track_record
+
+// MediaTrackerBlock::getType.
+enum ClipBlockType : std::uint32_t {
+    ClipBlockOther = 0u,
+    ClipBlockImage = 1u,
+    ClipBlockText = 2u,
+    ClipBlockFade = 3u,
+    ClipBlockTriangles = 4u,
+};
+
+namespace clip_block_record {
+inline constexpr std::uint32_t Type = 0u;
+inline constexpr std::uint32_t Start = 4u;
+inline constexpr std::uint32_t End = 8u;
+inline constexpr std::uint32_t Text = 12u;
+inline constexpr std::uint32_t VertexCount = 20u;
+inline constexpr std::uint32_t Clip = 24u;  // the one it is in
+inline constexpr std::uint32_t Bytes = 28u;
+}  // namespace clip_block_record
+
+namespace clip_player {
+inline constexpr std::uint32_t Clip = 0u;
+inline constexpr std::uint32_t Time = 4u;
+inline constexpr std::uint32_t Speed = 8u;
+inline constexpr std::uint32_t Playing = 12u;
+inline constexpr std::uint32_t Bytes = 16u;
+}  // namespace clip_player
+
+// Of a collision: the members that the game's own object has.
+namespace contact_record {
+inline constexpr std::uint32_t Material = 0u;
+inline constexpr std::uint32_t Normal = 4u;
+inline constexpr std::uint32_t LocalDistance = 16u;
+inline constexpr std::uint32_t LocalSpeed = 28u;
+inline constexpr std::uint32_t Replacement = 40u;
+inline constexpr std::uint32_t AppliesForces = 52u;
+inline constexpr std::uint32_t OtherMaterial = 56u;
+inline constexpr std::uint32_t Block = 60u;
+inline constexpr std::uint32_t Part = 64u;  // of the car: 0 or a wheel + 1
+inline constexpr std::uint32_t Bytes = 68u;
+}  // namespace contact_record
+
+namespace input_record {
+inline constexpr std::uint32_t Name = 0u;  // the address of a text
+inline constexpr std::uint32_t Type = 4u;
+inline constexpr std::uint32_t Enabled = 8u;
+inline constexpr std::uint32_t Analog = 12u;
+inline constexpr std::uint32_t Bytes = 16u;
+}  // namespace input_record
+
+enum RaceStates : std::uint32_t {
+    RaceBeforeStart = 0u,
+    RaceRunning = 1u,
+    RaceFinished = 2u,
+};
+
+// The part of a race's memory behind the variables of the scripts.
+namespace host_memory {
+inline constexpr std::uint32_t InGameClipPlayer = 0u;
+inline constexpr std::uint32_t GlobalClipPlayer = 16u;
+inline constexpr std::uint32_t Contact = 32u;
+inline constexpr std::uint32_t Input = 100u;
+// 1 when a script has set the gravity, and what it set.
+inline constexpr std::uint32_t GravitySet = 116u;
+inline constexpr std::uint32_t Gravity = 120u;
+inline constexpr std::uint32_t CursorVisible = 132u;
+// One bit for each number of the car's tuning that a script has changed.
+inline constexpr std::uint32_t TuningChanged = 136u;
+// Which of the race's setups the car has besides that.
+inline constexpr std::uint32_t Setup = 140u;
+// What the game's object of the player holds. Times in milliseconds, before
+// the start less than 0.
+inline constexpr std::uint32_t RaceTime = 144u;
+inline constexpr std::uint32_t RaceState = 148u;  // RaceStates
+inline constexpr std::uint32_t RespawnCount = 152u;
+inline constexpr std::uint32_t DisplaySpeed = 156u;  // whole km/h
+inline constexpr std::uint32_t StuntsScore = 160u;
+inline constexpr std::uint32_t Lap = 164u;
+inline constexpr std::uint32_t LightTrails = 168u;
+// Behind it: the values of those tuning numbers, the trigger groups that the
+// car is in, the states of blocks.
+inline constexpr std::uint32_t Bytes = 172u;
+// So many numbers of a tuning can the scripts of a map use.
+inline constexpr std::uint32_t MaximumTunings = 31u;
+// In ScriptFacts::tuningsOfSets: the set changes the gravity of the race.
+inline constexpr std::uint32_t SetsGravity = 0x80000000u;
+}  // namespace host_memory
+
+// Where a linked program has the records and what the race's memory holds.
+struct ScriptFacts {
+    std::uint32_t race = 0u;  // addresses among the constants
+    std::uint32_t challenge = 0u;
+    std::uint32_t triggerGroups = 0u;  // named records, one after another
+    std::uint32_t blocks = 0u;         // block records, one after another
+    std::uint32_t blockCount = 0u;
+    std::uint32_t triggerGroupCount = 0u;
+    // Numbers of the car's tuning that scripts use: their offsets in the
+    // game's tuning, and for each of the race's setups their values. For each
+    // parameter set a bit for those that it gives a value itself.
+    std::uint32_t tuningOffsets = 0u;
+    std::uint32_t tuningValues = 0u;
+    std::uint32_t tuningsOfSets = 0u;
+    std::uint32_t tuningCount = 0u;
+    // Addresses in the race's memory.
+    std::uint32_t hostMemory = 0u;  // host_memory
+    std::uint32_t tunings = 0u;
+    // How many trigger groups the car is in, and for each in the order in which
+    // it got into them the number and how many boxes it is in this frame.
+    std::uint32_t groupsInside = 0u;
+};
+
+}  // namespace forevervalidator::scripts
+
+#endif

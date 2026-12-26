@@ -23,6 +23,7 @@ void OrderWindowedValues(float &first, float &second, float period);
 class CSceneVehicleCarWheelSurfaceObserver;
 struct OptimizedCpuVehicleForceAccess;
 struct CudaVehicleCpuReferenceAccess;
+struct RaceScriptCarAccess;
 
 class CSceneVehicleCar : public CSceneVehicle {
 public:
@@ -260,6 +261,7 @@ private:
   friend struct CSceneVehicleCarGearedEngineTestPeer;
   friend struct OptimizedCpuVehicleForceAccess;
   friend struct CudaVehicleCpuReferenceAccess;
+  friend struct RaceScriptCarAccess;
 
   std::optional<std::reference_wrapper<CSceneVehicleStruct>> vehicleStruct;
   std::optional<std::reference_wrapper<CSceneSoundSource>> turboSoundSource;

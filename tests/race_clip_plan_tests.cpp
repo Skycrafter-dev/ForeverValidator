@@ -61,7 +61,8 @@ bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
     const GmVec3 before{1.0f, 2.0f, 3.0f};
     speedOfCar = before;
     updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, speedOfCar);
-    return updateOfCar.setup || updateOfCar.body || speedOfCar.x != before.x ||
+    return updateOfCar.setup ||
+           updateOfCar.body != RaceCarUpdate::NoBody || speedOfCar.x != before.x ||
            speedOfCar.y != before.y || speedOfCar.z != before.z;
 }
 
@@ -345,7 +346,7 @@ void Triggers() {
           "staying inside does nothing more");
     Check(Advance(plan, InCell2, 0.0f, 30u, car) && car.setup == 0u,
           "leaving resets the boost");
-    Check(!updateOfCar.body, "a boost leaves the car's body alone");
+    Check(updateOfCar.body == RaceCarUpdate::NoBody, "a boost leaves the car's body alone");
 
     triggers.triggerBlocks[0].change.version = ETMUnlimiterVersion::V20;
     triggers.triggerBlocks[0].change.offset = {0.0f, 100.0f, 0.0f};
@@ -387,16 +388,17 @@ void ParameterSets() {
     Check(plan.setups[car.setup].tuning.bodyAirResponse.solidPhysicalMass ==
                   0.5f,
           "a set runs another one by its name");
-    Check(updateOfCar.body, "another mass changes the car's body");
+    Check(updateOfCar.body == car.setup, "another mass changes the car's body");
     Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
           "the car's numbers are followed");
 
     RaceCarSetup changed = AnyRaceCar();
     changed.tuning.bodyAirResponse.solidPhysicalMass = 7.0f;
     RaceCarSideEffects effects;
+    std::optional<RaceCarSetup> body;
     Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}},
-                         AnyRaceCar(), changed, effects) &&
-                  effects.updatesBody &&
+                         AnyRaceCar(), changed, effects, body) &&
+                  body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
 

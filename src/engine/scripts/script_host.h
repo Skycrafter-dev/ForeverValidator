@@ -1,0 +1,835 @@
+#ifndef FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_HOST_H
+#define FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_HOST_H
+
+#include <cstdint>
+
+#include "engine/scripts/script_facts.h"
+#include "engine/scripts/script_fields.h"
+#include "engine/scripts/script_geometry.h"
+#include "engine/scripts/script_host_address.h"
+#include "engine/scripts/script_interface.h"
+#include "engine/scripts/script_library.h"
+#include "engine/scripts/script_machine.h"
+#include "engine/scripts/script_math.h"
+
+// What the mod offers to scripts of the race, the same for every engine. The
+// addresses in comments are those of TMUnlimiter 2.0.7.
+namespace forevervalidator::scripts {
+
+// The box around a car's shapes, for scripts.
+struct ScriptCarBox {
+    geometry::Vector scale{1.0f, 1.0f, 1.0f};
+    geometry::Vector center{};
+    geometry::Vector halfDiagonal{};
+};
+
+// `Race` is the engine's:
+//   ScriptField Find(HostObject, std::uint32_t offset)
+//       of the car, its body and its wheels (the offset holds the number)
+//   std::uint32_t WheelCount()
+//   geometry::Vector Gravity()
+//   ScriptCarBox CarBox()
+//   bool Block(bool blocked)
+//   void RunAction(std::uint32_t set), std::uint32_t Setup()
+//       a parameter set, and the race's setup of the car now
+//   bool TriggerWaypoint(std::uint32_t block)
+//   bool Respawn(), GiveUp()
+//   bool Scale(const geometry::Vector &)
+//   bool SetSpawnRotation(bool respawn, const geometry::Matrix &)
+//   bool SetSpawnPosition(bool respawn, const geometry::Vector &)
+// The ones that return a bool return false for what they do not simulate.
+template <class Race>
+class ScriptHost {
+public:
+    FV_SCRIPT_HD ScriptHost(const ScriptProgram &program,
+                            const ScriptFacts &facts, ScriptMemory memory,
+                            Race &race)
+        : program_(program), facts_(facts), memory_(memory), race_(race) {}
+
+    FV_SCRIPT_HD bool Load(std::uint32_t address, std::uint32_t *word) {
+        const ScriptField field = Find(address);
+        switch (field.kind) {
+        case ScriptField::Kind::None:
+            unknown_ = true;
+            return false;
+        case ScriptField::Kind::Word:
+            *word = *static_cast<const std::uint32_t *>(field.place);
+            return true;
+        case ScriptField::Kind::Flag:
+            *word = *static_cast<const bool *>(field.place) ? 1u : 0u;
+            return true;
+        case ScriptField::Kind::Value: *word = field.value; return true;
+        }
+        return false;
+    }
+
+    FV_SCRIPT_HD bool Store(std::uint32_t address, std::uint32_t bytes,
+                            std::uint32_t word) {
+        const ScriptField field = Find(address & ~3u);
+        if (field.writable && field.kind == ScriptField::Kind::Flag) {
+            *static_cast<bool *>(field.place) = (word & 0xffu) != 0u;
+            return true;
+        }
+        if (field.writable && field.kind == ScriptField::Kind::Word &&
+            bytes == 4u) {
+            *static_cast<std::uint32_t *>(field.place) = word;
+            if (HostObjectOf(address) == HostObject::Tuning) {
+                KeepTuning(HostOffsetOf(address));
+            }
+            return true;
+        }
+        unknown_ = true;
+        return false;
+    }
+
+    // A script read or changed something that is not simulated.
+    FV_SCRIPT_HD bool MetUnknown() const { return unknown_; }
+
+    template <class Machine>
+    FV_SCRIPT_HD void Call(Machine &machine, std::uint32_t function,
+                           std::uint32_t type) {
+        ScriptLibrary<Machine> library(machine);
+        const HostFunction called = static_cast<HostFunction>(function);
+        if (!library.Call(called, type)) CallRace(machine, called);
+    }
+
+    // The numbers a parameter set gives a value are no longer the scripts'.
+    FV_SCRIPT_HD void RunSet(std::uint32_t set) {
+        std::uint32_t *host = memory_.At(facts_.hostMemory);
+        const std::uint32_t given = Constant(facts_.tuningsOfSets + set * 4u);
+        host[host_memory::TuningChanged / 4u] &= ~given;
+        if ((given & host_memory::SetsGravity) != 0u) {
+            host[host_memory::GravitySet / 4u] = 0u;
+        }
+        race_.RunAction(set);
+        host[host_memory::Setup / 4u] = race_.Setup();
+    }
+
+private:
+    using F = HostFunction;
+
+    FV_SCRIPT_HD ScriptField Memory(std::uint32_t offset, bool writable) {
+        ScriptField field;
+        field.kind = ScriptField::Kind::Word;
+        field.writable = writable;
+        field.place = memory_.At(facts_.hostMemory + offset);
+        return field;
+    }
+
+    FV_SCRIPT_HD ScriptField Find(std::uint32_t address) {
+        const std::uint32_t offset = HostOffsetOf(address);
+        switch (HostObjectOf(address)) {
+        case HostObject::Player: return Player(offset);
+        case HostObject::Tuning: return Tuning(offset, true);
+        case HostObject::ModelTuning: return Tuning(offset, false);
+        case HostObject::Car:
+            if (offset == LightTrailsOffset) {
+                return Memory(host_memory::LightTrails, true);
+            }
+            break;
+        default: break;
+        }
+        return race_.Find(HostObjectOf(address), offset);
+    }
+
+    FV_SCRIPT_HD ScriptField Player(std::uint32_t offset) {
+        switch (offset) {
+        case 688u: return Memory(host_memory::RaceTime, false);
+        case 708u: return Memory(host_memory::RespawnCount, false);
+        case 724u: return Memory(host_memory::StuntsScore, false);
+        case 788u: return Memory(host_memory::RaceState, false);
+        case 824u: return Memory(host_memory::Lap, false);
+        case 832u: return Memory(host_memory::DisplaySpeed, false);
+        default: return {};
+        }
+    }
+
+    FV_SCRIPT_HD std::uint32_t Constant(std::uint32_t address) const {
+        return program_.constants[(address - ConstantBase) / 4u];
+    }
+    FV_SCRIPT_HD std::uint32_t TuningNumber(std::uint32_t offset) const {
+        std::uint32_t number = 0u;
+        while (number < facts_.tuningCount &&
+               Constant(facts_.tuningOffsets + number * 4u) != offset) {
+            ++number;
+        }
+        return number;
+    }
+    // The value of a number in the setup the car has, or what a script wrote
+    // over it.
+    FV_SCRIPT_HD ScriptField Tuning(std::uint32_t offset, bool ofCar) {
+        const std::uint32_t number = TuningNumber(offset);
+        if (number == facts_.tuningCount) return {};
+        const std::uint32_t *host = memory_.At(facts_.hostMemory);
+        const bool changed =
+                (host[host_memory::TuningChanged / 4u] >> number & 1u) != 0u;
+        ScriptField field;
+        field.kind = ScriptField::Kind::Word;
+        field.writable = ofCar;
+        std::uint32_t *kept = memory_.At(facts_.tunings) + number;
+        if (ofCar && changed) {
+            field.place = kept;
+            return field;
+        }
+        const std::uint32_t setup =
+                ofCar ? host[host_memory::Setup / 4u] : 0u;
+        const std::uint32_t value =
+                Constant(facts_.tuningValues +
+                         (setup * facts_.tuningCount + number) * 4u);
+        if (!ofCar) return fields::Value(value);
+        *kept = value;
+        field.place = kept;
+        return field;
+    }
+    FV_SCRIPT_HD void KeepTuning(std::uint32_t offset) {
+        *memory_.At(facts_.hostMemory + host_memory::TuningChanged) |=
+                1u << TuningNumber(offset);
+    }
+
+    static constexpr std::uint32_t LightTrailsOffset = 116u;
+
+    template <class Machine>
+    FV_SCRIPT_CALL void CallRace(Machine &m, HostFunction function) {
+        const std::uint32_t object = m.Argument(0u);
+        if (object == 0u) {
+            m.Raise();
+        } else if (function <= F::ClipPlayerIsPlaying) {
+            Clips(m, function, object);
+        } else if (function <= F::BlockGetBlockSettings) {
+            Blocks(m, function, object);
+        } else if (function <= F::ChallengeGetTriggerGroup) {
+            Challenge(m, function, object);
+        } else if (function <= F::VehicleCarGetVehicleMaterial) {
+            Car(m, function, object);
+        } else if (function <= F::AnyPlayerGetLocalPlayer) {
+            Player(m, function, object);
+        } else {
+            Rest(m, function, object);
+        }
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD static geometry::Vector LoadVector(Machine &m,
+                                                    std::uint32_t at) {
+        return {m.LoadReal(at), m.LoadReal(at + 4u), m.LoadReal(at + 8u)};
+    }
+    template <class Machine>
+    FV_SCRIPT_HD static void StoreVector(Machine &m, std::uint32_t at,
+                                         const geometry::Vector &value) {
+        m.StoreReal(at, value.x);
+        m.StoreReal(at + 4u, value.y);
+        m.StoreReal(at + 8u, value.z);
+    }
+    template <class Machine>
+    FV_SCRIPT_HD static geometry::Quaternion LoadQuaternion(Machine &m,
+                                                            std::uint32_t at) {
+        return {m.LoadReal(at), m.LoadReal(at + 4u), m.LoadReal(at + 8u),
+                m.LoadReal(at + 12u)};
+    }
+
+    // A text by value goes to the place the script names.
+    template <class Machine>
+    FV_SCRIPT_HD static void ReturnText(Machine &m, std::uint32_t text) {
+        m.CopyText(m.Argument(1u), text);
+    }
+
+    // ---- MediaTracker -----------------------------------------------------
+
+    // In the player of the in-game clips. The mod asks the block for its
+    // picture, which exists while the game shows the clip.
+    template <class Machine>
+    FV_SCRIPT_HD bool IsVisible(Machine &m, std::uint32_t block) {
+        const std::uint32_t clip = m.Load(block + clip_block_record::Clip);
+        for (std::uint32_t player = 0u; player < 2u; ++player) {
+            const std::uint32_t at =
+                    facts_.hostMemory + host_memory::InGameClipPlayer +
+                    player * clip_player::Bytes;
+            if (m.Load(at + clip_player::Playing) == 0u ||
+                m.Load(at + clip_player::Clip) != clip) {
+                continue;
+            }
+            const float time = m.LoadReal(at + clip_player::Time);
+            if (time >= m.LoadReal(block + clip_block_record::Start) &&
+                time <= m.LoadReal(block + clip_block_record::End)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Clips(Machine &m, HostFunction function,
+                              std::uint32_t object) {
+        // Pictures and curves of functions are nothing the race knows.
+        if (function < F::ClipBlockGetStartTime) {
+            m.Refuse();
+            return;
+        }
+        if (function >= F::ClipPlayerStop) {
+            ClipPlayer(m, function, object);
+            return;
+        }
+        const std::uint32_t type = m.Load(object + clip_block_record::Type);
+        switch (function) {
+        case F::ClipBlockGetStartTime:
+            m.Return(m.Load(object + clip_block_record::Start));
+            return;
+        case F::ClipBlockGetEndTime:
+            m.Return(m.Load(object + clip_block_record::End));
+            return;
+        case F::ClipBlockIsVisible:
+            m.Return(IsVisible(m, object) ? 1u : 0u);
+            return;
+        case F::ClipBlockGetType: m.Return(type); return;
+        default: break;
+        }
+        if (!IsVisible(m, object)) {
+            m.Raise();
+            return;
+        }
+        std::uint32_t wanted = type;
+        if (function >= F::ClipBlockTrianglesGetVertexCount) {
+            wanted = ClipBlockTriangles;
+        } else if (function >= F::ClipBlockTransitionFadeGetColor) {
+            wanted = ClipBlockFade;
+        } else if (function >= F::ClipBlockTextGetText) {
+            wanted = ClipBlockText;
+        } else if (function == F::ClipBlockImageSetImage) {
+            wanted = ClipBlockImage;
+        }
+        if (type != wanted) {
+            m.Raise();
+            return;
+        }
+        const std::uint32_t vertices =
+                m.Load(object + clip_block_record::VertexCount);
+        switch (function) {
+        // Only seen.
+        case F::ClipBlockReset:
+        case F::ClipBlockSetLocation:
+        case F::ClipBlockImageSetImage:
+        case F::ClipBlockTextSetText:
+        case F::ClipBlockTransitionFadeSetColor: break;
+        case F::ClipBlockTrianglesGetVertexCount: m.Return(vertices); break;
+        case F::ClipBlockTrianglesSetVertexCoord:
+        case F::ClipBlockTrianglesSetVertexNormal:
+        case F::ClipBlockTrianglesSetVertexColor:
+            if (m.Argument(1u) >= vertices) m.Raise();
+            break;
+        default: m.Refuse(); break;
+        }
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD void ClipPlayer(Machine &m, HostFunction function,
+                                 std::uint32_t player) {
+        switch (function) {
+        case F::ClipPlayerStop:
+            m.Store(player + clip_player::Playing, 4u, 0u);
+            break;
+        case F::ClipPlayerPlay: {
+            const std::uint32_t clip = m.Argument(1u);
+            if (clip == 0u) {
+                m.Raise();
+                break;
+            }
+            m.Store(player + clip_player::Clip, 4u, clip);
+            m.StoreReal(player + clip_player::Time, 0.0f);
+            m.StoreReal(player + clip_player::Speed, 1.0f);
+            m.Store(player + clip_player::Playing, 4u, 1u);
+            break;
+        }
+        case F::ClipPlayerSetPlaySpeed:
+            m.Store(player + clip_player::Speed, 4u, m.Argument(1u));
+            break;
+        default: m.Return(m.Load(player + clip_player::Playing)); break;
+        }
+    }
+
+    // ---- Blocks -----------------------------------------------------------
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Blocks(Machine &m, HostFunction function,
+                               std::uint32_t object) {
+        if (function == F::BlockGroupGetName) {
+            ReturnText(m, object + named_record::Name);
+            return;
+        }
+        const std::uint32_t applied = m.Load(object + block_record::Applied);
+        const auto is = [&](std::uint32_t bit) {
+            m.Return((applied & bit) != 0u ? 1u : 0u);
+        };
+        const auto vector = [&](std::uint32_t bit, std::uint32_t offset) {
+            if ((applied & bit) == 0u) {
+                m.Raise();
+            } else {
+                StoreVector(m, m.Argument(1u), LoadVector(m, object + offset));
+            }
+        };
+        const auto state = [&] {
+            return m.Load(object + block_record::State);
+        };
+        switch (function) {
+        case F::BlockSettingsIsOffsetApplied: is(BlockHasOffset); break;
+        case F::BlockSettingsIsRotationApplied: is(BlockHasRotation); break;
+        case F::BlockSettingsIsScaleApplied: is(BlockHasScale); break;
+        case F::BlockSettingsIsMotionApplied: is(BlockMoves); break;
+        case F::BlockSettingsIsOriginOffsetApplied: is(BlockHasOrigin); break;
+        case F::BlockSettingsGetOffset:
+            vector(BlockHasOffset, block_record::Offset);
+            break;
+        case F::BlockSettingsGetRotation:
+            vector(BlockHasRotation, block_record::Rotation);
+            break;
+        case F::BlockSettingsGetScale:
+            vector(BlockHasScale, block_record::Scale);
+            break;
+        case F::BlockSettingsGetOriginOffset:
+            vector(BlockHasOrigin, block_record::OriginOffset);
+            break;
+        case F::BlockSettingsIsInBlockGroup: {
+            const std::uint32_t count = m.Load(object + block_record::Groups);
+            const std::uint32_t list =
+                    m.Load(object + block_record::Groups + 4u);
+            std::uint32_t found = 0u;
+            for (std::uint32_t index = 0u; index < count && m.Runs();
+                 ++index) {
+                if (m.Load(list + index * 4u) == m.Argument(1u)) found = 1u;
+            }
+            m.Return(found);
+            break;
+        }
+        case F::BlockSettingsIsDynamic: is(BlockIsDynamic); break;
+        case F::BlockSettingsIsInvisible: is(BlockIsInvisible); break;
+        case F::BlockSettingsIsNonCollidable: is(BlockHasNoCollision); break;
+        case F::BlockSettingsGetSpawnPointAlterMethod:
+            m.Return(m.Load(object + block_record::SpawnMethod));
+            break;
+        case F::BlockSettingsGetBlockTriggerActivationMethod:
+            m.Return(m.Load(object + block_record::TriggerMethod));
+            break;
+        case F::BlockSettingsGetRespawnCapability:
+            m.Return(m.Load(object + block_record::RespawnMethod));
+            break;
+        case F::BlockSettingsGetManualSpawnPointLocation:
+        case F::BlockSettingsGetManualSpawnPointRotation:
+            if (m.Load(object + block_record::SpawnMethod) != 1u) {
+                m.Raise();
+                break;
+            }
+            StoreVector(m, m.Argument(1u),
+                        LoadVector(m, object + SpawnPart(function)));
+            break;
+
+        case F::BlockStateIsVisible: {
+            const bool changed =
+                    state() != 0u &&
+                    (m.Load(state()) & block_state::VisibilityBit) != 0u;
+            m.Return(((applied & BlockIsInvisible) != 0u) == changed ? 1u
+                                                                     : 0u);
+            break;
+        }
+        case F::BlockStateIsCollidable: {
+            const bool changed =
+                    state() != 0u &&
+                    (m.Load(state()) & block_state::CollisionBit) != 0u;
+            m.Return(((applied & BlockHasNoCollision) != 0u) == changed ? 1u
+                                                                        : 0u);
+            break;
+        }
+        case F::BlockStateGetPosition:
+        case F::BlockStateGetRotation:
+            Location(m, object, function == F::BlockStateGetRotation);
+            break;
+        case F::BlockStateCanChangeLocation:
+        case F::BlockStateCanChangeFlags:
+            is(function == F::BlockStateCanChangeLocation
+                       ? BlockHasSettings
+                       : BlockIsDynamic);
+            break;
+        case F::BlockStateSetPosition:
+        case F::BlockStateSetRotation:
+            Move(m, object, function == F::BlockStateSetRotation);
+            break;
+        case F::BlockStateSetFlags:
+            if ((applied & BlockIsDynamic) == 0u) {
+                m.Raise();
+            } else {
+                SetFlag(m, state(), block_state::VisibilityBit,
+                        (applied & BlockIsInvisible) != 0u, m.Argument(1u));
+                SetFlag(m, state(), block_state::CollisionBit,
+                        (applied & BlockHasNoCollision) != 0u, m.Argument(2u));
+            }
+            break;
+
+        case F::BlockGetId:
+        case F::BlockGetCollection:
+        case F::BlockGetAuthor:
+            ReturnText(m, object + block_record::Identifiers +
+                                  (static_cast<std::uint32_t>(function) -
+                                   static_cast<std::uint32_t>(F::BlockGetId)) *
+                                          8u);
+            break;
+        case F::BlockGetBlockState:
+            m.ReturnObject((applied & BlockHasPicture) != 0u ? object : 0u);
+            break;
+        case F::BlockGetBlockSettings:
+            m.ReturnObject((applied & BlockHasSettings) != 0u ? object : 0u);
+            break;
+        default: m.Refuse(); break;
+        }
+    }
+
+    FV_SCRIPT_HD static std::uint32_t SpawnPart(HostFunction function) {
+        return function == F::BlockSettingsGetManualSpawnPointLocation
+                       ? block_record::SpawnPosition
+                       : block_record::SpawnRotation;
+    }
+
+    // 0: off, 1: on, otherwise as it is.
+    template <class Machine>
+    FV_SCRIPT_HD static void SetFlag(Machine &m, std::uint32_t state,
+                                     std::uint32_t bit, bool before,
+                                     std::uint32_t option) {
+        if (option > 1u) return;
+        const std::uint32_t word = m.Load(state);
+        m.Store(state, 4u,
+                (option != 0u) != before ? word | bit : word & ~bit);
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD static std::uint32_t LocationOf(Machine &m,
+                                                 std::uint32_t block) {
+        const std::uint32_t state = m.Load(block + block_record::State);
+        return state != 0u && (m.Load(state) & block_state::MovedBit) != 0u
+                       ? state + block_state::Location
+                       : block + block_record::Location;
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD static void Location(Machine &m, std::uint32_t block,
+                                      bool rotation) {
+        const std::uint32_t from = LocationOf(m, block);
+        const std::uint32_t to = m.Argument(1u);
+        if (!rotation) {
+            StoreVector(m, to, LoadVector(m, from + 36u));
+            return;
+        }
+        geometry::Matrix turn;
+        for (std::uint32_t index = 0u; index < 9u; ++index) {
+            turn.m[index] = m.LoadReal(from + index * 4u);
+        }
+        const geometry::Quaternion value = geometry::QuaternionOf(turn);
+        m.StoreReal(to, value.w);
+        m.StoreReal(to + 4u, value.x);
+        m.StoreReal(to + 8u, value.y);
+        m.StoreReal(to + 12u, value.z);
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD static void Move(Machine &m, std::uint32_t block,
+                                  bool rotation) {
+        const std::uint32_t state = m.Load(block + block_record::State);
+        if (state == 0u) {
+            m.Raise();
+            return;
+        }
+        const std::uint32_t to = state + block_state::Location;
+        if ((m.Load(state) & block_state::MovedBit) == 0u) {
+            m.Copy(to, block + block_record::Location, 48u);
+            m.Store(state, 4u, m.Load(state) | block_state::MovedBit);
+        }
+        if (!rotation) {
+            StoreVector(m, to + 36u, LoadVector(m, m.Argument(1u)));
+            return;
+        }
+        const geometry::Matrix turn =
+                geometry::MatrixOf(LoadQuaternion(m, m.Argument(1u)));
+        for (std::uint32_t index = 0u; index < 9u; ++index) {
+            m.StoreReal(to + index * 4u, turn.m[index]);
+        }
+    }
+
+    // ---- The map ----------------------------------------------------------
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Challenge(Machine &m, HostFunction function,
+                                  std::uint32_t object) {
+        std::uint32_t list = challenge_record::BlockGroups;
+        switch (function) {
+        case F::ParameterSetGetName:
+        case F::TriggerGroupGetName:
+            ReturnText(m, object + named_record::Name);
+            return;
+        case F::ChallengeGetBlockGroup: break;
+        case F::ChallengeGetParameterSet:
+            list = challenge_record::ParameterSets;
+            break;
+        case F::ChallengeGetTriggerGroup:
+            list = challenge_record::TriggerGroups;
+            break;
+        default:
+            ReturnText(m, object + challenge_record::Identifiers +
+                                  (static_cast<std::uint32_t>(function) -
+                                   static_cast<std::uint32_t>(
+                                           F::ChallengeGetChallengeId)) *
+                                          8u);
+            return;
+        }
+        const std::uint32_t count = m.Load(object + list);
+        const std::uint32_t names = m.Load(object + list + 4u);
+        std::uint32_t found = 0u;
+        for (std::uint32_t index = 0u; index < count && found == 0u && m.Runs();
+             ++index) {
+            const std::uint32_t one = m.Load(names + index * 4u);
+            if (m.SameText(one + named_record::Name, m.Argument(1u))) {
+                found = one;
+            }
+        }
+        m.ReturnObject(found);
+    }
+
+    // ---- The car ----------------------------------------------------------
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Car(Machine &m, HostFunction function,
+                            std::uint32_t object) {
+        const bool model =
+                HostObjectOf(object) == HostObject::ModelTunings;
+        switch (function) {
+        case F::TuningsGetTuningCount: m.Return(1u); break;
+        case F::TuningsGetCurrentTuningIndex: m.Return(0u); break;
+        case F::TuningsGetTuningFromIndex:
+            if (m.Argument(1u) != 0u) {
+                m.Raise();
+            } else {
+                m.ReturnObject(HostAddress(model ? HostObject::ModelTuning
+                                                 : HostObject::Tuning));
+            }
+            break;
+        case F::TuningsSetCurrentTuningIndex:
+            if (m.Argument(1u) != 0u) m.Raise();
+            break;
+        case F::VehicleCarBlock:
+        case F::VehicleCarUnblock:
+            if (!race_.Block(function == F::VehicleCarBlock)) m.Refuse();
+            break;
+        case F::VehicleCarGetHmsDyna:
+            m.ReturnObject(HostAddress(HostObject::Dyna));
+            break;
+        case F::VehicleCarGetCarTunings:
+            m.ReturnObject(HostAddress(HostObject::Tunings));
+            break;
+        case F::VehicleCarGetCarTuningsModel:
+            m.ReturnObject(HostAddress(HostObject::ModelTunings));
+            break;
+        case F::VehicleCarGetWheelCount: m.Return(race_.WheelCount()); break;
+        case F::VehicleCarGetWheel:
+            m.ReturnObject(m.Argument(1u) < race_.WheelCount()
+                                   ? HostAddress(HostObject::Wheel,
+                                                 m.Argument(1u))
+                                   : 0u);
+            break;
+        case F::TuningGetMass:
+        case F::TuningGetInertiaMass:
+        case F::TuningGetCmAftFore:
+        case F::TuningGetCmDownUp:
+        case F::TuningGetMaxDistPerStep:
+        case F::TuningGetM6MaxRpm:
+        case F::TuningGetSteerSlowDownCoef:
+        case F::TuningGetSteerSlowDownFadeInDuration:
+        case F::TuningGetSteerSlowDownFadeOutDuration:
+        default: m.Refuse(); break;
+        }
+    }
+
+    // ---- The player -------------------------------------------------------
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Player(Machine &m, HostFunction function,
+                               std::uint32_t object) {
+        const auto done = [&](bool simulated) {
+            if (!simulated) m.Refuse();
+        };
+        switch (function) {
+        case F::PlayerRespawn: done(race_.Respawn()); break;
+        case F::PlayerGiveUp: done(race_.GiveUp()); break;
+        case F::PlayerTriggerWaypointBlock: {
+            const std::uint32_t block = m.Argument(1u);
+            if (block == 0u ||
+                m.Load(block + block_record::TriggerMethod) != 2u) {
+                m.Raise();
+                break;
+            }
+            const std::uint32_t waypoint =
+                    m.Load(block + block_record::WaypointType);
+            if (waypoint == 1u || waypoint == 2u || waypoint == 4u) {
+                done(race_.TriggerWaypoint(
+                        m.Load(block + block_record::Number)));
+            }
+            break;
+        }
+        case F::PlayerScaleVehicle:
+            done(race_.Scale(LoadVector(m, m.Argument(1u))));
+            break;
+        case F::PlayerSetSpawnLocRotation:
+        case F::PlayerSetRespawnLocRotation:
+            done(race_.SetSpawnRotation(
+                    function == F::PlayerSetRespawnLocRotation,
+                    geometry::MatrixOf(LoadQuaternion(m, m.Argument(1u)))));
+            break;
+        case F::PlayerSetSpawnLocPosition:
+        case F::PlayerSetRespawnLocPosition:
+            done(race_.SetSpawnPosition(
+                    function == F::PlayerSetRespawnLocPosition,
+                    LoadVector(m, m.Argument(1u))));
+            break;
+        case F::PlayerGetVehicleCar:
+            m.ReturnObject(HostAddress(HostObject::Car));
+            break;
+        case F::PlayerGetVehicleScale:
+            StoreVector(m, m.Argument(1u), race_.CarBox().scale);
+            break;
+        case F::PlayerGetVehicleBBoxCenter:
+            StoreVector(m, m.Argument(1u), race_.CarBox().center);
+            break;
+        case F::PlayerGetVehicleBBoxHalfDiag:
+            StoreVector(m, m.Argument(1u), race_.CarBox().halfDiagonal);
+            break;
+        case F::PlayerGetCurrentVehicleId:
+            ReturnText(m, facts_.challenge + challenge_record::Identifiers +
+                                  6u * 8u);
+            break;
+        case F::AnyPlayerIsLocalPlayer: m.Return(1u); break;
+        case F::AnyPlayerGetLocalPlayer: m.ReturnObject(object); break;
+        case F::CheckPointTimeScoreCreate:
+            m.Store(object, 4u, 0u);
+            m.Store(object + 4u, 4u, 0u);
+            break;
+        // The name of the one who plays, and another car of the map.
+        default: m.Refuse(); break;
+        }
+    }
+
+    // ---- The race, its events, the console --------------------------------
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Rest(Machine &m, HostFunction function,
+                             std::uint32_t object) {
+        const auto analog = [&](bool wanted) {
+            const std::uint32_t type = m.Load(object + input_record::Type);
+            if ((type >= 4u) == wanted) return true;
+            m.Raise();
+            return false;
+        };
+        switch (function) {
+        // Written where nobody of the simulation reads it.
+        case F::ConsoleInfo:
+        case F::ConsoleWarn:
+        case F::ConsoleError: break;
+
+        case F::RaceGetPlayingPlayer:
+        case F::PhysicalContactGetPlayer:
+            m.ReturnObject(HostAddress(HostObject::Player));
+            break;
+        case F::RaceGetNetworkRace: m.ReturnObject(0u); break;
+        case F::RaceIsNetworkRace: m.Return(0u); break;
+        case F::RaceIsGameWindowFocused: m.Return(1u); break;
+        case F::RaceIsGameWindowMinimized: m.Return(0u); break;
+        case F::RaceGetIsCursorVisible:
+            m.Return(m.Load(facts_.hostMemory + host_memory::CursorVisible));
+            break;
+        case F::RaceSetIsCursorVisible:
+            m.Store(facts_.hostMemory + host_memory::CursorVisible, 4u,
+                    m.Argument(1u) & 0xffu);
+            break;
+        case F::RaceExecuteParameterSet: {
+            const std::uint32_t set = m.Argument(1u);
+            if (set == 0u) {
+                m.Raise();
+            } else {
+                RunSet(m.Load(set + named_record::Number));
+            }
+            break;
+        }
+        case F::RaceGetGravityForce:
+            if (m.Load(facts_.hostMemory + host_memory::GravitySet) != 0u) {
+                StoreVector(m, m.Argument(1u),
+                            LoadVector(m, facts_.hostMemory +
+                                                  host_memory::Gravity));
+            } else {
+                StoreVector(m, m.Argument(1u), race_.Gravity());
+            }
+            break;
+        case F::RaceSetGravityForce:
+            StoreVector(m, facts_.hostMemory + host_memory::Gravity,
+                        LoadVector(m, m.Argument(1u)));
+            m.Store(facts_.hostMemory + host_memory::GravitySet, 4u, 1u);
+            break;
+
+        case F::BindInputEventGetBindName:
+            ReturnText(m, m.Load(object + input_record::Name));
+            break;
+        case F::BindInputEventIsAnalogType: m.Return(0u); break;
+        case F::BindInputEventGetEnabled:
+            m.Return(m.Load(object + input_record::Enabled));
+            break;
+        case F::VehicleInputEventGetInputType:
+            m.Return(m.Load(object + input_record::Type));
+            break;
+        case F::VehicleInputEventIsAnalogType:
+            m.Return(m.Load(object + input_record::Type) >= 4u ? 1u : 0u);
+            break;
+        case F::VehicleInputEventGetEnabled:
+            if (analog(false)) {
+                m.Return(m.Load(object + input_record::Enabled));
+            }
+            break;
+        case F::VehicleInputEventGetAnalog:
+            if (analog(true)) {
+                m.Return(m.Load(object + input_record::Analog));
+            }
+            break;
+        case F::VehicleInputEventSetEnabled:
+            if (analog(false)) {
+                m.Store(object + input_record::Enabled, 4u,
+                        (m.Argument(1u) & 0xffu) != 0u ? 1u : 0u);
+            }
+            break;
+        case F::VehicleInputEventSetAnalog:
+            if (analog(true)) {
+                m.Store(object + input_record::Analog, 4u, m.Argument(1u));
+            }
+            break;
+
+        case F::PhysicalContactGetContactObjectType:
+            m.Return(m.Load(object + contact_record::Block) != 0u ? 1u : 0u);
+            break;
+        case F::PhysicalContactGetVehicleContactPart:
+            m.Return(m.Load(object + contact_record::Part));
+            break;
+        case F::PhysicalContactGetBlock: {
+            const std::uint32_t block =
+                    m.Load(object + contact_record::Block);
+            if (block == 0u) {
+                m.Raise();
+            } else {
+                m.ReturnObject(block);
+            }
+            break;
+        }
+        // The mouse, the camera's ray, names of shapes.
+        default: m.Refuse(); break;
+        }
+    }
+
+    const ScriptProgram &program_;
+    const ScriptFacts &facts_;
+    ScriptMemory memory_;
+    Race &race_;
+    bool unknown_ = false;
+};
+
+}  // namespace forevervalidator::scripts
+
+#endif

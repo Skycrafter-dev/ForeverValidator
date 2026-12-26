@@ -11,6 +11,7 @@
 #include "simulation/runtime/replay_vehicle_body.h"
 #include "simulation/runtime/replay_vehicle_collision_model.h"
 #include "simulation/runtime/replay_vehicle_materials.h"
+#include "simulation/runtime/replay_vehicle_scripts.h"
 #include "simulation/runtime/replay_vehicle_tuning_assembly.h"
 #include "simulation/runtime/replay_vehicle_turbo_sound.h"
 #include "simulation/runtime/replay_vehicle_wheel_surfaces.h"
@@ -31,6 +32,7 @@ public:
         RaceClipProgress raceClips;
         float carScale = 1.0f;  // of the setup in raceClips
         std::optional<std::uint32_t> raceStartTimeMs;
+        ReplayVehicleScripts::RuntimeClone scripts;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
     ~ReplayVehicleSimulation();
@@ -48,6 +50,11 @@ public:
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // Maps that are followed frame by frame (RaceClipPlan::scripts): the game
+    // runs their scripts and triggers once it has given the car the input of
+    // the next tick, and has done a respawn, before that tick's physics.
+    void RunScriptFrames(std::uint32_t timeMs, ReplayVehicleBody &body,
+                         std::uint32_t frames);
     // The race's time, 0 during the countdown.
     std::uint32_t RaceTimeMs(std::uint32_t timeMs) const noexcept;
     // The triggers the car stands in when `tick` starts the race.
@@ -58,6 +65,16 @@ public:
     // Of the setup the car drives with now.
     const RaceCarSetup &CurrentSetup() const {
         return raceClips_->setups[raceClipProgress_.setup];
+    }
+
+    std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
+    // The gravity of the map's space now.
+    GmVec3 RaceGravity() const;
+    // A parameter set, at once.
+    void RunAction(std::uint32_t action, ReplayVehicleBody &body);
+    // Whether the map's scripts did something that is not simulated.
+    bool ScriptsStopped() const {
+        return scripts_ != nullptr && scripts_->Stopped();
     }
 
     float CarScale() const {
@@ -87,9 +104,14 @@ private:
     void InstallActiveTuning();
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
+    void InstallScriptTuning(std::uint32_t setup);
+    RaceScriptPlayer ScriptPlayer(std::uint32_t timeMs,
+                                  ReplayVehicleBody &body) const;
     void SetWheelScale(float scale) noexcept;
-    void UpdateBody() noexcept;
+    // Works the car's body out from a setup.
+    void UpdateBody(std::uint32_t setup) noexcept;
     void ResetRaceClips();
+    CSceneVehicleCarTuning &TuningOf(std::uint32_t setup) noexcept;
     CSceneVehicleCarTuning &CurrentTuning() noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
@@ -106,6 +128,9 @@ private:
     const RaceClipPlan *raceClips_ = nullptr;
     std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
     RaceClipProgress raceClipProgress_{};
+    std::unique_ptr<ReplayVehicleScripts> scripts_;
+    // The car with the numbers that scripts wrote, once they did.
+    std::unique_ptr<ClipTuning> scriptTuning_;
     std::optional<std::uint32_t> raceStartTimeMs_;
     ReplayVehicleWheelSurfaces wheelSurfaces_;
     ReplayVehicleMaterials materials_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace {
 
@@ -10,186 +11,188 @@ using Curve = std::optional<ReplayTuningCurveDefinition>;
 template <typename Value>
 struct TuningValue {
     std::uint16_t number;
+    std::uint16_t offset;  // in the game's tuning
     Value &(*of)(ReplayVehicleTuningDefinition &tuning);
 };
 
-#define TUNING_VALUE(number, member)                                      \
-    {number, [](ReplayVehicleTuningDefinition &tuning) -> auto & {         \
-         return tuning.member;                                            \
+#define TUNING_VALUE(number, offset, member)                      \
+    {number, offset,                                               \
+     [](ReplayVehicleTuningDefinition &tuning) -> auto & {         \
+         return tuning.member;                                     \
      }}
 
 // The car's numbers by TMUnlimiter 2.0's list of parameters. The mod writes
 // into the game's car tuning; each entry is the number kept at that place.
 constexpr TuningValue<float> Reals[] = {
-        TUNING_VALUE(0, bodyAirResponse.groundedSolidFeedback1),
-        TUNING_VALUE(1, bodyAirResponse.airborneSolidFeedback1),
-        TUNING_VALUE(3, engineSpeedNorm),
-        TUNING_VALUE(4, gearedDrive.transmission.reverseSpeedNorm),
-        TUNING_VALUE(5, turbo.impulseScaleA),
-        TUNING_VALUE(6, turbo.impulseScaleB),
-        TUNING_VALUE(10, gearedDrive.forwardAccelCapWhenSlipping),
-        TUNING_VALUE(11, bodyAirResponse.airborneSolidFeedback0),
-        TUNING_VALUE(13, gearedDrive.forceZScale),
-        TUNING_VALUE(14, contactResponse.bodyContactTangentLimitOther),
-        TUNING_VALUE(15, contactResponse.bodyContactTangentLimitMetal),
-        TUNING_VALUE(17, lowSpeedFrictionMagnitude),
-        TUNING_VALUE(18, lowSpeedLinearDamping),
-        TUNING_VALUE(19, gearedDrive.forwardAccelCap),
-        TUNING_VALUE(21, bodyAirResponse.airTorqueLinearCoef),
-        TUNING_VALUE(22, bodyAirResponse.airTorqueQuadraticCoef),
-        TUNING_VALUE(66, suspension.wheelAbsorbFollowCoef),
-        TUNING_VALUE(67, suspension.wheelDamperCoef),
-        TUNING_VALUE(68, suspension.wheelSpringCoef),
-        TUNING_VALUE(69, suspension.damperModulationMinAbsorb),
-        TUNING_VALUE(70, suspension.damperModulationMaxAbsorb),
-        TUNING_VALUE(71, suspension.wheelRestDamperAbsorb),
-        TUNING_VALUE(75, contactResponse.pointImpulseAngularSpeedMax),
-        TUNING_VALUE(76, contactResponse.pointImpulseAngularScale),
-        TUNING_VALUE(77, contactResponse.pointImpulseAngularYScale),
-        TUNING_VALUE(78, bodyAirResponse.slopeAdherence2Max),
-        TUNING_VALUE(79, bodyAirResponse.slopeAdherence2Min),
-        TUNING_VALUE(80, contactResponse.bodyContactImpulseOther),
-        TUNING_VALUE(81, contactResponse.bodyContactImpulseMetal),
-        TUNING_VALUE(82, gearedDrive.forwardAccelBase),
-        TUNING_VALUE(83, gearedDrive.forwardAccelSpeedCoef),
-        TUNING_VALUE(85, bodyAirResponse.solidCenterZHalfExtentScale),
-        TUNING_VALUE(86, bodyAirResponse.solidCenterYOffset),
-        TUNING_VALUE(87, suspension.wheelStaticSpringScale),
-        TUNING_VALUE(92, contactResponse.bodyImpactFeedbackHighThreshold),
-        TUNING_VALUE(93, gearedDrive.dirtSlideSideForceScale),
-        TUNING_VALUE(94, gearedDrive.dirtSlideGateScale),
-        TUNING_VALUE(95, gearedDrive.dirtSlideForwardForceScale),
-        TUNING_VALUE(96, gearedDrive.dirtSlideForwardGateScale),
-        TUNING_VALUE(101, feedback.surfaceBaseRate),
-        TUNING_VALUE(103, contactResponse.wheelImpactFeedbackHighThreshold),
-        TUNING_VALUE(104, contactResponse.wheelImpactFeedbackLowThreshold),
-        TUNING_VALUE(105, contactResponse.bodyImpactFeedbackLowThreshold),
-        TUNING_VALUE(112, contactResponse.specialSolidFeedbackValue),
-        TUNING_VALUE(113, bodyAirResponse.solidInertiaBoxSize.x),
-        TUNING_VALUE(114, bodyAirResponse.solidInertiaBoxSize.y),
-        TUNING_VALUE(115, bodyAirResponse.solidInertiaBoxSize.z),
-        TUNING_VALUE(116, bodyAirResponse.solidInertiaMass),
-        TUNING_VALUE(118, contactResponse.specialContactImpulseMagnitude),
-        TUNING_VALUE(120, bodyAirResponse.slopeAdherence1Max),
-        TUNING_VALUE(121, bodyAirResponse.slopeAdherence1Min),
-        TUNING_VALUE(122, gearedDrive.speedLimitForce),
-        TUNING_VALUE(123, contactResponse.pointImpulseLinearSpeedGrowthLimitSq),
-        TUNING_VALUE(125, radiusSteering.lateralFrictionLinear),
-        TUNING_VALUE(126, radiusSteering.lateralFrictionQuadratic),
-        TUNING_VALUE(127, radiusSteering.angularDampingQuadratic),
-        TUNING_VALUE(128, radiusSteering.angularDampingLinear),
-        TUNING_VALUE(129, radiusSteering.captureExitSideSpeedMax),
-        TUNING_VALUE(131, radiusSteering.slippingFrictionScale),
-        TUNING_VALUE(134, radiusSteering.capturedAngleRate),
-        TUNING_VALUE(135, radiusSteering.steerAngleFromInputScale),
-        TUNING_VALUE(138, radiusSteering.inputSteerRadiusScale),
-        TUNING_VALUE(139, radiusSteering.steerTorqueSpeedScale),
-        TUNING_VALUE(140, gearedDrive.slipRatioScale),
-        TUNING_VALUE(145, slipResponse.rolloverTorqueCap),
-        TUNING_VALUE(147, slipResponse.slippingAccelScale),
-        TUNING_VALUE(150, gearedDrive.burnout.exitAccelFadeScale),
-        TUNING_VALUE(152, gearedDrive.burnout.exitBonusAccelScale),
-        TUNING_VALUE(153, gearedDrive.input.airborneInputRise),
-        TUNING_VALUE(154, gearedDrive.input.airborneInputFall),
-        TUNING_VALUE(155, gearedDrive.forwardAccelCapReverse),
-        TUNING_VALUE(156, gearedDrive.forwardAccelCapWhenSlippingReverse),
-        TUNING_VALUE(157, gearedDrive.perSlippingWheelAccelScale),
-        TUNING_VALUE(158, gearedDrive.burnout.exitSideFrictionScale),
-        TUNING_VALUE(159, gearedDrive.burnout.driveFadeScale),
-        TUNING_VALUE(160, gearedDrive.burnout.radiusCorrectionSpeedScale),
-        TUNING_VALUE(161, gearedDrive.burnout.radiusCorrectionScale),
-        TUNING_VALUE(163, gearedDrive.burnout.sideForceFadeScale),
-        TUNING_VALUE(165, gearedDrive.burnout.lateralCorrectionScale),
-        TUNING_VALUE(166, gearedDrive.burnout.tangentSpeedMax),
-        TUNING_VALUE(168, gearedDrive.burnout.radiusMin),
-        TUNING_VALUE(170, gearedDrive.input.burnoutHoldInputRise),
-        TUNING_VALUE(171, gearedDrive.burnout.exitMinSpeed),
-        TUNING_VALUE(172, gearedDrive.burnout.exitSteerGripScale),
-        TUNING_VALUE(173, gearedDrive.burnout.angularDampingLinear),
-        TUNING_VALUE(174, gearedDrive.burnout.angleReturnQuadratic),
-        TUNING_VALUE(175, gearedDrive.burnout.tangentAngularDamping),
-        TUNING_VALUE(176, gearedDrive.burnout.angleTorqueScale),
-        TUNING_VALUE(177, gearedDrive.burnout.wheelAngularSpeedOverride),
-        TUNING_VALUE(179, gearedDrive.currentForceTorqueMin),
-        TUNING_VALUE(180, gearedDrive.lowSpeedBSlippingGripScale),
-        TUNING_VALUE(182, feedback.forceDivisor),
-        TUNING_VALUE(183, gearedDrive.currentTorqueXScale),
-        TUNING_VALUE(184, gearedDrive.currentTorqueZScale),
-        TUNING_VALUE(185, gearedDrive.burnout.angleLimit),
-        TUNING_VALUE(186, gearedDrive.burnout.reverseForceThreshold),
-        TUNING_VALUE(187, gearedDrive.burnout.angleLimitNegative),
-        TUNING_VALUE(188, gearedDrive.burnout.angleLimitPositive),
-        TUNING_VALUE(190, gearedDrive.input.engineInputMaximum),
-        TUNING_VALUE(191, gearedDrive.burnout.donutSpeedHigh),
-        TUNING_VALUE(193, gearedDrive.burnout.donutSpeedLow),
-        TUNING_VALUE(197, gearedDrive.input.groundInputRise),
-        TUNING_VALUE(198, gearedDrive.input.transitionInputRise),
-        TUNING_VALUE(199, gearedDrive.input.groundInputBrake),
-        TUNING_VALUE(200, gearedDrive.input.groundInputFall),
-        TUNING_VALUE(202, gearedDrive.input.forwardTransitionSpeedLow),
-        TUNING_VALUE(203, gearedDrive.input.reverseTransitionSpeedLow),
-        TUNING_VALUE(204, gearedDrive.input.forwardTransitionSpeedHigh),
-        TUNING_VALUE(205, gearedDrive.input.reverseTransitionSpeedHigh),
-        TUNING_VALUE(206, bodyAirResponse.solidPhysicalMass),
-        TUNING_VALUE(207, bodyAirResponse.airControlYSwitchThreshold),
-        TUNING_VALUE(208, bodyAirResponse.solidPhysicalResponseCoefB),
-        TUNING_VALUE(209, gearedDrive.sideFrictionSlipBlend),
-        TUNING_VALUE(210, gearedDrive.slippingSideFrictionScale),
-        TUNING_VALUE(215, slipResponse.longitudinalTorqueScale),
-        TUNING_VALUE(220, gearedDrive.lateralForceScale),
-        TUNING_VALUE(229, radiusSteering.steerAngleLimit),
-        TUNING_VALUE(231, gearedDrive.sideForceToDriveTorqueScale),
-        TUNING_VALUE(232, gearedDrive.slippingSteerTorqueScale),
-        TUNING_VALUE(233, steering.assistFullSpeed),
-        TUNING_VALUE(234, gearedDrive.driveSideFrictionSlipBlend),
-        TUNING_VALUE(236, visual.wheelSpeedScale),
-        TUNING_VALUE(237, visual.wheelSpeedBase),
-        TUNING_VALUE(239, steering.slowDownScale),
-        TUNING_VALUE(242, steering.slewRate),
-        TUNING_VALUE(247, water.angularLinearDamping),
-        TUNING_VALUE(248, water.angularSpeedDamping),
-        TUNING_VALUE(249, water.splashTotalSpeedThreshold),
-        TUNING_VALUE(252, water.buoyancyForce),
-        TUNING_VALUE(253, water.splashHorizontalSpeedThreshold),
-        TUNING_VALUE(257, contactResponse.wheelContactImpulseOther),
-        TUNING_VALUE(258, contactResponse.wheelContactImpulseMetal),
+        TUNING_VALUE(0, 0x160, bodyAirResponse.groundedSolidFeedback1),
+        TUNING_VALUE(1, 0x164, bodyAirResponse.airborneSolidFeedback1),
+        TUNING_VALUE(3, 0x2c, engineSpeedNorm),
+        TUNING_VALUE(4, 0x30, gearedDrive.transmission.reverseSpeedNorm),
+        TUNING_VALUE(5, 0xf0, turbo.impulseScaleA),
+        TUNING_VALUE(6, 0xf4, turbo.impulseScaleB),
+        TUNING_VALUE(10, 0x48, gearedDrive.forwardAccelCapWhenSlipping),
+        TUNING_VALUE(11, 0x154, bodyAirResponse.airborneSolidFeedback0),
+        TUNING_VALUE(13, 0x64, gearedDrive.forceZScale),
+        TUNING_VALUE(14, 0x170, contactResponse.bodyContactTangentLimitOther),
+        TUNING_VALUE(15, 0x174, contactResponse.bodyContactTangentLimitMetal),
+        TUNING_VALUE(17, 0x58, lowSpeedFrictionMagnitude),
+        TUNING_VALUE(18, 0x5c, lowSpeedLinearDamping),
+        TUNING_VALUE(19, 0x4c, gearedDrive.forwardAccelCap),
+        TUNING_VALUE(21, 0x158, bodyAirResponse.airTorqueLinearCoef),
+        TUNING_VALUE(22, 0x15c, bodyAirResponse.airTorqueQuadraticCoef),
+        TUNING_VALUE(66, 0x194, suspension.wheelAbsorbFollowCoef),
+        TUNING_VALUE(67, 0x118, suspension.wheelDamperCoef),
+        TUNING_VALUE(68, 0x114, suspension.wheelSpringCoef),
+        TUNING_VALUE(69, 0x120, suspension.damperModulationMinAbsorb),
+        TUNING_VALUE(70, 0x11c, suspension.damperModulationMaxAbsorb),
+        TUNING_VALUE(71, 0x124, suspension.wheelRestDamperAbsorb),
+        TUNING_VALUE(75, 0x14c, contactResponse.pointImpulseAngularSpeedMax),
+        TUNING_VALUE(76, 0xec, contactResponse.pointImpulseAngularScale),
+        TUNING_VALUE(77, 0xe8, contactResponse.pointImpulseAngularYScale),
+        TUNING_VALUE(78, 0xe0, bodyAirResponse.slopeAdherence2Max),
+        TUNING_VALUE(79, 0xdc, bodyAirResponse.slopeAdherence2Min),
+        TUNING_VALUE(80, 0x17c, contactResponse.bodyContactImpulseOther),
+        TUNING_VALUE(81, 0x178, contactResponse.bodyContactImpulseMetal),
+        TUNING_VALUE(82, 0x40, gearedDrive.forwardAccelBase),
+        TUNING_VALUE(83, 0x44, gearedDrive.forwardAccelSpeedCoef),
+        TUNING_VALUE(85, 0x144, bodyAirResponse.solidCenterZHalfExtentScale),
+        TUNING_VALUE(86, 0x148, bodyAirResponse.solidCenterYOffset),
+        TUNING_VALUE(87, 0x128, suspension.wheelStaticSpringScale),
+        TUNING_VALUE(92, 0x28, contactResponse.bodyImpactFeedbackHighThreshold),
+        TUNING_VALUE(93, 0x33c, gearedDrive.dirtSlideSideForceScale),
+        TUNING_VALUE(94, 0x340, gearedDrive.dirtSlideGateScale),
+        TUNING_VALUE(95, 0x344, gearedDrive.dirtSlideForwardForceScale),
+        TUNING_VALUE(96, 0x348, gearedDrive.dirtSlideForwardGateScale),
+        TUNING_VALUE(101, 0x384, feedback.surfaceBaseRate),
+        TUNING_VALUE(103, 0x398, contactResponse.wheelImpactFeedbackHighThreshold),
+        TUNING_VALUE(104, 0x39c, contactResponse.wheelImpactFeedbackLowThreshold),
+        TUNING_VALUE(105, 0x3a0, contactResponse.bodyImpactFeedbackLowThreshold),
+        TUNING_VALUE(112, 0x108, contactResponse.specialSolidFeedbackValue),
+        TUNING_VALUE(113, 0x138, bodyAirResponse.solidInertiaBoxSize.x),
+        TUNING_VALUE(114, 0x13c, bodyAirResponse.solidInertiaBoxSize.y),
+        TUNING_VALUE(115, 0x140, bodyAirResponse.solidInertiaBoxSize.z),
+        TUNING_VALUE(116, 0x134, bodyAirResponse.solidInertiaMass),
+        TUNING_VALUE(118, 0x104, contactResponse.specialContactImpulseMagnitude),
+        TUNING_VALUE(120, 0xd8, bodyAirResponse.slopeAdherence1Max),
+        TUNING_VALUE(121, 0xd4, bodyAirResponse.slopeAdherence1Min),
+        TUNING_VALUE(122, 0x60, gearedDrive.speedLimitForce),
+        TUNING_VALUE(123, 0x150, contactResponse.pointImpulseLinearSpeedGrowthLimitSq),
+        TUNING_VALUE(125, 0x1a8, radiusSteering.lateralFrictionLinear),
+        TUNING_VALUE(126, 0x1ac, radiusSteering.lateralFrictionQuadratic),
+        TUNING_VALUE(127, 0x1a4, radiusSteering.angularDampingQuadratic),
+        TUNING_VALUE(128, 0x1a0, radiusSteering.angularDampingLinear),
+        TUNING_VALUE(129, 0x1b0, radiusSteering.captureExitSideSpeedMax),
+        TUNING_VALUE(131, 0x1c0, radiusSteering.slippingFrictionScale),
+        TUNING_VALUE(134, 0x1cc, radiusSteering.capturedAngleRate),
+        TUNING_VALUE(135, 0x1dc, radiusSteering.steerAngleFromInputScale),
+        TUNING_VALUE(138, 0x1b8, radiusSteering.inputSteerRadiusScale),
+        TUNING_VALUE(139, 0x19c, radiusSteering.steerTorqueSpeedScale),
+        TUNING_VALUE(140, 0x200, gearedDrive.slipRatioScale),
+        TUNING_VALUE(145, 0x1f4, slipResponse.rolloverTorqueCap),
+        TUNING_VALUE(147, 0x1e4, slipResponse.slippingAccelScale),
+        TUNING_VALUE(150, 0x2ac, gearedDrive.burnout.exitAccelFadeScale),
+        TUNING_VALUE(152, 0x2b8, gearedDrive.burnout.exitBonusAccelScale),
+        TUNING_VALUE(153, 0x2f0, gearedDrive.input.airborneInputRise),
+        TUNING_VALUE(154, 0x2f4, gearedDrive.input.airborneInputFall),
+        TUNING_VALUE(155, 0x24c, gearedDrive.forwardAccelCapReverse),
+        TUNING_VALUE(156, 0x248, gearedDrive.forwardAccelCapWhenSlippingReverse),
+        TUNING_VALUE(157, 0x240, gearedDrive.perSlippingWheelAccelScale),
+        TUNING_VALUE(158, 0x2c0, gearedDrive.burnout.exitSideFrictionScale),
+        TUNING_VALUE(159, 0x29c, gearedDrive.burnout.driveFadeScale),
+        TUNING_VALUE(160, 0x27c, gearedDrive.burnout.radiusCorrectionSpeedScale),
+        TUNING_VALUE(161, 0x278, gearedDrive.burnout.radiusCorrectionScale),
+        TUNING_VALUE(163, 0x2a0, gearedDrive.burnout.sideForceFadeScale),
+        TUNING_VALUE(165, 0x264, gearedDrive.burnout.lateralCorrectionScale),
+        TUNING_VALUE(166, 0x284, gearedDrive.burnout.tangentSpeedMax),
+        TUNING_VALUE(168, 0x280, gearedDrive.burnout.radiusMin),
+        TUNING_VALUE(170, 0x2ec, gearedDrive.input.burnoutHoldInputRise),
+        TUNING_VALUE(171, 0x2b0, gearedDrive.burnout.exitMinSpeed),
+        TUNING_VALUE(172, 0x2b4, gearedDrive.burnout.exitSteerGripScale),
+        TUNING_VALUE(173, 0x26c, gearedDrive.burnout.angularDampingLinear),
+        TUNING_VALUE(174, 0x270, gearedDrive.burnout.angleReturnQuadratic),
+        TUNING_VALUE(175, 0x274, gearedDrive.burnout.tangentAngularDamping),
+        TUNING_VALUE(176, 0x268, gearedDrive.burnout.angleTorqueScale),
+        TUNING_VALUE(177, 0x2bc, gearedDrive.burnout.wheelAngularSpeedOverride),
+        TUNING_VALUE(179, 0x234, gearedDrive.currentForceTorqueMin),
+        TUNING_VALUE(180, 0x244, gearedDrive.lowSpeedBSlippingGripScale),
+        TUNING_VALUE(182, 0x228, feedback.forceDivisor),
+        TUNING_VALUE(183, 0x238, gearedDrive.currentTorqueXScale),
+        TUNING_VALUE(184, 0x23c, gearedDrive.currentTorqueZScale),
+        TUNING_VALUE(185, 0x28c, gearedDrive.burnout.angleLimit),
+        TUNING_VALUE(186, 0x22c, gearedDrive.burnout.reverseForceThreshold),
+        TUNING_VALUE(187, 0x294, gearedDrive.burnout.angleLimitNegative),
+        TUNING_VALUE(188, 0x290, gearedDrive.burnout.angleLimitPositive),
+        TUNING_VALUE(190, 0x2d0, gearedDrive.input.engineInputMaximum),
+        TUNING_VALUE(191, 0x254, gearedDrive.burnout.donutSpeedHigh),
+        TUNING_VALUE(193, 0x258, gearedDrive.burnout.donutSpeedLow),
+        TUNING_VALUE(197, 0x320, gearedDrive.input.groundInputRise),
+        TUNING_VALUE(198, 0x324, gearedDrive.input.transitionInputRise),
+        TUNING_VALUE(199, 0x31c, gearedDrive.input.groundInputBrake),
+        TUNING_VALUE(200, 0x328, gearedDrive.input.groundInputFall),
+        TUNING_VALUE(202, 0x330, gearedDrive.input.forwardTransitionSpeedLow),
+        TUNING_VALUE(203, 0x338, gearedDrive.input.reverseTransitionSpeedLow),
+        TUNING_VALUE(204, 0x32c, gearedDrive.input.forwardTransitionSpeedHigh),
+        TUNING_VALUE(205, 0x334, gearedDrive.input.reverseTransitionSpeedHigh),
+        TUNING_VALUE(206, 0x130, bodyAirResponse.solidPhysicalMass),
+        TUNING_VALUE(207, 0x368, bodyAirResponse.airControlYSwitchThreshold),
+        TUNING_VALUE(208, 0x168, bodyAirResponse.solidPhysicalResponseCoefB),
+        TUNING_VALUE(209, 0xb4, gearedDrive.sideFrictionSlipBlend),
+        TUNING_VALUE(210, 0xb0, gearedDrive.slippingSideFrictionScale),
+        TUNING_VALUE(215, 0xc0, slipResponse.longitudinalTorqueScale),
+        TUNING_VALUE(220, 0xa4, gearedDrive.lateralForceScale),
+        TUNING_VALUE(229, 0xc4, radiusSteering.steerAngleLimit),
+        TUNING_VALUE(231, 0x98, gearedDrive.sideForceToDriveTorqueScale),
+        TUNING_VALUE(232, 0x9c, gearedDrive.slippingSteerTorqueScale),
+        TUNING_VALUE(233, 0x74, steering.assistFullSpeed),
+        TUNING_VALUE(234, 0xe4, gearedDrive.driveSideFrictionSlipBlend),
+        TUNING_VALUE(236, 0x70, visual.wheelSpeedScale),
+        TUNING_VALUE(237, 0x6c, visual.wheelSpeedBase),
+        TUNING_VALUE(239, 0x7c, steering.slowDownScale),
+        TUNING_VALUE(242, 0x94, steering.slewRate),
+        TUNING_VALUE(247, 0x21c, water.angularLinearDamping),
+        TUNING_VALUE(248, 0x220, water.angularSpeedDamping),
+        TUNING_VALUE(249, 0x20c, water.splashTotalSpeedThreshold),
+        TUNING_VALUE(252, 0x204, water.buoyancyForce),
+        TUNING_VALUE(253, 0x208, water.splashHorizontalSpeedThreshold),
+        TUNING_VALUE(257, 0x184, contactResponse.wheelContactImpulseOther),
+        TUNING_VALUE(258, 0x18c, contactResponse.wheelContactImpulseMetal),
 };
 
 constexpr TuningValue<std::uint32_t> Naturals[] = {
-        TUNING_VALUE(7, turbo.durationA),
-        TUNING_VALUE(8, turbo.durationB),
-        TUNING_VALUE(73, bodyAirResponse.airControlMemoryTickWindow),
-        TUNING_VALUE(141, slipResponse.slipSlowdownTicks),
-        TUNING_VALUE(143, slipResponse.steeringMemoryTicks),
-        TUNING_VALUE(144, slipResponse.lateralSlowDownTickWindow),
-        TUNING_VALUE(151, gearedDrive.burnout.exitDurationTicks),
-        TUNING_VALUE(162, gearedDrive.burnout.durationTicks),
+        TUNING_VALUE(7, 0xf8, turbo.durationA),
+        TUNING_VALUE(8, 0xfc, turbo.durationB),
+        TUNING_VALUE(73, 0x364, bodyAirResponse.airControlMemoryTickWindow),
+        TUNING_VALUE(141, 0x84, slipResponse.slipSlowdownTicks),
+        TUNING_VALUE(143, 0x1fc, slipResponse.steeringMemoryTicks),
+        TUNING_VALUE(144, 0x1e8, slipResponse.lateralSlowDownTickWindow),
+        TUNING_VALUE(151, 0x2a8, gearedDrive.burnout.exitDurationTicks),
+        TUNING_VALUE(162, 0x298, gearedDrive.burnout.durationTicks),
 };
 
 constexpr TuningValue<Curve> Curves[] = {
-        TUNING_VALUE(9, curves.slipResponseAccelFromSpeed),
-        TUNING_VALUE(12, curves.steeringDriveTorqueFromSpeed),
-        TUNING_VALUE(16, curves.maxSideFrictionFromSpeed),
-        TUNING_VALUE(20, curves.splashVerticalImpulse),
-        TUNING_VALUE(72, curves.reverseGearAccelFromSpeed),
-        TUNING_VALUE(74, curves.airControlZScale),
-        TUNING_VALUE(84, curves.surfaceFeedback),
-        TUNING_VALUE(119, curves.lateralContactSlowDownFromSpeed),
-        TUNING_VALUE(130, curves.radiusSteeringMaxFrictionFromSpeed),
-        TUNING_VALUE(137, curves.radiusSteeringRadiusFromSpeed),
-        TUNING_VALUE(146, curves.slipResponseSlippingAccelFromSpeed),
-        TUNING_VALUE(164, curves.burnoutLateralSpeedFromRadius),
-        TUNING_VALUE(167, curves.burnoutRadiusFromSpeed),
-        TUNING_VALUE(169, curves.burnoutRolloverFromSpeed),
-        TUNING_VALUE(178, curves.donutRolloverFromSpeed),
-        TUNING_VALUE(194, curves.burnoutRolloverLateralFromSpeedRatio),
-        TUNING_VALUE(212, curves.suspensionDamperAbsorbModulation),
-        TUNING_VALUE(216, curves.rolloverLateralFromSpeed),
-        TUNING_VALUE(217, curves.rolloverLateralCoefficientFromAngle),
-        TUNING_VALUE(238, curves.steerSlowDownFromSpeed),
-        TUNING_VALUE(246, curves.wheelVisualSteerAngleFromSpeed),
-        TUNING_VALUE(250, curves.splashHorizontalImpulse),
-        TUNING_VALUE(251, curves.waterFrictionFromSpeed),
+        TUNING_VALUE(9, 0x34, curves.slipResponseAccelFromSpeed),
+        TUNING_VALUE(12, 0xa0, curves.steeringDriveTorqueFromSpeed),
+        TUNING_VALUE(16, 0xac, curves.maxSideFrictionFromSpeed),
+        TUNING_VALUE(20, 0x210, curves.splashVerticalImpulse),
+        TUNING_VALUE(72, 0x230, curves.reverseGearAccelFromSpeed),
+        TUNING_VALUE(74, 0x36c, curves.airControlZScale),
+        TUNING_VALUE(84, 0x380, curves.surfaceFeedback),
+        TUNING_VALUE(119, 0x68, curves.lateralContactSlowDownFromSpeed),
+        TUNING_VALUE(130, 0x1bc, curves.radiusSteeringMaxFrictionFromSpeed),
+        TUNING_VALUE(137, 0x1b4, curves.radiusSteeringRadiusFromSpeed),
+        TUNING_VALUE(146, 0x1e0, curves.slipResponseSlippingAccelFromSpeed),
+        TUNING_VALUE(164, 0x260, curves.burnoutLateralSpeedFromRadius),
+        TUNING_VALUE(167, 0x25c, curves.burnoutRadiusFromSpeed),
+        TUNING_VALUE(169, 0x2a4, curves.burnoutRolloverFromSpeed),
+        TUNING_VALUE(178, 0x288, curves.donutRolloverFromSpeed),
+        TUNING_VALUE(194, 0x250, curves.burnoutRolloverLateralFromSpeedRatio),
+        TUNING_VALUE(212, 0x224, curves.suspensionDamperAbsorbModulation),
+        TUNING_VALUE(216, 0xb8, curves.rolloverLateralFromSpeed),
+        TUNING_VALUE(217, 0xbc, curves.rolloverLateralCoefficientFromAngle),
+        TUNING_VALUE(238, 0x78, curves.steerSlowDownFromSpeed),
+        TUNING_VALUE(246, 0x378, curves.wheelVisualSteerAngleFromSpeed),
+        TUNING_VALUE(250, 0x214, curves.splashHorizontalImpulse),
+        TUNING_VALUE(251, 0x218, curves.waterFrictionFromSpeed),
 };
 
 #undef TUNING_VALUE
@@ -360,9 +363,11 @@ RaceCarSetup AnyRaceCar() {
     return car;
 }
 
-bool ApplyParameter(const TMUnlimiterParameterChange &change,
-                    const RaceCarSetup &original, RaceCarSetup &car,
-                    RaceCarSideEffects &effects) {
+namespace {
+
+bool Apply(const TMUnlimiterParameterChange &change,
+           const RaceCarSetup &original, RaceCarSetup &car,
+           RaceCarSideEffects &effects, bool &updatesBody) {
     using Operation = ETMUnlimiterParameterOperation;
     const std::uint16_t number = change.parameter;
     ReplayVehicleTuningDefinition from = original.tuning;
@@ -371,12 +376,12 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
     if (ResetBy(number, &parameter)) {
         if (change.operation == Operation::None) {
             Reset(parameter, original, car);
-            effects.updatesBody |= UpdatesBody(parameter);
+            updatesBody |= UpdatesBody(parameter);
         }
         return true;
     }
-    effects.updatesBody |= UpdatesBody(number) &&
-                           change.operation != Operation::None;
+    updatesBody |=
+            UpdatesBody(number) && change.operation != Operation::None;
     if (const auto *real = Find(Reals, number)) {
         ApplyNumber(change,
                     number == MaximumSpeedForward ||
@@ -393,8 +398,10 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
         return true;
     }
     if (const auto *curve = Find(Curves, number)) {
-        if (change.operation == Operation::Set) return false;
-        if (change.operation == Operation::Multiply) {
+        if (change.operation == Operation::Set) {
+            if (change.curve == nullptr) return false;
+            curve->of(car.tuning) = *change.curve;
+        } else if (change.operation == Operation::Multiply) {
             Multiply(curve->of(from), change.value, curve->of(car.tuning));
         }
         return true;
@@ -429,7 +436,7 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
     case ResetEverything:
         if (change.operation == Operation::None) {
             car = original;
-            effects.updatesBody = true;
+            updatesBody = true;
         }
         return true;
     case ResetGravityAxes:
@@ -443,7 +450,7 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
             car.linearSpeedCap =
                     number == ResetCar ? original.linearSpeedCap : cap;
             if (number == ResetCar) car.scale = original.scale;
-            effects.updatesBody = true;
+            updatesBody = true;
         }
         return true;
     // Only seen or heard.
@@ -458,4 +465,58 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
         return (number >= FirstSoundVolume && number <= LastSoundVolume) ||
                (number >= FirstDayTime && number <= LastDayTime);
     }
+}
+
+}  // namespace
+
+bool ApplyParameter(const TMUnlimiterParameterChange &change,
+                    const RaceCarSetup &original, RaceCarSetup &car,
+                    RaceCarSideEffects &effects,
+                    std::optional<RaceCarSetup> &body) {
+    bool updatesBody = false;
+    const bool simulated = Apply(change, original, car, effects, updatesBody);
+    if (updatesBody) body = car;
+    return simulated;
+}
+
+bool SameBodyInAir(const RaceCarSetup &a, const RaceCarSetup &b) {
+    const ReplayVehicleTuningBodyAirResponse &left = a.tuning.bodyAirResponse;
+    const ReplayVehicleTuningBodyAirResponse &right = b.tuning.bodyAirResponse;
+    return Bits(left.groundedSolidFeedback1) ==
+                   Bits(right.groundedSolidFeedback1) &&
+           Bits(left.airborneSolidFeedback1) ==
+                   Bits(right.airborneSolidFeedback1) &&
+           Bits(left.airborneSolidFeedback0) ==
+                   Bits(right.airborneSolidFeedback0);
+}
+
+bool ReadTuningWord(const ReplayVehicleTuningDefinition &tuning,
+                    std::uint32_t offset, std::uint32_t *word) {
+    ReplayVehicleTuningDefinition from = tuning;
+    for (const auto &entry : Reals) {
+        if (entry.offset != offset) continue;
+        *word = Bits(entry.of(from));
+        return true;
+    }
+    for (const auto &entry : Naturals) {
+        if (entry.offset != offset) continue;
+        *word = entry.of(from);
+        return true;
+    }
+    return false;
+}
+
+bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
+                     ReplayVehicleTuningDefinition &tuning) {
+    for (const auto &entry : Reals) {
+        if (entry.offset != offset) continue;
+        std::memcpy(&entry.of(tuning), &word, sizeof(word));
+        return true;
+    }
+    for (const auto &entry : Naturals) {
+        if (entry.offset != offset) continue;
+        entry.of(tuning) = word;
+        return true;
+    }
+    return false;
 }

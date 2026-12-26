@@ -405,7 +405,7 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, RaceClipCars *o
         return false;
     };
     if (setupCount == 0u || setupCount > kLimit || plan.clips.size() >= kLimit || plan.startDelays.size() > kLimit ||
-        plan.nextSetup.size() != setupCount * actions)
+        plan.nextSetup.size() != setupCount * actions || plan.bodySetup.size() != setupCount * actions)
         return refuse();
     std::vector<CarForceConsts> setups(setupCount);
     // the first setup with the same body, and with the same engine limit
@@ -433,10 +433,12 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, RaceClipCars *o
         out->constants.push_back(constants);
         for (std::size_t action = 0; action < actions; ++action) {
             const std::uint32_t setup = plan.nextSetup[car.setup * actions + action];
-            if (setup >= setupCount) return refuse();
-            out->next.push_back(plan.sideEffects[action].updatesBody
-                                        ? carNumber({setup, bodyOf[setup], engineOf[setup]})
-                                        : carNumber({setup, car.body, car.engine}));
+            const std::uint32_t body = plan.bodySetup[car.setup * actions + action];
+            const bool updatesBody = body != RaceCarUpdate::NoBody;
+            if (setup >= setupCount || (updatesBody && body >= setupCount)) return refuse();
+            out->next.push_back(updatesBody ? carNumber({setup, bodyOf[body], engineOf[body]})
+                                            : carNumber({setup, car.body, car.engine}));
+            out->body.push_back(updatesBody ? carNumber({body, bodyOf[body], engineOf[body]}) : body);
         }
         // ReplayVehicleSimulation::Respawn: triggers update the original car, clips give the body of the car as it is
         const std::uint32_t after = plan.WaitsForStart() ? 0u : carNumber({0u, bodyOf[car.setup], car.engine});

@@ -1,0 +1,31 @@
+#ifndef TMNF_RACE_SCRIPT_PLAN_H
+#define TMNF_RACE_SCRIPT_PLAN_H
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "engine/game/race_car_setup.h"
+#include "engine/game/race_clip_steps.h"
+#include "engine/game/tmunlimiter_clips.h"
+#include "engine/game/tmunlimiter_scripts.h"
+#include "engine/scripts/script_facts.h"
+#include "engine/scripts/script_image.h"
+
+// The scripts of a TMUnlimiter 2.0 map as an engine runs them, or a program
+// without any for a map whose triggers have to be followed frame by frame.
+struct RaceScriptPlan {
+    forevervalidator::scripts::ScriptImage image;
+    forevervalidator::scripts::ScriptFacts facts;
+    std::vector<RaceGroupScripts> groups;
+};
+
+// `setups` are the race's; `runSet` changes a car as a parameter set does. Null
+// when the scripts use a number of the car that is not simulated.
+std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
+        const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
+        const std::function<void(std::size_t set, RaceCarSetup &car)> &runSet);
+
+#endif

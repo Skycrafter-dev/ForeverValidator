@@ -29,6 +29,8 @@ __device__ inline RaceClipTables Tables(
             first, packed.sideEffects);
     tables.nextSetup = tuning::Section<std::uint32_t>(
             first, packed.nextSetup);
+    tables.bodySetup = tuning::Section<std::uint32_t>(
+            first, packed.bodySetup);
     tables.clips = tuning::Section<RaceClip>(first, packed.clips);
     tables.clipAtCell = tuning::Section<std::int32_t>(
             first, packed.clipAtCell);
@@ -125,8 +127,8 @@ __device__ inline void Run(
     if (update.setup) {
         detail::InstallSetup(candidate, configuration);
     }
-    if (update.body) {
-        detail::UpdateBody(candidate, configuration);
+    if (update.body != RaceCarUpdate::NoBody) {
+        detail::UpdateBody(candidate, first + update.body);
     }
 }
 

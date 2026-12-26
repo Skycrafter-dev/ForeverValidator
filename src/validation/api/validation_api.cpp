@@ -1559,6 +1559,7 @@ void SetRecordedDrive(RecordedDrive drive,
     definition.raceClockMs = drive.raceClockMs;
     definition.raceClips.startDelays = std::move(drive.clipStartDelays);
     definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
+    definition.ticksWithMoreFrames = std::move(drive.ticksWithMoreFrames);
 }
 
 // Builds the map and drives the recorded input on it, compared with the ghost.
@@ -1654,7 +1655,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
                 definition.Value());
         if (definition.Value().raceClockMs != 0u ||
             !definition.Value().raceClips.startDelays.empty() ||
-            !definition.Value().ticksWithoutFrame.empty()) {
+            !definition.Value().ticksWithoutFrame.empty() ||
+            !definition.Value().ticksWithMoreFrames.empty()) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
         }
