@@ -7,9 +7,12 @@
 //   a = I^-1_body (r x n), J = n (e - 1)(n . u) / (1/m + n . (a x r))   (local)
 //   v' = v + R J / m; v' = 0 if |v'|^2 > |v|^2 and the growth exceeds the limit
 //   omega += R I^-1_body (r x J) * angularScale (y also * angularYScale); |omega| <= max
-// The angular term is evaluated in the car frame (FV rotates r and J to world
-// and uses the stored world inverse inertia, = R D R^T within 2e-6): same
-// value up to float noise, and no cancellation at large |pos|.
+// The angular term is evaluated in the car frame (FV rotates J to world and
+// uses the stored world inverse inertia, = R D R^T within 2e-6): same value up
+// to float noise. Its lever is the game's: world point minus world centre of
+// mass, both rounded at map coordinates (GameLever). That rounding turns the
+// car by about 1e-5 rad/s a tick, always the same way at a given place, so a
+// lever from the car's own coordinates drifts away from the game.
 #ifndef TW_MODEL_IMPULSE_H
 #define TW_MODEL_IMPULSE_H
 
@@ -36,14 +39,19 @@ TW_INLINE V3 ClampAngular(V3 w, float maxSpeed) {
     return w;
 }
 
-// Point impulse J at car-local point p. v and omega are world-frame state.
-TW_INLINE void ApplyPointImpulseLocal(const CarForceConsts &k, const M3 &R, V3 J, V3 p, V3 &v, V3 &w) {
+// The world centre of mass of a car at position x (FV: rotated, then translated).
+TW_INLINE V3 GameComW(const M3 &R, V3 x, V3 com) { return mul(R, com) + x; }
+// The game's lever of the car point q, in the car frame.
+TW_INLINE V3 GameLever(const M3 &R, V3 x, V3 comW, V3 q) { return mul_t(R, (mul(R, q) + x) - comW); }
+
+// Point impulse J at car-local point p of a car at position x. v and omega are world-frame state.
+TW_INLINE void ApplyPointImpulseLocal(const CarForceConsts &k, const M3 &R, V3 x, V3 J, V3 p, V3 &v, V3 &w) {
     const V3 Jw = mul(R, J);
     V3 v2 = v + Jw * k.invMass;
     const float before = len2(v), after = len2(v2);
     if (before < after && k.growthLimitSq < after - before) v2 = V3{0.0f, 0.0f, 0.0f};
     v = v2;
-    const V3 rj = cross(p - v3(k.com), J);
+    const V3 rj = cross(GameLever(R, x, GameComW(R, x, v3(k.com)), p), J);
     const V3 dw = V3{rj.x * k.inertiaInvBody[0], rj.y * k.inertiaInvBody[1], rj.z * k.inertiaInvBody[2]} * k.angularImpulseScale;
     V3 dww = mul(R, dw);
     dww.y = k.angularImpulseYScale * dww.y;   // FV scales the world y component (1 for StadiumCar)

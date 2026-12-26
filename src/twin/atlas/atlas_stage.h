@@ -77,6 +77,8 @@ public:
     void Detect(const model::TwinState &s, step::SubstepContacts &out) const override;
     std::unique_ptr<step::CollisionCache> NewCache() const override;
     void DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const override;
+    void DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const override;
+    void DetectAt(const float pos[3], const model::M3 &R, const float absorb[4], step::SubstepContacts &out, step::CollisionCache *cache) const;
     void DetectPose(const float pos[3], const float quat[4], const float absorb[4], step::SubstepContacts &out,
                     step::CollisionCache *cache = nullptr) const;
     // core: the 8 ellipsoids at given world poses (also used against recorded FV poses)

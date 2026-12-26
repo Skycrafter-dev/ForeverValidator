@@ -171,7 +171,10 @@ struct Scratch {
 }  // namespace
 
 void ShapePoses(const CarShapes &car, const float pos[3], const float quat[4], const float absorb[4], ShapePose out[8]) {
-    const model::M3 R = model::rot_from_quat(quat);   // FV GmMat3::Set(GmQuat)
+    ShapePoses(car, pos, model::rot_from_quat(quat), absorb, out);   // FV GmMat3::Set(GmQuat)
+}
+
+void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, const float absorb[4], ShapePose out[8]) {
     const I carIso{M{{V{R.c0.x, R.c0.y, R.c0.z}, V{R.c1.x, R.c1.y, R.c1.z}, V{R.c2.x, R.c2.y, R.c2.z}}}, V{pos[0], pos[1], pos[2]}};
     for (std::uint32_t k = 0; k < car.count && k < 8u; ++k) {
         const CarShape &sh = car.shape[k];
@@ -265,6 +268,12 @@ std::unique_ptr<step::CollisionCache> ExactCollision::NewCache() const { return 
 
 void ExactCollision::DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const {
     DetectPose(s.pos, s.quat, s.absorb, out, cache);
+}
+
+void ExactCollision::DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const {
+    ShapePose shapes[8];
+    ShapePoses(car_, s.pos, R, s.absorb, shapes);
+    DetectShapes(shapes, out, nullptr, cache != nullptr && cache->kind == &ExactCache::kKind ? static_cast<ExactCache *>(cache) : nullptr);
 }
 
 // ShapePoses + ShapeBoxes with lane k = shape k (math::vf<8>; every lane operation is the scalar one, so
@@ -508,7 +517,7 @@ void ExactCollision::DetectShapesRef(const ShapePose shapes[8], step::SubstepCon
             o.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
             o.shape = static_cast<std::uint8_t>(k);
             o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
             o.pad = 0u;
         }
         if (stats) stats->merged += sc.merged.size();
@@ -553,7 +562,7 @@ std::size_t MergeShapeTo(const world::WorldPackView &v, const exact::Raw *raw, s
         o.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
         o.shape = static_cast<std::uint8_t>(k);
         o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
         o.pad = 0u;
     }
     return merged.size();
@@ -587,7 +596,7 @@ std::size_t MergeShapeTo(const cq::Memo &memo, const exact::Raw *raw, std::size_
         o.peerId = f.peerId;
         o.shape = static_cast<std::uint8_t>(k);
         o.material = f.material;
-        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (f.trigger ? unsigned(model::kRespTrigger) : 0u));
+        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(f.trigger != 0u, f.stat != 0u));
         o.pad = 0u;
     }
     return merged.size();
@@ -902,7 +911,7 @@ bool ExactCollision::ClosedWheelFace(const ShapePose &sp, const cq::ShapeFilter 
         o.peerId = f.peerId;
         o.shape = static_cast<std::uint8_t>(k);
         o.material = f.material;
-        o.flags = static_cast<std::uint8_t>(model::kRespPrimary);
+        o.flags = static_cast<std::uint8_t>(model::kRespPrimary | model::RespPeerFlags(false, f.stat != 0u));
         o.pad = 0u;
         return true;
     }

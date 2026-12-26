@@ -96,7 +96,7 @@ struct RawList {
 struct Scratch {
     std::vector<SurvOut> so;
     std::vector<lanes::I3<float>> m2u;   // noise path: meshToUnit per (shape, instance) job
-    std::vector<lanes::I3<float>> back, miso;   // ... the way back for the point (FV's c2w factors) and the instance iso
+    std::vector<lanes::I3<float>> back, miso;   // ... WorldPayload's factors: the way back and the instance iso
     std::vector<Job> jobs;
     std::vector<FrameF> frames;
     std::vector<std::uint32_t> pe, pf;   // the call's survivors, shape-major: memo entry, frame job
@@ -152,11 +152,10 @@ inline exact::I ToExact(const lanes::I3<float> &a) {
 // ---- noise-level narrow phase (StageOptions::noise) -------------------------------------------
 // FV's unit space exactly: meshToUnit per (shape, instance) (FV's operations, 4 per SSE call) and
 // FV's unit-space vertices, so every narrow-phase decision and the unit-space payload are FV's bits
-// (noise::UnitContact4, all survivors in lanes, no scalar FV form). Only the way back to world
-// differs: x = c + R D u, Sep = R D s, n_w = normalize(R D^-1 n_u) per shape, instead of FV's
-// composed c2w / n2w per (shape, instance) (float noise: the merge's 30-degree test and the payload
-// are within noise of FV's). Nothing depends on the cache.
-struct alignas(16) ShapeMapF { float R[9]; float c[3]; float r[3]; float ir[3]; float pad[2]; };   // 20 floats
+// (noise::UnitContact4, all survivors in lanes, no scalar FV form). The way back to world goes through
+// FV's composed c2w / n2w (noise::WorldPayload, made for the contacts only), so the contacts and the merge
+// are FV's too. Nothing depends on the cache.
+struct alignas(16) ShapeMapF { float r[3]; float ir[3]; float pad[2]; };   // 8 floats: radii, 1 / radii
 
 // what the noise-level narrow phase reads per survivor (memo entry e): its instance (job key), the
 // instance's iso, its mesh-local vertices (FV order; base + offset, 9 floats) and the Raw::tri to store
@@ -189,9 +188,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
     ShapeMapF sm[8];
     for (int k = 0; k < 8; ++k) {
         const collide::ShapePose &sp = shapes[k];
-        std::memcpy(sm[k].R, sp.world.r, sizeof sm[k].R);
         for (int a = 0; a < 3; ++a) {
-            sm[k].c[a] = sp.world.t[a];
             sm[k].r[a] = sp.radii[a];
             sm[k].ir[a] = 1.0f / sp.radii[a];
         }
@@ -248,7 +245,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
         using noise::B16;
         // the tables' columns that the permutes read: jobs j < nj (survivor lanes index those only;
         // padding lanes repeat survivor 0) and shapes k < 8
-        alignas(64) float T[12][16] = {}, BK[12][16] = {}, MI[12][16] = {}, SM[18][16] = {};
+        alignas(64) float T[12][16] = {}, BK[12][16] = {}, MI[12][16] = {}, SM[6][16] = {};
         for (std::size_t j = 0; j < nj; ++j) {
             const float *a = reinterpret_cast<const float *>(&sc.m2u[j]), *b = reinterpret_cast<const float *>(&sc.back[j]),
                         *c = reinterpret_cast<const float *>(&sc.miso[j]);
@@ -256,7 +253,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
         }
         for (int k = 0; k < 8; ++k) {
             const float *src = reinterpret_cast<const float *>(&sm[k]);
-            for (int f = 0; f < 18; ++f) SM[f][k] = src[f];
+            for (int f = 0; f < 6; ++f) SM[f][k] = src[f];
         }
         alignas(64) std::int32_t jx[16], kx[16], vx[16];
         for (std::uint32_t j0 = 0; j0 < np; j0 += 16) {
@@ -291,15 +288,8 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                 stats->reject += nl - __builtin_popcount(static_cast<unsigned>(fb | eb));
             }
             if (!(fb | eb)) continue;
-            F16 q[18];
-            for (int f = 0; f < 18; ++f) q[f] = perm(Ks, SM[f]);
-            const lanes::V3<F16> ax[3] = {{q[0], q[1], q[2]}, {q[3], q[4], q[5]}, {q[6], q[7], q[8]}};
-            const lanes::V3<F16> c = {q[9], q[10], q[11]};
-            const F16 r[3] = {q[12], q[13], q[14]}, ir[3] = {q[15], q[16], q[17]};
-            auto R = [&](F16 u0, F16 u1, F16 u2) {
-                return lanes::V3<F16>{(ax[0].x * u0 + ax[1].x * u1) + ax[2].x * u2, (ax[0].y * u0 + ax[1].y * u1) + ax[2].y * u2,
-                                      (ax[0].z * u0 + ax[1].z * u1) + ax[2].z * u2};
-            };
+            F16 q[6];
+            for (int f = 0; f < 6; ++f) q[f] = perm(Ks, SM[f]);
             auto isoOf = [&](const float (*tab)[16]) {
                 lanes::I3<F16> t;
                 t.r.c[0] = {perm(J, tab[0]), perm(J, tab[1]), perm(J, tab[2])};
@@ -308,11 +298,8 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                 t.t = {perm(J, tab[9]), perm(J, tab[10]), perm(J, tab[11])};
                 return t;
             };
-            // the point back through FV's c2w factors, uncomposed (see the 4-lane path)
-            const lanes::V3<F16> Pw = lanes::TPoint(isoOf(MI), lanes::TPoint(isoOf(BK), lanes::V3<F16>{r[0] * P.x, r[1] * P.y, r[2] * P.z}));
-            (void)c;
-            const lanes::V3<F16> Sw = R(r[0] * S.x, r[1] * S.y, r[2] * S.z);
-            const lanes::V3<F16> Nw = lanes::NormalizeSel<F16, B16>(R(ir[0] * N.x, ir[1] * N.y, ir[2] * N.z), exact::kDirEpsSq);
+            lanes::V3<F16> Pw, Nw, Sw;
+            noise::WorldPayload<F16, B16>(isoOf(MI), isoOf(BK), {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
             alignas(64) float X[12][16];
             const F16 *fields[12] = {&Pw.x, &Pw.y, &Pw.z, &Nw.x, &Nw.y, &Nw.z, &Sw.x, &Sw.y, &Sw.z, &Kn.x, &Kn.y, &Kn.z};
             for (int f = 0; f < 12; ++f) _mm512_store_ps(X[f], fields[f]->v);
@@ -356,29 +343,18 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
             stats->reject += nl - __builtin_popcount(static_cast<unsigned>(fb | eb));
         }
         if (!(fb | eb)) continue;
-        F4 q[20];
-        for (int f = 0; f < 20; f += 4) G4x4(g[0], g[1], g[2], g[3], f, q + f);
-        const lanes::V3<F4> ax[3] = {{q[0], q[1], q[2]}, {q[3], q[4], q[5]}, {q[6], q[7], q[8]}};
-        const lanes::V3<F4> c = {q[9], q[10], q[11]};
-        const F4 r[3] = {q[12], q[13], q[14]}, ir[3] = {q[15], q[16], q[17]};
-        auto R = [&](F4 u0, F4 u1, F4 u2) {   // R u = axis0 u0 + axis1 u1 + axis2 u2
-            return lanes::V3<F4>{(ax[0].x * u0 + ax[1].x * u1) + ax[2].x * u2, (ax[0].y * u0 + ax[1].y * u1) + ax[2].y * u2,
-                                 (ax[0].z * u0 + ax[1].z * u1) + ax[2].z * u2};
-        };
-        // the point back through FV's c2w factors, uncomposed: the inverse of FV's rounded meshToEllipsoid,
-        // then the instance (the unit-space point returns through the rounding it was found with; against a
-        // double reference this is at or below FV's own float error, where the shape's map was up to 3x it)
+        F4 q[8];   // radii, 1 / radii
+        G4x4(g[0], g[1], g[2], g[3], 0, q);
+        G4x4(g[0], g[1], g[2], g[3], 4, q + 4);
         const float *fb4[4], *fm4[4];
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t pi = j0 + l < np ? j0 + l : j0;
             fb4[l] = reinterpret_cast<const float *>(&sc.back[sc.pf[pi]]);
             fm4[l] = reinterpret_cast<const float *>(&sc.miso[sc.pf[pi]]);
         }
-        const lanes::V3<F4> Pw = lanes::TPoint(GatherIso(fm4[0], fm4[1], fm4[2], fm4[3], 0),
-                                               lanes::TPoint(GatherIso(fb4[0], fb4[1], fb4[2], fb4[3], 0), lanes::V3<F4>{r[0] * P.x, r[1] * P.y, r[2] * P.z}));
-        (void)c;
-        const lanes::V3<F4> Sw = R(r[0] * S.x, r[1] * S.y, r[2] * S.z);
-        const lanes::V3<F4> Nw = lanes::NormalizeSel<F4, B4>(R(ir[0] * N.x, ir[1] * N.y, ir[2] * N.z), exact::kDirEpsSq);
+        lanes::V3<F4> Pw, Nw, Sw;
+        noise::WorldPayload<F4, B4>(GatherIso(fm4[0], fm4[1], fm4[2], fm4[3], 0), GatherIso(fb4[0], fb4[1], fb4[2], fb4[3], 0), {q[0], q[1], q[2]},
+                                    {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
         alignas(16) float X[12][4];
         const F4 *fields[12] = {&Pw.x, &Pw.y, &Pw.z, &Nw.x, &Nw.y, &Nw.z, &Sw.x, &Sw.y, &Sw.z, &Kn.x, &Kn.y, &Kn.z};
         for (int f = 0; f < 12; ++f) _mm_store_ps(X[f], fields[f]->v);
@@ -481,16 +457,8 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
     *hit = static_cast<std::uint16_t>(fb | eb);
     if (faceOut != nullptr) *faceOut = static_cast<std::uint16_t>(fb);
     if (!(fb | eb)) return;
-    const F16 r[3] = {rad.x, rad.y, rad.z}, ir[3] = {invRad.x, invRad.y, invRad.z};
-    const lanes::V3<F16> *ax = ell.r.c;
-    auto R = [&](F16 u0, F16 u1, F16 u2) {
-        return lanes::V3<F16>{(ax[0].x * u0 + ax[1].x * u1) + ax[2].x * u2, (ax[0].y * u0 + ax[1].y * u1) + ax[2].y * u2,
-                              (ax[0].z * u0 + ax[1].z * u1) + ax[2].z * u2};
-    };
-    // the point back through FV's c2w factors, uncomposed (as the job path)
-    const lanes::V3<F16> Pw = lanes::TPoint(mesh, lanes::TPoint(bk, lanes::V3<F16>{r[0] * P.x, r[1] * P.y, r[2] * P.z}));
-    const lanes::V3<F16> Sw = R(r[0] * S.x, r[1] * S.y, r[2] * S.z);
-    const lanes::V3<F16> Nw = lanes::NormalizeSel<F16, B16>(R(ir[0] * N.x, ir[1] * N.y, ir[2] * N.z), exact::kDirEpsSq);
+    lanes::V3<F16> Pw, Nw, Sw;
+    noise::WorldPayload<F16, B16>(mesh, bk, rad, invRad, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
     // the contacts as Raw rows (P N Sep K, primary, tri, shape: 15 words, padding bytes 0) by one transpose, every slot written
     // (only the hits' slots are read)
     __m512 o[16] = {Pw.x.v, Pw.y.v, Pw.z.v, Nw.x.v, Nw.y.v, Nw.z.v, Sw.x.v, Sw.y.v, Sw.z.v, Kn.x.v, Kn.y.v, Kn.z.v,
@@ -570,7 +538,7 @@ void MergeOut(const world::WorldPackView &v, const collide::CarShapes &car, cons
             o.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
             o.shape = static_cast<std::uint8_t>(k);
             o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+            o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
             o.pad = 0u;
         }
         if (stats) { stats->merged += merged.size(); if (body) stats->bodyMerged += merged.size(); }
@@ -1092,7 +1060,7 @@ bool CcCollision::Init(const world::WorldPackView &view, const collide::CarShape
         const bool trig = ti.trigger != world::kNoTrigger;
         r.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
         r.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-        r.flags = static_cast<std::uint8_t>(trig ? unsigned(model::kRespTrigger) : 0u);
+        r.flags = model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u);
         r.zero = r.pad = 0u;
     }
 #if CC_GRIDSTATS && defined(__AVX512F__)
@@ -1107,6 +1075,12 @@ std::unique_ptr<step::CollisionCache> CcCollision::NewCache() const { return std
 
 void CcCollision::DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const {
     DetectPose(s.pos, s.quat, s.absorb, out, cache);
+}
+
+void CcCollision::DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const {
+    collide::ShapePose shapes[8];
+    collide::ShapePoses(car_, s.pos, R, s.absorb, shapes);
+    DetectShapes(shapes, out, cache != nullptr && cache->kind == &CcCache::kKind ? static_cast<CcCache *>(cache) : nullptr);
 }
 
 void CcCollision::DetectPose(const float pos[3], const float quat[4], const float absorb[4], step::SubstepContacts &out,

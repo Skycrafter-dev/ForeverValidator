@@ -574,6 +574,24 @@ target_link_libraries(forevervalidator-twin-stunt-packet-tests PRIVATE foreverva
 forevervalidator_configure_target(forevervalidator-twin-stunt-packet-tests)
 add_test(NAME forevervalidator-twin-stunt-packet COMMAND forevervalidator-twin-stunt-packet-tests)
 
+# The contact code against the game's: response order with ties, world payload, levers.
+add_executable(forevervalidator-twin-contact-tests "${TW_REPO_ROOT}/tests/twin/twin_contact_tests.cpp")
+target_include_directories(forevervalidator-twin-contact-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-contact-tests PRIVATE forevervalidator_native)
+forevervalidator_configure_target(forevervalidator-twin-contact-tests)
+add_test(NAME forevervalidator-twin-contact COMMAND forevervalidator-twin-contact-tests)
+
+# One tick at a time against the exact engine, on replays that amplify the smallest difference (needs the
+# game's packs: FOREVERVALIDATOR_TEST_PACKS in the environment, else skipped).
+add_executable(forevervalidator-twin-exactness-tests "${TW_REPO_ROOT}/tests/twin/twin_exactness_tests.cpp")
+target_include_directories(forevervalidator-twin-exactness-tests PRIVATE
+    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-exactness-tests PRIVATE forevervalidator_native forevervalidator_core)
+forevervalidator_configure_target(forevervalidator-twin-exactness-tests)
+file(GLOB TW_EXACTNESS_REPLAYS CONFIGURE_DEPENDS "${TW_REPO_ROOT}/tests/data/twin/*.Replay.Gbx")
+add_test(NAME forevervalidator-twin-exactness COMMAND forevervalidator-twin-exactness-tests ${TW_EXACTNESS_REPLAYS})
+set_tests_properties(forevervalidator-twin-exactness PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 # Session creation from an FV-loaded replay up to the first twin tick (needs
 # the game packs and replays: run by hand, or set both cache variables to
 # register it as a CTest with label twin;assets).
@@ -645,7 +663,7 @@ target_include_directories(forevervalidator-twin-backend-routing-tests PRIVATE
 target_link_libraries(forevervalidator-twin-backend-routing-tests PRIVATE forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-backend-routing-tests)
 add_test(NAME forevervalidator-twin-backend-routing COMMAND forevervalidator-twin-backend-routing-tests)
-set_tests_properties(forevervalidator-twin-api forevervalidator-twin-backend-routing forevervalidator-twin-search
+set_tests_properties(forevervalidator-twin-api forevervalidator-twin-backend-routing forevervalidator-twin-contact forevervalidator-twin-search
     PROPERTIES LABELS "twin;quick" TIMEOUT 60)
 
 

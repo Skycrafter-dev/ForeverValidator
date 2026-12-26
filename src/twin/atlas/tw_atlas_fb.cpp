@@ -499,7 +499,7 @@ void Fallback::DetectShape(const collide::ShapePose shapes[8], int k, const std:
         o.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
         o.shape = static_cast<std::uint8_t>(k);
         o.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | (trig ? unsigned(model::kRespTrigger) : 0u));
+        o.flags = static_cast<std::uint8_t>((c.primary ? unsigned(model::kRespPrimary) : 0u) | model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u));
         o.pad = 0u;
         if (st) ++st->mergedOut;
     }

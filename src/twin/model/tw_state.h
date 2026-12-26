@@ -22,7 +22,7 @@ namespace tw {
 namespace model {
 
 enum class TwType : std::uint8_t { F32, U32, U16, U8, I8 };
-enum class TwCodec : std::uint8_t { DIRECT, BOOL, NARROW, PEERZ, SIGN, FSLDS, SLOTS, FINLO, FINPR, SPAWN, NONE };
+enum class TwCodec : std::uint8_t { DIRECT, BOOL, NARROW, PEERZ, SIGN, FSLDS, SLOTS, FINLO, FINPR, SPAWN, PLACED, NONE };
 enum class TwLife : std::uint8_t { P, S, T };
 
 namespace detail {

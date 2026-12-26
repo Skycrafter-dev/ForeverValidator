@@ -24,6 +24,7 @@
 //        FINLO   race.finish_ns     -> lower bound ns (u64 as 2 words)
 //        FINPR   race.finish_ns     -> present flag
 //        SPAWN   12-word iso        -> index into the world's spawn table
+//        PLACED  9-word matrix      -> 0 (the quaternion's) or the spawn matrix's id (TwSpawnTable::rot)
 //        NONE    not in the goldens
 // life   P persistent across ticks, S one substep (written by collision of
 //        substep k, read by the forces of substep k+1, may cross a tick)
@@ -41,7 +42,7 @@
 //   race.required_cps/_laps   map constants (world pack)
 //   w.peer_z .x .y            never read by FV physics
 //   dyna.linear_damping       follows from groundedPrev + car pack
-//   body.rot, body.inv_inertia_world   derived from quat (harness: within 2e-6)
+//   body.inv_inertia_world    derived from the rotation (harness: within 2e-6)
 
 // ---- 4-byte fields ----------------------------------------------------------
 // rigid body (board 10 §2.17)
@@ -122,3 +123,9 @@ TW_S(slipActive,       U8,      "slip.active",              BOOL,   P)
 TW_S(raceCompleted,    U8,      "race.completed",           BOOL,   P)
 TW_S(spawnInitialized, U8,      "race.spawn_initialized",   BOOL,   P)
 TW_S(finishPresent,    U8,      "race.finish_ns",           FINPR,  P)
+
+// ---- 4 bytes at the end, after the 30 1-byte fields (no hole; the offsets above stay) ------------------------------
+// 0: the body's rotation matrix is the quaternion's (rot_from_quat). Else the car still has the matrix it was placed with
+// (TwSpawn::rot of its spawn): the game sets the matrix from the quaternion only when it turns the car, so a car placed
+// at the start or by a respawn keeps the spawn's own matrix, a few ulps off the quaternion's, until it first turns.
+TW_S(placedRot,        U32,     "body.rot",                 PLACED, P)
