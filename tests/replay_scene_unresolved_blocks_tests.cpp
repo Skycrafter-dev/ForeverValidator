@@ -517,9 +517,47 @@ bool TestGroundRemovalTakesTheBottomBlock() {
                  "the block on the ground was removed");
 }
 
+// "<terrain>_Custom" is any terrain as a block, "<terrain>_<n>" one variant of
+// a terrain between two others.
+bool TestTerrainBlockNames() {
+    const auto add = [](BlockInfoCatalog *catalog, const char *name,
+                        EBlockType type, u32 asset) {
+        BlockInfoCatalogEntry entry;
+        entry.identifier = name;
+        entry.collection = "Test";
+        entry.blockType = type;
+        entry.asset = TestBlockInfoAssetRegistry::Handle(asset);
+        return catalog->Add(std::move(entry));
+    };
+    BlockInfoCatalog catalog;
+    if (!add(&catalog, "River", EBlockType::Flat, 1u) ||
+        !add(&catalog, "DesertToRiver", EBlockType::Frontier, 2u) ||
+        !add(&catalog, "Road", EBlockType::Classic, 3u)) {
+        return Check(false, "could not fill the catalog");
+    }
+    const auto terrain = [&](const char *name) {
+        const BlockInfoCatalogEntry *entry = catalog.FindTerrainOfCustomBlock(
+                Placement(0u, name, "Test", {0u, 0u, 0u}));
+        return entry != nullptr ? entry->identifier : std::string();
+    };
+    return Check(terrain("River_Custom") == "River" &&
+                         terrain("DesertToRiver_Custom") == "DesertToRiver" &&
+                         terrain("DesertToRiver_13") == "DesertToRiver",
+                 "a terrain block was not found by its name") &&
+           Check(ReadTerrainBlockName("DesertToRiver_13").variant == 13u &&
+                         !ReadTerrainBlockName("River_Custom").variant,
+                 "a terrain block has the wrong variant") &&
+           Check(terrain("River_3").empty() && terrain("Road_Custom").empty() &&
+                         terrain("DesertToRiver_14").empty() &&
+                         terrain("DesertToRiver_03").empty() &&
+                         terrain("DesertToRiver_").empty(),
+                 "another block was taken for a terrain block");
+}
+
 }  // namespace
 
 int main() {
+    const bool names = TestTerrainBlockNames();
     const bool skipped = TestUnresolvedAuthoredBlocksAreSkipped();
     const bool order = TestLastBlockTakesThePlaceOfAMissingOne();
     const bool ground = TestSkippedBlockKeepsGroundRemoval();
@@ -527,5 +565,5 @@ int main() {
     const bool edge = TestBlockAcrossTheMapEdge();
     const bool creation = TestCreationOrder();
     const bool bottom = TestGroundRemovalTakesTheBottomBlock();
-    return skipped && order && ground && air && edge && creation && bottom ? 0 : 1;
+    return names && skipped && order && ground && air && edge && creation && bottom ? 0 : 1;
 }

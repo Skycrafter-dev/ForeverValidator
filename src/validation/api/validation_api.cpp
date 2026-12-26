@@ -1275,9 +1275,7 @@ std::vector<std::string> UnknownBlocks(
             catalog.FindForBlock(block, &ambiguous) == nullptr &&
             !ambiguous &&
             catalog.FindTerrainOfCustomBlock(block) == nullptr) {
-            const std::string &name = block.Identifier().Name();
-            const std::string terrain = TerrainOfCustomBlock(name);
-            unknown.push_back(terrain.empty() ? name : terrain);
+            unknown.push_back(block.Identifier().Name());
         }
     }
     std::sort(unknown.begin(), unknown.end());
@@ -1381,6 +1379,15 @@ ReplayAssetRepository *PrepareJoinedAssets(
         const std::shared_ptr<const TMUnlimiterEmbeddedBlocks> &embedded,
         const CachedPackAssets &own,
         const ReplayIdentity &identity) {
+    // What a terrain block is made from can be in another environment.
+    std::vector<std::string> terrains;
+    for (const std::string &name : unknown) {
+        const std::string terrain = ReadTerrainBlockName(name).terrain;
+        if (!terrain.empty()) terrains.push_back(terrain);
+    }
+    unknown.insert(unknown.end(), terrains.begin(), terrains.end());
+    std::sort(unknown.begin(), unknown.end());
+    unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
     std::vector<std::string> packNames{own.packName};
     std::vector<ReplayAssetRepository *> others;
     for (const char *packName : {"Alpine", "Speed", "Rally", "Island",

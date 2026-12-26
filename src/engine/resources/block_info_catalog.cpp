@@ -133,22 +133,31 @@ const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
     return nullptr;
 }
 
-std::string TerrainOfCustomBlock(const std::string &blockName) {
-    constexpr std::string_view Ending = "_Custom";
-    return blockName.size() > Ending.size() &&
-                           blockName.compare(blockName.size() - Ending.size(),
-                                             Ending.size(), Ending) == 0
-            ? blockName.substr(0u, blockName.size() - Ending.size())
-            : std::string();
+TerrainBlockName ReadTerrainBlockName(const std::string &blockName) {
+    constexpr std::uint32_t variants = 14u;
+    TerrainBlockName result;
+    const std::size_t line = blockName.rfind('_');
+    if (line == std::string::npos || line == 0u) return result;
+    const std::string ending = blockName.substr(line + 1u);
+    if (ending != "Custom") {
+        for (std::uint32_t variant = 0u; variant < variants; ++variant) {
+            if (ending == std::to_string(variant)) result.variant = variant;
+        }
+        if (!result.variant) return result;
+    }
+    result.terrain = blockName.substr(0u, line);
+    return result;
 }
 
 const BlockInfoCatalogEntry *BlockInfoCatalog::FindTerrainOfCustomBlock(
         const CGameCtnReplayMapInputBlock &block) const {
-    const std::string terrain = TerrainOfCustomBlock(block.Identifier().Name());
-    if (terrain.empty()) return nullptr;
+    const TerrainBlockName name =
+            ReadTerrainBlockName(block.Identifier().Name());
+    if (name.terrain.empty()) return nullptr;
     for (const BlockInfoCatalogEntry &entry : entries_) {
-        if (entry.identifier == terrain &&
-            entry.blockType <= EBlockType::Frontier) {
+        if (entry.identifier == name.terrain &&
+            (name.variant ? entry.blockType == EBlockType::Frontier
+                          : entry.blockType <= EBlockType::Frontier)) {
             return &entry;
         }
     }
