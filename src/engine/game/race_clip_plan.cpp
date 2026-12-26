@@ -1009,6 +1009,18 @@ std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips) {
             real(change.value);
             number(change.natural);
             text(change.text);
+            number(change.curve != nullptr ? 1u : 0u);
+            if (change.curve != nullptr) {
+                number(static_cast<std::uint64_t>(
+                        change.curve->interpolation));
+                number(change.curve->keys.size());
+                for (const ReplayTuningCurveKey &key : change.curve->keys) {
+                    real(key.position);
+                    real(key.value);
+                }
+            }
+            number(change.list.size());
+            for (const float value : change.list) real(value);
         }
     }
     number(clips.triggerGroups.size());

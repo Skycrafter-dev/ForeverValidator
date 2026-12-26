@@ -631,7 +631,8 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
         } else if (kind == 'n') {
             change.natural = cursor.U32();
         } else if (kind == 'l') {
-            cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
+            change.list.resize(cursor.Count(MaximumEntries, 4u));
+            for (float &number : change.list) number = cursor.Real();
         } else {
             change.curve = ReadCurve20(cursor, archive);
         }

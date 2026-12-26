@@ -144,6 +144,8 @@ struct TMUnlimiterParameterChange {
     std::string text;
     // A curve in place of the car's own.
     std::shared_ptr<const ReplayTuningCurveDefinition> curve;
+    // A list, with a number for each gear, in place of the car's own.
+    std::vector<float> list;
 };
 
 struct TMUnlimiterParameterSet {

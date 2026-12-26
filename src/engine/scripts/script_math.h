@@ -343,6 +343,21 @@ FV_SCRIPT_HD inline float Asin(float value) {
             Atan2Wide(wide, sqrt((1.0 - wide) * (1.0 + wide))));
 }
 
+// The game's own, for the functions of the game that scripts call: its library
+// works on the x87 stack, where every step is rounded to 24 bits. The mod's
+// library is newer and works in 53 bits.
+FV_SCRIPT_HD inline float GameAsin(float value) {
+    if (!(value >= -1.0f && value <= 1.0f)) {
+        return static_cast<float>(NotANumber());
+    }
+    const float above = 1.0f + value;
+    const float below = 1.0f - value;
+    const float square = above * below;
+    const float side = static_cast<float>(sqrt(static_cast<double>(square)));
+    return static_cast<float>(Atan2Wide(static_cast<double>(value),
+                                        static_cast<double>(side)));
+}
+
 FV_SCRIPT_HD inline float Acos(float value) {
     const double wide = static_cast<double>(value);
     if (!(wide >= -1.0 && wide <= 1.0)) {

@@ -227,7 +227,8 @@ FV_SCRIPT_HD inline Vector YawPitchRoll(const Quaternion &q) {
     const float pitchSine = (q.w * q.x - q.z * q.y) * 2.0f;
     const float pitchCosine = 1.0f - (q.x * q.x + zz) * 2.0f;
     return {math::Atan2(yawSine, yawCosine),
-            math::Atan2(pitchSine, pitchCosine), math::Asin(half + half)};
+            math::Atan2(pitchSine, pitchCosine),
+            math::GameAsin(half + half)};
 }
 
 // ---- Colours, all of 0 to 1 -----------------------------------------------

@@ -195,6 +195,17 @@ constexpr TuningValue<Curve> Curves[] = {
         TUNING_VALUE(251, 0x218, curves.waterFrictionFromSpeed),
 };
 
+// A number for each gear. The numbers the game works out from them when it
+// loads a car stay as they are.
+constexpr TuningValue<std::vector<float>> Lists[] = {
+        TUNING_VALUE(181, 0x2c4, gearedDrive.transmission.gearSpeedRatio),
+        TUNING_VALUE(189, 0x2d4, gearedDrive.transmission.upshiftThreshold),
+        TUNING_VALUE(192, 0x2e0, gearedDrive.transmission.downshiftThreshold),
+        TUNING_VALUE(195, 0x310, gearedDrive.transmission.rpmDelta),
+        TUNING_VALUE(196, 0x304, gearedDrive.transmission.targetInputBias),
+        TUNING_VALUE(201, 0x2f8, gearedDrive.transmission.rpmWanted),
+};
+
 #undef TUNING_VALUE
 
 // The parameters that are not numbers of the car's tuning.
@@ -281,6 +292,11 @@ bool Same(const Curve &a, const Curve &b) {
                        }));
 }
 
+bool Same(const std::vector<float> &a, const std::vector<float> &b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](float x, float y) { return Bits(x) == Bits(y); });
+}
+
 void Multiply(const Curve &original, float factor, Curve &curve) {
     curve = original;
     if (!curve) return;
@@ -325,6 +341,8 @@ void Reset(std::uint16_t number, const RaceCarSetup &original,
         natural->of(car.tuning) = natural->of(from);
     } else if (const auto *curve = Find(Curves, number)) {
         curve->of(car.tuning) = curve->of(from);
+    } else if (const auto *list = Find(Lists, number)) {
+        list->of(car.tuning) = list->of(from);
     }
 }
 
@@ -349,6 +367,11 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
                        [&](const auto &entry) {
                            return Same(entry.of(left.tuning),
                                        entry.of(right.tuning));
+                       }) &&
+           std::all_of(std::begin(Lists), std::end(Lists),
+                       [&](const auto &entry) {
+                           return Same(entry.of(left.tuning),
+                                       entry.of(right.tuning));
                        });
 }
 
@@ -360,6 +383,7 @@ RaceCarSetup AnyRaceCar() {
     ReplayTuningCurveDefinition curve;
     curve.keys.push_back({0.0f, 1.0f});
     for (const auto &entry : Curves) entry.of(car.tuning) = curve;
+    for (const auto &entry : Lists) entry.of(car.tuning).assign(6u, 1.0f);
     return car;
 }
 
@@ -403,6 +427,21 @@ bool Apply(const TMUnlimiterParameterChange &change,
             curve->of(car.tuning) = *change.curve;
         } else if (change.operation == Operation::Multiply) {
             Multiply(curve->of(from), change.value, curve->of(car.tuning));
+        }
+        return true;
+    }
+
+    if (const auto *list = Find(Lists, number)) {
+        const std::vector<float> &numbers = list->of(from);
+        std::vector<float> &changed = list->of(car.tuning);
+        if (change.operation == Operation::Set) {
+            // Behind the end of a shorter list the game reads memory that is
+            // not known here; of a longer one it never reads the rest.
+            if (change.list.size() < numbers.size()) return false;
+            std::copy_n(change.list.begin(), numbers.size(), changed.begin());
+        } else if (change.operation == Operation::Multiply) {
+            changed = numbers;
+            for (float &value : changed) value *= change.value;
         }
         return true;
     }
