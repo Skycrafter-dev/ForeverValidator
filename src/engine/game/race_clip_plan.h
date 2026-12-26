@@ -69,6 +69,9 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 
+// A number that differs between maps whose clips or triggers do; never 0.
+std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips);
+
 // An inactive plan when nothing changes the car. The cells are the map's.
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
                                ETMUnlimiterVersion version, EMapWorld world,

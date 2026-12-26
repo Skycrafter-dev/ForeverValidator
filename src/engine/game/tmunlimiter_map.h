@@ -77,6 +77,8 @@ struct TMUnlimiterBlockChange {
     // The block does not count as a checkpoint to pass.
     bool noCheckpoint = false;
     bool noCollision = false;
+    // Only the picture is gone.
+    bool invisible = false;
 
     bool Any() const {
         return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
@@ -86,7 +88,7 @@ struct TMUnlimiterBlockChange {
                vanillaTerrain || classicMode ||
                spawn != ETMUnlimiterSpawn::Game ||
                respawn != ETMUnlimiterRespawn::Game || noTrigger ||
-               noCheckpoint || noCollision;
+               noCheckpoint || noCollision || invisible;
     }
 };
 

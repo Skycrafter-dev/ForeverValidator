@@ -128,10 +128,13 @@ itself. Race, Platform, Puzzle and Stunts modes, including shortcut and
 multilap maps. Stunt scores are simulated, not copied from the replay.
 Custom cars and custom physics are not supported.
 
-TMUnlimiter maps are supported in part, on the CPU backends: moved, turned,
-scaled and upside-down blocks, blocks players made, and the MediaTracker
-functions that change the car. What a map uses beyond that, such as scripts, is
-named in the report.
+Replays driven with the mod TMUnlimiter and maps made with it are recognised:
+their blocks are placed as the mod places them, and the clips and triggers that
+change the car run on every backend but Vulkan. Block types made by players are
+read from the `Blocks` folder of the player's TrackMania documents. Scripts,
+moving blocks and random starts are not simulated; the report names what a map
+has of them (`tmunlimiter_not_simulated`) and the blocks that were not found
+(`missing_blocks`).
 
 Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as

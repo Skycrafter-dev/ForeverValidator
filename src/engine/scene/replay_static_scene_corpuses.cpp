@@ -57,6 +57,7 @@ bool ReplayStaticCorpus::Configure(
         return false;
     }
     body_.Corpus().SetForwardLength(model.ForwardLength());
+    body_.Corpus().SetBoundsRotation(model.BoundsRotation());
     purpose = model.Purpose();
     installationOrder_ = installationOrder;
     if (model.ItemProperties().has_value()) {

@@ -362,6 +362,9 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t stuntsTimeLimitMs = 0u;
     // The world the map is built as, on every backend.
     MapWorld mapWorld = MapWorld::Game;
+    // The clips and triggers of the map that change the car, as a number that
+    // differs when they do; 0 without any.
+    std::uint64_t carChanges = 0u;
     // What the map holds that is not simulated: the race runs without it.
     std::vector<TMUnlimiterFeature> notSimulated;
     // The names of its blocks that neither the game's packs nor the player's

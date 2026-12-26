@@ -140,6 +140,7 @@ ReplaySceneBlockPlacement::ReplaySceneBlockPlacement(
         ReplaySceneInstallationOrdinal installationOrdinal)
         : block_(&block),
           worldIso_(worldIso),
+          boundsRotation_(block.BoundsRotation()),
           installationOrdinal_(installationOrdinal),
           mainMobil_(block.MainMobil()),
           helperMobil_(block.HelperMobil()),
@@ -203,6 +204,11 @@ const CGameCtnBlock &ReplaySceneBlockPlacement::Block() const {
 
 const GmIso4 &ReplaySceneBlockPlacement::WorldIso() const {
     return worldIso_;
+}
+
+const std::optional<GmMat3> &
+ReplaySceneBlockPlacement::BoundsRotation() const {
+    return boundsRotation_;
 }
 
 GmIso4 ReplaySceneBlockPlacement::HelperWorldIso() const {

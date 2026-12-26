@@ -55,6 +55,8 @@ public:
     // The length of the model's forward axis, which boosts are measured by.
     void SetForwardLength(float length);
     float ForwardLength() const;
+    void SetBoundsRotation(const std::optional<GmMat3> &rotation);
+    const std::optional<GmMat3> &BoundsRotation() const;
     GmVec3 BoostAxis() const;
 
     void SetCheckpoint(
@@ -72,6 +74,7 @@ private:
     StaticSceneProvenance provenance_;
     std::optional<CHmsItem::Properties> itemProperties_;
     float forwardLength_ = 1.0f;
+    std::optional<GmMat3> boundsRotation_;
     std::optional<CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity>
             checkpointIdentity_;
     std::optional<GmIso4> checkpointSpawnIso_;

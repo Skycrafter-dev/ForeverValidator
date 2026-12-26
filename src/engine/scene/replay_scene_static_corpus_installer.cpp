@@ -108,6 +108,7 @@ bool AddCompositeModel(
     StaticSceneModel model(std::move(prototype), worldIso, purpose);
     model.SetProvenance(std::move(provenance));
     model.SetForwardLength(ForwardLength(placement));
+    model.SetBoundsRotation(placement.BoundsRotation());
     return models.Add(std::move(model));
 }
 
@@ -202,6 +203,7 @@ bool AddSubMobilModels(
         model.SetProvenance(
                 BlockProvenance(placement, componentIndex++));
         model.SetForwardLength(ForwardLength(placement));
+        model.SetBoundsRotation(placement.BoundsRotation());
         if (!models.Add(std::move(model))) {
             return false;
         }
@@ -245,6 +247,7 @@ bool AddBlockPlacement(
                                       StaticScenePurpose::PlacedBlock));
             model.SetProvenance(BlockProvenance(placement));
             model.SetForwardLength(ForwardLength(placement));
+            model.SetBoundsRotation(placement.BoundsRotation());
             if (isDedicatedCollision) {
                 const std::optional<CHmsItem::Properties> properties =
                         placement.DedicatedCollisionProperties();

@@ -1,6 +1,8 @@
 #ifndef TMNF_TMUNLIMITER_PLACEMENT_H
 #define TMNF_TMUNLIMITER_PLACEMENT_H
 
+#include <optional>
+
 #include "engine/core/gm_types.h"
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/resources/static_solid_asset.h"
@@ -28,6 +30,13 @@ bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change);
 void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
                             GmIso4 &location);
+
+// The rotation the boxes around a block's shapes are made with, when it is not
+// the one of its location. 1.3 writes the location of a scaled block again,
+// with a rounded quarter turn, after the game has made the boxes.
+std::optional<GmMat3> TMUnlimiterBoundsRotation(
+        const TMUnlimiterBlockChange &change,
+        const GmIso4 &gameLocation);
 
 // How long the block's own forward axis is in the race: 1.3 and 2.0 leave the
 // scale in it, so a boost of a block stretched to five times its length is five

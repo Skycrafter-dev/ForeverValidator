@@ -1390,6 +1390,10 @@ bool CGameCtnChallenge::WorldsDiffer(void) const {
     return worldsDiffer_;
 }
 
+bool CGameCtnChallenge::GameRemovesBlocks(void) const {
+    return gameRemovesBlocks_;
+}
+
 int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
     CGameCtnBlock *ctnBlock = block;
     CGameCtnBlockInfo *desc = GetDescFromBlock(ctnBlock);
@@ -1434,6 +1438,7 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
             // The game removes the block. With TMUnlimiter it stays, without
             // any of its units.
             worldsDiffer_ = true;
+            gameRemovesBlocks_ = true;
             return IsTMUnlimiterWorld(world_) ? 1 : 0;
         }
     }

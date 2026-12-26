@@ -90,6 +90,7 @@ struct CHmsCollisionManager {
                 CHmsCorpus *corpus,
                 CPlugTree *tree,
                 const GmIso4 &parentIso,
+                const GmIso4 *parentBoundsIso,
                 std::vector<SColOctreeCell> &staticSurfaceRecords);
         void RemoveNonStaticCorpus(CHmsCorpus *corpus);
         void RemoveCorpus(CHmsCorpus *corpus);

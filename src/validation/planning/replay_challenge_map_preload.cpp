@@ -40,6 +40,10 @@ bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
     return worldsDiffer;
 }
 
+bool CGameCtnReplayChallengeMapPreload::GameRemovesBlocks(void) const {
+    return gameRemovesBlocks;
+}
+
 ReplayChallengePreloadResult
 CGameCtnReplayChallengeMapPreload::PreloadSceneDefinition() {
     if (mapAssets == nullptr || decorationAssets == nullptr ||
@@ -74,6 +78,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
         simulationSession != nullptr) {
         CGameCtnChallenge *challenge = load.construction.Challenge();
         worldsDiffer = challenge->WorldsDiffer();
+        gameRemovesBlocks = challenge->GameRemovesBlocks();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(
