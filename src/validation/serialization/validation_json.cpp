@@ -273,6 +273,9 @@ void AppendValidationResultJson(
         }
         json.Append("]");
     }
+    if (report.usesPlayerMapFile) {
+        json.Append(",\"uses_player_map_file\":true");
+    }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);
     json.Append(",\"first_exact_deviation\":");

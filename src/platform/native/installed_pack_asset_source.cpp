@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "platform/native/installed_pack_asset_source_internal.h"
-#include "platform/native/player_block_files.h"
+#include "platform/native/player_game_files.h"
 
 namespace forevervalidator {
 namespace {
@@ -228,7 +228,8 @@ Result<AssetBytes> ReadInstalledPackAsset(
 
 Result<AssetSource> OpenInstalledPackDirectory(
         const std::string &packDirectory,
-        const std::string &blocksDirectory) noexcept {
+        const std::string &blocksDirectory,
+        const std::string &tracksDirectory) noexcept {
     tmnf::platform::InstallNativeSystemFileOperations();
     Result<native_detail::InstalledPackRoot> resolved =
             native_detail::ResolveInstalledPackRoot(packDirectory);
@@ -238,19 +239,27 @@ Result<AssetSource> OpenInstalledPackDirectory(
     try {
         native_detail::InstalledPackRoot root = std::move(resolved).Value();
         const std::filesystem::path packs = root.canonicalPath;
-        const std::filesystem::path blocks =
-                std::filesystem::u8path(blocksDirectory);
+        const auto folders = [packs](const std::string &given,
+                                     const char *name) {
+            return given.empty()
+                           ? native_detail::FindPlayerFolders(packs, name)
+                           : std::vector<std::filesystem::path>{
+                                     std::filesystem::u8path(given)};
+        };
         return CreateAssetSource(
                 [root = std::move(root)](const AssetRequest &request) {
                     return native_detail::ReadInstalledPackAsset(root, request);
                 },
-                [packs, blocks](
+                [folders, blocksDirectory](
                         const std::function<void(ByteView file)> &add) {
                     native_detail::ReadBlockFiles(
-                            blocks.empty()
-                                    ? native_detail::FindBlockFolders(packs)
-                                    : std::vector<std::filesystem::path>{
-                                              blocks},
+                            folders(blocksDirectory, "Blocks"), add);
+                },
+                [folders, tracksDirectory](
+                        const std::string &mapIdentifier,
+                        const std::function<void(ByteView file)> &add) {
+                    native_detail::ReadMapFiles(
+                            folders(tracksDirectory, "Tracks"), mapIdentifier,
                             add);
                 });
     } catch (const std::bad_alloc &) {

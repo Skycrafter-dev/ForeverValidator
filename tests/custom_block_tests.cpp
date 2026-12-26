@@ -1,6 +1,6 @@
 // Block types that players made for TMUnlimiter: reading a Model.Block.Gbx
 // (written here), damaged ones, the block type the race gets from it, and the
-// folder such files are looked for in.
+// folders such files and maps are looked for in.
 #include "engine/game/game_ctn_block_info.h"
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/physics/geometry/plug_surface.h"
@@ -10,7 +10,7 @@
 #include "engine/scene/tmunlimiter_placement.h"
 #include "format/custom_blocks/custom_block_assets.h"
 #include "format/custom_blocks/custom_block_file.h"
-#include "platform/native/player_block_files.h"
+#include "platform/native/player_game_files.h"
 
 #include <algorithm>
 #include <array>
@@ -292,6 +292,31 @@ void Folders() {
             {blocks, parent / "missing"}, add);
     Check(read == "12", "block files are read in alphabetical order");
 
+    const fs::path tracks = parent / "Tracks";
+    const auto map = [](const std::string &identifier, const char *content) {
+        return std::string("GBX") + content + "<header><ident uid=\"" +
+               identifier + "\" name=\"x\"/></header>";
+    };
+    write(tracks / "Challenges" / "One.Challenge.Gbx", map("first", "1"));
+    write(tracks / "Two.challenge.gbx", map("second", "2"));
+    write(tracks / "Three.Challenge.Gbx", "no header");
+    write(tracks / "Replays" / "First.Replay.Gbx", map("first", "3"));
+    const auto maps = [&](const std::string &identifier) {
+        read.clear();
+        forevervalidator::native_detail::ReadMapFiles(
+                {tracks, parent / "missing"}, identifier,
+                [&](forevervalidator::ByteView file) {
+                    read += std::to_integer<char>(file.data[3]);
+                });
+        return read;
+    };
+    Check(maps("first") == "1" && maps("second") == "2" &&
+                  maps("third").empty() && maps("").empty(),
+          "the player's file of a map is found by its identifier");
+    write(tracks / "Two.challenge.gbx", map("first", "changed"));
+    Check(maps("first") == "1c" && maps("second").empty(),
+          "a file that changed is read again");
+
 #ifndef _WIN32
     const fs::path prefix = parent / "prefix";
     const fs::path game = prefix / "drive_c" / "Games" / "TmForever";
@@ -301,7 +326,8 @@ void Folders() {
     write(mine / "x" / "Model.Block.Gbx", "3");
     fs::create_directories(game / "Packs");
     const std::vector<fs::path> found =
-            forevervalidator::native_detail::FindBlockFolders(game / "Packs");
+            forevervalidator::native_detail::FindPlayerFolders(
+                    game / "Packs", "Blocks");
     Check(!found.empty() && found[0] == fs::canonical(mine),
           "the documents folder of the game's own Wine prefix comes first");
 #endif

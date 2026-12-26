@@ -1,6 +1,7 @@
 #include "engine/game/replay_challenge_map_input.h"
 #include "engine/resources/block_info_catalog.h"
 #include "engine/game/game_ctn_block_info.h"
+#include <algorithm>
 #include <limits>
 #include <new>
 
@@ -89,6 +90,27 @@ CGameCtnReplayMapInputBlock::CGameCtnReplayMapInputBlock(
       coordinate(blockCoordinate),
       placement(std::move(blockPlacement)) {}
 
+namespace {
+
+// Whether the first block is the second one as a map file without TMUnlimiter's
+// marks holds it: one byte per coordinate.
+bool IsCopyOf(const CGameCtnReplayMapInputBlock &block,
+              const CGameCtnReplayMapInputBlock &original) {
+    const GmNat3 &at = block.Coordinate();
+    const GmNat3 &marked = original.Coordinate();
+    return block.Identifier().Name() == original.Identifier().Name() &&
+           block.Direction() == original.Direction() && at.x == marked.x &&
+           at.y == (marked.y & 0xffu) && at.z == marked.z;
+}
+
+// The game makes the clips between blocks anew whenever it loads a map: copies
+// of a map have other ones, in other places of the list.
+bool IsClip(const CGameCtnReplayMapInputBlock &block) {
+    return block.Placement().CreatesMobil();
+}
+
+}  // namespace
+
 bool CGameCtnReplayMapInput::Create(
         GmNat3 mapSize,
         CGameCtnReplayMapIdentifier mapDefaultCollection,
@@ -136,6 +158,34 @@ void CGameCtnReplayMapInput::SetTMUnlimiter(
 
 const TMUnlimiterMapSettings &CGameCtnReplayMapInput::TMUnlimiter() const {
     return tmunlimiter;
+}
+
+bool CGameCtnReplayMapInput::TakeBlockMarks(
+        const CGameCtnReplayMapInput &original) {
+    if (tmunlimiter.version != ETMUnlimiterVersion::None ||
+        original.tmunlimiter.version != ETMUnlimiterVersion::V07) {
+        return false;
+    }
+    std::vector<CGameCtnReplayMapInputBlock> marked = blocks;
+    auto from = original.blocks.begin();
+    const auto skipClips = [&] {
+        while (from != original.blocks.end() && IsClip(*from)) ++from;
+    };
+    for (CGameCtnReplayMapInputBlock &block : marked) {
+        if (IsClip(block)) continue;
+        skipClips();
+        if (from == original.blocks.end() || !IsCopyOf(block, *from)) {
+            return false;
+        }
+        block.SetCoordinate(from->Coordinate());
+        if (from->Change()) block.SetChange(*from->Change());
+        ++from;
+    }
+    skipClips();
+    if (from != original.blocks.end()) return false;
+    blocks = std::move(marked);
+    tmunlimiter = original.tmunlimiter;
+    return true;
 }
 
 void CGameCtnReplayMapInput::SetClips(TMUnlimiterClips value) {

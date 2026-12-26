@@ -792,6 +792,32 @@ CGameCtnReplayMapIdentifier ToMapIdentifier(ArchiveIdentifier identifier) {
 
 constexpr Byte InvertedDirection = 4u;
 
+// TMUnlimiter 0.6 and 0.7 allow blocks above the 256 cells a map file has a byte
+// for. They hide how many times 256 is missing in the block's flags: the file
+// has 1000000008 + 10000 * flags + 100 * height. The game drops this when it
+// saves the map again, as it does for a replay.
+struct HighBlockFlags {
+    Nat32 flags = 0u;
+    Nat32 heightChunk = 0u;
+};
+
+std::optional<HighBlockFlags> DecodeHighBlockFlags(Nat32 stored) {
+    constexpr Nat32 Mark = 1000000008u;
+    // The game clears the bit of a skin that is not there, whatever the number.
+    for (const Nat32 value : {stored, stored | BlockHasSkin}) {
+        if (value < Mark || (value - Mark) % 100u != 0u) continue;
+        const Nat32 digits = (value - Mark) / 100u;
+        const HighBlockFlags high{digits / 100u, digits % 100u};
+        constexpr Nat32 KnownFlags =
+                BlockUsesSecondarySource | (BlockUsesSecondarySource - 1u);
+        if (high.heightChunk != 0u && (high.flags & ~KnownFlags) == 0u &&
+            (high.flags & BlockHasSkin) == 0u) {
+            return high;
+        }
+    }
+    return std::nullopt;
+}
+
 BlockPlacementState DecodeBlockPlacement(Nat32 flags) {
     const Nat32 archivedMobilSelection =
             (flags & BlockMobilSelectionMask) >> BlockMobilSelectionShift;
@@ -946,7 +972,7 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
         const Byte direction = bytes.data[cursor.Offset()];
         const bool inverted = direction >= InvertedDirection &&
                 direction < 2u * InvertedDirection;
-        const GmNat3 coordinate{
+        GmNat3 coordinate{
             bytes.data[cursor.Offset() + 1u],
             bytes.data[cursor.Offset() + 2u],
             bytes.data[cursor.Offset() + 3u],
@@ -954,6 +980,11 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
         Nat32 flags = 0u;
         if (!cursor.Advance(4u) || !cursor.ReadU32(&flags)) {
             return std::nullopt;
+        }
+        const std::optional<HighBlockFlags> high = DecodeHighBlockFlags(flags);
+        if (high.has_value()) {
+            flags = high->flags;
+            coordinate.y += 256u * high->heightChunk;
         }
         if ((flags & BlockHasSkin) != 0u) {
             ArchiveIdentifier ignoredSkin;
@@ -1206,7 +1237,8 @@ ReplayFileReadError ParseChallengeBody(
     if (tmunlimiter.settings.version == ETMUnlimiterVersion::None &&
         std::any_of(outMap->Blocks().begin(), outMap->Blocks().end(),
                     [](const CGameCtnReplayMapInputBlock &block) {
-                        return block.Change().has_value();
+                        return block.Change().has_value() ||
+                               block.Coordinate().y > 255u;
                     })) {
         tmunlimiter.settings.version = ETMUnlimiterVersion::V07;
         tmunlimiter.settings.contents |= TMUnlimiterChangedBlocks;

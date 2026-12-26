@@ -30,6 +30,8 @@ struct RecordedReplay {
     const char *file;
     const char *shows;
     MapWorld world;
+    // Only the map's own file (in the folder Tracks) has all of the map.
+    bool playerMapFile = false;
 };
 
 constexpr RecordedReplay Replays[] = {
@@ -93,6 +95,12 @@ constexpr RecordedReplay Replays[] = {
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
         {"tmunlimiter-environments.Replay.Gbx",
          "blocks of another environment", MapWorld::TMUnlimiter},
+        {"tmunlimiter-06-high.Replay.Gbx",
+         "blocks above the 256 cells a map file has room for",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-07-inverted.Replay.Gbx",
+         "blocks that only the map's own file has upside down",
+         MapWorld::TMUnlimiter, true},
 };
 
 struct NamedContent {
@@ -126,10 +134,11 @@ bool Fail(const RecordedReplay &replay, const std::string &problem) {
 }
 
 bool Validates(const std::string &packs,
+               const std::string &tracks,
                const RecordedReplay &replay,
                const AssetBytes &bytes,
                SimulationBackend backend) {
-    auto source = OpenInstalledPackDirectory(packs);
+    auto source = OpenInstalledPackDirectory(packs, {}, tracks);
     if (!source) return Fail(replay, source.Error().diagnostic);
     auto context = CreateValidationContext(std::move(source).Value());
     if (!context) return Fail(replay, context.Error().diagnostic);
@@ -151,12 +160,18 @@ bool Validates(const std::string &packs,
     if (report.Value().mapWorld != replay.world) {
         return Fail(replay, "wrong world");
     }
+    if (report.Value().usesPlayerMapFile != replay.playerMapFile) {
+        return Fail(replay, replay.playerMapFile
+                                    ? "does not use the map's own file"
+                                    : "uses a map file for no reason");
+    }
     return true;
 }
 
 // A sandbox starts the race as the recording does. The game records the
 // position the last tick started from.
 bool SandboxFollows(const std::string &packs,
+                    const std::string &tracks,
                     const RecordedReplay &replay,
                     const AssetBytes &bytes) {
     ReplayFile recorded;
@@ -167,7 +182,7 @@ bool SandboxFollows(const std::string &packs,
         return Fail(replay, "not readable");
     }
     const ReplayGhostTrajectory &trajectory = recorded.GhostTrajectory();
-    auto source = OpenInstalledPackDirectory(packs);
+    auto source = OpenInstalledPackDirectory(packs, {}, tracks);
     if (!source) return Fail(replay, source.Error().diagnostic);
     PhysicsSandboxOptions options;
     options.backend = SimulationBackend::OptimizedCpu;
@@ -209,7 +224,7 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [reference|optimized-cpu]
+    // <replays folder> [reference|optimized-cpu|sandbox-1|sandbox-2]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -229,21 +244,30 @@ int main(int argc, char **argv) {
     }
     const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (packs == nullptr) return passed ? 77 : 1;
+    const std::string tracks = std::string(argv[1]) + "/Tracks";
+    bool firstHalf = false;
     for (const RecordedReplay &replay : Replays) {
+        // Two halves, so that none takes long.
+        firstHalf = !firstHalf;
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
             passed = Fail(replay, "file missing");
             continue;
         }
-        if (only != "optimized-cpu") {
-            passed = Validates(packs, replay, bytes,
+        const auto runs = [&](const char *part) {
+            return only.empty() || only == part;
+        };
+        if (runs("reference")) {
+            passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::Reference) && passed;
         }
-        if (only != "reference") {
-            passed = Validates(packs, replay, bytes,
+        if (runs("optimized-cpu")) {
+            passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::OptimizedCpu) && passed;
-            passed = SandboxFollows(packs, replay, bytes) && passed;
+        }
+        if (runs(firstHalf ? "sandbox-1" : "sandbox-2")) {
+            passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
         }
     }
     if (passed) std::cout << "recorded replays repeat exactly\n";

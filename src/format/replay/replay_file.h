@@ -80,6 +80,10 @@ public:
         return mapInput_;
     }
 
+    void SetMapInput(CGameCtnReplayMapInput mapInput) {
+        mapInput_ = std::move(mapInput);
+    }
+
     const ReplayGhostArchiveMetadata &GhostArchiveMetadata() const {
         return ghostArchiveMetadata_;
     }

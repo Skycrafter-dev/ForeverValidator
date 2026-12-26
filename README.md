@@ -106,6 +106,17 @@ Nations Forever (TMNF) replays are Stadium replays and validate the same way
 with United game files.
 No game files are included in this repository.
 
+Some TMUnlimiter maps need two more folders of the player's own TrackMania
+documents folder (`Documents/TmForever`). They are found by themselves when
+they are in the usual place, or can be given:
+
+- `--blocks-dir`: the `Blocks` folder, with the blocks players made. A replay
+  only names them. Blocks that are not found are listed in the report as
+  `missing_blocks`.
+- `--tracks-dir`: the `Tracks` folder. TMUnlimiter 0.6 and 0.7 keep some block
+  changes only in the map's own file, so such a replay can only be followed
+  with that map in the folder.
+
 ## Supported content
 
 | Environment | Snow | Desert | Rally | Island | Coast | Bay | Stadium |
@@ -115,7 +126,12 @@ No game files are included in this repository.
 Any car on any environment (all 49 combinations), picked from the replay
 itself. Race, Platform, Puzzle and Stunts modes, including shortcut and
 multilap maps. Stunt scores are simulated, not copied from the replay.
-TMUnlimiter, custom cars and custom physics are not supported.
+Custom cars and custom physics are not supported.
+
+TMUnlimiter maps are supported in part, on the CPU backends: moved, turned,
+scaled and upside-down blocks, blocks players made, and the MediaTracker
+functions that change the car. What a map uses beyond that, such as scripts, is
+named in the report.
 
 Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as

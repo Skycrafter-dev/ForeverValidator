@@ -395,6 +395,14 @@ using AssetProvider =
 using CustomBlockProvider =
         std::function<void(const std::function<void(ByteView file)> &add)>;
 
+// Gives each of the player's map files that holds the map with this identifier
+// to `add`. Only asked for a replay whose recording is not reproduced: versions
+// 0.6 and 0.7 of TMUnlimiter store things in the map's own file that the copy
+// in a replay has lost.
+using MapFileProvider =
+        std::function<void(const std::string &mapIdentifier,
+                           const std::function<void(ByteView file)> &add)>;
+
 bool IsNormalizedAssetIdentifier(std::string_view identifier) noexcept;
 
 enum class ValidationStatus {
@@ -534,6 +542,8 @@ struct ValidationReport {
     // The names of its blocks that neither the game's packs nor the player's
     // own block files have: the race runs without them.
     std::vector<std::string> missingBlocks;
+    // The map was completed from the player's own file of it (MapFileProvider).
+    bool usesPlayerMapFile = false;
 };
 
 struct ReplayValidationRequest {
@@ -562,7 +572,8 @@ private:
     explicit AssetSource(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
     friend Result<AssetSource> CreateAssetSource(
-            AssetProvider provider, CustomBlockProvider customBlocks) noexcept;
+            AssetProvider provider, CustomBlockProvider customBlocks,
+            MapFileProvider mapFiles) noexcept;
     friend Result<ValidationContext> CreateValidationContext(
             AssetSource source) noexcept;
     friend struct detail::PhysicsSandboxAssetSourceAccess;
@@ -570,7 +581,8 @@ private:
 
 Result<AssetSource> CreateAssetSource(
         AssetProvider provider,
-        CustomBlockProvider customBlocks = {}) noexcept;
+        CustomBlockProvider customBlocks = {},
+        MapFileProvider mapFiles = {}) noexcept;
 
 class ValidationContext {
 public:

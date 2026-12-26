@@ -107,6 +107,11 @@ public:
     EMapWorld World() const;
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
     const TMUnlimiterMapSettings &TMUnlimiter() const;
+    // Takes from the file the map was made in what TMUnlimiter 0.6 and 0.7 only
+    // store there and a replay's copy of the map has lost: which blocks are
+    // upside down, and heights above 255. False, and nothing changes, when
+    // `original` holds none of it or has other blocks (clips aside).
+    bool TakeBlockMarks(const CGameCtnReplayMapInput &original);
     // The race's clips; only kept when TMUnlimiter gives them effects.
     void SetClips(TMUnlimiterClips value);
     const TMUnlimiterClips &Clips() const;

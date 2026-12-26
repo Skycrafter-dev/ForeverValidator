@@ -1,11 +1,13 @@
-#include "platform/native/player_block_files.h"
+#include "platform/native/player_game_files.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 #ifdef _WIN32
@@ -138,30 +140,85 @@ void ReadFile(const fs::path &path,
     }
 }
 
-void ReadFolder(const fs::path &folder,
-                int depth,
-                const std::function<void(ByteView file)> &add) {
+// Every file of the folder and of those in it whose name, in lower case, ends
+// with `ending`.
+void ForEachFile(const fs::path &folder,
+                 std::string_view ending,
+                 const std::function<void(const fs::path &file)> &use,
+                 int depth = 0) {
     constexpr int maximumDepth = 16;
     if (depth > maximumDepth) return;
     for (const fs::path &entry : Entries(folder)) {
         if (IsFolder(entry)) {
-            ReadFolder(entry, depth + 1, add);
-        } else if (LowerCaseName(entry) == "model.block.gbx") {
-            ReadFile(entry, add);
+            ForEachFile(entry, ending, use, depth + 1);
+            continue;
+        }
+        const std::string name = LowerCaseName(entry);
+        if (name.size() >= ending.size() &&
+            name.compare(name.size() - ending.size(), ending.size(), ending) ==
+                    0) {
+            use(entry);
         }
     }
 }
 
+// The identifier in the header of a map file; empty when it has none.
+std::string MapIdentifierOf(const fs::path &file) {
+    constexpr std::streamsize headerSize = 4096;
+    constexpr std::string_view before = "<ident uid=\"";
+    std::string header(static_cast<std::size_t>(headerSize), '\0');
+    std::ifstream stream(file, std::ios::binary);
+    stream.read(header.data(), headerSize);
+    header.resize(static_cast<std::size_t>(stream.gcount()));
+    const std::size_t start = header.find(before);
+    if (start == std::string::npos) return {};
+    const std::size_t end = header.find('"', start + before.size());
+    if (end == std::string::npos) return {};
+    return header.substr(start + before.size(), end - start - before.size());
+}
+
+// The identifiers of the player's maps, so that a folder with thousands of them
+// is only read once.
+class MapIdentifiers {
+public:
+    std::string Of(const fs::path &file) {
+        std::error_code error;
+        Known entry;
+        entry.size = fs::file_size(file, error);
+        if (error) return {};
+        entry.time = fs::last_write_time(file, error);
+        if (error) return {};
+        const std::lock_guard<std::mutex> lock(mutex_);
+        Known &known = files_[file.native()];
+        if (known.size != entry.size || known.time != entry.time) {
+            entry.identifier = MapIdentifierOf(file);
+            known = std::move(entry);
+        }
+        return known.identifier;
+    }
+
+private:
+    struct Known {
+        std::uintmax_t size = 0u;
+        fs::file_time_type time{};
+        std::string identifier;
+    };
+    std::mutex mutex_;
+    std::unordered_map<fs::path::string_type, Known> files_;
+};
+
 }  // namespace
 
-std::vector<fs::path> FindBlockFolders(const fs::path &packDirectory) {
+std::vector<fs::path> FindPlayerFolders(const fs::path &packDirectory,
+                                        const std::string &name) {
+    const std::string wanted = LowerCase(name);
     const fs::path gameDirectory = packDirectory.parent_path();
     const std::vector<std::string> names = DocumentNames(gameDirectory);
     std::vector<fs::path> found;
     for (const fs::path &documents : DocumentFolders(gameDirectory)) {
-        for (const std::string &name : names) {
-            for (const fs::path &entry : Entries(documents / name)) {
-                if (LowerCaseName(entry) != "blocks" || !IsFolder(entry)) {
+        for (const std::string &game : names) {
+            for (const fs::path &entry : Entries(documents / game)) {
+                if (LowerCaseName(entry) != wanted || !IsFolder(entry)) {
                     continue;
                 }
                 std::error_code error;
@@ -178,7 +235,23 @@ std::vector<fs::path> FindBlockFolders(const fs::path &packDirectory) {
 
 void ReadBlockFiles(const std::vector<fs::path> &folders,
                     const std::function<void(ByteView file)> &add) {
-    for (const fs::path &folder : folders) ReadFolder(folder, 0, add);
+    for (const fs::path &folder : folders) {
+        ForEachFile(folder, "model.block.gbx", [&](const fs::path &file) {
+            if (LowerCaseName(file) == "model.block.gbx") ReadFile(file, add);
+        });
+    }
+}
+
+void ReadMapFiles(const std::vector<fs::path> &folders,
+                  const std::string &mapIdentifier,
+                  const std::function<void(ByteView file)> &add) {
+    static MapIdentifiers identifiers;
+    if (mapIdentifier.empty()) return;
+    for (const fs::path &folder : folders) {
+        ForEachFile(folder, ".challenge.gbx", [&](const fs::path &file) {
+            if (identifiers.Of(file) == mapIdentifier) ReadFile(file, add);
+        });
+    }
 }
 
 }  // namespace forevervalidator::native_detail

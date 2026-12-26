@@ -9,10 +9,11 @@
 namespace forevervalidator {
 // Block types that players made for TMUnlimiter are read from
 // `blocksDirectory`, or without one from the `Blocks` folder in the player's
-// TrackMania documents.
+// TrackMania documents; map files likewise from `tracksDirectory` or `Tracks`.
 Result<AssetSource> OpenInstalledPackDirectory(
         const std::string &packDirectory,
-        const std::string &blocksDirectory = {}) noexcept;
+        const std::string &blocksDirectory = {},
+        const std::string &tracksDirectory = {}) noexcept;
 // Authenticates <packName>.pak with packlist.dat, resolves the vehicle
 // collector's declared race-camera GBXs, and decodes their loaded values.
 Result<camera::RaceCameraEnvironment> LoadInstalledRaceCameraEnvironment(

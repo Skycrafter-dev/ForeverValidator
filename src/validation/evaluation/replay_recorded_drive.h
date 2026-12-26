@@ -20,18 +20,22 @@ struct RecordedDrive {
     // The game starts the clip a car has reached with the next frame it draws
     // (RaceClipPlan::startDelays).
     std::vector<std::uint8_t> clipStartDelays;
+    // Whether the drive gives every recorded position that was looked at.
+    bool repeats = false;
 };
 
 // Returns the drive with which the recorded inputs give the most of the
 // recorded positions exactly: `simulationDefinition`'s clock and no delays when
 // they give all of them. `prepared` is the replay's map, on any backend; it is
-// not changed.
+// not changed. Without clips only the part of the race that depends on the clock
+// is looked at, unless `wholeRace`.
 RecordedDrive FindRecordedDrive(
         const ReplayFile &replayFile,
         ReplayValidationMode validationMode,
         const ReplaySimulationSession &prepared,
         const ReplaySimulationDefinition &simulationDefinition,
-        const ReplayValidationConfiguration &configuration);
+        const ReplayValidationConfiguration &configuration,
+        bool wholeRace = false);
 
 // Whether the recorded race leaves the recorded positions, even by the least,
 // where another drive could be why.

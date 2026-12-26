@@ -86,6 +86,7 @@ struct CachedJoinedAssets {
 struct AssetProviders {
     AssetProvider files;
     CustomBlockProvider customBlocks;
+    MapFileProvider mapFiles;
 };
 
 struct PreparedAssets {
@@ -110,10 +111,12 @@ struct PreparedAssets {
 struct ValidationState {
     explicit ValidationState(AssetProviders value)
         : provider(std::move(value.files)),
-          customBlockProvider(std::move(value.customBlocks)) {}
+          customBlockProvider(std::move(value.customBlocks)),
+          mapFileProvider(std::move(value.mapFiles)) {}
 
     AssetProvider provider;
     CustomBlockProvider customBlockProvider;
+    MapFileProvider mapFileProvider;
     AssetBytes packlistBytes;
     std::unique_ptr<InstalledPackKeyCatalog> packKeys;
     std::vector<std::unique_ptr<CachedInstalledPack>> installedPacks;
@@ -1634,6 +1637,94 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
     return second;
 }
 
+// Whether TMUnlimiter 0.6 or 0.7 can have stored more of the replay's map in the
+// player's own file of it: the later versions store all in the replay as well.
+bool CouldNeedPlayerFile(const ValidationState &context,
+                         const ReplayFile &replay) {
+    return context.mapFileProvider &&
+           !replay.ChallengeMetadata().mapIdentifier.id.empty() &&
+           replay.MapInput().TMUnlimiter().version ==
+                   ETMUnlimiterVersion::None;
+}
+
+// The replay's map with what TMUnlimiter 0.6 or 0.7 only stored in the map's own
+// file, when the player has that file and it holds any of it.
+std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
+        const ValidationState &context,
+        const ReplayFile &replay) {
+    const std::string &identifier = replay.ChallengeMetadata().mapIdentifier.id;
+    if (!CouldNeedPlayerFile(context, replay)) return std::nullopt;
+    std::optional<CGameCtnReplayMapInput> found;
+    context.mapFileProvider(identifier, [&](ByteView file) {
+        ReplayFile original;
+        if (found.has_value() ||
+            ReadChallengeBytes(
+                    reinterpret_cast<const std::uint8_t *>(file.data),
+                    file.size, &original) != ReplayFileReadError::Success ||
+            original.ChallengeMetadata().mapIdentifier.id != identifier) {
+            return;
+        }
+        CGameCtnReplayMapInput map = replay.MapInput();
+        if (map.TakeBlockMarks(original.MapInput())) found = std::move(map);
+    });
+    return found;
+}
+
+// How the map was when the recording was made.
+struct RecordedMap {
+    EMapWorld world = EMapWorld::Game;
+    // Set when only the player's own file of the map has all of it.
+    std::optional<CGameCtnReplayMapInput> playerFile;
+};
+
+// Validates in the recorded world, and when that does not repeat the recording
+// also on the map of the player's own file; that one counts when more of the
+// recording is repeated on it. `replay` then has it.
+Result<ReplayFileValidationResult> ValidateOnRecordedMap(
+        const ValidationState &context,
+        ReplayFile &replay,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const ReplayIdentity &identity,
+        const ValidationOptions &options,
+        const ReplayValidationConfiguration &configuration,
+        RecordedMap *recorded) {
+    Result<ReplayFileValidationResult> validation = ValidateInRecordedWorld(
+            replay, route, prepared, identity, options, configuration,
+            &recorded->world);
+    // The twin's own run is never exact.
+    const bool approximate = options.backend == SimulationBackend::Twin;
+    const auto repeats = [&](const ReplayValidationResult &result) {
+        return approximate ? result.status == ReplayValidationStatus::Valid
+                           : ReproducesRecording(result);
+    };
+    if (validation && repeats(validation.Value().validation)) return validation;
+    std::optional<CGameCtnReplayMapInput> playerFile =
+            MapFromPlayerFile(context, replay);
+    if (!playerFile.has_value()) return validation;
+    CGameCtnReplayMapInput stored = replay.MapInput();
+    replay.SetMapInput(*playerFile);
+    EMapWorld world = EMapWorld::Game;
+    tmnf::simulation::ResetGameRandomSequence();
+    Result<ReplayFileValidationResult> second = ValidateInRecordedWorld(
+            replay, route, prepared, identity, options, configuration, &world);
+    const bool better =
+            second &&
+            (!validation ||
+             (approximate
+                      ? repeats(second.Value().validation)
+                      : second.Value().validation.reproducedSamples >
+                                validation.Value()
+                                        .validation.reproducedSamples));
+    if (!better) {
+        replay.SetMapInput(std::move(stored));
+        return validation;
+    }
+    recorded->world = world;
+    recorded->playerFile = std::move(playerFile);
+    return second;
+}
+
 Result<ValidationReport> RunReplayValidation(
         ValidationState &context,
         ByteView replayBytes,
@@ -1699,17 +1790,18 @@ Result<ValidationReport> RunReplayValidation(
     }
     const PreparedAssets prepared = preparedResult.Value();
 
-    EMapWorld world = EMapWorld::Game;
-    Result<ReplayFileValidationResult> validation = ValidateInRecordedWorld(
-            replayFile, route, prepared, identity, options, configuration,
-            &world);
+    RecordedMap recorded;
+    Result<ReplayFileValidationResult> validation = ValidateOnRecordedMap(
+            context, replayFile, route, prepared, identity, options,
+            configuration, &recorded);
     if (!validation) {
         return Result<ValidationReport>::Failure(
                 std::move(validation).Error());
     }
     ValidationReport report =
             ToPublicReport(identity, validation.Value(), replayFile, route);
-    report.mapWorld = ToPublicMapWorld(world);
+    report.mapWorld = ToPublicMapWorld(recorded.world);
+    report.usesPlayerMapFile = recorded.playerFile.has_value();
     report.notSimulated = NotSimulated(replayFile, options.backend);
     report.missingBlocks = prepared.missingBlocks;
     return Result<ValidationReport>::Success(std::move(report));
@@ -1938,44 +2030,67 @@ std::uint64_t Fingerprint(ByteView bytes) {
     return result;
 }
 
-// The world a replay was recorded in. Every sandbox of a replay asks (the race
-// view, each search thread), so the answer is remembered.
-EMapWorld RecordedWorld(
-        const ReplayFile &replay,
+// The answers of MapOfRecording.
+class KnownRecordedMaps {
+public:
+    std::optional<RecordedMap> Find(std::uint64_t replayFingerprint) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &entry : known_) {
+            if (entry.first == replayFingerprint) return entry.second;
+        }
+        return std::nullopt;
+    }
+
+    void Add(std::uint64_t replayFingerprint, RecordedMap map) {
+        constexpr std::size_t Limit = 256u;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (known_.size() >= Limit) known_.erase(known_.begin());
+        known_.emplace_back(replayFingerprint, std::move(map));
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::pair<std::uint64_t, RecordedMap>> known_;
+};
+
+KnownRecordedMaps &KnownMaps() {
+    static KnownRecordedMaps maps;
+    return maps;
+}
+
+// How the map was when a replay was recorded; `replay` gets the player's map
+// file when that is it. Every sandbox of a replay asks (the race view, each
+// search thread), so the answer is remembered.
+RecordedMap MapOfRecording(
+        const ValidationState &context,
+        ReplayFile &replay,
         std::uint64_t replayFingerprint,
         const ReplayAssetRoute &route,
         const PreparedAssets &prepared,
         const ReplayIdentity &identity) {
-    static std::mutex mutex;
-    static std::vector<std::pair<std::uint64_t, EMapWorld>> known;
-    constexpr std::size_t KnownLimit = 256u;
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        for (const auto &entry : known) {
-            if (entry.first == replayFingerprint) return entry.second;
+    if (std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint)) {
+        if (known->playerFile.has_value()) {
+            replay.SetMapInput(*known->playerFile);
         }
+        return *std::move(known);
     }
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
-    EMapWorld world = ExpectedWorld(replay);
+    RecordedMap recorded{ExpectedWorld(replay), std::nullopt};
     bool decided = false;
     {
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
         if (deterministicScope.Established()) {
             ValidationOptions options;
             options.backend = SimulationBackend::OptimizedCpu;
-            decided = static_cast<bool>(ValidateInRecordedWorld(
-                    replay, route, prepared, identity, options,
-                    ValidationConfiguration(options), &world));
+            decided = static_cast<bool>(ValidateOnRecordedMap(
+                    context, replay, route, prepared, identity, options,
+                    ValidationConfiguration(options), &recorded));
         }
     }
     tmnf::simulation::RestoreGameRandomState(randomState);
-    if (decided) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (known.size() >= KnownLimit) known.erase(known.begin());
-        known.emplace_back(replayFingerprint, world);
-    }
-    return world;
+    if (decided) KnownMaps().Add(replayFingerprint, recorded);
+    return recorded;
 }
 
 }  // namespace
@@ -3481,19 +3596,31 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 prepared.Value().MapAssets(mapInput),
                 *prepared.Value().decorationAssets,
                 *session);
-        const bool worldsDiffer =
+        bool worldsDiffer =
                 preload->WorldsDiffer() ||
                 prepared.Value().allEnvironmentAssets != nullptr ||
                 mapInput.Clips().Any();
-        if (!impl_->options.mapWorld.has_value() &&
-            preloadResult == ReplayChallengePreloadResult::Success &&
-            !standaloneChallenge && replay.HasValidationInput() &&
-            OtherWorld(replay, worldsDiffer).has_value()) {
-            const EMapWorld recorded = RecordedWorld(
-                    replay, Fingerprint(replayBytes), route,
-                    prepared.Value(), identity);
-            if (recorded != mapInput.World()) {
-                mapInput.SetWorld(recorded);
+        const bool recordingDecidesMap =
+                !impl_->options.mapWorld.has_value() && !standaloneChallenge &&
+                replay.HasValidationInput();
+        const std::uint64_t replayFingerprint = Fingerprint(replayBytes);
+        const std::optional<RecordedMap> known =
+                KnownMaps().Find(replayFingerprint);
+        const bool asksForMap =
+                recordingDecidesMap &&
+                preloadResult == ReplayChallengePreloadResult::Success &&
+                (OtherWorld(replay, worldsDiffer).has_value() ||
+                 (known.has_value() && known->playerFile.has_value()));
+        bool usesPlayerMapFile = false;
+        if (asksForMap) {
+            const RecordedMap recorded = MapOfRecording(
+                    impl_->validationState, replay, replayFingerprint,
+                    route, prepared.Value(), identity);
+            usesPlayerMapFile = recorded.playerFile.has_value();
+            if (usesPlayerMapFile) worldsDiffer = true;
+            if (usesPlayerMapFile || recorded.world != mapInput.World()) {
+                mapInput = replay.MapInput();
+                mapInput.SetWorld(recorded.world);
                 session = std::make_unique<ReplaySimulationSession>(
                         impl_->options.backend);
                 tmnf::simulation::ResetGameRandomSequence();
@@ -3552,14 +3679,25 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     {std::numeric_limits<std::uint32_t>::max(),
                      impl_->options.tickDurationMs, prestartDurationMs, {},
                      SandboxInputTimeBaseMs});
-            SetRecordedDrive(
-                    FindRecordedDrive(
-                            replay, route.validationMode, *session,
-                            definition.Value(),
-                            {std::numeric_limits<std::uint32_t>::max(),
-                             impl_->options.tickDurationMs, prestartDurationMs,
-                             {}, SandboxInputTimeBaseMs}),
-                    definition.Value());
+            const bool couldNeedPlayerFile =
+                    recordingDecidesMap && !asksForMap &&
+                    CouldNeedPlayerFile(impl_->validationState, replay);
+            RecordedDrive drive = FindRecordedDrive(
+                    replay, route.validationMode, *session, definition.Value(),
+                    {std::numeric_limits<std::uint32_t>::max(),
+                     impl_->options.tickDurationMs, prestartDurationMs, {},
+                     SandboxInputTimeBaseMs},
+                    couldNeedPlayerFile);
+            if (couldNeedPlayerFile && !drive.repeats &&
+                MapOfRecording(impl_->validationState, replay,
+                               replayFingerprint, route, prepared.Value(),
+                               identity)
+                        .playerFile.has_value()) {
+                // Now the answer is known: the next load starts with it.
+                return LoadScenarioFile(replayBytes, identity,
+                                        acceptStandaloneChallenge);
+            }
+            SetRecordedDrive(std::move(drive), definition.Value());
         }
 
         std::vector<PhysicsSandboxInputEvent> inputs;
@@ -3619,6 +3757,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
         rules.missingBlocks = prepared.Value().missingBlocks;
+        rules.usesPlayerMapFile = usesPlayerMapFile;
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -3661,10 +3800,11 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         impl_->challengeMetadata = replay.ChallengeMetadata();
         impl_->route = route;
         impl_->identity = identity;
-        // A state only fits a sandbox of the same world.
-        impl_->scenarioFingerprint = Fingerprint(replayBytes) ^
+        // A state only fits a sandbox of the same world and map.
+        impl_->scenarioFingerprint = replayFingerprint ^
                 TMUnlimiterFingerprint *
-                        static_cast<std::uint64_t>(mapWorld);
+                        (static_cast<std::uint64_t>(mapWorld) +
+                         (usesPlayerMapFile ? 16u : 0u));
         impl_->scene = std::move(publishedScene);
         impl_->renderScene = std::move(renderScene);
         impl_->inputs = SandboxInputStorage::Full(std::move(inputs));
@@ -4229,7 +4369,8 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
            a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
            a.mapWorld == b.mapWorld && a.notSimulated == b.notSimulated &&
-           a.missingBlocks == b.missingBlocks;
+           a.missingBlocks == b.missingBlocks &&
+           a.usesPlayerMapFile == b.usesPlayerMapFile;
 }
 
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()
@@ -6172,7 +6313,8 @@ AssetSource::~AssetSource() = default;
 
 Result<AssetSource> CreateAssetSource(
         AssetProvider provider,
-        CustomBlockProvider customBlocks) noexcept {
+        CustomBlockProvider customBlocks,
+        MapFileProvider mapFiles) noexcept {
     try {
         if (!provider) {
             return Result<AssetSource>::Failure(MakeError(
@@ -6185,7 +6327,8 @@ Result<AssetSource> CreateAssetSource(
         }
         return Result<AssetSource>::Success(AssetSource(
                 std::make_unique<AssetSource::Impl>(AssetProviders{
-                        std::move(provider), std::move(customBlocks)})));
+                        std::move(provider), std::move(customBlocks),
+                        std::move(mapFiles)})));
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AllocationError(
                 ValidationStage::ContextCreation, {},

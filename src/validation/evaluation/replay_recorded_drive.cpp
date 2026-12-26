@@ -64,7 +64,8 @@ public:
     DriveSearch(const ReplayFile &replayFile,
                     ReplaySimulationSession &session,
                     const ReplaySimulationDefinition &definition,
-                    ReplayControlPlan plan)
+                    ReplayControlPlan plan,
+                    bool wholeRace)
         : session_(session),
           definition_(definition),
           plan_(std::move(plan)),
@@ -74,7 +75,7 @@ public:
             if (!plan_.ticks[tick].comparisonTarget.has_value()) continue;
             samples_.push_back(tick);
             // Without clips only the clock is left to find.
-            if (!definition_.raceClips.Active() &&
+            if (!wholeRace && !definition_.raceClips.Active() &&
                 plan_.ticks[tick].timeMs >= AirControlMs(definition_)) {
                 ++samplesAfterClock_;
                 if (samplesAfterClock_ == ClockSamples) break;
@@ -83,7 +84,7 @@ public:
     }
 
     RecordedDrive Run() {
-        RecordedDrive drive{definition_.raceClockMs, {}};
+        RecordedDrive drive{definition_.raceClockMs, {}, false};
         SetDelays({});
         if (samples_.empty() || !Start()) return drive;
         DriveRun best = Follow(0u, 0u, {});
@@ -109,6 +110,7 @@ public:
             best = std::move(better.run);
         }
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
+        drive.repeats = best.exactSamples == samples_.size();
         return drive;
     }
 
@@ -280,8 +282,9 @@ RecordedDrive FindRecordedDrive(
         ReplayValidationMode validationMode,
         const ReplaySimulationSession &prepared,
         const ReplaySimulationDefinition &simulationDefinition,
-        const ReplayValidationConfiguration &configuration) {
-    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}};
+        const ReplayValidationConfiguration &configuration,
+        bool wholeRace) {
+    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}, false};
     if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
         !replayFile.CompatibilityMetadata().IsCompatible() ||
         replayFile.GhostTrajectory().Empty()) {
@@ -308,7 +311,7 @@ RecordedDrive FindRecordedDrive(
             tmnf::simulation::CaptureGameRandomState();
     RecordedDrive drive =
             DriveSearch(replayFile, *session, simulationDefinition,
-                            std::move(plan))
+                            std::move(plan), wholeRace)
                     .Run();
     tmnf::simulation::RestoreGameRandomState(randomState);
     return drive;
