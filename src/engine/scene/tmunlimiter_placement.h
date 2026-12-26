@@ -29,12 +29,17 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
                             GmIso4 &location);
 
-// What a version adds for a block's triggers and helper, which hang on the
-// block by a link: 1.1 moves and turns them a second time, 1.3 scales how far
-// they are from the block.
-void ApplyTMUnlimiterLinkChange(const TMUnlimiterBlockChange &change,
-                                GmIso4 &blockLocation,
-                                GmIso4 &link);
+// Where a trigger goes that hangs on a block by a link. 1.1 moves and turns the
+// block a second time for a link that is not active, and puts the trigger there
+// whatever the link says. 1.3 scales how far the trigger is from the block.
+GmIso4 TMUnlimiterTriggerLocation(const TMUnlimiterBlockChange &change,
+                                  const GmIso4 &blockLocation,
+                                  GmIso4 link,
+                                  bool linkIsActive);
+
+// The same for a block's helper, which 1.1 always moves and turns twice.
+GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
+                                 const GmIso4 &blockLocation);
 
 // A copy of a block's solid, upside down for an inverted block, with the
 // change's scale in its collision meshes, and without collision when the

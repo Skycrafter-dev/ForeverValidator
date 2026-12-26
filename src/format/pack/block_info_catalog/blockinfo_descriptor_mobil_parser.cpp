@@ -342,7 +342,8 @@ static int blockinfo_descriptor_parse_scene_link_ref_before_iso(
                 if (models != nullptr) {
                     models->ApplySceneLinkIso4ToAppendedRaceTriggerModels(
                             firstParsedRow,
-                            linkIso);
+                            linkIso,
+                            ReadU32LE(stream->bytes + cursor + 48u));
                 }
             }
             return 1;
@@ -433,7 +434,8 @@ static int blockinfo_descriptor_parse_scene_link_inline_mobil_before_iso(
                 if (models != nullptr) {
                     models->ApplySceneLinkIso4ToAppendedRaceTriggerModels(
                             firstParsedRow,
-                            linkIso);
+                            linkIso,
+                            ReadU32LE(stream->bytes + cursor + 48u));
                 }
             }
             return 1;

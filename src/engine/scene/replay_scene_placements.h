@@ -44,8 +44,6 @@ public:
 
     const CGameCtnBlock &Block() const;
     const GmIso4 &WorldIso() const;
-    // Where something that hangs on the block by a link goes.
-    GmIso4 LinkWorldIso(GmIso4 link) const;
     GmIso4 HelperWorldIso() const;
     ReplaySceneInstallationOrdinal InstallationOrdinal() const;
     bool ContainsMobilGeneration(const CSceneMobil *mobil) const;

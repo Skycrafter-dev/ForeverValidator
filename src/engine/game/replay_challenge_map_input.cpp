@@ -158,6 +158,7 @@ void CGameCtnReplayMapInput::PlaceClassicTerrain(
             block.SetChange(change);
             continue;
         }
+        if (tmunlimiter.terrainStoredInPlace) continue;
         GmNat3 coordinate = block.Coordinate();
         coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
         block.SetCoordinate(coordinate);

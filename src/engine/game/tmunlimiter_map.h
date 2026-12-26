@@ -101,6 +101,9 @@ struct TMUnlimiterMapSettings {
     bool vanillaMode = false;
     bool noPylons = false;
     bool emptyTrackBase = false;
+    // Terrain placed as blocks is stored where it goes. Otherwise its zone's
+    // height has to be taken off first.
+    bool terrainStoredInPlace = false;
     // ETMUnlimiterContent bits.
     std::uint32_t contents = 0u;
     // The blocks come behind something that cannot be read (compiled scripts,

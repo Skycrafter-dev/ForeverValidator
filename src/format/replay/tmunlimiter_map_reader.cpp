@@ -389,6 +389,7 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     TMUnlimiterMapSettings &settings = data.settings;
     const ETMUnlimiterVersion version = settings.version;
     data.replacesBlocks = true;
+    settings.terrainStoredInPlace = true;
     if (version == ETMUnlimiterVersion::V06 ||
         version == ETMUnlimiterVersion::V07) {
         if (stadium && (cursor.U8() & 1u) != 0u) {

@@ -117,6 +117,7 @@ void LinkMobil(
     if (link != nullptr && model.hasSceneLinkIso4 != 0u) {
         link->SetRelativeLocation(GmWire::DecodeIso4(
                 model.sceneLinkIso4));
+        link->SetIsActive(model.sceneLinkIsActive != 0u ? 1 : 0);
     }
 }
 

@@ -88,6 +88,11 @@ void Turn(GmMat3 &rotation, const TMUnlimiterBlockChange &change) {
     }
 }
 
+bool HasOffset(const TMUnlimiterBlockChange &change) {
+    return change.offset.x != 0.0f || change.offset.y != 0.0f ||
+           change.offset.z != 0.0f;
+}
+
 bool HasRotation(const TMUnlimiterBlockChange &change) {
     return change.rotation.x != 0.0f || change.rotation.y != 0.0f ||
            change.rotation.z != 0.0f;
@@ -222,18 +227,31 @@ void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
     }
 }
 
-void ApplyTMUnlimiterLinkChange(const TMUnlimiterBlockChange &change,
-                                GmIso4 &blockLocation,
-                                GmIso4 &link) {
+GmIso4 TMUnlimiterHelperLocation(const TMUnlimiterBlockChange &change,
+                                 const GmIso4 &blockLocation) {
+    GmIso4 location = blockLocation;
     if (change.version == ETMUnlimiterVersion::V11) {
-        MoveAndTurn(change, blockLocation);
-    } else if (change.version == ETMUnlimiterVersion::V13 &&
-               !OnlyInverted(change)) {
+        MoveAndTurn(change, location);
+    }
+    return location;
+}
+
+GmIso4 TMUnlimiterTriggerLocation(const TMUnlimiterBlockChange &change,
+                                  const GmIso4 &blockLocation,
+                                  GmIso4 link,
+                                  bool linkIsActive) {
+    if (change.version == ETMUnlimiterVersion::V11 && !linkIsActive &&
+        (HasOffset(change) || HasRotation(change))) {
+        return TMUnlimiterHelperLocation(change, blockLocation);
+    }
+    if (change.version == ETMUnlimiterVersion::V13 && !OnlyInverted(change)) {
         link.translation = Scaled(
                 link.translation,
                 {std::fabs(change.scale.x), std::fabs(change.scale.y),
                  std::fabs(change.scale.z)});
     }
+    link.Mult(blockLocation);
+    return link;
 }
 
 StaticSolidPrototype ChangedTMUnlimiterSolid(
