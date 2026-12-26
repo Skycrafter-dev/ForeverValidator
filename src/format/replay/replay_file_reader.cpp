@@ -1088,6 +1088,9 @@ bool ApplyTMUnlimiterData(
             if (block.change.Any()) {
                 blocks.back().SetChange(block.change);
             }
+            if (block.custom) {
+                blocks.back().SetCustomAuthor(std::move(block.author));
+            }
         }
         return true;
     }

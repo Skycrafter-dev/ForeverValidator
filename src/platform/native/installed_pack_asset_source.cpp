@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "platform/native/installed_pack_asset_source_internal.h"
+#include "platform/native/player_block_files.h"
 
 namespace forevervalidator {
 namespace {
@@ -226,7 +227,8 @@ Result<AssetBytes> ReadInstalledPackAsset(
 }  // namespace native_detail
 
 Result<AssetSource> OpenInstalledPackDirectory(
-        const std::string &packDirectory) noexcept {
+        const std::string &packDirectory,
+        const std::string &blocksDirectory) noexcept {
     tmnf::platform::InstallNativeSystemFileOperations();
     Result<native_detail::InstalledPackRoot> resolved =
             native_detail::ResolveInstalledPackRoot(packDirectory);
@@ -235,9 +237,21 @@ Result<AssetSource> OpenInstalledPackDirectory(
     }
     try {
         native_detail::InstalledPackRoot root = std::move(resolved).Value();
+        const std::filesystem::path packs = root.canonicalPath;
+        const std::filesystem::path blocks =
+                std::filesystem::u8path(blocksDirectory);
         return CreateAssetSource(
                 [root = std::move(root)](const AssetRequest &request) {
                     return native_detail::ReadInstalledPackAsset(root, request);
+                },
+                [packs, blocks](
+                        const std::function<void(ByteView file)> &add) {
+                    native_detail::ReadBlockFiles(
+                            blocks.empty()
+                                    ? native_detail::FindBlockFolders(packs)
+                                    : std::vector<std::filesystem::path>{
+                                              blocks},
+                            add);
                 });
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AssetReadError(

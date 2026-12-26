@@ -111,6 +111,17 @@ void BlockInfoCatalog::SetFindsBlocksOfAllEnvironments(bool value) {
 const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
         const CGameCtnReplayMapInputBlock &block,
         bool *ambiguous) const {
+    if (block.CustomAuthor().has_value()) {
+        if (ambiguous != nullptr) *ambiguous = false;
+        for (const BlockInfoCatalogEntry &entry : entries_) {
+            if (!entry.author.empty() &&
+                entry.author == *block.CustomAuthor() &&
+                block.Identifier().NameEquals(entry.identifier)) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
     const BlockInfoCatalogEntry *own = FindInOwnCollection(block, ambiguous);
     if (own != nullptr || !findsBlocksOfAllEnvironments_ ||
         !block.Identifier().HasName()) {

@@ -389,6 +389,12 @@ struct AssetRequest {
 using AssetProvider =
         std::function<Result<AssetBytes>(const AssetRequest &request)>;
 
+// Gives each block file (Model.Block.Gbx) that the player has for the mod
+// TMUnlimiter to `add`, in the order in which the mod finds them. Only asked
+// for a map with blocks that no pack of the game has.
+using CustomBlockProvider =
+        std::function<void(const std::function<void(ByteView file)> &add)>;
+
 bool IsNormalizedAssetIdentifier(std::string_view identifier) noexcept;
 
 enum class ValidationStatus {
@@ -525,6 +531,9 @@ struct ValidationReport {
     MapWorld mapWorld = MapWorld::Game;
     // What the map holds that is not simulated: the race runs without it.
     std::vector<TMUnlimiterFeature> notSimulated;
+    // The names of its blocks that neither the game's packs nor the player's
+    // own block files have: the race runs without them.
+    std::vector<std::string> missingBlocks;
 };
 
 struct ReplayValidationRequest {
@@ -552,13 +561,16 @@ private:
     struct Impl;
     explicit AssetSource(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
-    friend Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept;
+    friend Result<AssetSource> CreateAssetSource(
+            AssetProvider provider, CustomBlockProvider customBlocks) noexcept;
     friend Result<ValidationContext> CreateValidationContext(
             AssetSource source) noexcept;
     friend struct detail::PhysicsSandboxAssetSourceAccess;
 };
 
-Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept;
+Result<AssetSource> CreateAssetSource(
+        AssetProvider provider,
+        CustomBlockProvider customBlocks = {}) noexcept;
 
 class ValidationContext {
 public:

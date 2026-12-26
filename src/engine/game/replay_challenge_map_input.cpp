@@ -66,6 +66,15 @@ void CGameCtnReplayMapInputBlock::SetCoordinate(const GmNat3 &value) {
     coordinate = value;
 }
 
+const std::optional<std::string> &
+CGameCtnReplayMapInputBlock::CustomAuthor() const {
+    return customAuthor;
+}
+
+void CGameCtnReplayMapInputBlock::SetCustomAuthor(std::string value) {
+    customAuthor = std::move(value);
+}
+
 CGameCtnReplayMapInputBlock::CGameCtnReplayMapInputBlock(
         CGameCtnReplayBlockPlacementId placementId,
         CGameCtnReplayMapIdentifier blockIdentifier,

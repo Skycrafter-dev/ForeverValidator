@@ -5,17 +5,23 @@
 
 #include "engine/resources/block_info_catalog.h"
 #include "format/assets/replay_asset_repository.h"
+class CustomBlockAssets;
 class InstalledPackAssetRepository;
 
-// The assets of a map that holds blocks of several environments, which only
-// TMUnlimiter can build: the map's own pack, and the others for the blocks it
-// does not have. Everything but blocks comes from the map's own pack.
+// The assets of a map that holds blocks of several environments or blocks that
+// players made, which only TMUnlimiter can build: the map's own pack, and the
+// others for the blocks it does not have. Everything but blocks comes from the
+// map's own pack.
 class JoinedAssetRepository final : public ReplayAssetRepository {
 public:
-    // Nothing unless they are repositories of installed packs.
+    ~JoinedAssetRepository() override;
+
+    // Nothing unless they are repositories of installed packs. `customBlocks`
+    // can be empty.
     static std::unique_ptr<JoinedAssetRepository> Open(
             ReplayAssetRepository &own,
-            const std::vector<ReplayAssetRepository *> &others);
+            const std::vector<ReplayAssetRepository *> &others,
+            std::unique_ptr<CustomBlockAssets> customBlocks);
 
     const BlockInfoCatalog *Catalog() override;
     CGameCtnBlockInfo *BlockInfo(BlockInfoAssetHandle asset) override;
@@ -46,7 +52,7 @@ public:
             StaticSceneModelCollection *out) override;
 
 private:
-    JoinedAssetRepository() = default;
+    JoinedAssetRepository();
 
     InstalledPackAssetRepository &Owner(BlockInfoAssetHandle asset) const;
     bool LinkOthers(const CGameCtnReplayMapInput &mapInput,
@@ -54,5 +60,6 @@ private:
 
     InstalledPackAssetRepository *own_ = nullptr;
     std::vector<InstalledPackAssetRepository *> others_;
+    std::unique_ptr<CustomBlockAssets> customBlocks_;
     BlockInfoCatalog catalog_;
 };

@@ -68,6 +68,10 @@ public:
     const std::optional<TMUnlimiterBlockChange> &Change() const;
     void SetChange(const TMUnlimiterBlockChange &value);
     void SetCoordinate(const GmNat3 &value);
+    // TMUnlimiter: the author of a block type that is known to be no game's
+    // own. Most maps only have the type's name.
+    const std::optional<std::string> &CustomAuthor() const;
+    void SetCustomAuthor(std::string value);
 
 private:
     CGameCtnReplayBlockPlacementId id;
@@ -77,6 +81,7 @@ private:
     GmNat3 coordinate{};
     BlockPlacementState placement;
     std::optional<TMUnlimiterBlockChange> change;
+    std::optional<std::string> customAuthor;
 };
 
 class BlockInfoCatalog;

@@ -364,6 +364,9 @@ struct PhysicsSandboxRaceRules {
     MapWorld mapWorld = MapWorld::Game;
     // What the map holds that is not simulated: the race runs without it.
     std::vector<TMUnlimiterFeature> notSimulated;
+    // The names of its blocks that neither the game's packs nor the player's
+    // own block files have: the race runs without them.
+    std::vector<std::string> missingBlocks;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

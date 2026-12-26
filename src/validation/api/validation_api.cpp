@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "engine/physics/geometry/gm_surface.h"
+#include "format/custom_blocks/custom_block_assets.h"
+#include "format/custom_blocks/custom_block_file.h"
 #include "format/pack/block_info_catalog/joined_asset_repository.h"
 #include "format/assets/replay_asset_repository.h"
 #include "format/pack/default_vehicle_pack_archive.h"
@@ -76,7 +78,14 @@ struct CachedVehicleAssets {
 // The blocks of a map that holds some of several environments.
 struct CachedJoinedAssets {
     std::vector<std::string> packNames;  // the map's own first
+    // The names that no pack has: looked for in the player's own block files.
+    std::vector<std::string> customNames;
     std::unique_ptr<ReplayAssetRepository> repository;
+};
+
+struct AssetProviders {
+    AssetProvider files;
+    CustomBlockProvider customBlocks;
 };
 
 struct PreparedAssets {
@@ -86,6 +95,8 @@ struct PreparedAssets {
     ReplayAssetRepository *allEnvironmentAssets = nullptr;
     ReplayAssetRepository *decorationAssets = nullptr;
     const ReplayVehicleSourceBundle *vehicleSources = nullptr;
+    // The names of the map's blocks that are in none of them.
+    std::vector<std::string> missingBlocks;
 
     ReplayAssetRepository &MapAssets(
             const CGameCtnReplayMapInput &mapInput) const {
@@ -97,10 +108,12 @@ struct PreparedAssets {
 };
 
 struct ValidationState {
-    explicit ValidationState(AssetProvider value)
-        : provider(std::move(value)) {}
+    explicit ValidationState(AssetProviders value)
+        : provider(std::move(value.files)),
+          customBlockProvider(std::move(value.customBlocks)) {}
 
     AssetProvider provider;
+    CustomBlockProvider customBlockProvider;
     AssetBytes packlistBytes;
     std::unique_ptr<InstalledPackKeyCatalog> packKeys;
     std::vector<std::unique_ptr<CachedInstalledPack>> installedPacks;
@@ -112,27 +125,27 @@ struct ValidationState {
 }  // namespace
 
 struct AssetSource::Impl {
-    explicit Impl(AssetProvider value) : provider(std::move(value)) {}
-    AssetProvider provider;
+    explicit Impl(AssetProviders value) : providers(std::move(value)) {}
+    AssetProviders providers;
 };
 
 namespace detail {
 
 struct PhysicsSandboxAssetSourceAccess {
-    static AssetProvider Take(AssetSource &source) {
+    static AssetProviders Take(AssetSource &source) {
         if (source.impl_ == nullptr) {
             return {};
         }
-        AssetProvider provider = std::move(source.impl_->provider);
+        AssetProviders providers = std::move(source.impl_->providers);
         source.impl_.reset();
-        return provider;
+        return providers;
     }
 };
 
 }  // namespace detail
 
 struct ValidationContext::Impl {
-    explicit Impl(AssetProvider value) : state(std::move(value)) {}
+    explicit Impl(AssetProviders value) : state(std::move(value)) {}
     ValidationState state;
 };
 
@@ -422,8 +435,11 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
             {TMUnlimiterRandomStart, TMUnlimiterFeature::RandomStart},
             {TMUnlimiterUnknown, TMUnlimiterFeature::Unknown},
     };
-    std::uint32_t contents = replay.MapInput().TMUnlimiter().contents &
-                             ~SimulatedTMUnlimiterContents;
+    const TMUnlimiterMapSettings &settings = replay.MapInput().TMUnlimiter();
+    std::uint32_t contents = settings.contents & ~SimulatedTMUnlimiterContents;
+    if (settings.blocksMissing) {
+        contents |= settings.contents & TMUnlimiterCustomBlocks;
+    }
     const TMUnlimiterClips &clips = replay.MapInput().Clips();
     if (clips.Any() && FollowsRaceClips(backend) &&
         RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput()))) {
@@ -656,13 +672,20 @@ ValidationFailureReason PreloadReason(ReplayChallengePreloadResult result) {
     return ValidationFailureReason::UnexpectedFailure;
 }
 
-// The features a map that does not load can fail from, for its diagnostic.
-std::string NotSimulatedText(const ReplayFile &replay) {
+// What a map that does not load can fail from, for its diagnostic.
+std::string NotSimulatedText(const ReplayFile &replay,
+                             const std::vector<std::string> &missingBlocks) {
     std::string text;
     for (const TMUnlimiterFeature feature :
          NotSimulated(replay, SimulationBackend::OptimizedCpu)) {
         text += text.empty() ? "; TMUnlimiter content not simulated: " : ", ";
         text += TMUnlimiterFeatureName(feature);
+    }
+    bool first = true;
+    for (const std::string &name : missingBlocks) {
+        text += first ? "; blocks missing: " : ", ";
+        text += name;
+        first = false;
     }
     return text;
 }
@@ -670,6 +693,7 @@ std::string NotSimulatedText(const ReplayFile &replay) {
 ValidationError PreloadError(
         ReplayChallengePreloadResult result,
         const ReplayFile &replay,
+        const std::vector<std::string> &missingBlocks,
         const ReplayIdentity &identity) {
     const bool allocation =
             result == ReplayChallengePreloadResult::AllocationFailed;
@@ -683,7 +707,8 @@ ValidationError PreloadError(
                     : ValidationStage::ChallengePreload,
             PreloadReason(result),
             identity,
-            ("replay challenge preload failed" + NotSimulatedText(replay))
+            ("replay challenge preload failed" +
+             NotSimulatedText(replay, missingBlocks))
                     .c_str());
 }
 
@@ -1219,23 +1244,17 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
     }
 }
 
-// The map's own pack together with those of the environments its other blocks
-// are from. Nothing when every block is the own environment's, or known to no
-// environment, or when the game that is installed has none of the others.
-ReplayAssetRepository *PrepareJoinedAssets(
-        ValidationState &context,
-        const CGameCtnReplayMapInput &mapInput,
-        const CachedPackAssets &own,
-        const ReplayIdentity &identity) {
-    const BlockInfoCatalog *catalog = own.repository->Catalog();
-    if (catalog == nullptr) return nullptr;
+// The names of the map's blocks that the catalog has no block type for.
+std::vector<std::string> UnknownBlocks(
+        const BlockInfoCatalog &catalog,
+        const CGameCtnReplayMapInput &mapInput) {
     std::vector<std::string> unknown;
     for (const CGameCtnReplayMapInputBlock &block : mapInput.Blocks()) {
         bool ambiguous = false;
         if (block.Identifier().HasName() &&
-            catalog->FindForBlock(block, &ambiguous) == nullptr &&
+            catalog.FindForBlock(block, &ambiguous) == nullptr &&
             !ambiguous &&
-            catalog->FindTerrainOfCustomBlock(block) == nullptr) {
+            catalog.FindTerrainOfCustomBlock(block) == nullptr) {
             const std::string &name = block.Identifier().Name();
             const std::string terrain = TerrainOfCustomBlock(name);
             unknown.push_back(terrain.empty() ? name : terrain);
@@ -1243,7 +1262,37 @@ ReplayAssetRepository *PrepareJoinedAssets(
     }
     std::sort(unknown.begin(), unknown.end());
     unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
+    return unknown;
+}
 
+// The player's own block files of these types; nothing when there are none.
+std::unique_ptr<CustomBlockAssets> ReadCustomBlocks(
+        const ValidationState &context,
+        const std::vector<std::string> &names) {
+    if (names.empty() || !context.customBlockProvider) return nullptr;
+    std::vector<CustomBlockModel> models;
+    context.customBlockProvider([&](ByteView file) {
+        std::optional<CustomBlockModel> model = ReadCustomBlockFile(
+                reinterpret_cast<const std::uint8_t *>(file.data), file.size);
+        if (model.has_value() &&
+            std::binary_search(names.begin(), names.end(),
+                               model->identifier)) {
+            models.push_back(std::move(*model));
+        }
+    });
+    return models.empty()
+                   ? nullptr
+                   : std::make_unique<CustomBlockAssets>(std::move(models));
+}
+
+// The map's own pack together with those of the environments its other blocks
+// are from, and with the block types that players made. Nothing when every
+// block is the own environment's, or when none of the others is installed.
+ReplayAssetRepository *PrepareJoinedAssets(
+        ValidationState &context,
+        std::vector<std::string> unknown,
+        const CachedPackAssets &own,
+        const ReplayIdentity &identity) {
     std::vector<std::string> packNames{own.packName};
     std::vector<ReplayAssetRepository *> others;
     for (const char *packName : {"Alpine", "Speed", "Rally", "Island",
@@ -1267,13 +1316,19 @@ ReplayAssetRepository *PrepareJoinedAssets(
         packNames.push_back(packName);
         others.push_back(pack.Value()->repository.get());
     }
-    if (others.empty()) return nullptr;
     for (const auto &cached : context.joinedAssets) {
-        if (cached->packNames == packNames) return cached->repository.get();
+        if (cached->packNames == packNames && cached->customNames == unknown) {
+            return cached->repository.get();
+        }
     }
+    std::unique_ptr<CustomBlockAssets> customBlocks =
+            ReadCustomBlocks(context, unknown);
+    if (others.empty() && customBlocks == nullptr) return nullptr;
     auto joined = std::make_unique<CachedJoinedAssets>();
     joined->packNames = std::move(packNames);
-    joined->repository = JoinedAssetRepository::Open(*own.repository, others);
+    joined->customNames = std::move(unknown);
+    joined->repository = JoinedAssetRepository::Open(
+            *own.repository, others, std::move(customBlocks));
     if (!joined->repository) return nullptr;
     context.joinedAssets.push_back(std::move(joined));
     return context.joinedAssets.back()->repository.get();
@@ -1304,13 +1359,22 @@ Result<PreparedAssets> PrepareAssets(
         return Result<PreparedAssets>::Failure(
                 std::move(vehicleResult).Error());
     }
-    return Result<PreparedAssets>::Success(PreparedAssets{
-            mapResult.Value()->repository.get(),
-            PrepareJoinedAssets(
-                    context, mapInput, *mapResult.Value(), identity),
-            decorationResult.Value()->repository.get(),
-            &vehicleResult.Value()->vehicleSources,
-    });
+    PreparedAssets prepared;
+    prepared.mapAssets = mapResult.Value()->repository.get();
+    prepared.decorationAssets = decorationResult.Value()->repository.get();
+    prepared.vehicleSources = &vehicleResult.Value()->vehicleSources;
+    if (const BlockInfoCatalog *catalog = prepared.mapAssets->Catalog()) {
+        prepared.missingBlocks = UnknownBlocks(*catalog, mapInput);
+    }
+    if (!prepared.missingBlocks.empty()) {
+        prepared.allEnvironmentAssets = PrepareJoinedAssets(
+                context, prepared.missingBlocks, *mapResult.Value(), identity);
+    }
+    if (prepared.allEnvironmentAssets != nullptr) {
+        prepared.missingBlocks = UnknownBlocks(
+                *prepared.allEnvironmentAssets->Catalog(), mapInput);
+    }
+    return Result<PreparedAssets>::Success(std::move(prepared));
 }
 
 ReplayValidationConfiguration ValidationConfiguration(
@@ -1348,7 +1412,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             simulationSession);
     if (preloadResult != ReplayChallengePreloadResult::Success) {
         ValidationError error =
-                PreloadError(preloadResult, replayFile, identity);
+                PreloadError(preloadResult, replayFile,
+                             prepared.missingBlocks, identity);
         if ((options.backend == SimulationBackend::Cuda ||
              options.backend == SimulationBackend::Hip ||
              options.backend == SimulationBackend::Vulkan) &&
@@ -1632,6 +1697,7 @@ Result<ValidationReport> RunReplayValidation(
             ToPublicReport(identity, validation.Value(), replayFile, route);
     report.mapWorld = ToPublicMapWorld(world);
     report.notSimulated = NotSimulated(replayFile, options.backend);
+    report.missingBlocks = prepared.missingBlocks;
     return Result<ValidationReport>::Success(std::move(report));
 }
 
@@ -2067,8 +2133,8 @@ struct PhysicsSandboxState::Impl {
 };
 
 struct PhysicsSandbox::Impl {
-    Impl(AssetProvider provider, PhysicsSandboxOptions sandboxOptions)
-        : validationState(std::move(provider)), options(sandboxOptions),
+    Impl(AssetProviders providers, PhysicsSandboxOptions sandboxOptions)
+        : validationState(std::move(providers)), options(sandboxOptions),
           requestedPrestartDurationMs(sandboxOptions.prestartDurationMs) {}
 
     ValidationState validationState;
@@ -3428,7 +3494,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         }
         if (preloadResult != ReplayChallengePreloadResult::Success) {
             ValidationError error =
-                    PreloadError(preloadResult, replay, identity);
+                    PreloadError(preloadResult, replay,
+                                 prepared.Value().missingBlocks, identity);
             if ((impl_->options.backend == SimulationBackend::Cuda ||
                  impl_->options.backend == SimulationBackend::Hip ||
                  impl_->options.backend == SimulationBackend::Vulkan) &&
@@ -3440,7 +3507,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     SandboxError(
                             PhysicsSandboxErrorCode::MapLoadingFailed,
                             ("sandbox map could not be loaded" +
-                             NotSimulatedText(replay))
+                             NotSimulatedText(
+                                     replay,
+                                     prepared.Value().missingBlocks))
                                     .c_str(),
                             std::move(error)));
         }
@@ -3532,6 +3601,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.mapWorld = mapWorld;
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
+        rules.missingBlocks = prepared.Value().missingBlocks;
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -4141,7 +4211,8 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.vehicleModel == b.vehicleModel && a.playMode == b.playMode &&
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
            a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
-           a.mapWorld == b.mapWorld && a.notSimulated == b.notSimulated;
+           a.mapWorld == b.mapWorld && a.notSimulated == b.notSimulated &&
+           a.missingBlocks == b.missingBlocks;
 }
 
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()
@@ -4190,7 +4261,7 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
         AssetSource source,
         const PhysicsSandboxOptions &options) noexcept {
     try {
-        AssetProvider provider =
+        AssetProviders providers =
                 detail::PhysicsSandboxAssetSourceAccess::Take(source);
         const bool canonical = options.timelineMode ==
                 PhysicsSandboxTimelineMode::Canonical;
@@ -4201,7 +4272,7 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
                 options.prestartDurationMs <= signedTimeLimit
                 ? signedTimeLimit - options.prestartDurationMs
                 : 0u;
-        if (!provider || options.tickDurationMs == 0u ||
+        if (!providers.files || options.tickDurationMs == 0u ||
             options.prestartDurationMs == 0u ||
             options.prestartDurationMs % options.tickDurationMs != 0u ||
             options.prestartDurationMs > signedTimeLimit ||
@@ -4229,7 +4300,7 @@ PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
         }
         return PhysicsSandboxResult<PhysicsSandbox>::Success(PhysicsSandbox(
                 std::make_unique<PhysicsSandbox::Impl>(
-                        std::move(provider), options)));
+                        std::move(providers), options)));
     } catch (const std::bad_alloc &) {
         return PhysicsSandboxResult<PhysicsSandbox>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
@@ -4266,7 +4337,9 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         session->SetRecordContactChecks(source.impl_->options.recordContactChecks);
 
         auto impl = std::make_unique<PhysicsSandbox::Impl>(
-                source.impl_->validationState.provider,
+                AssetProviders{
+                        source.impl_->validationState.provider,
+                        source.impl_->validationState.customBlockProvider},
                 source.impl_->options);
         impl->requestedPrestartDurationMs =
                 source.impl_->requestedPrestartDurationMs;
@@ -6080,7 +6153,9 @@ AssetSource::AssetSource(AssetSource &&) noexcept = default;
 AssetSource &AssetSource::operator=(AssetSource &&) noexcept = default;
 AssetSource::~AssetSource() = default;
 
-Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept {
+Result<AssetSource> CreateAssetSource(
+        AssetProvider provider,
+        CustomBlockProvider customBlocks) noexcept {
     try {
         if (!provider) {
             return Result<AssetSource>::Failure(MakeError(
@@ -6092,7 +6167,8 @@ Result<AssetSource> CreateAssetSource(AssetProvider provider) noexcept {
                     "asset provider is empty"));
         }
         return Result<AssetSource>::Success(AssetSource(
-                std::make_unique<AssetSource::Impl>(std::move(provider))));
+                std::make_unique<AssetSource::Impl>(AssetProviders{
+                        std::move(provider), std::move(customBlocks)})));
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AllocationError(
                 ValidationStage::ContextCreation, {},
@@ -6118,7 +6194,7 @@ ValidationContext::~ValidationContext() = default;
 Result<ValidationContext> CreateValidationContext(
         AssetSource source) noexcept {
     try {
-        if (source.impl_ == nullptr || !source.impl_->provider) {
+        if (source.impl_ == nullptr || !source.impl_->providers.files) {
             return Result<ValidationContext>::Failure(MakeError(
                     ValidationErrorCategory::InvalidInput,
                     ValidationErrorCode::AssetSourceUnavailable,
@@ -6127,11 +6203,11 @@ Result<ValidationContext> CreateValidationContext(
                     {},
                     "asset source is moved-from or invalid"));
         }
-        AssetProvider provider = std::move(source.impl_->provider);
+        AssetProviders providers = std::move(source.impl_->providers);
         source.impl_.reset();
         return Result<ValidationContext>::Success(ValidationContext(
                 std::make_unique<ValidationContext::Impl>(
-                        std::move(provider))));
+                        std::move(providers))));
     } catch (const std::bad_alloc &) {
         return Result<ValidationContext>::Failure(AllocationError(
                 ValidationStage::ContextCreation, {},

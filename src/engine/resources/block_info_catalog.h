@@ -15,6 +15,8 @@ struct BlockInfoCatalogEntry {
     EBlockType blockType = EBlockType::Classic;
     BlockInfoAssetHandle asset;
     std::optional<u32> collectionLandZoneHeight;
+    // Of a block type that a player made; empty for the game's own.
+    std::string author;
 };
 
 struct BlockInfoCatalogLandZoneHeightAssignment {

@@ -27,6 +27,9 @@ struct TMUnlimiterMapBlock {
     // Can lie outside the map: negative ones wrap.
     std::uint32_t coordinate[3] = {};
     std::uint32_t flags = 0u;
+    // A block type of a file beside the game, from this author.
+    bool custom = false;
+    std::string author;
     TMUnlimiterBlockChange change;
 };
 

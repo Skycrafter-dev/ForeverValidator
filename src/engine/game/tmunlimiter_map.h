@@ -32,9 +32,13 @@ enum ETMUnlimiterContent : std::uint32_t {
     TMUnlimiterUnknown = 1u << 7,
 };
 
+// Block types that players made count as this environment's in every map.
+inline constexpr char TMUnlimiterCustomBlockCollection[] = "Stadium";
+
 // The contents that the world build and the race follow.
 inline constexpr std::uint32_t SimulatedTMUnlimiterContents =
-        TMUnlimiterChangedBlocks | TMUnlimiterChangedDecoration;
+        TMUnlimiterChangedBlocks | TMUnlimiterChangedDecoration |
+        TMUnlimiterCustomBlocks;
 
 // Where a car starts from a start or checkpoint block.
 enum class ETMUnlimiterSpawn : std::uint8_t {

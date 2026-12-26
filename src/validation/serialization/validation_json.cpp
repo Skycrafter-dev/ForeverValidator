@@ -264,6 +264,15 @@ void AppendValidationResultJson(
         }
         json.Append("]");
     }
+    if (!report.missingBlocks.empty()) {
+        json.Append(",\"missing_blocks\":[");
+        for (std::size_t index = 0u; index < report.missingBlocks.size();
+             ++index) {
+            if (index != 0u) json.Append(",");
+            json.AppendJsonString(report.missingBlocks[index].c_str());
+        }
+        json.Append("]");
+    }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);
     json.Append(",\"first_exact_deviation\":");

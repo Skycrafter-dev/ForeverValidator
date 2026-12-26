@@ -430,6 +430,26 @@ void ReadOldChange(Cursor &cursor, ETMUnlimiterVersion version,
     change.classicTerrain = (flags & 8u) != 0u;
 }
 
+// A block type of a file beside the game: its name and author, in place of the
+// name and environment of the game's own.
+void ReadCustomBlock(Cursor &cursor, const TMUnlimiterArchive &archive,
+                     TMUnlimiterMapBlock &block) {
+    std::size_t offset = cursor.Offset();
+    if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
+        !archive.readName(&offset, &block.author)) {
+        cursor.Fail();
+        return;
+    }
+    cursor.SetOffset(offset);
+    block.custom = true;
+    block.collection = TMUnlimiterCustomBlockCollection;
+    for (std::uint32_t &coordinate : block.coordinate) {
+        coordinate = cursor.U32();
+    }
+    block.direction = cursor.U8();
+    block.flags = cursor.U32();
+}
+
 void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
                    TMUnlimiterMapData &data) {
     const ETMUnlimiterVersion version = data.settings.version;
@@ -441,18 +461,10 @@ void ReadOldBlocks(Cursor &cursor, const TMUnlimiterArchive &archive,
         TMUnlimiterMapBlock block;
         const std::uint8_t type = hasType ? cursor.U8() : 0u;
         if (type == 2u) {
-            // A block of a file beside the game: name and author.
             data.settings.contents |= TMUnlimiterCustomBlocks;
-            std::size_t offset = cursor.Offset();
-            std::string author;
-            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
-                !archive.readName(&offset, &author)) {
-                cursor.Fail();
-                return;
-            }
-            cursor.SetOffset(offset);
-            cursor.Skip(12u + 1u + 4u);
+            ReadCustomBlock(cursor, archive, block);
             ReadOldChange(cursor, version, block.change);
+            data.blocks.push_back(std::move(block));
             continue;
         }
         if (type != 0u) {
@@ -662,15 +674,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             ReadGameBlock(cursor, false, archive, block);
         } else if (type == 2u) {
             contents |= TMUnlimiterCustomBlocks;
-            std::size_t offset = cursor.Offset();
-            std::string author;
-            if (!cursor.Good() || !archive.readName(&offset, &block.name) ||
-                !archive.readName(&offset, &author)) {
-                cursor.Fail();
-                return;
-            }
-            cursor.SetOffset(offset);
-            cursor.Skip(12u + 1u + 4u);
+            ReadCustomBlock(cursor, archive, block);
         } else {
             cursor.Fail();
             return;
@@ -695,7 +699,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         const std::uint32_t trigger = (flags >> 13u) & 3u;
         change.noTrigger = trigger == 1u || trigger == 2u;
         change.noCheckpoint = trigger == 1u;
-        if (type == 0u) data.blocks.push_back(std::move(block));
+        data.blocks.push_back(std::move(block));
     }
 }
 

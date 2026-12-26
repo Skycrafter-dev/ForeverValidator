@@ -467,6 +467,10 @@ target_include_directories(forevervalidator_native
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(forevervalidator_native PUBLIC forevervalidator_core)
+if(WIN32)
+    # Where the player's documents are.
+    target_link_libraries(forevervalidator_native PUBLIC shell32 ole32)
+endif()
 forevervalidator_configure_target(forevervalidator_native)
 
 if(FOREVERVALIDATOR_BUILD_CLI)
