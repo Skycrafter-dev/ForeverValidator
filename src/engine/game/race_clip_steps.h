@@ -290,8 +290,20 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
 
 }  // namespace race_clips
 
-// The end of a race tick. Changes the car's speed; the caller does what else
-// has to be done to the car.
+// A respawn gives the car its own setup back, before the game resets the car
+// for triggers and after that for clips. Clips can start again then.
+FV_RACE_CLIP_HD inline void ResetRaceClips(const RaceClipTables &tables,
+                                           RaceClipProgress &progress) {
+    progress.setup = 0u;
+    if (tables.boxCount != 0u) return;
+    if (progress.waited != 0u) race_clips::EndCrossing(tables, progress);
+    progress.lastClip = RaceClipProgress::None;
+    progress.started = 0u;
+}
+
+// The end of a race tick, or a respawn: the car is at the checkpoint for the
+// frames before its next physics step. Changes the car's speed; the caller does
+// what else has to be done to the car.
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceRaceClips(
         const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {

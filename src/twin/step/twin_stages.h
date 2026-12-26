@@ -146,7 +146,8 @@ struct TwinStages {
         } else {   // the triggers at the race start come before the respawns
             race::TwRaceTickBegin(*p.race, s, t.control, 0u, s.tickMs + kTickMs, Car(s).restAbsorb, raceEv);
             if ((t.control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));
-            race::TwRaceRespawns(*p.race, s, t.respawnCount, Car(s).restAbsorb, raceEv);
+            race::TwRaceRespawns(*p.race, s, t.respawnCount, Car(s).restAbsorb, raceEv,
+                                 model::RaceClipsAtRespawn<race::TwRaceMap>{*p.clips, *p.race, s});
         }
         const race::TwTickInputs in = race::TwCtlPhysicsInputs(t.control);
         t.in.gas = in.gas;

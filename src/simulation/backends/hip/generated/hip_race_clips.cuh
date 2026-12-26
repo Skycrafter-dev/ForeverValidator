@@ -131,18 +131,39 @@ __device__ inline void PrepareStep(
     }
 }
 
+// The car's own setup.
+__device__ inline void Reset(
+        const HipPackedStaticConfigurationHeader *first,
+        HipCandidatePhysicsState &candidate) {
+    RaceClipProgress progress = candidate.raceClips.Progress();
+    ResetRaceClips(Tables(first), progress);
+    candidate.raceClips.SetProgress(progress);
+    candidate.vehicle.linearSpeedCap = first->linearSpeedCap;
+}
+
 // transition::Respawn, which leaves the body's constants as they are.
 template<typename Candidate>
 __device__ inline bool Respawn(
         Candidate &candidate,
-        const HipPackedStaticConfigurationHeader *first) {
+        const HipPackedStaticConfigurationHeader *first,
+        std::uint32_t timeMs) {
+    const bool clips = first->raceClips.setupCount != 0u;
+    const bool triggers = clips && first->raceClips.waitsForStart != 0u;
+    if (triggers && candidate.race.playerSpawnLocation.present) {
+        Reset(first, candidate);
+        detail::UpdateBody(candidate, first);
+    }
     const HipPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
     if (!transition::Respawn(candidate, configuration)) {
         return false;
     }
-    if (first->raceClips.setupCount != 0u) {
+    if (clips) {
         detail::CopyBody(candidate.body, configuration->dynaParameters);
+        if (!triggers) {
+            Reset(first, candidate);
+        }
+        Run(first, candidate, timeMs);
     }
     return true;
 }

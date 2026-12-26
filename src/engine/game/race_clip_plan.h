@@ -58,6 +58,7 @@ struct RaceClipPlan {
     RaceCarUpdate Advance(const GmIso4 &car, float speedKmh,
                           std::uint32_t raceTimeMs,
                           RaceClipProgress &progress, GmVec3 &speed) const;
+    void Reset(RaceClipProgress &progress) const;
 };
 
 // Whether a plan covers everything these clips or triggers do.

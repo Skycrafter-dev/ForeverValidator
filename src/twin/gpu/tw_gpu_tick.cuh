@@ -42,7 +42,8 @@ __device__ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, std
                                      race::TwRaceEvents &ev) {
     race::TwRaceTickBegin(*P.race, s, control, 0u, s.tickMs + 10u, CarOf(P, s).restAbsorb, ev);
     if ((control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
-    race::TwRaceRespawns(*P.race, s, race::TwCtlRespawnField(control), CarOf(P, s).restAbsorb, ev);
+    race::TwRaceRespawns(*P.race, s, race::TwCtlRespawnField(control), CarOf(P, s).restAbsorb, ev,
+                         model::RaceClipsAtRespawn<race::TwRaceMap>{*P.clips, *P.race, s});
     model::SetOldFeedback(*P.clips, s, in);
 }
 

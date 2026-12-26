@@ -569,9 +569,6 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
     CSceneVehicleCar &car = state.vehicle.Car();
     car.EnableAbsorbContactCallback(1);
     car.EnablePhysicsUpdates(!tick.actions.suppressVehicleForceCallbacks);
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
-    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -581,10 +578,13 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
     for (std::uint32_t respawnIndex = 0u;
          respawnIndex < tick.actions.respawnAtCheckpointCount;
          ++respawnIndex) {
-        if (state.vehicle.Respawn(state.body)) {
+        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
             ++execution.respawnExecutedCount;
             state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
         }
+    }
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
     }
 
     state.BeginContactChecks();
@@ -646,9 +646,6 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     CSceneVehicleCar &car = state.vehicle.Car();
     car.EnableAbsorbContactCallback(1);
     car.EnablePhysicsUpdates(!tick.actions.suppressVehicleForceCallbacks);
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
-    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -658,10 +655,13 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     for (std::uint32_t respawnIndex = 0u;
          respawnIndex < tick.actions.respawnAtCheckpointCount;
          ++respawnIndex) {
-        if (state.vehicle.Respawn(state.body)) {
+        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
             ++execution.respawnExecutedCount;
             state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
         }
+    }
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
     }
 
     state.BeginContactChecks();
@@ -743,9 +743,6 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
                     ? enabledItem->CallbackGet(
                               CHmsItem::ECallback_ComputeForces)
                     : nullptr;
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
-    }
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -755,10 +752,13 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
     for (std::uint32_t respawnIndex = 0u;
          respawnIndex < tick.actions.respawnAtCheckpointCount;
          ++respawnIndex) {
-        if (state.vehicle.Respawn(state.body)) {
+        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
             ++execution.respawnExecutedCount;
             state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
         }
+    }
+    if (state.vehicle.HasRaceClips()) {
+        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
     }
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {

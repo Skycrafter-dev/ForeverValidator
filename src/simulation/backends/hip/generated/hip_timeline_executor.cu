@@ -213,7 +213,8 @@ __global__ void RefineFinishTimesKernel(
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
         for (std::uint32_t respawn = 0u;
              respawn < tick.respawnAtCheckpointCount; ++respawn) {
-            if (hip::race_clips::Respawn(state, configuration)) {
+            if (hip::race_clips::Respawn(
+                        state, configuration, tick.timeMs)) {
                 ++state.incrementalRespawnCount;
             }
         }
@@ -299,7 +300,8 @@ __global__ void ExecuteTimelineKernel(
                         state,
                         static_cast<const
                                 HipPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++result.executedRespawnCount;
                 ++state.incrementalRespawnCount;
                 hip::stunts::ApplyRespawnPenalty(

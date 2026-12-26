@@ -267,15 +267,21 @@ TW_HD inline std::uint32_t TwPlacedRotNext(const TwinState &s) {
 // tick start and the physics step (replay_simulation_runtime.cpp:519-539,
 // replay_vehicle_simulation.cpp:118-137). `respawnCount` is the decoded count
 // (TwCtlRespawnField, or the overflow table when the escape bit is set).
+// placed(): after each respawn.
+template <class Placed>
 TW_HD inline void TwRaceRespawns(const TwRaceMap &m, TwinState &s, std::uint32_t respawnCount, float wheelRestAbsorb,
-                           TwRaceEvents &ev) {
+                           TwRaceEvents &ev, const Placed &placed) {
     for (std::uint32_t i = 0; i < respawnCount; ++i) {
         if (!s.spawnInitialized || s.spawnIndex >= m.spawnCount) continue;  // R5.6: no location, not counted
         TwRespawnPlace(s, m.spawns[s.spawnIndex], wheelRestAbsorb);
         s.respawns = static_cast<std::uint16_t>(s.respawns + 1u);
         ++ev.respawned;
+        placed();
     }
 }
+struct TwNothingPlaced {
+    TW_HD void operator()() const {}
+};
 TW_HD inline void TwRaceTickBegin(const TwRaceMap &m, TwinState &s, TwinControl c, std::uint32_t respawnCount,
                             std::uint32_t tickMs, float wheelRestAbsorb, TwRaceEvents &ev) {
     s.tickMs = tickMs;
@@ -296,7 +302,7 @@ TW_HD inline void TwRaceTickBegin(const TwRaceMap &m, TwinState &s, TwinControl 
         s.speedBlocked = 0u;
         TwVehicleReset(s, wheelRestAbsorb);
     }
-    TwRaceRespawns(m, s, respawnCount, wheelRestAbsorb, ev);
+    TwRaceRespawns(m, s, respawnCount, wheelRestAbsorb, ev, TwNothingPlaced{});
 }
 
 // ---------------------------------------------------------------------------

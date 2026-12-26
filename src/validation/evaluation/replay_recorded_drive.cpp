@@ -168,7 +168,14 @@ private:
                    clips.crossing + (clips.waited != 0u ? 1u : 0u)) {
                 run.crossings.push_back(before);
             }
-            const GmVec3 position = session_.CurrentState()->frame.position;
+            // A respawn comes before the recorded position.
+            const GmVec3 position =
+                    plan_.ticks[end].actions.respawnAtCheckpointCount != 0u &&
+                                    now->race.playerSpawnLocation.has_value()
+                            ? now->race.player.Info()
+                                      .CurrentSpawnLocation()
+                                      .translation
+                            : session_.CurrentState()->frame.position;
             const GmVec3 &recorded = *plan_.ticks[end].comparisonTarget;
             if (position.x != recorded.x || position.y != recorded.y ||
                 position.z != recorded.z) {

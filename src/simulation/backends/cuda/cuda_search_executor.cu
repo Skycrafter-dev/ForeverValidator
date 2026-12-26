@@ -4403,7 +4403,8 @@ __global__ __launch_bounds__(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(
@@ -4878,7 +4879,8 @@ __global__ void RefineSearchFinishTimesKernel(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(state.stunts);
@@ -5114,7 +5116,8 @@ __global__ void CaptureSearchWinnerStateKernel(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
-                                configurationData))) {
+                                configurationData),
+                        tick.timeMs)) {
                 ++state.incrementalRespawnCount;
                 cuda::stunts::ApplyRespawnPenalty(
                         state.stunts);
