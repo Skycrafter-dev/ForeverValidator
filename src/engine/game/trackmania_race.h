@@ -232,6 +232,8 @@ public:
     void TriggerWaypoint(u32 raceBlockId);
     // The body of the map that a contact is with, null for another.
     const ReplayStaticCorpus *FindBody(const CHmsCorpus *body) const;
+    // The body of a block, null for one that has none.
+    ReplayStaticCorpus *BodyOfBlock(u32 blockInstance);
     // Where the car comes back to, and where it does without a checkpoint's.
     void SetRespawnLocation(const GmIso4 &location);
     const GmIso4 &PreviousSpawnLocation() const {

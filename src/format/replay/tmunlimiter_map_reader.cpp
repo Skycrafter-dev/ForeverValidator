@@ -792,9 +792,10 @@ void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
         contents |= TMUnlimiterMovingBlocks;
         auto motion = std::make_shared<TMUnlimiterMotion>();
         motion->wave = static_cast<TMUnlimiterMotion::Wave>(wave);
-        const bool byScript = (kind & 8u) != 0u;
-        motion->keys.resize(byScript ? 0u
-                                     : cursor.Count(MaximumEntries, 28u));
+        motion->byScript = (kind & 8u) != 0u;
+        motion->keys.resize(motion->byScript
+                                    ? 0u
+                                    : cursor.Count(MaximumEntries, 28u));
         for (TMUnlimiterMotion::Key &key : motion->keys) {
             key.timeMs = cursor.U32();
             key.position = cursor.Real3();
@@ -816,14 +817,17 @@ std::vector<std::uint32_t> ReadIndices(Cursor &cursor) {
 }
 
 // A block as the map's scripts see it.
-TMUnlimiterScriptBlock ScriptBlock(std::uint32_t flags,
-                                   const TMUnlimiterBlockChange &change,
+TMUnlimiterScriptBlock ScriptBlock(const TMUnlimiterBlockChange &change,
                                    std::vector<std::uint32_t> groups) {
+    const auto any = [](const GmVec3 &value) {
+        return value.x != 0.0f || value.y != 0.0f || value.z != 0.0f;
+    };
     TMUnlimiterScriptBlock block;
     block.change = change;
-    block.hasOffset = (flags & 1u) != 0u;
-    block.hasRotation = (flags & 2u) != 0u;
-    block.hasScale = (flags & 4u) != 0u;
+    block.hasOffset = any(change.offset);
+    block.hasRotation = any(change.rotation);
+    block.hasScale = change.HasScale();
+    block.hasOrigin = any(change.origin);
     block.groups = std::move(groups);
     return block;
 }
@@ -861,8 +865,8 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             if (scriptBlocks != nullptr) {
                 std::vector<std::uint32_t> blockGroups;
                 if ((flags & 0x10u) != 0u) blockGroups = ReadIndices(cursor);
-                TMUnlimiterScriptBlock seen = ScriptBlock(
-                        flags, trigger.change, std::move(blockGroups));
+                TMUnlimiterScriptBlock seen =
+                        ScriptBlock(trigger.change, std::move(blockGroups));
                 std::copy(std::begin(trigger.coordinate),
                           std::end(trigger.coordinate), seen.coordinate);
                 seen.direction = trigger.direction;
@@ -898,6 +902,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         if ((flags & 0x20u) != 0u) blockGroups = ReadIndices(cursor);
         change.invisible = (flags & 0x80u) != 0u;
         change.noCollision = (flags & 0x100u) != 0u;
+        const bool dynamic = (flags & 0x40u) != 0u;
         const std::uint32_t spawn = (flags >> 9u) & 3u;
         if (spawn == 1u) {
             change.spawn = ETMUnlimiterSpawn::OwnPoint;
@@ -914,20 +919,22 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         change.noCheckpoint = trigger == 1u;
         if (scriptBlocks != nullptr) {
             TMUnlimiterScriptBlock seen =
-                    ScriptBlock(flags, change, std::move(blockGroups));
+                    ScriptBlock(change, std::move(blockGroups));
             seen.name = block.name;
             seen.collection = block.collection;
             seen.author = block.custom ? block.author : "Nadeo";
             std::copy(std::begin(block.coordinate), std::end(block.coordinate),
                       seen.coordinate);
             seen.direction = block.direction;
-            seen.hasOrigin = (flags & 0x10u) != 0u;
+            seen.dynamic = dynamic;
             seen.spawnMethod = static_cast<std::uint8_t>(spawn);
             seen.triggerMethod = static_cast<std::uint8_t>(trigger);
             seen.respawnMethod = static_cast<std::uint8_t>(respawn);
             seen.placement = static_cast<std::uint32_t>(data.blocks.size());
             scriptBlocks->push_back(std::move(seen));
         }
+        // Only an unscaled block that the map marks as one that changes moves.
+        if (!dynamic || change.HasScale()) change.motion = nullptr;
         data.blocks.push_back(std::move(block));
     }
 }

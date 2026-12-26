@@ -554,6 +554,11 @@ void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
         state.definition == nullptr || state.phase != Phase::Idle) {
         return;
     }
+    // They hold for surfaces that always collide.
+    const RaceClipPlan &clips = state.definition->raceClips;
+    if (clips.scripts != nullptr && clips.scripts->switchesStaticBlocks) {
+        return;
+    }
     try {
         auto transforms =
                 std::make_unique<OptimizedCpuStaticSurfaceTransformCache>();

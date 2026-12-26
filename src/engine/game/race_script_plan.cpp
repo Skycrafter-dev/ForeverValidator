@@ -138,6 +138,11 @@ float LengthOf(const TMUnlimiterMediaClip &clip) {
     return length;
 }
 
+bool Uses(const TMUnlimiterMapScripts &scripts, HostFunction function) {
+    return std::find(scripts.functions.begin(), scripts.functions.end(),
+                     function) != scripts.functions.end();
+}
+
 // Writes the clips. A block gets race memory for what scripts may ask about
 // its picture.
 class ClipWriter {
@@ -146,9 +151,7 @@ public:
                std::uint32_t &words)
         : out_(out), words_(words) {
         const auto uses = [&](HostFunction function) {
-            return std::find(scripts.functions.begin(),
-                             scripts.functions.end(),
-                             function) != scripts.functions.end();
+            return Uses(scripts, function);
         };
         readsTexts_ = uses(HostFunction::ClipBlockTextGetText);
         readsVertices_ =
@@ -269,9 +272,15 @@ void WriteBlock(FactWriter &out, const TMUnlimiterScriptBlock &block,
     mark(block.hasOffset, BlockHasOffset);
     mark(block.hasRotation, BlockHasRotation);
     mark(block.hasScale, BlockHasScale);
-    mark(change.motion != nullptr && !change.motion->keys.empty(), BlockMoves);
+    const bool byScript = change.motion != nullptr && change.motion->byScript;
+    // A block with a scale of its own stays where it is.
+    mark(change.motion != nullptr &&
+                 (block.trigger || (block.dynamic && !change.HasScale())) &&
+                 (byScript || !change.motion->keys.empty()),
+         BlockMoves);
+    mark(block.dynamic && byScript, BlockMovesByScript);
     mark(block.hasOrigin, BlockHasOrigin);
-    mark(change.motion != nullptr, BlockIsDynamic);
+    mark(block.dynamic, BlockIsDynamic);
     mark(change.invisible, BlockIsInvisible);
     mark(change.noCollision, BlockHasNoCollision);
     mark(!block.trigger, BlockHasPicture);
@@ -406,6 +415,7 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     facts.blockCount = static_cast<std::uint32_t>(scripts.blocks.size());
     facts.blocks = out.Reserve(facts.blockCount * block_record::Bytes);
     std::vector<std::uint32_t> blocks;
+    const bool switches = Uses(scripts, HostFunction::BlockStateSetFlags);
     for (std::uint32_t index = 0u; index < facts.blockCount; ++index) {
         const TMUnlimiterScriptBlock &block = scripts.blocks[index];
         const std::uint32_t record =
@@ -419,7 +429,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
             out.Set(record + block_record::Location + word * 4u,
                     Bits(block.location[word]));
         }
-        if (block.change.motion != nullptr) {
+        if (block.dynamic) {
+            plan.switchesStaticBlocks =
+                    plan.switchesStaticBlocks ||
+                    (switches && (block.change.motion == nullptr ||
+                                  block.change.HasScale()));
             out.Set(record + block_record::State,
                     reserveMemory(block_state::Bytes / 4u));
         }

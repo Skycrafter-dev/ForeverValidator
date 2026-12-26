@@ -212,7 +212,7 @@ bool InstallConstructedChallengeZones(
     // none, or that is higher than the pylons the game has models for.
     constexpr u32 HighestPylon = 15u;
     const bool noDefaultPylon =
-            IsTMUnlimiterWorld(challenge.World()) &&
+            challenge.BuiltByTMUnlimiter() &&
             (challenge.TMUnlimiter().noPylons ||
              decorationDefinition->mapSize.y -
                              decorationDefinition->defaultZoneHeight >

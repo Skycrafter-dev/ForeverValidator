@@ -30,6 +30,7 @@ struct TMUnlimiterScriptBlock {
     bool hasRotation = false;
     bool hasScale = false;
     bool hasOrigin = false;
+    bool dynamic = false;  // scripts may change it
     std::uint8_t spawnMethod = 0u;
     std::uint8_t triggerMethod = 0u;
     std::uint8_t respawnMethod = 0u;

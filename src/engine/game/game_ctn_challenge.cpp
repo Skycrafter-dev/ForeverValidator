@@ -248,7 +248,7 @@ void CGameCtnChallenge::CreateMobilForBlock(CGameCtnBlock *block) {
     }
     // TMUnlimiter can leave out the models of the map's default ground; its
     // blocks are there for everything else.
-    if (tmUnlimiter_.emptyTrackBase && IsTMUnlimiterWorld(world_) &&
+    if (tmUnlimiter_.emptyTrackBase && BuiltByTMUnlimiter() &&
         collection != nullptr && decoration != nullptr &&
         collection->DefaultZone() != nullptr &&
         block->BlockInfoRef() ==

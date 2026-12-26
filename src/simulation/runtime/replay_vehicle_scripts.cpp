@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 #include "engine/scene/scene_vehicle_car.h"
 #include "simulation/runtime/replay_vehicle_body.h"
@@ -40,8 +41,9 @@ namespace {
 // What scripts::ScriptHost asks of a race.
 class Race {
 public:
-    Race(ReplayVehicleSimulation &vehicle, ReplayVehicleBody &body)
-        : vehicle_(vehicle), body_(body) {}
+    Race(ReplayVehicleScripts &scripts, ReplayVehicleSimulation &vehicle,
+         ReplayVehicleBody &body)
+        : scripts_(scripts), vehicle_(vehicle), body_(body) {}
 
     scripts::ScriptField Find(scripts::HostObject object,
                               std::uint32_t offset) {
@@ -96,6 +98,7 @@ public:
     std::uint32_t TreeName(bool car, std::uint32_t index) const {
         return vehicle_.ContactTreeLetter(car, index);
     }
+    void ChangeBlock(std::uint32_t record) { scripts_.PlaceBlock(record); }
     bool Respawn() { return vehicle_.RespawnByScript(body_); }
     bool GiveUp() { return false; }
     bool Scale(const scripts::geometry::Vector &) { return false; }
@@ -118,6 +121,7 @@ public:
     }
 
 private:
+    ReplayVehicleScripts &scripts_;
     ReplayVehicleSimulation &vehicle_;
     ReplayVehicleBody &body_;
 };
@@ -128,12 +132,23 @@ ReplayVehicleScripts::ReplayVehicleScripts(const RaceClipPlan &plan,
                                            ReplayVehicleSimulation &vehicle)
     : plan_(plan), vehicle_(vehicle), program_(plan.scripts->image.View()),
       tables_(plan.Tables()), memory_(program_.memoryWords, 0u),
-      stack_(program_.stackWords, 0u) {}
+      stack_(program_.stackWords, 0u) {
+    const std::size_t blocks = plan.scripts->placementOfNumber.size();
+    for (std::size_t number = 0u; number < blocks; ++number) {
+        const std::uint32_t record =
+                plan.scripts->facts.blocks +
+                static_cast<std::uint32_t>(number) *
+                        scripts::block_record::Bytes;
+        if (Word(record + scripts::block_record::State) != 0u) {
+            changeable_.push_back(record);
+        }
+    }
+}
 
 template <class Action>
 void ReplayVehicleScripts::Run(ReplayVehicleBody &body, Action action) {
     if (stopped_) return;
-    Race race(vehicle_, body);
+    Race race(*this, vehicle_, body);
     RaceScripts<Race> run(program_, plan_.scripts->facts,
                           plan_.scripts->groups.data(), tables_,
                           memory_.data(), stack_.data(), race);
@@ -146,6 +161,10 @@ void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body,
                                       std::uint32_t timeMs) {
     respawnCount_ = 0u;
     stopped_ = false;
+    if (blocksChanged_) {
+        std::fill(memory_.begin(), memory_.end(), 0u);
+        PlaceBlocks();
+    }
     Run(body, [&](RaceScripts<Race> &run) { return run.Initialise(timeMs); });
 }
 
@@ -193,13 +212,49 @@ bool ReplayVehicleScripts::Contact(RaceScriptContact &contact,
 
 void ReplayVehicleScripts::Respawn(ReplayVehicleBody &body) {
     ++respawnCount_;
-    Race race(vehicle_, body);
+    Race race(*this, vehicle_, body);
     RaceScripts<Race>(program_, plan_.scripts->facts,
                       plan_.scripts->groups.data(), tables_, memory_.data(),
                       stack_.data(), race)
             .Respawned();
     *const_cast<std::uint32_t *>(Host(scripts::host_memory::TuningChanged)) =
             0u;
+}
+
+std::uint32_t ReplayVehicleScripts::Word(std::uint32_t address) const {
+    return address < scripts::ConstantBase
+            ? memory_[(address - scripts::MemoryBase) / 4u]
+            : program_.constants[(address - scripts::ConstantBase) / 4u];
+}
+
+void ReplayVehicleScripts::PlaceBlock(std::uint32_t record) {
+    const std::uint32_t number = Word(record + scripts::block_record::Number);
+    const std::uint32_t state = Word(record + scripts::block_record::State);
+    const std::uint32_t changed = Word(state);
+    blocksChanged_ = blocksChanged_ || changed != 0u;
+    std::optional<GmIso4> location;
+    if ((changed & scripts::block_state::MovedBit) != 0u) {
+        float values[12];
+        for (std::uint32_t index = 0u; index < 12u; ++index) {
+            const std::uint32_t word =
+                    Word(state + scripts::block_state::Location + index * 4u);
+            std::memcpy(&values[index], &word, sizeof(word));
+        }
+        location = GmIso4{{{values[0], values[1], values[2]},
+                           {values[3], values[4], values[5]},
+                           {values[6], values[7], values[8]}},
+                          {values[9], values[10], values[11]}};
+    }
+    const bool collides =
+            ((Word(record + scripts::block_record::Applied) &
+              scripts::BlockHasNoCollision) != 0u) ==
+            ((changed & scripts::block_state::CollisionBit) != 0u);
+    vehicle_.PlaceBlock(number, collides, location ? &*location : nullptr);
+}
+
+void ReplayVehicleScripts::PlaceBlocks() {
+    blocksChanged_ = false;
+    for (const std::uint32_t record : changeable_) PlaceBlock(record);
 }
 
 const std::uint32_t *ReplayVehicleScripts::Host(std::uint32_t offset) const {
@@ -246,4 +301,11 @@ void ReplayVehicleScripts::Restore(const RuntimeClone &clone) {
     std::copy(clone.memory.begin(), clone.memory.end(), memory_.begin());
     respawnCount_ = clone.respawnCount;
     stopped_ = clone.stopped;
+    bool changed = blocksChanged_;
+    for (std::size_t index = 0u; index < changeable_.size() && !changed;
+         ++index) {
+        changed = Word(Word(changeable_[index] +
+                            scripts::block_record::State)) != 0u;
+    }
+    if (changed) PlaceBlocks();
 }

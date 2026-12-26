@@ -74,8 +74,9 @@ struct TMUnlimiterMotion {
     };
     // How the time runs through the keys.
     Wave wave = Wave::Sine;
-    // In the order of their times. Without keys only a script moves the block.
-    std::vector<Key> keys;
+    std::vector<Key> keys;  // in the order of their times
+    // Only a script moves the block, there are no keys.
+    bool byScript = false;
 };
 
 // How a block differs from the one the game would place.
@@ -106,11 +107,13 @@ struct TMUnlimiterBlockChange {
     // Null for a block that stays where it is.
     std::shared_ptr<const TMUnlimiterMotion> motion;
 
+    bool HasScale() const {
+        return scale.x != 1.0f || scale.y != 1.0f || scale.z != 1.0f;
+    }
     bool Any() const {
         return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
                rotation.x != 0.0f || rotation.y != 0.0f ||
-               rotation.z != 0.0f || scale.x != 1.0f || scale.y != 1.0f ||
-               scale.z != 1.0f || inverted || classicTerrain ||
+               rotation.z != 0.0f || HasScale() || inverted || classicTerrain ||
                vanillaTerrain || classicMode ||
                spawn != ETMUnlimiterSpawn::Game ||
                respawn != ETMUnlimiterRespawn::Game || noTrigger ||

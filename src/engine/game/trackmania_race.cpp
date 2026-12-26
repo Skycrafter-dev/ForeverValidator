@@ -300,6 +300,12 @@ const ReplayStaticCorpus *CTrackManiaRace::FindBody(
     return checkpointCourse != nullptr ? checkpointCourse->Find(body) : nullptr;
 }
 
+ReplayStaticCorpus *CTrackManiaRace::BodyOfBlock(u32 blockInstance) {
+    return checkpointCourse != nullptr
+            ? checkpointCourse->MainBody(blockInstance)
+            : nullptr;
+}
+
 void CTrackManiaRace::PassBlock(CGameCtnBlock &block) {
     InternalPrepareEvent(&player);
     switch (block.BlockInfoRef()->RaceRole()) {

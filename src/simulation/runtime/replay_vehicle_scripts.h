@@ -58,10 +58,15 @@ public:
     void Capture(RuntimeClone &clone) const;
     void Restore(const RuntimeClone &clone);
 
+    // Makes the block of this record collide and stand as the scripts say.
+    void PlaceBlock(std::uint32_t record);
+
 private:
     template <class Action>
     void Run(ReplayVehicleBody &body, Action action);
     const std::uint32_t *Host(std::uint32_t offset) const;
+    std::uint32_t Word(std::uint32_t address) const;
+    void PlaceBlocks();
 
     const RaceClipPlan &plan_;
     ReplayVehicleSimulation &vehicle_;
@@ -69,9 +74,12 @@ private:
     RaceClipTables tables_;
     std::vector<std::uint32_t> memory_;
     std::vector<std::uint32_t> stack_;
+    std::vector<std::uint32_t> changeable_;  // records of blocks
     std::uint32_t respawnCount_ = 0u;
     bool stopped_ = false;
     bool runs_ = false;
+    // A block may be other than the map has it.
+    bool blocksChanged_ = true;
 
     ReplayVehicleTuningDefinition tuning_{};
     std::vector<std::uint32_t> tuningOf_;  // the setup and what scripts wrote

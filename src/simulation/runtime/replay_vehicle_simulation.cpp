@@ -170,6 +170,20 @@ ReplayVehicleSimulation::PassBlock(std::uint32_t block) {
   return passed_;
 }
 
+void ReplayVehicleSimulation::PlaceBlock(std::uint32_t block, bool collides,
+                                         const GmIso4 *location) {
+  const std::vector<std::uint32_t> &placements =
+      scripts_->Plan().placementOfNumber;
+  if (block >= placements.size() ||
+      placements[block] == TMUnlimiterScriptBlock::NoPlacement) {
+    return;
+  }
+  if (ReplayStaticCorpus *body = race_.BodyOfBlock(placements[block])) {
+    body->SetCollision(collides);
+    body->SetLocation(location);
+  }
+}
+
 // Without a checkpoint the game starts the race again, which ends the try.
 bool ReplayVehicleSimulation::RespawnByScript(ReplayVehicleBody &body) {
   return race_.Progress().checkpointCount != 0u &&

@@ -60,6 +60,14 @@ public:
     // Puts it where it is when the blocks' clock shows this time.
     void MoveTo(u32 clockMs);
 
+    // The body that a script of TMUnlimiter reaches through its block: the
+    // block's own, without its trigger and the parts that hang on it.
+    bool IsMainBody() const;
+    // Lets every surface of the body collide, or none.
+    void SetCollision(bool enabled);
+    // Only of a block whose map lets scripts move it; null puts it back.
+    void SetLocation(const GmIso4 *location);
+
 private:
     ReplayStaticCorpusBody body_;
     std::optional<TMUnlimiterMover> mover_;
@@ -72,6 +80,7 @@ private:
     std::optional<GmIso4> checkpointSpawnIso;
     u32 installationOrder_ = 0u;
     std::optional<u32> blockInstance_;
+    u32 component_ = 0u;
 };
 
 enum class ReplayStaticCorpusModelSelection {
@@ -105,13 +114,17 @@ public:
     ReplayStaticCorpus *CorpusAt(u32 index);
     const ReplayStaticCorpus *CorpusAt(u32 index) const;
     void MoveTo(u32 clockMs);
+    // Null without one. The number is the block's among those of the map.
+    ReplayStaticCorpus *MainBody(u32 blockInstance);
 
 private:
     std::vector<std::unique_ptr<ReplayStaticCorpus>> corpuses;
-    // Those that move.
+    // Filled by the first MainBody().
+    std::unordered_map<u32, ReplayStaticCorpus *> mainBodies_;
     // Filled by the first Find().
     mutable std::unordered_map<const CHmsCorpus *, const ReplayStaticCorpus *>
             byBody_;
+    // Those that move.
     std::vector<ReplayStaticCorpus *> moving_;
 };
 

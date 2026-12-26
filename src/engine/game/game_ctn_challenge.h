@@ -154,6 +154,12 @@ public:
     void SetTMUnlimiter(const TMUnlimiterMapSettings &settings) {
         tmUnlimiter_ = settings;
     }
+    // Version 2.0 of TMUnlimiter builds the blocks as the game does, but follows
+    // the settings of its map all the same.
+    bool BuiltByTMUnlimiter() const {
+        return IsTMUnlimiterWorld(world_) ||
+               tmUnlimiter_.version == ETMUnlimiterVersion::V20;
+    }
     const TMUnlimiterMapSettings &TMUnlimiter() const {
         return tmUnlimiter_;
     }

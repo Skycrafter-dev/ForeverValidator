@@ -76,6 +76,9 @@ public:
 
     // For the map's scripts, while one runs.
     forevervalidator::scripts::ScriptWaypoint PassBlock(std::uint32_t block);
+    // Null for a block that stands where the map has it.
+    void PlaceBlock(std::uint32_t block, bool collides,
+                    const GmIso4 *location);
     // The shape of the contact that a script handles, as text.
     std::uint32_t ContactTreeLetter(bool car, std::uint32_t index) const;
     bool RespawnByScript(ReplayVehicleBody &body);

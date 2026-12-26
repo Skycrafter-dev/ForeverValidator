@@ -80,6 +80,7 @@ enum BlockChanges : std::uint32_t {
     BlockHasPicture = 1u << 8,  // a mobil: trigger boxes have none
     // The map has something to say about it: any of the above, a group.
     BlockHasSettings = 1u << 9,
+    BlockMovesByScript = 1u << 10,
 };
 
 namespace block_state {

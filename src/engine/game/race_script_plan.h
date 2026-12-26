@@ -25,6 +25,8 @@ struct RaceScriptPlan {
     // box.
     std::vector<std::uint32_t> numberOfPlacement;
     std::vector<std::uint32_t> placementOfNumber;
+    // Scripts can take the collision from blocks that stay in place.
+    bool switchesStaticBlocks = false;
 
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };

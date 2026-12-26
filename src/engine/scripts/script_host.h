@@ -51,6 +51,8 @@ enum class ScriptWaypoint : std::uint32_t {
 //       the number of the block in the map's list
 //   std::uint32_t TreeName(bool car, std::uint32_t index)
 //       the shape of the collision, letter by letter, 0 behind the last
+//   void ChangeBlock(std::uint32_t record)
+//       the block_state of the block with this block_record is another one
 //   bool Respawn(), GiveUp()
 //   bool Scale(const geometry::Vector &)
 //   bool SetSpawnRotation(bool respawn, const geometry::Matrix &)
@@ -568,12 +570,8 @@ private:
         case F::BlockStateGetRotation:
             Location(m, object, function == F::BlockStateGetRotation);
             break;
-        case F::BlockStateCanChangeLocation:
-        case F::BlockStateCanChangeFlags:
-            is(function == F::BlockStateCanChangeLocation
-                       ? BlockHasSettings
-                       : BlockIsDynamic);
-            break;
+        case F::BlockStateCanChangeLocation: is(BlockMovesByScript); break;
+        case F::BlockStateCanChangeFlags: is(BlockIsDynamic); break;
         case F::BlockStateSetPosition:
         case F::BlockStateSetRotation:
             Move(m, object, function == F::BlockStateSetRotation);
@@ -582,10 +580,14 @@ private:
             if ((applied & BlockIsDynamic) == 0u) {
                 m.Raise();
             } else {
-                SetFlag(m, state(), block_state::VisibilityBit,
-                        (applied & BlockIsInvisible) != 0u, m.Argument(1u));
-                SetFlag(m, state(), block_state::CollisionBit,
-                        (applied & BlockHasNoCollision) != 0u, m.Argument(2u));
+                static_cast<void>(SetFlag(
+                        m, state(), block_state::VisibilityBit,
+                        (applied & BlockIsInvisible) != 0u, m.Argument(1u)));
+                if (SetFlag(m, state(), block_state::CollisionBit,
+                            (applied & BlockHasNoCollision) != 0u,
+                            m.Argument(2u))) {
+                    race_.ChangeBlock(object);
+                }
             }
             break;
 
@@ -613,15 +615,17 @@ private:
                        : block_record::SpawnRotation;
     }
 
-    // 0: off, 1: on, otherwise as it is.
+    // 0: off, 1: on, otherwise as it is. Whether that changed something.
     template <class Machine>
-    FV_SCRIPT_HD static void SetFlag(Machine &m, std::uint32_t state,
+    FV_SCRIPT_HD static bool SetFlag(Machine &m, std::uint32_t state,
                                      std::uint32_t bit, bool before,
                                      std::uint32_t option) {
-        if (option > 1u) return;
+        if (option > 1u) return false;
         const std::uint32_t word = m.Load(state);
-        m.Store(state, 4u,
-                (option != 0u) != before ? word | bit : word & ~bit);
+        const std::uint32_t changed =
+                (option != 0u) != before ? word | bit : word & ~bit;
+        m.Store(state, 4u, changed);
+        return changed != word;
     }
 
     template <class Machine>
@@ -654,10 +658,10 @@ private:
     }
 
     template <class Machine>
-    FV_SCRIPT_HD static void Move(Machine &m, std::uint32_t block,
-                                  bool rotation) {
+    FV_SCRIPT_HD void Move(Machine &m, std::uint32_t block, bool rotation) {
         const std::uint32_t state = m.Load(block + block_record::State);
-        if (state == 0u) {
+        if ((m.Load(block + block_record::Applied) & BlockMovesByScript) ==
+            0u) {
             m.Raise();
             return;
         }
@@ -668,6 +672,7 @@ private:
         }
         if (!rotation) {
             StoreVector(m, to + 36u, LoadVector(m, m.Argument(1u)));
+            race_.ChangeBlock(block);
             return;
         }
         const geometry::Matrix turn =
@@ -675,6 +680,7 @@ private:
         for (std::uint32_t index = 0u; index < 9u; ++index) {
             m.StoreReal(to + index * 4u, turn.m[index]);
         }
+        race_.ChangeBlock(block);
     }
 
     // ---- The map ----------------------------------------------------------
