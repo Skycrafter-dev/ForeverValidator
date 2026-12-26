@@ -72,6 +72,9 @@ struct PhysicsSandboxOptions {
     // Each tick's state lists the car's pose at the tick's contact checks
     // (PhysicsSandboxStateView::contactChecks; CPU backends).
     bool recordContactChecks = false;
+    // The world to build the map as. Unset takes the one that reproduces the
+    // replay's recording, and the game's for a map without one.
+    std::optional<MapWorld> mapWorld;
 };
 
 enum class PhysicsSandboxInputAction : std::uint8_t {
@@ -355,6 +358,8 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t requiredLaps = 1u;
     // A stunts race's time limit; 0 in the other modes.
     std::uint32_t stuntsTimeLimitMs = 0u;
+    // The world the map is built as, on every backend.
+    MapWorld mapWorld = MapWorld::Game;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

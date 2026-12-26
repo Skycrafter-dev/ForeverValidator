@@ -365,12 +365,19 @@ void ApplyFieldUnitRemoval(
                            static_cast<int32_t>(block->BaseCoord().z),
                            block});
     }
+    std::vector<TopMarker> placedAtBottom;
     for (const auto &unit : fieldUnits.Units()) {
         const u32 ordinal = unit.placementId.Ordinal();
         if (!unit.IsPlacedMobil() || ordinal >= authored.size()) {
             continue;
         }
         CGameCtnBlock *remover = authored[ordinal];
+        if (unit.position.y == 0 && remover != nullptr) {
+            placedAtBottom.push_back({unit.position.x,
+                                      unit.position.y,
+                                      unit.position.z,
+                                      remover});
+        }
         // A later landscape writes every field unit below its top to
         // Underground and writes only its top to Ground.
         const auto terrainState = std::find_if(
@@ -386,10 +393,20 @@ void ApplyFieldUnitRemoval(
             continue;
         }
 
-        // UpdateFieldUnits attaches every landscape block to the y=0 field
-        // unit. GetBlockFromPlayField({x, 0, z}) and AddBlockToRemoveList
-        // therefore keep selecting the last landscape attachment in the
-        // column when stacked ground cells request its removal.
+        // The game removes the block of the column's y=0 field unit: the last
+        // one attached there. Every landscape block is, and so is a placed
+        // block with a unit at y=0, which then goes instead of the landscape.
+        const auto placed = std::find_if(
+                placedAtBottom.rbegin(),
+                placedAtBottom.rend(),
+                [&unit](const TopMarker &bottom) {
+                    return bottom.x == unit.position.x &&
+                           bottom.z == unit.position.z;
+                });
+        if (placed != placedAtBottom.rend()) {
+            challenge.RegisterBlockSuppression(placed->block, remover);
+            continue;
+        }
         const auto occupant = std::find_if(
                 markers.rbegin(),
                 markers.rend(),
@@ -499,6 +516,7 @@ bool BuildReplayChallenge(
 
     auto challenge = std::make_unique<CGameCtnChallenge>();
     challenge->SetMapSize(decorationSize->mapSize);
+    challenge->SetWorld(mapInput.World());
     if (scene.Collection().has_value()) {
         challenge->SetCollectionGrid(
                 scene.Collection()->squareSize,

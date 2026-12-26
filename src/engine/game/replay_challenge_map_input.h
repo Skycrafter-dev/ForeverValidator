@@ -10,7 +10,10 @@
 #include <vector>
 
 #include "engine/game/block_placement_state.h"
+#include "engine/game/map_world.h"
 #include "engine/core/gm_types.h"
+class CGameCtnBlockInfo;
+
 class CGameCtnReplayMapIdentifier {
 public:
     CGameCtnReplayMapIdentifier() = default;
@@ -85,6 +88,14 @@ public:
 
     void Clear();
 
+    // Not part of the map file: the world to build from it.
+    void SetWorld(EMapWorld value);
+    EMapWorld World() const;
+    // Whether the world puts this block on the ground without looking at the
+    // terrain under it.
+    bool AlwaysOnGround(const CGameCtnReplayMapInputBlock &block,
+                        const CGameCtnBlockInfo &blockInfo) const;
+
     const GmNat3 &Size() const;
     u32 BlockCount() const;
     bool Empty() const;
@@ -104,6 +115,7 @@ private:
     CGameCtnReplayMapIdentifier decorationCollection;
     CGameCtnReplayMapIdentifier decorationAuthor;
     std::vector<CGameCtnReplayMapInputBlock> blocks;
+    EMapWorld world = EMapWorld::Game;
 };
 
 bool ReplayMapAuthoredCoordinatesFit(

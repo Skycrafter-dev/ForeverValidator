@@ -434,6 +434,14 @@ enum class VehicleModel : std::uint8_t {
     StadiumCar,
 };
 
+// Which program the world was built as from the map. TMUnlimiter, a mod of the
+// running game, builds another world than the game alone from some maps, and a
+// recording made with it only repeats there.
+enum class MapWorld : std::uint8_t {
+    Game,
+    TMUnlimiter,
+};
+
 enum class PlayMode : std::uint8_t {
     Race,
     Platform,
@@ -496,6 +504,8 @@ struct ValidationReport {
     ValidationMetadata metadata;
     SimulationOutcome simulation;
     InputGhostMatch inputGhostMatch = InputGhostMatch::Unavailable;
+    // The world that reproduces the recording.
+    MapWorld mapWorld = MapWorld::Game;
 };
 
 struct ReplayValidationRequest {

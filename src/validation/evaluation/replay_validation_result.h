@@ -50,6 +50,9 @@ struct ReplayValidationResult {
     std::uint32_t measuredSamples = 0u;
     std::uint32_t expectedSamples = 0u;
     std::uint32_t comparedExactGhostStateCount = 0u;
+    // Ghost samples of the whole recording met exactly, also after the run
+    // has left it.
+    std::uint32_t reproducedSamples = 0u;
     bool wrongSimulation = false;
     std::optional<ReplayValidationDeviation> firstDivergence;
     std::optional<ReplayValidationDeviation> firstExactDeviation;

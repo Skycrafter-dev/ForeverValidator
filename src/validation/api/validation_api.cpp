@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <utility>
@@ -340,6 +341,11 @@ PlayMode ToPublicPlayMode(EChallengePlayMode mode) noexcept {
     case EChallengePlayMode::Stunts: return PlayMode::Stunts;
     }
     return PlayMode::Race;
+}
+
+MapWorld ToPublicMapWorld(EMapWorld world) noexcept {
+    return world == EMapWorld::TMUnlimiter ? MapWorld::TMUnlimiter
+                                           : MapWorld::Game;
 }
 
 ReplayProvenance ToPublicReplayProvenance(
@@ -1141,6 +1147,151 @@ Result<PreparedAssets> PrepareAssets(
     });
 }
 
+ReplayValidationConfiguration ValidationConfiguration(
+        const ValidationOptions &options) {
+    return {options.requestedSamples,
+            options.controlTickMs,
+            options.validationPrestartMs,
+            {},
+            100000u};
+}
+
+// Builds the map and drives the recorded input on it, compared with the ghost.
+Result<ReplayFileValidationResult> ValidateInWorld(
+        const ReplayFile &replayFile,
+        const CGameCtnReplayMapInput &mapInput,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const ReplayIdentity &identity,
+        const ValidationOptions &options,
+        const ReplayValidationConfiguration &configuration,
+        bool *worldsDiffer) {
+    // The twin backend's session runs FV optimized_cpu for loading and the
+    // prestart and hands the timeline to the twin (ExecuteTwinTimeline).
+    ReplaySimulationSession simulationSession(options.backend);
+    if (options.backend == SimulationBackend::Twin) {
+        simulationSession.ConfigureTwinTimeline(
+                options.twin, options.validationPrestartMs);
+    }
+    CGameCtnReplayChallengeMapPreload preload;
+    const ReplayChallengePreloadResult preloadResult = preload.Preload(
+            mapInput,
+            *prepared.mapAssets,
+            *prepared.decorationAssets,
+            simulationSession);
+    if (preloadResult != ReplayChallengePreloadResult::Success) {
+        ValidationError error = PreloadError(preloadResult, identity);
+        if ((options.backend == SimulationBackend::Cuda ||
+             options.backend == SimulationBackend::Hip ||
+             options.backend == SimulationBackend::Vulkan) &&
+            !simulationSession.CudaInitializationDiagnostic().empty()) {
+            error.diagnostic =
+                    simulationSession.CudaInitializationDiagnostic();
+        }
+        return Result<ReplayFileValidationResult>::Failure(
+                std::move(error));
+    }
+
+    if (worldsDiffer != nullptr) {
+        *worldsDiffer = preload.WorldsDiffer();
+    }
+
+    ReplaySimulationDefinitionBuild definition =
+            BuildReplaySimulationDefinition(
+                    *prepared.vehicleSources, preload.WaterDefinition());
+    if (!definition) {
+        return Result<ReplayFileValidationResult>::Failure(
+                DefinitionError(definition.Error(), identity));
+    }
+    definition.Value().optimizedCpuStadiumSpecializationsEnabled =
+            route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
+
+    simulationSession.ActivateStaticScene();
+    ReplayFileValidationBuild validation = ValidateReplayFile(
+            replayFile,
+            route.validationMode,
+            simulationSession,
+            definition.Value(),
+            configuration);
+    if (!validation) {
+        ValidationError error =
+                ExecutionError(validation.Error(), identity,
+                               options.backend);
+        if (options.backend == SimulationBackend::Twin &&
+            !simulationSession.TwinDiagnostic().empty()) {
+            error.diagnostic = simulationSession.TwinDiagnostic();
+        }
+        if ((options.backend == SimulationBackend::Cuda ||
+             options.backend == SimulationBackend::Hip ||
+             options.backend == SimulationBackend::Vulkan) &&
+            !simulationSession.CudaInitializationDiagnostic().empty()) {
+            error.diagnostic =
+                    simulationSession.CudaInitializationDiagnostic();
+        }
+        return Result<ReplayFileValidationResult>::Failure(
+                std::move(error));
+    }
+    return Result<ReplayFileValidationResult>::Success(
+            std::move(validation).Value());
+}
+
+bool ReproducesRecording(const ReplayValidationResult &validation) {
+    return validation.status == ReplayValidationStatus::Valid &&
+           !validation.firstExactDeviation.has_value();
+}
+
+// The file does not say whether TMUnlimiter was running while it was recorded,
+// but the recording shows it: it was driven in the world that reproduces more
+// of it, and in the game's when both do as well.
+Result<ReplayFileValidationResult> ValidateInRecordedWorld(
+        const ReplayFile &replayFile,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const ReplayIdentity &identity,
+        const ValidationOptions &options,
+        const ReplayValidationConfiguration &configuration,
+        EMapWorld *world) {
+    bool differ = false;
+    Result<ReplayFileValidationResult> loaded = ValidateInWorld(
+            replayFile, replayFile.MapInput(), route, prepared, identity,
+            options, configuration, &differ);
+    *world = EMapWorld::Game;
+    if (!loaded || !differ ||
+        ReproducesRecording(loaded.Value().validation)) {
+        return loaded;
+    }
+    CGameCtnReplayMapInput moddedMap = replayFile.MapInput();
+    moddedMap.SetWorld(EMapWorld::TMUnlimiter);
+    if (options.backend == SimulationBackend::Twin) {
+        // The twin only follows a recording approximately: the exact engine
+        // tells the two worlds apart.
+        ValidationOptions exactOptions = options;
+        exactOptions.backend = SimulationBackend::OptimizedCpu;
+        EMapWorld recorded = EMapWorld::Game;
+        if (loaded.Value().validation.status !=
+            ReplayValidationStatus::Valid) {
+            tmnf::simulation::ResetGameRandomSequence();
+            ValidateInRecordedWorld(replayFile, route, prepared, identity,
+                                  exactOptions, configuration, &recorded);
+        }
+        *world = recorded;
+        if (recorded == EMapWorld::Game) return loaded;
+        tmnf::simulation::ResetGameRandomSequence();
+        return ValidateInWorld(replayFile, moddedMap, route, prepared, identity,
+                             options, configuration, nullptr);
+    }
+    tmnf::simulation::ResetGameRandomSequence();
+    Result<ReplayFileValidationResult> modded = ValidateInWorld(
+            replayFile, moddedMap, route, prepared, identity, options,
+            configuration, nullptr);
+    if (!modded || modded.Value().validation.reproducedSamples <=
+                           loaded.Value().validation.reproducedSamples) {
+        return loaded;
+    }
+    *world = EMapWorld::TMUnlimiter;
+    return modded;
+}
+
 Result<ValidationReport> RunReplayValidation(
         ValidationState &context,
         ByteView replayBytes,
@@ -1182,13 +1333,8 @@ Result<ValidationReport> RunReplayValidation(
         }
     }
 
-    const ReplayValidationConfiguration configuration{
-            options.requestedSamples,
-            options.controlTickMs,
-            options.validationPrestartMs,
-            {},
-            100000u,
-    };
+    const ReplayValidationConfiguration configuration =
+            ValidationConfiguration(options);
     std::optional<ReplayFileValidationResult> compatibility =
             ClassifyReplayCompatibility(replayFile, configuration);
     if (compatibility.has_value()) {
@@ -1210,69 +1356,18 @@ Result<ValidationReport> RunReplayValidation(
     }
     const PreparedAssets prepared = preparedResult.Value();
 
-    // The twin backend's session runs FV optimized_cpu for loading and the
-    // prestart and hands the timeline to the twin (ExecuteTwinTimeline).
-    ReplaySimulationSession simulationSession(options.backend);
-    if (options.backend == SimulationBackend::Twin) {
-        simulationSession.ConfigureTwinTimeline(
-                options.twin, options.validationPrestartMs);
-    }
-    CGameCtnReplayChallengeMapPreload preload;
-    const ReplayChallengePreloadResult preloadResult = preload.Preload(
-            replayFile.MapInput(),
-            *prepared.mapAssets,
-            *prepared.decorationAssets,
-            simulationSession);
-    if (preloadResult != ReplayChallengePreloadResult::Success) {
-        ValidationError error = PreloadError(preloadResult, identity);
-        if ((options.backend == SimulationBackend::Cuda ||
-             options.backend == SimulationBackend::Hip ||
-             options.backend == SimulationBackend::Vulkan) &&
-            !simulationSession.CudaInitializationDiagnostic().empty()) {
-            error.diagnostic =
-                    simulationSession.CudaInitializationDiagnostic();
-        }
-        return Result<ValidationReport>::Failure(
-                std::move(error));
-    }
-
-    ReplaySimulationDefinitionBuild definition =
-            BuildReplaySimulationDefinition(
-                    *prepared.vehicleSources, preload.WaterDefinition());
-    if (!definition) {
-        return Result<ValidationReport>::Failure(
-                DefinitionError(definition.Error(), identity));
-    }
-    definition.Value().optimizedCpuStadiumSpecializationsEnabled =
-            route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
-
-    simulationSession.ActivateStaticScene();
-    ReplayFileValidationBuild validation = ValidateReplayFile(
-            replayFile,
-            route.validationMode,
-            simulationSession,
-            definition.Value(),
-            configuration);
+    EMapWorld world = EMapWorld::Game;
+    Result<ReplayFileValidationResult> validation = ValidateInRecordedWorld(
+            replayFile, route, prepared, identity, options, configuration,
+            &world);
     if (!validation) {
-        ValidationError error =
-                ExecutionError(validation.Error(), identity,
-                               options.backend);
-        if (options.backend == SimulationBackend::Twin &&
-            !simulationSession.TwinDiagnostic().empty()) {
-            error.diagnostic = simulationSession.TwinDiagnostic();
-        }
-        if ((options.backend == SimulationBackend::Cuda ||
-             options.backend == SimulationBackend::Hip ||
-             options.backend == SimulationBackend::Vulkan) &&
-            !simulationSession.CudaInitializationDiagnostic().empty()) {
-            error.diagnostic =
-                    simulationSession.CudaInitializationDiagnostic();
-        }
         return Result<ValidationReport>::Failure(
-                std::move(error));
+                std::move(validation).Error());
     }
-    return Result<ValidationReport>::Success(
-            ToPublicReport(identity, validation.Value(), replayFile, route));
+    ValidationReport report =
+            ToPublicReport(identity, validation.Value(), replayFile, route);
+    report.mapWorld = ToPublicMapWorld(world);
+    return Result<ValidationReport>::Success(std::move(report));
 }
 
 }  // namespace
@@ -1471,6 +1566,8 @@ bool SameInputEvent(const PhysicsSandboxInputEvent &left,
            left.value.analog == right.value.analog;
 }
 
+constexpr std::uint64_t TMUnlimiterFingerprint = 0x544d556e6c696d69ull;
+
 std::uint64_t Fingerprint(ByteView bytes) {
     constexpr std::uint64_t Offset = 1469598103934665603ull;
     constexpr std::uint64_t Prime = 1099511628211ull;
@@ -1480,6 +1577,46 @@ std::uint64_t Fingerprint(ByteView bytes) {
         result *= Prime;
     }
     return result;
+}
+
+// The world a replay was recorded in. Every sandbox of a replay asks (the race
+// view, each search thread), so the answer is remembered.
+EMapWorld RecordedWorld(
+        const ReplayFile &replay,
+        std::uint64_t replayFingerprint,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const ReplayIdentity &identity) {
+    static std::mutex mutex;
+    static std::vector<std::pair<std::uint64_t, EMapWorld>> known;
+    constexpr std::size_t KnownLimit = 256u;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (const auto &entry : known) {
+            if (entry.first == replayFingerprint) return entry.second;
+        }
+    }
+    const std::uint32_t randomState =
+            tmnf::simulation::CaptureGameRandomState();
+    EMapWorld world = EMapWorld::Game;
+    bool decided = false;
+    {
+        tmnf::simulation::DeterministicExecutionScope deterministicScope;
+        if (deterministicScope.Established()) {
+            ValidationOptions options;
+            options.backend = SimulationBackend::OptimizedCpu;
+            decided = static_cast<bool>(ValidateInRecordedWorld(
+                    replay, route, prepared, identity, options,
+                    ValidationConfiguration(options), &world));
+        }
+    }
+    tmnf::simulation::RestoreGameRandomState(randomState);
+    if (decided) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (known.size() >= KnownLimit) known.erase(known.begin());
+        known.emplace_back(replayFingerprint, world);
+    }
+    return world;
 }
 
 }  // namespace
@@ -2970,12 +3107,34 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         // gets the same blocks on any thread (race view, search threads) and
         // in any process, whatever was loaded there before.
         tmnf::simulation::ResetGameRandomSequence();
-        CGameCtnReplayChallengeMapPreload preload;
-        const ReplayChallengePreloadResult preloadResult = preload.Preload(
-                replay.MapInput(),
+        CGameCtnReplayMapInput mapInput = replay.MapInput();
+        if (impl_->options.mapWorld == MapWorld::TMUnlimiter) {
+            mapInput.SetWorld(EMapWorld::TMUnlimiter);
+        }
+        auto preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
+        ReplayChallengePreloadResult preloadResult = preload->Preload(
+                mapInput,
                 *prepared.Value().mapAssets,
                 *prepared.Value().decorationAssets,
                 *session);
+        if (!impl_->options.mapWorld.has_value() &&
+            preloadResult == ReplayChallengePreloadResult::Success &&
+            preload->WorldsDiffer() && !standaloneChallenge &&
+            replay.HasValidationInput() &&
+            RecordedWorld(replay, Fingerprint(replayBytes), route,
+                          prepared.Value(), identity) ==
+                    EMapWorld::TMUnlimiter) {
+            mapInput.SetWorld(EMapWorld::TMUnlimiter);
+            session = std::make_unique<ReplaySimulationSession>(
+                    impl_->options.backend);
+            tmnf::simulation::ResetGameRandomSequence();
+            preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
+            preloadResult = preload->Preload(
+                    mapInput,
+                    *prepared.Value().mapAssets,
+                    *prepared.Value().decorationAssets,
+                    *session);
+        }
         if (preloadResult != ReplayChallengePreloadResult::Success) {
             ValidationError error = PreloadError(preloadResult, identity);
             if ((impl_->options.backend == SimulationBackend::Cuda ||
@@ -2994,7 +3153,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         ReplaySimulationDefinitionBuild definition =
                 BuildReplaySimulationDefinition(
                         *prepared.Value().vehicleSources,
-                        preload.WaterDefinition());
+                        preload->WaterDefinition());
         if (!definition) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(
@@ -3055,6 +3214,11 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         ? challenge.stuntsTimeLimitMs.value_or(
                                   DefaultChallengeStuntsTimeLimitMs)
                         : 0u;
+        // A map both build alike is the game's.
+        const MapWorld mapWorld = preload->WorldsDiffer()
+                ? ToPublicMapWorld(mapInput.World())
+                : MapWorld::Game;
+        rules.mapWorld = mapWorld;
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -3097,7 +3261,11 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         impl_->challengeMetadata = replay.ChallengeMetadata();
         impl_->route = route;
         impl_->identity = identity;
-        impl_->scenarioFingerprint = Fingerprint(replayBytes);
+        // A state only fits a sandbox of the same world.
+        impl_->scenarioFingerprint = Fingerprint(replayBytes) ^
+                (mapWorld == MapWorld::TMUnlimiter
+                         ? TMUnlimiterFingerprint
+                         : 0u);
         impl_->scene = std::move(publishedScene);
         impl_->renderScene = std::move(renderScene);
         impl_->inputs = SandboxInputStorage::Full(std::move(inputs));
@@ -3659,7 +3827,8 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.decorationEnvironment == b.decorationEnvironment &&
            a.vehicleModel == b.vehicleModel && a.playMode == b.playMode &&
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
-           a.stuntsTimeLimitMs == b.stuntsTimeLimitMs;
+           a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
+           a.mapWorld == b.mapWorld;
 }
 
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()

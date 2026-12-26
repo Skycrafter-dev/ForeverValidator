@@ -27,6 +27,10 @@ CGameCtnReplayChallengeMapPreload::WaterDefinition(void) const {
     return waterDefinition;
 }
 
+bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
+    return worldsDiffer;
+}
+
 ReplayChallengePreloadResult
 CGameCtnReplayChallengeMapPreload::PreloadSceneDefinition() {
     if (mapAssets == nullptr || decorationAssets == nullptr ||
@@ -60,6 +64,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
     if (challengeBuilt && load.construction.Challenge() != nullptr &&
         simulationSession != nullptr) {
         CGameCtnChallenge *challenge = load.construction.Challenge();
+        worldsDiffer = challenge->WorldsDiffer();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(

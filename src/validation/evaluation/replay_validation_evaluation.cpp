@@ -98,6 +98,12 @@ std::optional<s32> EvaluateTrajectory(
         const ReplayValidationPlan &plan,
         const std::vector<ReplayTrajectoryObservation> &observations,
         ReplayValidationResult &output) {
+    for (const ReplayTrajectoryObservation &observation : observations) {
+        if (observation.comparison.has_value() &&
+            observation.comparison->distance == 0.0f) {
+            ++output.reproducedSamples;
+        }
+    }
     std::optional<s32> simulatedFinishRaceTimeMs;
     for (const ReplayTrajectoryObservation &observation : observations) {
         if (!simulatedFinishRaceTimeMs.has_value() &&

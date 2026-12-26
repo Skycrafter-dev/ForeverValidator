@@ -1364,6 +1364,14 @@ uint32_t CGameCtnChallenge::AdjustRoadJunctionMask(const CGameCtnBlock &block,
 
 
 
+void CGameCtnChallenge::SetWorld(EMapWorld world) {
+    world_ = world;
+}
+
+bool CGameCtnChallenge::WorldsDiffer(void) const {
+    return worldsDiffer_;
+}
+
 int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
     CGameCtnBlock *ctnBlock = block;
     CGameCtnBlockInfo *desc = GetDescFromBlock(ctnBlock);
@@ -1377,6 +1385,16 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
         isGround = IsBlockOnGround(ctnBlock->BlockInfoRef(),
                                    ctnBlock->BaseCoord(),
                                    ctnBlock->Direction());
+        // The game finds a block in the air here that has no units for the
+        // air, and attaches none. TMUnlimiter replaces the test: such a block
+        // is always on the ground.
+        if (isGround == 0 && desc->OnlyStandsOnGround() &&
+            desc->GroundUnitsFit(ctnBlock->BaseCoord(),
+                                 ctnBlock->Direction(),
+                                 MapSize())) {
+            worldsDiffer_ = true;
+            isGround = world_ == EMapWorld::TMUnlimiter ? 1 : 0;
+        }
     }
 
     uint32_t unitCount = desc->GetNbBlockUnitInfos(isGround);

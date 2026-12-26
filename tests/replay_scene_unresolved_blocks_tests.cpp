@@ -30,13 +30,15 @@ public:
 
 class TestCatalogRepository final : public CatalogAssetRepository {
 public:
-    explicit TestCatalogRepository(bool knownStandsOnGround = false)
+    explicit TestCatalogRepository(bool knownStandsOnGround = false,
+                                   bool knownIsTwoDeep = false)
             : base_(MakeMwNod<CGameCtnBlockInfo>()),
               clip_(MakeMwNod<CGameCtnBlockInfoClip>()),
               known_(MakeMwNod<CGameCtnBlockInfo>()),
               foreign_(MakeMwNod<CGameCtnBlockInfo>()) {
         base_->AddBlock({0u, 0u, 0u}, 0, 0u, 1);
         if (knownStandsOnGround) known_->AddBlock({0u, 0u, 0u}, 0, 0u, 1);
+        if (knownIsTwoDeep) known_->AddBlock({0u, 0u, 1u}, 0, 0u, 1);
         clip_->SetSourceAsset(ClipAsset());
         AddEntry("Base", "Test", EBlockType::Flat, BaseAsset());
         AddEntry("Clip",
@@ -299,10 +301,132 @@ bool TestSkippedBlockKeepsGroundRemoval() {
     return okay;
 }
 
+// The placed blocks and ground tiles of a map built as `world`. "Known" only
+// has units for the ground.
+struct BuiltWorld {
+    bool built = false;
+    bool worldsDiffer = false;
+    CGameCtnChallengeConstruction construction;
+
+    const CGameCtnBlock *BlockAt(GmNat3 coordinate, bool ground) const {
+        for (const auto &block : construction.Challenge()->Blocks()) {
+            if (block == nullptr) continue;
+            const GmNat3 &at = block->BaseCoord();
+            if (at.x == coordinate.x && at.y == coordinate.y &&
+                at.z == coordinate.z &&
+                (block->GetType() == EBlockType::Flat) == ground) {
+                return block.get();
+            }
+        }
+        return nullptr;
+    }
+};
+
+void BuildWorld(EMapWorld world,
+                std::vector<CGameCtnReplayMapInputBlock> blocks,
+                bool knownIsTwoDeep,
+                BuiltWorld *out) {
+    CGameCtnReplayMapInput mapInput;
+    if (!CGameCtnReplayMapInput::Create(
+                {3u, 4u, 3u},
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                CGameCtnReplayMapIdentifier("Test"),
+                CGameCtnReplayMapIdentifier(),
+                std::move(blocks),
+                &mapInput)) {
+        return;
+    }
+    mapInput.SetWorld(world);
+    TestCatalogRepository assets(true, knownIsTwoDeep);
+    ReplaySceneDefinition scene;
+    ReplayChallengeBuildReport report;
+    out->built = BuildReplaySceneDefinition(mapInput, assets, scene) &&
+            scene.AppendAutomaticBase(mapInput, assets) &&
+            BuildReplayChallenge(mapInput, scene, out->construction, report) &&
+            out->construction.Challenge() != nullptr;
+    if (out->built) {
+        out->worldsDiffer = out->construction.Challenge()->WorldsDiffer();
+    }
+}
+
+// With TMUnlimiter running, a block that only has units for the ground is on
+// the ground wherever it is placed; the game alone gives it no unit in the air.
+bool TestGroundOnlyBlockInTheAir() {
+    bool okay = true;
+    for (const EMapWorld world : {EMapWorld::Game, EMapWorld::TMUnlimiter}) {
+        const bool modded = world == EMapWorld::TMUnlimiter;
+        BuiltWorld map;
+        BuildWorld(world, {Placement(0u, "Known", "Test", {1u, 2u, 1u})},
+                   false, &map);
+        if (!Check(map.built, "could not build a map with a block in the air")) {
+            return false;
+        }
+        const CGameCtnBlock *block = map.BlockAt({1u, 2u, 1u}, false);
+        okay &= Check(block != nullptr && block->HasBlockUnits() == modded,
+                      modded ? "TMUnlimiter's block in the air has no unit"
+                             : "the game's block in the air has a unit");
+        okay &= Check(map.worldsDiffer, "the worlds were taken for the same");
+
+        BuiltWorld onGround;
+        BuildWorld(world, {Placement(0u, "Known", "Test", {1u, 1u, 1u})},
+                   false, &onGround);
+        const CGameCtnBlock *tile = onGround.built
+                ? onGround.BlockAt({1u, 0u, 1u}, true) : nullptr;
+        okay &= Check(tile != nullptr && tile->IsSuppressed() &&
+                              !onGround.worldsDiffer,
+                      "a block on the ground depends on the world");
+    }
+    return okay;
+}
+
+// When its ground units do not all fit in the map, the block stays without any.
+bool TestGroundOnlyBlockAcrossTheMapEdge() {
+    BuiltWorld map;
+    BuildWorld(EMapWorld::TMUnlimiter,
+               {Placement(0u, "Known", "Test", {1u, 2u, 2u}),
+                Placement(1u, "Known", "Test", {1u, 2u, 0u})},
+               true, &map);
+    if (!Check(map.built, "could not build a map with a block at its edge")) {
+        return false;
+    }
+    const CGameCtnBlock *across = map.BlockAt({1u, 2u, 2u}, false);
+    const CGameCtnBlock *inside = map.BlockAt({1u, 2u, 0u}, false);
+    return Check(across != nullptr && !across->HasBlockUnits(),
+                 "a block across the map's edge was removed or has units") &&
+           Check(inside != nullptr && inside->HasBlockUnits(),
+                 "a block inside the map has no units");
+}
+
+// A block on the ground removes what was attached last at the bottom of its
+// column: a block placed there goes, and the ground stays.
+bool TestGroundRemovalTakesTheBottomBlock() {
+    BuiltWorld map;
+    BuildWorld(EMapWorld::TMUnlimiter,
+               {Placement(0u, "Known", "Test", {1u, 0u, 1u}),
+                Placement(1u, "Known", "Test", {1u, 1u, 1u})},
+               false, &map);
+    if (!Check(map.built, "could not build a map with a block at its bottom")) {
+        return false;
+    }
+    const CGameCtnBlock *bottom = map.BlockAt({1u, 0u, 1u}, false);
+    const CGameCtnBlock *tile = map.BlockAt({1u, 0u, 1u}, true);
+    const CGameCtnBlock *top = map.BlockAt({1u, 1u, 1u}, false);
+    return Check(bottom != nullptr && bottom->IsSuppressed(),
+                 "the block at the column's bottom was kept") &&
+           Check(tile != nullptr && !tile->IsSuppressed(),
+                 "the ground went with a block at the column's bottom") &&
+           Check(top != nullptr && !top->IsSuppressed(),
+                 "the block on the ground was removed");
+}
+
 }  // namespace
 
 int main() {
     const bool skipped = TestUnresolvedAuthoredBlocksAreSkipped();
     const bool ground = TestSkippedBlockKeepsGroundRemoval();
-    return skipped && ground ? 0 : 1;
+    const bool air = TestGroundOnlyBlockInTheAir();
+    const bool edge = TestGroundOnlyBlockAcrossTheMapEdge();
+    const bool bottom = TestGroundRemovalTakesTheBottomBlock();
+    return skipped && ground && air && edge && bottom ? 0 : 1;
 }

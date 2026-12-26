@@ -1,4 +1,5 @@
 #include "engine/game/replay_challenge_map_input.h"
+#include "engine/game/game_ctn_block_info.h"
 #include <limits>
 #include <new>
 
@@ -100,6 +101,24 @@ void CGameCtnReplayMapInput::Clear() {
     decorationCollection = {};
     decorationAuthor = {};
     blocks.clear();
+    world = EMapWorld::Game;
+}
+
+void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {
+    world = value;
+}
+
+EMapWorld CGameCtnReplayMapInput::World() const {
+    return world;
+}
+
+bool CGameCtnReplayMapInput::AlwaysOnGround(
+        const CGameCtnReplayMapInputBlock &block,
+        const CGameCtnBlockInfo &blockInfo) const {
+    return world == EMapWorld::TMUnlimiter &&
+           blockInfo.OnlyStandsOnGround() &&
+           blockInfo.GroundUnitsFit(
+                   block.Coordinate(), block.Direction(), size);
 }
 
 const GmNat3 &CGameCtnReplayMapInput::Size() const {

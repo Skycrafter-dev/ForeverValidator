@@ -249,6 +249,9 @@ void AppendValidationResultJson(
                       report.wrongSimulation ? "true" : "false");
     json.Append(",\"input_ghost_match\":");
     json.AppendJsonString(InputGhostMatchName(report.inputGhostMatch));
+    if (report.mapWorld == MapWorld::TMUnlimiter) {
+        json.Append(",\"map_world\":\"tmunlimiter\"");
+    }
     json.Append(",\"first_divergence\":");
     AppendDeviationJson(json, report.firstDivergence);
     json.Append(",\"first_exact_deviation\":");

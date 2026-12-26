@@ -523,7 +523,8 @@ bool ReplaySceneDefinitionFactory::BuildSpatialSources() {
             !units_.AddBlockUnitSources(*placement,
                                         definition,
                                         definition.BlockInfo(),
-                                        &terrainMarkers_)) {
+                                        &terrainMarkers_,
+                                        mapInput_)) {
             return Fail("spatial-sources", placement);
         }
     }

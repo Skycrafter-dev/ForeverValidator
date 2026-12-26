@@ -39,12 +39,14 @@ bool IsBlockOnGround(
         const CGameCtnBlockInfo &blockInfo,
         const TerrainTopMarkers &terrainMarkers,
         const CGameCtnReplayMapInputBlock &block,
-        EBlockType blockType) {
+        EBlockType blockType,
+        const CGameCtnReplayMapInput &mapInput) {
     const auto &groundUnits = blockInfo.BlockUnitInfos(1);
     if (groundUnits.empty()) {
         return false;
     }
-    if (blockType < EBlockType::Classic) {
+    if (blockType < EBlockType::Classic ||
+        mapInput.AlwaysOnGround(block, blockInfo)) {
         return true;
     }
     bool hasUnderground = false;
@@ -412,7 +414,8 @@ int ReplaySceneUnits::AddBlockUnitSources(
         const CGameCtnReplayMapInputBlock &block,
         const ReplaySceneBlockDefinition &definition,
         const CGameCtnBlockInfo *blockInfo,
-        const TerrainTopMarkers *terrainMarkers) {
+        const TerrainTopMarkers *terrainMarkers,
+        const CGameCtnReplayMapInput &mapInput) {
     if (blockInfo == nullptr || terrainMarkers == nullptr) {
         return 0;
     }
@@ -420,7 +423,8 @@ int ReplaySceneUnits::AddBlockUnitSources(
             IsBlockOnGround(*blockInfo,
                             *terrainMarkers,
                             block,
-                            definition.Type());
+                            definition.Type(),
+                            mapInput);
     const auto &unitInfos = blockInfo->BlockUnitInfos(ground ? 1 : 0);
     for (const auto &unitInfo : unitInfos) {
         const GmInt3 rotated = RotatedOffset(

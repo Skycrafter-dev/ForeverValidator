@@ -125,7 +125,8 @@ public:
             const CGameCtnReplayMapInputBlock &block,
             const ReplaySceneBlockDefinition &definition,
             const CGameCtnBlockInfo *blockInfo,
-            const TerrainTopMarkers *terrainMarkers);
+            const TerrainTopMarkers *terrainMarkers,
+            const CGameCtnReplayMapInput &mapInput);
     int ApplyClipNeighbourSourceSides(
             const CGameCtnReplayMapInput &mapInput,
             const ReplaySceneAssetResolver &assetResolver,
