@@ -219,21 +219,32 @@ EMapWorld CGameCtnReplayMapInput::World() const {
 
 void CGameCtnReplayMapInput::PlaceClassicTerrain(
         const BlockInfoCatalog &catalog) {
+    const std::string own =
+            BuiltByTMUnlimiter() ? DefaultCollectionName() : std::string();
     for (CGameCtnReplayMapInputBlock &block : blocks) {
-        if (!block.Change() || !block.Change()->classicTerrain) continue;
+        TMUnlimiterBlockChange change =
+                block.Change() ? *block.Change() : TMUnlimiterBlockChange{};
+        if (!change.classicTerrain && own.empty()) continue;
         const BlockInfoCatalogEntry *entry =
-                BuiltByTMUnlimiter() ? catalog.FindForBlock(block)
-                                             : nullptr;
-        if (entry == nullptr || entry->blockType > EBlockType::Frontier) {
-            TMUnlimiterBlockChange change = *block.Change();
+                BuiltByTMUnlimiter() ? catalog.FindForBlock(block) : nullptr;
+        const bool terrain =
+                entry != nullptr && entry->blockType <= EBlockType::Frontier;
+        if (change.classicTerrain && !terrain) {
             change.classicTerrain = false;
             block.SetChange(change);
-            continue;
+        } else if (change.classicTerrain) {
+            if (tmunlimiter.terrainStoredInPlace) continue;
+            GmNat3 coordinate = block.Coordinate();
+            coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
+            block.SetCoordinate(coordinate);
+        } else if (terrain && !own.empty() && !change.vanillaTerrain &&
+                   (entry->collection != own ||
+                    block.Identifier().NameEquals("IslandHills"))) {
+            // The terrain of another environment is an ordinary block without
+            // a mark of its own. It stands where the map puts it.
+            change.classicTerrain = true;
+            block.SetChange(change);
         }
-        if (tmunlimiter.terrainStoredInPlace) continue;
-        GmNat3 coordinate = block.Coordinate();
-        coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
-        block.SetCoordinate(coordinate);
     }
 }
 
