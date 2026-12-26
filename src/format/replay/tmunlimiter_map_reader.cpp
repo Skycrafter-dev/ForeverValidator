@@ -560,8 +560,45 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
-TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
-                                           const TMUnlimiterArchive &archive) {
+std::vector<float> Reals(Cursor &cursor) {
+    std::vector<float> values(cursor.Count(MaximumEntries, 4u));
+    for (float &value : values) value = cursor.Real();
+    return values;
+}
+
+// The chunks of the game's curve (CFuncKeysReal), without a node's head.
+ReplayTuningCurveDefinition ReadCurve(Cursor &cursor) {
+    constexpr std::uint32_t Positions = 0x05002001u;
+    constexpr std::uint32_t Name = 0x05002003u;
+    constexpr std::uint32_t Values = 0x0501a001u;
+    constexpr std::uint32_t End = 0xfacade01u;
+    ReplayTuningCurveDefinition curve;
+    std::vector<float> positions;
+    std::vector<float> values;
+    for (std::uint32_t chunk = cursor.U32(); cursor.Good() && chunk != End;
+         chunk = cursor.U32()) {
+        if (chunk == Positions) {
+            positions = Reals(cursor);
+        } else if (chunk == Name) {
+            if (cursor.U32() != 0xffffffffu) cursor.Fail();
+        } else if (chunk == Values) {
+            values = Reals(cursor);
+            curve.interpolation = cursor.U32() == 1u
+                    ? ReplayTuningCurveInterpolation::Constant
+                    : ReplayTuningCurveInterpolation::Linear;
+        } else {
+            cursor.Fail();
+        }
+    }
+    if (positions.empty() || positions.size() != values.size()) cursor.Fail();
+    for (std::size_t index = 0u; index < positions.size() && cursor.Good();
+         ++index) {
+        curve.keys.push_back({positions[index], values[index]});
+    }
+    return curve;
+}
+
+TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor) {
     TMUnlimiterParameterSet set;
     set.name = cursor.Text();
     const std::uint32_t count = cursor.Count(MaximumEntries, 5u);
@@ -590,12 +627,7 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
         } else if (kind == 'l') {
             cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
         } else {
-            std::size_t offset = cursor.Offset();
-            if (!cursor.Good() || !archive.skipNode(&offset)) {
-                cursor.Fail();
-                break;
-            }
-            cursor.SetOffset(offset);
+            change.curve = ReadCurve(cursor);
         }
         set.changes.push_back(std::move(change));
     }
@@ -917,7 +949,7 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
-        data.clips.parameterSets.push_back(ReadParameterSet20(cursor, archive));
+        data.clips.parameterSets.push_back(ReadParameterSet20(cursor));
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
@@ -1239,8 +1271,10 @@ bool CountsForOldIndex(const std::string &name, const std::string &collection,
 
 constexpr std::uint32_t ClipClass = 0x03079000u;
 constexpr std::uint32_t ClipFirstChunk = 0x03079004u;
-constexpr std::uint32_t ClipActionsChunk = 0x3f00300fu;
-constexpr std::uint32_t ClipScriptChunk = 0x3f00400fu;
+// The first 1.3 wrote them without the F at the end.
+constexpr std::uint32_t ClipActionsChunk = 0x3f003000u;
+constexpr std::uint32_t ClipScriptChunk = 0x3f004000u;
+constexpr std::uint32_t ClipChunkEnding = 0xfu;
 constexpr std::uint32_t SkippableChunk = 0x534b4950u;
 
 // Version 1.3 saves the actions of a clip inside the clip, right behind its
@@ -1257,7 +1291,10 @@ bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
             continue;
         }
         cursor.Skip(4u);
-        const std::uint32_t chunk = cursor.U32();
+        std::uint32_t chunk = cursor.U32();
+        if ((chunk & ClipChunkEnding) == ClipChunkEnding) {
+            chunk &= ~ClipChunkEnding;
+        }
         if ((chunk == ClipActionsChunk || chunk == ClipScriptChunk) &&
             cursor.U32() == SkippableChunk) {
             found = true;

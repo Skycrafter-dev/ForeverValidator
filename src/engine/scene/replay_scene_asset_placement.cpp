@@ -240,6 +240,16 @@ bool ReplaySceneBlockPlacement::ContainsMobilGeneration(
             });
 }
 
+void ReplaySceneBlockPlacement::AddMobilsTo(
+        std::unordered_set<const CSceneMobil *> *mobils) const {
+    mobils->insert(mainMobil_.Get());
+    mobils->insert(helperMobil_.Get());
+    mobils->insert(triggerMobil_.Get());
+    for (const CMwNodRef<CSceneMobil> &mobil : subMobils_) {
+        mobils->insert(mobil.Get());
+    }
+}
+
 bool ReplaySceneBlockPlacement::RemoveMobilFromGeneration(
         const CSceneMobil *mobil) {
     if (mobil == nullptr) {

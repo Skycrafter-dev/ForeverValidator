@@ -243,6 +243,10 @@ bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
   if (update.body) {
     UpdateBody();
   }
+  if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
+    vehicle_->car.VehicleFreeWheelingSet(
+        update.freeWheeling == ERaceCarFreeWheeling::Starts ? 1 : 0);
+  }
   return update.carChangeCount != 0u;
 }
 

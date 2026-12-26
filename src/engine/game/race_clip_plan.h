@@ -32,9 +32,9 @@ struct RaceClipPlan {
     std::vector<RaceCarSideEffects> sideEffects;
     // Setup after an action: nextSetup[setup * sideEffects.size() + action].
     std::vector<std::uint32_t> nextSetup;
-    // The cars that action puts in place of each other on the way there: a
-    // range of `carChanges` for each entry of nextSetup. Empty when the race
-    // keeps its car.
+    // What that action does to the car on the way there, for each entry of
+    // nextSetup: other cars (a range of `carChanges`), free wheeling. Empty
+    // when no action does any of it.
     std::vector<RaceCarChanges> carChangesOfAction;
     std::vector<std::uint8_t> carChanges;
     bool changesScale = false;  // whether any setup has another scale than 1
@@ -94,6 +94,9 @@ bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 // Whether they can put another car in place of the race's.
 bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
                         ETMUnlimiterVersion version);
+
+// Whether triggers of these clips ask for other tunings of a car.
+bool RaceClipsChangeTuning(const TMUnlimiterClips &clips);
 
 // The names of the cars that triggers of these clips ask for and may have.
 std::vector<std::string> CarsOfRaceClips(const TMUnlimiterClips &clips);

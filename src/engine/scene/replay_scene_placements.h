@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/core/engine_types.h"
@@ -49,6 +50,7 @@ public:
     ReplaySceneInstallationOrdinal InstallationOrdinal() const;
     bool ContainsMobilGeneration(const CSceneMobil *mobil) const;
     bool RemoveMobilFromGeneration(const CSceneMobil *mobil);
+    void AddMobilsTo(std::unordered_set<const CSceneMobil *> *mobils) const;
     bool HasSceneProducingMobils() const;
     bool HasPublicSceneRepresentation() const;
     bool HasDedicatedCollisionRepresentation() const;
@@ -199,6 +201,9 @@ private:
     std::vector<ReplaySceneBlockPlacement> dedicatedCollisionPlacements_;
     std::vector<ReplayScenePylonPlacement> pylonPlacements_;
     std::vector<ReplaySceneInstallation> installationStream_;
+    // Every mobil that ever came in. One that never did needs no look through
+    // the stream, which has tens of thousands of entries on a large map.
+    std::unordered_set<const CSceneMobil *> knownMobils_;
     std::vector<ReplaySceneLogicalStartPlacement>
             retainedLogicalStartPlacements_;
     ReplaySceneInstallationOrdinal nextInstallationOrdinal_ = 0u;

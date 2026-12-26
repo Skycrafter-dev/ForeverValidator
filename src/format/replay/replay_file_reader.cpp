@@ -47,7 +47,7 @@ constexpr Nat32 ReplayMaximumBodyChunks = 64u;
 constexpr std::size_t MaximumReplayBodyBytes = 0x08000000u;
 constexpr std::size_t MaximumGhostStateBytes = 0x08000000u;
 constexpr std::size_t MaximumLzoExpansion = 256u;
-constexpr std::size_t MaximumChallengeBodyBytes = 0x01000000u;
+constexpr std::size_t MaximumChallengeBodyBytes = 0x08000000u;
 constexpr std::size_t MaximumMapBlocks = 0x00020000u;
 constexpr std::size_t MaximumChallengeIds = 0x1000u;
 // Identifiers are repeated by reference (each block names its model), so
@@ -821,31 +821,40 @@ CGameCtnReplayMapIdentifier ToMapIdentifier(ArchiveIdentifier identifier) {
 
 constexpr Byte InvertedDirection = 4u;
 
-// TMUnlimiter 0.6 and 0.7 allow blocks above the 256 cells a map file has a byte
-// for. They hide how many times 256 is missing in the block's flags: the file
-// has 1000000008 + 10000 * flags + 100 * height. The game drops this when it
-// saves the map again, as it does for a replay.
-struct HighBlockFlags {
+// TMUnlimiter 0.6 and 0.7 allow blocks beyond the 256 cells a map file has a
+// byte for. They hide how many times 256 is missing in the block's flags: the
+// file has the decimal number 1FFFFFXYZ8, F the flags and X, Y and Z the times.
+// The game drops this when it saves the map again, as it does for a replay.
+struct FarBlockFlags {
     Nat32 flags = 0u;
-    Nat32 heightChunk = 0u;
+    GmNat3 farther{};
 };
 
-std::optional<HighBlockFlags> DecodeHighBlockFlags(Nat32 stored) {
+std::optional<FarBlockFlags> DecodeFarBlockFlags(Nat32 stored) {
+    constexpr Nat32 HighestOrdinaryFlags = 0x3b000000u;
     constexpr Nat32 Mark = 1000000008u;
-    // The game clears the bit of a skin that is not there, whatever the number.
-    for (const Nat32 value : {stored, stored | BlockHasSkin}) {
-        if (value < Mark || (value - Mark) % 100u != 0u) continue;
-        const Nat32 digits = (value - Mark) / 100u;
-        const HighBlockFlags high{digits / 100u, digits % 100u};
-        constexpr Nat32 KnownFlags =
-                BlockUsesSecondarySource | (BlockUsesSecondarySource - 1u);
-        if (high.heightChunk != 0u && (high.flags & ~KnownFlags) == 0u &&
-            (high.flags & BlockHasSkin) == 0u) {
-            return high;
+    if (stored <= HighestOrdinaryFlags) return std::nullopt;
+    // The game sets or clears the bit of a skin, whatever the number.
+    for (const Nat32 value :
+         {stored + BlockHasSkin, stored - BlockHasSkin, stored}) {
+        if (value < Mark || value >= 2u * (Mark - 8u) ||
+            (value - Mark) % 10u != 0u) {
+            continue;
         }
+        const Nat32 digits = (value - Mark) / 10u;
+        return FarBlockFlags{
+            digits / 1000u,
+            {digits / 100u % 10u, digits / 10u % 10u, digits % 10u}};
     }
     return std::nullopt;
 }
+
+bool IsFar(const GmNat3 &coordinate) {
+    return coordinate.x > 255u || coordinate.y > 255u || coordinate.z > 255u;
+}
+
+// TMUnlimiter 0.6 marks a map that shows nothing but the sky with its size.
+constexpr Nat32 SkyOnlyWidth = 0x800u;
 
 BlockPlacementState DecodeBlockPlacement(Nat32 flags) {
     const Nat32 archivedMobilSelection =
@@ -955,6 +964,7 @@ struct ChallengeBlockHeader {
     GmNat3 size{};
     Nat32 blockVersion = 0u;
     Nat32 blockCount = 0u;
+    bool skyOnly = false;
 };
 
 std::optional<ChallengeBlockHeader> ReadChallengeBlockHeader(
@@ -974,6 +984,10 @@ std::optional<ChallengeBlockHeader> ReadChallengeBlockHeader(
         header.blockCount > MaximumMapBlocks) {
         return std::nullopt;
     }
+    if (header.size.x > SkyOnlyWidth) {
+        header.size.x = 2u * header.size.x - 2u * SkyOnlyWidth;
+        header.skyOnly = true;
+    }
     return header;
 }
 
@@ -990,6 +1004,9 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
         return std::nullopt;
     }
 
+    constexpr Nat32 FileCells = 256u;
+    const bool largeMap = header.size.x > FileCells ||
+            header.size.y > FileCells || header.size.z > FileCells;
     for (Nat32 blockIndex = 0u; blockIndex < header.blockCount; ++blockIndex) {
         ArchiveIdentifier blockIdentifier;
         if (!identifiers.Read(&cursor, &blockIdentifier) ||
@@ -1010,12 +1027,16 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
         if (!cursor.Advance(4u) || !cursor.ReadU32(&flags)) {
             return std::nullopt;
         }
-        const std::optional<HighBlockFlags> high = DecodeHighBlockFlags(flags);
-        if (high.has_value()) {
-            flags = high->flags;
-            coordinate.y += 256u * high->heightChunk;
+        const bool hasSkin = (flags & BlockHasSkin) != 0u;
+        const std::optional<FarBlockFlags> far =
+                largeMap ? DecodeFarBlockFlags(flags) : std::nullopt;
+        if (far.has_value()) {
+            flags = far->flags;
+            coordinate.x += 256u * far->farther.x;
+            coordinate.y += 256u * far->farther.y;
+            coordinate.z += 256u * far->farther.z;
         }
-        if ((flags & BlockHasSkin) != 0u) {
+        if (hasSkin) {
             ArchiveIdentifier ignoredSkin;
             if (!identifiers.Read(&cursor, &ignoredSkin) ||
                 !SkipSkinArchiveNode(&cursor, &nodes)) {
@@ -1238,11 +1259,11 @@ ReplayFileReadError ParseChallengeBody(
     }
     const std::string &decorationCollection =
             header->decorationIdentifiers[1].name;
-    ReadTMUnlimiterChunks(
-            challengeBody, cursor.Offset(),
+    const bool stadium =
             (decorationCollection.empty() ? header->mapIdentifiers[1].name
-                                          : decorationCollection) == "Stadium",
-            identifiers, nodes, &tmunlimiter);
+                                          : decorationCollection) == "Stadium";
+    ReadTMUnlimiterChunks(challengeBody, cursor.Offset(), stadium, identifiers,
+                          nodes, &tmunlimiter);
     if (!ApplyTMUnlimiterData(tmunlimiter, header->mapIdentifiers[1].name,
                               *blocks)) {
         return ReplayFileReadError::InvalidMap;
@@ -1272,10 +1293,20 @@ ReplayFileReadError ParseChallengeBody(
         std::any_of(outMap->Blocks().begin(), outMap->Blocks().end(),
                     [](const CGameCtnReplayMapInputBlock &block) {
                         return block.Change().has_value() ||
-                               block.Coordinate().y > 255u;
+                               IsFar(block.Coordinate());
                     })) {
         tmunlimiter.settings.version = ETMUnlimiterVersion::V07;
         tmunlimiter.settings.contents |= TMUnlimiterChangedBlocks;
+    }
+    if (header->skyOnly &&
+        tmunlimiter.settings.version <= ETMUnlimiterVersion::V07) {
+        if (tmunlimiter.settings.version == ETMUnlimiterVersion::None) {
+            tmunlimiter.settings.version = ETMUnlimiterVersion::V06;
+        }
+        if (stadium) {
+            tmunlimiter.settings.decoration = ETMUnlimiterDecoration::SkyOnly;
+            tmunlimiter.settings.contents |= TMUnlimiterChangedDecoration;
+        }
     }
     outMap->SetTMUnlimiter(tmunlimiter.settings);
     outMap->SetEmbeddedBlocks(std::move(tmunlimiter.embeddedBlocks));

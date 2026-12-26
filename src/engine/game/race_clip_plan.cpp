@@ -547,9 +547,11 @@ RaceClipTables RaceClipPlan::Tables() const {
     RaceClipTables tables;
     tables.sideEffects = sideEffects.data();
     tables.nextSetup = nextSetup.data();
-    if (!carChanges.empty()) {
+    if (!carChangesOfAction.empty()) {
         tables.carChangesOfAction = carChangesOfAction.data();
         tables.carChanges = carChanges.data();
+    }
+    if (!carPointHeightOfSetup.empty()) {
         tables.carPointHeightOfSetup = carPointHeightOfSetup.data();
     }
     tables.clips = clips.data();
@@ -648,6 +650,7 @@ bool FollowActions(const std::vector<RaceAction> &actions,
                 plan.carChanges.push_back(static_cast<std::uint8_t>(model));
             }
             changes.count = static_cast<std::uint32_t>(carChanges.size());
+            changes.freeWheeling = effects.freeWheeling;
             plan.carChangesOfAction.push_back(changes);
             const auto known = std::find_if(
                     plan.setups.begin(), plan.setups.end(),
@@ -664,14 +667,24 @@ bool FollowActions(const std::vector<RaceAction> &actions,
             }
         }
     }
-    if (!plan.carChanges.empty()) return true;
-    plan.carChangesOfAction.clear();
-    if (cars.size() == 1u) return true;
-    // Nothing brings the other cars into the race.
-    plan.setups.clear();
-    plan.sideEffects.clear();
-    plan.nextSetup.clear();
-    return FollowActions(actions, {cars.front()}, plan);
+    if (plan.carChanges.empty() && cars.size() != 1u) {
+        // Nothing brings the other cars into the race.
+        plan.setups.clear();
+        plan.sideEffects.clear();
+        plan.nextSetup.clear();
+        plan.carChangesOfAction.clear();
+        return FollowActions(actions, {cars.front()}, plan);
+    }
+    if (std::none_of(plan.carChangesOfAction.begin(),
+                     plan.carChangesOfAction.end(),
+                     [](const RaceCarChanges &changes) {
+                         return changes.count != 0u ||
+                                changes.freeWheeling !=
+                                        ERaceCarFreeWheeling::Stays;
+                     })) {
+        plan.carChangesOfAction.clear();
+    }
+    return true;
 }
 
 RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
@@ -680,6 +693,7 @@ RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
     model.name = name;
     model.original.tuning = vehicle.tuning;
     model.original.linearSpeedCap = vehicle.initialParameters.linearSpeedCap;
+    model.tunings = vehicle.tunings;
     return model;
 }
 
@@ -876,6 +890,18 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
 bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
                         ETMUnlimiterVersion version) {
     return !PlanForAnyCar(clips, version).carChanges.empty();
+}
+
+bool RaceClipsChangeTuning(const TMUnlimiterClips &clips) {
+    return std::any_of(
+            clips.parameterSets.begin(), clips.parameterSets.end(),
+            [](const TMUnlimiterParameterSet &set) {
+                return std::any_of(
+                        set.changes.begin(), set.changes.end(),
+                        [](const TMUnlimiterParameterChange &change) {
+                            return AsksForTuning(change.parameter);
+                        });
+            });
 }
 
 std::vector<std::string> CarsOfRaceClips(const TMUnlimiterClips &clips) {

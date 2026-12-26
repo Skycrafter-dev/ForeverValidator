@@ -6,6 +6,7 @@
 #include "format/archive/tmnf_archive_ids.h"
 enum class VehicleTuningChunkId : uint32_t {
     Root = 0x0a029000u,
+    Name = 0x0a02e000u,
     Next = 0x0a029001u,
     SolidBody = 0x0a029002u,
     LegacyBodyTuningThreeReals = 0x0a029003u,

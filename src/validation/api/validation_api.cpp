@@ -32,6 +32,7 @@
 #include "format/replay/replay_file.h"
 #include "format/static_solid/default_vehicle_solid_archive.h"
 #include "format/static_solid/static_solid_loose_trees.h"
+#include "format/vehicle_tuning/vehicle_tuning_archive.h"
 #include "engine/game/game_random_sequence.h"
 #include "engine/game/tmunlimiter_map_version.h"
 #include "engine/resources/block_info_catalog.h"
@@ -1299,7 +1300,8 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
         cached->vehicleSources = ReplayVehicleSourceBundle{
                 std::move(*solid),
                 std::move(vehicle->tuning),
-                std::move(vehicle->vehicle)};
+                std::move(vehicle->vehicle),
+                std::move(vehicle->tuningFile)};
         if (!cached->vehicleSources.IsComplete()) {
             ValidationError error = MakeError(
                     ValidationErrorCategory::Asset,
@@ -1327,6 +1329,8 @@ std::vector<std::string> UnknownBlocks(
         const BlockInfoCatalog &catalog,
         const CGameCtnReplayMapInput &mapInput) {
     std::vector<std::string> unknown;
+    // The list holds TMUnlimiter's placeholder instead of the blocks.
+    if (mapInput.TMUnlimiter().blocksMissing) return unknown;
     for (const CGameCtnReplayMapInputBlock &block : mapInput.Blocks()) {
         bool ambiguous = false;
         if (block.Identifier().HasName() &&
@@ -1605,6 +1609,17 @@ void SetRecordedDrive(RecordedDrive drive,
     definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
 }
 
+// All tunings of a car, when triggers of the map ask for another one.
+std::shared_ptr<const VehicleTuningSet> TuningsForRace(
+        const CGameCtnReplayMapInput &mapInput,
+        const ReplayVehicleSourceBundle &sources) {
+    if (!RaceClipsChangeTuning(mapInput.Clips())) return nullptr;
+    std::optional<VehicleTuningSet> all =
+            VehicleTuningArchive::DecodeAll(sources.tuningFile);
+    if (!all.has_value()) return nullptr;
+    return std::make_shared<const VehicleTuningSet>(std::move(*all));
+}
+
 // Adds to a definition with the car what the map makes of the race.
 std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
         const CGameCtnReplayMapInput &mapInput,
@@ -1621,14 +1636,19 @@ std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
                                                     std::nullopt);
             if (!car) return car.Error();
             otherCars.push_back({other.name, std::move(car.Value().vehicle)});
+            otherCars.back().vehicle.tunings =
+                    TuningsForRace(mapInput, *other.sources);
         }
     }
+    definition.vehicle.tunings =
+            TuningsForRace(mapInput, *prepared.vehicleSources);
     SetRaceClips(mapInput, cellSize, prepared.vehicleName, std::move(otherCars),
                  definition);
     SetBlockMotion(mapInput, definition);
     definition.optimizedCpuStadiumSpecializationsEnabled =
             route.vehicleModel == ::ReplayVehicleModel::StadiumCar &&
-            definition.otherCars.empty();
+            definition.otherCars.empty() &&
+            definition.vehicle.tunings == nullptr;
     return std::nullopt;
 }
 
