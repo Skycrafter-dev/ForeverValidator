@@ -25,6 +25,7 @@
 //
 // Forces and torques from the car are accumulated in the car frame and
 // rotated to world once (FV rotates every call: [ARITH], board 10 §2.17.1).
+// The levers of those forces are the game's world levers (WorldLever).
 // Velocities stay in the world frame so untouched substeps keep FV's bits.
 #ifndef TW_MODEL_FORCES_H
 #define TW_MODEL_FORCES_H
@@ -125,6 +126,8 @@ template <class F> struct Ctx {
     V3L<F> vl, wl;      // C5 snapshots (car frame)
     V3L<F> Fl;          // S1 force in the car frame ("currentForce")
     V3L<F> Fc, Tc;      // car forces / torques added in C6..C14 (car frame)
+    V3L<F> comW;        // world centre of mass (see WorldLever)
+    V3L<F> Lw;          // suspension levers summed weighted by their force (world frame)
     F delta;            // visual steer yaw (front wheel angle)
     F cosD, sinD;
     I T;
@@ -293,7 +296,9 @@ template <class F, class S> TW_INLINE void FakeContacts(const CarForceConsts &k,
         const F before = len2l(c.vw), after = len2l(v2);
         v2 = Sel3(cmp_lt(before, after) & cmp_lt(F(k.growthLimitSq), after - before), v3l(F(0.0f), F(0.0f), F(0.0f)), v2);
         c.vw = Sel3(m3, v2, c.vw);
-        V3L<F> dww = mull(c.R, v3l<F>(k.bumpW[w]) * jy);
+        // lever x (jy c1) with the game's lever (AddVehicleImpulse: p - centre of mass, world positions, as WorldLever)
+        const V3L<F> lever = p - c.comW;
+        V3L<F> dww = mull(c.R, v3l(F(k.bumpW[0]) * dotl(c.R.c2, lever), F(0.0f), F(k.bumpW[1]) * dotl(c.R.c0, lever)) * jy);
         dww.y = F(k.angularImpulseYScale) * dww.y;
         c.ww = Sel3(m3, ClampAngularL(c.ww + dww, k.maxAngularSpeed), c.ww);
         Arm(c, m3, kArmFakeImpulse);
@@ -632,12 +637,25 @@ template <class F, class S> TW_INLINE void EnterCircularBurnout(const CarForceCo
     StIM<F>(SF(s.brnPhase), m, phase);
 }
 
-// Suspension force (0, Fy, 0) at the force point: torque (lever x f) = (-l.z Fy, 0, l.x Fy).
+// The game's lever of a force on wheel w (world frame, dyna_core.cpp AddForce): the world position of the force
+// point minus the world position of the centre of mass, each rounded at map coordinates (3e-5 m steps at 500 m).
+// That rounding is a torque of the simulated car, so it is part of the behaviour: levers taken from the car's own
+// constants miss it, by about 1e-5 rad/s every tick on the ground.
+template <class F> TW_INLINE V3L<F> WorldLever(const CarForceConsts &k, const Ctx<F> &c, int w) {
+    return (mull(c.R, v3l<F>(k.wheel[w].forcePoint)) + c.pos) - c.comW;
+}
+
+// Suspension force Fy c1 at the force point: the levers are summed weighted by Fy, SuspensionTorque turns the sum
+// into the torque.
 template <class F, class S> TW_INLINE void Suspension(const CarForceConsts &k, const S &s, Ctx<F> &c, int w, LaneM<F> m) {
     const F fy = (F(k.restAbsorb) - Ld<F>(s.absorb[w])) * F(k.springK) - F(k.damperC) * Ld<F>(s.absorbVel[w]);
     c.Fc.y = select(m, c.Fc.y + fy, c.Fc.y);
-    c.Tc.x = select(m, c.Tc.x + F(-k.wheel[w].forceLever[2]) * fy, c.Tc.x);
-    c.Tc.z = select(m, c.Tc.z + F(k.wheel[w].forceLever[0]) * fy, c.Tc.z);
+    c.Lw = Sel3(m, c.Lw + WorldLever(k, c, w) * fy, c.Lw);
+}
+// Sum of lever x (Fy c1) over the wheels, in the car frame: (R^T L) x (0, 1, 0) = (-L.c2, 0, L.c0).
+template <class F> TW_INLINE void SuspensionTorque(Ctx<F> &c, LaneM<F> m) {
+    c.Tc.x = select(m, c.Tc.x - dotl(c.R.c2, c.Lw), c.Tc.x);
+    c.Tc.z = select(m, c.Tc.z + dotl(c.R.c0, c.Lw), c.Tc.z);
 }
 
 // Circular drift substep (handling.cpp:304-460) for the lanes in `dn`;
@@ -693,6 +711,7 @@ TW_INLINE void DonutForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickI
                 Suspension(k, s, c, w, act & NzI<F>(LdI<F>(s.contact[w])));
                 StIM<F>(s.slipping[w], act, I(0));
             }
+            SuspensionTorque(c, act);
             const F latSpeed = EvalCurveL(k.curve[kCurveBurnoutLatSpeed], radius) / F(3.6f);
             c.Fc = Sel3(act, c.Fc + tangent * (F(b.lateralCorrectionScale) * (-SgnL(c.delta) * latSpeed - ut)), c.Fc);
             const F angle = AngleL(v3l(F(0.0f), F(0.0f), F(1.0f)), rdir);
@@ -759,7 +778,7 @@ TW_INLINE void DirtSlideAll(const CarForceConsts &k, const S &s, Ctx<F> &c, cons
         const F mf = tw::math::cvt_f32(mi);
         const V3L<F> f = i <= 1 ? v3l(side, F(0.0f), fz) : v3l(-side, F(0.0f), rz);
         c.Fc = Sel3(on, c.Fc + f * mf, c.Fc);
-        c.Tc = Sel3(on, c.Tc + crossl(v3l<F>(k.wheel[i].forceLever), f) * mf, c.Tc);
+        c.Tc = Sel3(on, c.Tc + crossl(mul_tl(c.R, WorldLever(k, c, i)), f) * mf, c.Tc);
     }
 }
 
@@ -805,6 +824,7 @@ TW_INLINE void ContactWheels(const CarForceConsts &k, S &s, Ctx<F> &c, const Tic
     const F sideFade = SideFadeL<F>(k, s, c.T, phase);
     if (!(k.lateralForceScale >= 0.0f)) {   // ApplyModel6ContactWheel returns at once (LM:889-892); not StadiumCar
         for (int w = 0; w < 4; ++w) Suspension(k, s, c, w, g & NzI<F>(LdI<F>(s.contact[w])));
+        SuspensionTorque(c, g);
         return;
     }
     V3L<F> leverSum = v3l(F(0.0f), F(0.0f), F(0.0f));
@@ -819,6 +839,7 @@ TW_INLINE void ContactWheels(const CarForceConsts &k, S &s, Ctx<F> &c, const Tic
         count = select(cw, count + F(1.0f), count);
         ContactWheel(k, s, c, in, w, slopeA, sideFade, maxSideCurve, cw);
     }
+    SuspensionTorque(c, g);
     const auto dm = g & dirt;
     if (any(dm)) DirtSlideAll(k, s, c, in, oldSlip, dm);
     V3L<F> Fp = Ld3<F>(s.prevForce) * F(-k.forceDivisor);
@@ -1148,7 +1169,8 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
         return;
     }
 
-    c.vl = c.wl = c.Fc = c.Tc = zero;
+    c.vl = c.wl = c.Fc = c.Tc = c.Lw = zero;
+    c.comW = mull(c.R, v3l<F>(k.com)) + c.pos;
     // C2 fake contacts
     FakeContacts(k, s, c);
 
@@ -1428,7 +1450,7 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     const V3L<F> vS1 = c.vw;
     const V3L<F> zero = v3l(F(0.0f), F(0.0f), F(0.0f));
     c.live = active;                         // not frozen (eligible)
-    c.vl = c.wl = c.Fc = c.Tc = zero;
+    c.vl = c.wl = c.Fc = c.Tc = c.Lw = zero;
     // C2: no contact, nothing to do. C3 suspension
     const F invH = F(1.0f) / h;
     for (int w = 0; w < 4; ++w) {

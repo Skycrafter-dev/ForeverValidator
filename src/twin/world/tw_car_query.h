@@ -36,7 +36,9 @@ struct Ref { std::uint32_t instance, modelTri, model, local; };   // modelTri: g
 struct OutFields {                         // RespContact fields of the triangle's contacts
     float peerZ[3];
     std::uint32_t peerId;                  // the trigger id for a trigger triangle, else the actor's peerId
-    std::uint8_t material, trigger, pad[2];
+    std::uint8_t material, trigger;
+    std::uint8_t stat;                     // the actor's kActorCollisionStatic
+    std::uint8_t pad;
 };
 struct InstIso { float iso[12]; };         // an instance's localToWorld (rotation columns, translation)
 

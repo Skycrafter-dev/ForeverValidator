@@ -64,6 +64,10 @@ struct NoContacts : tw::step::CollisionStage {
         out.n = 0;
         out.overflow = false;
     }
+    void DetectRotated(const tw::model::TwinState &s, const tw::model::M3 &, tw::step::CollisionCache *,
+                       tw::step::SubstepContacts &out) const override {
+        Detect(s, out);
+    }
 };
 
 std::uint32_t Bits(float f) {

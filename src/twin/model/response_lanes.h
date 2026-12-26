@@ -95,12 +95,12 @@ TW_INLINE void Transpose16(__m512 *r) {
 
 template <class F> TW_INLINE V3L<F> DiagMulL(const float *d, V3L<F> a) { return {a.x * F(d[0]), a.y * F(d[1]), a.z * F(d[2])}; }
 
-// (e - 1) / K for direction d at lever Lv, K = 1/m + (I^-1 (Lv x d)).(Lv x d)   [ImpulseFactor]
+// response.h ImpulseFactor: (e - 1) / K at the car-frame lever Lv, the angular response at the game's lever Gv
 template <class F>
-TW_INLINE F ImpulseFactorL(const CarForceConsts &k, F e, V3L<F> d, V3L<F> Lv, V3L<F> *aL) {
+TW_INLINE F ImpulseFactorL(const CarForceConsts &k, F e, V3L<F> d, V3L<F> Lv, V3L<F> Gv, V3L<F> *aL) {
     const V3L<F> ld = crossl(Lv, d);
-    *aL = DiagMulL<F>(k.inertiaInvBody, ld);
-    return (e - F(1.0f)) / (F(k.invMass) + dotl(*aL, ld));
+    *aL = DiagMulL<F>(k.inertiaInvBody, crossl(Gv, d));
+    return (e - F(1.0f)) / (F(k.invMass) + dotl(DiagMulL<F>(k.inertiaInvBody, ld), ld));
 }
 
 #if TW_HAVE_AVX512F
@@ -225,7 +225,8 @@ TW_INLINE void RespondLanes(const CarForceConsts &k, TwinLanes<L> &s, const floa
     // ---- 2. lane state ----
     const M3L<F> R = LoadRotRows<F, L>(Rrows);
     const V3L<F> rwc2 = {F::load(Rwrows[6]), F::load(Rwrows[7]), F::load(Rwrows[8])};
-    const V3L<F> x = Ld3<F>(s.pos), com = v3l<F>(k.com);
+    const V3L<F> x = Ld3<F>(s.pos);
+    const V3L<F> com = v3l<F>(k.com), comW = mull(R, com) + x, comG = mul_tl(R, comW - x);   // response.h GameComW
     V3L<F> v = mul_tl(R, Ld3<F>(s.vel)), w = mul_tl(R, Ld3<F>(s.angVel));
     const V3L<F> v0w = Ld3<F>(s.vel), w0w = Ld3<F>(s.angVel), v0 = v, w0 = w;   // RespondOrdered's write-back (response.h)
     F v2 = len2l(v);
@@ -307,7 +308,7 @@ TW_INLINE void RespondLanes(const CarForceConsts &k, TwinLanes<L> &s, const floa
         const M mj = MaskOf<F>(slotBits);
         const V3L<F> nrm = mul_tl(R, N);
         const V3L<F> p = mul_tl(R, P - x);
-        const V3L<F> lp = p - com;
+        const V3L<F> lp = p - comG;
         const V3L<F> lnp = crossl(lp, nrm);
         StIM<F>(SF(s.airRefresh), mj, ione);
         const M isWheel = IGt(wi, I(-1));   // wi >= 0
@@ -361,11 +362,14 @@ TW_INLINE void RespondLanes(const CarForceConsts &k, TwinLanes<L> &s, const floa
             const F eWheel = -select(metal, F(k.wheelImpulseMetal), F(k.wheelImpulseOther));
             const M full = blocked | ~tw::math::cmp_gt(nrm.y, zero);
             const V3L<F> cur = {cx, cy - absorbSel, cz};
-            const V3L<F> side = {lp.x, zero, lp.z};
-            const V3L<F> lever = Sel3(present, Sel3(full, lp, cur - com), side);
+            const V3L<F> side = {p.x, com.y, p.z};
+            const M atPoint = present & full;
+            const V3L<F> at = Sel3(present, Sel3(full, p, cur), side);
+            V3L<F> lever = lp;
+            if (!all(atPoint | ~mWheel)) lever = Sel3(atPoint, lp, mul_tl(R, (mull(R, at) + x) - comW));   // response.h GameLever
             const F e = select(present, eWheel, eBody);
             V3L<F> aW;
-            const F f = ImpulseFactorL<F>(k, e, nrm, lever, &aW);
+            const F f = ImpulseFactorL<F>(k, e, nrm, at - com, lever, &aW);
             const F un = dotl(nrm, v) + dotl(lnp, w);
             const M neg = tw::math::cmp_lt(un, zero);
             const M fullImp = ~present | full;
@@ -407,7 +411,7 @@ TW_INLINE void RespondLanes(const CarForceConsts &k, TwinLanes<L> &s, const floa
                 const M okd = approach & tw::math::cmp_lt(F(kEps), dl);
                 d = d * (one / dl);
                 V3L<F> aB;
-                const F fb = ImpulseFactorL<F>(k, eBody, d, lp, &aB);
+                const F fb = ImpulseFactorL<F>(k, eBody, d, p - com, lp, &aB);
                 const F sB = dotl(u, d) * fb;
                 D = Sel3(mBody, d, D);
                 aL = Sel3(mBody, aB, aL);

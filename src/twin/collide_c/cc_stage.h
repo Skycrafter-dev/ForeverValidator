@@ -70,8 +70,8 @@ struct StageOptions {
     bool simdFrames = true;      // FV frames in SSE lanes
     bool simdNarrow = true;      // unit-space work + FACE payload in SSE lanes
     bool lastCache = true;       // the previous call's answer for the same pose bits
-    // Noise-level narrow phase (lead decision 2026-11-08): FV's decisions on unit-space vertices mapped
-    // straight from world, no FV frames; contacts within float noise of FV's, not its bits.
+    // Noise-level narrow phase (lead decision 2026-11-08): FV's decisions on unit-space vertices, no scalar FV
+    // form and FV's maps back to world only where there is a contact; since noise::WorldPayload FV's bits.
     bool noise = false;
     // Behaviour relaxations for the relaxation menu (architect A; noise path only, not FV's behaviour):
     int mergeMode = 0;           // 0 FV's per-shape merge; 1 no merge (every raw contact); 2 the deepest contact per shape
@@ -124,6 +124,7 @@ public:
     void Detect(const model::TwinState &s, step::SubstepContacts &out) const override;
     std::unique_ptr<step::CollisionCache> NewCache() const override;
     void DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const override;
+    void DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const override;
     void DetectPose(const float pos[3], const float quat[4], const float absorb[4], step::SubstepContacts &out,
                     step::CollisionCache *cache = nullptr) const;
     // Core (also on recorded / dumped shape poses). cache: a CcCache or null (per-thread memo). No last-answer

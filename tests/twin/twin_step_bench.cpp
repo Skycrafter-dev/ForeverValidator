@@ -59,6 +59,11 @@ struct TimedCollision : tw::step::CollisionStage {
     mutable std::FILE *cdump = nullptr;  // ... and its car poses (tw_m3check M3_REFD)
     void Detect(const tw::model::TwinState &s, tw::step::SubstepContacts &out) const override { DetectCached(s, nullptr, out); }
     std::unique_ptr<tw::step::CollisionCache> NewCache() const override { return inner->NewCache(); }
+    void DetectRotated(const tw::model::TwinState &s, const tw::model::M3 &R, tw::step::CollisionCache *cache,
+                       tw::step::SubstepContacts &out) const override {   // the first ticks of a race: counted, not timed
+        inner->DetectRotated(s, R, cache, out);
+        ++calls;
+    }
     bool bare = false;   // TWB_WRAPCHECK runs: only forward (measures this wrapper's own cost)
     void DetectCached(const tw::model::TwinState &s, tw::step::CollisionCache *cache, tw::step::SubstepContacts &out) const override {
         if (bare) { inner->DetectCached(s, cache, out); ++calls; return; }

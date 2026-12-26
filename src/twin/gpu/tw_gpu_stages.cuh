@@ -15,19 +15,22 @@ namespace tw::model {
 struct CarForceConsts;
 struct WaterZone;
 }  // namespace tw::model
+namespace tw::race {
+struct TwRaceMap;
+}
 
 namespace tw::gpu::dev {
 
 struct DevWorld;
 
 // CarForces, then CarIntegrateR with the force stage's pose rotation (TwinStages::Forces + Integrate, fv policy).
-__device__ void ForcesIntegrate(const model::CarForceConsts &k, const model::WaterZone *water, model::TwinState &s, const model::CarTickIn &in,
-                                float h, model::CarForceOut &f);
+__device__ void ForcesIntegrate(const model::CarForceConsts &k, const model::WaterZone *water, const race::TwRaceMap &race, model::TwinState &s,
+                                const model::CarTickIn &in, float h, model::CarForceOut &f);
 // RespondR (TwinStages::Respond).
 __device__ void Respond(const model::CarForceConsts &k, model::TwinState &s, const model::M3 &R, const model::M3 &Rw, const model::RespContact *c,
                         int n, model::RespTick &tick, model::RespOut &out);
-// C's collision at a car pose (tw_gpu_collide.cuh Detect).
-__device__ void DetectAt(const DevWorld &w, const float pos[3], const float quat[4], const float absorb[4], GpuContacts &out);
+// C's collision at a car pose, R the body's rotation matrix (tw_gpu_collide.cuh Detect).
+__device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out);
 
 }  // namespace tw::gpu::dev
 

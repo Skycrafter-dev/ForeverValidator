@@ -75,6 +75,7 @@ struct ShapePose {
 
 // Shape world poses from the car pose (exactly FV's composition).
 void ShapePoses(const CarShapes &car, const float pos[3], const float quat[4], const float absorb[4], ShapePose out[8]);
+void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, const float absorb[4], ShapePose out[8]);
 
 // DetectShapes in steps, for callers that form some steps themselves (the batch lanes stage):
 //   ShapeBoxes -> ExactCollision::UpdateMemo -> ShapeFilters -> ExactCollision::DetectFiltered
@@ -181,6 +182,7 @@ public:
     std::unique_ptr<step::CollisionCache> NewCache() const override;
     // cache: an ExactCache (another kind counts as none), or null: a per-thread memo.
     void DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const override;
+    void DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const override;
     // Same, from the three state fields Detect reads (batch runners: no TwinState needed).
     void DetectPose(const float pos[3], const float quat[4], const float absorb[4], step::SubstepContacts &out,
                     step::CollisionCache *cache = nullptr) const;

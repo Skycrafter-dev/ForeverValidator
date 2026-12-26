@@ -455,7 +455,7 @@ bool BuildHostWorld(const world::WorldPackView &view, const collide::CarShapes &
         const bool trig = ti.trigger != world::kNoTrigger;
         r.peerId = trig ? static_cast<std::uint32_t>(ti.trigger) : a.peerId;
         r.material = static_cast<std::uint8_t>(tr.meta & kMetaMaterialMask);
-        r.flags = static_cast<std::uint8_t>(trig ? unsigned(model::kRespTrigger) : 0u);
+        r.flags = model::RespPeerFlags(trig, (a.flags & world::kActorCollisionStatic) != 0u);
         r.pad[0] = r.pad[1] = 0u;
     }
     return true;

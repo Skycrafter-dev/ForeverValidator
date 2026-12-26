@@ -99,8 +99,7 @@ TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3
     const V3<F> invRadii = {one / rad.x, one / rad.y, one / rad.z};
     const I3<F> ellipsoidToMesh = MultInverse(ell, mesh);
     I3<F> m2u = Inverse(ellipsoidToMesh);
-    // the way back FV's c2w takes (its MultInverse(Diagonal(rad), meshToEllipsoid) factor, uncomposed): the
-    // inverse of the rounded meshToEllipsoid, so a unit-space point returns through the same rounding
+    // for WorldPayload: the inverse of the rounded meshToEllipsoid
     if (backOut) *backOut = Inverse(m2u);
     ScaleRows(m2u, invRadii);
     return m2u;
@@ -178,6 +177,19 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     const F sepS = Select(f, pd - one, along);
     *Sep = Scale(n, sepS);
     *Kn = n;
+}
+
+// The unit-space contact back to world through FV's maps, FV's bits: c2w = D(rad) back mesh, n2w = D(1 / rad) back mesh
+// (exact::MakeFrameFv; back = the inverse of the rounded meshToEllipsoid), P = c2w P, Sep = c2w.r Sep, N = normalize(n2w.r N).
+// Left out: the diagonal factors' zero terms (they add +-0) and n2w's translation (FV does not use it).
+template <class F, class B>
+TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<F> &r, const V3<F> &ir, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
+                                 float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw) {
+    const M3<F> c2w = {{TDir(mesh.r, Scale(back.r.c[0], r.x)), TDir(mesh.r, Scale(back.r.c[1], r.y)), TDir(mesh.r, Scale(back.r.c[2], r.z))}};
+    const M3<F> n2w = {{TDir(mesh.r, Scale(back.r.c[0], ir.x)), TDir(mesh.r, Scale(back.r.c[1], ir.y)), TDir(mesh.r, Scale(back.r.c[2], ir.z))}};
+    *Pw = Add(TDir(c2w, P), TPoint(mesh, back.t));
+    *Nw = NormalizeSel<F, B>(TDir(n2w, N), kDirEpsSq);
+    *Sw = TDir(c2w, Sep);
 }
 
 

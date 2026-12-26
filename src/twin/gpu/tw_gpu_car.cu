@@ -46,13 +46,13 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
 
 namespace {
 
-__global__ void ForcesKernel(const model::CarForceConsts *k, const model::WaterZone *water, const ForcesCase *cases,
-                             ForcesResult *out, std::uint32_t n) {
+__global__ void ForcesKernel(const model::CarForceConsts *k, const model::WaterZone *water, const race::TwRaceMap *race,
+                             const ForcesCase *cases, ForcesResult *out, std::uint32_t n) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     model::TwinState s = cases[i].s;
     model::CarForceOut f;
-    dev::ForcesIntegrate(*k, water, s, cases[i].in, cases[i].h, f);
+    dev::ForcesIntegrate(*k, water, *race, s, cases[i].in, cases[i].h, f);
     out[i].s = s;
     out[i].f = f;
 }
@@ -142,7 +142,7 @@ bool RunForces(const CarPacks &packs, const ForcesCase *cases, std::size_t n, Fo
     DevBuffer in, res;
     if (!in.Put(cases, sizeof(ForcesCase) * n, error) || !res.Alloc(sizeof(ForcesResult) * n, error)) return false;
     const std::uint32_t threads = 128u, blocks = static_cast<std::uint32_t>((n + threads - 1u) / threads);
-    ForcesKernel<<<blocks, threads>>>(packs.dev()->k, packs.dev()->w, static_cast<const ForcesCase *>(in.ptr),
+    ForcesKernel<<<blocks, threads>>>(packs.dev()->k, packs.dev()->w, packs.dev()->r, static_cast<const ForcesCase *>(in.ptr),
                                       static_cast<ForcesResult *>(res.ptr), static_cast<std::uint32_t>(n));
     if (!Check(cudaGetLastError(), "ForcesKernel launch", error) || !Check(cudaDeviceSynchronize(), "ForcesKernel", error))
         return false;

@@ -77,6 +77,8 @@ public:
         (void)cache;
         Detect(s, out);
     }
+    // Detect with the body's rotation matrix R in place of the quaternion's (TwinState::placedRot).
+    virtual void DetectRotated(const model::TwinState &s, const model::M3 &R, CollisionCache *cache, SubstepContacts &out) const = 0;
 };
 
 // Per-tick context the stages share.
