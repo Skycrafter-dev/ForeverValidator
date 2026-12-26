@@ -1921,6 +1921,7 @@ ReplayInputActionKind DecodeInputAction(std::string_view name) {
     if (name == "_FakeIsRaceRunning") return ReplayInputActionKind::RaceRunning;
     if (name == "_FakeFinishLine") return ReplayInputActionKind::FinishLine;
     if (name == "Respawn") return ReplayInputActionKind::Respawn;
+    if (name == "Horn") return ReplayInputActionKind::Horn;
     return ReplayInputActionKind::Unmapped;
 }
 

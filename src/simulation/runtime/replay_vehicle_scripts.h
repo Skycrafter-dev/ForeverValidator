@@ -31,6 +31,9 @@ public:
     void Event(forevervalidator::scripts::ScriptEvent event,
                ReplayVehicleBody &body, const RaceScriptPlayer &player);
 
+    void Input(const RaceScriptInput &input, ReplayVehicleBody &body,
+               const RaceScriptPlayer &player);
+
     // The car gets its own numbers and the race its gravity back.
     void Respawn();
     std::uint32_t RespawnCount() const { return respawnCount_; }

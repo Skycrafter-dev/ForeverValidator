@@ -8,6 +8,7 @@
 #include "engine/scripts/script_facts.h"
 #include "engine/scripts/script_host.h"
 #include "engine/scripts/script_machine.h"
+#include "engine/scripts/script_math.h"
 
 // What a script sees of the player when an event starts.
 struct RaceScriptPlayer {
@@ -17,6 +18,18 @@ struct RaceScriptPlayer {
     std::uint32_t lap = 0u;
     std::uint32_t stuntsScore = 0u;
     float speedKmh = 0.0f;  // forwards
+};
+
+// One of ReplayScriptInputs, as scripts see it.
+struct RaceScriptInput {
+    // VehicleInputEvent::InputType, or one of the two behind them.
+    static constexpr std::uint32_t FirstAnalog = 4u;
+    static constexpr std::uint32_t Horn = 6u;
+    static constexpr std::uint32_t Respawn = 7u;
+
+    std::uint32_t kind = 0u;
+    bool enabled = false;
+    float analog = 0.0f;  // left is above 0, as in the game's own events
 };
 
 // A race's scripts and triggers, the same code for every engine. `Race` is what
@@ -44,7 +57,8 @@ public:
     FV_SCRIPT_HD bool Event(forevervalidator::scripts::ScriptEvent event,
                             const RaceScriptPlayer &player,
                             std::uint32_t second = 0u,
-                            std::uint32_t arguments = 1u) {
+                            std::uint32_t arguments = 1u,
+                            std::uint32_t third = 0u) {
         if (program_.mainModule >= program_.moduleCount) return true;
         const std::uint32_t function =
                 program_.modules[program_.mainModule]
@@ -54,8 +68,30 @@ public:
             return true;
         }
         Show(player);
-        const std::uint32_t words[2] = {facts_.race, second};
+        const std::uint32_t words[3] = {facts_.race, second, third};
         return Good(machine_.Run(function, words, arguments));
+    }
+
+    // What the player did. The recording holds the inputs as a script left
+    // them, so what it changes here has been done already.
+    FV_SCRIPT_HD bool Input(const RaceScriptInput &input,
+                            const RaceScriptPlayer &player) {
+        namespace record = forevervalidator::scripts::input_record;
+        using forevervalidator::scripts::ScriptEvent;
+        constexpr std::uint32_t At =
+                forevervalidator::scripts::host_memory::Input;
+        Host(At + record::Name) =
+                input.kind == RaceScriptInput::Horn ? facts_.hornName
+                                                    : facts_.respawnName;
+        Host(At + record::Type) = input.kind;
+        Host(At + record::Enabled) = input.enabled ? 1u : 0u;
+        Host(At + record::Analog) =
+                forevervalidator::scripts::math::BitsOf(input.analog);
+        return Event(input.kind < RaceScriptInput::Horn
+                             ? ScriptEvent::VehicleInput
+                             : ScriptEvent::BindInput,
+                     player, facts_.hostMemory + At, 3u,
+                     static_cast<std::uint32_t>(player.raceTimeMs));
     }
 
     // A drawn frame: onTick, then the triggers. The mod takes the car's place

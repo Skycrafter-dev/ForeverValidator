@@ -22,6 +22,7 @@ enum class ReplayInputActionKind {
     RaceRunning,
     FinishLine,
     Respawn,
+    Horn,
 };
 
 enum class ReplayInputSwitchState {

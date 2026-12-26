@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -219,6 +220,27 @@ std::uint32_t RecordedCountdownMs(
             configuration.controlTickMs);
     tmnf::simulation::RestoreGameRandomState(randomState);
     return countdownMs;
+}
+
+std::uint32_t RecordedStartLine(const ReplayFile &replayFile,
+                                const ReplaySimulationSession &prepared) {
+    if (replayFile.GhostTrajectory().Empty()) return 0u;
+    const GmVec3 &recorded = replayFile.GhostTrajectory().PositionAt(0u);
+    std::uint32_t nearest = 0u;
+    float nearestSquare = std::numeric_limits<float>::infinity();
+    std::uint32_t number = 0u;
+    for (const GmIso4 &spawn : prepared.StartLineSpawnLocations()) {
+        const float x = spawn.translation.x - recorded.x;
+        const float y = spawn.translation.y - recorded.y;
+        const float z = spawn.translation.z - recorded.z;
+        const float square = x * x + y * y + z * z;
+        if (square < nearestSquare) {
+            nearestSquare = square;
+            nearest = number;
+        }
+        ++number;
+    }
+    return nearest;
 }
 
 bool LeavesRecordingAtStart(const ReplayValidationResult &validation) {

@@ -314,6 +314,20 @@ ReplaySceneBlockPlacements::FirstRetainedLogicalStartLineSpawn() const {
     return retainedLogicalStartPlacements_.front().spawnLocation;
 }
 
+std::vector<GmIso4> ReplaySceneBlockPlacements::StartLineSpawns() const {
+    std::vector<GmIso4> spawns;
+    for (const ReplaySceneBlockPlacement &placement : placements_) {
+        if (placement.IsStartLine()) {
+            spawns.push_back(placement.BlockSpawnIso());
+        }
+    }
+    if (!spawns.empty()) return spawns;
+    for (const auto &placement : retainedLogicalStartPlacements_) {
+        spawns.push_back(placement.spawnLocation);
+    }
+    return spawns;
+}
+
 std::optional<GmIso4> ReplaySceneBlockPlacements::FirstStartLineSpawn()
         const {
     const std::optional<GmIso4> surviving =

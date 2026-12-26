@@ -202,6 +202,8 @@ struct ScriptFacts {
     std::uint32_t challenge = 0u;
     std::uint32_t triggerGroups = 0u;  // named records, one after another
     std::uint32_t blocks = 0u;         // block records, one after another
+    std::uint32_t hornName = 0u;       // texts
+    std::uint32_t respawnName = 0u;
     std::uint32_t blockCount = 0u;
     std::uint32_t triggerGroupCount = 0u;
     // Numbers of the car's tuning that scripts use: their offsets in the

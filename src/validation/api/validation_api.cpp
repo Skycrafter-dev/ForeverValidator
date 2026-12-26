@@ -1562,6 +1562,15 @@ void SetRecordedDrive(RecordedDrive drive,
     definition.ticksWithMoreFrames = std::move(drive.ticksWithMoreFrames);
 }
 
+void SetStartLine(const ReplayFile &replay,
+                  const CGameCtnReplayMapInput &map,
+                  const ReplaySimulationSession &session,
+                  ReplaySimulationDefinition &definition) {
+    if ((map.TMUnlimiter().contents & TMUnlimiterRandomStart) != 0u) {
+        definition.startLine = RecordedStartLine(replay, session);
+    }
+}
+
 // Builds the map and drives the recorded input on it, compared with the ghost.
 Result<ReplayFileValidationResult> ValidateInWorld(
         const ReplayFile &replayFile,
@@ -1614,6 +1623,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
 
     simulationSession.ActivateStaticScene();
+    SetStartLine(replayFile, mapInput, simulationSession, definition.Value());
     ReplayValidationConfiguration configuration = requestedConfiguration;
     const auto recordedCountdownMs = [&] {
         return RecordedCountdownMs(
@@ -2071,6 +2081,7 @@ PhysicsSandboxInputAction ToSandboxAction(ReplayInputActionKind action) {
         return PhysicsSandboxInputAction::FinishLine;
     case ReplayInputActionKind::Respawn:
         return PhysicsSandboxInputAction::Respawn;
+    case ReplayInputActionKind::Horn: return PhysicsSandboxInputAction::Horn;
     case ReplayInputActionKind::Unmapped:
         return PhysicsSandboxInputAction::Unmapped;
     }
@@ -2094,6 +2105,7 @@ ReplayInputActionKind FromSandboxAction(PhysicsSandboxInputAction action) {
         return ReplayInputActionKind::FinishLine;
     case PhysicsSandboxInputAction::Respawn:
         return ReplayInputActionKind::Respawn;
+    case PhysicsSandboxInputAction::Horn: return ReplayInputActionKind::Horn;
     case PhysicsSandboxInputAction::Unmapped:
         return ReplayInputActionKind::Unmapped;
     }
@@ -3903,6 +3915,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         session->SetRecordContactChecks(impl_->options.recordContactChecks);
         std::uint32_t prestartDurationMs = impl_->requestedPrestartDurationMs;
         if (!standaloneChallenge) {
+            SetStartLine(replay, mapInput, *session, definition.Value());
             prestartDurationMs = RecordedCountdownMs(
                     replay, route.validationMode, *session,
                     definition.Value(),
@@ -4033,7 +4046,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     ReplayInputActionKind::SteerLeft,
                     ReplayInputActionKind::SteerRight,
                     ReplayInputActionKind::RaceRunning,
-                    ReplayInputActionKind::Respawn};
+                    ReplayInputActionKind::Respawn,
+                    ReplayInputActionKind::Horn};
             impl_->provenance = ReplayInputProvenance::Scripted;
         } else {
             impl_->simulationHorizonMs = impl_->inputMetadata.durationMs;

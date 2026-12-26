@@ -31,6 +31,8 @@ struct ReplaySimulationDefinition {
     // The game runs a map's scripts and triggers in every frame. After these
     // ticks, in order, it drew more than one: an entry for each further one.
     std::vector<std::uint32_t> ticksWithMoreFrames;
+    // The start line the car starts from: maps can have the game draw one.
+    std::uint32_t startLine = 0u;
     // Blocks move by the time of the race and not by its clock.
     bool blocksMoveFromRaceStart = false;
     // Only Stadium's vehicle and stunt-sensitive kernels are certified exact.

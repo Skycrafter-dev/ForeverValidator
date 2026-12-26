@@ -346,6 +346,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
                 Addresses(facts.triggerGroups, clips.triggerGroups.size(),
                           named_record::Bytes));
 
+    facts.hornName = out.Reserve(8u);
+    out.SetText(facts.hornName, "Horn");
+    facts.respawnName = out.Reserve(8u);
+    out.SetText(facts.respawnName, "Respawn");
+
     facts.race = out.Reserve(race_record::Bytes);
     out.Set(facts.race + race_record::Challenge, challenge);
     out.Set(facts.race + race_record::InGameClipPlayer,

@@ -34,7 +34,7 @@ bool TwinWorldSourceFromSession(const ReplaySimulationSession &session, const Re
     TwinWorldSource s;
     s.models = &session.StaticModels();
     s.definition = &definition;
-    if (!session.StartSpawnLocation(s.startSpawn)) {
+    if (!session.StartSpawnLocation(definition.startLine, s.startSpawn)) {
         if (diag) *diag = "twin world: the map has no start line spawn";
         return false;
     }

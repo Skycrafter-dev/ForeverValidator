@@ -50,6 +50,10 @@ public:
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // Tells the map's scripts what the player did in the tick, before the
+    // frame.
+    void RunScriptInputs(const ReplayControlTick &tick,
+                         ReplayVehicleBody &body);
     // Maps that are followed frame by frame (RaceClipPlan::scripts): the game
     // runs their scripts and triggers once it has given the car the input of
     // the next tick, and has done a respawn, before that tick's physics.

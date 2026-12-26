@@ -152,7 +152,8 @@ public:
     // installed static models and the race start spawn (the first start
     // line's spawn, the location SimulateTimeline starts the runtime at).
     const StaticSceneModelCollection &StaticModels() const noexcept;
-    bool StartSpawnLocation(GmIso4 &location) const;
+    bool StartSpawnLocation(std::uint32_t startLine, GmIso4 &location) const;
+    std::vector<GmIso4> StartLineSpawnLocations() const;
     // The twin search's compiled world for this scene, under the key of what
     // it was compiled from (a search starts a twin session again for every
     // promoted best, on the same scene). Null when another key or none is

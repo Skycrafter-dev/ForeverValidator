@@ -3,6 +3,8 @@
 #include <memory>
 #include <vector>
 
+#include <forevervalidator/input_state.h>
+
 #include "engine/physics/geometry/plug_surface_material_library.h"
 #include "simulation/runtime/replay_vehicle_assembly.h"
 #include "simulation/runtime/replay_validation_spawn.h"
@@ -193,6 +195,28 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
   }
   if (update.body != RaceCarUpdate::NoBody) {
     UpdateBody(update.body);
+  }
+}
+
+void ReplayVehicleSimulation::RunScriptInputs(
+    const ReplayControlTick &tick, ReplayVehicleBody &body) {
+  if (scripts_ == nullptr || race_.Progress().raceCompleted ||
+      !raceStartTimeMs_.has_value()) {
+    return;
+  }
+  for (std::uint32_t index = 0u; index < tick.scriptInputs.count; ++index) {
+    const ReplayScriptInput &input = tick.scriptInputs.inputs[index];
+    RaceScriptInput seen;
+    seen.kind = static_cast<std::uint32_t>(input.kind);
+    if (input.kind == ReplayScriptInputKind::Steer ||
+        input.kind == ReplayScriptInputKind::Gas) {
+      seen.analog = -static_cast<float>(input.value) /
+                    static_cast<float>(forevervalidator::kAnalogInputScale);
+    } else {
+      seen.enabled = input.value != 0;
+    }
+    scripts_->Input(seen, body, ScriptPlayer(tick.timeMs, body));
+    InstallScriptTuning(raceClipProgress_.setup);
   }
 }
 

@@ -200,3 +200,16 @@ bool ReplayMapScene::FirstStartLineSpawnLocation(GmIso4 &location) const {
     location = *spawn;
     return true;
 }
+
+std::vector<GmIso4> ReplayMapScene::StartLineSpawnLocations() const {
+    return blockPlacements_.StartLineSpawns();
+}
+
+bool ReplayMapScene::StartLineSpawnLocation(std::uint32_t number,
+                                            GmIso4 &location) const {
+    if (number == 0u) return FirstStartLineSpawnLocation(location);
+    const std::vector<GmIso4> spawns = StartLineSpawnLocations();
+    if (number >= spawns.size()) return false;
+    location = spawns[number];
+    return true;
+}

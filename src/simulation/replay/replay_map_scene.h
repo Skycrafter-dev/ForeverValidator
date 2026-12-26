@@ -49,6 +49,9 @@ public:
     // time.
     void MoveBlocks(std::uint32_t clockMs);
     bool FirstStartLineSpawnLocation(GmIso4 &location) const;
+    std::vector<GmIso4> StartLineSpawnLocations() const;
+    // Where the car starts at the start line with that number.
+    bool StartLineSpawnLocation(std::uint32_t number, GmIso4 &location) const;
     // The installed static models (twin world compile, docs/twin/m2-world.md).
     const StaticSceneModelCollection &Models() const noexcept { return models_; }
     const CHmsCollisionManagerSZone &PersistentCollisionZoneForTesting(

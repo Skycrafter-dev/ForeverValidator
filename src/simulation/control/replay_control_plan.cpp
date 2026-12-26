@@ -73,6 +73,33 @@ std::optional<std::size_t> StuntInputIndex(
     }
 }
 
+void AddScriptInput(ReplayScriptInputs &inputs,
+                    const ReplayInputEvent &event) {
+    const auto add = [&](ReplayScriptInputKind kind, std::int32_t value) {
+        inputs.Add({kind, value});
+    };
+    const std::int32_t active = event.value.IsActive() ? 1 : 0;
+    switch (event.action) {
+    case ReplayInputActionKind::Accelerate:
+        return add(ReplayScriptInputKind::Accelerate, active);
+    case ReplayInputActionKind::Gas:
+        return add(ReplayScriptInputKind::Gas, event.value.AnalogValue());
+    case ReplayInputActionKind::Brake:
+        return add(ReplayScriptInputKind::Brake, active);
+    case ReplayInputActionKind::Steer:
+        return add(ReplayScriptInputKind::Steer, event.value.AnalogValue());
+    case ReplayInputActionKind::SteerLeft:
+        return add(ReplayScriptInputKind::SteerLeft, active);
+    case ReplayInputActionKind::SteerRight:
+        return add(ReplayScriptInputKind::SteerRight, active);
+    case ReplayInputActionKind::Horn:
+        return add(ReplayScriptInputKind::Horn, active);
+    case ReplayInputActionKind::Respawn:
+        return add(ReplayScriptInputKind::Respawn, active);
+    default: return;
+    }
+}
+
 void ApplyEvent(ReplayControlState &state, const ReplayInputEvent &event) {
     const bool active = event.value.IsActive();
     const s32 time = static_cast<s32>(event.timeMs);
@@ -110,6 +137,7 @@ void ApplyEvent(ReplayControlState &state, const ReplayInputEvent &event) {
         state.raceRunning = active;
         break;
     case ReplayInputActionKind::Respawn:
+    case ReplayInputActionKind::Horn:
         break;
     case ReplayInputActionKind::FinishLine:
     case ReplayInputActionKind::Unmapped:
@@ -250,6 +278,7 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
                         ? &timeline.inputTimeline->Events()
                         : nullptr;
         u32 respawnEventCount = 0u;
+        ReplayScriptInputs scriptInputs;
         bool finishRace = false;
         while (events != nullptr &&
                eventCursor < events->size() &&
@@ -264,6 +293,7 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
                 finishRace = true;
             }
             ApplyEvent(state, event);
+            AddScriptInput(scriptInputs, event);
             ++eventCursor;
         }
 
@@ -306,6 +336,7 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
         tick.observe = endpoint != nullptr || forceObservation;
         tick.actions = actions;
         tick.controls = ControlsFromState(state);
+        tick.scriptInputs = scriptInputs;
         tick.stuntsInput = StuntInputStateFromControlState(state, timeline);
         if (endpoint != nullptr) {
             tick.comparisonTarget = endpoint->comparisonTarget;
@@ -332,6 +363,7 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
         trailing.timeMs += trailing.periodMs;
         trailing.observe = false;
         trailing.comparisonTarget.reset();
+        trailing.scriptInputs = {};
         trailing.actions.establishRaceSpawn = false;
         trailing.actions.resetAtRaceStart = false;
         trailing.actions.finishRace = false;

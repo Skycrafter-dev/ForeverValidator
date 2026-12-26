@@ -90,6 +90,7 @@ enum class PhysicsSandboxInputAction : std::uint8_t {
     RaceRunning,
     FinishLine,
     Respawn,
+    Horn,  // only for the scripts of a TMUnlimiter map
 };
 
 enum class PhysicsSandboxInputValueKind : std::uint8_t {

@@ -621,6 +621,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         }
     }
     if (state.vehicle.HasRaceClips()) {
+        state.vehicle.RunScriptInputs(tick, state.body);
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));
@@ -702,6 +703,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         }
     }
     if (state.vehicle.HasRaceClips()) {
+        state.vehicle.RunScriptInputs(tick, state.body);
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));
@@ -803,6 +805,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         }
     }
     if (state.vehicle.HasRaceClips()) {
+        state.vehicle.RunScriptInputs(tick, state.body);
         state.vehicle.RunScriptFrames(
                 tick.timeMs, state.body,
                 state.FramesAfter(tick.timeMs - tick.periodMs));

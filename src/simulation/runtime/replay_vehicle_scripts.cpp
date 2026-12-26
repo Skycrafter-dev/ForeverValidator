@@ -139,6 +139,13 @@ void ReplayVehicleScripts::Event(scripts::ScriptEvent event,
         [&](RaceScripts<Race> &run) { return run.Event(event, player); });
 }
 
+void ReplayVehicleScripts::Input(const RaceScriptInput &input,
+                                 ReplayVehicleBody &body,
+                                 const RaceScriptPlayer &player) {
+    Run(body,
+        [&](RaceScripts<Race> &run) { return run.Input(input, player); });
+}
+
 void ReplayVehicleScripts::Respawn() {
     ++respawnCount_;
     for (const std::uint32_t offset : {scripts::host_memory::TuningChanged,
