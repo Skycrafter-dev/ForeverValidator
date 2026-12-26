@@ -259,7 +259,58 @@ bool BuildAccelerationRecurse(
     return true;
 }
 
-// The group's fixed corpora whose item is not static (the Stadium's flags).
+// A box around every place a mover carries a surface through. `rest` is the
+// surface's box from where the mover is, so `reach` is how far it gets from
+// the corner of the block that the block turns around.
+GmBoxAligned SweptBounds(const CudaSceneMover &mover,
+                         const std::vector<tmunlimiter_motion::Key> &keys,
+                         const GmBoxAligned &rest) {
+    GmBoxAligned swept;
+    swept.SetMult(rest, mover.blockLocation);
+    const auto component = [](float center, float extent) {
+        return std::fabs(center) + extent;
+    };
+    const float x = component(rest.center.x, rest.halfExtents.x);
+    const float y = component(rest.center.y, rest.halfExtents.y);
+    const float z = component(rest.center.z, rest.halfExtents.z);
+    const float reach = std::sqrt(x * x + y * y + z * z);
+    tmunlimiter_motion::Key previous;
+    for (const tmunlimiter_motion::Key &key : keys) {
+        const bool turns = key.angles.x != previous.angles.x ||
+                key.angles.y != previous.angles.y ||
+                key.angles.z != previous.angles.z;
+        for (const tmunlimiter_motion::Key &end : {previous, key}) {
+            // Where the block is when it stands at this key.
+            const std::vector<tmunlimiter_motion::Key> standing{
+                    {0u, end.position, end.angles},
+                    {1u, end.position, end.angles}};
+            const GmIso4 location = TMUnlimiterMovedLocation(
+                    standing, TMUnlimiterMotion::Wave::SawUp,
+                    mover.blockLocation, 0u);
+            GmBoxAligned bounds;
+            if (turns) {
+                bounds.center = location.translation;
+                bounds.halfExtents = {reach, reach, reach};
+            } else {
+                bounds.SetMult(rest, location);
+            }
+            swept.Union(bounds);
+        }
+        previous = key;
+    }
+    const auto outwards = [](float center, float extent) {
+        return extent + 1.0e-5f * (1.0f + std::fabs(center) + extent);
+    };
+    swept.halfExtents = {
+            outwards(swept.center.x, swept.halfExtents.x),
+            outwards(swept.center.y, swept.halfExtents.y),
+            outwards(swept.center.z, swept.halfExtents.z),
+    };
+    return swept;
+}
+
+// The group's fixed corpora whose item is not static (the Stadium's flags and
+// blocks that move).
 // The CPU keeps them out of the group's static tree and tests them as pairs,
 // before that tree: here each is a branch over its surfaces, in the order
 // they were flattened, ahead of the static root.
@@ -363,6 +414,58 @@ struct Builder {
     const CHmsItem::Properties defaultProperties =
             DefaultStaticProperties();
     std::uint32_t checkpointSlot = 0u;
+    // The model that is being added, when it moves.
+    std::uint32_t mover = CudaSceneSurfaceMotion::Still;
+    std::vector<tmunlimiter_motion::Key> keys;
+    std::vector<GmIso4> links;
+
+    void AddMover(const StaticSceneModel &model) {
+        mover = CudaSceneSurfaceMotion::Still;
+        links.clear();
+        if (!model.Mover().has_value()) {
+            return;
+        }
+        if (output.movers.empty()) {
+            output.surfaceMotions.resize(output.surfaces.size());
+        }
+        const TMUnlimiterMotion &motion = *model.Mover()->motion;
+        keys = TMUnlimiterMotionKeys(motion);
+        mover = static_cast<std::uint32_t>(output.movers.size());
+        CudaSceneMover record;
+        record.blockLocation = model.Mover()->blockLocation;
+        record.forwardLength = model.ForwardLength();
+        record.wave = static_cast<std::uint32_t>(motion.wave);
+        record.firstKey =
+                static_cast<std::uint32_t>(output.motionKeys.size());
+        record.keyCount = static_cast<std::uint32_t>(keys.size());
+        output.movers.push_back(record);
+        output.motionKeys.insert(
+                output.motionKeys.end(), keys.begin(), keys.end());
+    }
+
+    void AddSurfaceMotion(CudaSceneSurface &surface) {
+        if (output.movers.empty()) {
+            return;
+        }
+        CudaSceneSurfaceMotion motion;
+        if (mover != CudaSceneSurfaceMotion::Still) {
+            motion.mover = mover;
+            motion.firstLink =
+                    static_cast<std::uint32_t>(output.motionLinks.size());
+            motion.linkCount = static_cast<std::uint32_t>(links.size());
+            output.motionLinks.insert(
+                    output.motionLinks.end(), links.begin(), links.end());
+            GmIso4 rest = tmunlimiter_motion::Identity();
+            for (const GmIso4 &link : links) {
+                rest.SetMult(link, rest);
+            }
+            GmBoxAligned bounds;
+            bounds.SetMult(surface.localBounds, rest);
+            surface.worldBounds =
+                    SweptBounds(output.movers[mover], keys, bounds);
+        }
+        output.surfaceMotions.push_back(motion);
+    }
 
     CudaSceneBuildResult AddMaterials(
             const CPlugSurface &surface,
@@ -514,6 +617,7 @@ struct Builder {
         } else {
             return CudaSceneBuildResult::UnsupportedGeometry;
         }
+        AddSurfaceMotion(record);
         ClearPadding(record);
         output.surfaces.push_back(record);
         return CudaSceneBuildResult::Success;
@@ -529,6 +633,29 @@ struct Builder {
         const bool collisionPathEnabled =
                 parentCollisionPathEnabled &&
                 tree.HasWorldBox() != 0;
+        const bool linked = mover != CudaSceneSurfaceMotion::Still &&
+                tree.HasLocalTransform() != 0;
+        if (linked) {
+            links.push_back(tree.LocalIso());
+        }
+        const auto addSurface = [&] {
+            const CPlugSurface *surface = tree.Surface();
+            return !tree.AllowsSurfaceCollision() || surface == nullptr ||
+                                   surface->Geometry() == nullptr
+                    ? CudaSceneBuildResult::Success
+                    : AddSurface(actorIndex, tree, pose,
+                                 collisionPathEnabled);
+        };
+        // The zone tests a static body's surfaces from the leaves on, and a
+        // pair of bodies from the root on.
+        const bool leavesFirst =
+                output.actors[actorIndex].itemProperties.collisionStatic;
+        if (!leavesFirst) {
+            const CudaSceneBuildResult result = addSurface();
+            if (result != CudaSceneBuildResult::Success) {
+                return result;
+            }
+        }
         for (std::uint32_t index = 0u;
              index < tree.GetChildCount();
              ++index) {
@@ -543,16 +670,14 @@ struct Builder {
                 return result;
             }
         }
-        if (tree.AllowsSurfaceCollision()) {
-            const CPlugSurface *surface = tree.Surface();
-            if (surface != nullptr && surface->Geometry() != nullptr) {
-                const CudaSceneBuildResult result =
-                        AddSurface(actorIndex, tree, pose,
-                                   collisionPathEnabled);
-                if (result != CudaSceneBuildResult::Success) {
-                    return result;
-                }
+        if (leavesFirst) {
+            const CudaSceneBuildResult result = addSurface();
+            if (result != CudaSceneBuildResult::Success) {
+                return result;
             }
+        }
+        if (linked) {
+            links.pop_back();
         }
         return CudaSceneBuildResult::Success;
     }
@@ -570,6 +695,9 @@ struct Builder {
                 model.ItemProperties().value_or(defaultProperties);
         if (model.Purpose() == StaticScenePurpose::CheckpointTrigger) {
             actor.itemProperties.collisionStatic = true;
+        }
+        if (model.Mover().has_value()) {
+            actor.itemProperties.collisionStatic = false;
         }
         actor.installationOrder = installationOrder;
         actor.purpose = static_cast<std::uint32_t>(model.Purpose());
@@ -611,6 +739,7 @@ struct Builder {
             // of a checkpoint may come with it off.
             tree->SetCollisionEnabled(true);
         }
+        AddMover(model);
         return AddTree(actorIndex, *tree, model.WorldIso(), true);
     }
 };
@@ -626,6 +755,12 @@ std::uint64_t ComputeHash(const CudaHostScene &scene) {
     hash.Add(scene.octreeCells);
     hash.Add(scene.accelerationGroups);
     hash.Add(scene.accelerationCells);
+    if (!scene.movers.empty()) {
+        hash.Add(scene.movers);
+        hash.Add(scene.motionKeys);
+        hash.Add(scene.surfaceMotions);
+        hash.Add(scene.motionLinks);
+    }
     return hash.Value();
 }
 
@@ -642,6 +777,10 @@ void CudaHostScene::Clear() noexcept {
     octreeCells.clear();
     accelerationGroups = {};
     accelerationCells.clear();
+    movers.clear();
+    motionKeys.clear();
+    surfaceMotions.clear();
+    motionLinks.clear();
 }
 
 bool CudaHostScene::Valid(
@@ -687,6 +826,23 @@ bool CudaHostScene::Valid(
             surface.firstOctreeCell > octreeCells.size() ||
             surface.octreeCellCount >
                     octreeCells.size() - surface.firstOctreeCell) {
+            return false;
+        }
+    }
+    if (surfaceMotions.size() != (movers.empty() ? 0u : surfaces.size())) {
+        return false;
+    }
+    for (const CudaSceneMover &mover : movers) {
+        if (mover.firstKey > motionKeys.size() ||
+            mover.keyCount > motionKeys.size() - mover.firstKey) {
+            return false;
+        }
+    }
+    for (const CudaSceneSurfaceMotion &motion : surfaceMotions) {
+        if (motion.mover != CudaSceneSurfaceMotion::Still &&
+            (motion.mover >= movers.size() ||
+             motion.firstLink > motionLinks.size() ||
+             motion.linkCount > motionLinks.size() - motion.firstLink)) {
             return false;
         }
     }

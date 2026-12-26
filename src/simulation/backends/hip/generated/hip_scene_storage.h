@@ -34,6 +34,11 @@ struct HipPackedSceneHeader {
     HipSceneSection octreeCells{};
     HipSceneAccelerationRange accelerationGroups[5]{};
     HipSceneSection accelerationCells{};
+    // The Vulkan programs know the fields up to here.
+    HipSceneSection movers{};
+    HipSceneSection motionKeys{};
+    HipSceneSection surfaceMotions{};
+    HipSceneSection motionLinks{};
 };
 
 struct HipSceneTransferMetrics {

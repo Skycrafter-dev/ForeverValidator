@@ -315,7 +315,7 @@ struct AloneStages {
     }
     TW_INLINE void TickEnd(model::TwinState &s, step::TickContext &t, const step::FinishSubstep &finish) {
         ls.TickEnd(s, t, finish);
-        if (clips != nullptr) model::RunRaceClips(*clips, s, ls.BodyRot(s));
+        if (clips != nullptr) model::EndClipTick(*clips, s, ls.BodyRot(s));
     }
 };
 
@@ -690,6 +690,7 @@ public:
                     if (!InAos(l) && ((tfSync_ >> l) & 1u)) SyncTickOut(l);   // the speculation hooks' writes
                     ToAos(l);
                 }
+                if (ctx_[l].finishedAtStart) ToAos(l);
                 EndTick(l, evaluate, done, ln.track ? &finish_[l] : nullptr);
             }
         }
@@ -919,6 +920,13 @@ private:
     }
     // The end of lane l's tick: TwinStages::TickEnd's clips, without a full AoS copy.
     void StepClips(int l) {
+        RunClips(l);
+        const model::TwinState &s = aos_[l];
+        if (policy_.clips->blocks != nullptr)
+            model::MoveBlocks(*policy_.clips, aos_[l].raceClips, InAos(l) ? s.tickMs : s_.tickMs[0][l],
+                              InAos(l) ? s.trbRouletteOriginMs : s_.trbRouletteOriginMs[0][l]);
+    }
+    void RunClips(int l) {
         if (RaceCompleted(l)) return;
         if (InAos(l)) {
             model::RunRaceClips(*policy_.clips, aos_[l], ls_[l].BodyRot(aos_[l]));

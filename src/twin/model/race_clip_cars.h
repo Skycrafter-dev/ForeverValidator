@@ -10,6 +10,7 @@
 #include "car_force_consts.h"
 #include "engine/game/race_clip_steps.h"
 #include "forces_io.h"
+#include "moving_blocks.h"
 #include "tw_state.h"
 #include "vec3.h"
 
@@ -29,6 +30,7 @@ struct TwinRaceClips {
     const float *scales = nullptr;
     const std::uint32_t *afterRespawn = nullptr;   // the setup that a respawn brings each to; null: always the first
     std::uint32_t waitsForStart = 0u;       // triggers: nothing before the race start, and once right before its first step
+    const MovingBlocks *blocks = nullptr;   // null: none moves
     std::uint32_t carCount = 0u, clipCount = 0u, boxGroupCount = 0u, groupCount = 0u;   // the arrays' sizes, for a copy
 };
 
@@ -73,6 +75,7 @@ TW_HD inline void SetOldFeedback(const TwinRaceClips &clips, const TwinState &s,
 
 // ReplayVehicleSimulation::RunRaceClips for a car whose race is not completed. True: `car` changed (vel, groundedPrev).
 TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state, RaceClipCar &car) {
+    if (clips.clipCount == 0u && clips.groupCount == 0u) return false;   // (a map whose blocks move)
     if (clips.waitsForStart != 0u && state.raceStarted == 0u) return false;
     const std::uint32_t raceTimeMs =
             state.raceStarted != 0u && car.tickMs > car.raceStartMs ? car.tickMs - car.raceStartMs : 0u;
@@ -128,6 +131,18 @@ TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s, const M
     if (!RunRaceClips(clips, s.raceClips, car)) return;
     for (int i = 0; i < 3; ++i) s.vel[i] = car.vel[i];
     s.groundedPrev = static_cast<std::uint8_t>(car.groundedPrev);
+}
+
+// The map's blocks after a tick (after RunRaceClips; of a completed race too).
+TW_HD inline void MoveBlocks(const TwinRaceClips &clips, RaceClipState &state, std::uint32_t tickMs, std::uint32_t raceStartMs) {
+    if (clips.blocks != nullptr)
+        state.blockTicks = BlockTicksOf(*clips.blocks, BlockClockAfterTick(*clips.blocks, BlockClockOf(*clips.blocks, state.blockTicks), tickMs,
+                                                                           state.raceStarted != 0u, raceStartMs));
+}
+// The end of a tick, after everything else that looks at the car.
+TW_HD inline void EndClipTick(const TwinRaceClips &clips, TwinState &s, const M3 &rot) {
+    RunRaceClips(clips, s, rot);
+    MoveBlocks(clips, s.raceClips, s.tickMs, s.trbRouletteOriginMs);
 }
 
 // The race-start reset is done: triggers act right before the first race step.

@@ -2,6 +2,8 @@
 // item is not static (the Stadium's flags) is in it, ahead of its group's static tree as in the CPU's detection, and
 // a shape away from it passes it with one box test.
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -17,7 +19,9 @@
 #include "engine/resources/static_solid_asset.h"
 #include "engine/scene/plug_solid.h"
 #include "engine/scene/static_scene_model.h"
+#include "engine/scene/tmunlimiter_motion.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
+#include "simulation/backends/cuda/cuda_scene_storage.h"
 
 namespace {
 
@@ -107,6 +111,65 @@ CudaHostScene Build(std::initializer_list<std::pair<std::vector<Box>, bool>> cor
     return scene;
 }
 
+// Blocks that move: ahead of the static tree, their links and keys with them,
+// and their boxes around every place they go through.
+void Movers() {
+    auto motion = std::make_shared<TMUnlimiterMotion>();
+    motion->wave = TMUnlimiterMotion::Wave::Sine;
+    motion->keys = {{0u, {}, {}},
+                    {700u, {50.0f, 0.0f, -20.0f}, {0.0f, 170.0f, 0.0f}},
+                    {900u, {50.0f, 30.0f, -20.0f}, {0.0f, 170.0f, 0.0f}},
+                    {2100u, {0.0f, 30.0f, 10.0f}, {40.0f, -90.0f, 200.0f}}};
+    GmIso4 placed;
+    placed.SetIdentity();
+    placed.RotateY(0.7f);
+    placed.translation = {320.0f, 48.0f, 96.0f};
+    const std::vector<Box> still = {{{0.0f, 0.0f, 0.0f}, {16.0f, 4.0f, 16.0f}}};
+    const std::vector<Box> moving = {{{16.0f, 4.0f, 16.0f}, {16.0f, 4.0f, 16.0f}},
+                                     {{3.0f, 9.0f, 30.0f}, {1.0f, 2.0f, 0.5f}}};
+    StaticSceneModel mover(Solid(moving), placed, StaticScenePurpose::Environment);
+    CHmsItem::Properties properties;
+    properties.collisionGroup = CHmsItem::ECollisionGroup_Static;
+    properties.collisionStatic = true;
+    mover.SetItemProperties(properties);
+    mover.SetMover({motion, placed});
+    StaticSceneModelCollection models;
+    Check(models.Add(Model(still, true)) && models.Add(std::move(mover)), "store the models");
+    CudaHostScene scene;
+    Check(BuildCudaHostScene(models, &scene) == CudaSceneBuildResult::Success && scene.Valid(), "a scene with a mover");
+    Check(scene.movers.size() == 1u && scene.motionKeys.size() == 4u && scene.surfaceMotions.size() == scene.surfaces.size(),
+          "the mover and its keys");
+    if (scene.surfaceMotions.size() != 3u) return;
+    Check(scene.surfaceMotions[0].mover == CudaSceneSurfaceMotion::Still && scene.surfaceMotions[1].mover == 0u &&
+                  scene.surfaceMotions[2].mover == 0u,
+          "which surfaces move");
+    Check(!scene.actors[1].itemProperties.collisionStatic, "a mover is not static");
+    Check(Visit(scene, 4u, Query({0.0f, 0.0f, 0.0f}, 5000.0f)).surfaces == std::vector<std::uint32_t>({1u, 2u, 0u}),
+          "a mover comes before what stands still");
+    bool inside = true;
+    for (std::uint32_t clock = 0u; clock < 2100u; clock += 7u) {
+        const GmIso4 location = TMUnlimiterMovedLocation(*motion, placed, clock);
+        for (std::uint32_t surface = 1u; surface < 3u; ++surface) {
+            GmBoxAligned now;
+            now.SetMult(scene.surfaces[surface].localBounds, location);
+            const GmBoxAligned &all = scene.surfaces[surface].worldBounds;
+            inside = inside &&
+                    std::fabs(now.center.x - all.center.x) + now.halfExtents.x <= all.halfExtents.x &&
+                    std::fabs(now.center.y - all.center.y) + now.halfExtents.y <= all.halfExtents.y &&
+                    std::fabs(now.center.z - all.center.z) + now.halfExtents.z <= all.halfExtents.z;
+        }
+    }
+    Check(inside, "a mover's box holds it at any time");
+    std::vector<std::byte> bytes;
+    CudaPackedSceneHeader header;
+    Check(PackCudaScene(scene, &bytes, &header) && header.movers.count == 1u && header.motionKeys.count == 4u &&
+                  header.surfaceMotions.count == 3u,
+          "the mover in the device's scene");
+    CudaHostScene without = Build({{still, true}});
+    Check(PackCudaScene(without, &bytes, &header) && header.movers.count == 0u && header.surfaceMotions.count == 0u,
+          "a map without movers holds nothing of them");
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +206,8 @@ int main() {
     const CudaHostScene only = Build({{flags, false}});
     Check(Visit(only, 4u, Query({0.0f, 210.0f, 300.0f}, 1.0f)).surfaces == std::vector<std::uint32_t>{0u},
           "a group with nothing static still has its other corpora");
+
+    Movers();
 
     std::printf("%s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

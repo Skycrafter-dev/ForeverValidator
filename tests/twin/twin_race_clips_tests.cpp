@@ -1,4 +1,4 @@
-// Twin on TMUnlimiter maps whose clips or triggers change the car, against the exact engine.
+// Twin on TMUnlimiter maps whose clips or triggers change the car or whose blocks move, against the exact engine.
 //
 //   twin_race_clips_tests REPLAY...   packs from FOREVERVALIDATOR_TEST_PACKS (not set: skipped, exit 77)
 //
@@ -7,7 +7,8 @@
 //   - the body's force scale and damping are the exact engine's on 99.9% of the ticks, and the speed within float noise
 //     on 99% and on every tick at a clip or trigger and after it (a change that comes a substep late or not at all is
 //     far outside it), without the ticks that the last digit of the car's place or speed decides;
-//   - at least one clip or trigger does something;
+//   - the moving blocks' clock is the exact engine's;
+//   - at least one clip or trigger does something, or the map's blocks move;
 // and the batch runner of every instruction set gives the same bits as the ticks one by one, at 8 and 16 lanes, from
 // starts all over the replay: lanes with different cars in one pass.
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -179,7 +180,8 @@ void TestReplay(const char *packs, const std::string &path) {
     auto controls = tx::TwinControlsFromEvents(world, inputs.Value(), 10u,
                                                static_cast<std::uint32_t>(loaded.Value().durationMs / 10) + 301u);
     auto imported = tx::TwinImportState(world, state.Value());
-    if (!controls || !imported) return Check(false, name + ": no twin state");
+    if (!controls || !imported)
+        return Check(false, name + ": no twin state: " + (controls ? imported.Error().diagnostic : controls.Error().diagnostic));
     std::vector<std::uint32_t> ticks(controls.Value().ticks.begin(), controls.Value().ticks.end());
     TwinState before = tx::internal::ToModel(imported.Value());
     Windows windows;
@@ -219,7 +221,7 @@ void TestReplay(const char *packs, const std::string &path) {
         const bool open = (error > 1.0e-3 || twin.groundedPrev != game.groundedPrev) &&
                           LastDigitDecides(world, before, ticks[tick], twin);
         undecided += open;
-        if (t != g || twin.raceClips.raceStarted != game.raceClips.raceStarted) {
+        if (t != g || twin.raceClips.raceStarted != game.raceClips.raceStarted || twin.raceClips.blockTicks != game.raceClips.blockTicks) {
             if (progressDiffers++ == 0) where = " (first at " + std::to_string(game.tickMs) + " ms)";
         }
         feedbackDiffers += !open && (a.oldScale != b.oldScale || a.oldDamping != b.oldDamping);
@@ -235,8 +237,8 @@ void TestReplay(const char *packs, const std::string &path) {
         if (sinceClip++ < 2u && !open) atClips = std::max(atClips, error);
         before = game;
     }
-    Check(acted != 0, name + ": no clip or trigger did anything");
-    Check(progressDiffers == 0, name + ": the clips' progress differs on " + std::to_string(progressDiffers) + " ticks" + where);
+    Check(acted != 0 || twinPacks.clips.blocks != nullptr, name + ": no clip or trigger did anything");
+    Check(progressDiffers == 0, name + ": the clips' progress or the blocks' clock differs on " + std::to_string(progressDiffers) + " ticks" + where);
     Check(static_cast<std::size_t>(feedbackDiffers) * 1000u <= errors.size(),
           name + ": the body's force scale or damping differs on " + std::to_string(feedbackDiffers) + " ticks");
     std::sort(errors.begin(), errors.end());

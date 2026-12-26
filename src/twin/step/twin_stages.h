@@ -91,6 +91,11 @@ inline bool TwinPacksComplete(const TwinPacks &p) {
            (p.policy.kind != PolicyKind::ContactAware || p.predictor != nullptr);   // Speculative: own start pass
 }
 
+// A tick begins with race triggers that move looking for the car.
+inline bool MeetsMovingTriggers(const TwinPacks &p) {
+    return p.clips != nullptr && p.clips->blocks != nullptr && p.clips->blocks->triggerSurfaceCount != 0u;
+}
+
 struct TwinStages {
     const TwinPacks &p;
     CollisionCache *cache;     // the caller's per-candidate collision cache, may be null (stages.h)
@@ -109,7 +114,6 @@ struct TwinStages {
     race::TwRaceEvents savedRaceEv{};
     model::RespTick savedRespTick{};
     std::uint32_t savedTriggerHits = 0u;
-
     static int Keys(const SubstepContacts &c, std::uint32_t *k) {   // sorted, unique
         int n = 0;
         for (int i = 0; i < c.n; ++i) {
@@ -156,6 +160,19 @@ struct TwinStages {
         t.in.tickMs = s.tickMs;
         if (p.clips != nullptr) model::SetOldFeedback(*p.clips, s, t.in);
         t.respawned = raceEv.respawned;
+        if (MeetsMovingTriggers(p)) MeetTriggers(s, t);
+    }
+    TW_NOINLINE_COLD void MeetTriggers(model::TwinState &s, TickContext &t) {
+        s.raceClips.meetsMovingTriggers = model::MeetsTriggers(s.vel) ? 1u : 0u;
+        std::vector<std::uint32_t> triggers;
+        p.collision->MeetMovingTriggers(s, race::TwBodyRot(*p.race, s), &triggers);
+        const bool completed = s.raceCompleted != 0u;
+        for (const std::uint32_t trigger : triggers) {
+            const race::TwTriggerHit hit{static_cast<std::uint16_t>(trigger), 0u, 0u};
+            race::TwRaceOnTriggerHits(*p.race, s, &hit, 1u, raceEv);
+        }
+        t.triggerHits += static_cast<std::uint32_t>(triggers.size());
+        t.finishedAtStart = !completed && s.raceCompleted != 0u;
     }
     TW_INLINE SubstepPlan Plan(const model::TwinState &s, TickContext &t) {
         startProbe.valid = false;
@@ -256,7 +273,7 @@ struct TwinStages {
     TW_INLINE void SubstepEnd(model::TwinState &, float) {}
     TW_INLINE void TickEnd(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
         EndRaceTick(s, t, finish);
-        if (p.clips != nullptr) model::RunRaceClips(*p.clips, s, race::TwBodyRot(*p.race, s));   // after everything else that looks at the car
+        if (p.clips != nullptr) model::EndClipTick(*p.clips, s, race::TwBodyRot(*p.race, s));   // after everything else that looks at the car
     }
     TW_INLINE void EndRaceTick(model::TwinState &s, TickContext &t, const FinishSubstep &finish) {
         t.checkpoints = raceEv.cpAccepted;
@@ -266,6 +283,11 @@ struct TwinStages {
         for (int axis = 0; axis < 3; ++axis) t.bodyNormalSum[axis] = respTick.bodyNormalSum[axis];
         t.finishPassage = raceEv.finish != 0u;
         t.finished = raceEv.raceCompleted != 0u;
+        if (t.finished && t.finishedAtStart) {   // (ReplayFinishTimeAtTickStart)
+            t.finishTickMs = s.tickMs;
+            race::TwStoreFinish(s, static_cast<std::uint64_t>(s.tickMs) * 1000000u - 1u);
+            return;
+        }
         if (!t.finished || !finish.found) return;
         t.finishTickMs = s.tickMs;
         // R4.2: rerun the completing substep from its start state with shortened steps

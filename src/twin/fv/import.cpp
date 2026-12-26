@@ -30,6 +30,7 @@ const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> &WordIndex(
 
 // The car of the map's clips that a clone has: its setup, with the body and the engine's limit that it has right now.
 std::size_t CarOfClone(const TwinWorldPacks &packs, const ReplaySimulationInstanceClone &clone) {
+    if (packs.clipCars.size() == 1u) return 0u;
     const auto &body = clone.runtime.body.dynaParams;
     std::size_t car = 0u;
     for (; car < packs.clipCars.size(); ++car) {
@@ -109,6 +110,15 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
         out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kOldFeedback);
     }
     out->raceClips.raceStarted = vehicle.raceStartTimeMs.has_value() ? 1u : 0u;
+    if (packs->clips.blocks != nullptr) {
+        const std::uint32_t clockMs = clone.runtime.world.blockClockMs;
+        const std::uint32_t ticks = tw::model::BlockTicksOf(*packs->clips.blocks, clockMs);
+        if (ticks >= tw::model::kBlockTicksEnd || tw::model::BlockClockOf(*packs->clips.blocks, ticks) != clockMs) {
+            if (diag) *diag = "twin import: the moving blocks' clock (" + std::to_string(clockMs) + " ms) is not one of the race's ticks";
+            return false;
+        }
+        out->raceClips.blockTicks = ticks;
+    }
     if (vehicle.raceStartTimeMs.has_value() && *vehicle.raceStartTimeMs != out->trbRouletteOriginMs) {
         if (diag) *diag = "twin import: the race start is not the roulette's origin";
         return false;

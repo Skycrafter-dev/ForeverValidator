@@ -33,6 +33,11 @@ struct CudaPackedSceneHeader {
     CudaSceneSection octreeCells{};
     CudaSceneAccelerationRange accelerationGroups[5]{};
     CudaSceneSection accelerationCells{};
+    // The Vulkan programs know the fields up to here.
+    CudaSceneSection movers{};
+    CudaSceneSection motionKeys{};
+    CudaSceneSection surfaceMotions{};
+    CudaSceneSection motionLinks{};
 };
 
 struct CudaSceneTransferMetrics {

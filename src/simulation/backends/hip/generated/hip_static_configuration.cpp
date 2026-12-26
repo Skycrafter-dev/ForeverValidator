@@ -657,6 +657,12 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
         }
 
         result.raceClockMs = source.raceClockMs;
+        if (!source.blockPeriodsMs.empty()) {
+            result.blockClock = source.blocksMoveFromRaceStart
+                    ? HipBlockClock::RaceTime
+                    : HipBlockClock::RaceClock;
+            result.ticksWithoutFrame = source.ticksWithoutFrame;
+        }
         build = AddRaceClips(source, result, limits);
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
@@ -720,7 +726,8 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.bodySetup,
           &header.raceClips.clips, &header.raceClips.clipAtCell,
           &header.raceClips.boxes, &header.raceClips.boxGroups,
-          &header.raceClips.groups, &header.raceClips.startDelays}) {
+          &header.raceClips.groups, &header.raceClips.startDelays,
+          &header.ticksWithoutFrame}) {
         section->offset -= before;
     }
     if (ownShapes) {
@@ -800,6 +807,7 @@ bool PackHipStaticConfiguration(
             }
         }
         packed.raceClockMs = source.raceClockMs;
+        packed.blockClock = source.blockClock;
         const std::size_t setupCount =
                 std::max<std::size_t>(source.carSetups.size(), 1u);
         packed.raceClips.setupCount =
@@ -829,7 +837,9 @@ bool PackHipStaticConfiguration(
             !AppendSection(source.waterPlaneIndices, bytes,
                            packed.waterPlaneIndices) ||
             !AppendSection(source.waterPlanes, bytes,
-                           packed.waterPlanes)) {
+                           packed.waterPlanes) ||
+            !AppendSection(source.ticksWithoutFrame, bytes,
+                           packed.ticksWithoutFrame)) {
             return false;
         }
         if (!source.carSetups.empty() &&

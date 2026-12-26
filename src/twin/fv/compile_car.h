@@ -41,7 +41,8 @@ struct RaceClipCars {
     std::vector<std::uint32_t> body;                    // the same, as RaceClipPlan::bodySetup
     std::vector<std::uint32_t> afterRespawn;            // of each; empty: always the original car
 };
-bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, RaceClipCars *out,
+// always: the original car even without clips (a map whose blocks move).
+bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, bool always, RaceClipCars *out,
                          std::string *diag);
 
 // Water zone cells are copied into `cells` (the zone points into it).

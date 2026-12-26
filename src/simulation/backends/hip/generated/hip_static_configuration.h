@@ -204,6 +204,13 @@ struct HipCarSetup {
     float scale = 1.0f;
 };
 
+// What the map's moving blocks go by.
+enum class HipBlockClock : std::uint32_t {
+    Still,      // none of them moves
+    RaceClock,  // ReplaySimulationDefinition::raceClockMs and the time
+    RaceTime,
+};
+
 struct HipHostStaticConfiguration {
     static constexpr std::uint32_t SchemaVersion = 2u;
 
@@ -234,6 +241,9 @@ struct HipHostStaticConfiguration {
     RaceClipPlan raceClips;
     std::vector<HipCarSetup> carSetups;
     std::uint32_t raceClockMs = 0u;
+    HipBlockClock blockClock = HipBlockClock::Still;
+    // ReplaySimulationDefinition::ticksWithoutFrame
+    std::vector<std::uint32_t> ticksWithoutFrame;
 
     void Clear() noexcept;
     bool Valid(const HipStaticConfigurationBuildLimits &limits = {})
@@ -302,7 +312,8 @@ struct HipPackedStaticConfigurationHeader {
     float linearSpeedCap = 0.0f;  // only with race clips
     std::uint32_t raceClockMs = 0u;
     float carScale = 1.0f;
-    std::uint32_t reserved = 0u;
+    HipBlockClock blockClock = HipBlockClock::Still;
+    HipStaticConfigurationSection ticksWithoutFrame{};
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin

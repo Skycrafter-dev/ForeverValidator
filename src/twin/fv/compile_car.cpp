@@ -393,12 +393,12 @@ void TakeBody(const CarForceConsts &from, CarForceConsts *car) {
 
 }  // namespace
 
-bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, RaceClipCars *out, std::string *diag) {
+bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, RaceClipCars *out, std::string *diag) {
     const RaceClipPlan &plan = cfg.raceClips;
     *out = {};
-    if (!plan.Active()) return true;
+    if (!plan.Active() && !always) return true;
     const std::size_t actions = plan.sideEffects.size();
-    const std::size_t setupCount = cfg.carSetups.size();
+    const std::size_t setupCount = plan.Active() ? cfg.carSetups.size() : 1u;
     constexpr std::size_t kLimit = 0xFFFFu;   // RaceClipState counts in 16 bits
     const auto refuse = [&] {
         if (diag) *diag = "race clips: tables outside the twin's limits";

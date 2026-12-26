@@ -72,6 +72,7 @@ bool ReplayStaticCorpus::Configure(
     }
     mover_ = model.Mover();
     if (mover_.has_value()) {
+        motionKeys_ = TMUnlimiterMotionKeys(*mover_->motion);
         body_.Item().SetIsCollisionStatic(0);
     }
     checkpointIdentity = model.CheckpointIdentity();
@@ -90,7 +91,8 @@ bool ReplayStaticCorpus::Moves() const {
 
 void ReplayStaticCorpus::MoveTo(u32 clockMs) {
     body_.Corpus().SetLocation(TMUnlimiterMovedLocation(
-            *mover_->motion, mover_->blockLocation, clockMs));
+            motionKeys_, mover_->motion->wave, mover_->blockLocation,
+            clockMs));
 }
 
 void ReplayStaticCorpus::DetachFromWorld() {

@@ -99,6 +99,15 @@ __device__ inline void UpdateBody(
 
 }  // namespace detail
 
+// ReplayVehicleSimulation::RaceTimeMs
+__device__ inline std::uint32_t RaceTimeMs(
+        const CudaRaceClipState &state,
+        std::uint32_t timeMs) {
+    return state.raceStarted != 0u && timeMs > state.raceStartTimeMs
+            ? timeMs - state.raceStartTimeMs
+            : 0u;
+}
+
 // ReplayVehicleSimulation::RunRaceClips
 __device__ inline void Run(
         const CudaPackedStaticConfigurationHeader *first,
@@ -109,10 +118,7 @@ __device__ inline void Run(
         (first->raceClips.waitsForStart != 0u && state.raceStarted == 0u)) {
         return;
     }
-    const std::uint32_t raceTimeMs =
-            state.raceStarted != 0u && timeMs > state.raceStartTimeMs
-            ? timeMs - state.raceStartTimeMs
-            : 0u;
+    const std::uint32_t raceTimeMs = RaceTimeMs(state, timeMs);
     CHmsDyna::CHmsStateDyna &body = candidate.body.current;
     const float speedKmh =
             ::race_clips::Dot(body.rotation.basisZ, body.linearSpeed) * 3.6f;
@@ -189,6 +195,29 @@ __device__ inline bool Respawn(
     return true;
 }
 
+// The game draws after a frame's ticks, and moves the blocks then.
+__device__ inline void MoveBlocks(
+        const CudaPackedStaticConfigurationHeader *first,
+        CudaRaceClipState &state,
+        std::uint32_t timeMs) {
+    const std::uint32_t *without = tuning::Section<std::uint32_t>(
+            first, first->ticksWithoutFrame);
+    std::uint32_t begin = 0u;
+    std::uint32_t end = first->ticksWithoutFrame.count;
+    while (begin < end) {
+        const std::uint32_t middle = begin + (end - begin) / 2u;
+        if (without[middle] == timeMs) return;
+        if (without[middle] < timeMs) {
+            begin = middle + 1u;
+        } else {
+            end = middle;
+        }
+    }
+    state.blockClockMs = first->blockClock == CudaBlockClock::RaceTime
+            ? RaceTimeMs(state, timeMs)
+            : first->raceClockMs + timeMs;
+}
+
 // The end of a tick, after everything else that looks at the car.
 __device__ inline void FinishStep(
         const CudaPackedStaticConfigurationHeader *first,
@@ -196,6 +225,9 @@ __device__ inline void FinishStep(
         std::uint32_t timeMs) {
     if (first->raceClips.setupCount != 0u) {
         Run(first, candidate, timeMs);
+    }
+    if (first->blockClock != CudaBlockClock::Still) {
+        MoveBlocks(first, candidate.raceClips, timeMs);
     }
 }
 
