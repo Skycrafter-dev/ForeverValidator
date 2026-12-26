@@ -29,6 +29,7 @@ public:
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
+        GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
@@ -58,6 +59,9 @@ public:
     const RaceCarSetup &CurrentSetup() const {
         return raceClips_->setups[raceClipProgress_.setup];
     }
+
+    // Of the race, before the car's own factor.
+    const GmVec3 &Gravity() const { return gravity_; }
 
     float CarScale() const {
         return HasRaceClips() ? CurrentSetup().scale : 1.0f;
@@ -105,6 +109,7 @@ private:
     const RaceClipPlan *raceClips_ = nullptr;
     std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
     RaceClipProgress raceClipProgress_{};
+    GmVec3 gravity_{0.0f, -10.0f, 0.0f};
     std::optional<std::uint32_t> raceStartTimeMs_;
     ReplayVehicleWheelSurfaces wheelSurfaces_;
     ReplayVehicleMaterials materials_;

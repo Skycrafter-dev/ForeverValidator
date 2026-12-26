@@ -30,8 +30,8 @@ float &VectorComponent(GmQuat &quaternion, unsigned index) {
 
 float QuaternionDot(const GmQuat &left, const GmQuat &right) {
     const float xy = left.x * right.x + left.y * right.y;
-    const float zw = left.z * right.z + left.w * right.w;
-    return xy + zw;
+    const float xyz = xy + left.z * right.z;
+    return xyz + left.w * right.w;
 }
 
 }  // namespace

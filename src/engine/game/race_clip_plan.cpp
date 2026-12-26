@@ -217,10 +217,12 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
     case Effect::ResetEverything: {
         // The gravity's direction and the magnets are not the car's.
         const GmVec3 gravity = car.gravity;
-        const ERaceGravity mode = car.gravityMode;
+        const bool magnets = car.magnets;
+        const bool strongMagnets = car.strongMagnets;
         car = original;
         car.gravity = gravity;
-        car.gravityMode = mode;
+        car.magnets = magnets;
+        car.strongMagnets = strongMagnets;
         return true;
     }
     case Effect::ResetGravity:
@@ -313,9 +315,21 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
         resetGravityAxes();
         return true;
 
+    // Version 2.0 keeps the strength of the magnets for the next time.
+    case Effect::MagnetsOn:
+        resetGravityAxes();
+        car.magnets = true;
+        car.strongMagnets = car.strongMagnets && !IsTMUnlimiter13World(world);
+        return true;
     case Effect::MagnetsOff:
         resetGravityAxes();
-        car.gravityMode = ERaceGravity::Fixed;
+        car.magnets = false;
+        car.strongMagnets = car.strongMagnets && !IsTMUnlimiter13World(world);
+        return true;
+    case Effect::MagnetsFollowSpeed:
+        resetGravityAxes();
+        car.magnets = true;
+        car.strongMagnets = !car.strongMagnets;
         return true;
 
     // The multiplying forms, which only version 1.3 has.
@@ -399,7 +413,6 @@ bool Apply(const TMUnlimiterClipEffect &change, ETMUnlimiterVersion version,
     case Effect::StartAndShowClip:
     case Effect::AddScript:
     case Effect::RemoveScript:
-    case Effect::MagnetsFollowSpeed:
     case Effect::BlocksWithoutCollision:
     case Effect::BlocksWithCollision:
         return false;
@@ -628,6 +641,7 @@ bool FollowActions(const std::vector<RaceAction> &actions,
             if (known == plan.setups.end()) {
                 if (plan.setups.size() == MaximumSetups) return false;
                 plan.changesScale |= car.scale != 1.0f;
+                plan.hasMagnets |= car.magnets;
                 plan.setups.push_back(std::move(car));
             }
         }
@@ -801,6 +815,11 @@ bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
     return PlanForAnyCar(clips, version).changesScale;
 }
 
+bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
+                         ETMUnlimiterVersion version) {
+    return PlanForAnyCar(clips, version).hasMagnets;
+}
+
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
     for (const TMUnlimiterClip &clip : clips.clips) {
         for (const TMUnlimiterClipEffect &effect : clip.effects) {
@@ -856,6 +875,7 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
         };
     }
     if (!FollowActions(actions, vehicle, plan)) return {};
+    plan.strongMagnetsOf13 = IsTMUnlimiter13World(world);
     return plan;
 }
 

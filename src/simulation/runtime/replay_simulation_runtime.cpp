@@ -604,7 +604,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     state.BeginContactChecks();
@@ -682,7 +682,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     state.BeginContactChecks();
@@ -780,7 +780,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         }
     }
     if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.CurrentSetup().gravity);
+        state.environment.SetGravity(state.vehicle.Gravity());
     }
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {
