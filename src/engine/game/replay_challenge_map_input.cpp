@@ -99,8 +99,9 @@ bool IsCopyOf(const CGameCtnReplayMapInputBlock &block,
     const GmNat3 &at = block.Coordinate();
     const GmNat3 &marked = original.Coordinate();
     return block.Identifier().Name() == original.Identifier().Name() &&
-           block.Direction() == original.Direction() && at.x == marked.x &&
-           at.y == (marked.y & 0xffu) && at.z == marked.z;
+           block.Direction() == original.Direction() &&
+           at.x == (marked.x & 0xffu) && at.y == (marked.y & 0xffu) &&
+           at.z == (marked.z & 0xffu);
 }
 
 // The game makes the clips between blocks anew whenever it loads a map: copies
@@ -183,6 +184,16 @@ bool CGameCtnReplayMapInput::TakeBlockMarks(
     }
     skipClips();
     if (from != original.blocks.end()) return false;
+    for (const CGameCtnReplayMapInputBlock &clip : original.blocks) {
+        if (!IsClip(clip) || !clip.Change()) continue;
+        for (CGameCtnReplayMapInputBlock &block : marked) {
+            if (IsClip(block) && !block.Change() && IsCopyOf(block, clip)) {
+                block.SetCoordinate(clip.Coordinate());
+                block.SetChange(*clip.Change());
+                break;
+            }
+        }
+    }
     blocks = std::move(marked);
     tmunlimiter = original.tmunlimiter;
     return true;
@@ -206,21 +217,32 @@ EMapWorld CGameCtnReplayMapInput::World() const {
 
 void CGameCtnReplayMapInput::PlaceClassicTerrain(
         const BlockInfoCatalog &catalog) {
+    const std::string own =
+            BuiltByTMUnlimiter() ? DefaultCollectionName() : std::string();
     for (CGameCtnReplayMapInputBlock &block : blocks) {
-        if (!block.Change() || !block.Change()->classicTerrain) continue;
+        TMUnlimiterBlockChange change =
+                block.Change() ? *block.Change() : TMUnlimiterBlockChange{};
+        if (!change.classicTerrain && own.empty()) continue;
         const BlockInfoCatalogEntry *entry =
-                BuiltByTMUnlimiter() ? catalog.FindForBlock(block)
-                                             : nullptr;
-        if (entry == nullptr || entry->blockType > EBlockType::Frontier) {
-            TMUnlimiterBlockChange change = *block.Change();
+                BuiltByTMUnlimiter() ? catalog.FindForBlock(block) : nullptr;
+        const bool terrain =
+                entry != nullptr && entry->blockType <= EBlockType::Frontier;
+        if (change.classicTerrain && !terrain) {
             change.classicTerrain = false;
             block.SetChange(change);
-            continue;
+        } else if (change.classicTerrain) {
+            if (tmunlimiter.terrainStoredInPlace) continue;
+            GmNat3 coordinate = block.Coordinate();
+            coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
+            block.SetCoordinate(coordinate);
+        } else if (terrain && !own.empty() && !change.vanillaTerrain &&
+                   (entry->collection != own ||
+                    block.Identifier().NameEquals("IslandHills"))) {
+            // The terrain of another environment is an ordinary block without
+            // a mark of its own. It stands where the map puts it.
+            change.classicTerrain = true;
+            block.SetChange(change);
         }
-        if (tmunlimiter.terrainStoredInPlace) continue;
-        GmNat3 coordinate = block.Coordinate();
-        coordinate.y -= entry->collectionLandZoneHeight.value_or(0u);
-        block.SetCoordinate(coordinate);
     }
 }
 
