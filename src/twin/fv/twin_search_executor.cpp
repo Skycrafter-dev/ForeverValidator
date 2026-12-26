@@ -1001,9 +1001,6 @@ public:
                     keptBatch = std::move(devAhead_.front());
                     devAhead_.pop_front();
                     keptPart = keptBatch.taken;
-                    // (SetTargets below replaces the programs its launches read: none may come after)
-                    tw::gpu::SearchStats st;
-                    if (gpuTargets_ && !DevWait(keptBatch.sets[0], &st, &error)) return fail(error);
                 } else {
                     KeepNextBatch(configuration);
                 }

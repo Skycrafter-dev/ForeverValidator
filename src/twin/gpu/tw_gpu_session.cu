@@ -791,7 +791,13 @@ struct SearchEngine::Dev {
     int startsAt = 0;
     const model::TwinState *Starts() const { return static_cast<const model::TwinState *>(starts[startsAt].ptr); }
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
-    DevBuffer evaluator, condition, tables;   // SetTargets
+    DevBuffer tables;                         // SetTargets
+    struct Targets {
+        DevBuffer evaluator, condition;
+        std::size_t conditionBytes = 0u;
+    };
+    Targets targets[2];   // every SetTargets' alternately, as the start states
+    int targetsAt = 0;
     DevBuffer stuntSeed;                      // SetStuntSeed (immutable in flight)
     JobSet sets[kMaxSets];
     std::uint32_t temporalWords = 0u;      // SetTemporal
@@ -1263,8 +1269,8 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         config.stuntControls = static_cast<const stunt_input::TickInputs *>(js.stuntControls.ptr);
     }
     if (config.targets != 0u) {
-        config.evaluator = d.evaluator.ptr;
-        config.condition = d.condition.ptr;
+        config.evaluator = d.targets[d.targetsAt].evaluator.ptr;
+        config.condition = d.targets[d.targetsAt].condition.ptr;
         config.scripted = nullptr;
         if (js.scriptedJobs >= n) {
             const std::size_t bytes = sizeof(double) * kScriptedDoubles * n;
@@ -1346,7 +1352,18 @@ bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes,
     std::vector<unsigned char> copy(static_cast<const unsigned char *>(evaluator), static_cast<const unsigned char *>(evaluator) + evaluatorBytes);
     const void *device = tableBytes != 0u ? d.tables.ptr : nullptr;
     std::memcpy(copy.data() + tablesField, &device, sizeof device);
-    return d.evaluator.Put(copy.data(), evaluatorBytes, error) && d.condition.Put(condition, conditionBytes, error);
+    // into the buffers the sets in flight do not read, grown only when too small, the copies waited for: as SetStarts
+    Dev::Targets &t = d.targets[1 - d.targetsAt];
+    if ((t.evaluator.bytes < evaluatorBytes && !t.evaluator.Alloc(evaluatorBytes, error)) ||
+        (t.condition.bytes < conditionBytes && !t.condition.Alloc(conditionBytes, error)) ||
+        !Check(cudaMemcpy(t.evaluator.ptr, copy.data(), evaluatorBytes, cudaMemcpyHostToDevice), "evaluator H2D", error) ||
+        (conditionBytes != 0u &&
+         !Check(cudaMemcpy(t.condition.ptr, condition, conditionBytes, cudaMemcpyHostToDevice), "condition H2D", error)) ||
+        !Check(cudaStreamSynchronize(nullptr), "targets H2D", error))
+        return false;
+    t.conditionBytes = conditionBytes;
+    d.targetsAt = 1 - d.targetsAt;
+    return true;
 }
 
 bool SearchEngine::CaptureScoringReadings(
@@ -1393,9 +1410,9 @@ bool SearchEngine::CaptureScoringReadings(
 }
 
 bool SearchEngine::UpdateConditionConstants(const void *condition, std::size_t bytes, std::string *error) {
-    if (!dev_ || !condition || bytes == 0u || bytes > dev_->condition.bytes)
+    if (!dev_ || !condition || bytes == 0u || bytes > dev_->targets[dev_->targetsAt].conditionBytes)
         return *error = "SearchEngine: condition update out of range", false;
-    return Check(cudaMemcpy(dev_->condition.ptr, condition, bytes, cudaMemcpyHostToDevice),
+    return Check(cudaMemcpy(dev_->targets[dev_->targetsAt].condition.ptr, condition, bytes, cudaMemcpyHostToDevice),
                  "updating Twin condition constants", error);
 }
 
@@ -1497,8 +1514,8 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         return false;
     JudgeConfig judged = config;   // (targets: no scripted objectives on this path)
     if (judged.targets != 0u) {
-        judged.evaluator = d.evaluator.ptr;
-        judged.condition = d.condition.ptr;
+        judged.evaluator = d.targets[d.targetsAt].evaluator.ptr;
+        judged.condition = d.targets[d.targetsAt].condition.ptr;
         judged.scripted = nullptr;
     }
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w};   // M: by value (__grid_constant__)

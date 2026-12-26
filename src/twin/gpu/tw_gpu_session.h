@@ -220,7 +220,8 @@ public:
     // other. SubmitJobs queues as many as the last batches took. After Wait with SearchStats::open, more were needed: Continue
     // queues more, the work after the lanes is queued again (PostStream, MarkPost), and Wait again. That work must do
     // nothing while *LanesOpen(set) (device memory) is not 0. (Collect does all of it itself.) Until then the batch reads
-    // its start states, targets and condition constants: SetTargets and UpdateConditionConstants only after it.
+    // its start states, targets and condition constants: one SetStarts and one SetTargets may come before that (each has two
+    // buffers), UpdateConditionConstants and targets with tables only after it.
     bool Continue(int set, std::string *error);
     const unsigned long long *LanesOpen(int set) const;
     bool Ready(int set) const;                                     // the set's work is done (Wait would not wait)
