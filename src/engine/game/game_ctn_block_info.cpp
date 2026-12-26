@@ -214,12 +214,13 @@ bool CGameCtnBlockInfo::OnlyStandsOnGround(void) const {
     return !groundBlockUnitInfos_.empty() && airBlockUnitInfos_.empty();
 }
 
-bool CGameCtnBlockInfo::GroundUnitsFit(
+bool CGameCtnBlockInfo::UnitsFit(
+        int isGround,
         const GmNat3 &coord,
         ECardinalDir direction,
         const GmNat3 &mapSize) const {
-    for (const auto &unit : groundBlockUnitInfos_) {
-        const GmNat3 offset = RotatedUnitOffset(*unit, direction, 1);
+    for (const auto &unit : BlockUnitInfos(isGround)) {
+        const GmNat3 offset = RotatedUnitOffset(*unit, direction, isGround);
         // Unsigned: a unit below or before the map wraps past its size.
         if (coord.x + offset.x >= mapSize.x ||
             coord.y + offset.y >= mapSize.y ||

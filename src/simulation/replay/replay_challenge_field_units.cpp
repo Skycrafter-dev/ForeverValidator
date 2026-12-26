@@ -30,7 +30,7 @@ bool IsBlockOnGround(CGameCtnBlockInfo &blockInfo,
                      EBlockType blockType,
                      const CGameCtnReplayMapInput &mapInput) {
     if (blockType <= EBlockType::Frontier ||
-        mapInput.AlwaysOnGround(block, blockInfo)) {
+        mapInput.AlwaysOnGround(blockInfo)) {
         return true;
     }
     const auto &groundUnits = blockInfo.BlockUnitInfos(1);
@@ -198,6 +198,7 @@ bool ChallengeFieldUnits::AddBlockUnits(
                             mapInput);
     const auto &selectedUnits = blockInfo->BlockUnitInfos(ground ? 1 : 0);
     return selectedUnits.empty() ||
+           mapInput.StaysWithoutUnits(*placement, *blockInfo, ground) ||
            AddPlacementUnits(*placement, definition, *blockInfo, ground);
 }
 

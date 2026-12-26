@@ -174,10 +174,11 @@ public:
                              ECardinalDir direction, int isGround) const;
     // Whether the block has units for the ground and none for the air.
     bool OnlyStandsOnGround(void) const;
-    // Whether all of the block's ground units would be inside the map.
-    bool GroundUnitsFit(const GmNat3 &coord,
-                        ECardinalDir direction,
-                        const GmNat3 &mapSize) const;
+    // Whether all of the block's ground or air units would be inside the map.
+    bool UnitsFit(int isGround,
+                  const GmNat3 &coord,
+                  ECardinalDir direction,
+                  const GmNat3 &mapSize) const;
     void AssignSurfaceToBlockUnits(int isGround);
 
     void ConfigurePlacement(EBlockType type, bool usesCustomSize,

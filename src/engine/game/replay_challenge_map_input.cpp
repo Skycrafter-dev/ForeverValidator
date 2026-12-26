@@ -113,12 +113,19 @@ EMapWorld CGameCtnReplayMapInput::World() const {
 }
 
 bool CGameCtnReplayMapInput::AlwaysOnGround(
-        const CGameCtnReplayMapInputBlock &block,
         const CGameCtnBlockInfo &blockInfo) const {
+    return world == EMapWorld::TMUnlimiter && blockInfo.OnlyStandsOnGround();
+}
+
+bool CGameCtnReplayMapInput::StaysWithoutUnits(
+        const CGameCtnReplayMapInputBlock &block,
+        const CGameCtnBlockInfo &blockInfo,
+        bool ground) const {
     return world == EMapWorld::TMUnlimiter &&
-           blockInfo.OnlyStandsOnGround() &&
-           blockInfo.GroundUnitsFit(
-                   block.Coordinate(), block.Direction(), size);
+           !blockInfo.UnitsFit(ground ? 1 : 0,
+                               block.Coordinate(),
+                               block.Direction(),
+                               size);
 }
 
 const GmNat3 &CGameCtnReplayMapInput::Size() const {

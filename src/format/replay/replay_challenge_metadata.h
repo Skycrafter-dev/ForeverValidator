@@ -56,6 +56,8 @@ struct ReplayChallengeMetadata {
     bool isLapRace = false;
     std::uint32_t lapCount = 0u;
     std::vector<ReplayPuzzleBlockStockEntry> puzzleBlockStock;
+    // The game that saved the map ran TMUnlimiter 1.3.
+    bool savedWithTMUnlimiter = false;
 };
 
 ReplayMapEnvironment DecodeReplayMapEnvironment(std::string_view collection);

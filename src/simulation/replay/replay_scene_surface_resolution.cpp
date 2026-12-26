@@ -46,7 +46,7 @@ bool IsBlockOnGround(
         return false;
     }
     if (blockType < EBlockType::Classic ||
-        mapInput.AlwaysOnGround(block, blockInfo)) {
+        mapInput.AlwaysOnGround(blockInfo)) {
         return true;
     }
     bool hasUnderground = false;
@@ -425,6 +425,9 @@ int ReplaySceneUnits::AddBlockUnitSources(
                             block,
                             definition.Type(),
                             mapInput);
+    if (mapInput.StaysWithoutUnits(block, *blockInfo, ground)) {
+        return 1;
+    }
     const auto &unitInfos = blockInfo->BlockUnitInfos(ground ? 1 : 0);
     for (const auto &unitInfo : unitInfos) {
         const GmInt3 rotated = RotatedOffset(

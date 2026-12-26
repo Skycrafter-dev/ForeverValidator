@@ -1240,9 +1240,17 @@ bool ReproducesRecording(const ReplayValidationResult &validation) {
            !validation.firstExactDeviation.has_value();
 }
 
-// The file does not say whether TMUnlimiter was running while it was recorded,
-// but the recording shows it: it was driven in the world that reproduces more
-// of it, and in the game's when both do as well.
+// The world to build a scenario's map as when no recording tells: TMUnlimiter's
+// for a map saved while it was running.
+EMapWorld ExpectedWorld(const ReplayFile &replay) noexcept {
+    return replay.ChallengeMetadata().savedWithTMUnlimiter
+            ? EMapWorld::TMUnlimiter
+            : EMapWorld::Game;
+}
+
+// Most files do not say whether TMUnlimiter was running while they were
+// recorded, but the recording shows it: it was driven in the world that
+// reproduces more of it, and in the expected one when both do as well.
 Result<ReplayFileValidationResult> ValidateInRecordedWorld(
         const ReplayFile &replayFile,
         const ReplayAssetRoute &route,
@@ -1251,45 +1259,53 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
         const ValidationOptions &options,
         const ReplayValidationConfiguration &configuration,
         EMapWorld *world) {
+    *world = ExpectedWorld(replayFile);
+    const EMapWorld other = *world == EMapWorld::Game
+            ? EMapWorld::TMUnlimiter
+            : EMapWorld::Game;
+    CGameCtnReplayMapInput map = replayFile.MapInput();
+    map.SetWorld(*world);
     bool differ = false;
-    Result<ReplayFileValidationResult> loaded = ValidateInWorld(
-            replayFile, replayFile.MapInput(), route, prepared, identity,
-            options, configuration, &differ);
-    *world = EMapWorld::Game;
-    if (!loaded || !differ ||
-        ReproducesRecording(loaded.Value().validation)) {
-        return loaded;
+    Result<ReplayFileValidationResult> expected = ValidateInWorld(
+            replayFile, map, route, prepared, identity, options,
+            configuration, &differ);
+    if (!expected) return expected;
+    if (!differ) {
+        *world = EMapWorld::Game;
+        return expected;
     }
-    CGameCtnReplayMapInput moddedMap = replayFile.MapInput();
-    moddedMap.SetWorld(EMapWorld::TMUnlimiter);
+    if (ReproducesRecording(expected.Value().validation)) return expected;
     if (options.backend == SimulationBackend::Twin) {
         // The twin only follows a recording approximately: the exact engine
         // tells the two worlds apart.
+        if (expected.Value().validation.status ==
+            ReplayValidationStatus::Valid) {
+            return expected;
+        }
         ValidationOptions exactOptions = options;
         exactOptions.backend = SimulationBackend::OptimizedCpu;
-        EMapWorld recorded = EMapWorld::Game;
-        if (loaded.Value().validation.status !=
-            ReplayValidationStatus::Valid) {
-            tmnf::simulation::ResetGameRandomSequence();
-            ValidateInRecordedWorld(replayFile, route, prepared, identity,
-                                  exactOptions, configuration, &recorded);
-        }
-        *world = recorded;
-        if (recorded == EMapWorld::Game) return loaded;
+        EMapWorld recorded = *world;
         tmnf::simulation::ResetGameRandomSequence();
-        return ValidateInWorld(replayFile, moddedMap, route, prepared, identity,
-                             options, configuration, nullptr);
+        if (!ValidateInRecordedWorld(replayFile, route, prepared, identity,
+                                     exactOptions, configuration,
+                                     &recorded) ||
+            recorded == *world) {
+            return expected;
+        }
     }
+    map.SetWorld(other);
     tmnf::simulation::ResetGameRandomSequence();
-    Result<ReplayFileValidationResult> modded = ValidateInWorld(
-            replayFile, moddedMap, route, prepared, identity, options,
+    Result<ReplayFileValidationResult> second = ValidateInWorld(
+            replayFile, map, route, prepared, identity, options,
             configuration, nullptr);
-    if (!modded || modded.Value().validation.reproducedSamples <=
-                           loaded.Value().validation.reproducedSamples) {
-        return loaded;
+    if (!second ||
+        (options.backend != SimulationBackend::Twin &&
+         second.Value().validation.reproducedSamples <=
+                 expected.Value().validation.reproducedSamples)) {
+        return expected;
     }
-    *world = EMapWorld::TMUnlimiter;
-    return modded;
+    *world = other;
+    return second;
 }
 
 Result<ValidationReport> RunReplayValidation(
@@ -1598,7 +1614,7 @@ EMapWorld RecordedWorld(
     }
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
-    EMapWorld world = EMapWorld::Game;
+    EMapWorld world = ExpectedWorld(replay);
     bool decided = false;
     {
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
@@ -3108,9 +3124,11 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         // in any process, whatever was loaded there before.
         tmnf::simulation::ResetGameRandomSequence();
         CGameCtnReplayMapInput mapInput = replay.MapInput();
-        if (impl_->options.mapWorld == MapWorld::TMUnlimiter) {
-            mapInput.SetWorld(EMapWorld::TMUnlimiter);
-        }
+        mapInput.SetWorld(!impl_->options.mapWorld.has_value()
+                                  ? ExpectedWorld(replay)
+                          : *impl_->options.mapWorld == MapWorld::TMUnlimiter
+                                  ? EMapWorld::TMUnlimiter
+                                  : EMapWorld::Game);
         auto preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
         ReplayChallengePreloadResult preloadResult = preload->Preload(
                 mapInput,
@@ -3120,20 +3138,23 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         if (!impl_->options.mapWorld.has_value() &&
             preloadResult == ReplayChallengePreloadResult::Success &&
             preload->WorldsDiffer() && !standaloneChallenge &&
-            replay.HasValidationInput() &&
-            RecordedWorld(replay, Fingerprint(replayBytes), route,
-                          prepared.Value(), identity) ==
-                    EMapWorld::TMUnlimiter) {
-            mapInput.SetWorld(EMapWorld::TMUnlimiter);
-            session = std::make_unique<ReplaySimulationSession>(
-                    impl_->options.backend);
-            tmnf::simulation::ResetGameRandomSequence();
-            preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
-            preloadResult = preload->Preload(
-                    mapInput,
-                    *prepared.Value().mapAssets,
-                    *prepared.Value().decorationAssets,
-                    *session);
+            replay.HasValidationInput()) {
+            const EMapWorld recorded = RecordedWorld(
+                    replay, Fingerprint(replayBytes), route,
+                    prepared.Value(), identity);
+            if (recorded != mapInput.World()) {
+                mapInput.SetWorld(recorded);
+                session = std::make_unique<ReplaySimulationSession>(
+                        impl_->options.backend);
+                tmnf::simulation::ResetGameRandomSequence();
+                preload =
+                        std::make_unique<CGameCtnReplayChallengeMapPreload>();
+                preloadResult = preload->Preload(
+                        mapInput,
+                        *prepared.Value().mapAssets,
+                        *prepared.Value().decorationAssets,
+                        *session);
+            }
         }
         if (preloadResult != ReplayChallengePreloadResult::Success) {
             ValidationError error = PreloadError(preloadResult, identity);

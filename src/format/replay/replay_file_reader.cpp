@@ -70,6 +70,7 @@ constexpr Nat32 ChallengeIdentifierChunk = 0x0304300du;
 constexpr Nat32 ChallengeDecorationChunk = 0x03043011u;
 constexpr Nat32 ChallengeBlocksChunk = 0x0304301fu;
 constexpr Nat32 ChallengePostBlocksChunk = 0x03043021u;
+constexpr Nat32 TMUnlimiterChunk = 0x3f001000u;
 constexpr Nat32 ChallengeBlockStockClassId = 0x0301b000u;
 constexpr Nat32 ChallengeBlockStockChunk = 0x0301b000u;
 constexpr Nat32 ChallengeParametersClassId = 0x0305b000u;
@@ -944,6 +945,21 @@ bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
     return false;
 }
 
+// TMUnlimiter 1.3 adds its own chunk to every map the game saves while it runs,
+// the map inside a replay included. Older versions leave no trace, and version
+// 2 another chunk.
+bool HasTMUnlimiterChunk(Bytes bytes, std::size_t offset) {
+    for (; bytes.Contains(offset, 12u); ++offset) {
+        Nat32 chunkId = 0u;
+        std::size_t next = 0u;
+        if (bytes.ReadU32(offset, &chunkId) && chunkId == TMUnlimiterChunk &&
+            SkipWrapped(bytes, offset, &next)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ReplayFileReadError ParseChallengeBody(
         Bytes challengeBody,
         const GbxBodyReferenceTable &referenceTable,
@@ -987,6 +1003,8 @@ ReplayFileReadError ParseChallengeBody(
     if (!created) {
         return ReplayFileReadError::InvalidMap;
     }
+    outMetadata->savedWithTMUnlimiter =
+            HasTMUnlimiterChunk(challengeBody, cursor.Offset());
     outMetadata->mapName = std::move(header->mapName);
     outMetadata->mapIdentifier = ToReplayIdentifier(header->mapIdentifiers);
     return ReplayFileReadError::Success;

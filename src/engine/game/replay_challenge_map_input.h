@@ -91,10 +91,14 @@ public:
     // Not part of the map file: the world to build from it.
     void SetWorld(EMapWorld value);
     EMapWorld World() const;
-    // Whether the world puts this block on the ground without looking at the
-    // terrain under it.
-    bool AlwaysOnGround(const CGameCtnReplayMapInputBlock &block,
-                        const CGameCtnBlockInfo &blockInfo) const;
+    // TMUnlimiter: a block type with units for the ground and none for the air
+    // is on the ground whatever the terrain under it.
+    bool AlwaysOnGround(const CGameCtnBlockInfo &blockInfo) const;
+    // TMUnlimiter: a block with a unit outside the map stays, and attaches
+    // none of its units. The game alone removes the block.
+    bool StaysWithoutUnits(const CGameCtnReplayMapInputBlock &block,
+                           const CGameCtnBlockInfo &blockInfo,
+                           bool ground) const;
 
     const GmNat3 &Size() const;
     u32 BlockCount() const;

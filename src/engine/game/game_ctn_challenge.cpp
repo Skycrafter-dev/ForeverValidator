@@ -1386,14 +1386,16 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
                                    ctnBlock->BaseCoord(),
                                    ctnBlock->Direction());
         // The game finds a block in the air here that has no units for the
-        // air, and attaches none. TMUnlimiter replaces the test: such a block
-        // is always on the ground.
-        if (isGround == 0 && desc->OnlyStandsOnGround() &&
-            desc->GroundUnitsFit(ctnBlock->BaseCoord(),
-                                 ctnBlock->Direction(),
-                                 MapSize())) {
-            worldsDiffer_ = true;
-            isGround = world_ == EMapWorld::TMUnlimiter ? 1 : 0;
+        // air, and attaches none. TMUnlimiter replaces the test: a block with
+        // units for the ground only is always on the ground.
+        if (isGround == 0 && desc->OnlyStandsOnGround()) {
+            const bool fits = desc->UnitsFit(1,
+                                             ctnBlock->BaseCoord(),
+                                             ctnBlock->Direction(),
+                                             MapSize());
+            worldsDiffer_ = worldsDiffer_ || fits;
+            // One that does not fit has no unit in either world.
+            isGround = fits && world_ == EMapWorld::TMUnlimiter ? 1 : 0;
         }
     }
 
@@ -1411,7 +1413,10 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
                 ctnBlock->Direction(),
                 isGround);
         if (IsEditableBlockUnitCoord(*ctnBlock, offset) == 0) {
-            return 0;
+            // The game removes the block. With TMUnlimiter it stays, without
+            // any of its units.
+            worldsDiffer_ = true;
+            return world_ == EMapWorld::TMUnlimiter ? 1 : 0;
         }
     }
 

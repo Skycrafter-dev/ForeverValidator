@@ -38,7 +38,7 @@ public:
               foreign_(MakeMwNod<CGameCtnBlockInfo>()) {
         base_->AddBlock({0u, 0u, 0u}, 0, 0u, 1);
         if (knownStandsOnGround) known_->AddBlock({0u, 0u, 0u}, 0, 0u, 1);
-        if (knownIsTwoDeep) known_->AddBlock({0u, 0u, 1u}, 0, 0u, 1);
+        if (knownIsTwoDeep) known_->AddBlock({0u, 1u, 1u}, 0, 0u, 1);
         clip_->SetSourceAsset(ClipAsset());
         AddEntry("Base", "Test", EBlockType::Flat, BaseAsset());
         AddEntry("Clip",
@@ -380,8 +380,9 @@ bool TestGroundOnlyBlockInTheAir() {
     return okay;
 }
 
-// When its ground units do not all fit in the map, the block stays without any.
-bool TestGroundOnlyBlockAcrossTheMapEdge() {
+// With TMUnlimiter a block with a unit outside the map stays without units;
+// the game alone removes one on the ground.
+bool TestBlockAcrossTheMapEdge() {
     BuiltWorld map;
     BuildWorld(EMapWorld::TMUnlimiter,
                {Placement(0u, "Known", "Test", {1u, 2u, 2u}),
@@ -392,6 +393,25 @@ bool TestGroundOnlyBlockAcrossTheMapEdge() {
     }
     const CGameCtnBlock *across = map.BlockAt({1u, 2u, 2u}, false);
     const CGameCtnBlock *inside = map.BlockAt({1u, 2u, 0u}, false);
+    for (const EMapWorld world : {EMapWorld::Game, EMapWorld::TMUnlimiter}) {
+        BuiltWorld onGround;
+        BuildWorld(world, {Placement(0u, "Known", "Test", {1u, 1u, 2u})},
+                   true, &onGround);
+        const bool modded = world == EMapWorld::TMUnlimiter;
+        const CGameCtnBlock *block = onGround.built
+                ? onGround.BlockAt({1u, 1u, 2u}, false) : nullptr;
+        const CGameCtnBlock *tile = onGround.built
+                ? onGround.BlockAt({1u, 0u, 2u}, true) : nullptr;
+        if (!Check((block != nullptr) == modded &&
+                           (block == nullptr || !block->HasBlockUnits()),
+                   modded ? "TMUnlimiter's block across the edge is wrong"
+                          : "the game kept a block across the map's edge") ||
+            !Check(tile != nullptr && !tile->IsSuppressed() &&
+                           onGround.worldsDiffer,
+                   "a block across the map's edge removed the ground")) {
+            return false;
+        }
+    }
     return Check(across != nullptr && !across->HasBlockUnits(),
                  "a block across the map's edge was removed or has units") &&
            Check(inside != nullptr && inside->HasBlockUnits(),
@@ -426,7 +446,7 @@ int main() {
     const bool skipped = TestUnresolvedAuthoredBlocksAreSkipped();
     const bool ground = TestSkippedBlockKeepsGroundRemoval();
     const bool air = TestGroundOnlyBlockInTheAir();
-    const bool edge = TestGroundOnlyBlockAcrossTheMapEdge();
+    const bool edge = TestBlockAcrossTheMapEdge();
     const bool bottom = TestGroundRemovalTakesTheBottomBlock();
     return skipped && ground && air && edge && bottom ? 0 : 1;
 }
