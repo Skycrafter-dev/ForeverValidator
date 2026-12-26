@@ -1,7 +1,9 @@
 #include "format/replay/tmunlimiter_map_reader.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -645,11 +647,30 @@ void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
     if ((flags & 2u) != 0u) change.rotation = cursor.Real3();
     if ((flags & 4u) != 0u) change.scale = cursor.Real3();
     if ((flags & 8u) != 0u) {
-        const bool byScript = (cursor.U8() & 8u) != 0u;
-        contents |= TMUnlimiterMovingBlocks;
-        if (!byScript) {
-            cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 28u)} * 28u);
+        const std::uint8_t kind = cursor.U8();
+        const std::uint8_t wave = kind & 7u;
+        if (wave > static_cast<std::uint8_t>(
+                           TMUnlimiterMotion::Wave::SawDown)) {
+            cursor.Fail();
+            return;
         }
+        contents |= TMUnlimiterMovingBlocks;
+        auto motion = std::make_shared<TMUnlimiterMotion>();
+        motion->wave = static_cast<TMUnlimiterMotion::Wave>(wave);
+        const bool byScript = (kind & 8u) != 0u;
+        motion->keys.resize(byScript ? 0u
+                                     : cursor.Count(MaximumEntries, 28u));
+        for (TMUnlimiterMotion::Key &key : motion->keys) {
+            key.timeMs = cursor.U32();
+            key.position = cursor.Real3();
+            key.rotation = cursor.Real3();
+        }
+        std::stable_sort(motion->keys.begin(), motion->keys.end(),
+                         [](const TMUnlimiterMotion::Key &left,
+                            const TMUnlimiterMotion::Key &right) {
+                             return left.timeMs < right.timeMs;
+                         });
+        change.motion = std::move(motion);
     }
 }
 
@@ -687,7 +708,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             ReadPlacement20(cursor, flags, trigger.change, moves);
             if ((flags & 0x10u) != 0u) SkipIndices(cursor);
             if (groups != 0u) {
-                contents |= moves;
+                if (moves != 0u) contents |= TMUnlimiterMovingTriggers;
                 data.clips.triggerBlocks.push_back(std::move(trigger));
             }
             continue;
@@ -877,6 +898,7 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     settings.noPylons = (flags & 0x10u) != 0u;
     settings.emptyTrackBase = (flags & 0x20u) != 0u;
     if ((flags & 0x80u) != 0u) settings.contents |= TMUnlimiterRandomStart;
+    settings.motionFromRaceStart = (flags & 0x200u) != 0u;
     if (settings.decoration != ETMUnlimiterDecoration::Nothing) {
         if ((flags & 4u) != 0u) settings.decorationOffset = cursor.Real3();
         if ((flags & 8u) != 0u) settings.decorationScale = cursor.Real3();

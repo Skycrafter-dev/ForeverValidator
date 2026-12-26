@@ -12,6 +12,7 @@ ReplayMapSceneResult ReplayPhysicsWorld::ConnectMapScene(
         CTrackManiaRace &race) {
     const ReplayMapSceneResult result = mapScene.SelectCollisionZone(
             localCollisionZone_, vehicle, race, collisionZone_);
+    mapScene_ = &mapScene;
     if (result == ReplayMapSceneResult::Ready &&
         collisionZone_ == &localCollisionZone_) {
         localCollisionZone_.Reset();
@@ -37,6 +38,13 @@ void ReplayPhysicsWorld::SetSimulationTime(const ReplayControlTick &tick) {
     commandBuffer_.InstallAsCurrent();
 }
 
+void ReplayPhysicsWorld::MoveBlocks(std::uint32_t clockMs) noexcept {
+    blockClockMs_ = clockMs;
+    if (mapScene_ != nullptr) {
+        mapScene_->MoveBlocks(clockMs);
+    }
+}
+
 void ReplayPhysicsWorld::Step() {
     zone_.PhysicsStep2();
 }
@@ -52,6 +60,7 @@ ReplayPhysicsWorld::CaptureRuntimeClone() const noexcept {
                     commandBuffer_.Timer().GetSchemePeriod()),
             static_cast<std::uint32_t>(
                     commandBuffer_.Timer().GetTickTime()),
+            blockClockMs_,
     };
 }
 
@@ -59,4 +68,7 @@ void ReplayPhysicsWorld::RestoreRuntimeClone(
         const RuntimeClone &clone) noexcept {
     commandBuffer_.SetSimulationTime(
             clone.schemePeriodMs, clone.tickTimeMs);
+    if (clone.blockClockMs != blockClockMs_) {
+        MoveBlocks(clone.blockClockMs);
+    }
 }

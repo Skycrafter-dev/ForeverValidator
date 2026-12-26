@@ -4,6 +4,7 @@
 #include "simulation/backends/cuda/cuda_backend.h"
 #include "simulation/backends/cuda/cuda_vehicle_cpu_reference.h"
 #include "simulation/runtime/replay_finish_time_estimator.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -365,6 +366,19 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     std::vector<GmIso4> contactCheckShapes;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
 
+    // The game draws after a frame's ticks, and moves the blocks then.
+    void MoveBlocks(const ReplayControlTick &tick) noexcept {
+        if (definition->blockPeriodsMs.empty() ||
+            std::binary_search(definition->ticksWithoutFrame.begin(),
+                               definition->ticksWithoutFrame.end(),
+                               tick.timeMs)) {
+            return;
+        }
+        world.MoveBlocks(definition->blocksMoveFromRaceStart
+                                 ? vehicle.RaceTimeMs(tick.timeMs)
+                                 : definition->raceClockMs + tick.timeMs);
+    }
+
     // A tick's contact checks, logged afresh while asked (let go once the
     // step is done).
     void BeginContactChecks() {
@@ -504,6 +518,11 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
             BuildReplayValidationSpawnLocation(
                     spawnLocation, validationSeed));
     state.vehicle.RunStartTriggers(firstTick, state.body);
+    state.world.MoveBlocks(
+            definition.blocksMoveFromRaceStart
+                    ? 0u
+                    : definition.raceClockMs + firstTick.timeMs -
+                              firstTick.periodMs);
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -603,6 +622,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -687,6 +707,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -793,6 +814,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;

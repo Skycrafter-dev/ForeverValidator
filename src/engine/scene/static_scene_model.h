@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -8,7 +9,9 @@
 #include "engine/core/gm_types.h"
 #include "engine/physics/dynamics/hms_item.h"
 #include "engine/game/replay_checkpoint_trigger.h"
+#include "engine/game/tmunlimiter_map.h"
 #include "engine/resources/static_solid_asset.h"
+#include "engine/scene/tmunlimiter_motion.h"
 enum class StaticScenePurpose {
     Environment,
     PlacedBlock,
@@ -58,6 +61,9 @@ public:
     void SetBoundsRotation(const std::optional<GmMat3> &rotation);
     const std::optional<GmMat3> &BoundsRotation() const;
     GmVec3 BoostAxis() const;
+    // A model that moves leaves WorldIso() from the first step on.
+    void SetMover(TMUnlimiterMover mover);
+    const std::optional<TMUnlimiterMover> &Mover() const;
 
     void SetCheckpoint(
             CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity identity,
@@ -75,6 +81,7 @@ private:
     std::optional<CHmsItem::Properties> itemProperties_;
     float forwardLength_ = 1.0f;
     std::optional<GmMat3> boundsRotation_;
+    std::optional<TMUnlimiterMover> mover_;
     std::optional<CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity>
             checkpointIdentity_;
     std::optional<GmIso4> checkpointSpawnIso_;

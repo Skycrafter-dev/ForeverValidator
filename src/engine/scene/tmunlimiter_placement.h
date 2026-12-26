@@ -23,6 +23,9 @@ enum class TMUnlimiterBlockPart {
     Helper,
 };
 
+// An angle in radians with the last digits the mod gets.
+float TMUnlimiterRadians(float degrees);
+
 // Whether version 1.3.0.2 turns the block to other last digits than the others.
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change);
 

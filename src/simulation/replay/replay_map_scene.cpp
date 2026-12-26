@@ -183,6 +183,11 @@ ReplayMapSceneResult ReplayMapScene::SelectCollisionZone(
     return ReplayMapSceneResult::Ready;
 }
 
+void ReplayMapScene::MoveBlocks(std::uint32_t clockMs) {
+    staticCorpuses_.MoveTo(clockMs);
+    dedicatedCollisionCorpuses_.MoveTo(clockMs);
+}
+
 bool ReplayMapScene::FirstStartLineSpawnLocation(GmIso4 &location) const {
     std::optional<GmIso4> spawn =
             blockPlacements_.FirstSurvivingStartLineSpawn();

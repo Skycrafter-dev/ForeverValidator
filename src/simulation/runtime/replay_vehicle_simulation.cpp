@@ -100,23 +100,26 @@ void ReplayVehicleSimulation::UpdateBody() noexcept {
     SetWheelScale(CurrentSetup().scale);
   }
 }
+std::uint32_t
+ReplayVehicleSimulation::RaceTimeMs(std::uint32_t timeMs) const noexcept {
+  return raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
+             ? timeMs - *raceStartTimeMs_
+             : 0u;
+}
+
 void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
                                            ReplayVehicleBody &body) {
   if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
       (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
     return;
   }
-  // The race's time is 0 during the countdown.
-  const std::uint32_t raceTimeMs =
-      raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
-          ? timeMs - *raceStartTimeMs_
-          : 0u;
   CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
   GmVec3 localSpeed;
   body.Dyna().GetLocalLinearSpeed(localSpeed);
   const RaceCarUpdate update = raceClips_->Advance(
       {state.rotation, state.position},
-      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale, raceTimeMs,
+      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
+      RaceTimeMs(timeMs),
       raceClipProgress_, state.linearSpeed);
   if (update.setup) {
     InstallCurrentSetup();

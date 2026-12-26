@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -432,6 +433,21 @@ RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
                              cellSize, vehicle);
 }
 
+void SetBlockMotion(const CGameCtnReplayMapInput &map,
+                    ReplaySimulationDefinition &definition) {
+    std::set<std::uint32_t> periodsMs;
+    for (const CGameCtnReplayMapInputBlock &block : map.Blocks()) {
+        if (block.Change() && block.Change()->motion != nullptr &&
+            !block.Change()->motion->keys.empty()) {
+            periodsMs.insert(block.Change()->motion->keys.back().timeMs);
+        }
+    }
+    periodsMs.erase(0u);
+    definition.blockPeriodsMs.assign(periodsMs.begin(), periodsMs.end());
+    definition.blocksMoveFromRaceStart =
+            map.TMUnlimiter().motionFromRaceStart;
+}
+
 // Whether an engine lets a map's clips change the car.
 constexpr bool FollowsRaceClips(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
@@ -439,6 +455,11 @@ constexpr bool FollowsRaceClips(SimulationBackend backend) {
            backend == SimulationBackend::Cuda ||
            backend == SimulationBackend::Hip ||
            backend == SimulationBackend::Twin;
+}
+
+constexpr bool FollowsMovingBlocks(SimulationBackend backend) {
+    return backend == SimulationBackend::Reference ||
+           backend == SimulationBackend::OptimizedCpu;
 }
 
 // What a map has that `backend` does not simulate.
@@ -454,6 +475,7 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
             {TMUnlimiterScripts, TMUnlimiterFeature::Scripts},
             {TMUnlimiterRandomStart, TMUnlimiterFeature::RandomStart},
             {TMUnlimiterUnknown, TMUnlimiterFeature::Unknown},
+            {TMUnlimiterMovingTriggers, TMUnlimiterFeature::MovingBlocks},
     };
     const TMUnlimiterMapSettings &settings = replay.MapInput().TMUnlimiter();
     std::uint32_t contents = settings.contents & ~SimulatedTMUnlimiterContents;
@@ -465,9 +487,16 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
         RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput()))) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
+    if (FollowsMovingBlocks(backend)) {
+        contents &= ~static_cast<std::uint32_t>(TMUnlimiterMovingBlocks);
+    }
     std::vector<TMUnlimiterFeature> features;
     for (const auto &[content, feature] : Features) {
-        if ((contents & content) != 0u) features.push_back(feature);
+        if ((contents & content) != 0u &&
+            std::find(features.begin(), features.end(), feature) ==
+                    features.end()) {
+            features.push_back(feature);
+        }
     }
     return features;
 }
@@ -1529,6 +1558,7 @@ void SetRecordedDrive(RecordedDrive drive,
                       ReplaySimulationDefinition &definition) {
     definition.raceClockMs = drive.raceClockMs;
     definition.raceClips.startDelays = std::move(drive.clipStartDelays);
+    definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
 }
 
 // Builds the map and drives the recorded input on it, compared with the ghost.
@@ -1578,6 +1608,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     }
     definition.Value().raceClips = RaceClipsOf(
             mapInput, preload.CellSize(), definition.Value().vehicle);
+    SetBlockMotion(mapInput, definition.Value());
     definition.Value().optimizedCpuStadiumSpecializationsEnabled =
             route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
 
@@ -1622,7 +1653,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
                                   configuration),
                 definition.Value());
         if (definition.Value().raceClockMs != 0u ||
-            !definition.Value().raceClips.startDelays.empty()) {
+            !definition.Value().raceClips.startDelays.empty() ||
+            !definition.Value().ticksWithoutFrame.empty()) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
         }
@@ -3862,6 +3894,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         }
         definition.Value().raceClips = RaceClipsOf(
                 mapInput, preload->CellSize(), definition.Value().vehicle);
+        SetBlockMotion(mapInput, definition.Value());
         definition.Value().optimizedCpuStadiumSpecializationsEnabled =
                 route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
         session->ActivateStaticScene();

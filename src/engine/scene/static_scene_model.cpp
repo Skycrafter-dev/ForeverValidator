@@ -62,6 +62,14 @@ GmVec3 StaticSceneModel::BoostAxis() const {
             forward.z * forwardLength_};
 }
 
+void StaticSceneModel::SetMover(TMUnlimiterMover mover) {
+    mover_ = std::move(mover);
+}
+
+const std::optional<TMUnlimiterMover> &StaticSceneModel::Mover() const {
+    return mover_;
+}
+
 void StaticSceneModel::SetCheckpoint(
         CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity identity,
         std::optional<GmIso4> spawnIso) {

@@ -101,6 +101,15 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
+        {"tmunlimiter-20-moving-finish.Replay.Gbx",
+         "a finish line that flies ahead of the car, its trigger with it",
+         MapWorld::Game},
+        {"tmunlimiter-20-moving-block.Replay.Gbx",
+         "a block that moves and turns, seen from frame to frame",
+         MapWorld::Game},
+        {"tmunlimiter-20-moving-clock.Replay.Gbx",
+         "moving blocks whose clock ran for an unknown time before the race",
+         MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
          "checkpoints that count without a collision", MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-other-environments.Replay.Gbx",
@@ -131,6 +140,7 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-car-size.Replay.Gbx", {}},
         // Its map brings the model of one of its blocks along.
         {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
+        {"tmunlimiter-20-moving-finish.Replay.Gbx", {}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 
