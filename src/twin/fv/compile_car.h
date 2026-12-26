@@ -25,10 +25,23 @@ namespace tw::fv {
 bool CompileCarForceConsts(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,
                            tw::model::CarForceConsts *out, std::string *diag, std::size_t setup = 0u);
 
-// A TMUnlimiter map's clips and triggers (race_clip_cars.h): the constants of every car they can lead to, none without
-// clips. setup: that car's number in RaceClipPlan (0: the original one).
-bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,
-                         std::vector<tw::model::CarForceConsts> *cars, std::string *diag);
+// The cars that a TMUnlimiter map's clips and triggers can make (race_clip_cars.h), the original one first; none
+// without clips. A new setup of the car leaves its body and its engine's limit as they are until something updates them:
+// each combination that can come up is a car of its own.
+struct RaceClipCars {
+    struct Car {
+        std::uint32_t setup;    // its number in RaceClipPlan
+        std::uint32_t body;     // the setup that its mass, centre of mass, inertia and angular damping are from
+        std::uint32_t engine;   // the setup that its engine's limit is from
+        bool operator==(const Car &o) const { return setup == o.setup && body == o.body && engine == o.engine; }
+    };
+    std::vector<Car> cars;
+    std::vector<tw::model::CarForceConsts> constants;   // of each
+    std::vector<std::uint32_t> next;                    // [car * actions + action], as RaceClipPlan::nextSetup
+    std::vector<std::uint32_t> afterRespawn;            // of each; empty: always the original car
+};
+bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, RaceClipCars *out,
+                         std::string *diag);
 
 // Water zone cells are copied into `cells` (the zone points into it).
 bool CompileWaterZone(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg,

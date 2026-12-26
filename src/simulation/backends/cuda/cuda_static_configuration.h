@@ -199,6 +199,8 @@ struct CudaCarSetup {
     ReplayDynaParameters dynaParameters{};
     CudaVehicleTuning tuning{};
     float linearSpeedCap = 0.0f;
+    VehicleWheelSetDefinition wheels{};  // where they stand on a car this size
+    float scale = 1.0f;
 };
 
 struct CudaHostStaticConfiguration {
@@ -297,7 +299,14 @@ struct CudaPackedStaticConfigurationHeader {
     CudaPackedRaceClips raceClips{};
     float linearSpeedCap = 0.0f;  // only with race clips
     std::uint32_t raceClockMs = 0u;
+    float carScale = 1.0f;
+    std::uint32_t reserved = 0u;
 };
+
+// The car's collision shapes, `scale` times as large and as far from its origin
+// (ReplayVehicleCollisionModel::SetScale; the wheels' shapes follow the wheels).
+std::vector<CudaVehicleCollisionShape> ScaledCollisionShapes(
+        std::vector<CudaVehicleCollisionShape> shapes, float scale);
 
 bool PackCudaStaticConfiguration(
         const CudaHostStaticConfiguration &source,

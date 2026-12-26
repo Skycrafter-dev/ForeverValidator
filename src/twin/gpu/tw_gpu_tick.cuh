@@ -32,6 +32,7 @@ struct DevPacks {
     const race::TwRaceMap *race;
     DevWorld w;
     const model::TwinRaceClips *clips = nullptr;   // null: k for the whole race
+    const CarShapesG *shapes = nullptr;            // one a setup when the clips change the car's size, else null (w.car)
 };
 
 __device__ __forceinline__ const model::CarForceConsts &CarOf(const DevPacks &P, const model::TwinState &s) {
@@ -59,8 +60,9 @@ __device__ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, std
 #define TW_GPU_INLINE_DETECT 1
 #endif
 constexpr bool kInlineDetect = TW_GPU_INLINE_DETECT != 0;   // kInline: the collision inlined too (Detect)
-// K: the car's constants (*P.k, or the same bytes in constant memory: tw_gpu_session.cu).
-template <bool kInline = false>
+// K: the car's constants (*P.k, or the same bytes in constant memory: tw_gpu_session.cu). kClips: P may be a map whose
+// clips change the car.
+template <bool kInline = false, bool kClips = false>
 __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarForceConsts &K, model::TwinState &s, const model::CarTickIn &in, float h,
                                          model::RespTick &respTick, race::TwRaceEvents &raceEv, GpuContacts &contacts, std::uint32_t *lost,
                                          unsigned long long *clk) {
@@ -83,6 +85,8 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
             Detect(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
         else
             DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+    } else if (kClips && P.shapes != nullptr) {
+        DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
     } else {
         DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
     }
@@ -113,10 +117,10 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         race::TwRaceOnTriggerHits(*P.race, s, hits, resp.triggerCount, raceEv);
     }
 }
-template <bool kInline = false>
+template <bool kInline = false, bool kClips = false>
 __device__ __forceinline__ void RunSubstep(const DevPacks &P, model::TwinState &s, const model::CarTickIn &in, float h, model::RespTick &respTick,
                                         race::TwRaceEvents &raceEv, GpuContacts &contacts, std::uint32_t *lost, unsigned long long *clk) {
-    RunSubstepK<kInline>(P, CarOf(P, s), s, in, h, respTick, raceEv, contacts, lost, clk);
+    RunSubstepK<kInline, kClips>(P, CarOf(P, s), s, in, h, respTick, raceEv, contacts, lost, clk);
 }
 
 // RunTick: `contacts` and `finishStart` are the thread's scratch; *substeps counts the substeps run.
@@ -150,7 +154,7 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
         if (track) finishStart = s;
         const long long c1 = clock64();
         if (clk != nullptr) clk[4] += static_cast<unsigned long long>(c1 - c0);
-        RunSubstep(P, s, in, h, respTick, raceEv, contacts, lost, clk);
+        RunSubstep<false, true>(P, s, in, h, respTick, raceEv, contacts, lost, clk);
         if (clk != nullptr) clk[5] += static_cast<unsigned long long>(clock64() - c1);
         if (track && s.raceCompleted) {
             found = true;
@@ -171,7 +175,7 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
         model::TwinState q = finishStart;
         race::TwRaceEvents ev{};
         model::RespTick rt{};
-        RunSubstep(P, q, in, partial, rt, ev, contacts, lost, nullptr);
+        RunSubstep<false, true>(P, q, in, partial, rt, ev, contacts, lost, nullptr);
         return q.raceCompleted != 0u;
     };
     const race::TwFinishSubstep sub{s.tickMs, startSeconds, duration};

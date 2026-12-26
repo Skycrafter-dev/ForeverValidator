@@ -61,12 +61,26 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         if (diag) *diag = "twin car: " + why;
         return false;
     }
-    if (!CompileRaceClipCars(*cfg, &out->clipCars, &why)) {
+    RaceClipCars cars;
+    if (!CompileRaceClipCars(*cfg, &cars, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
     }
+    if (!CompileRaceClipShapes(*cfg, cars.cars, &out->clipShapes, &out->clipScales, &why)) {
+        if (diag) *diag = "twin car shapes: " + why;
+        return false;
+    }
+    out->clipCars = std::move(cars.constants);
     if (!out->clipCars.empty()) {
+        out->clipCarOrigins = std::move(cars.cars);
+        out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
+        if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
+        if (!out->clipShapes.empty()) {
+            out->clips.shapes = out->clipShapes.data();
+            out->clips.scales = out->clipScales.data();
+        }
         out->clipPlan = cfg->raceClips;
+        out->clipPlan.nextSetup = std::move(cars.next);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
@@ -134,6 +148,13 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->collisionAtlas.reset(new tw::atlas::AtlasCollision());
         if (!out->collisionAtlas->Init(out->view, out->shapes, &why)) {
             if (diag) *diag = "twin collision (atlas): " + why;
+            return false;
+        }
+    }
+    if (out->clips.shapes != nullptr) {
+        out->collisionSized = std::make_unique<cch::SizedCollision>();
+        if (!out->collisionSized->Init(out->view, out->clips, choice, out->collision, out->collisionC, &why)) {
+            if (diag) *diag = "twin collision (car sizes): " + why;
             return false;
         }
     }

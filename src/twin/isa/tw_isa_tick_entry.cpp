@@ -21,6 +21,7 @@
 #include "policy.h"
 #include "twin_lane_stages.h"
 #include "tw_collision_choice.h"
+#include "tw_sized_collision.h"
 #include "tw_exact_fast.h"
 #include "tw_fpenv.h"
 #include "tw_math.h"
@@ -41,6 +42,7 @@ struct Instance {
     collide::ExactCollision collision;
     collide_c::CcCollision collisionC;   // C's stage: "c" (the product default) or a C experiment (tw_collision_choice.h)
     std::unique_ptr<atlas::AtlasCollision> collisionAtlas;   // E's atlas stage ("atlas")
+    std::unique_ptr<collision_choice::SizedCollision> collisionSized;   // a car whose size changes: that stage for each
     const step::CollisionStage *stage = nullptr;
     step::Model model;
 };
@@ -115,6 +117,16 @@ void *Create(const isa::TickInputs &in, const char **diagnostic) {
             return nullptr;
         }
         instance->stage = instance->collisionAtlas.get();
+    }
+    if (in.clips != nullptr && in.clips->shapes != nullptr) {
+        instance->collisionSized.reset(new (std::nothrow) collision_choice::SizedCollision());
+        if (!instance->collisionSized ||
+            !instance->collisionSized->Init(*in.view, *in.clips, choice, instance->collision, instance->collisionC, &error)) {
+            delete instance;
+            if (diagnostic) *diagnostic = "twin isa: collision stage (car sizes) init failed";
+            return nullptr;
+        }
+        instance->stage = instance->collisionSized.get();
     }
     instance->model.collision = instance->stage;
     return instance;

@@ -622,7 +622,7 @@ target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
 target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
 set(TW_RACE_CLIP_REPLAYS "")
-foreach(name 11-clip-frames 11-clips 20-trigger-mass)
+foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass)
     list(APPEND TW_RACE_CLIP_REPLAYS "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
 endforeach()
 add_test(NAME forevervalidator-twin-race-clips COMMAND forevervalidator-twin-race-clips-tests ${TW_RACE_CLIP_REPLAYS})

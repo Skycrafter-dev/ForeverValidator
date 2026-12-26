@@ -123,6 +123,8 @@ struct HostWorld {
 };
 
 // The flat world from C's stage's world pack and the car shapes (tw_gpu_world.cpp).
+// Cars' shapes as BuildHostWorld puts its car's into the world.
+std::vector<CarShapesG> DeviceShapes(const collide::CarShapes *cars, std::uint32_t count);
 bool BuildHostWorld(const world::WorldPackView &view, const collide::CarShapes &car, HostWorld *w, std::string *error);
 
 }  // namespace tw::gpu

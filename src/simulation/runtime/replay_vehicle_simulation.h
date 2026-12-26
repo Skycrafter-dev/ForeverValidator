@@ -29,6 +29,7 @@ public:
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
+        float carScale = 1.0f;  // of the setup in raceClips
         std::optional<std::uint32_t> raceStartTimeMs;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);

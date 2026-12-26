@@ -138,7 +138,6 @@ private:
     EMapWorld world_ = EMapWorld::Game;
     TMUnlimiterMapSettings tmUnlimiter_;
     bool worldsDiffer_ = false;
-    bool gameRemovesBlocks_ = false;
 
     bool IsActiveBlock(const CGameCtnBlock *block) const;
     void RebindSuppressedBlocksAfterRemoval(CGameCtnBlock *block);
@@ -163,7 +162,6 @@ public:
     bool WorldsDiffer(void) const;
     // Whether the game alone would remove blocks of the map: it cannot have
     // been made without TMUnlimiter.
-    bool GameRemovesBlocks(void) const;
     GmNat3 MapSize(void) const;
     u32 MapHeight(void) const;
     float CollectionSquareSize(void) const;

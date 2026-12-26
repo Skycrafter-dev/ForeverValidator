@@ -33,6 +33,7 @@ constexpr std::uint32_t Batches = 3u;
 const char *const Replays[] = {
         "tmunlimiter-11-clip-frames.Replay.Gbx",
         "tmunlimiter-12-clip-start.Replay.Gbx",
+        "tmunlimiter-20-car-size.Replay.Gbx",
         "tmunlimiter-20-trigger-mass.Replay.Gbx",
         "tmunlimiter-20-trigger-push.Replay.Gbx",
         "tmunlimiter-20-trigger-boost.Replay.Gbx",
@@ -42,7 +43,7 @@ const char *const Replays[] = {
 
 bool InTwinTest(const char *replay) {
     return std::strstr(replay, "clip-frames") != nullptr ||
-           std::strstr(replay, "trigger-push") != nullptr;
+           std::strstr(replay, "car-size") != nullptr;
 }
 
 struct Engine {

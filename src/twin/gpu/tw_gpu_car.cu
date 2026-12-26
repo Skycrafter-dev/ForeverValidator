@@ -59,9 +59,19 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
         if (!d->clipCars.Put(c.cars, sizeof(model::CarForceConsts) * c.carCount, error) || !put(t.sideEffects, t.sideEffectCount) ||
             !put(t.nextSetup, static_cast<std::size_t>(c.carCount) * t.sideEffectCount) || !put(t.clips, c.clipCount) ||
             !put(t.clipAtCell, cells) || !put(t.boxes, t.boxCount) || !put(t.boxGroups, c.boxGroupCount) ||
-            !put(t.groups, c.groupCount) || !put(t.startDelays, t.startDelayCount))
+            !put(t.groups, c.groupCount) || !put(t.startDelays, t.startDelayCount) ||
+            !put(c.afterRespawn, c.afterRespawn != nullptr ? c.carCount : 0u))
             return false;
         c.cars = static_cast<const model::CarForceConsts *>(d->clipCars.ptr);
+        if (c.shapes != nullptr) {
+            const std::vector<CarShapesG> shapes = DeviceShapes(c.shapes, c.carCount);
+            if (!d->clipShapes.Put(shapes.data(), sizeof(CarShapesG) * shapes.size(), error) ||
+                !d->clipScales.Put(c.scales, sizeof(float) * c.carCount, error))
+                return false;
+            d->shapes = static_cast<const CarShapesG *>(d->clipShapes.ptr);
+            d->scales = static_cast<const float *>(d->clipScales.ptr);
+            c.scales = d->scales;
+        }
         if (!d->clips.Put(&c, sizeof c, error)) return false;
         d->c = static_cast<const model::TwinRaceClips *>(d->clips.ptr);
     }

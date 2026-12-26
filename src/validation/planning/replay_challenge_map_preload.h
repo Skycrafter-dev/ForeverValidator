@@ -41,7 +41,9 @@ public:
             ReplaySimulationSession &simulationSession);
     const std::optional<ReplayWaterDefinition> &WaterDefinition(void) const;
     bool WorldsDiffer(void) const;
-    bool GameRemovesBlocks(void) const;
+    // Whether a unit of a block lies outside the map, going by how the map
+    // stores the block: on the ground or in the air.
+    bool BlockOutsideMap(void) const;
     // The size of the collection's grid cells, zero before the map is loaded.
     GmVec3 CellSize(void) const;
 
@@ -53,12 +55,13 @@ private:
     ReplaySceneDefinition sceneDefinition{};
     bool sceneDefinitionReady = false;
     bool worldsDiffer = false;
-    bool gameRemovesBlocks = false;
+    bool blockOutsideMap = false;
     std::optional<ReplayWaterDefinition> waterDefinition;
 
     ReplayChallengePreloadResult PreloadMapInput(
             CGameCtnChallenge &challenge);
     ReplayChallengePreloadResult PreloadSceneDefinition();
+    bool FindBlockOutsideMap() const;
     ReplayChallengePreloadResult PreloadChallengeConstruction();
     ReplayChallengePreloadResult PreloadStaticSolidSources(
             CGameCtnChallengeConstruction &construction);

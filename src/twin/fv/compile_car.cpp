@@ -1,6 +1,7 @@
 // Twin FV adapter: CarForceConsts from CudaHostStaticConfiguration.
 #include "compile_car.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -132,8 +133,9 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
 
     // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857)
     float zmin = 0.0f, zmax = 0.0f;
+    const auto &wheels = original ? cfg.wheels : cfg.carSetups[setup].wheels;
     for (int w = 0; w < 4; ++w) {
-        const auto &d = cfg.wheels.wheels[static_cast<std::size_t>(w)];
+        const auto &d = wheels.wheels[static_cast<std::size_t>(w)];
         const auto &p = d.restSurfacePose.translation;
         k.wheel[w].rest[0] = p.x;
         k.wheel[w].rest[1] = p.y;
@@ -375,38 +377,73 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
 
 namespace {
 
-// The part of a car that only CSceneVehicleCar::UpdateBodyFromTuning changes. TwinState does not carry it: two setups
-// agree in it unless the action between them has the update.
 bool SameBody(const CarForceConsts &a, const CarForceConsts &b) {
-    return a.mass == b.mass && a.angularDampingScale == b.angularDampingScale && a.engine.rpmMax == b.engine.rpmMax &&
+    return a.mass == b.mass && a.angularDampingScale == b.angularDampingScale &&
            std::memcmp(a.com, b.com, sizeof a.com) == 0 &&
            std::memcmp(a.inertiaInvBody, b.inertiaInvBody, sizeof a.inertiaInvBody) == 0;
 }
 
+void TakeBody(const CarForceConsts &from, CarForceConsts *car) {
+    car->mass = from.mass;
+    car->invMass = from.invMass;
+    car->angularDampingScale = from.angularDampingScale;
+    std::memcpy(car->com, from.com, sizeof car->com);
+    std::memcpy(car->inertiaInvBody, from.inertiaInvBody, sizeof car->inertiaInvBody);
+}
+
 }  // namespace
 
-bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, std::vector<CarForceConsts> *cars, std::string *diag) {
+bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, RaceClipCars *out, std::string *diag) {
     const RaceClipPlan &plan = cfg.raceClips;
-    cars->clear();
+    *out = {};
     if (!plan.Active()) return true;
     const std::size_t actions = plan.sideEffects.size();
-    if (cfg.carSetups.size() > 0xFFFFu || plan.clips.size() >= 0xFFFFu || plan.startDelays.size() > 0xFFFFu ||
-        plan.nextSetup.size() != cfg.carSetups.size() * actions) {
+    const std::size_t setupCount = cfg.carSetups.size();
+    constexpr std::size_t kLimit = 0xFFFFu;   // RaceClipState counts in 16 bits
+    const auto refuse = [&] {
         if (diag) *diag = "race clips: tables outside the twin's limits";
         return false;
+    };
+    if (setupCount == 0u || setupCount > kLimit || plan.clips.size() >= kLimit || plan.startDelays.size() > kLimit ||
+        plan.nextSetup.size() != setupCount * actions)
+        return refuse();
+    std::vector<CarForceConsts> setups(setupCount);
+    // the first setup with the same body, and with the same engine limit
+    std::vector<std::uint32_t> bodyOf(setupCount), engineOf(setupCount);
+    for (std::size_t setup = 0; setup < setupCount; ++setup) {
+        if (!CompileCarForceConsts(cfg, &setups[setup], diag, setup)) return false;
+        std::uint32_t &body = bodyOf[setup], &engine = engineOf[setup];
+        while (!SameBody(setups[body], setups[setup])) ++body;
+        while (setups[engine].engine.rpmMax != setups[setup].engine.rpmMax) ++engine;
     }
-    cars->resize(cfg.carSetups.size());
-    for (std::size_t setup = 0; setup < cars->size(); ++setup)
-        if (!CompileCarForceConsts(cfg, &(*cars)[setup], diag, setup)) return false;
-    for (std::size_t setup = 0; setup < cars->size(); ++setup)
+    const auto carNumber = [&](const RaceClipCars::Car &car) {
+        const std::size_t number = static_cast<std::size_t>(
+                std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
+        if (number == out->cars.size()) out->cars.push_back(car);
+        return static_cast<std::uint32_t>(number);
+    };
+    carNumber({0u, bodyOf[0], engineOf[0]});
+    bool original = true;
+    for (std::size_t i = 0; i < out->cars.size(); ++i) {
+        if (out->cars.size() > kLimit) return refuse();
+        const RaceClipCars::Car car = out->cars[i];
+        CarForceConsts constants = setups[car.setup];
+        TakeBody(setups[car.body], &constants);
+        constants.engine.rpmMax = setups[car.engine].engine.rpmMax;
+        out->constants.push_back(constants);
         for (std::size_t action = 0; action < actions; ++action) {
-            const std::size_t next = plan.nextSetup[setup * actions + action];
-            if (next >= cars->size() ||
-                (!plan.sideEffects[action].updatesBody && !SameBody((*cars)[setup], (*cars)[next]))) {
-                if (diag) *diag = "race clips: an action changes the car's body without updating it";
-                return false;
-            }
+            const std::uint32_t setup = plan.nextSetup[car.setup * actions + action];
+            if (setup >= setupCount) return refuse();
+            out->next.push_back(plan.sideEffects[action].updatesBody
+                                        ? carNumber({setup, bodyOf[setup], engineOf[setup]})
+                                        : carNumber({setup, car.body, car.engine}));
         }
+        // ReplayVehicleSimulation::Respawn: triggers update the original car, clips give the body of the car as it is
+        const std::uint32_t after = plan.WaitsForStart() ? 0u : carNumber({0u, bodyOf[car.setup], car.engine});
+        out->afterRespawn.push_back(after);
+        original = original && after == 0u;
+    }
+    if (original) out->afterRespawn.clear();
     return true;
 }
 

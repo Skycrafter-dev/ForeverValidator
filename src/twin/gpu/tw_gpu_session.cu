@@ -801,7 +801,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
     {
         const CarPacks::Dev *car = d->car.dev();
         const CollisionPacks::Dev *col = d->collision.dev();
-        const DevPacks packs{car->k, car->w, car->r, col->w, car->c};
+        const DevPacks packs{car->k, car->w, car->r, col->w, car->c, car->shapes};
         if (!d->packs.Put(&packs, sizeof packs, error)) return false;
     }
     if (TW_GPU_CONST_CAR != 0 && clips == nullptr) {   // the lane runner's car constants in constant memory (one car per device at a time): the
@@ -1120,7 +1120,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         return false;
     const CarPacks::Dev *car = d.car.dev();
     const CollisionPacks::Dev *col = d.collision.dev();
-    const DevPacks packs{car->k, car->w, car->r, col->w, car->c};
+    const DevPacks packs{car->k, car->w, car->r, col->w, car->c, car->shapes};
     if (!Check(cudaMemcpyAsync(js.dJobs.b.ptr, js.hJobs.p, sizeof(SearchJob) * n, cudaMemcpyHostToDevice, js.stream), "jobs H2D", error) ||
         (controlCount != 0u && !Check(cudaMemcpyAsync(js.dControls.b.ptr, js.hControls.p, sizeof(std::uint32_t) * controlCount,
                                                       cudaMemcpyHostToDevice, js.stream),
@@ -1128,6 +1128,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         !Check(cudaMemsetAsync(js.stats.ptr, 0, sizeof(KernelStats), js.stream), "stats", error))
         return false;
     JudgeConfig config = given;
+    config.carScales = car->scales;
     if (d.stuntSeed.bytes != 0u && config.scoringCount == 0u) {
         if (config.targets == 0u || n > js.stuntJobs.bytes / sizeof(stunt_judge::CandidateSidecar) ||
             controlCount != js.stuntControlCount ||
@@ -1378,13 +1379,14 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         !Check(cudaMemsetAsync(js.tail.ptr, 0, sizeof(unsigned long long) * 2u * (js.space.lanes / 32u), js.stream), "tail", error))
         return false;
     JudgeConfig judged = config;   // (targets: no scripted objectives on this path)
+    judged.carScales = d.car.dev()->scales;
     if (judged.targets != 0u) {
         judged.evaluator = d.evaluator.ptr;
         judged.condition = d.condition.ptr;
         judged.scripted = nullptr;
     }
     cudaEventRecord(js.e0, js.stream);
-    const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w, d.car.dev()->c};   // M: by value (__grid_constant__)
+    const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w, d.car.dev()->c, d.car.dev()->shapes};   // M: by value (__grid_constant__)
     const auto kernel = d.Lanes();
     kernel<<<blocks, js.space.threads, 0, js.stream>>>(
             packs, judged, jobs, static_cast<std::uint32_t>(maxJobs),

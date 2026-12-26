@@ -40,8 +40,27 @@ bool CGameCtnReplayChallengeMapPreload::WorldsDiffer(void) const {
     return worldsDiffer;
 }
 
-bool CGameCtnReplayChallengeMapPreload::GameRemovesBlocks(void) const {
-    return gameRemovesBlocks;
+bool CGameCtnReplayChallengeMapPreload::BlockOutsideMap(void) const {
+    return blockOutsideMap;
+}
+
+bool CGameCtnReplayChallengeMapPreload::FindBlockOutsideMap() const {
+    for (const ReplaySceneBlockDefinition &definition :
+         sceneDefinition.Blocks()) {
+        const CGameCtnBlockInfo *info = definition.BlockInfo();
+        const CGameCtnReplayMapInputBlock *block =
+                info != nullptr && definition.IsAuthored()
+                        ? mapInput.FindBlock(*definition.PlacementId())
+                        : nullptr;
+        if (block == nullptr) continue;
+        const bool ground =
+                block->Placement().MobilFamily() == BlockMobilFamily::Ground;
+        if (!info->UnitsFit(ground ? 1 : 0, block->Coordinate(),
+                            block->Direction(), mapInput.Size())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ReplayChallengePreloadResult
@@ -78,7 +97,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
         simulationSession != nullptr) {
         CGameCtnChallenge *challenge = load.construction.Challenge();
         worldsDiffer = challenge->WorldsDiffer();
-        gameRemovesBlocks = challenge->GameRemovesBlocks();
+        blockOutsideMap = FindBlockOutsideMap();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(

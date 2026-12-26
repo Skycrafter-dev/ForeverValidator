@@ -243,11 +243,54 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
+struct MapAlone {
+    const char *file;
+    MapWorld world;
+};
+
+// Maps without any recording.
+const MapAlone MapsAlone[] = {
+        {"plain.Challenge.Gbx", MapWorld::Game},
+        {"tmunlimiter-04-other-environments.Challenge.Gbx",
+         MapWorld::TMUnlimiter},
+        {"tmunlimiter-12-moved.Challenge.Gbx", MapWorld::TMUnlimiter},
+        {"tmunlimiter-13-moved.Challenge.Gbx", MapWorld::TMUnlimiter13},
+        {"tmunlimiter-20-scaled.Challenge.Gbx", MapWorld::Game},
+};
+
+bool Recognizes(const std::string &packs, const std::string &maps,
+                const MapAlone &map) {
+    const auto fail = [&map](const std::string &problem) {
+        std::cerr << map.file << ": " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(maps + "/" + map.file);
+    if (bytes.empty()) return fail("file missing");
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+    options.simulationHorizonMs = 1000u;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = map.file;
+    const auto loaded =
+            sandbox.LoadScenario({bytes.data(), bytes.size()}, identity);
+    if (!loaded) return fail(loaded.Error().diagnostic);
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return fail(scene.Error().diagnostic);
+    return scene.Value().raceRules.mapWorld == map.world ||
+           fail("recognised for another world");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [reference|optimized-cpu|sandbox, and -1 to -4: a quarter
-    // of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -4:
+    // a quarter of the replays, so that no test takes long]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -268,6 +311,12 @@ int main(int argc, char **argv) {
     const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (packs == nullptr) return passed ? 77 : 1;
     const std::string tracks = std::string(argv[1]) + "/Tracks";
+    if (only.empty() || only == "maps") {
+        for (const MapAlone &map : MapsAlone) {
+            passed = Recognizes(packs, std::string(argv[1]) + "/../maps",
+                                map) && passed;
+        }
+    }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
         const std::string quarter = "-" + std::to_string(next++ % 4u + 1u);

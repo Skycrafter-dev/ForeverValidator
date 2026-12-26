@@ -67,6 +67,7 @@ public:
     // What TMUnlimiter changed about the block; nothing for the game's own.
     const std::optional<TMUnlimiterBlockChange> &Change() const;
     void SetChange(const TMUnlimiterBlockChange &value);
+    void ClearChange();
     void SetCoordinate(const GmNat3 &value);
     // TMUnlimiter: the author of a block type that is known to be no game's
     // own. Most maps only have the type's name.
@@ -102,7 +103,9 @@ public:
 
     void Clear();
 
-    // Not part of the map file: the world to build from it.
+    // Not part of the map file: the world to build from it. The game knows
+    // nothing of what TMUnlimiter up to 1.3 stored: in its world the map loses
+    // that. Version 2.0 does not work without the mod, and keeps it.
     void SetWorld(EMapWorld value);
     EMapWorld World() const;
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);

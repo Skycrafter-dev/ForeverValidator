@@ -567,6 +567,7 @@ HipStateConversionResult EncodeHipCandidateState(
     destination->firstStep = source.runtime.firstStep;
     destination->stuntsEnabled = source.runtime.stuntsEnabled;
     destination->raceClips.SetProgress(source.runtime.vehicle.raceClips);
+    destination->raceClips.carScale = source.runtime.vehicle.carScale;
     if (source.runtime.vehicle.raceStartTimeMs.has_value()) {
         destination->raceClips.raceStarted = 1u;
         destination->raceClips.raceStartTimeMs =
@@ -644,6 +645,7 @@ HipStateConversionResult DecodeHipCandidateState(
         result.runtime.firstStep = source.firstStep;
         result.runtime.stuntsEnabled = source.stuntsEnabled;
         result.runtime.vehicle.raceClips = source.raceClips.Progress();
+        result.runtime.vehicle.carScale = source.raceClips.carScale;
         if (source.raceClips.raceStarted != 0u) {
             result.runtime.vehicle.raceStartTimeMs =
                     source.raceClips.raceStartTimeMs;

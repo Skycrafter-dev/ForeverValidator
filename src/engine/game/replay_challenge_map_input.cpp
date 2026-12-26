@@ -63,6 +63,10 @@ void CGameCtnReplayMapInputBlock::SetChange(
     change = value;
 }
 
+void CGameCtnReplayMapInputBlock::ClearChange() {
+    change.reset();
+}
+
 void CGameCtnReplayMapInputBlock::SetCoordinate(const GmNat3 &value) {
     coordinate = value;
 }
@@ -198,6 +202,15 @@ const TMUnlimiterClips &CGameCtnReplayMapInput::Clips() const {
 
 void CGameCtnReplayMapInput::SetWorld(EMapWorld value) {
     world = value;
+    if (IsTMUnlimiterWorld(world) ||
+        tmunlimiter.version == ETMUnlimiterVersion::V20) {
+        return;
+    }
+    const bool blocksMissing = tmunlimiter.blocksMissing;
+    tmunlimiter = {};
+    tmunlimiter.blocksMissing = blocksMissing;
+    clips = {};
+    for (CGameCtnReplayMapInputBlock &block : blocks) block.ClearChange();
 }
 
 EMapWorld CGameCtnReplayMapInput::World() const {

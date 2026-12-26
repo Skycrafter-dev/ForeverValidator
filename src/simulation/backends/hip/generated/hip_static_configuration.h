@@ -200,6 +200,8 @@ struct HipCarSetup {
     ReplayDynaParameters dynaParameters{};
     HipVehicleTuning tuning{};
     float linearSpeedCap = 0.0f;
+    VehicleWheelSetDefinition wheels{};  // where they stand on a car this size
+    float scale = 1.0f;
 };
 
 struct HipHostStaticConfiguration {
@@ -298,7 +300,14 @@ struct HipPackedStaticConfigurationHeader {
     HipPackedRaceClips raceClips{};
     float linearSpeedCap = 0.0f;  // only with race clips
     std::uint32_t raceClockMs = 0u;
+    float carScale = 1.0f;
+    std::uint32_t reserved = 0u;
 };
+
+// The car's collision shapes, `scale` times as large and as far from its origin
+// (ReplayVehicleCollisionModel::SetScale; the wheels' shapes follow the wheels).
+std::vector<HipVehicleCollisionShape> ScaledCollisionShapes(
+        std::vector<HipVehicleCollisionShape> shapes, float scale);
 
 bool PackHipStaticConfiguration(
         const HipHostStaticConfiguration &source,

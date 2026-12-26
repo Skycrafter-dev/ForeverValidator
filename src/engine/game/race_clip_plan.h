@@ -66,10 +66,6 @@ struct RaceClipPlan {
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
 
-// Whether they can make a car larger or smaller.
-bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
-                          ETMUnlimiterVersion version);
-
 // Whether version 1.3.0.2 (EMapWorld::TMUnlimiter1302) does something else to
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);

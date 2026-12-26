@@ -110,6 +110,9 @@ struct CudaCandidatePhysicsState {
         std::uint32_t replayPlayMode;
         ReplayRaceProgress progress;
     } race;
+    struct {
+        float carScale;
+    } raceClips;
 };
 namespace cuda::facts {
 __device__ inline std::uint32_t WheelCount(const Vehicle &vehicle) { return vehicle.wheels.count; }
@@ -198,13 +201,16 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     state.vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
     state.vehicle.wheels.count = 4u;
     const float(*rest)[12] = static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator)->wheelShapeRestPoses;
+    const float scale = c.carScales != nullptr ? c.carScales[s.raceClips.setup] : 1.0f;
+    state.raceClips.carScale = scale;
     for (int i = 0; i < 4; ++i) {
         state.vehicle.wheels.values[i].realTime = {s.contact[i] != 0u, s.slipping[i] != 0u, s.surface[i]};
         // at rest, lowered by the damper's absorb (FV's wheel update)
         GmIso4 &pose = state.vehicle.wheels.values[i].currentPose;
         pose.rotation = {{rest[i][0], rest[i][1], rest[i][2]}, {rest[i][3], rest[i][4], rest[i][5]},
                          {rest[i][6], rest[i][7], rest[i][8]}};
-        pose.translation = {rest[i][9], __fadd_rn(rest[i][10], -s.absorb[i]), rest[i][11]};
+        pose.translation = {__fmul_rn(rest[i][9], scale), __fadd_rn(__fmul_rn(rest[i][10], scale), -s.absorb[i]),
+                            __fmul_rn(rest[i][11], scale)};
     }
     state.vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
     state.vehicle.engine.gearIndex = s.gear;

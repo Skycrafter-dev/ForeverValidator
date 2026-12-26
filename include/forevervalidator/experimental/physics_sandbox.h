@@ -75,7 +75,7 @@ struct PhysicsSandboxOptions {
     // (PhysicsSandboxStateView::contactChecks; CPU backends).
     bool recordContactChecks = false;
     // The world to build the map as. Unset takes the one that reproduces the
-    // replay's recording, and the game's for a map without one.
+    // replay's recording. A map without one is recognised as TMUnlimiter does.
     std::optional<MapWorld> mapWorld;
 };
 

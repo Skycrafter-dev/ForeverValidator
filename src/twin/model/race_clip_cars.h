@@ -13,11 +13,21 @@
 #include "tw_state.h"
 #include "vec3.h"
 
+namespace tw::collide {
+struct CarShapes;
+}
+
 namespace tw::model {
 
 struct TwinRaceClips {
-    const CarForceConsts *cars = nullptr;   // one a setup
+    const CarForceConsts *cars = nullptr;   // one a setup: the cars of fv::RaceClipCars, which has a few more
+                                            // than FV's plan has setups when the body does not follow a setup at once
     RaceClipTables tables{};
+    // One a setup when they change the car's size, else null: its collision shapes (the host's, on a device too) and
+    // how many times as large it is.
+    const collide::CarShapes *shapes = nullptr;
+    const float *scales = nullptr;
+    const std::uint32_t *afterRespawn = nullptr;   // the setup that a respawn brings each to; null: always the first
     std::uint32_t waitsForStart = 0u;       // triggers: nothing before the race start, and once right before its first step
     std::uint32_t carCount = 0u, clipCount = 0u, boxGroupCount = 0u, groupCount = 0u;   // the arrays' sizes, for a copy
 };
@@ -128,6 +138,7 @@ TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) 
     const std::uint16_t before = s.raceClips.setup;
     RaceClipProgress progress = ProgressOf(s.raceClips);
     ResetRaceClips(clips.tables, progress);
+    if (clips.afterRespawn != nullptr) progress.setup = clips.afterRespawn[before];
     SetProgress(s.raceClips, progress);
     if (clips.waitsForStart != 0u || before == 0u) return;
     float oldScale, oldDamping, scale, damping;

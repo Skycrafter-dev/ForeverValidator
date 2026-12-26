@@ -458,7 +458,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         const std::uint32_t lost0 = lost;
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)   // the lanes' cars differ: their constants from global memory, the stages' modules
-            RunSubstepK<false>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
+            RunSubstepK<false, true>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
                                main ? clk : nullptr);
         else
             RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts,
@@ -486,7 +486,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                 float rem = step::kTickDt;
                 for (std::uint32_t k = 0; k < L.n; ++k) {
                     const float hk = k + 1u < L.n ? L.split : rem;
-                    RunSubstep(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
+                    RunSubstep<false, Jobs::kClips>(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
                     if (k + 1u < L.n) rem = rem - L.split;
                 }
                 L.in = in;

@@ -176,7 +176,9 @@ public:
 class ExactCollision final : public step::CollisionStage {
 public:
     // The view (and the pack behind it) must outlive the stage.
-    bool Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt = {});
+    // sameWorld: a stage over this view with these options whose tables this one shares (another size of the car).
+    bool Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt = {},
+              const ExactCollision *sameWorld = nullptr);
 
     void Detect(const model::TwinState &s, step::SubstepContacts &out) const override;
     std::unique_ptr<step::CollisionCache> NewCache() const override;
@@ -200,25 +202,29 @@ public:
     const CarShapes &Car() const { return car_; }
     // read-only parts for other stage forms over the same world (the batch lanes stage)
     const world::WorldPackView &View() const { return *view_; }
-    const Bvh4 &Bvh() const { return bvh_; }
-    const exact::FastTri *Fast() const { return fast_.data(); }       // per pack model triangle
-    const float *ModelAbs() const { return modelAbs_.data(); }          // per model
+    const Bvh4 &Bvh() const { return tables_->bvh; }
+    const exact::FastTri *Fast() const { return tables_->fast.data(); }       // per pack model triangle
+    const float *ModelAbs() const { return tables_->modelAbs.data(); }          // per model
     std::uint64_t Id() const { return id_; }                            // ExactCache owner key
     const CollideOptions &Options() const { return opt_; }
     std::uint64_t FrameMismatches() const { return frameMismatches_; }   // CollideOptions::checkFrames
     std::uint64_t SetupMismatches() const { return setupMismatches_; }   // CollideOptions::checkSetup
-    std::size_t Bytes() const { return bvh_.Bytes(); }
+    std::size_t Bytes() const { return tables_->bvh.Bytes(); }
 
 private:
     const world::WorldPackView *view_ = nullptr;
     CarShapes car_{};
-    Bvh4 bvh_;
     CollideOptions opt_{};
     std::uint64_t id_ = 0;                       // memo key (unique per Init)
-    std::vector<exact::FastTri> fast_;           // per pack model triangle (ModelTris index)
-    std::vector<exact::TriVerts> triVerts_;      // per pack model triangle: its mesh-local vertices, FV order
-    patch::Set patches_;                         // CollideOptions::patches
-    std::vector<float> modelAbs_;                // per model: max |vertex coordinate| (prefilter tolerance)
+    struct WorldTables {
+        Bvh4 bvh;
+        std::vector<exact::FastTri> fast;        // per pack model triangle (ModelTris index)
+        std::vector<exact::TriVerts> triVerts;   // per pack model triangle: its mesh-local vertices, FV order
+        patch::Set patches;                      // CollideOptions::patches
+        std::vector<float> modelAbs;             // per model: max |vertex coordinate| (prefilter tolerance)
+    };
+    static std::shared_ptr<const WorldTables> BuildTables(const world::WorldPackView &view, const CollideOptions &opt);
+    std::shared_ptr<const WorldTables> tables_;
     mutable std::atomic<std::uint64_t> frameMismatches_{0};   // checkFrames test mode
     mutable std::atomic<std::uint64_t> setupMismatches_{0};   // checkSetup test mode
     struct LaneConsts {   // the 8 shapes' constants, SoA (lane = shape)

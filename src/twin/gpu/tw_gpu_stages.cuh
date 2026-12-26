@@ -19,6 +19,10 @@ namespace tw::race {
 struct TwRaceMap;
 }
 
+namespace tw::gpu {
+struct CarShapesG;
+}
+
 namespace tw::gpu::dev {
 
 struct DevWorld;
@@ -31,6 +35,9 @@ __device__ void Respond(const model::CarForceConsts &k, model::TwinState &s, con
                         int n, model::RespTick &tick, model::RespOut &out);
 // C's collision at a car pose, R the body's rotation matrix (tw_gpu_collide.cuh Detect).
 __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out);
+// ... for the shapes of a car of another size (DevPacks::shapes)
+__device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                            GpuContacts &out);
 
 }  // namespace tw::gpu::dev
 

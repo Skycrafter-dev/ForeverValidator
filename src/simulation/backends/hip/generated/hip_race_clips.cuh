@@ -50,6 +50,23 @@ __device__ inline RaceClipTables Tables(
 
 namespace detail {
 
+// ReplayVehicleSimulation::InstallCurrentSetup; the rest is read from the
+// configuration. The wheels move to their new places in the next step.
+__device__ inline void InstallSetup(
+        HipCandidatePhysicsState &candidate,
+        const HipPackedStaticConfigurationHeader *configuration) {
+    candidate.vehicle.linearSpeedCap = configuration->linearSpeedCap;
+    candidate.raceClips.carScale = configuration->carScale;
+    for (std::uint32_t index = 0u; index < candidate.vehicle.wheels.count;
+         ++index) {
+        HipWheelState &wheel = candidate.vehicle.wheels.values[index];
+        const VehicleWheelDefinition &definition =
+                facts::Wheel(configuration, index);
+        wheel.restPose.translation = definition.restSurfacePose.translation;
+        wheel.rollingRadius = definition.rollingRadius;
+    }
+}
+
 __device__ inline void CopyBody(
         HipDynamicBodyState &body,
         const ReplayDynaParameters &from) {
@@ -106,7 +123,7 @@ __device__ inline void Run(
     const HipPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
     if (update.setup) {
-        candidate.vehicle.linearSpeedCap = configuration->linearSpeedCap;
+        detail::InstallSetup(candidate, configuration);
     }
     if (update.body) {
         detail::UpdateBody(candidate, configuration);
@@ -138,7 +155,7 @@ __device__ inline void Reset(
     RaceClipProgress progress = candidate.raceClips.Progress();
     ResetRaceClips(Tables(first), progress);
     candidate.raceClips.SetProgress(progress);
-    candidate.vehicle.linearSpeedCap = first->linearSpeedCap;
+    detail::InstallSetup(candidate, first);
 }
 
 // transition::Respawn, which leaves the body's constants as they are.
@@ -155,11 +172,14 @@ __device__ inline bool Respawn(
     }
     const HipPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
+    if (clips && candidate.race.playerSpawnLocation.present) {
+        // Placing the body takes its new centre of mass.
+        detail::CopyBody(candidate.body, configuration->dynaParameters);
+    }
     if (!transition::Respawn(candidate, configuration)) {
         return false;
     }
     if (clips) {
-        detail::CopyBody(candidate.body, configuration->dynaParameters);
         if (!triggers) {
             Reset(first, candidate);
         }

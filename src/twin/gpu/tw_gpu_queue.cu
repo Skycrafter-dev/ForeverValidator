@@ -132,7 +132,7 @@ bool RunQueue(const QueueWorld *worlds, std::size_t nWorlds, const QueueCand *ca
         const CarPacks::Dev *car = worlds[m].car->dev();
         const CollisionPacks::Dev *col = worlds[m].collision->dev();
         if (car == nullptr || col == nullptr) return *error = "RunQueue: packs not uploaded", false;
-        hp[m] = DevPacks{car->k, car->w, car->r, col->w, car->c};
+        hp[m] = DevPacks{car->k, car->w, car->r, col->w, car->c, car->shapes};
         if (car->c != nullptr && config.lockstep) return *error = "RunQueue: the lane runner's queue has one car a map", false;
     }
     DevBuffer dPacks, dCands, dStart, dControls, dAfter, dOut, dClk, dOrder;

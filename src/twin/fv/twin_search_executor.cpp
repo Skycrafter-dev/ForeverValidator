@@ -313,6 +313,7 @@ struct EvaluationView {
     // the wheels' rest poses on the body (CudaSearchEvaluatorConfiguration's): the twin places them from its
     // suspension
     const float (*wheelRestPoses)[12] = nullptr;
+    const float *carScales = nullptr;   // TwinRaceClips::scales
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
 };
@@ -454,6 +455,8 @@ public:
         vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
         vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
         vehicle.wheels.count = 4u;
+        const float scale = view->carScales != nullptr ? view->carScales[s.raceClips.setup] : 1.0f;
+        state.raceClips.carScale = scale;
         for (std::uint32_t i = 0u; i < 4u; ++i) {
             auto &wheel = vehicle.wheels.values[i].realTime;
             wheel.contactPresent = s.contact[i] != 0u;
@@ -466,7 +469,7 @@ public:
                 pose.rotation.basisX = {rest[0], rest[1], rest[2]};
                 pose.rotation.basisY = {rest[3], rest[4], rest[5]};
                 pose.rotation.basisZ = {rest[6], rest[7], rest[8]};
-                pose.translation = {rest[9], rest[10] + -s.absorb[i], rest[11]};
+                pose.translation = {rest[9] * scale, rest[10] * scale + -s.absorb[i], rest[11] * scale};
             }
         }
         vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
@@ -855,6 +858,7 @@ public:
         for (std::uint32_t t = 0; t < threads_; ++t) {
             auto worker = std::make_unique<Worker>(program_);
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+            worker->view.carScales = CarScales();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
@@ -1310,6 +1314,11 @@ private:
         std::size_t Count() const { return words == 0u ? 0u : ticks.size() / words; }
     };
     // The words of one attempt's history (0: no program reads the latest ticks).
+    // How much larger than usual the car of each setup is (TwinRaceClips::scales), null when it keeps its size.
+    const float *CarScales() const {
+        const tw::model::TwinRaceClips *clips = twinWorld_ ? twinWorld_->Internal().model.clips : nullptr;
+        return clips != nullptr ? clips->scales : nullptr;
+    }
     std::uint32_t TemporalWords() const {
         const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
         return e.temporalPredicateCount == 0u && e.temporalScalarCount == 0u ? 0u
@@ -2037,6 +2046,7 @@ private:
         histories->ticks.reserve(n * histories->words);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.carScales = CarScales();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2440,6 +2450,7 @@ private:
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.carScales = CarScales();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         tw::gpu::JudgeState initial;
         fresh.Start(*view.state);

@@ -934,6 +934,7 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
             return false;
         }
         data.settings.version = static_cast<ETMUnlimiterVersion>(version);
+        data.settings.savedByVersion20 = true;
         const bool read =
                 data.settings.version == ETMUnlimiterVersion::None ||
                 (data.settings.version == ETMUnlimiterVersion::V20

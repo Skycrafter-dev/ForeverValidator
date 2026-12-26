@@ -559,6 +559,7 @@ public:
                         for (int a = 0; a < 4; ++a) v.quat[a] = s_.quat[a][l];
                         for (int w = 0; w < 4; ++w) v.absorb[w] = s_.absorb[w][l];
                         v.placedRot = 0u;   // (a lane of `rows`)
+                        if (policy_.clips != nullptr) v.raceClips = aos_[l].raceClips;   // the car's size
                         pose = &v;
                     }
                     poses_[l] = pose;

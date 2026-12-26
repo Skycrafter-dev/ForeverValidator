@@ -796,11 +796,6 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
     return PlanForAnyCar(clips, version).Active();
 }
 
-bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
-                          ETMUnlimiterVersion version) {
-    return PlanForAnyCar(clips, version).changesScale;
-}
-
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
     for (const TMUnlimiterClip &clip : clips.clips) {
         for (const TMUnlimiterClipEffect &effect : clip.effects) {

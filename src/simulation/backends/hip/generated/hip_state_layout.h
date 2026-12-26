@@ -244,7 +244,7 @@ struct HipRaceClipState {
     std::uint16_t waited = 0u;
     std::uint32_t raceStarted = 0u;
     std::uint32_t raceStartTimeMs = 0u;
-    std::uint32_t reserved = 0u;
+    float carScale = 1.0f;  // of the setup
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;

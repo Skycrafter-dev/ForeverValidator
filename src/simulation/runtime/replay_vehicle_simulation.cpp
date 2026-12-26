@@ -338,6 +338,7 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     car_.CaptureRuntimeClone(clone.car);
     wheelSurfaces_.CaptureRuntimeClone(clone.wheelSurfaces);
     clone.raceClips = raceClipProgress_;
+    clone.carScale = CarScale();
     clone.raceStartTimeMs = raceStartTimeMs_;
 }
 

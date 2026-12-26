@@ -402,11 +402,8 @@ void ParameterSets() {
 
     triggers.parameterSets[1].changes[0] = {ScaleOfCar, Operation::Set, 0.5f,
                                             0u, {}};
-    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20) &&
-                  RaceClipsChangeScale(triggers, ETMUnlimiterVersion::V20) &&
-                  !RaceClipsChangeScale(Trigger({}, {}),
-                                        ETMUnlimiterVersion::V20),
-          "a car of another size is followed, and told apart");
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a car of another size is followed");
     triggers.parameterSets[1].changes[0] = {AddSpeedY, Operation::None, 1.0f,
                                             0u, {}};
     triggers.triggerGroups[0] = {};

@@ -65,7 +65,8 @@ ReplaySimulationDefinition BuildDefinition() {
     }
 
     VehicleCollisionShapeDefinition bodyShape;
-    bodyShape.localPose = IdentityAt(0.0f, 0.0f, 0.0f);
+    bodyShape.localPose = IdentityAt(0.0f, 0.25f, 0.0f);
+    bodyShape.localBounds.halfExtents = {1.0f, 0.5f, 2.0f};
     result.vehicle.collisionModel.AddBodyShape(bodyShape);
     for (std::size_t index = 0u; index < 4u; ++index) {
         VehicleCollisionShapeDefinition wheelShape;
@@ -153,6 +154,56 @@ bool CheckRaceClips() {
     return true;
 }
 
+// A map whose clips change the car's size: the wheels stand closer, the body's
+// shape is smaller, and the shapes of the wheels only have another radius.
+bool CheckCarSize() {
+    using namespace forevervalidator::simulation;
+    ReplaySimulationDefinition source = BuildDefinition();
+    TMUnlimiterClips clips;
+    clips.clips.push_back({0u, {{ETMUnlimiterEffect::SetCarScale, 0.5f, {}}}});
+    clips.triggers.push_back(
+            {{{1u, 1u, 1u}}, EMediaClipCondition::None, 0.0f});
+    source.raceClips = BuildRaceClipPlan(
+            clips, ETMUnlimiterVersion::V13, EMapWorld::TMUnlimiter13,
+            {32.0f, 8.0f, 32.0f}, source.vehicle);
+    CudaHostStaticConfiguration configuration;
+    std::vector<std::byte> packed;
+    CudaPackedStaticConfigurationHeader first;
+    if (!source.raceClips.changesScale ||
+        BuildCudaHostStaticConfiguration(source, &configuration) !=
+                CudaStaticConfigurationBuildResult::Success ||
+        !PackCudaStaticConfiguration(configuration, &packed, &first)) {
+        std::cerr << "a car of another size was not packed\n";
+        return false;
+    }
+    for (std::size_t index = 0u; index < source.raceClips.setups.size();
+         ++index) {
+        const float scale = source.raceClips.setups[index].scale;
+        const std::byte *at =
+                packed.data() +
+                index * sizeof(CudaPackedStaticConfigurationHeader);
+        CudaPackedStaticConfigurationHeader header;
+        std::memcpy(&header, at, sizeof(header));
+        CudaVehicleCollisionShape wheelShape;
+        CudaVehicleCollisionShape body;
+        const std::byte *const shapes = at + header.collisionShapes.offset;
+        std::memcpy(&wheelShape, shapes + sizeof(body), sizeof(wheelShape));
+        std::memcpy(&body, shapes + 4u * sizeof(body), sizeof(body));
+        const VehicleWheelDefinition &wheel = header.wheels.wheels[1];
+        if (header.collisionShapes.count != 5u || header.carScale != scale ||
+            wheel.restSurfacePose.translation.y != -0.5f * scale ||
+            wheel.rollingRadius != 0.4f ||
+            body.localBounds.halfExtents.z != 2.0f * scale ||
+            body.bodyPose.translation.y != 0.25f * scale ||
+            wheelShape.localPose.translation.y != -0.5f ||
+            wheelShape.bodyPose.translation.y != -0.5f + 0.25f * scale) {
+            std::cerr << "car " << index << " has a wrong size\n";
+            return false;
+        }
+    }
+    return source.raceClips.setups.size() == 2u;
+}
+
 }  // namespace
 
 int main() {
@@ -222,7 +273,7 @@ int main() {
         return 1;
     }
 
-    if (!CheckRaceClips()) {
+    if (!CheckRaceClips() || !CheckCarSize()) {
         return 1;
     }
 

@@ -287,6 +287,18 @@ CudaStaticConfigurationBuildResult AddTransmission(
     return CudaStaticConfigurationBuildResult::Success;
 }
 
+// ReplayVehicleSimulation::SetWheelScale
+VehicleWheelSetDefinition ScaledWheels(VehicleWheelSetDefinition wheels,
+                                       float scale, bool rollingRadius) {
+    if (scale == 1.0f) return wheels;
+    for (VehicleWheelDefinition &wheel : wheels.wheels) {
+        GmVec3 &point = wheel.restSurfacePose.translation;
+        point = {point.x * scale, point.y * scale, point.z * scale};
+        if (rollingRadius) wheel.rollingRadius *= scale;
+    }
+    return wheels;
+}
+
 // Every setup the clips can bring the car into. `result` has the original one.
 CudaStaticConfigurationBuildResult AddRaceClips(
         const ReplaySimulationDefinition &source,
@@ -306,8 +318,14 @@ CudaStaticConfigurationBuildResult AddRaceClips(
         CudaCarSetup setup;
         setup.tuning = result.tuning;
         setup.linearSpeedCap = car.linearSpeedCap;
+        setup.scale = car.scale;
+        // Only version 2.0, which has the triggers, makes the wheels roll with
+        // another radius, and works the body out with a car of the usual size.
+        const bool triggers = source.raceClips.WaitsForStart();
+        setup.wheels = ScaledWheels(source.vehicle.wheels, car.scale, triggers);
         setup.dynaParameters = VehicleBodyFromTuning(
-                car.tuning.bodyAirResponse, source.vehicle.wheels);
+                car.tuning.bodyAirResponse,
+                triggers ? source.vehicle.wheels : setup.wheels);
         CopyTuningScalars(car.tuning, setup.tuning);
         if (!result.carSetups.empty()) {
             const CudaStaticConfigurationBuildResult build = AddCurves(
@@ -329,6 +347,35 @@ CudaStaticConfigurationBuildResult AddRaceClips(
 }
 
 }  // namespace
+
+std::vector<CudaVehicleCollisionShape> ScaledCollisionShapes(
+        std::vector<CudaVehicleCollisionShape> shapes, float scale) {
+    if (scale == 1.0f) return shapes;
+    std::vector<const CudaVehicleCollisionShape *> inArchiveOrder(
+            shapes.size());
+    for (const CudaVehicleCollisionShape &shape : shapes) {
+        inArchiveOrder[shape.archiveOrder] = &shape;
+    }
+    // A shape comes behind the one it hangs on in the archive's order.
+    for (const CudaVehicleCollisionShape *const entry : inArchiveOrder) {
+        CudaVehicleCollisionShape &shape = shapes[static_cast<std::size_t>(
+                entry - shapes.data())];
+        GmVec3 &radii = shape.localBounds.halfExtents;
+        radii = {radii.x * scale, radii.y * scale, radii.z * scale};
+        if (shape.wheelIndex == UINT32_MAX) {
+            GmVec3 &position = shape.localPose.translation;
+            position = {position.x * scale, position.y * scale,
+                        position.z * scale};
+        }
+        if (shape.parentShapeIndex == UINT32_MAX) {
+            shape.bodyPose = shape.localPose;
+        } else {
+            shape.bodyPose.SetMult(shape.localPose,
+                                   shapes[shape.parentShapeIndex].bodyPose);
+        }
+    }
+    return shapes;
+}
 
 void CudaHostStaticConfiguration::Clear() noexcept {
     *this = {};
@@ -650,11 +697,14 @@ CudaPackedStaticConfigurationHeader HeaderOfSetup(
         const CudaPackedStaticConfigurationHeader &first,
         const CudaCarSetup &setup,
         std::size_t index,
-        std::size_t setupCount) {
+        std::size_t setupCount,
+        bool ownShapes) {
     CudaPackedStaticConfigurationHeader header = first;
     header.dynaParameters = setup.dynaParameters;
     header.tuning = setup.tuning;
     header.linearSpeedCap = setup.linearSpeedCap;
+    header.wheels = setup.wheels;
+    header.carScale = setup.scale;
     const std::uint64_t before = index * sizeof(header);
     header.totalSize -= before;
     for (CudaStaticConfigurationSection *section :
@@ -668,6 +718,12 @@ CudaPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.boxes, &header.raceClips.boxGroups,
           &header.raceClips.groups, &header.raceClips.startDelays}) {
         section->offset -= before;
+    }
+    if (ownShapes) {
+        header.collisionShapes.count /= static_cast<std::uint32_t>(setupCount);
+        header.collisionShapes.offset += static_cast<std::uint64_t>(index) *
+                                         header.collisionShapes.count *
+                                         header.collisionShapes.stride;
     }
     header.forceFields.count /= static_cast<std::uint32_t>(setupCount);
     header.forceFields.offset += static_cast<std::uint64_t>(index) *
@@ -725,6 +781,20 @@ bool PackCudaStaticConfiguration(
                                 shape.parentShapeIndex];
             }
         }
+        // Cars of several sizes have a block of shapes each.
+        const bool ownShapes =
+                !source.carSetups.empty() && source.raceClips.changesScale;
+        if (ownShapes) {
+            const std::vector<CudaVehicleCollisionShape> usual =
+                    std::move(packedCollisionShapes);
+            packedCollisionShapes.clear();
+            for (const CudaCarSetup &setup : source.carSetups) {
+                const std::vector<CudaVehicleCollisionShape> scaled =
+                        ScaledCollisionShapes(usual, setup.scale);
+                packedCollisionShapes.insert(packedCollisionShapes.end(),
+                                             scaled.begin(), scaled.end());
+            }
+        }
         packed.raceClockMs = source.raceClockMs;
         const std::size_t setupCount =
                 std::max<std::size_t>(source.carSetups.size(), 1u);
@@ -766,14 +836,15 @@ bool PackCudaStaticConfiguration(
         for (std::size_t setup = 1u; setup < source.carSetups.size();
              ++setup) {
             CudaPackedStaticConfigurationHeader other = HeaderOfSetup(
-                    packed, source.carSetups[setup], setup, setupCount);
+                    packed, source.carSetups[setup], setup, setupCount,
+                    ownShapes);
             ClearPadding(other);
             std::memcpy(bytes.data() + setup * sizeof(other), &other,
                         sizeof(other));
         }
         if (!source.carSetups.empty()) {
             packed = HeaderOfSetup(packed, source.carSetups[0], 0u,
-                                   setupCount);
+                                   setupCount, ownShapes);
         }
         ClearPadding(packed);
         std::memcpy(bytes.data(), &packed, sizeof(packed));
