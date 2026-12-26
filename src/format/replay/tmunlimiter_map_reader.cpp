@@ -158,8 +158,11 @@ public:
         return good_ ? count : 0u;
     }
     void SkipText() { Skip(U32()); }
-    std::string ShortText() {
-        const std::size_t length = U8();
+    std::string Text() { return TextOf(U32()); }
+    std::string ShortText() { return TextOf(U8()); }
+
+private:
+    std::string TextOf(std::size_t length) {
         const std::size_t begin = offset_;
         Skip(length);
         return good_ ? std::string(reinterpret_cast<const char *>(data_) +
@@ -168,7 +171,6 @@ public:
                      : std::string();
     }
 
-private:
     std::uint32_t Little(std::size_t count) {
         if (!good_ || count > end_ - offset_) {
             Fail();
@@ -243,7 +245,9 @@ void AddClip(std::uint32_t clip, EffectSet effects, TMUnlimiterMapData &data) {
     for (const TMUnlimiterClipEffect &effect : effects) {
         data.settings.contents |= ContentOf(effect.effect);
     }
-    if (!effects.empty()) data.clips.push_back({clip, std::move(effects)});
+    if (!effects.empty()) {
+        data.clips.clips.push_back({clip, std::move(effects)});
+    }
 }
 
 EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
@@ -436,62 +440,84 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
-void SkipParameterSet20(Cursor &cursor, const TMUnlimiterArchive &archive) {
-    cursor.SkipText();
+TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
+                                           const TMUnlimiterArchive &archive) {
+    TMUnlimiterParameterSet set;
+    set.name = cursor.Text();
     const std::uint32_t count = cursor.Count(MaximumEntries, 5u);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        TMUnlimiterParameterChange change;
         const std::uint32_t parameter = cursor.U32();
         const std::uint8_t operation = cursor.U8();
-        if (parameter >= ParameterCount) {
+        if (parameter >= ParameterCount || operation > OperationMultiply) {
             cursor.Fail();
-            return;
+            break;
         }
+        change.parameter = static_cast<std::uint16_t>(parameter);
+        change.operation =
+                static_cast<ETMUnlimiterParameterOperation>(operation);
         const char kind = ParameterKinds[parameter];
-        if (kind == '.') continue;
-        if (kind == 's') {
-            cursor.SkipText();
+        if (kind == '.') {
+            // Nothing stored.
+        } else if (kind == 's') {
+            change.text = cursor.Text();
         } else if (kind == 'b') {
-            cursor.U8();
-        } else if (kind == 'f' || kind == 'n' ||
-                   operation == OperationMultiply) {
-            cursor.U32();
+            change.natural = cursor.U8();
+        } else if (kind == 'f' || operation == OperationMultiply) {
+            change.value = cursor.Real();
+        } else if (kind == 'n') {
+            change.natural = cursor.U32();
         } else if (kind == 'l') {
             cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
         } else {
             std::size_t offset = cursor.Offset();
             if (!cursor.Good() || !archive.skipNode(&offset)) {
                 cursor.Fail();
-                return;
+                break;
             }
             cursor.SetOffset(offset);
         }
+        set.changes.push_back(std::move(change));
     }
+    return set;
 }
 
-// What a trigger group does on entering, inside and leaving.
-std::uint32_t ReadTriggerGroup(Cursor &cursor) {
-    std::uint32_t contents = 0u;
+// What a trigger group does on entering, inside and leaving. The kinds of
+// thing the group holds are added to `contents`.
+TMUnlimiterTriggerGroup ReadTriggerGroup(Cursor &cursor,
+                                         std::uint32_t &contents) {
+    TMUnlimiterTriggerGroup group;
     cursor.SkipText();
     const std::uint8_t flags = cursor.U8();
     if ((flags & 1u) != 0u) {
         if (cursor.U8() == 0u) {
-            if (cursor.U8() != 0u) cursor.Real();
+            const std::uint8_t condition = cursor.U8();
+            if (condition > static_cast<std::uint8_t>(
+                                    EMediaClipCondition::NotYetStarted)) {
+                cursor.Fail();
+                return group;
+            }
+            group.condition = static_cast<EMediaClipCondition>(condition);
+            if (condition != 0u) group.value = cursor.Real();
         } else {
             cursor.Skip(8u);
             contents |= TMUnlimiterScripts;
         }
     }
-    for (const std::uint8_t event : {2u, 4u, 8u}) {
-        if ((flags & event) == 0u) continue;
+    const auto readEvent = [&](std::uint8_t event, std::uint32_t &set) {
+        if ((flags & event) == 0u) return;
         if (cursor.U8() == 0u) {
-            cursor.U32();
+            set = cursor.U32();
             contents |= TMUnlimiterTriggers;
         } else {
             cursor.Skip(8u);
             contents |= TMUnlimiterScripts;
         }
-    }
-    return contents;
+    };
+    readEvent(2u, group.enter);
+    readEvent(4u, group.inside);
+    readEvent(8u, group.leave);
+    return group;
 }
 
 void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
@@ -523,7 +549,9 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
         TMUnlimiterMapBlock block;
         const std::uint8_t type = cursor.U8();
         if (type == 1u) {
-            cursor.Skip(12u + 1u);
+            TMUnlimiterTriggerBlock trigger;
+            for (std::uint32_t &axis : trigger.coordinate) axis = cursor.U32();
+            trigger.direction = cursor.U8();
             const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
             for (std::uint32_t group = 0u; group < groups && cursor.Good();
                  ++group) {
@@ -533,12 +561,17 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
                     return;
                 }
                 contents |= triggerGroups[number];
+                trigger.groups.push_back(number);
             }
             const std::uint8_t flags = cursor.U8();
             std::uint32_t moves = 0u;
-            ReadPlacement20(cursor, flags, block.change, moves);
+            trigger.change.version = ETMUnlimiterVersion::V20;
+            ReadPlacement20(cursor, flags, trigger.change, moves);
             if ((flags & 0x10u) != 0u) SkipIndices(cursor);
-            if (groups != 0u) contents |= moves;
+            if (groups != 0u) {
+                contents |= moves;
+                data.clips.triggerBlocks.push_back(std::move(trigger));
+            }
             continue;
         }
         if (type == 0u) {
@@ -609,12 +642,12 @@ bool ReadVersion20(Cursor &cursor, const TMUnlimiterArchive &archive,
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
-        SkipParameterSet20(cursor, archive);
+        data.clips.parameterSets.push_back(ReadParameterSet20(cursor, archive));
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
-    for (std::uint32_t &group : triggerGroups) {
-        group = ReadTriggerGroup(cursor);
+    for (std::uint32_t &contents : triggerGroups) {
+        data.clips.triggerGroups.push_back(ReadTriggerGroup(cursor, contents));
     }
     const std::uint32_t blockGroups = cursor.Count(MaximumEntries, 4u);
     for (std::uint32_t index = 0u; index < blockGroups && cursor.Good();
@@ -914,7 +947,7 @@ bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
     const std::uint32_t next = word(end);
     if (next >= FirstPlainChunk && next != NoReference) return true;
 
-    const bool readsTriggers = out->clips.empty();
+    const bool readsTriggers = !out->Any();
     for (std::uint32_t index = 0u; index < count; ++index) {
         EffectSet effects;
         if (readsTriggers && EffectsOfTrigger(stored[index], &effects)) {

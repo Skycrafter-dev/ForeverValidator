@@ -389,11 +389,15 @@ ETMUnlimiterVersion ClipVersion(const CGameCtnReplayMapInput &map) {
                                         : map.TMUnlimiter().version;
 }
 
-// What the map's clips do to a car, when TMUnlimiter runs them.
+// What the map's clips or triggers do to a car, when TMUnlimiter runs them.
 RaceClipPlan RaceClipsOf(const CGameCtnReplayMapInput &map,
                          const GmVec3 &cellSize,
                          const VehicleSimulationDefinition &vehicle) {
-    if (map.World() == EMapWorld::Game) return {};
+    // Version 2.0 left the world as the game builds it.
+    if (map.World() == EMapWorld::Game &&
+        ClipVersion(map) != ETMUnlimiterVersion::V20) {
+        return {};
+    }
     return BuildRaceClipPlan(map.Clips(), ClipVersion(map), cellSize, vehicle);
 }
 
@@ -420,7 +424,7 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     std::uint32_t contents = replay.MapInput().TMUnlimiter().contents &
                              ~SimulatedTMUnlimiterContents;
     const TMUnlimiterClips &clips = replay.MapInput().Clips();
-    if (!clips.clips.empty() && FollowsRaceClips(backend) &&
+    if (clips.Any() && FollowsRaceClips(backend) &&
         RaceClipsAreSimulated(clips, ClipVersion(replay.MapInput()))) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
@@ -1355,7 +1359,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     if (worldsDiffer != nullptr) {
         *worldsDiffer = preload.WorldsDiffer() ||
                         prepared.allEnvironmentAssets != nullptr ||
-                        !mapInput.Clips().clips.empty();
+                        mapInput.Clips().Any();
     }
 
     ReplaySimulationDefinitionBuild definition =
@@ -3396,7 +3400,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         const bool worldsDiffer =
                 preload->WorldsDiffer() ||
                 prepared.Value().allEnvironmentAssets != nullptr ||
-                !mapInput.Clips().clips.empty();
+                mapInput.Clips().Any();
         if (!impl_->options.mapWorld.has_value() &&
             preloadResult == ReplayChallengePreloadResult::Success &&
             !standaloneChallenge && replay.HasValidationInput() &&

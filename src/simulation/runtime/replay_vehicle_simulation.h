@@ -44,8 +44,12 @@ public:
             bool staticSceneReady);
     void PrepareStep(const ReplayControlTick &tick,
                      ReplayVehicleBody &body);
-    // Starts the MediaTracker clip the car is in, and lets it change the car.
-    void FinishStep(const ReplayControlTick &tick, ReplayVehicleBody &body);
+    // Lets the clip or the triggers at the car's place change it, after every
+    // step.
+    void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // The triggers the car stands in when `tick` starts the race.
+    void RunStartTriggers(const ReplayControlTick &tick,
+                          ReplayVehicleBody &body);
     bool Respawn(ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
     // Of the setup the car drives with now.

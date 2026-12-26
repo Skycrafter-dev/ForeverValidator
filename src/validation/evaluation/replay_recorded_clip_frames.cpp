@@ -23,7 +23,8 @@ constexpr std::size_t CrossingsBack = 3u;
 
 using Snapshot = std::shared_ptr<const ReplaySimulationInstanceClone>;
 
-// The car at the last recorded position before it reached a clip.
+// The car at the last recorded position before it reached a clip. Without a
+// snapshot: it did so before the first position, during the countdown.
 struct CrossingStart {
     std::size_t sample = 0u;
     Snapshot snapshot;
@@ -55,12 +56,7 @@ public:
 
     std::vector<std::uint8_t> Run() {
         SetDelays({});
-        if (samples_.empty() ||
-            session_.StartIncremental(definition_, plan_.ticks.front(),
-                                      seed_) !=
-                    ReplaySimulationRunResult::Success) {
-            return {};
-        }
+        if (samples_.empty() || !Start()) return {};
         ClipRun best = Follow(0u, 0u, {});
         std::vector<std::uint8_t> delays;
         while (best.exactSamples < samples_.size()) {
@@ -94,6 +90,12 @@ public:
     }
 
 private:
+    bool Start() {
+        return session_.StartIncremental(definition_, plan_.ticks.front(),
+                                         seed_) ==
+               ReplaySimulationRunResult::Success;
+    }
+
     void SetDelays(const std::vector<std::uint8_t> &delays) {
         // Every crossing has an entry, so that the car counts them all.
         std::vector<std::uint8_t> &all = definition_.raceClips.startDelays;
@@ -105,10 +107,18 @@ private:
     ClipRun Continue(const ClipRun &from, std::size_t crossing,
                      const std::vector<std::uint8_t> &delays) {
         const CrossingStart &start = from.crossings[crossing];
-        if (!session_.PrepareRuntimeCloneRestore(*start.snapshot)) return {};
-        session_.RestoreRuntimeClone(*start.snapshot);
         SetDelays(delays);
-        return Follow(start.sample, samples_[start.sample],
+        std::size_t tick = 0u;
+        if (start.snapshot == nullptr) {
+            if (!Start()) return {};
+        } else {
+            if (!session_.PrepareRuntimeCloneRestore(*start.snapshot)) {
+                return {};
+            }
+            session_.RestoreRuntimeClone(*start.snapshot);
+            tick = samples_[start.sample];
+        }
+        return Follow(start.sample, tick,
                       {from.crossings.begin(),
                        from.crossings.begin() +
                                static_cast<std::ptrdiff_t>(crossing)});
@@ -131,9 +141,8 @@ private:
             const Snapshot now = session_.CaptureRuntimeClone();
             if (now == nullptr) break;
             const RaceClipProgress &clips = now->runtime.vehicle.raceClips;
-            while (before.snapshot != nullptr &&
-                   run.crossings.size() <
-                           clips.crossing + (clips.waited != 0u ? 1u : 0u)) {
+            while (run.crossings.size() <
+                   clips.crossing + (clips.waited != 0u ? 1u : 0u)) {
                 run.crossings.push_back(before);
             }
             const GmVec3 position = session_.CurrentState()->frame.position;

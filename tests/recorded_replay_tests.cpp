@@ -48,6 +48,12 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-12-clip-start.Replay.Gbx",
          "a MediaTracker clip that changes the car in the countdown",
          MapWorld::TMUnlimiter},
+        {"tmunlimiter-20-trigger-mass.Replay.Gbx",
+         "a trigger that halves the car's mass at the start", MapWorld::Game},
+        {"tmunlimiter-20-trigger-push.Replay.Gbx",
+         "a trigger that pushes the car as the race starts", MapWorld::Game},
+        {"tmunlimiter-20-trigger-boost.Replay.Gbx",
+         "trigger blocks that make the boosts stronger", MapWorld::Game},
 };
 
 struct NamedContent {
@@ -58,11 +64,12 @@ struct NamedContent {
 const NamedContent NamedContents[] = {
         {"tmunlimiter-20-blocks.Replay.Gbx", {}},
         {"tmunlimiter-11-clips.Replay.Gbx", {}},
+        {"tmunlimiter-20-trigger-mass.Replay.Gbx", {}},
         {"tmunlimiter-13-map.Replay.Gbx",
          {TMUnlimiterFeature::ChangedBlocks,
           TMUnlimiterFeature::ChangedDecoration}},
-        {"tmunlimiter-20-triggers.Replay.Gbx",
-         {TMUnlimiterFeature::Triggers}},
+        {"tmunlimiter-20-car-size.Replay.Gbx",
+         {TMUnlimiterFeature::ChangedBlocks, TMUnlimiterFeature::Triggers}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {

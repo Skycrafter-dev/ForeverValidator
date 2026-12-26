@@ -144,9 +144,11 @@ void CGameCtnBlock::GetMobilLoc(
         GmIso4 &out,
         const GmNat3 &coord,
         ECardinalDir direction,
-        const GmNat3 &size) {
+        const GmNat3 &size,
+        float squareSize,
+        float squareHeight) {
     BuildMobilLocation(
-            out, coord, direction, size, SquareSize, SquareHeight);
+            out, coord, direction, size, squareSize, squareHeight);
 }
 
 void CGameCtnBlock::GetMobilLoc(GmIso4 &out) {

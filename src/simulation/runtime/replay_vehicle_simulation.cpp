@@ -65,34 +65,30 @@ void ReplayVehicleSimulation::InstallCurrentSetup() noexcept {
   car_.SetLinearSpeedCap(CurrentSetup().linearSpeedCap);
 }
 
-void ReplayVehicleSimulation::FinishStep(const ReplayControlTick &tick,
-                                         ReplayVehicleBody &body) {
-  if (raceClips_ == nullptr || race_.Progress().raceCompleted) {
+void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
+                                           ReplayVehicleBody &body) {
+  if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
+      (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
     return;
   }
-  // Clips start in the countdown too; the race's time is 0 until its start.
+  // The race's time is 0 during the countdown.
   const std::uint32_t raceTimeMs =
-      raceStartTimeMs_.has_value() && tick.timeMs > *raceStartTimeMs_
-          ? tick.timeMs - *raceStartTimeMs_
+      raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
+          ? timeMs - *raceStartTimeMs_
           : 0u;
   CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
   GmVec3 localSpeed;
   body.Dyna().GetLocalLinearSpeed(localSpeed);
-  const std::uint32_t before = raceClipProgress_.setup;
-  if (!raceClips_->Advance(state.position,
-                           localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
-                           raceTimeMs, raceClipProgress_)) {
-    return;
-  }
-  if (raceClipProgress_.setup != before) {
+  const RaceCarUpdate update = raceClips_->Advance(
+      {state.rotation, state.position},
+      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale, raceTimeMs,
+      raceClipProgress_, state.linearSpeed);
+  if (update.setup) {
     InstallCurrentSetup();
   }
-  const GmVec3 &added =
-      raceClips_->clips[static_cast<std::size_t>(raceClipProgress_.lastClip)]
-          .addedSpeed;
-  state.linearSpeed.x += added.x;
-  state.linearSpeed.y += added.y;
-  state.linearSpeed.z += added.z;
+  if (update.body) {
+    car_.UpdateBodyFromTuning();
+  }
 }
 
 void ReplayVehicleSimulation::ApplyControls(
@@ -272,6 +268,15 @@ void ReplayVehicleSimulation::PrepareStep(
     const ReplayControlTick &tick, ReplayVehicleBody &body) {
   ApplyTransitionActions(tick, body);
   body.InstallPhysicalParameters(body.CaptureDynaParameters());
+  RunStartTriggers(tick, body);
+}
+
+void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
+                                               ReplayVehicleBody &body) {
+  if (tick.actions.resetAtRaceStart && raceClips_ != nullptr &&
+      raceClips_->WaitsForStart()) {
+    RunRaceClips(tick.timeMs, body);
+  }
 }
 
 bool ReplayVehicleSimulation::Respawn(ReplayVehicleBody &body) {

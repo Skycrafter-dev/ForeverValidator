@@ -502,6 +502,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.body.SetSpawnLocation(
             BuildReplayValidationSpawnLocation(
                     spawnLocation, validationSeed));
+    state.vehicle.RunStartTriggers(firstTick, state.body);
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -600,7 +601,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
-    state.vehicle.FinishStep(tick, state.body);
+    state.vehicle.RunRaceClips(tick.timeMs, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -684,7 +685,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
-    state.vehicle.FinishStep(tick, state.body);
+    state.vehicle.RunRaceClips(tick.timeMs, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -790,7 +791,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
-    state.vehicle.FinishStep(tick, state.body);
+    state.vehicle.RunRaceClips(tick.timeMs, state.body);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;

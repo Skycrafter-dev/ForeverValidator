@@ -304,6 +304,8 @@ public:
   virtual void OtherVehicleForces(void);
   virtual void OtherVehiclePhysics(void);
   void UpdateParamsFromTuning(void) override;
+  // The same for a car on the track, whose wheels may touch the ground.
+  void UpdateBodyFromTuning();
   const CSceneVehicle::SVehicleState &VehicleStateAsyncGet(void) const override;
   const CSceneVehicle::SVehicleState &
   VehicleStatePrevAsyncGet(void) const override;

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "engine/game/tmunlimiter_map.h"
 
 // MediaTracker clips a race starts, and what TMUnlimiter lets them do to the
 // car. The game itself only shows them.
@@ -124,12 +125,61 @@ struct TMUnlimiterClip {
     std::vector<TMUnlimiterClipEffect> effects;
 };
 
+enum class ETMUnlimiterParameterOperation : std::uint8_t {
+    None = 0,  // of a parameter that is an action, such as every reset
+    Set = 1,
+    Multiply = 2,  // the car's original value
+};
+
+// Version 2.0 changes the car by sets of parameters instead of effects.
+struct TMUnlimiterParameterChange {
+    std::uint16_t parameter = 0u;  // its number in the mod's list
+    ETMUnlimiterParameterOperation operation =
+            ETMUnlimiterParameterOperation::None;
+    float value = 0.0f;
+    std::uint32_t natural = 0u;  // instead of `value` for a whole number
+    std::string text;
+};
+
+struct TMUnlimiterParameterSet {
+    std::string name;
+    std::vector<TMUnlimiterParameterChange> changes;
+};
+
+// What happens while a car is in any trigger block of the group.
+struct TMUnlimiterTriggerGroup {
+    static constexpr std::uint32_t None = 0xffffffffu;
+
+    EMediaClipCondition condition = EMediaClipCondition::None;
+    float value = 0.0f;
+    // Parameter sets.
+    std::uint32_t enter = None;
+    std::uint32_t inside = None;  // once per drawn frame
+    std::uint32_t leave = None;
+};
+
+// An invisible box as large as one cell of the map.
+struct TMUnlimiterTriggerBlock {
+    std::uint32_t coordinate[3] = {};
+    std::uint8_t direction = 0u;
+    TMUnlimiterBlockChange change;
+    std::vector<std::uint32_t> groups;
+};
+
 struct TMUnlimiterClips {
     std::vector<MediaClipTrigger> triggers;
     std::vector<TMUnlimiterClip> clips;
     // Version 0.7 keeps the effects in a part of the trigger that the game's
     // editor also fills, so the map alone does not prove that they ran.
     bool storedInTriggers = false;
+
+    // Version 2.0's triggers, which have nothing to do with the clips.
+    std::vector<TMUnlimiterParameterSet> parameterSets;
+    std::vector<TMUnlimiterTriggerGroup> triggerGroups;
+    std::vector<TMUnlimiterTriggerBlock> triggerBlocks;
+
+    // Whether anything here can change a car.
+    bool Any() const { return !clips.empty() || !triggerBlocks.empty(); }
 };
 
 #endif

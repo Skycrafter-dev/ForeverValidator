@@ -43,7 +43,8 @@ struct TMUnlimiterMapData {
         TMUnlimiterBlockChange change;
     };
     std::vector<Change> changes;
-    std::vector<TMUnlimiterClip> clips;
+    // Without the clips' own triggers, which the game stores (ReadRaceClips).
+    TMUnlimiterClips clips;
 };
 
 // The names and nodes the chunk shares with the rest of the map. Both take and

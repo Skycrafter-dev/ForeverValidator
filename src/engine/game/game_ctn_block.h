@@ -86,7 +86,9 @@ public:
     static void GetMobilLoc(GmIso4 &out,
                             const GmNat3 &coord,
                             ECardinalDir direction,
-                            const GmNat3 &size);
+                            const GmNat3 &size,
+                            float squareSize = SquareSize,
+                            float squareHeight = SquareHeight);
     void GetMobilLoc(GmIso4 &out);
     void GetSpawnLoc(GmIso4 &out,
                      unsigned long spawnCount,

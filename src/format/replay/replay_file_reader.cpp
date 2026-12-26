@@ -1151,11 +1151,10 @@ ReplayFileReadError ParseChallengeBody(
     if (!ApplyTMUnlimiterData(tmunlimiter, *blocks)) {
         return ReplayFileReadError::InvalidMap;
     }
-    TMUnlimiterClips clips;
-    clips.clips = std::move(tmunlimiter.clips);
+    TMUnlimiterClips clips = std::move(tmunlimiter.clips);
     if (!ReadRaceClips(challengeBody.data, challengeBody.size, cursor.Offset(),
                        &clips) &&
-        !clips.clips.empty()) {
+        clips.Any()) {
         tmunlimiter.settings.contents |= TMUnlimiterUnknown;
     }
     if (clips.storedInTriggers) {
@@ -1174,7 +1173,7 @@ ReplayFileReadError ParseChallengeBody(
         return ReplayFileReadError::InvalidMap;
     }
     outMap->SetTMUnlimiter(tmunlimiter.settings);
-    if (!clips.clips.empty()) {
+    if (clips.Any()) {
         outMap->SetClips(std::move(clips));
     }
     outMetadata->mapName = std::move(header->mapName);
