@@ -122,6 +122,28 @@ const BlockInfoCatalogEntry *BlockInfoCatalog::FindForBlock(
     return nullptr;
 }
 
+std::string TerrainOfCustomBlock(const std::string &blockName) {
+    constexpr std::string_view Ending = "_Custom";
+    return blockName.size() > Ending.size() &&
+                           blockName.compare(blockName.size() - Ending.size(),
+                                             Ending.size(), Ending) == 0
+            ? blockName.substr(0u, blockName.size() - Ending.size())
+            : std::string();
+}
+
+const BlockInfoCatalogEntry *BlockInfoCatalog::FindTerrainOfCustomBlock(
+        const CGameCtnReplayMapInputBlock &block) const {
+    const std::string terrain = TerrainOfCustomBlock(block.Identifier().Name());
+    if (terrain.empty()) return nullptr;
+    for (const BlockInfoCatalogEntry &entry : entries_) {
+        if (entry.identifier == terrain &&
+            entry.blockType <= EBlockType::Frontier) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
 const BlockInfoCatalogEntry *BlockInfoCatalog::FindInOwnCollection(
         const CGameCtnReplayMapInputBlock &block,
         bool *ambiguous) const {

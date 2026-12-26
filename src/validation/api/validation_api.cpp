@@ -1233,8 +1233,11 @@ ReplayAssetRepository *PrepareJoinedAssets(
         bool ambiguous = false;
         if (block.Identifier().HasName() &&
             catalog->FindForBlock(block, &ambiguous) == nullptr &&
-            !ambiguous) {
-            unknown.push_back(block.Identifier().Name());
+            !ambiguous &&
+            catalog->FindTerrainOfCustomBlock(block) == nullptr) {
+            const std::string &name = block.Identifier().Name();
+            const std::string terrain = TerrainOfCustomBlock(name);
+            unknown.push_back(terrain.empty() ? name : terrain);
         }
     }
     std::sort(unknown.begin(), unknown.end());

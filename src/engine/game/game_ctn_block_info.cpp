@@ -277,7 +277,7 @@ void CGameCtnBlockInfo::AssignSurfaceToBlockUnits(int isGround) {
 }
 
 CMwNodRef<CGameCtnBlockInfo> CGameCtnBlockInfo::MakeClassicTerrain(
-        void) const {
+        bool standsInAir) const {
     CMwNodRef<CGameCtnBlockInfo> classic(new CGameCtnBlockInfo());
     classic->identifier = identifier;
     classic->ConfigurePlacement(EBlockType::Classic,
@@ -290,6 +290,7 @@ CMwNodRef<CGameCtnBlockInfo> CGameCtnBlockInfo::MakeClassicTerrain(
     classic->groundHelperMobilSource_ = groundHelperMobilSource_;
     classic->commonHelperMobilSource_ = commonHelperMobilSource_;
     for (const bool ground : {true, false}) {
+        if (!ground && !standsInAir) continue;
         auto unit = std::make_unique<CGameCtnBlockUnitInfo>();
         unit->InitializeUnitFields(GmNat3{0u, ground ? 1u : 0u, 0u}, 0u, 0u,
                                    classic.Get());

@@ -34,6 +34,9 @@ enum class BlockInfoCatalogLandZoneHeightResult {
     Duplicate,
 };
 
+// The terrain a block "<terrain>_Custom" is made from, empty for other names.
+std::string TerrainOfCustomBlock(const std::string &blockName);
+
 class BlockInfoCatalog {
 public:
     void Clear();
@@ -52,6 +55,10 @@ public:
     const BlockInfoCatalogEntry *FindForBlock(
             const CGameCtnReplayMapInputBlock &block,
             bool *ambiguous = nullptr) const;
+    // TMUnlimiter adds a "<terrain>_Custom" to the game for every terrain type:
+    // an ordinary block with the terrain's models. No file describes them.
+    const BlockInfoCatalogEntry *FindTerrainOfCustomBlock(
+            const CGameCtnReplayMapInputBlock &block) const;
     const BlockInfoCatalogEntry *FindForIdentifierAndCollection(
             std::string_view identifier,
             std::string_view collection) const;

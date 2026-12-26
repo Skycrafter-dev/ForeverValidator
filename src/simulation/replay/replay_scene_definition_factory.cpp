@@ -467,6 +467,12 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
         bool ambiguous = false;
         const BlockInfoCatalogEntry *catalogEntry =
                 catalog_->FindForBlock(placement, &ambiguous);
+        bool customTerrain = false;
+        if (catalogEntry == nullptr && !ambiguous &&
+            mapInput_.BuiltByTMUnlimiter()) {
+            catalogEntry = catalog_->FindTerrainOfCustomBlock(placement);
+            customTerrain = catalogEntry != nullptr;
+        }
         if (catalogEntry == nullptr) {
             if (ambiguous) {
                 return Fail("ambiguous-block", &placement);
@@ -490,12 +496,13 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
         }
         BlockInfoCatalogEntry classicEntry;
         CMwNodRef<CGameCtnBlockInfo> classicInfo;
-        if (placement.Change() && placement.Change()->classicTerrain) {
+        if (customTerrain ||
+            (placement.Change() && placement.Change()->classicTerrain)) {
             classicEntry = *catalogEntry;
             classicEntry.blockType = EBlockType::Classic;
             classicEntry.collectionLandZoneHeight.reset();
             catalogEntry = &classicEntry;
-            classicInfo = blockInfo->MakeClassicTerrain();
+            classicInfo = blockInfo->MakeClassicTerrain(!customTerrain);
             blockInfo = classicInfo.Get();
         }
         auto definition = ReplaySceneBlockDefinition::Authored(
