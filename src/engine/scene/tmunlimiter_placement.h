@@ -21,6 +21,9 @@ enum class TMUnlimiterBlockPart {
     Helper,
 };
 
+// Whether version 1.3.0.2 turns the block to other last digits than the others.
+bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change);
+
 // Changes the location the game gives a block's model.
 void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
@@ -35,8 +38,8 @@ void ApplyTMUnlimiterLinkChange(const TMUnlimiterBlockChange &change,
 
 // A copy of a block's solid, upside down for an inverted block, with the
 // change's scale in its collision meshes, and without collision when the
-// change says so. The prototype itself when the change asks for none of it. A block without collision loses its checkpoint
-// or finish trigger too.
+// change says so. A block without collision loses its checkpoint or finish
+// trigger too. The prototype itself when the change asks for none of it.
 StaticSolidPrototype ChangedTMUnlimiterSolid(
         const TMUnlimiterBlockChange &change,
         const TMUnlimiterBlockShape &shape,

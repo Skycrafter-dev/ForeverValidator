@@ -14,8 +14,13 @@
 
 namespace {
 
-// The mod's angle: degrees * pi, rounded, then / 180, rounded.
-float AngleFromDegrees(float degrees) {
+// The mod's angle: degrees * pi, rounded, then / 180, rounded. Version 1.3.0.2
+// is compiled to round the result only.
+float AngleFromDegrees(float degrees, bool roundsOnce = false) {
+    if (roundsOnce) {
+        return static_cast<float>(static_cast<double>(degrees) *
+                                  3.141592653589793 / 180.0);
+    }
     const float scaled = static_cast<float>(
             static_cast<double>(degrees) * 3.141592653589793);
     return static_cast<float>(static_cast<double>(scaled) / 180.0);
@@ -29,15 +34,17 @@ GmMat3 IdentityRotation() {
 
 // Versions up to 1.3 turn a block about its own x, y and z in this order, each
 // against the angle's sign.
-void TurnUpToV13(GmMat3 &rotation, const GmVec3 &degrees) {
+void TurnUpToV13(GmMat3 &rotation, const TMUnlimiterBlockChange &change) {
+    const GmVec3 &degrees = change.rotation;
+    const bool once = change.roundsAnglesOnce;
     GmMat3 turn = IdentityRotation();
-    turn.RotateX(-AngleFromDegrees(degrees.x));
+    turn.RotateX(-AngleFromDegrees(degrees.x, once));
     rotation.LeftMult(turn);
     turn = IdentityRotation();
-    turn.RotateY(-AngleFromDegrees(degrees.y));
+    turn.RotateY(-AngleFromDegrees(degrees.y, once));
     rotation.LeftMult(turn);
     turn = IdentityRotation();
-    turn.RotateZ(-AngleFromDegrees(degrees.z));
+    turn.RotateZ(-AngleFromDegrees(degrees.z, once));
     rotation.LeftMult(turn);
 }
 
@@ -77,7 +84,7 @@ void Turn(GmMat3 &rotation, const TMUnlimiterBlockChange &change) {
     if (change.version == ETMUnlimiterVersion::V20) {
         rotation.LeftMult(RotationV20(change.rotation));
     } else {
-        TurnUpToV13(rotation, change.rotation);
+        TurnUpToV13(rotation, change);
     }
 }
 
@@ -180,6 +187,15 @@ void MoveAndTurn(const TMUnlimiterBlockChange &change, GmIso4 &location) {
 }
 
 }  // namespace
+
+bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
+    const auto differs = [](float degrees) {
+        return AngleFromDegrees(degrees, true) !=
+               AngleFromDegrees(degrees, false);
+    };
+    return differs(change.rotation.x) || differs(change.rotation.y) ||
+           differs(change.rotation.z);
+}
 
 void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
                             ECardinalDir direction,
@@ -298,9 +314,12 @@ GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
     const bool turned = HasRotation(change);
     if (turned) {
         // Each turn starts from the same point; their three effects add up.
-        const float x = AngleFromDegrees(change.rotation.x);
-        const float y = AngleFromDegrees(change.rotation.y);
-        const float z = AngleFromDegrees(change.rotation.z);
+        const float x = AngleFromDegrees(change.rotation.x,
+                                         change.roundsAnglesOnce);
+        const float y = AngleFromDegrees(change.rotation.y,
+                                         change.roundsAnglesOnce);
+        const float z = AngleFromDegrees(change.rotation.z,
+                                         change.roundsAnglesOnce);
         const float xTurnY = p.y * CIcos(x) + p.z * CIsin(x);
         const float xTurnZ = p.z * CIcos(x) - p.y * CIsin(x);
         const float yTurnX = p.x * CIcos(y) - p.z * CIsin(y);
@@ -338,7 +357,7 @@ GmIso4 TMUnlimiterSpawn(const TMUnlimiterBlockChange &change,
     spawn.rotation = DirectionV13(block.direction);
     spawn.translation = GmMath::Add(shift, block.corner);
     if (turned) {
-        TurnUpToV13(spawn.rotation, change.rotation);
+        TurnUpToV13(spawn.rotation, change);
     }
     return spawn;
 }

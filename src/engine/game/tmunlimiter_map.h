@@ -53,6 +53,8 @@ enum class ETMUnlimiterRespawn : std::uint8_t {
 struct TMUnlimiterBlockChange {
     // The version whose rules place the block; the versions differ.
     ETMUnlimiterVersion version = ETMUnlimiterVersion::V13;
+    // As version 1.3.0.2 does (EMapWorld::TMUnlimiter1302).
+    bool roundsAnglesOnce = false;
     GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
     GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
     GmVec3 scale{1.0f, 1.0f, 1.0f};

@@ -9,6 +9,13 @@
 enum class EMapWorld : std::uint8_t {
     Game,
     TMUnlimiter,
+    // Its version 1.3.0.2 rounds the angle of a turned block once, all others
+    // twice: some turned blocks stand differently in the last digits.
+    TMUnlimiter1302,
 };
+
+constexpr bool IsTMUnlimiterWorld(EMapWorld world) {
+    return world != EMapWorld::Game;
+}
 
 #endif

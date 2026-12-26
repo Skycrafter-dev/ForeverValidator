@@ -251,6 +251,8 @@ void AppendValidationResultJson(
     json.AppendJsonString(InputGhostMatchName(report.inputGhostMatch));
     if (report.mapWorld == MapWorld::TMUnlimiter) {
         json.Append(",\"map_world\":\"tmunlimiter\"");
+    } else if (report.mapWorld == MapWorld::TMUnlimiter1302) {
+        json.Append(",\"map_world\":\"tmunlimiter-1.3.0.2\"");
     }
     if (!report.notSimulated.empty()) {
         json.Append(",\"tmunlimiter_not_simulated\":[");

@@ -138,14 +138,14 @@ EMapWorld CGameCtnReplayMapInput::World() const {
 
 bool CGameCtnReplayMapInput::AlwaysOnGround(
         const CGameCtnBlockInfo &blockInfo) const {
-    return world == EMapWorld::TMUnlimiter && blockInfo.OnlyStandsOnGround();
+    return IsTMUnlimiterWorld(world) && blockInfo.OnlyStandsOnGround();
 }
 
 bool CGameCtnReplayMapInput::StaysWithoutUnits(
         const CGameCtnReplayMapInputBlock &block,
         const CGameCtnBlockInfo &blockInfo,
         bool ground) const {
-    return world == EMapWorld::TMUnlimiter &&
+    return IsTMUnlimiterWorld(world) &&
            !blockInfo.UnitsFit(ground ? 1 : 0,
                                block.Coordinate(),
                                block.Direction(),

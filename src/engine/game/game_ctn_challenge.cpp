@@ -1368,6 +1368,10 @@ void CGameCtnChallenge::SetWorld(EMapWorld world) {
     world_ = world;
 }
 
+EMapWorld CGameCtnChallenge::World(void) const {
+    return world_;
+}
+
 bool CGameCtnChallenge::WorldsDiffer(void) const {
     return worldsDiffer_;
 }
@@ -1395,7 +1399,7 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
                                              MapSize());
             worldsDiffer_ = worldsDiffer_ || fits;
             // One that does not fit has no unit in either world.
-            isGround = fits && world_ == EMapWorld::TMUnlimiter ? 1 : 0;
+            isGround = fits && IsTMUnlimiterWorld(world_) ? 1 : 0;
         }
     }
 
@@ -1416,7 +1420,7 @@ int CGameCtnChallenge::UpdateFieldUnits(CGameCtnBlock *block) {
             // The game removes the block. With TMUnlimiter it stays, without
             // any of its units.
             worldsDiffer_ = true;
-            return world_ == EMapWorld::TMUnlimiter ? 1 : 0;
+            return IsTMUnlimiterWorld(world_) ? 1 : 0;
         }
     }
 

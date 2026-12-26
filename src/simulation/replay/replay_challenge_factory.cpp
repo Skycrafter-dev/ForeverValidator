@@ -277,6 +277,8 @@ CGameCtnBlock *CreateConstructedBlock(
     if (placement.Change()) {
         TMUnlimiterBlockChange change = *placement.Change();
         change.version = challenge.TMUnlimiterVersion();
+        change.roundsAnglesOnce =
+                challenge.World() == EMapWorld::TMUnlimiter1302;
         block->SetChange(change);
     }
     block->SetMaterialRemaps(

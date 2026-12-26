@@ -149,6 +149,7 @@ public:
     void SetMapSize(const GmNat3 &size);
     void SetCollectionGrid(float squareSize, float squareHeight);
     void SetWorld(EMapWorld world);
+    EMapWorld World(void) const;
     // The version of TMUnlimiter whose rules place the changed blocks.
     void SetTMUnlimiterVersion(ETMUnlimiterVersion version) {
         tmUnlimiterVersion_ = version;

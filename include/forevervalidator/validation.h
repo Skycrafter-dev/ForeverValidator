@@ -443,6 +443,8 @@ enum class VehicleModel : std::uint8_t {
 enum class MapWorld : std::uint8_t {
     Game,
     TMUnlimiter,
+    // As its version 1.3.0.2, whose turned blocks differ in the last digits.
+    TMUnlimiter1302,
 };
 
 // What TMUnlimiter can put into a map beyond the game's own content.
