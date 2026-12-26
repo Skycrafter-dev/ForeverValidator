@@ -64,10 +64,10 @@ bool ReadTMUnlimiterChunk(const std::uint8_t *body, std::size_t offset,
 bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
                              std::size_t *offset, TMUnlimiterMapData *out);
 
-// The clips a race starts, from the game's own chunk behind `offset`. Adds the
-// effects that version 0.7 stores in them when `out` has none. A map without
-// race clips gives none; false if they cannot be read.
+// The clips a race starts, from the game's own chunk behind `offset`, with the
+// actions that version 1.3 stores in them, or 0.7 in their triggers when `map`
+// has none. A map without race clips gives none; false if they cannot be read.
 bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
-                   std::size_t offset, TMUnlimiterClips *out);
+                   std::size_t offset, TMUnlimiterMapData *map);
 
 #endif

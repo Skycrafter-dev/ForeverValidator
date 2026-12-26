@@ -685,6 +685,35 @@ bool TriggersAreSimulated(const TMUnlimiterClips &triggers) {
     return true;
 }
 
+// The effects of a clip with those of the clips it starts in their place. False
+// when that depends on more than the clip.
+bool AddEffects(const TMUnlimiterClips &clips, const TMUnlimiterClip &clip,
+                int nesting, std::vector<TMUnlimiterClipEffect> &out) {
+    if (nesting == MaximumNesting) return false;
+    bool simulated = true;
+    for (const TMUnlimiterClipEffect &effect : clip.effects) {
+        if (effect.effect != ETMUnlimiterEffect::StartClip) {
+            out.push_back(effect);
+            continue;
+        }
+        if (!(effect.value >= 0.0f) ||
+            !(effect.value < static_cast<float>(clips.triggers.size()))) {
+            continue;
+        }
+        const auto number = static_cast<std::uint32_t>(effect.value);
+        const auto started = std::find_if(
+                clips.clips.begin(), clips.clips.end(),
+                [&](const auto &other) { return other.clip == number; });
+        if (started == clips.clips.end()) continue;
+        if (clips.triggers[number].condition != EMediaClipCondition::None) {
+            simulated = false;
+        } else {
+            simulated &= AddEffects(clips, *started, nesting + 1, out);
+        }
+    }
+    return simulated;
+}
+
 }  // namespace
 
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
@@ -692,7 +721,9 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
     const RaceCarSetup original{};
     if (!TriggersAreSimulated(clips)) return false;
     for (const TMUnlimiterClip &clip : clips.clips) {
-        for (const TMUnlimiterClipEffect &effect : clip.effects) {
+        std::vector<TMUnlimiterClipEffect> effects;
+        if (!AddEffects(clips, clip, 0, effects)) return false;
+        for (const TMUnlimiterClipEffect &effect : effects) {
             RaceCarSetup car = original;
             GmVec3 speed{0.0f, 0.0f, 0.0f};
             if (!Apply(effect, version, original, car, speed)) return false;
@@ -734,8 +765,12 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
     std::vector<RaceAction> actions(plan.clips.size());
     for (const TMUnlimiterClip &clip : clips.clips) {
         if (clip.clip >= actions.size() || actions[clip.clip]) continue;
-        actions[clip.clip] = [&](RaceCarSetup &car, RaceCarSideEffects &effects) {
-            for (const TMUnlimiterClipEffect &effect : clip.effects) {
+        std::vector<TMUnlimiterClipEffect> changes;
+        static_cast<void>(AddEffects(clips, clip, 0, changes));
+        actions[clip.clip] = [&original, version, changes = std::move(changes)](
+                                     RaceCarSetup &car,
+                                     RaceCarSideEffects &effects) {
+            for (const TMUnlimiterClipEffect &effect : changes) {
                 static_cast<void>(
                         Apply(effect, version, original, car,
                               effects.addedSpeed));

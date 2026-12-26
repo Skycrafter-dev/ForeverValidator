@@ -61,6 +61,9 @@ EffectLists ListsOf(ETMUnlimiterVersion version) {
     }
 }
 
+// Where version 1.3's list of multipliers starts.
+constexpr std::uint32_t FirstMultiplier = 29u + 25u + 15u;
+
 bool EffectByList(ETMUnlimiterVersion version, std::uint32_t list,
                   std::uint32_t index, Effect *out) {
     const EffectLists lists = ListsOf(version);
@@ -268,6 +271,86 @@ EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
         set.push_back(std::move(entry));
     }
     return set;
+}
+
+// 1.3 has five lists of actions when it is running. Some of them do nothing,
+// and numbers start at 1. `out` is empty for an action without effect on a race.
+bool ReadRunningAction(std::uint32_t list, std::uint32_t number, bool *text,
+                       bool *value, std::optional<Effect> *out) {
+    constexpr std::uint32_t lengths[] = {31u, 26u, 13u, 13u, 19u};
+    if (list >= 5u || number >= lengths[list]) return false;
+    constexpr Effect world[] = {
+            Effect::StartClip, Effect::StartAndShowClip, Effect::AddScript,
+            Effect::RemoveScript, Effect::StartClip, Effect::StartClip,
+            Effect::SetMoodTime, Effect::MoodTimeRuns, Effect::MoodTimeStops,
+            Effect::SetMoodTimeSpeed, Effect::MagnetsOn, Effect::MagnetsOff};
+    constexpr std::uint32_t enginePitch = 23u;
+    out->reset();
+    *text = *value = false;
+    if (number == 0u) return true;
+    Effect effect = Effect::ResetEverything;
+    switch (list) {
+    case 0u:
+        *value = number != 3u;
+        if (number == enginePitch) return true;
+        if (!EffectByList(ETMUnlimiterVersion::V13, 0u,
+                          number - (number > enginePitch ? 2u : 1u),
+                          &effect)) {
+            return false;
+        }
+        break;
+    case 1u:
+        if (!EffectByList(ETMUnlimiterVersion::V13, 1u, number - 1u,
+                          &effect)) {
+            return false;
+        }
+        break;
+    case 2u:
+        *value = number < 8u || number == 10u;
+        if (number == 5u || number == 6u) return true;
+        effect = world[number - 1u];
+        break;
+    case 3u:
+        *value = number == 10u || number == 11u;
+        *text = !*value;
+        if (number > 4u) return true;
+        effect = static_cast<Effect>(
+                static_cast<std::uint32_t>(Effect::ShowBlocks) + number - 1u);
+        break;
+    default:
+        *value = true;
+        if (!EffectByNumber(ETMUnlimiterVersion::V13,
+                            FirstMultiplier + number - 1u, &effect)) {
+            return false;
+        }
+        break;
+    }
+    *out = effect;
+    return true;
+}
+
+bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
+                        EffectSet *out) {
+    Cursor cursor(plain.data(), 0u, plain.size());
+    const std::uint32_t count = cursor.Count(MaximumEntries, 2u);
+    for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
+        const std::uint32_t list = cursor.U8();
+        const std::uint32_t number = cursor.U8();
+        TMUnlimiterClipEffect entry;
+        std::optional<Effect> effect;
+        bool text = false;
+        bool value = false;
+        if (!ReadRunningAction(list, number, &text, &value, &effect)) {
+            return false;
+        }
+        if (value) entry.value = cursor.Real();
+        if (text) entry.blocks = cursor.Text();
+        if (effect) {
+            entry.effect = *effect;
+            out->push_back(std::move(entry));
+        }
+    }
+    return cursor.Good() && cursor.AtEnd();
 }
 
 // Which clips of the map run an effect set (kind 0) or a script (1).
@@ -913,11 +996,56 @@ bool ReadTMUnlimiterOldChunk(const std::uint8_t *body, std::size_t bodySize,
     return true;
 }
 
+constexpr std::uint32_t ClipClass = 0x03079000u;
+constexpr std::uint32_t ClipFirstChunk = 0x03079004u;
+constexpr std::uint32_t ClipActionsChunk = 0x3f00300fu;
+constexpr std::uint32_t ClipScriptChunk = 0x3f00400fu;
+constexpr std::uint32_t SkippableChunk = 0x534b4950u;
+
+// Version 1.3 saves the actions of a clip inside the clip, right behind its
+// first chunk. `begin` to `end` holds the clips of one group in their order.
+bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
+                     std::size_t end, std::uint32_t count,
+                     TMUnlimiterMapData *out) {
+    std::uint32_t clip = 0u;
+    bool found = false;
+    for (std::size_t at = begin; at + 24u <= end; ++at) {
+        if (body[at] != (ClipClass & 0xffu)) continue;
+        Cursor cursor(body, at, end);
+        if (cursor.U32() != ClipClass || cursor.U32() != ClipFirstChunk) {
+            continue;
+        }
+        cursor.Skip(4u);
+        const std::uint32_t chunk = cursor.U32();
+        if ((chunk == ClipActionsChunk || chunk == ClipScriptChunk) &&
+            cursor.U32() == SkippableChunk) {
+            found = true;
+            const std::uint32_t size = cursor.U32();
+            const std::size_t start = cursor.Offset();
+            cursor.Skip(size);
+            if (!cursor.Good()) return false;
+            if (chunk == ClipScriptChunk) {
+                out->settings.contents |= TMUnlimiterScripts;
+            } else {
+                EffectSet effects;
+                if (!ReadRunningActions(Unscramble(body + start, size),
+                                        &effects)) {
+                    return false;
+                }
+                AddClip(clip, std::move(effects), *out);
+            }
+        }
+        ++clip;
+    }
+    return !found || clip == count;
+}
+
 // The clips of a group have no length and hold every kind of MediaTracker
 // block. The triggers close the group, so they are found from there: the one
 // place behind the clips where as many triggers as clips end the group.
 bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
-                   std::size_t offset, TMUnlimiterClips *out) {
+                   std::size_t offset, TMUnlimiterMapData *map) {
+    TMUnlimiterClips *out = &map->clips;
     out->triggers.clear();
     const auto word = [&](std::size_t at) {
         Cursor cursor(body, at, bodySize);
@@ -935,12 +1063,16 @@ bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
     if (count == 0u) return true;
     if (count > MaximumEntries) return false;
     std::vector<StoredTrigger> stored;
+    std::size_t clipsEnd = 0u;
     std::size_t end = 0u;
     for (std::size_t at = group + 16u; at + 4u <= bodySize && end == 0u;
          ++at) {
         if (body[at] != (count & 0xffu) || word(at) != count) continue;
         Cursor cursor(body, at + 4u, bodySize);
-        if (ReadTriggers(cursor, count, &stored)) end = cursor.Offset();
+        if (ReadTriggers(cursor, count, &stored)) {
+            clipsEnd = at;
+            end = cursor.Offset();
+        }
     }
     if (end == 0u) return false;
     // The group for the end of the race has the next chunk behind it, the one
@@ -948,6 +1080,14 @@ bool ReadRaceClips(const std::uint8_t *body, std::size_t bodySize,
     const std::uint32_t next = word(end);
     if (next >= FirstPlainChunk && next != NoReference) return true;
 
+    const std::size_t known = out->clips.size();
+    if (!ReadClipActions(body, group + 16u, clipsEnd, count, map)) {
+        return false;
+    }
+    if (out->clips.size() != known &&
+        map->settings.version == ETMUnlimiterVersion::None) {
+        map->settings.version = ETMUnlimiterVersion::V13;
+    }
     const bool readsTriggers = !out->Any();
     for (std::uint32_t index = 0u; index < count; ++index) {
         EffectSet effects;
