@@ -1,6 +1,7 @@
 #ifndef FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_HOST_H
 #define FOREVERVALIDATOR_ENGINE_SCRIPTS_SCRIPT_HOST_H
 
+#include <cmath>
 #include <cstdint>
 
 #include "engine/scripts/script_facts.h"
@@ -97,6 +98,15 @@ public:
         }
         unknown_ = true;
         return false;
+    }
+
+    FV_SCRIPT_HD void PlayClip(std::uint32_t player, std::uint32_t clip) {
+        *memory_.At(player + clip_player::Clip) = clip;
+        *memory_.At(player + clip_player::Time) = 0u;
+        *memory_.At(player + clip_player::Speed) = math::BitsOf(1.0f);
+        ++*memory_.At(facts_.hostMemory + host_memory::Frames);
+        *memory_.At(player + clip_player::Playing) =
+                ++*memory_.At(facts_.hostMemory + host_memory::ClipStarts);
     }
 
     // A script read or changed something that is not simulated.
@@ -249,11 +259,11 @@ private:
 
     // ---- MediaTracker -----------------------------------------------------
 
-    // The mod asks the block for its picture. All pictures of a clip exist from
-    // its start until it is stopped; at the times when a block does not show,
-    // its picture is only hidden.
+    // The player of a block's picture, 0 for none. All pictures of a clip exist
+    // from its start until it is stopped; at the times when a block does not
+    // show, its picture is only hidden.
     template <class Machine>
-    FV_SCRIPT_HD bool IsVisible(Machine &m, std::uint32_t block) {
+    FV_SCRIPT_HD std::uint32_t PlayerOf(Machine &m, std::uint32_t block) {
         const std::uint32_t clip = m.Load(block + clip_block_record::Clip);
         for (std::uint32_t player = 0u; player < 2u; ++player) {
             const std::uint32_t at =
@@ -261,10 +271,113 @@ private:
                     player * clip_player::Bytes;
             if (m.Load(at + clip_player::Playing) != 0u &&
                 m.Load(at + clip_player::Clip) == clip) {
-                return true;
+                return at;
             }
         }
-        return false;
+        return 0u;
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD void PictureText(Machine &m, HostFunction function,
+                                  std::uint32_t block, std::uint32_t player) {
+        const std::uint32_t state = m.Load(block + clip_block_record::State);
+        const std::uint32_t start = m.Load(player + clip_player::Playing);
+        if (function == F::ClipBlockTextGetText) {
+            const bool given =
+                    m.Load(state + clip_block_state::TextStart) == start;
+            ReturnText(m, given ? state + clip_block_state::Text
+                                : block + clip_block_record::Text);
+        } else if (state != 0u) {
+            m.AssignText(state + clip_block_state::Text, m.Argument(1u));
+            m.Store(state + clip_block_state::TextStart, 4u, start);
+        }
+    }
+
+    // Every frame the game gives the vertices what the keys have at the clip's
+    // time; what a script changes holds until then.
+    template <class Machine>
+    FV_SCRIPT_HD void Vertex(Machine &m, HostFunction function,
+                             std::uint32_t block, std::uint32_t player) {
+        const std::uint32_t state = m.Load(block + clip_block_record::State);
+        const std::uint32_t count =
+                m.Load(block + clip_block_record::VertexCount);
+        const bool reads = function <= F::ClipBlockTrianglesGetVertexColor;
+        const std::uint32_t vertex = m.Argument(reads ? 2u : 1u);
+        if (vertex >= count) {
+            m.Raise();
+            return;
+        }
+        const std::uint32_t kind =
+                static_cast<std::uint32_t>(function) -
+                static_cast<std::uint32_t>(
+                        reads ? F::ClipBlockTrianglesGetVertexCoord
+                              : F::ClipBlockTrianglesSetVertexCoord);
+        if (state == 0u ||
+            (m.Load(block + clip_block_record::Reads) >> kind & 1u) == 0u) {
+            return;  // no script ever asks
+        }
+        const std::uint32_t bytes = kind == 2u ? 16u : 12u;
+        const std::uint32_t frame =
+                m.Load(facts_.hostMemory + host_memory::Frames);
+        const std::uint32_t list =
+                state + clip_block_state::Changed + 4u * kind;
+        std::uint32_t changed = m.Load(list);
+        if (!reads && changed == 0u) {
+            const std::uint32_t whole = count * (4u + bytes);
+            changed = m.Allocate(whole);
+            for (std::uint32_t at = 0u; at < whole && m.Runs(); at += 4u) {
+                m.Store(changed + at, 4u, 0u);
+            }
+            m.Store(list, 4u, changed);
+        }
+        if (!m.Runs()) return;
+        const std::uint32_t own = changed + vertex * (4u + bytes);
+        if (!reads) {
+            m.Store(own, 4u, frame);
+            m.Copy(own + 4u, m.Argument(2u), bytes);
+            return;
+        }
+        const std::uint32_t to = m.Argument(1u);
+        if (changed != 0u && m.Load(own) == frame) {
+            m.Copy(to, own + 4u, bytes);
+        } else if (kind == 2u) {
+            m.Copy(to, m.Load(block + clip_block_record::Colors) + 16u * vertex,
+                   bytes);
+        } else if (kind == 1u) {
+            StoreVector(m, to, {0.0f, 0.0f, -1.0f});
+        } else {
+            StoreVector(m, to, VertexPlace(m, block, player, vertex, count));
+        }
+    }
+
+    template <class Machine>
+    FV_SCRIPT_HD static geometry::Vector VertexPlace(Machine &m,
+                                                     std::uint32_t block,
+                                                     std::uint32_t player,
+                                                     std::uint32_t vertex,
+                                                     std::uint32_t count) {
+        const std::uint32_t keys = m.Load(block + clip_block_record::KeyCount);
+        const std::uint32_t times = m.Load(block + clip_block_record::KeyTimes);
+        const float time = m.LoadReal(player + clip_player::Time);
+        std::uint32_t next = 0u;
+        while (next < keys && m.LoadReal(times + 4u * next) <= time) ++next;
+        const std::uint32_t before = next == 0u ? 0u : next - 1u;
+        if (next == keys) --next;
+        const std::uint32_t vertices =
+                m.Load(block + clip_block_record::Vertices) + 12u * vertex;
+        const geometry::Vector from =
+                LoadVector(m, vertices + 12u * count * before);
+        const geometry::Vector goal =
+                LoadVector(m, vertices + 12u * count * next);
+        const float start = m.LoadReal(times + 4u * before);
+        const float length = m.LoadReal(times + 4u * next) - start;
+        const float share =
+                before == next || std::fabs(length) < 1.0e-5f
+                        ? 0.0f
+                        : (time - start) / length;
+        return {(goal.x - from.x) * share + from.x,
+                (goal.y - from.y) * share + from.y,
+                (goal.z - from.z) * share + from.z};
     }
 
     template <class Machine>
@@ -288,12 +401,13 @@ private:
             m.Return(m.Load(object + clip_block_record::End));
             return;
         case F::ClipBlockIsVisible:
-            m.Return(IsVisible(m, object) ? 1u : 0u);
+            m.Return(PlayerOf(m, object) != 0u ? 1u : 0u);
             return;
         case F::ClipBlockGetType: m.Return(type); return;
         default: break;
         }
-        if (!IsVisible(m, object)) {
+        const std::uint32_t player = PlayerOf(m, object);
+        if (player == 0u) {
             m.Raise();
             return;
         }
@@ -311,22 +425,26 @@ private:
             m.Raise();
             return;
         }
-        const std::uint32_t vertices =
-                m.Load(object + clip_block_record::VertexCount);
         switch (function) {
         // Only seen.
         case F::ClipBlockReset:
         case F::ClipBlockSetLocation:
         case F::ClipBlockImageSetImage:
-        case F::ClipBlockTextSetText:
         case F::ClipBlockTransitionFadeSetColor: break;
-        case F::ClipBlockTrianglesGetVertexCount: m.Return(vertices); break;
-        case F::ClipBlockTrianglesSetVertexCoord:
-        case F::ClipBlockTrianglesSetVertexNormal:
-        case F::ClipBlockTrianglesSetVertexColor:
-            if (m.Argument(1u) >= vertices) m.Raise();
+        case F::ClipBlockTextGetText:
+        case F::ClipBlockTextSetText:
+            PictureText(m, function, object, player);
             break;
-        default: m.Refuse(); break;
+        case F::ClipBlockTrianglesGetVertexCount:
+            m.Return(m.Load(object + clip_block_record::VertexCount));
+            break;
+        default:
+            if (wanted == ClipBlockTriangles) {
+                Vertex(m, function, object, player);
+            } else {
+                m.Refuse();
+            }
+            break;
         }
     }
 
@@ -343,16 +461,15 @@ private:
                 m.Raise();
                 break;
             }
-            m.Store(player + clip_player::Clip, 4u, clip);
-            m.StoreReal(player + clip_player::Time, 0.0f);
-            m.StoreReal(player + clip_player::Speed, 1.0f);
-            m.Store(player + clip_player::Playing, 4u, 1u);
+            PlayClip(player, clip);
             break;
         }
         case F::ClipPlayerSetPlaySpeed:
             m.Store(player + clip_player::Speed, 4u, m.Argument(1u));
             break;
-        default: m.Return(m.Load(player + clip_player::Playing)); break;
+        default:
+            m.Return(m.Load(player + clip_player::Playing) != 0u ? 1u : 0u);
+            break;
         }
     }
 

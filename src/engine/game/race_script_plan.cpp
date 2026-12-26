@@ -138,7 +138,79 @@ float LengthOf(const TMUnlimiterMediaClip &clip) {
     return length;
 }
 
-std::uint32_t WriteClip(FactWriter &out, const TMUnlimiterMediaClip &clip) {
+// Writes the clips. A block gets race memory for what scripts may ask about
+// its picture.
+class ClipWriter {
+public:
+    ClipWriter(FactWriter &out, const TMUnlimiterMapScripts &scripts,
+               std::uint32_t &words)
+        : out_(out), words_(words) {
+        const auto uses = [&](HostFunction function) {
+            return std::find(scripts.functions.begin(),
+                             scripts.functions.end(),
+                             function) != scripts.functions.end();
+        };
+        readsTexts_ = uses(HostFunction::ClipBlockTextGetText);
+        readsVertices_ =
+                (uses(HostFunction::ClipBlockTrianglesGetVertexCoord) ? 1u
+                                                                      : 0u) |
+                (uses(HostFunction::ClipBlockTrianglesGetVertexNormal) ? 2u
+                                                                       : 0u) |
+                (uses(HostFunction::ClipBlockTrianglesGetVertexColor) ? 4u
+                                                                      : 0u);
+    }
+
+    std::uint32_t WriteClip(const TMUnlimiterMediaClip &clip);
+    std::uint32_t WriteClips(const std::vector<TMUnlimiterMediaClip> &clips);
+
+private:
+    void WriteState(std::uint32_t at, const TMUnlimiterMediaBlock &block);
+
+    FactWriter &out_;
+    std::uint32_t &words_;
+    bool readsTexts_ = false;
+    std::uint32_t readsVertices_ = 0u;
+};
+
+void ClipWriter::WriteState(std::uint32_t at,
+                            const TMUnlimiterMediaBlock &block) {
+    const bool triangles = block.type == ClipBlockTriangles;
+    if (!(readsTexts_ && block.type == ClipBlockText) &&
+        !(readsVertices_ != 0u && triangles)) {
+        return;
+    }
+    out_.Set(at + clip_block_record::State,
+             ScriptMemory::Address(ScriptMemory::HeaderWords + words_));
+    words_ += clip_block_state::Bytes / 4u;
+    if (!triangles) return;
+    const auto write = [&](std::uint32_t field, std::size_t count,
+                           const auto &word) {
+        const std::uint32_t list =
+                out_.Reserve(static_cast<std::uint32_t>(count) * 4u);
+        for (std::size_t index = 0u; index < count; ++index) {
+            out_.Set(list + static_cast<std::uint32_t>(index) * 4u,
+                     Bits(word(index)));
+        }
+        out_.Set(at + field, list);
+    };
+    out_.Set(at + clip_block_record::Reads, readsVertices_);
+    out_.Set(at + clip_block_record::KeyCount,
+             static_cast<std::uint32_t>(block.keyTimes.size()));
+    write(clip_block_record::KeyTimes, block.keyTimes.size(),
+          [&](std::size_t index) { return block.keyTimes[index]; });
+    write(clip_block_record::Vertices, block.vertices.size() * 3u,
+          [&](std::size_t index) {
+              const GmVec3 &vertex = block.vertices[index / 3u];
+              return index % 3u == 0u   ? vertex.x
+                     : index % 3u == 1u ? vertex.y
+                                        : vertex.z;
+          });
+    write(clip_block_record::Colors, block.colors.size(),
+          [&](std::size_t index) { return block.colors[index]; });
+}
+
+std::uint32_t ClipWriter::WriteClip(const TMUnlimiterMediaClip &clip) {
+    FactWriter &out = out_;
     const std::uint32_t record = out.Reserve(clip_record::Bytes);
     out.SetText(record + clip_record::Name, clip.name);
     out.Set(record + clip_record::Length, Bits(LengthOf(clip)));
@@ -155,6 +227,7 @@ std::uint32_t WriteClip(FactWriter &out, const TMUnlimiterMediaClip &clip) {
             out.SetText(at + clip_block_record::Text, block.text);
             out.Set(at + clip_block_record::VertexCount, block.vertexCount);
             out.Set(at + clip_block_record::Clip, record);
+            WriteState(at, block);
             blocks.push_back(at);
         }
         out.SetList(tracks.back() + track_record::Blocks, blocks);
@@ -163,14 +236,14 @@ std::uint32_t WriteClip(FactWriter &out, const TMUnlimiterMediaClip &clip) {
     return record;
 }
 
-std::uint32_t WriteClips(FactWriter &out,
-                         const std::vector<TMUnlimiterMediaClip> &clips) {
-    const std::uint32_t record = out.Reserve(clip_group_record::Bytes);
+std::uint32_t ClipWriter::WriteClips(
+        const std::vector<TMUnlimiterMediaClip> &clips) {
+    const std::uint32_t record = out_.Reserve(clip_group_record::Bytes);
     std::vector<std::uint32_t> list;
     for (const TMUnlimiterMediaClip &clip : clips) {
-        list.push_back(WriteClip(out, clip));
+        list.push_back(WriteClip(clip));
     }
-    out.SetList(record + clip_group_record::Clips, list);
+    out_.SetList(record + clip_group_record::Clips, list);
     return record;
 }
 
@@ -361,18 +434,19 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
                 scripts.size[axis]);
     }
     out.SetText(challenge + challenge_record::Name, scripts.mapName);
+    ClipWriter clipWriter(out, scripts, words);
     if (!scripts.introClip.empty()) {
         out.Set(challenge + challenge_record::IntroClip,
-                WriteClip(out, scripts.introClip.front()));
+                clipWriter.WriteClip(scripts.introClip.front()));
     }
     if (!scripts.globalClip.empty()) {
         out.Set(challenge + challenge_record::GlobalClip,
-                WriteClip(out, scripts.globalClip.front()));
+                clipWriter.WriteClip(scripts.globalClip.front()));
     }
     out.Set(challenge + challenge_record::InGameClips,
-            WriteClips(out, scripts.clips));
+            clipWriter.WriteClips(scripts.clips));
     out.Set(challenge + challenge_record::EndRaceClips,
-            WriteClips(out, scripts.endClips));
+            clipWriter.WriteClips(scripts.endClips));
     for (std::uint32_t index = 0u; index < std::size(scripts.identifiers);
          ++index) {
         out.SetText(challenge + challenge_record::Identifiers + index * 8u,

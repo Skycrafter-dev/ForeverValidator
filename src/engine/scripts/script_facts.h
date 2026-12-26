@@ -126,13 +126,34 @@ inline constexpr std::uint32_t End = 8u;
 inline constexpr std::uint32_t Text = 12u;
 inline constexpr std::uint32_t VertexCount = 20u;
 inline constexpr std::uint32_t Clip = 24u;  // the one it is in
-inline constexpr std::uint32_t Bytes = 28u;
+// The race's memory for its picture, 0 if no script asks for it.
+inline constexpr std::uint32_t State = 28u;
+// Of triangles, for scripts that read them: the times of the keys, for each
+// key a place of every vertex, and a color for every vertex.
+inline constexpr std::uint32_t KeyCount = 32u;
+inline constexpr std::uint32_t KeyTimes = 36u;
+inline constexpr std::uint32_t Vertices = 40u;
+inline constexpr std::uint32_t Colors = 44u;
+// Which of a vertex' place, normal and color scripts read, a bit for each.
+inline constexpr std::uint32_t Reads = 48u;
+inline constexpr std::uint32_t Bytes = 52u;
 }  // namespace clip_block_record
+
+namespace clip_block_state {
+inline constexpr std::uint32_t Text = 0u;  // one that a script has given it
+// The start of the clip that this happened in.
+inline constexpr std::uint32_t TextStart = 8u;
+// For the vertices' places, normals and colors a list, once a script has
+// changed any: for each vertex the frame of the change and the new value.
+inline constexpr std::uint32_t Changed = 12u;
+inline constexpr std::uint32_t Bytes = 24u;
+}  // namespace clip_block_state
 
 namespace clip_player {
 inline constexpr std::uint32_t Clip = 0u;
 inline constexpr std::uint32_t Time = 4u;
 inline constexpr std::uint32_t Speed = 8u;
+// 0 while nothing plays, else counts the starts of clips.
 inline constexpr std::uint32_t Playing = 12u;
 inline constexpr std::uint32_t Bytes = 16u;
 }  // namespace clip_player
@@ -193,9 +214,13 @@ inline constexpr std::uint32_t LightTrails = 152u;
 inline constexpr std::uint32_t FrameTime = 156u;
 inline constexpr std::uint32_t LastClip = 160u;
 inline constexpr std::uint32_t StartedClips = 164u;
+// How many clips have started, and how often pictures have been brought up to
+// date: with every frame and every start.
+inline constexpr std::uint32_t ClipStarts = 172u;
+inline constexpr std::uint32_t Frames = 176u;
 // Behind it: the values of those tuning numbers, the trigger groups that the
 // car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = 172u;
+inline constexpr std::uint32_t Bytes = 180u;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 29u;
 // In ScriptFacts::tuningsOfSets, and the two bits above it: the set gives the

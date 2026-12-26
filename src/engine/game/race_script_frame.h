@@ -73,7 +73,9 @@ public:
         const std::uint32_t clip = Constant(
                 facts_.challenge +
                 forevervalidator::scripts::challenge_record::GlobalClip);
-        if (clip != 0u) PlayClip(host::GlobalClipPlayer, clip);
+        if (clip != 0u) {
+            host_.PlayClip(facts_.hostMemory + host::GlobalClipPlayer, clip);
+        }
         return true;
     }
 
@@ -222,15 +224,6 @@ private:
 
     // ---- MediaTracker ----------------------------------------------------
 
-    FV_SCRIPT_HD void PlayClip(std::uint32_t player, std::uint32_t clip) {
-        namespace record = forevervalidator::scripts::clip_player;
-        Host(player + record::Clip) = clip;
-        Host(player + record::Time) = 0u;
-        Host(player + record::Speed) =
-                forevervalidator::scripts::math::BitsOf(1.0f);
-        Host(player + record::Playing) = 1u;
-    }
-
     FV_SCRIPT_HD void TurnClips(std::uint32_t timeMs) {
         namespace host = forevervalidator::scripts::host_memory;
         namespace record = forevervalidator::scripts::clip_player;
@@ -239,6 +232,7 @@ private:
         const float passed =
                 static_cast<float>(timeMs - Host(host::FrameTime)) * 0.001f;
         Host(host::FrameTime) = timeMs;
+        ++Host(host::Frames);
         constexpr std::uint32_t players[] = {host::InGameClipPlayer,
                                              host::GlobalClipPlayer};
         for (const std::uint32_t player : players) {
@@ -287,9 +281,10 @@ private:
                                  InGameClips) +
                 forevervalidator::scripts::clip_group_record::Clips;
         if (static_cast<std::uint32_t>(number) < Constant(clips)) {
-            PlayClip(host::InGameClipPlayer,
-                     Constant(Constant(clips + 4u) +
-                              static_cast<std::uint32_t>(number) * 4u));
+            host_.PlayClip(
+                    facts_.hostMemory + host::InGameClipPlayer,
+                    Constant(Constant(clips + 4u) +
+                             static_cast<std::uint32_t>(number) * 4u));
         }
     }
 
