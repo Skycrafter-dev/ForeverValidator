@@ -1001,6 +1001,9 @@ public:
                     keptBatch = std::move(devAhead_.front());
                     devAhead_.pop_front();
                     keptPart = keptBatch.taken;
+                    // (SetTargets below replaces the programs its launches read: none may come after)
+                    tw::gpu::SearchStats st;
+                    if (gpuTargets_ && !DevWait(keptBatch.sets[0], &st, &error)) return fail(error);
                 } else {
                     KeepNextBatch(configuration);
                 }
@@ -2740,8 +2743,8 @@ private:
         if (results == nullptr && !jobs.empty()) throw std::runtime_error(error);
         const std::uint64_t f1 = Tsc();
         t.kernelMs += st.kernelMs;
-        t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
-        ++t.launches;
+        t.longestKernelMs = std::max(t.longestKernelMs, st.longestLaunchMs);
+        t.launches += st.launches;
         for (int c = 0; c < 8; ++c) t.clk[c] += st.clk[c];
         if (trace_ && results != nullptr) {   // lane use: ticks run / warps x 32 x their longest job
             for (std::size_t w = 0; w < jobs.size(); w += 32u) {
@@ -3088,13 +3091,29 @@ private:
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
                                static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, &error) ||
             !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after) ||
-            !gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), config_.evaluator.kind == CudaSearchEvaluatorKind::Pose,
-                             &error)) {
+            !DevOutcomes(set, &error)) {
             throw std::runtime_error(error);
         }
-        gpu_->MarkPost(set);
         b.sets[k] = set;
         t.submit += Tsc() - s0;
+    }
+
+    // The work after a set's lanes: its slots' outcomes to the host.
+    bool DevOutcomes(int set, std::string *error) {
+        if (!gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), gpu_->LanesOpen(set),
+                             config_.evaluator.kind == CudaSearchEvaluatorKind::Pose, error)) return false;
+        gpu_->MarkPost(set);
+        return true;
+    }
+
+    // A set's batch and its outcomes waited for (again: at once), with more launches where the batch needs more than the last
+    // ones took. The generation is the one the batch was made with.
+    bool DevWait(int set, tw::gpu::SearchStats *st, std::string *error) {
+        if (!gpu_->Wait(set, st, error)) return false;
+        while (st->open) {
+            if (!gpu_->Continue(set, error) || !DevOutcomes(set, error) || !gpu_->Wait(set, st, error)) return false;
+        }
+        return true;
     }
 
     // Chunk k's outcomes into the batch's slots: a batch's chunk k (slots lo.. of the batch), or the group's batch `part`
@@ -3107,11 +3126,11 @@ private:
         const int set = b.sets[k];
         const bool group = b.batches > 1u;
         if (!group || !b.waited) {
-            if (!gpu_->Wait(set, &st, &error)) throw std::runtime_error(error);
+            if (!DevWait(set, &st, &error)) throw std::runtime_error(error);
             b.waited = true;
             t.kernelMs += st.kernelMs;
-            t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
-            ++t.launches;
+            t.longestKernelMs = std::max(t.longestKernelMs, st.longestLaunchMs);
+            t.launches += st.launches;
             t.ticks += st.ticks;
             t.substeps += st.substeps;
             t.physics += gpuGen_->PhysicsSlots(set);
@@ -3577,13 +3596,14 @@ private:
         if (trace_) {
             std::fprintf(stderr,
                          "twin gpu batch (device): %u slots in %u chunks%s%s (groups of %u next), %llu physics, %llu jobs (%zu again on the CPU), %.3f ms "
-                         "(%.3f before it): submit %.3f, wait %.3f, results %.3f, after %.3f; generation %.3f ms, lanes %.3f ms, jobs to outcomes %.3f ms, "
+                         "(%.3f before it): submit %.3f, wait %.3f, results %.3f, after %.3f; generation %.3f ms, lanes %.3f ms (%u launches, longest %.3f), jobs to outcomes %.3f ms, "
                          "%llu ticks, %.2f substeps/tick\n",
                          count, chunks, tookAhead ? " (run ahead)" : "", runAhead ? " (next run ahead)" : "", devGroupNext_,
                          static_cast<unsigned long long>(times.physics), static_cast<unsigned long long>(times.jobs), rerunCount,
                          double(a2 - a0) / tscPerMs_, run.e0 != 0u && run.e0 <= a0 ? double(a0 - run.e0) / tscPerMs_ : 0.0,
                          double(times.submit) / tscPerMs_, double(times.wait) / tscPerMs_,
-                         double(times.results) / tscPerMs_, double(a2 - a1) / tscPerMs_, times.genMs, times.kernelMs, times.outMs,
+                         double(times.results) / tscPerMs_, double(a2 - a1) / tscPerMs_, times.genMs, times.kernelMs, times.launches,
+                         times.longestKernelMs, times.outMs,
                          static_cast<unsigned long long>(times.ticks), times.ticks ? double(times.substeps) / double(times.ticks) : 0.0);
         }
     }

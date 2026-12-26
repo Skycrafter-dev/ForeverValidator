@@ -1124,7 +1124,8 @@ __global__ void JobsKernel(const TW_GRID_CONSTANT GenParams P, const std::uint32
 }
 
 // Every physics slot takes its job's result.
-__global__ void ResultsKernel(DeviceSlot *slots, std::uint32_t n, const SearchResult *results, bool pose) {
+__global__ void ResultsKernel(DeviceSlot *slots, std::uint32_t n, const SearchResult *results, const unsigned long long *open, bool pose) {
+    if (*open != 0ull) return;   // jobs are left: launched again after them
     const std::uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s >= n) return;
     DeviceSlot d = slots[s];
@@ -1733,12 +1734,13 @@ const SearchJob *DeviceGeneration::Jobs(int set) const { return dev_->sets[set].
 const std::uint32_t *DeviceGeneration::Controls(int set) const { return dev_->sets[set].controls.As<std::uint32_t>(); }
 const std::uint32_t *DeviceGeneration::JobCount(int set) const { return dev_->sets[set].counters.As<std::uint32_t>() + 1; }
 
-bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results, bool pose, std::string *error) {
+bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results, const unsigned long long *open, bool pose,
+                              std::string *error) {
     Dev::Set &s = dev_->sets[set];
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     s.pose = pose;
     if (s.n == 0u) return true;
-    ResultsKernel<<<Blocks(s.n), kBlock, 0, st>>>(s.slots.As<DeviceSlot>(), s.n, results, pose);
+    ResultsKernel<<<Blocks(s.n), kBlock, 0, st>>>(s.slots.As<DeviceSlot>(), s.n, results, open, pose);
     if (!Check(cudaGetLastError(), "results launch", error) ||
         !Check(cudaMemcpyAsync(s.hSlots.p, s.slots.p, sizeof(DeviceSlot) * s.n, cudaMemcpyDeviceToHost, st), "slots D2H", error) ||
         !Check(cudaMemcpyAsync(s.hCounters.p, s.counters.p, sizeof(std::uint32_t) * 4u, cudaMemcpyDeviceToHost, st), "counters D2H", error))

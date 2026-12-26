@@ -375,6 +375,7 @@ struct KernelStats {
     unsigned long long substeps;
     unsigned long long ticks;    // the lane runner's (SubmitJobs: the host does not see the results)
     unsigned long long clk[8];   // FOREVERVALIDATOR_TWIN_GPU_CLOCKS: RunTick's stage cycles [0..5], the judge, the whole thread
+    SliceWords slices;           // the lanes' launches
 };
 
 // The judged tick's state as the next tick's previous one (JudgeConfig::targets).
@@ -516,16 +517,6 @@ struct TailRec {
     std::uint32_t *ticks;       // [jobs]
     std::uint32_t *count;       // the jobs' count
 };
-__device__ __forceinline__ unsigned long long GlobalTimer() {
-#if defined(__HIPCC__)
-    return static_cast<unsigned long long>(wall_clock64());   // the device's constant-rate clock (tail records only)
-#else
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-#endif
-}
-
 // A parked job's judge (LaneJobs::Save / Load).
 struct alignas(16) LaneSaved {
     SearchResult r;
@@ -540,6 +531,7 @@ struct alignas(16) LaneSaved {
 // is the runner's per-tick hook. The pool is the jobs in the host's order (first change, then controls), so warp
 // batches take neighbouring jobs.
 struct LaneJobs {
+    static constexpr bool kSlices = true;
     std::uint32_t count;
     const SearchJob *jobs;
     const model::TwinState *starts;
@@ -673,7 +665,7 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     J.tailJob = tail.job;
     J.tailTicks = tail.ticks;
     const std::uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp] = GlobalTimer();
+    if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u && tail.warp[2u * warp] == 0u) tail.warp[2u * warp] = GlobalTimer();
     if (tail.count != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) *tail.count = J.count;
     RunLanes<LaneJobs, false, false, OnePack>(OnePack{&packs}, J, rows, next, chunk, nullptr);
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp + 1u] = GlobalTimer();
@@ -734,6 +726,19 @@ struct Pinned {
     }
 };
 
+// A set's lanes' launch, kept for the batch's further launches (slices).
+struct LanesLaunch {
+    std::uint32_t blocks = 0u;
+    DevPacks packs{};
+    JudgeConfig config{};
+    const SearchJob *jobs = nullptr;
+    std::uint32_t n = 0u;
+    const model::TwinState *starts = nullptr;
+    const std::uint32_t *controls = nullptr, *count = nullptr;
+    TailRec tail{};
+    std::uint32_t launched = 0u;   // launches queued so far
+};
+
 // One job set: host staging, device buffers, its stream.
 struct JobSet {
     Pinned hJobs, hControls, hResults;
@@ -752,6 +757,8 @@ struct JobSet {
     DevBuffer stats;
     Pinned hStats;   // KernelStats (pinned: a copy to pageable memory would make Submit wait for the kernel)
     LaneSpace space; // the lane runner's lanes, rows and pool counter
+    LanesLaunch launch;
+    double earlierMs = 0.0;   // the batch's launches before e0
     cudaStream_t stream = nullptr;
     cudaStream_t post = nullptr;   // PostStream (null: the set's stream)
     cudaEvent_t e0 = nullptr, e1 = nullptr, up = nullptr;
@@ -790,6 +797,11 @@ struct SearchEngine::Dev {
     std::uint32_t temporalWords = 0u;      // SetTemporal
     int used = 2;                          // SetSets
     LanesEntry lanes = nullptr;            // Init: LanesKernel
+    double timerPerMs = 1e6;               // GlobalTimer's rate
+    std::uint32_t planned = 1u;            // the launches queued at once for a batch: what the last ones needed
+    bool PrepareLanes(JobSet &js, std::size_t jobs, std::string *error);
+    bool Launch(JobSet &js, std::uint32_t launches, std::string *error);
+    bool Finished(JobSet &js, SearchStats *stats);
     unsigned long long tailLastEnd = 0u;   // FOREVERVALIDATOR_TWIN_GPU_TAIL: the last batch's kernel end (globaltimer)
 };
 
@@ -823,6 +835,15 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
                         const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
                         std::size_t startCount, std::string *error, const HostWorld *world) {
     auto d = std::make_unique<Dev>();
+#if defined(__HIPCC__)
+    {   // (wall_clock64's rate, kHz)
+        int device = 0, rate = 0;
+        if (!Check(cudaGetDevice(&device), "cudaGetDevice", error) ||
+            !Check(hipDeviceGetAttribute(&rate, hipDeviceAttributeWallClockRate, device), "wall clock rate", error)) return false;
+        if (rate <= 0) return *error = "SearchEngine: the GPU tells no clock rate", false;
+        d->timerPerMs = static_cast<double>(rate);
+    }
+#endif
     if (!LanesKernel(&d->lanes, error) || !d->car.Upload(car, water, race, error) || !d->collision.Upload(view, shapes, error, world) ||
         !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
@@ -1028,6 +1049,73 @@ std::uint32_t BlockThreads() {   // FOREVERVALIDATOR_TWIN_GPU_BLOCK: threads per
 }
 }  // namespace
 
+namespace {
+// The longest a launch of the lanes runs before it hands over to the batch's next one: every launch ends within a tick of it.
+// A display shows nothing new during a launch (AMD on Windows), and its watchdog resets the driver after 2 s (Windows; amdgpu
+// since Linux 6.19). FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS: another time, 0: a batch in one launch (checks, measurement).
+constexpr double kLaunchMs = 100.0;
+double LaunchMs() {
+    static const double ms = [] {
+        const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_LAUNCH_MS");
+        return v != nullptr ? std::max(0.0, std::atof(v)) : kLaunchMs;
+    }();
+    return ms;
+}
+}  // namespace
+
+bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *error) {
+    return js.space.Prepare(lanes, BlockThreads(), jobs, 0u, error) &&
+           js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error) &&
+           js.space.PrepareSlices(LaneJobs::kSaveQuads, static_cast<unsigned long long>(LaunchMs() * timerPerMs), error);
+}
+
+// `launches` more launches of the set's batch, one after the other: one that finds no work left ends at once.
+bool SearchEngine::Dev::Launch(JobSet &js, std::uint32_t launches, std::string *error) {
+    LanesLaunch &l = js.launch;
+    KernelStats *stats = static_cast<KernelStats *>(js.stats.ptr);
+    if (js.space.sliceTime == 0ull) launches = 1u;
+    for (std::uint32_t k = 0u; k < launches; ++k) {
+        if (l.launched != 0u &&
+            !Check(cudaMemsetAsync(&stats->slices, 0, offsetof(SliceWords, longest), js.stream), "slice", error)) return false;
+        lanes<<<l.blocks, js.space.threads, 0, js.stream>>>(l.packs, l.config, l.jobs, l.n, l.starts, l.controls,
+                                                            static_cast<SearchResult *>(js.dResults.b.ptr), stats,
+                                                            js.space.Rows(l.launched, &stats->slices), js.space.Next(), 0u, l.count, l.tail);
+        ++l.launched;
+        if (!Check(cudaGetLastError(), "SearchLanesKernel launch", error)) return false;
+    }
+    return true;
+}
+
+// The set's launches queued so far are done, its stats on the host: whether the batch is.
+bool SearchEngine::Dev::Finished(JobSet &js, SearchStats *stats) {
+    const SliceWords &w = static_cast<const KernelStats *>(js.hStats.p)->slices;
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, js.e0, js.e1);
+    stats->kernelMs = js.earlierMs + ms;
+    stats->launches = 1u;
+    stats->longestLaunchMs = stats->kernelMs;
+    if (js.space.sliceTime == 0ull || js.launch.launched == 0u) return true;
+    if (w.open != 0ull) {
+        js.earlierMs = stats->kernelMs;
+        return false;
+    }
+    stats->launches = std::max(1u, static_cast<std::uint32_t>(w.ran));
+    stats->longestLaunchMs = static_cast<double>(w.longest) / timerPerMs;
+    // one more than needed where the last one may not be enough for the next batch (it costs an empty launch)
+    planned = stats->launches + (stats->launches > 1u || stats->longestLaunchMs > 0.6 * LaunchMs() ? 1u : 0u);
+    return true;
+}
+
+// Submit's results to the host, on the set's stream.
+static bool CopyBack(JobSet &js, const double *scripted, std::string *error) {
+    return Check(cudaMemcpyAsync(js.hResults.p, js.dResults.b.ptr, sizeof(SearchResult) * js.n, cudaMemcpyDeviceToHost, js.stream),
+                 "results D2H", error) &&
+           Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error) &&
+           (scripted == nullptr ||
+            Check(cudaMemcpyAsync(js.hScripted.p, scripted, sizeof(double) * kScriptedDoubles * js.n, cudaMemcpyDeviceToHost, js.stream),
+                  "scripted D2H", error));
+}
+
 int SearchEngine::Sets() const { return dev_ ? dev_->used : 2; }
 
 bool SearchEngine::SetSets(int sets, std::string *error) {
@@ -1040,6 +1128,7 @@ std::size_t SearchEngine::SetBytes() const {
     if (!dev_) return 0u;
     const JobSet &js = dev_->sets[0];
     return js.space.tickStart.bytes + js.space.end.bytes + js.space.finishStart.bytes + js.space.park.bytes + js.space.next.bytes +
+           js.space.slice.bytes +
            js.dResults.b.bytes + js.dJobs.b.bytes +
            js.dControls.b.bytes + js.tail.bytes +
            js.stuntJobs.bytes + js.stuntControls.bytes + js.dTemporalSeeds.b.bytes + js.dTemporalJobs.b.bytes;
@@ -1100,8 +1189,7 @@ bool SearchEngine::Reserve(std::size_t jobs, std::size_t controls, std::string *
         // next full batch does not allocate them again (allocation synchronizes the device: 6 frees and allocations of
         // 0.2 ms before the first batch's generation)
         if (LaneSchedule() && jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(dev_->lanes, BlockThreads(), jobs, 0u, error) &&
-                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+                return dev_->PrepareLanes(js, jobs, error);
             }))
             return false;
         if (dev_->temporalWords != 0u &&
@@ -1142,6 +1230,8 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     JobSet &js = d.sets[set];
     js.n = n;
     js.submitted = std::chrono::steady_clock::now();
+    js.launch.launched = 0u;
+    js.earlierMs = 0.0;
     if (n == 0u) return true;
     if (!js.dJobs.Fit(sizeof(SearchJob) * n, error) || !js.dControls.Fit(sizeof(std::uint32_t) * std::max<std::size_t>(controlCount, 1u), error) ||
         !js.dResults.Fit(sizeof(SearchResult) * n, error) || !js.hResults.Fit(sizeof(SearchResult) * n, error))
@@ -1203,17 +1293,13 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     const std::uint32_t blocks = static_cast<std::uint32_t>((n + threads - 1u) / threads);
     if (after >= 0 && after != set && !Check(cudaStreamWaitEvent(js.stream, d.sets[after].e1, 0), "cudaStreamWaitEvent", error)) return false;
     if (LaneSchedule()) {
-        if (js.space.lanes == 0u && (!js.space.Prepare(dev_->lanes, threads, n, 0u, error) ||
-                                     !js.space.PreparePark(n, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error)))
-            return false;
+        if (js.space.lanes == 0u && !d.PrepareLanes(js, n, error)) return false;
         if (!js.space.ResetPool(js.stream, error)) return false;
+        js.launch = LanesLaunch{js.space.blocks, packs, config, static_cast<const SearchJob *>(js.dJobs.b.ptr), static_cast<std::uint32_t>(n),
+                                d.Starts(), static_cast<const std::uint32_t *>(js.dControls.b.ptr), nullptr,
+                                TailRec{nullptr, nullptr, nullptr, nullptr}, 0u};
         cudaEventRecord(js.e0, js.stream);
-        d.lanes<<<js.space.blocks, js.space.threads, 0, js.stream>>>(
-                packs /* M: by value (__grid_constant__) */, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
-                static_cast<std::uint32_t>(n), d.Starts(),
-                static_cast<const std::uint32_t *>(js.dControls.b.ptr), static_cast<SearchResult *>(js.dResults.b.ptr),
-                static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, nullptr,
-                TailRec{nullptr, nullptr, nullptr, nullptr});
+        if (!d.Launch(js, d.planned, error)) return false;
     } else {
     cudaEventRecord(js.e0, js.stream);
     SearchKernel<<<blocks, threads, 0, js.stream>>>(packs, config, static_cast<const SearchJob *>(js.dJobs.b.ptr),
@@ -1223,14 +1309,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
                                                     clocks);
     }
     cudaEventRecord(js.e1, js.stream);
-    if (!Check(cudaGetLastError(), "SearchKernel launch", error) ||
-        !Check(cudaMemcpyAsync(js.hResults.p, js.dResults.b.ptr, sizeof(SearchResult) * n, cudaMemcpyDeviceToHost, js.stream),
-               "results D2H", error) ||
-        !Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error) ||
-        (config.scripted != nullptr &&
-         !Check(cudaMemcpyAsync(js.hScripted.p, config.scripted, sizeof(double) * kScriptedDoubles * n, cudaMemcpyDeviceToHost, js.stream),
-                "scripted D2H", error)))
-        return false;
+    if (!Check(cudaGetLastError(), "SearchKernel launch", error) || !CopyBack(js, config.scripted, error)) return false;
     js.scriptedJobs = 0u;
     return true;
 }
@@ -1337,9 +1416,12 @@ const SearchResult *SearchEngine::Collect(int set, SearchStats *stats, std::stri
     JobSet &js = dev_->sets[set];
     if (js.n == 0u) return nullptr;
     if (!Check(cudaStreamSynchronize(js.stream), "SearchKernel", error)) return nullptr;
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, js.e0, js.e1);
-    stats->kernelMs = ms;
+    while (!dev_->Finished(js, stats)) {
+        cudaEventRecord(js.e0, js.stream);
+        if (!dev_->Launch(js, js.launch.launched, error)) return nullptr;
+        cudaEventRecord(js.e1, js.stream);
+        if (!CopyBack(js, js.launch.config.scripted, error) || !Check(cudaStreamSynchronize(js.stream), "SearchKernel", error)) return nullptr;
+    }
     stats->wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - js.submitted).count();
     const KernelStats &ks = *static_cast<const KernelStats *>(js.hStats.p);
     stats->substeps = ks.substeps;
@@ -1354,8 +1436,7 @@ bool SearchEngine::ReserveJobs(std::size_t jobs, std::string *error) {
     for (int set = 0; set < dev_->used; ++set) {
         JobSet &js = dev_->sets[set];
         if (jobs > js.prepared && !GrowCapacity(js.prepared, jobs, [&] {
-                return js.space.Prepare(dev_->lanes, BlockThreads(), jobs, 0u, error) &&
-                       js.space.PreparePark(jobs, LaneJobs::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error);
+                return dev_->PrepareLanes(js, jobs, error);
             }))
             return false;
         if (!js.dResults.Fit(sizeof(SearchResult) * jobs, error) || !FitTail(js, js.prepared, error)) return false;
@@ -1376,6 +1457,14 @@ void *SearchEngine::PostStream(int set) const {
 
 const SearchResult *SearchEngine::DeviceResults(int set) const { return static_cast<const SearchResult *>(dev_->sets[set].dResults.b.ptr); }
 
+// After SubmitJobs' or Continue's launches: their end, and the stats to the host.
+static bool EndLanes(JobSet &js, std::string *error) {
+    cudaEventRecord(js.e1, js.stream);
+    return Check(cudaGetLastError(), "SearchLanesKernel launch", error) &&
+           (js.post == nullptr || Check(cudaStreamWaitEvent(js.post, js.e1, 0), "cudaStreamWaitEvent", error)) &&
+           Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error);
+}
+
 bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls,
                               const std::uint32_t *count, std::size_t maxJobs, std::string *error, int after) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
@@ -1383,6 +1472,8 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
     JobSet &js = d.sets[set];
     js.n = maxJobs;
     js.submitted = std::chrono::steady_clock::now();
+    js.launch.launched = 0u;
+    js.earlierMs = 0.0;
     if (maxJobs == 0u) return true;
     if (!ReserveJobs(maxJobs, error) || !Check(cudaMemsetAsync(js.stats.ptr, 0, sizeof(KernelStats), js.stream), "stats", error)) return false;
     // after >= 0: the lanes after set `after`'s lanes and the work queued after them (MarkPost: its outcomes' kernel, else waiting for
@@ -1410,16 +1501,21 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         judged.condition = d.condition.ptr;
         judged.scripted = nullptr;
     }
-    cudaEventRecord(js.e0, js.stream);
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w};   // M: by value (__grid_constant__)
-    d.lanes<<<blocks, js.space.threads, 0, js.stream>>>(
-            packs, judged, jobs, static_cast<std::uint32_t>(maxJobs),
-            d.Starts(), controls, static_cast<SearchResult *>(js.dResults.b.ptr),
-            static_cast<KernelStats *>(js.stats.ptr), js.space.Rows(), js.space.Next(), 0u, count, Tail(js));
-    cudaEventRecord(js.e1, js.stream);
-    return Check(cudaGetLastError(), "SearchLanesKernel launch", error) &&
-           (js.post == nullptr || Check(cudaStreamWaitEvent(js.post, js.e1, 0), "cudaStreamWaitEvent", error)) &&
-           Check(cudaMemcpyAsync(js.hStats.p, js.stats.ptr, sizeof(KernelStats), cudaMemcpyDeviceToHost, js.stream), "stats D2H", error);
+    js.launch = LanesLaunch{blocks, packs, judged, jobs, static_cast<std::uint32_t>(maxJobs), d.Starts(), controls, count, Tail(js), 0u};
+    cudaEventRecord(js.e0, js.stream);
+    if (!d.Launch(js, d.planned, error)) return false;
+    return EndLanes(js, error);
+}
+
+bool SearchEngine::Continue(int set, std::string *error) {
+    JobSet &js = dev_->sets[set];
+    cudaEventRecord(js.e0, js.stream);
+    return dev_->Launch(js, js.launch.launched, error) && EndLanes(js, error);
+}
+
+const unsigned long long *SearchEngine::LanesOpen(int set) const {
+    return &static_cast<const KernelStats *>(dev_->sets[set].stats.ptr)->slices.open;
 }
 
 bool SearchEngine::Ready(int set) const {
@@ -1436,9 +1532,7 @@ bool SearchEngine::Wait(int set, SearchStats *stats, std::string *error) {
         (js.post != nullptr && !Check(cudaStreamSynchronize(js.post), "SearchLanesKernel outcomes", error)))
         return false;
     if (js.n == 0u) return true;
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, js.e0, js.e1);
-    stats->kernelMs = ms;
+    stats->open = !dev_->Finished(js, stats);
     stats->wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - js.submitted).count();
     const KernelStats &ks = *static_cast<const KernelStats *>(js.hStats.p);
     stats->substeps = ks.substeps;

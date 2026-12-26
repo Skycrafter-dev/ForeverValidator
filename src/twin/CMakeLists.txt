@@ -567,6 +567,16 @@ target_link_libraries(forevervalidator-twin-search-tests PRIVATE forevervalidato
 forevervalidator_configure_target(forevervalidator-twin-search-tests)
 add_test(NAME forevervalidator-twin-search COMMAND forevervalidator-twin-search-tests)
 
+# The GPU engine's lane runner on the processor (coroutines: ucontext), its batches cut into launches.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(forevervalidator-twin-lane-slices-tests "${TW_REPO_ROOT}/tests/twin/twin_lane_slices_tests.cpp")
+    target_include_directories(forevervalidator-twin-lane-slices-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+    forevervalidator_configure_target(forevervalidator-twin-lane-slices-tests)
+    target_compile_options(forevervalidator-twin-lane-slices-tests PRIVATE -Wno-unknown-pragmas)   # (#pragma unroll)
+    add_test(NAME forevervalidator-twin-lane-slices COMMAND forevervalidator-twin-lane-slices-tests)
+    set_tests_properties(forevervalidator-twin-lane-slices PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(forevervalidator-twin-stunt-packet-tests "${TW_REPO_ROOT}/tests/twin_stunt_packet_tests.cpp")
 target_include_directories(forevervalidator-twin-stunt-packet-tests PRIVATE
     "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})

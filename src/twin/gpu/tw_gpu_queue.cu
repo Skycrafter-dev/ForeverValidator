@@ -63,6 +63,7 @@ __global__ void QueueKernel(const DevPacks *packs, const QueueCand *cands, std::
 // The queue as the lane runner's jobs: candidate j from start[j], controls [firstTick, firstTick + ticks); with
 // `after`, each state compared with the recording (a different one counted and replaced).
 struct QueueJobs {
+    static constexpr bool kSlices = false;
     std::uint32_t count;
     const QueueCand *cands;
     const model::TwinState *start;
