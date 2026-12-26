@@ -216,8 +216,8 @@ public:
                     std::size_t maxJobs, std::string *error, int after = -1);
     const SearchResult *DeviceResults(int set) const;
     bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its lanes' stats
-    // A launch of the lanes ends after about 100 ms, whatever the jobs' ticks: a batch takes as many as it needs, one after the
-    // other. SubmitJobs queues as many as the last batches took. After Wait with SearchStats::open, more were needed: Continue
+    // A launch of the lanes ends after about 200 ms (AMD on Windows: 100), whatever the jobs' ticks: a batch takes as many
+    // as it needs, one after the other. SubmitJobs queues as many as the last batches took. After Wait with SearchStats::open, more were needed: Continue
     // queues more, the work after the lanes is queued again (PostStream, MarkPost), and Wait again. That work must do
     // nothing while *LanesOpen(set) (device memory) is not 0. (Collect does all of it itself.) Until then the batch reads
     // its start states, targets and condition constants: one SetStarts and one SetTargets may come before that (each has two
