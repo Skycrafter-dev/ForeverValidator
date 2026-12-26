@@ -227,6 +227,11 @@ void ReplayVehicleSimulation::RunAction(std::uint32_t action,
   }
 }
 
+void ReplayVehicleSimulation::UpdateBodyForScripts() {
+  InstallScriptTuning(raceClipProgress_.setup);
+  UpdateBody(raceClipProgress_.setup);
+}
+
 RaceScriptPlayer
 ReplayVehicleSimulation::ScriptPlayer(std::uint32_t timeMs,
                                       ReplayVehicleBody &body) const {

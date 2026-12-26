@@ -88,6 +88,8 @@ public:
     // with the bits 0 to 2 of `axes`.
     void RunAction(std::uint32_t action, std::uint32_t axes,
                    ReplayVehicleBody &body);
+    // From the numbers that the scripts have written.
+    void UpdateBodyForScripts();
     // Whether the map's scripts did something that is not simulated.
     bool ScriptsStopped() const {
         return scripts_ != nullptr && scripts_->Stopped();

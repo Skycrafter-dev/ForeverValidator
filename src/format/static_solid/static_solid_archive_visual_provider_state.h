@@ -2,6 +2,9 @@
 #define TMNF_STATIC_SOLID_ARCHIVE_VISUAL_PROVIDER_STATE_H
 
 
+#include <map>
+#include <vector>
+
 #include "engine/rendering/plug_visual.h"
 #include "engine/core/gm_types.h"
 #include "engine/core/engine_types.h"
@@ -61,8 +64,28 @@ private:
     CGameCtnReplayStaticSolidArchiveVisualGeometryDefinition definition = {};
 };
 
+// The vertices of a visual that are a node of their own.
+struct StaticSolidArchiveVertexStream {
+    struct TexCoords {
+        u32 dimension = 2u;
+        CGameCtnReplayStaticSolidArchivePayloadSlice records =
+                CGameCtnReplayStaticSolidArchivePayloadSlice::Empty();
+    };
+
+    u32 vertexCount = 0u;
+    // Place, normal and colour of each vertex, unpacked.
+    CGameCtnReplayStaticSolidArchivePayloadSlice vertices =
+            CGameCtnReplayStaticSolidArchivePayloadSlice::Empty();
+    std::vector<TexCoords> texCoords;
+};
+
 class StaticSolidArchiveVisualState {
 public:
+    // By node.
+    std::map<u32, StaticSolidArchiveVertexStream> vertexStreams;
+    // The active geometry has its vertices from such a node.
+    bool verticesInStream = false;
+
     void StartGeometry(CGameCtnReplayStaticSolidVisualGeometryDefinition
                                geometry);
     int StartGeometryAndCommit(

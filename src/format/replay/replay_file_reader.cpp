@@ -47,7 +47,7 @@ constexpr Nat32 ReplayMaximumBodyChunks = 64u;
 constexpr std::size_t MaximumReplayBodyBytes = 0x08000000u;
 constexpr std::size_t MaximumGhostStateBytes = 0x08000000u;
 constexpr std::size_t MaximumLzoExpansion = 256u;
-constexpr std::size_t MaximumChallengeBodyBytes = 0x01000000u;
+constexpr std::size_t MaximumChallengeBodyBytes = 0x08000000u;
 constexpr std::size_t MaximumMapBlocks = 0x00020000u;
 constexpr std::size_t MaximumChallengeIds = 0x1000u;
 // Identifiers are repeated by reference (each block names its model), so
@@ -543,18 +543,29 @@ public:
     }
 
 private:
+    // UTF-8, as every name of the game.
     static bool IsText(Bytes bytes, std::size_t offset, std::size_t length) {
         if (!bytes.Contains(offset, length)) {
             return false;
         }
+        std::size_t following = 0u;
         for (std::size_t index = 0u; index < length; ++index) {
             const Byte character = bytes.data[offset + index];
-            if (character < 0x20u && character != '\n' && character != '\r' &&
-                character != '\t') {
+            if (following != 0u) {
+                if ((character & 0xc0u) != 0x80u) return false;
+                --following;
+            } else if (character >= 0x80u) {
+                following = (character & 0xe0u) == 0xc0u   ? 1u
+                            : (character & 0xf0u) == 0xe0u ? 2u
+                            : (character & 0xf8u) == 0xf0u ? 3u
+                                                           : 0u;
+                if (following == 0u) return false;
+            } else if (character < 0x20u && character != '\n' &&
+                       character != '\r' && character != '\t') {
                 return false;
             }
         }
-        return true;
+        return following == 0u;
     }
 
     Nat32 mode_ = 3u;

@@ -75,6 +75,8 @@ public:
         vehicle_.RunAction(action, axes, body_);
     }
 
+    void UpdateBody() { vehicle_.UpdateBodyForScripts(); }
+
     scripts::geometry::Vector Gravity() const {
         const GmVec3 &gravity = vehicle_.Gravity();
         return {gravity.x, gravity.y, gravity.z};

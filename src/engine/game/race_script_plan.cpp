@@ -7,6 +7,7 @@
 #include <string>
 
 #include "engine/scripts/script_memory.h"
+#include "engine/scripts/script_tuning.h"
 
 namespace {
 
@@ -221,15 +222,31 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
 #undef FV_SCRIPT_PROPERTY
     };
     std::vector<std::uint32_t> offsets;
+    const auto use = [&offsets](std::uint32_t offset) {
+        if (std::find(offsets.begin(), offsets.end(), offset) ==
+            offsets.end()) {
+            offsets.push_back(offset);
+        }
+    };
+    for (const HostFunction function : scripts.functions) {
+        const TuningFunction numbers = TuningFunctionOf(function);
+        std::uint32_t word = 0u;
+        // The host refuses those that are not simulated.
+        if (numbers.offset == TuningFunction::None ||
+            !ReadTuningWord({}, numbers.offset, &word)) {
+            continue;
+        }
+        for (std::uint32_t index = 0u; index < numbers.count; ++index) {
+            use(numbers.offset + index * 4u);
+        }
+    }
     for (const Property &property : Properties) {
         const std::string type = property.type;
         if (type != "VehicleCarTuning") continue;
         const std::string name = type + "." + property.name;
         if (std::find(scripts.properties.begin(), scripts.properties.end(),
-                      name) != scripts.properties.end() &&
-            std::find(offsets.begin(), offsets.end(), property.offset) ==
-                    offsets.end()) {
-            offsets.push_back(property.offset);
+                      name) != scripts.properties.end()) {
+            use(property.offset);
         }
     }
     return offsets;

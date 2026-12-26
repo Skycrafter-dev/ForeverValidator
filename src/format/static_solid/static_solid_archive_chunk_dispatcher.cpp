@@ -55,6 +55,7 @@ classify_static_solid_archive_node_family(u32 classId, u32 chunkId) {
       classId == TMNF_CLASS_CPlugSurface ||
       classId == TMNF_CLASS_CPlugSurfaceGeom ||
       classId == TMNF_CLASS_CPlugIndexBuffer ||
+      classId == TMNF_CLASS_CPlugVertexStream ||
       classId == TMNF_CLASS_CPlugDecoratorSolid) {
     return StaticSolidArchiveNodeFamily::VisualSurface;
   }

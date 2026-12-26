@@ -739,6 +739,8 @@ TMUnlimiterTriggerGroup ReadTriggerGroup(Cursor &cursor,
     const auto readScript = [&](std::uint32_t &script) {
         ScriptReference reference;
         reference.module = cursor.U32();
+        // Left empty in the editor.
+        if (reference.module == 0xffffffffu) return;
         reference.function = cursor.U32();
         script = modules.Find(reference);
         contents |= TMUnlimiterScripts;

@@ -11,6 +11,7 @@
 #include "engine/scripts/script_library.h"
 #include "engine/scripts/script_machine.h"
 #include "engine/scripts/script_math.h"
+#include "engine/scripts/script_tuning.h"
 
 // What the mod offers to scripts of the race, the same for every engine. The
 // addresses in comments are those of TMUnlimiter 2.0.7.
@@ -36,6 +37,8 @@ enum class ScriptWaypoint : std::uint32_t {
 //   ScriptField Find(HostObject, std::uint32_t offset)
 //       of the car, its body and its wheels (the offset holds the number)
 //   std::uint32_t WheelCount()
+//   void UpdateBody()
+//       from the numbers of the car's tuning as they are now
 //   geometry::Vector Gravity(), void SetGravity(const geometry::Vector &)
 //   ScriptCarBox CarBox()
 //   bool Block(bool blocked)
@@ -641,17 +644,33 @@ private:
                                                  m.Argument(1u))
                                    : 0u);
             break;
-        case F::TuningGetMass:
-        case F::TuningGetInertiaMass:
-        case F::TuningGetCmAftFore:
-        case F::TuningGetCmDownUp:
-        case F::TuningGetMaxDistPerStep:
-        case F::TuningGetM6MaxRpm:
-        case F::TuningGetSteerSlowDownCoef:
-        case F::TuningGetSteerSlowDownFadeInDuration:
-        case F::TuningGetSteerSlowDownFadeOutDuration:
-        default: m.Refuse(); break;
+        // Materials of the car, the tuning's name.
+        default: Numbers(m, TuningFunctionOf(function), object); break;
         }
+    }
+
+    // Functions that read or set numbers of the car's tuning.
+    template <class Machine>
+    FV_SCRIPT_HD void Numbers(Machine &m, const TuningFunction &numbers,
+                              std::uint32_t tuning) {
+        const std::uint32_t from = m.Argument(1u);
+        for (std::uint32_t index = 0u; index < numbers.count; ++index) {
+            const std::uint32_t offset = numbers.offset + index * 4u;
+            if (numbers.offset == TuningFunction::None ||
+                TuningNumber(offset) == facts_.tuningCount) {
+                m.Refuse();
+            } else if (numbers.sets) {
+                // Whichever tuning is asked, the mod sets the car's own.
+                m.Store(HostAddress(HostObject::Tuning, 0u, offset), 4u,
+                        numbers.count == 1u ? from
+                                            : m.Load(from + index * 4u));
+            } else if (numbers.count == 1u) {
+                m.Return(m.Load(tuning + offset));
+            } else {
+                m.Store(from + index * 4u, 4u, m.Load(tuning + offset));
+            }
+        }
+        if (numbers.sets && numbers.ofBody && m.Runs()) race_.UpdateBody();
     }
 
     FV_SCRIPT_HD static ScriptEvent EventOf(ScriptWaypoint passed) {
@@ -774,6 +793,12 @@ private:
             m.Store(facts_.hostMemory + host_memory::CursorVisible, 4u,
                     m.Argument(1u) & 0xffu);
             break;
+        // No recording tells where the mouse was. Most scripts that ask do
+        // nothing with it.
+        case F::RaceGetCursorPos:
+            m.Store(m.Argument(1u), 4u, 0u);
+            m.Store(m.Argument(1u) + 4u, 4u, 0u);
+            break;
         case F::RaceExecuteParameterSet: {
             const std::uint32_t set = m.Argument(1u);
             if (set == 0u) {
@@ -856,7 +881,7 @@ private:
             }
             break;
         }
-        // The mouse, the camera's ray, names of shapes.
+        // Moving the mouse, the camera's ray.
         default: m.Refuse(); break;
         }
     }
