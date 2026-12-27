@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 
 #include "engine/game/game_ctn_block.h"
@@ -14,7 +15,7 @@
 namespace {
 
 constexpr float MilliPerUnit = 1000.0f;
-constexpr std::size_t MaximumSetups = 4096u;
+constexpr std::size_t MaximumSetups = 16384u;
 constexpr std::uint8_t MaximumStartedBits = 64u;
 constexpr std::uint32_t MaximumCell = 4096u;
 
@@ -672,19 +673,26 @@ bool FollowActions(const std::vector<RaceAction> &actions,
     }
     plan.sideEffects.resize(actions.size());
     // The number of a car, MaximumSetups with too many.
-    const auto numberOf = [&plan](const RaceCarSetup &car) {
-        const auto known = std::find_if(plan.setups.begin(), plan.setups.end(),
-                                        [&](const RaceCarSetup &other) {
-                                            return SameRaceCar(car, other);
-                                        });
-        const std::size_t number =
-                static_cast<std::size_t>(known - plan.setups.begin());
-        if (known == plan.setups.end() && number < MaximumSetups) {
+    std::unordered_multimap<std::uint64_t, std::uint32_t> numbers;
+    for (std::uint32_t car = 0u; car < plan.setups.size(); ++car) {
+        numbers.emplace(RaceCarKey(plan.setups[car]), car);
+    }
+    const auto numberOf = [&plan, &numbers](const RaceCarSetup &car) {
+        const std::uint64_t key = RaceCarKey(car);
+        const auto [first, last] = numbers.equal_range(key);
+        const auto known = std::find_if(first, last, [&](const auto &other) {
+            return SameRaceCar(car, plan.setups[other.second]);
+        });
+        if (known != last) return known->second;
+        const std::uint32_t number =
+                static_cast<std::uint32_t>(plan.setups.size());
+        if (number < MaximumSetups) {
             plan.changesScale |= car.scale != 1.0f;
             plan.hasMagnets |= car.magnets;
             plan.setups.push_back(car);
+            numbers.emplace(key, number);
         }
-        return static_cast<std::uint32_t>(number);
+        return number;
     };
     // Some setups only ever give a car its body.
     std::vector<bool> isDriven{true};

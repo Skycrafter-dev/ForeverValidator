@@ -5,6 +5,8 @@
 #include <cstring>
 #include <type_traits>
 
+#include "engine/physics/geometry/plug_surface.h"
+
 namespace {
 
 using Curve = std::optional<ReplayTuningCurveDefinition>;
@@ -248,6 +250,7 @@ enum Parameter : std::uint16_t {
     GravityZ = 65,
     FirstSoundVolume = 225,
     LastSoundVolume = 228,
+    TireMaterial = 243,
     WaterSplash = 254,
     ResetGravityAxes = 259,
     FirstDayTime = 453,
@@ -412,6 +415,43 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
                        });
 }
 
+std::uint64_t RaceCarKey(const RaceCarSetup &setup) {
+    ReplayVehicleTuningDefinition tuning = setup.tuning;
+    std::uint64_t key = 14695981039346656037u;  // FNV-1a over 32-bit words
+    const auto add = [&key](std::uint32_t word) {
+        key = (key ^ word) * 1099511628211u;
+    };
+    add(setup.car);
+    add(setup.tuningNumber);
+    add((setup.magnets ? 1u : 0u) | (setup.strongMagnets ? 2u : 0u));
+    for (const float real : {setup.gravity.x, setup.gravity.y, setup.gravity.z,
+                             setup.linearSpeedCap, setup.scale}) {
+        add(Bits(real));
+    }
+    for (const auto &entry : Reals) add(Bits(entry.of(tuning)));
+    for (const auto &entry : Naturals) add(entry.of(tuning));
+    for (const auto &entry : Models) {
+        add(static_cast<std::uint32_t>(entry.of(tuning)));
+    }
+    for (const auto &entry : WheelModels) {
+        add(static_cast<std::uint32_t>(entry.of(tuning)));
+    }
+    for (const auto &entry : Switches) add(entry.of(tuning) ? 1u : 0u);
+    for (const auto &entry : Curves) {
+        const Curve &curve = entry.of(tuning);
+        add(curve ? static_cast<std::uint32_t>(curve->keys.size()) + 1u : 0u);
+        if (!curve) continue;
+        for (const ReplayTuningCurveKey &point : curve->keys) {
+            add(Bits(point.position));
+            add(Bits(point.value));
+        }
+    }
+    for (const auto &entry : Lists) {
+        for (const float real : entry.of(tuning)) add(Bits(real));
+    }
+    return key;
+}
+
 RaceCarSetup AnyRaceCar() {
     RaceCarSetup car;
     car.linearSpeedCap = 1.0f;
@@ -426,6 +466,26 @@ RaceCarSetup AnyRaceCar() {
 }
 
 namespace {
+
+// Whether the wheels' material `change` asks for is one that a drive cannot
+// tell from the rubber of every car: contacts take nothing but these two numbers
+// from the wheels' side.
+bool IsLikeRubber(const TMUnlimiterParameterChange &change) {
+    using Operation = ETMUnlimiterParameterOperation;
+    std::uint32_t material = EPlugSurfaceMaterialId_Rubber;
+    if (change.operation == Operation::Set) material = change.natural;
+    if (change.operation == Operation::Multiply) {
+        material = Multiply(material, change.value);
+    }
+    // The game does not look whether its list of materials has it.
+    if (material >= EPlugSurfaceMaterialId_Count) return false;
+    const auto data = CPlugSurfaceMaterialData::ForMaterial(
+            static_cast<EPlugSurfaceMaterialId>(material));
+    const auto rubber = CPlugSurfaceMaterialData::ForMaterial(
+            EPlugSurfaceMaterialId_Rubber);
+    return data.frictionCoef == rubber.frictionCoef &&
+           data.restitutionCoef == rubber.restitutionCoef;
+}
 
 bool Apply(const TMUnlimiterParameterChange &change,
            const std::vector<RaceCarModel> &cars, RaceCarSetup &car,
@@ -632,6 +692,8 @@ bool Apply(const TMUnlimiterParameterChange &change,
                     : ERaceCarFreeWheeling::Ends;
         }
         return true;
+    case TireMaterial:
+        return IsLikeRubber(change);
     // Only seen or heard.
     case EnginePitch:
     case EngineVolume:

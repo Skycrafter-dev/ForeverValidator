@@ -196,6 +196,7 @@ private:
     void StartScripts(const ReplayControlTick &tick, ReplayVehicleBody &body);
     void ResetRaceClips(ReplayVehicleBody &body);
     void TurnMagnets(ReplayVehicleBody &body);
+    CSceneVehicleCarTuning &ClipTuningOf(std::size_t setup) const;
     CSceneVehicleCarTuning &TuningOf(std::size_t setup) noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
@@ -213,7 +214,8 @@ private:
     std::size_t installedSetup_ = 0u;  // of the car in the race
     ReplayVehicleBody *body_ = nullptr;
     const RaceClipPlan *raceClips_ = nullptr;
-    std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
+    // Installed when a car first gets them: a map can have thousands.
+    mutable std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
     RaceClipProgress raceClipProgress_{};
     std::unique_ptr<ReplayVehicleScripts> scripts_;
     // What scripts need when the game calls them in the middle of a step.
