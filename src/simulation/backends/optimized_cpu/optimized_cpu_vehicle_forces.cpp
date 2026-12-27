@@ -1,5 +1,6 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -248,7 +249,9 @@ namespace forevervalidator::simulation {
 struct OptimizedCpuCompiledVehicleTuning {
     const CSceneVehicleCarTuning *source = nullptr;
     OptimizedCpuCompiledTuningCurve maxSideFriction;
-    OptimizedCpuCompiledTuningCurve damperModulation;
+    // The same curve for each wheel, which mostly stays in an interval of its
+    // own.
+    std::array<OptimizedCpuCompiledTuningCurve, 4u> damperModulation;
     OptimizedCpuCompiledTuningCurve steerDriveTorque;
     OptimizedCpuCompiledTuningCurve steerSlowdown;
     OptimizedCpuCompiledTuningCurve acceleration;
@@ -269,7 +272,7 @@ struct OptimizedCpuCompiledVehicleTuning {
                 tuning.gearedDrive.burnout;
         return visit(compiled.maxSideFriction,
                      tuning.maxSideFrictionFromSpeedCurve) &&
-               visit(compiled.damperModulation,
+               visit(compiled.damperModulation.front(),
                      tuning.suspension.damperAbsorbModulationCurve) &&
                visit(compiled.steerDriveTorque,
                      tuning.steering.driveTorqueFromSpeedCurve) &&
@@ -309,6 +312,15 @@ struct OptimizedCpuCompiledVehicleTuning {
             !feedbackRamp0.TryBuild(ramp0) ||
             !feedbackRamp1.TryBuild(ramp1)) {
             return false;
+        }
+        const CSceneVehicleTuningCurve &damper =
+                tuning.suspension.damperAbsorbModulationCurve;
+        if (damper.IsBound()) {
+            for (OptimizedCpuCompiledTuningCurve &curve : damperModulation) {
+                if (!curve.TryBuild(damper.Value())) {
+                    return false;
+                }
+            }
         }
         source = &tuning;
         return true;
@@ -1044,7 +1056,8 @@ struct OptimizedCpuVehicleForceAccess {
             feedbackForce = {};
         }
 
-        for (Wheel &wheel : car.wheels) {
+        for (std::size_t index = 0u; index < car.wheels.size(); ++index) {
+            Wheel &wheel = car.wheels[index];
             if (!wheel.realTimeState.contactPresent) {
                 continue;
             }
@@ -1103,7 +1116,7 @@ struct OptimizedCpuVehicleForceAccess {
                     Material(car, wheel)->blendableVals.w *
                     request.slopeAdherenceA * maxSideFriction *
                     slippingGrip * brakingGrip *
-                    compiled.damperModulation.Evaluate(damper);
+                    compiled.damperModulation[index].Evaluate(damper);
             float sideForce = -drive.lateralForceScale * 0.5f *
                     VehicleDot(request.linearSpeed, sideAxis) *
                     burnoutSideScale;

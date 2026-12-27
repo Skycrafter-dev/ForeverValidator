@@ -135,6 +135,12 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
                 above = upper.value;
             }
             rebuilt.isSearchable_ = rebuilt.positionsAreNondecreasing_;
+        } else if (count == 1u) {
+            // A single key holds everywhere.
+            Interval &everywhere = rebuilt.current_;
+            everywhere.above = -std::numeric_limits<float>::infinity();
+            everywhere.upTo = std::numeric_limits<float>::max();
+            everywhere.value = rebuilt.onlyValue_;
         }
         *this = std::move(rebuilt);
         return true;
