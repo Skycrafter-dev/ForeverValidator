@@ -277,11 +277,10 @@ void AddClip(std::uint32_t clip, EffectSet effects, TMUnlimiterMapData &data) {
 
 void AddClipScript(std::uint32_t clip, std::vector<std::uint8_t> script,
                    TMUnlimiterMapData &data) {
-    const ClipScriptSupport support = CheckClipScript(script);
-    if (support != ClipScriptSupport::Simulated) {
+    if (CheckClipScript(script) == ClipScriptSupport::NotSimulated) {
         data.settings.contents |= TMUnlimiterScripts;
+        return;
     }
-    if (support == ClipScriptSupport::NotSimulated) return;
     data.settings.contents |= TMUnlimiterTriggers;
     TMUnlimiterClip entry;
     entry.clip = clip;

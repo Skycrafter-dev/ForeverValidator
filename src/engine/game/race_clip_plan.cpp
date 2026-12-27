@@ -1115,6 +1115,15 @@ bool RaceClipsHaveScripts(const TMUnlimiterClips &clips) {
                        [](const auto &clip) { return !clip.script.empty(); });
 }
 
+bool RaceClipScriptsDependOnPlayer(const TMUnlimiterClips &clips) {
+    return std::any_of(clips.clips.begin(), clips.clips.end(),
+                       [](const auto &clip) {
+                           return !clip.script.empty() &&
+                                  CheckClipScript(clip.script) ==
+                                          ClipScriptSupport::DependsOnPlayer;
+                       });
+}
+
 bool RaceClipsNeedEveryFrame(const TMUnlimiterClips &clips) {
     return NeedsFrames(clips);
 }

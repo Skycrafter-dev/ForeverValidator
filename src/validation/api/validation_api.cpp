@@ -529,8 +529,10 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     if (FollowsMapChanges(backend)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterMovingBlocks);
     }
-    if (!FollowsEveryFrame(backend) && RaceClipsHaveScripts(clips)) {
-        contents |= TMUnlimiterScripts;
+    if (!FollowsEveryFrame(backend)) {
+        if (RaceClipsHaveScripts(clips)) contents |= TMUnlimiterScripts;
+    } else if (clips.scripts != nullptr && clips.scripts->AreSimulated()) {
+        contents &= ~static_cast<std::uint32_t>(TMUnlimiterScripts);
     }
     std::vector<TMUnlimiterFeature> features;
     for (const auto &[content, feature] : Features) {
@@ -543,6 +545,11 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     if (magnets) features.push_back(TMUnlimiterFeature::Magnets);
     if (settings.carsCollide) {
         features.push_back(TMUnlimiterFeature::CarCollisions);
+    }
+    if ((contents & TMUnlimiterScripts) == 0u &&
+        (RaceClipScriptsDependOnPlayer(clips) ||
+         (clips.scripts != nullptr && clips.scripts->UseUnstoredInput()))) {
+        features.push_back(TMUnlimiterFeature::UnstoredInput);
     }
     return features;
 }
@@ -774,7 +781,8 @@ std::string NotSimulatedText(const std::vector<TMUnlimiterFeature> &features,
     for (const TMUnlimiterFeature feature : features) {
         // These keep no map from loading.
         if (feature == TMUnlimiterFeature::Magnets ||
-            feature == TMUnlimiterFeature::CarCollisions) {
+            feature == TMUnlimiterFeature::CarCollisions ||
+            feature == TMUnlimiterFeature::UnstoredInput) {
             continue;
         }
         text += text.empty() ? "; TMUnlimiter content not simulated: " : ", ";

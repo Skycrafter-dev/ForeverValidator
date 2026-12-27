@@ -117,6 +117,9 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
 
 // Whether any of them runs a script of version 1.3.
 bool RaceClipsHaveScripts(const TMUnlimiterClips &clips);
+// Whether any of these uses the mouse, or a distance that depends on the
+// frames the player's PC drew.
+bool RaceClipScriptsDependOnPlayer(const TMUnlimiterClips &clips);
 
 // Whether that takes more than RaceClipPlan::Tables: each frame by itself, or
 // blocks that are switched (RaceClipPlan::scripts).

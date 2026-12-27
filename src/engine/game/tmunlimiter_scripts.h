@@ -94,6 +94,30 @@ struct TMUnlimiterMapScripts {
         return std::find(functions.begin(), functions.end(), function) !=
                functions.end();
     }
+    // Whether the race can do all that the scripts may ask of it. What an online
+    // race has does not count: a script only gets that in one.
+    bool AreSimulated() const {
+        using forevervalidator::scripts::HostFunction;
+        if (!HasProgram()) return false;
+        for (const HostFunction function :
+             {HostFunction::PlayerGiveUp, HostFunction::PlayerScaleVehicle,
+              HostFunction::PickerCustomGetCamVal,
+              HostFunction::PickerCustomSetCamVal,
+              HostFunction::RaceGetPlayerCameraPicker,
+              HostFunction::RaceGetCustomCameraPicker}) {
+            if (Call(function)) return false;
+        }
+        return true;
+    }
+    // Whether a recording can lack something the scripts use. It holds the keys
+    // as they are after the scripts, and nothing of the mouse.
+    bool UseUnstoredInput() const {
+        using forevervalidator::scripts::HostFunction;
+        return Call(HostFunction::VehicleInputEventSetEnabled) ||
+               Call(HostFunction::VehicleInputEventSetAnalog) ||
+               Call(HostFunction::RaceGetCursorPos) ||
+               Call(HostFunction::NetRaceGetCursorPos);
+    }
     // Whether scripts can tell which clips the game itself is playing.
     bool SeesClips() const {
         return !clips.empty() &&
