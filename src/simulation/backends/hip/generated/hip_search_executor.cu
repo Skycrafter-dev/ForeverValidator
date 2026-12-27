@@ -3499,6 +3499,7 @@ __device__ inline bool SameSlots(const HipCheckpointSlots &a, const HipCheckpoin
     return true;
 }
 
+#if !defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
 __global__ void SeedCandidateBestSamplesKernel(
         DeviceSample *candidateBestSamples,
         const DeviceSample *incumbent) {
@@ -4089,6 +4090,7 @@ __global__ void EncodeSearchCandidateEditsKernel(
         activeCandidates[slot] = false;
     }
 }
+#endif
 
 // A candidate's tick loop between two launches of a sliced simulation (each
 // launch runs every candidate on from where it stopped, for a limited time,
@@ -5432,6 +5434,7 @@ __global__ void CaptureSearchWinnerStateKernel(
     }
 }
 
+#if !defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
 __global__ void FinalizeSearchBatchKernel(
         const DeviceSample *reducedBest,
         const HipCandidateState *capturedWinnerState,
@@ -5556,6 +5559,7 @@ __global__ void FinalizeSearchBatchKernel(
     result.globalEventCount = *globalBestEventCount;
     *summary = result;
 }
+#endif
 
 }  // namespace
 

@@ -855,7 +855,7 @@ int main(int argc, char **argv) {
         for (const auto &[part, backend] :
              {std::pair{"cuda", SimulationBackend::Cuda},
               std::pair{"hip", SimulationBackend::Hip}}) {
-            if (only == part + sixth) {
+            if (only == part + eighth) {
                 passed = Validates(packs, tracks, replay, bytes, backend) &&
                          passed;
             }
