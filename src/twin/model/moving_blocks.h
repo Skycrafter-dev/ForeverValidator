@@ -31,7 +31,7 @@ struct MovingCell {                    // up to 16 of a surface's triangles, in 
     std::uint32_t firstTri, triCount;
 };
 struct MovingTri {
-    float v[9];                        // the surface's own coordinates
+    float v[9], n[3];                  // the surface's own coordinates; its stored normal
     std::uint32_t material;
 };
 

@@ -32,6 +32,18 @@ const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> &WordIndex(
 std::size_t CarOfClone(const TwinWorldPacks &packs, const ReplaySimulationInstanceClone &clone) {
     if (packs.clipCars.size() == 1u) return 0u;
     const auto &body = clone.runtime.body.dynaParams;
+    // the car models that wait for a trigger to bring them back: as they were left
+    const auto &parked = clone.runtime.vehicle.parkedSetups;
+    const auto sameLeft = [&](std::size_t car) {
+        if (packs.clipCarModels.empty()) return true;
+        for (std::size_t model = 0u; model < parked.size(); ++model) {
+            if (model == packs.clipCarModels[car] || model >= packs.clipSetupsLeftAs.size()) continue;
+            if (parked[model] >= packs.clipSetupsLeftAs.size() ||
+                packs.clipCarOrigins[car].left[model] != packs.clipSetupsLeftAs[parked[model]])
+                return false;
+        }
+        return true;
+    };
     std::size_t car = 0u;
     for (; car < packs.clipCars.size(); ++car) {
         const tw::model::CarForceConsts &k = packs.clipCars[car];
@@ -39,7 +51,7 @@ std::size_t CarOfClone(const TwinWorldPacks &packs, const ReplaySimulationInstan
             k.com[0] == body.localCenterOfMass.x && k.com[1] == body.localCenterOfMass.y &&
             k.com[2] == body.localCenterOfMass.z && k.inertiaInvBody[0] == body.bodyInertiaLike.basisX.x &&
             k.inertiaInvBody[1] == body.bodyInertiaLike.basisY.y && k.inertiaInvBody[2] == body.bodyInertiaLike.basisZ.z &&
-            k.engine.rpmMax == clone.runtime.vehicle.car.engine.engineInputMax)
+            k.engine.rpmMax == clone.runtime.vehicle.car.engine.engineInputMax && sameLeft(car))
             break;
     }
     return car;
@@ -108,6 +120,8 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
         out->raceClips.oldSetup = static_cast<std::uint16_t>(body);
         out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kOldFeedback);
     }
+    if (vehicle.missesControls)
+        out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kMissesControls);
     const tw::model::CarForceConsts &car = packs->clipCars[setup];
     const GmVec3 &pull = vehicle.gravity;
     if ((car.changes & tw::model::kCarMagnets) != 0u &&

@@ -58,13 +58,19 @@ struct CarShape {
     std::int32_t wheel;      // canonical wheel index (FL, FR, RR, RL) of a wheel shape, -1 for a body shape
 };
 
-// The car's collision shapes in FV tree order (0-3 body, 4 FL, 5 FR, 6 RL, 7 RR).
+// The car's collision shapes in FV tree order (the Stadium car: 0-3 body, 4 FL, 5 FR, 6 RL, 7 RR).
 struct CarShapes {
     static constexpr std::uint32_t kMagic = 0x53435754u;  // "TWCS"
     std::uint32_t magic = kMagic;
     std::uint32_t count = 8u;
     CarShape shape[8];
     Iso wheelRest[4];        // FV wheel restSurfacePose (car frame), canonical wheel order
+    float sphere[8] = {};    // the radius of a shape that is a sphere to FV (cc_lanes.h UnitContact), 0 of an ellipsoid
+    bool HasSpheres() const {
+        for (const float radius : sphere)
+            if (radius > 0.0f) return true;
+        return false;
+    }
 };
 
 // One ellipsoid at its world pose.
@@ -115,6 +121,7 @@ struct PreNarrow {
     const cq::Memo *memo;
     const cq::Lists *lists;
     const world::WorldPackView *view;
+    const float *sphere;              // [8] CarShapes::sphere, null without any
 };
 // A narrow phase: appends the call's merged contacts to out (n = 0 on entry), shape-major, in FV's per-shape
 // merge and order (MergeShapeTo). The default (null) is the stage's bit-exact one.

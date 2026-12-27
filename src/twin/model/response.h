@@ -398,7 +398,7 @@ TW_INLINE void WheelContact(const CarForceConsts &k, TwinState &s, const M3 &R, 
 TW_INLINE void BodyContact(const CarForceConsts &k, TwinState &s, RespTick &tick, const M3 &R, const RespContact &ct,
                            V3 n, V3 p, V3 u, V3 &rho, V3 &v, V3 &w, std::uint32_t &arms) {
     arms |= kRespArmBody;
-    if (n.y < -0.75f) {   // roof side (GearedDrive): keep only the normal part of the push-out
+    if (n.y < -0.75f && k.lateral == 0u) {   // roof side (GearedDrive): keep only the normal part of the push-out
         rho = n * dotYXZ(n, rho);
         arms |= kRespArmRoof;
     }
@@ -732,7 +732,7 @@ TW_INLINE void RespondOrdered(const CarForceConsts &k, TwinState &s, const M3 &R
             }
         } else {
             TW_RESP_ARM(arms, kRespArmBody);
-            if (nrm.y < -0.75f) {   // roof side: keep only the normal part of the push-out
+            if (nrm.y < -0.75f && k.lateral == 0u) {   // roof side (GearedDrive): keep only the normal part of the push-out
                 rw = N * -dot(N, Sep);
                 TW_RESP_ARM(arms, kRespArmRoof);
             } else {
@@ -1023,7 +1023,7 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
             }
         } else {
             TW_RESP_ARM(arms, kRespArmBody);
-            if (ny < -0.75f) {
+            if (ny < -0.75f && k.lateral == 0u) {
                 rw = N * -dot(N, Sep);
                 TW_RESP_ARM(arms, kRespArmRoof);
             } else {
@@ -1312,7 +1312,7 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
             }
         } else {
             TW_RESP_ARM(arms, kRespArmBody);
-            if (nrm.y < -0.75f) {   // roof side: keep only the normal part of the push-out
+            if (nrm.y < -0.75f && k.lateral == 0u) {   // roof side (GearedDrive): keep only the normal part of the push-out
                 rw = N * -dot(N, Sep);
                 TW_RESP_ARM(arms, kRespArmRoof);
             } else {

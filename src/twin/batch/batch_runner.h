@@ -728,7 +728,7 @@ private:
         ln.inTick = false;
         const std::uint32_t tickIndex = ln.tick++;
         LaneRead<L> view;
-        view.aos = partial ? nullptr : &aos_[l];
+        view.aos = InAos(l) ? &aos_[l] : nullptr;   // (another car that a clip puts there comes in AoS)
         view.lanes = &s_;
         view.raceClips = &aos_[l].raceClips;
         view.lane = l;
@@ -944,11 +944,17 @@ private:
         car.contact = (s_.contact[0][l] | s_.contact[1][l] | s_.contact[2][l] | s_.contact[3][l]) != 0u;
         car.groundedPrev = s_.groundedPrev[0][l];
         car.magnetPull = s_.magnetPull[0][l];
+        car.freewheel = s_.freewheel[0][l];
         if (!model::RunRaceClips(*policy_.clips, aos_[l].raceClips, car)) return;
         for (int a = 0; a < 3; ++a) s_.vel[a][l] = car.vel[a];
         s_.groundedPrev[0][l] = car.groundedPrev;
         s_.magnetPull[0][l] = car.magnetPull;
+        s_.freewheel[0][l] = car.freewheel;
         tfSync_ &= ~(1u << l);
+        if (!car.replaced) return;
+        ToAos(l);
+        for (int a = 0; a < 3; ++a) aos_[l].pos[a] = car.pos[a];
+        model::StartOtherCar(*policy_.clips, aos_[l]);
     }
 
     // The narrow paths, out of Run's hot code (few lanes): forces + integration per lane (AoS), rare; the

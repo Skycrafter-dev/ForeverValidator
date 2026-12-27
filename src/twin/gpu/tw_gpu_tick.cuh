@@ -156,6 +156,7 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
     in.brake = ti.brake;
     in.steer = ti.steer;
     in.tickMs = s.tickMs;
+    if (P.clips != nullptr) model::MissControls(s, in);
     std::uint32_t n = step::FvSubstepCount(s, step::kTickDt);
     if (n == 0u) n = 1u;
     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - b0);

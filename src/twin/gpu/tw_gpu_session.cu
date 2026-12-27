@@ -22,6 +22,7 @@
 #include <mutex>
 #include <vector>
 
+#include "tw_collide.h"
 #include "tw_gpu.h"
 #include "tw_gpu_judge.cuh"
 #include "tw_gpu_packs.cuh"
@@ -856,9 +857,11 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
         d->timerPerMs = static_cast<double>(rate);
     }
 #endif
+    bool spheres = false;
+    for (std::uint32_t i = 0; clips != nullptr && clips->shapes != nullptr && i < clips->carCount; ++i) spheres |= clips->shapes[i].HasSpheres();
     if (!d->car.Upload(car, water, race, error, clips) ||
         !(d->car.dev()->c != nullptr ? LanesKernel<true>(&d->lanes, error) : LanesKernel<false>(&d->lanes, error)) ||
-        !d->collision.Upload(view, shapes, error, world) ||
+        !d->collision.Upload(view, shapes, error, world, spheres) ||
         !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
     {

@@ -382,7 +382,7 @@ TW_INLINE void RespondLanes(const CarForceConsts &k, TwinLanes<L> &s, const floa
             mImp = impW;
         }
         if (any(mBody)) {
-            const M roof = tw::math::cmp_lt(nrm.y, F(-0.75f));
+            const M roof = tw::math::cmp_lt(nrm.y, F(k.lateral == 0u ? -0.75f : -2.0f));   // (GearedDrive)
             const V3L<F> rwBody = Sel3(roof, N * -dotl(N, Sep), -Sep);
             rw = Sel3(mBody, rwBody, rw);
             {

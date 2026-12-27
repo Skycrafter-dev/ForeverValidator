@@ -32,6 +32,7 @@ public:
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
+        std::uint32_t carNumber = 0u;  // of the setup in raceClips
         float carScale = 1.0f;  // of the setup in raceClips
         GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;

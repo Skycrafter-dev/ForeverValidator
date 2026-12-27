@@ -84,6 +84,14 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipCarOrigins = std::move(cars.cars);
         out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
         if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
+        out->clipSetupsLeftAs = std::move(cars.leftAs);
+        out->clipCarModels = std::move(cars.models);
+        out->clipCentreHeights = std::move(cars.centreHeights);
+        if (!out->clipCarModels.empty()) {
+            out->clips.models = out->clipCarModels.data();
+            out->clips.centreHeights = out->clipCentreHeights.data();
+        }
+        out->clips.raceClockMs = cfg->raceClockMs;
         if (!out->clipShapes.empty()) {
             out->clips.shapes = out->clipShapes.data();
             out->clips.scales = out->clipScales.data();
@@ -97,6 +105,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
         out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
+        out->clips.carChangeCount = static_cast<std::uint32_t>(out->clipPlan.carChanges.size());
         out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
     }
     if (!CompileWaterZone(*cfg, &out->water, &out->waterCells, &why)) {

@@ -86,6 +86,7 @@ private:
             shapes[k].world = {{{{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}}}, {t[0], t[1], t[2]}};
             shapes[k].rad = {rad[0], rad[1], rad[2]};
             shapes[k].irad = {1.0f / rad[0], 1.0f / rad[1], 1.0f / rad[2]};
+            shapes[k].sphere = car.sphere[k];
             shapes[k].box = BoxOf(boxes[k]);
         }
         std::vector<moving::Near> &near = Found();
@@ -105,14 +106,15 @@ private:
             const float *m = view.instances[instance].iso;
             return {{{{m[0], m[1], m[2]}, {m[3], m[4], m[5]}, {m[6], m[7], m[8]}}}, {m[9], m[10], m[11]}};
         }
-        void Get(std::uint32_t instance, std::uint32_t t, float v[9]) const {
+        void Get(std::uint32_t instance, std::uint32_t t, moving::Corners &out) const {
             const world::Model &model = view.models[view.instances[instance].model];
             const world::ModelTri &corners = view.modelTris[model.firstTri + view.triInfo[t].modelTri];
             for (int c = 0; c < 3; ++c) {
                 const world::Vec3f &p = view.modelVerts[model.firstVert + corners.v[c]];
-                v[3 * c] = p.x;
-                v[3 * c + 1] = p.y;
-                v[3 * c + 2] = p.z;
+                out.v[3 * c] = p.x;
+                out.v[3 * c + 1] = p.y;
+                out.v[3 * c + 2] = p.z;
+                out.n[c] = corners.n[c];
             }
         }
         moving::Record RecordOf(std::uint32_t, std::uint32_t t) const {

@@ -162,6 +162,7 @@ struct TwinStages {
         t.in.steer = in.steer;
         t.in.tickMs = s.tickMs;
         if (p.clips != nullptr) {
+            model::MissControls(s, t.in);
             model::SetOldFeedback(*p.clips, s, t.in);
             if ((Car(s).changes & model::kCarMagnets) != 0u) model::PullByMagnets(Car(s), s, race::TwBodyRot(*p.race, s), t.in);
         }

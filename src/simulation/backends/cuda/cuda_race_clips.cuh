@@ -121,6 +121,7 @@ __device__ __noinline__ std::uint32_t ChangeCar(
     }
     state.parkedSetups[before] = static_cast<std::uint16_t>(setup);
     setup = state.parkedSetups[car];
+    state.car = static_cast<std::uint16_t>(car);
     const CudaPackedStaticConfigurationHeader *configuration = first + setup;
 
     const float raised = configuration->dynaParameters.localCenterOfMass.y;
@@ -226,6 +227,10 @@ __device__ inline bool Run(
     }
     if (update.body) {
         detail::UpdateBody(candidate, configuration);
+    }
+    if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
+        candidate.vehicle.controls.forcedLowSpeedFriction =
+                update.freeWheeling == ERaceCarFreeWheeling::Starts;
     }
     return update.carChangeCount != 0u;
 }

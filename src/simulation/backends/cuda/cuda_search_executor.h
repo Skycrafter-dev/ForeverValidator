@@ -238,6 +238,20 @@ struct CudaSearchTriggerMotion {
     std::uint32_t wave = 0u;
 };
 
+// CudaSearchEvaluatorConfiguration's distanceShape*, body* and values[6] of a
+// car that the map can put in place of the race's own, and its wheels' radii.
+struct CudaSearchOtherCar {
+    std::uint32_t shapeCount = 0u;
+    std::uint32_t shapeSources[CudaSearchMaximumDistanceShapes]{};
+    std::int32_t shapeWheels[CudaSearchMaximumDistanceShapes]{};
+    double shapes[CudaSearchMaximumDistanceShapes][10]{};
+    double radius = 0.0;
+    double bodyCenter[3]{};
+    double bodyRadius = 0.0;
+    float wheelRadii[4][3]{};
+    float wheelShapeRestPoses[4][12]{};  // as CudaSearchEvaluatorConfiguration's
+};
+
 struct CudaSearchEvaluatorConfiguration {
     CudaSearchEvaluatorKind kind = CudaSearchEvaluatorKind::FinishTime;
     std::uint32_t optionFlags = 0u;
@@ -270,8 +284,8 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint32_t distanceMotionKeyCount = 0u;
     CudaSearchTriggerMotion distanceMotions[CudaSearchMaximumDistanceTriggers]{};
     tmunlimiter_motion::Key distanceMotionKeys[CudaSearchMaximumDistanceMotionKeys]{};
-    // each of those shapes' index in the vehicle's collision shapes
-    // (archive order): where a contact check placed it
+    // where each of those shapes is in the configuration's collision shapes:
+    // a contact check places it there
     std::uint32_t distanceShapeSources[CudaSearchMaximumDistanceShapes]{};
     // Distance around walls: the tables (device memory, set when uploaded;
     // null measures straight), each trigger's byte offset into them, and
@@ -311,6 +325,8 @@ struct CudaSearchEvaluatorConfiguration {
     std::uint32_t temporalConditionReads = 0u;
     std::uint32_t temporalScriptedReads = 0u;
     std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
+    // By CudaRaceClipState::car, from 1.
+    CudaSearchOtherCar otherCars[MaximumRaceCars - 1u]{};
 };
 
 struct CudaSearchConditionConfiguration {

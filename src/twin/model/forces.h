@@ -421,6 +421,50 @@ template <class F, class S> TW_INLINE void Engine(const CarForceConsts &k, S &s,
     StM<F>(SF(s.shiftCooldown), em, sc);
 }
 
+// IntegrateLegacyEngine + ClampEngineInput (powertrain.cpp:17-82, 293-311), the engine of the lateral cars.
+template <class F, class S> TW_NOINLINE_COLD void LateralEngine(const CarForceConsts &k, S &s, Ctx<F> &c, F input, F h,
+                                                                LaneM<F> em) {
+    using I = LaneI<F>;
+    const EngineConsts &e = k.engine;
+    const F cooldown(0.04f);
+    F sc = Ld<F>(SF(s.shiftCooldown));
+    sc = select(cmp_lt(F(0.0f), sc), sc - h, sc);
+    const auto blocked = em & (~c.grounded | cmp_lt(F(0.0f), sc));
+    const auto nb = em & ~blocked;
+    F rpm = Ld<F>(SF(s.rpm));
+    F wanted = FabsL(input);
+    F rate(3.5f);
+    if (any(blocked)) {                                      // the end of a gear change
+        Arm(c, blocked, kArmEngBlocked);
+        const auto fall = blocked & ~cmp_lt(sc, F(0.0f)) & ~cmp_lt(h + h, sc);
+        rpm = select(fall, rpm - F(e.rpmMax) * h * F(1.9f), rpm);
+    }
+    if (any(nb)) {
+        const I gear = LdI<F>(SF(s.gear));
+        const I ratio = select(ILt(gear, I(2)), I(0), gear - I(1));
+        const V3L<F> v = Ld3<F>(s.localSpeedPrev);
+        const F speed = tw::math::sqrt(v.z * v.z + F(0.3f) * v.x * v.x + F(0.1f) * v.y * v.y);
+        const F target = (speed / F(k.engineSpeedNorm * 0.2f)) * Lookup16(e.ratio, ratio);
+        const auto rev = NzI<F>(LdI<F>(SF(s.reverse)));
+        const auto fwd = nb & ~rev;
+        const auto first = fwd & IEq(gear, I(0));
+        const auto up = fwd & ~first & cmp_lt(Lookup16(e.upshift, ratio), target) & ILt(gear, I(5));
+        const auto down = fwd & ~first & ~up & cmp_lt(target, Lookup16(e.downshift, ratio)) & IGt(gear, I(1));
+        const auto back = nb & rev & NzI<F>(gear);
+        I next = select(first | up, gear + I(1), gear);
+        next = select(down, gear - I(1), next);
+        next = select(back, I(0), next);
+        StIM<F>(SF(s.gear), nb, next);
+        sc = select(first | up | down | back, cooldown, sc);
+        wanted = select(nb, target, wanted);
+        rate = select(nb, F(12.0f), rate);
+    }
+    rpm = rpm + (F(e.rpmMax) * wanted - rpm) * h * rate;
+    rpm = select(~cmp_le(rpm, F(0.0f)), select(~cmp_gt(F(e.rpmMax), rpm), F(e.rpmMax), rpm), F(0.0f));
+    StM<F>(SF(s.rpm), em, rpm);
+    StM<F>(SF(s.shiftCooldown), em, sc);
+}
+
 template <class F, class S> TW_INLINE void SteerSlew(const CarForceConsts &k, S &s, Ctx<F> &c, F steer, F h) {
     if (k.slewRate <= 0.0f) {
         StM<F>(SF(s.steerCur), c.live, steer);
@@ -432,6 +476,12 @@ template <class F, class S> TW_INLINE void SteerSlew(const CarForceConsts &k, S 
     const F next = select(cmp_le(steer, cur), select(cmp_gt(steer, cand), steer, cand),
                           select(cmp_lt(steer, cand), steer, cand));
     StM<F>(SF(s.steerCur), c.live, next);
+}
+
+// The car handles as FV's model Lateral. Only a car that triggers put in place of the Stadium car does, so only a map with
+// clips asks (in.oldScale; on a graphics card the others know so when compiled).
+template <class F> TW_INLINE bool IsLateral(const CarForceConsts &k, const TickInT<F> &in) {
+    return in.oldScale != nullptr && k.lateral != 0u;
 }
 
 // --- C6 coasting friction and lateral slowdown (feedback.cpp:264-353) ---------
@@ -450,6 +500,14 @@ template <class F, class S> TW_INLINE void Friction(const CarForceConsts &k, S &
         V3L<F> f = v * InvSqrtL(l2) * F(-k.lowSpeedFrictionMagnitude);
         f = Sel3(~fw, v * F(-k.lowSpeedLinearDamping) + f, f);
         c.Fc = Sel3(coast, c.Fc + f, c.Fc);
+    }
+    if (IsLateral(k, in)) {   // slowed only while it touches (feedback.cpp:309-323)
+        const auto lc = act & NzI<F>(LdI<F>(SF(s.latContact)));
+        if (any(lc)) {
+            Arm(c, lc, kArmLatWindow);
+            c.Fc = Sel3(lc, c.Fc + v * -EvalSpeedCurveL(k.curve[kCurveLatSlowDown], v.z), c.Fc);
+        }
+        return;
     }
     I lt = LdI<F>(SF(s.latTickMs));
     const auto lc = act & NzI<F>(LdI<F>(SF(s.latContact)));
@@ -1009,6 +1067,111 @@ TW_INLINE void GroundForces(const CarForceConsts &k, S &s, Ctx<F> &c, const Tick
     St3M<F>(s.localSpeedPrev, g, v);
 }
 
+// --- C12 of a car with the lateral handling: ComputeForcesModel3 (legacy_models.cpp:6-240) ------------------------
+template <class F, class S>
+TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, F slopeA, F slopeB,
+                                    const F *mat, LaneM<F> g) {
+    using I = LaneI<F>;
+    const V3L<F> v = c.vl;
+    const F maxSideCurve = EvalSpeedCurveL(k.curve[kCurveMaxSideFriction], v.z);
+    // the wheels' springs, grip and the roll it gives
+    const F rollover = -EvalSpeedCurveL(k.curve[kCurveRolloverLateral], v.z) * slopeA;
+    for (int w = 0; w < 4; ++w) {
+        const auto cw = g & NzI<F>(LdI<F>(s.contact[w]));
+        if (!any(cw)) continue;
+        Suspension(k, s, c, w, cw);
+        if (!(k.lateralForceScale > 0.0f)) continue;
+        const I surf = LdI<F>(s.surface[w]) & I(31);
+        const V3L<F> n = UnitNormalL<F>(s, w);
+        const F s2 = n.y * n.y + n.x * n.x;
+        const auto ok = cmp_gt(s2, F(kEps2));
+        const F inv = InvSqrtL(s2);
+        V3L<F> side = v3l(select(ok, n.y * inv, F(1.0f)), select(ok, -n.x * inv, F(0.0f)), F(0.0f));
+        if (k.wheel[w].front) side = v3l(c.cosD * side.x, c.cosD * side.y, -c.sinD);
+        const F grip = Lookup32(k.byIdBlend[3], surf) * slopeA * maxSideCurve *
+                       select(NzI<F>(LdI<F>(s.slipping[w])), F(k.slippingSideFrictionScale), F(1.0f));
+        F req = F(-k.lateralForceScale * 0.5f) * dotl(v, side);
+        const auto slipNow = cmp_lt(grip, FabsL(req));
+        req = select(slipNow, F(1.0f - k.sideFrictionSlipBlend) * (SgnL(req) * grip) + F(k.sideFrictionSlipBlend) * req, req);
+        StIM<F>(s.slipping[w], cw, IOf<F>(slipNow));
+        c.slipFlag = c.slipFlag | (cw & slipNow);
+        Arm(c, cw & slipNow, kArmSideSlip);
+        const V3L<F> force = side * req;
+        const F roll = rollover * EvalCurveL(k.curve[kCurveRolloverLateralAngle], FabsL(side.y));
+        c.Fc = Sel3(cw, c.Fc + force, c.Fc);
+        c.Tc.x = select(cw, c.Tc.x + force.z * roll, c.Tc.x);
+        c.Tc.z = select(cw, c.Tc.z - roll * force.x, c.Tc.z);
+    }
+    SuspensionTorque(c, g);
+
+    // forwards or backwards
+    const F speed = tw::math::sqrt(len2l(v));
+    const auto fw = NzI<F>(LdI<F>(SF(s.freewheel)));
+    auto rev = NzI<F>(LdI<F>(SF(s.reverse)));
+    const auto slow = cmp_lt(speed, F(k.reverseGearSpeedThreshold));
+    rev = (fw & rev) | (~fw & ((slow & cmp_lt(F(kGate), in.brake)) | (~slow & rev & ~cmp_gt(in.gas, F(kGate)))));
+    StIM<F>(SF(s.reverse), g, IOf<F>(rev));
+    Arm(c, g & rev, kArmReverse);
+
+    // yaw torque, all four wheels
+    const auto fast = cmp_lt(F(k.assistFullSpeed), speed);
+    F ramp(1.0f);
+    if (!all(fast | ~g)) ramp = select(fast, ramp, SinPiL((speed * F(k.invAssistFullSpeed)) * F(kHalfPi)));
+    const F maxSide = maxSideCurve * mat[3];
+    const F cur = Ld<F>(SF(s.steerCur));
+    F assist = ramp * cur * EvalSpeedCurveL(k.curve[kCurveSteerDriveTorque], v.z);
+    assist = select(rev, -assist, assist);
+    F yaw(0.0f);
+    for (int w = 0; w < 4; ++w) {
+        const float l = k.wheel[w].halfSpanSigned;
+        F r = F(-k.lateralForceScale * 0.5f) * (v.x + c.wl.y * F(l));
+        const F ar = FabsL(r);
+        const auto clip = cmp_lt(maxSide, ar);
+        Arm(c, g & clip, kArmYawSlip);
+        r = select(clip, SgnL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
+        F t = F(k.sideToDriveTorque) * r;
+        if (k.wheel[w].front)
+            t = t - select(NzI<F>(LdI<F>(s.slipping[w])), assist * F(k.slippingSteerTorqueScale), assist);
+        yaw = yaw + t * F(l);
+    }
+    c.Tc.y = select(g, c.Tc.y + yaw, c.Tc.y);
+
+    // drive force
+    const F accel = EvalSpeedCurveL(k.curve[kCurveAccel], v.z);
+    const auto turbo = NzI<F>(LdI<F>(SF(s.trbType)));
+    Arm(c, g & turbo, kArmTurbo);
+    const F boost = select(turbo, Ld<F>(SF(s.trbScale)), F(0.0f));
+    F sideSlow = FabsL(F(k.lateralForceScale * 0.5f) * v.x);
+    sideSlow = select(cmp_lt(maxSide, sideSlow), maxSide, sideSlow);
+    const F pedals = mat[1] * in.gas + select(rev, F(-1.0f), F(0.0f)) * mat[1] * in.brake + boost;
+    F drive = (accel - F(k.slowDownScale) * sideSlow * FabsL(cur) * EvalSpeedCurveL(k.curve[kCurveSteerSlowDown], v.z)) * pedals;
+    drive = select(fw, accel * boost, drive);
+
+    // brake; backwards only a car that wheels freely has one, on the other pedal
+    const auto fwd = cmp_gt(v.z, F(0.0f));
+    const auto bk = g & (fwd | (cmp_lt(v.z, F(0.0f)) & fw));
+    F brake = select(fwd, (F(k.accelBase) + F(k.accelSpeedCoef) * v.z) * in.brake, (F(k.accelBase) - F(k.accelSpeedCoef) * v.z) * in.gas);
+    brake = select(bk, brake, F(0.0f));
+    const F cap = mat[2] * select(c.slipFlag, F(k.capSlipping), F(k.cap));
+    const auto capped = bk & cmp_lt(cap, brake);
+    if (any(capped)) {
+        Arm(c, capped, kArmBrakeCap);
+        brake = select(capped, cap, brake);
+        for (int w = 0; w < 4; ++w) StIM<F>(s.slipping[w], capped, I(1));
+    }
+    brake = select(fwd, brake, -brake);
+    brake = select(fw & cmp_lt(FabsL(v.z), F(1.0f)), brake * FabsL(v.z), brake);
+
+    F net = drive - brake;
+    const auto over = cmp_lt(F(k.engineSpeedNorm) * mat[0], v.z);
+    const auto under = cmp_lt(v.z, F(-k.reverseSpeedNorm) * mat[0]);
+    Arm(c, g & (over | under), kArmLimiter);
+    net = select(under, F(k.speedLimitForce), select(over, F(-k.speedLimitForce), net));
+    const F along = net * slopeB;
+    c.Fc.z = select(g, c.Fc.z + along + (F(-k.forceZScale) * c.Fl.z) / F(k.fsGrounded), c.Fc.z);
+    c.Tc.x = select(g, c.Tc.x - along * F(k.longitudinalTorque), c.Tc.x);
+}
+
 // --- C14 air control (feedback.cpp:355-463) ------------------------------------
 template <class F, class S>
 TW_INLINE void AirControl(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, LaneM<F> kill, LaneM<F> inWater) {
@@ -1032,8 +1195,11 @@ TW_INLINE void AirControl(const CarForceConsts &k, S &s, Ctx<F> &c, const TickIn
         const auto strongB = ~condA & ((cmp_lt(F(1.0e-5f), cur) & cmp_lt(F(0.0f), my)) | (cmp_lt(cur, F(-1.0e-5f)) & cmp_lt(my, F(0.0f))));
         const auto strong = strongA | strongB;
         my = select(strongA | ~condA, w.y, my);
-        const F mx = select(cmp_lt(F(1.0e-5f), in.brake) & cmp_lt(F(0.0f), Ld<F>(s.airMem[0])), F(0.0f), w.x);   // the air brake
-        StM<F>(s.airMem[0], wm, mx);
+        F mx = w.x;
+        if (!IsLateral(k, in)) {
+            mx = select(cmp_lt(F(1.0e-5f), in.brake) & cmp_lt(F(0.0f), Ld<F>(s.airMem[0])), F(0.0f), w.x);   // the air brake
+            StM<F>(s.airMem[0], wm, mx);
+        }
         StM<F>(s.airMem[1], wm, my);
         const V3L<F> target = v3l(mx, my, w.z);
         const auto st = wm & strong;
@@ -1230,7 +1396,11 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     {
         const M fw = NzI<F>(LdI<F>(SF(s.freewheel)));
         const M em = c.live & ~fw;
-        if (any(em)) Engine(k, s, c, select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas), h, em);
+        if (any(em)) {
+            const F pedal = select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas);
+            if (IsLateral(k, in)) LateralEngine(k, s, c, pedal, h, em);
+            else Engine(k, s, c, pedal, h, em);
+        }
         const M fwl = c.live & fw;
         if (any(fwl)) {
             Arm(c, fwl, kArmFreewheel);
@@ -1323,14 +1493,16 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     // C11
     St3M<F>(s.localSpeedPrev, c.live, c.vl);
 
-    // C12 Model 6 (legacy_models.cpp:1073-1109)
-    const M inWater = Water(k, water, s, c);
+    // C12 Model 6 (legacy_models.cpp:1073-1109), or Model 3 of a lateral car, which no water stops
+    const bool lateral = IsLateral(k, in);
+    if (lateral && any(gl)) LateralForces(k, s, c, in, slopeA, slopeB, mat, gl);
+    const M inWater = lateral ? MaskFalse<F>() : Water(k, water, s, c);
     StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
     M dirt = MaskTrue<F>();
     for (int w = 0; w < 4; ++w) dirt = dirt & NzI<F>(LdI<F>(s.contact[w])) & IEq(LdI<F>(s.surface[w]), I(kMatDirt));
     const I phase0 = LdI<F>(SF(s.brnPhase));
     const M dn = c.live & IEq(phase0, I(kCircularDrift));
-    const M nd = c.live & ~dn;
+    const M nd = lateral ? MaskFalse<F>() : c.live & ~dn;
     if (any(dn)) {                                           // EXIT DONUT: replaces the whole normal path
         Arm(c, dn, kArmDonut);
         DonutForces(k, s, c, in, inWater, dn);
@@ -1497,7 +1669,11 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     {
         const M fw = NzI<F>(LdI<F>(SF(s.freewheel)));
         const M em = c.live & ~fw;
-        if (any(em)) Engine(k, s, c, select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas), h, em);
+        if (any(em)) {
+            const F pedal = select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas);
+            if (IsLateral(k, in)) LateralEngine(k, s, c, pedal, h, em);
+            else Engine(k, s, c, pedal, h, em);
+        }
         const M fwl = c.live & fw;
         if (any(fwl)) {
             Arm(c, fwl, kArmFreewheel);
@@ -1539,10 +1715,11 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     c.sinD = F(0.0f);
     // C11
     St3M<F>(s.localSpeedPrev, c.live, c.vl);
-    // C12: water, burnout phases (not donut), EXIT NOGROUND
-    const M inWater = Water(k, water, s, c);
+    // C12: water, burnout phases (not donut), EXIT NOGROUND (none of it for a lateral car)
+    const bool lateral = IsLateral(k, in);
+    const M inWater = lateral ? MaskFalse<F>() : Water(k, water, s, c);
     StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
-    {
+    if (!lateral) {
         const M nd = c.live;
         const M slipSeen = AdvanceBurnoutPhases<F>(k, s, c.T, nd);
         const I ph = LdI<F>(SF(s.brnPhase));

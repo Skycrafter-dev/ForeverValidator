@@ -941,7 +941,7 @@ void ExactCollision::DetectFiltered(const ShapePose shapes[8], const Box3 &u, co
     if (stats) lap(stats->tFilter);
     if (opt_.profileStop == 1) return;
     if (opt_.narrow != nullptr) {   // another narrow phase over the same pre-narrow output (e.g. C's noise-level one)
-        const PreNarrow pre{shapes, sf, &memo.q, &memo.lists, view_};
+        const PreNarrow pre{shapes, sf, &memo.q, &memo.lists, view_, car_.HasSpheres() ? car_.sphere : nullptr};
         opt_.narrow(pre, out, stats);
         return;
     }

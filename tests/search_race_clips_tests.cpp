@@ -3,8 +3,8 @@
 // engine from the start, gives the same car at the same tick, bit for bit, and
 // the same distance to a finish that moves (Twin's: by Twin's own car).
 // Searched from the start of the race and from a tick in the middle of it.
-// <replays folder> [cuda|hip|twin|twin-gpu ...] (none: what the build has,
-// but for the last)
+// <replays folder> [cuda|hip|twin|twin-gpu ...] [part=1/3] (no engine: what the
+// build has, but for the last; a part: every third of the searches)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -55,6 +56,7 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-13-speed-magnets.Replay.Gbx", 0u, 0u, 34500u},
         {"tmunlimiter-20-trigger-mass.Replay.Gbx"},
         {"tmunlimiter-20-other-car.Replay.Gbx"},
+        {"tmunlimiter-20-trigger-curve.Replay.Gbx"},
         {"tmunlimiter-20-trigger-push.Replay.Gbx"},
         {"tmunlimiter-20-trigger-boost.Replay.Gbx"},
         {"tmunlimiter-20-moving-block.Replay.Gbx"},
@@ -63,12 +65,15 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-moving-finish.Replay.Gbx"},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", 16000u},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", 0u, 15150u},
+        // The other car's own shapes, closest to the finish.
+        {"tmunlimiter-20-other-car.Replay.Gbx", 0u, 30520u},
         // (a map without any: the same checks on an ordinary car)
         {"recorded-countdown.Replay.Gbx"},
 };
 
 bool InTwinTest(const Replay &replay) {
     return std::strstr(replay.name, "clip-frames") != nullptr ||
+           std::strstr(replay.name, "other-car") != nullptr ||
            std::strstr(replay.name, "car-size") != nullptr ||
            std::strstr(replay.name, "moving-block") != nullptr ||
            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
@@ -249,7 +254,11 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
     };
     if (atTickEnd) {
         const PhysicsSandboxCarState &car = state.car;
-        for (const PhysicsSandboxEllipsoid &shape : scene.carEllipsoids) {
+        const std::uint32_t carNumber = state.contactChecks.back().carNumber;
+        const auto &ellipsoids =
+                carNumber == 0u ? scene.carEllipsoids
+                                : scene.otherCars[carNumber - 1u].carEllipsoids;
+        for (const PhysicsSandboxEllipsoid &shape : ellipsoids) {
             measure(metric::BodyPose(
                             vec(car.position),
                             {car.rotationX, car.rotationY, car.rotationZ,
@@ -263,11 +272,14 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
         return nearest;
     }
     for (const PhysicsSandboxContactCheck &check : state.contactChecks) {
+        const auto &car = check.carNumber == 0u
+                ? scene.carEllipsoids
+                : scene.otherCars[check.carNumber - 1u].carEllipsoids;
         for (std::size_t shape = 0u; shape < check.shapes.size(); ++shape) {
             const PhysicsSandboxTransform &at = check.shapes[shape];
             metric::Pose pose{};
             pose.center = vec(at.translation);
-            pose.radii = vec(scene.carEllipsoids[shape].radii);
+            pose.radii = vec(car[shape].radii);
             pose.axisX = vec(at.basisX);
             pose.axisY = vec(at.basisY);
             pose.axisZ = vec(at.basisZ);
@@ -466,16 +478,26 @@ int main(int argc, char **argv) {
     }
     bool okay = true;
     std::uint32_t ran = 0u;
+    unsigned part = 1u, parts = 1u;
+    if (argc > 2 && std::sscanf(argv[argc - 1], "part=%u/%u", &part, &parts) == 2) {
+        --argc;
+    }
+    if (part == 0u || part > parts) {
+        std::cerr << "part=1/3 to part=3/3\n";
+        return 1;
+    }
     for (const Engine &engine : Engines) {
         const bool named = std::any_of(argv + 2, argv + argc, [&](const char *a) {
             return std::strcmp(a, engine.name) == 0;
         });
         if (argc > 2 && !named) continue;
         if (!Compiled(engine) && !(engine.twinGpu && named)) continue;
+        unsigned index = 0u;
         for (const Replay &replay : Replays) {
-            // The twin has the Stadium car only, and its own clip test on every
-            // tick of a race (twin_race_clips_tests).
+            // (Twin has its own clip test on every tick of a race:
+            // twin_race_clips_tests)
             if (engine.twin && !InTwinTest(replay)) continue;
+            if (index++ % parts != part - 1u) continue;
             ++ran;
             try {
                 const std::string bytes =
@@ -486,7 +508,8 @@ int main(int argc, char **argv) {
                           << (replay.finishesBeforeMs != 0u ? " finish"
                               : replay.nearFinishAtMs != 0u ? " near the finish"
                                                             : "")
-                          << ": " << bests << " bests the same on the CPU\n";
+                          << ": " << bests << " bests the same on the CPU"
+                          << std::endl;
             } catch (const std::exception &error) {
                 std::cerr << engine.name << ' ' << replay.name << ": "
                           << error.what() << '\n';

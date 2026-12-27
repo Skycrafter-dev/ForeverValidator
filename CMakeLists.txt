@@ -665,11 +665,17 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_native
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
-    foreach(engine cuda hip twin)
+    foreach(engine cuda hip)
         add_test(NAME forevervalidator-search-race-clips-${engine}
                  COMMAND forevervalidator-search-race-clips-tests
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
         set_tests_properties(forevervalidator-search-race-clips-${engine} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+    foreach(part 1 2 3)   # (a minute and a half in one)
+        add_test(NAME forevervalidator-search-race-clips-twin-${part}
+                 COMMAND forevervalidator-search-race-clips-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/3)
+        set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
     add_executable(forevervalidator-concurrent-load-tests

@@ -313,6 +313,7 @@ struct EvaluationView {
     // the wheels' rest poses on the body (CudaSearchEvaluatorConfiguration's): the twin places them from its
     // suspension
     const float (*wheelRestPoses)[12] = nullptr;
+    const CudaSearchOtherCar *otherCars = nullptr;   // CudaSearchEvaluatorConfiguration::otherCars
     const tw::model::TwinRaceClips *clips = nullptr;   // of a map with clips or blocks that move
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
@@ -458,6 +459,8 @@ public:
         const tw::model::TwinRaceClips *const clips = view->clips;
         const float scale = clips != nullptr && clips->scales != nullptr ? clips->scales[s.raceClips.setup] : 1.0f;
         state.raceClips.carScale = scale;
+        const std::uint32_t car = clips != nullptr && clips->models != nullptr ? clips->models[s.raceClips.setup] : 0u;
+        state.raceClips.car = static_cast<std::uint16_t>(car);
         if (clips != nullptr && clips->blocks != nullptr) {
             state.raceClips.blockClockMs = tw::model::BlockClockOf(*clips->blocks, s.raceClips.blockTicks);
         }
@@ -468,7 +471,7 @@ public:
             wheel.contactMaterial = static_cast<decltype(wheel.contactMaterial)>(s.surface[i]);
             // the collision shape: at rest, lowered by the damper's absorb (FV's wheel update)
             if (view->wheelRestPoses != nullptr) {
-                const float *rest = view->wheelRestPoses[i];
+                const float *rest = car == 0u ? view->wheelRestPoses[i] : view->otherCars[car - 1u].wheelShapeRestPoses[i];
                 GmIso4 &pose = vehicle.wheels.values[i].currentPose;
                 pose.rotation.basisX = {rest[0], rest[1], rest[2]};
                 pose.rotation.basisY = {rest[3], rest[4], rest[5]};
@@ -862,6 +865,7 @@ public:
         for (std::uint32_t t = 0; t < threads_; ++t) {
             auto worker = std::make_unique<Worker>(program_);
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+            worker->view.otherCars = config_.evaluator.otherCars;
             worker->view.clips = Clips();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
@@ -2047,6 +2051,7 @@ private:
         histories->ticks.reserve(n * histories->words);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
@@ -2451,6 +2456,7 @@ private:
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         tw::gpu::JudgeState initial;

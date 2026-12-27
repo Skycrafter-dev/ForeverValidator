@@ -268,6 +268,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         L.in.brake = ti.brake;
         L.in.steer = ti.steer;
         L.in.tickMs = x.tickMs;
+        if constexpr (Jobs::kClips) model::MissControls(x, L.in);
     };
     auto beginTick = [&]() {
         L.control = L.controls[L.t];

@@ -508,6 +508,7 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     vehicle_->car.CaptureRuntimeClone(clone.car);
     vehicle_->wheelSurfaces.CaptureRuntimeClone(clone.wheelSurfaces);
     clone.raceClips = raceClipProgress_;
+    clone.carNumber = static_cast<std::uint32_t>(CarNumber());
     clone.carScale = CarScale();
     clone.gravity = gravity_;
     clone.raceStartTimeMs = raceStartTimeMs_;

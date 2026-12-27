@@ -258,7 +258,8 @@ struct CudaRaceClipState {
     // standing when the step began.
     std::uint32_t meetsMovingTriggers = 0u;
     // The car came during the last step and does not get the next one's keys.
-    std::uint32_t missesControls = 0u;
+    std::uint16_t missesControls = 0u;
+    std::uint16_t car = 0u;  // of the setup
     // ReplayVehicleSimulation::RuntimeClone::parkedSetups
     std::uint16_t parkedSetups[MaximumRaceCars] = {};
 

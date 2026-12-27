@@ -887,11 +887,6 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
     return PlanForAnyCar(clips, version).hasMagnets;
 }
 
-bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
-                        ETMUnlimiterVersion version) {
-    return !PlanForAnyCar(clips, version).carChanges.empty();
-}
-
 bool RaceClipsChangeTuning(const TMUnlimiterClips &clips) {
     return std::any_of(
             clips.parameterSets.begin(), clips.parameterSets.end(),

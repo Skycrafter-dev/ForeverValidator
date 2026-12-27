@@ -532,12 +532,10 @@ void CarChanges() {
                {Mass, Operation::Multiply, 2.0f, 0u, {}}}},
              {"back", {{ResetCar, Operation::None, 0.0f, 0u, {}}}}},
             group);
-    Check(CarsOfRaceClips(triggers).empty() &&
-                  !RaceClipsChangeCar(triggers, ETMUnlimiterVersion::V20),
+    Check(CarsOfRaceClips(triggers).empty(),
           "a car that the map does not list is not used");
     triggers.cars = {"BayCar", "SnowCar"};
     Check(CarsOfRaceClips(triggers) == std::vector<std::string>{"SnowCar"} &&
-                  RaceClipsChangeCar(triggers, ETMUnlimiterVersion::V20) &&
                   RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
           "the cars a map can ask for");
 

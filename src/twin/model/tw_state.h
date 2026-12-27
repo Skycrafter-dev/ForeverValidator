@@ -72,6 +72,9 @@ constexpr std::uint32_t kBlockTicksEnd = 1u << 22;
 // Bit of groundedPrev (bit 0: grounded): a clip changed the car, but its body keeps the old force scale and damping until
 // the car's next forces, which end the state.
 constexpr std::uint32_t kOldFeedback = 2u;
+// Another: the car came in place of another one after the game had given that one the controls of the next tick. The
+// next forces, without any controls, end it.
+constexpr std::uint32_t kMissesControls = 4u;
 
 struct alignas(64) TwinState : detail::TwinStateFields {
     RaceClipState raceClips;

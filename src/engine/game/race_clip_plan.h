@@ -91,10 +91,6 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 
-// Whether they can put another car in place of the race's.
-bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
-                        ETMUnlimiterVersion version);
-
 // Whether triggers of these clips ask for other tunings of a car.
 bool RaceClipsChangeTuning(const TMUnlimiterClips &clips);
 

@@ -246,35 +246,33 @@ HipStaticConfigurationBuildResult AddCurves(
 HipStaticConfigurationBuildResult AddTransmissionArray(
         const std::vector<float> &source,
         HipTransmissionArrayId id,
-        HipHostStaticConfiguration &target,
-        const HipStaticConfigurationBuildLimits &limits) {
-    if (source.size() >
-            limits.maximumTransmissionValues -
-                    target.transmissionValues.size()) {
+        HipVehicleTuning &tuning,
+        std::vector<float> &values,
+        std::size_t maximumValues) {
+    if (source.size() > maximumValues - values.size()) {
         return HipStaticConfigurationBuildResult::TransmissionOverflow;
     }
     HipTransmissionArray descriptor;
     descriptor.firstValue =
-            static_cast<std::uint32_t>(target.transmissionValues.size());
+            static_cast<std::uint32_t>(values.size());
     descriptor.valueCount = static_cast<std::uint32_t>(source.size());
-    target.transmissionValues.insert(
-            target.transmissionValues.end(), source.begin(), source.end());
-    target.transmissionArrays[static_cast<std::size_t>(id)] = descriptor;
-    target.tuning.gearedDrive.transmissionArrays[
+    values.insert(values.end(), source.begin(), source.end());
+    tuning.gearedDrive.transmissionArrays[
             static_cast<std::size_t>(id)] = descriptor;
     return HipStaticConfigurationBuildResult::Success;
 }
 
 HipStaticConfigurationBuildResult AddTransmission(
         const ReplayVehicleTransmissionTuning &source,
-        HipHostStaticConfiguration &target,
-        const HipStaticConfigurationBuildLimits &limits) {
+        HipVehicleTuning &tuning,
+        std::vector<float> &values,
+        std::size_t maximumValues) {
 #define ADD_TRANSMISSION(field, id)                                            \
     do {                                                                       \
         const HipStaticConfigurationBuildResult result =                      \
                 AddTransmissionArray(source.field,                             \
                                      HipTransmissionArrayId::id,              \
-                                     target, limits);                          \
+                                     tuning, values, maximumValues);           \
         if (result != HipStaticConfigurationBuildResult::Success) {           \
             return result;                                                     \
         }                                                                      \
@@ -287,6 +285,16 @@ HipStaticConfigurationBuildResult AddTransmission(
     ADD_TRANSMISSION(rpmDelta, RpmDelta);
 #undef ADD_TRANSMISSION
     return HipStaticConfigurationBuildResult::Success;
+}
+
+bool SameTransmission(const ReplayVehicleTransmissionTuning &a,
+                      const ReplayVehicleTransmissionTuning &b) {
+    return a.gearSpeedRatio == b.gearSpeedRatio &&
+           a.upshiftThreshold == b.upshiftThreshold &&
+           a.downshiftThreshold == b.downshiftThreshold &&
+           a.rpmWanted == b.rpmWanted &&
+           a.targetInputBias == b.targetInputBias &&
+           a.rpmDelta == b.rpmDelta;
 }
 
 // ReplayVehicleSimulation::SetWheelScale
@@ -328,6 +336,9 @@ HipStaticConfigurationBuildResult AddRaceClips(
     result.forceFields.clear();
     const std::size_t maximumKeys =
             static_cast<std::size_t>(limits.maximumCurveKeys) *
+            source.raceClips.setups.size();
+    const std::size_t maximumGearValues =
+            static_cast<std::size_t>(limits.maximumTransmissionValues) *
             source.raceClips.setups.size();
     for (const RaceCarChoice &choice : source.otherCars) {
         ReplaySimulationDefinition alone;
@@ -371,6 +382,22 @@ HipStaticConfigurationBuildResult AddRaceClips(
                     maximumKeys);
             if (build != HipStaticConfigurationBuildResult::Success) {
                 return build;
+            }
+            // Another tuning of the car can have a gearbox of its own.
+            const ReplayVehicleTransmissionTuning &gears =
+                    car.tuning.gearedDrive.transmission;
+            const VehicleSimulationDefinition &made =
+                    car.car == 0u ? source.vehicle
+                                  : source.otherCars[car.car - 1u].vehicle;
+            if (!SameTransmission(
+                        gears, made.tuning.gearedDrive.transmission)) {
+                const HipStaticConfigurationBuildResult added =
+                        AddTransmission(gears, setup.tuning,
+                                        model.transmissionValues,
+                                        maximumGearValues);
+                if (added != HipStaticConfigurationBuildResult::Success) {
+                    return added;
+                }
             }
         }
         result.carSetups.push_back(setup);
@@ -464,7 +491,8 @@ bool HipHostStaticConfiguration::Valid(
     if (schemaVersion != SchemaVersion ||
         raceClips.Active() == carSetups.empty() ||
         curveKeys.size() > limits.maximumCurveKeys * setupCount ||
-        !Fits(transmissionValues, limits.maximumTransmissionValues) ||
+        transmissionValues.size() >
+                limits.maximumTransmissionValues * setupCount ||
         !Fits(materials, limits.maximumMaterials) ||
         !Fits(materialIndexByNaturalId,
               limits.maximumMaterialRemapEntries) ||
@@ -534,10 +562,13 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
         }
         build = AddTransmission(
                 source.vehicle.tuning.gearedDrive.transmission,
-                result, limits);
+                result.tuning, result.transmissionValues,
+                limits.maximumTransmissionValues);
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
         }
+        result.transmissionArrays =
+                result.tuning.gearedDrive.transmissionArrays;
 
         const auto &sourceShapes =
                 source.vehicle.collisionModel.ShapesInArchiveOrder();

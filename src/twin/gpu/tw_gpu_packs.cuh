@@ -13,7 +13,7 @@ namespace tw::gpu {
 
 struct CarPacks::Dev {
     DevBuffer car, water, waterCells, race, triggers, spawns;
-    DevBuffer clips, clipCars, clipShapes, clipScales, clipTables[9], blocks, blockTables[7];
+    DevBuffer clips, clipCars, clipShapes, clipScales, clipTables[14], blocks, blockTables[7];
     const model::CarForceConsts *k = nullptr;
     const model::WaterZone *w = nullptr;   // null: no water on the map
     const race::TwRaceMap *r = nullptr;
@@ -22,7 +22,7 @@ struct CarPacks::Dev {
 };
 
 struct CollisionPacks::Dev {
-    DevBuffer qnodes, rankBox, rank, plane, iso, verts, outRec, stats;
+    DevBuffer qnodes, rankBox, rank, plane, iso, verts, outRec, stats, normals;
     dev::DevWorld w{};
     std::size_t bytes = 0;
 };

@@ -90,6 +90,9 @@ enum CurveId : std::uint32_t {
     kCurveWaterFriction,          // speed
     kCurveLatSlowDown,            // speed (M5 getter: authored interpolation)
     kCurveCount,
+    // of a car with the lateral handling, in the places of curves that only the geared cars have
+    kCurveRolloverLateral = kCurveDonutRollover,          // speed
+    kCurveRolloverLateralAngle = kCurveBurnoutRollover,   // raw |lateral axis . y|
 };
 
 // ---------------------------------------------------------------------------
@@ -153,7 +156,11 @@ struct CarForceConsts {
     // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = (bumpW[0] l.z, 0, bumpW[1] l.x) * J.y at lever l
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2
     float bumpW[2];                      // -Dx, Dz, each * angularImpulseScale
-    float spare[23];                     // room for derived constants without a layout change
+    // Which car a map's triggers can put in place of the Stadium car: 1 handles as FV's model Lateral (Snow, Desert and
+    // Rally cars), 0 as GearedDrive (the others).
+    std::uint32_t lateral;
+    float longitudinalTorque;            // slipResponse.longitudinalTorqueScale, read of a lateral car only
+    float spare[21];                     // room for derived constants without a layout change
     // material rows by natural surface id (derived; lane lookups of the batch kernel)
     alignas(64) float byIdBlend[4][32];
     alignas(64) float byIdFakePeriodX[32], byIdFakePeriodZ[32], byIdFakeInvX[32], byIdFakeInvZ[32];
