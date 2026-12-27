@@ -534,11 +534,58 @@ struct SimulationOutcome {
     std::optional<std::int32_t> stuntsScore;
     std::uint32_t respawnCount = 0u;
 };
+// What a recording needs, so that it repeats, that the game's own validation
+// does not have. Every kind comes at most once.
+enum class ValidationCaveatKind : std::uint8_t {
+    CountdownLength,  // recordedMs, stockMs
+    MapWorld,         // world, version: the map as TMUnlimiter builds it
+    MapFile,          // more of the map from the player's own file of it
+    RaceClock,        // recordedMs, stockMs: since the map was opened
+    RecordingClock,   // recordedMs, stockMs: of a server, as the race starts
+    FrameTimes,       // when the recording PC drew frames
+    RandomNumbers,    // that the map's scripts drew
+    ScriptState,      // that an earlier try left to the map's scripts
+};
+
+struct ValidationCaveat {
+    ValidationCaveatKind kind = ValidationCaveatKind::CountdownLength;
+    // Unknown for a clock that only shows to have run for long.
+    std::optional<std::uint32_t> recordedMs;
+    std::uint32_t stockMs = 0u;
+    MapWorld world = MapWorld::Game;
+    // Of TMUnlimiter, like "1.3". Empty when it is not known.
+    std::string version;
+};
+
+// What the file itself shows about why the recorded inputs of a wrong
+// simulation do not give the recorded positions.
+enum class ValidationCauseKind : std::uint8_t {
+    // At atMs the recorded car jumps, without a respawn, back to a state it had
+    // before: another program loaded a saved one.
+    StateReloaded,
+    // At atMs it jumps, without a respawn, to another place, which the game
+    // itself does not do.
+    PositionWritten,
+    // Recorded with `version` of the game, from before its release. The likely
+    // cause, not a shown one: nobody can repeat the race with that version.
+    OtherGameVersion,
+};
+
+struct ValidationCause {
+    ValidationCauseKind kind = ValidationCauseKind::StateReloaded;
+    std::uint32_t atMs = 0u;
+    std::string version;
+};
+
 struct ValidationReport {
     ReplayIdentity replay;
     bool valid = false;
     ValidationStatus status = ValidationStatus::Valid;
     ValidationOutcome outcome = ValidationOutcome::Valid;
+    // Of a valid replay: what is assumed here and not by the game, which finds
+    // the replay invalid when there is any.
+    std::vector<ValidationCaveat> caveats;
+    std::optional<ValidationCause> cause;
     std::uint32_t measuredSamples = 0u;
     std::uint32_t expectedSamples = 0u;
     std::uint32_t comparedExactGhostStateCount = 0u;
@@ -642,6 +689,8 @@ const char *ValidationStageName(ValidationStage stage) noexcept;
 const char *ValidationFailureReasonName(ValidationFailureReason reason) noexcept;
 const char *MapEnvironmentName(MapEnvironment environment) noexcept;
 const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept;
+const char *ValidationCaveatKindName(ValidationCaveatKind kind) noexcept;
+const char *ValidationCauseKindName(ValidationCauseKind kind) noexcept;
 // What the map of a Replay.Gbx or Challenge.Gbx holds that is not simulated;
 // also for a map that cannot be loaded because of it. Empty for another file.
 std::vector<TMUnlimiterFeature> TMUnlimiterFeaturesNotSimulated(ByteView file);

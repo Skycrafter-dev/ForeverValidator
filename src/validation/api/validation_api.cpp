@@ -51,6 +51,7 @@
 #include "simulation/backends/hip/hip_state_bridge.h"
 #endif
 #include "simulation/control/replay_control_plan.h"
+#include "validation/evaluation/replay_invalid_cause.h"
 #include "validation/evaluation/replay_recorded_drive.h"
 #include "validation/evaluation/replay_recorded_countdown.h"
 #include "validation/evaluation/replay_validation_session.h"
@@ -1667,6 +1668,9 @@ ReplayValidationConfiguration ValidationConfiguration(
             100000u};
 }
 
+// The countdown with which the game validates.
+constexpr std::uint32_t StockCountdownMs = 2600u;
+
 bool ReproducesRecording(const ReplayValidationResult &validation) {
     return validation.status == ReplayValidationStatus::Valid &&
            !validation.firstExactDeviation.has_value();
@@ -1752,8 +1756,55 @@ std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
     return std::nullopt;
 }
 
-// Builds the map and drives the recorded input on it, compared with the ghost.
-Result<ReplayFileValidationResult> ValidateInWorld(
+// What a replay does not store of its race, as far as the recorded positions
+// show it.
+struct RaceAssumptions {
+    std::uint32_t countdownMs = 0u;
+    // ReplayValidationConfiguration::ghostClockMs.
+    std::uint32_t ghostClockMs = 0u;
+    RecordedDrive drive;
+
+    bool NeedsFrameTimes() const {
+        return !drive.clipStartDelays.empty() || drive.bodyAsOnGround ||
+               !drive.ticksWithoutFrame.empty() ||
+               !drive.ticksWithMoreFrames.empty();
+    }
+    bool HasDrive() const {
+        return drive.raceClockMs != 0u || NeedsFrameTimes() ||
+               !drive.scriptDraws.empty() || drive.scriptStart != nullptr;
+    }
+};
+
+struct RaceValidation : ReplayFileValidationResult {
+    RaceAssumptions assumed;
+    // Valid also with nothing assumed.
+    bool validWithoutAssumptions = false;
+    std::optional<ReplayInvalidCause> cause;
+};
+
+std::optional<ValidationCause> ToPublicCause(
+        const std::optional<ReplayInvalidCause> &cause) {
+    if (!cause.has_value()) return std::nullopt;
+    ValidationCause result;
+    switch (cause->kind) {
+    case ReplayInvalidCauseKind::StateReloaded:
+        result.kind = ValidationCauseKind::StateReloaded;
+        break;
+    case ReplayInvalidCauseKind::PositionWritten:
+        result.kind = ValidationCauseKind::PositionWritten;
+        break;
+    case ReplayInvalidCauseKind::OtherGameVersion:
+        result.kind = ValidationCauseKind::OtherGameVersion;
+        break;
+    }
+    result.atMs = cause->atMs;
+    result.version = cause->version;
+    return result;
+}
+
+// Builds the map and drives the recorded input on it, compared with the ghost:
+// under `given` assumptions, or else those that repeat the recording.
+Result<RaceValidation> ValidateInWorld(
         const ReplayFile &replayFile,
         const CGameCtnReplayMapInput &mapInput,
         const ReplayAssetRoute &route,
@@ -1761,7 +1812,8 @@ Result<ReplayFileValidationResult> ValidateInWorld(
         const ReplayIdentity &identity,
         const ValidationOptions &options,
         const ReplayValidationConfiguration &requestedConfiguration,
-        MapWorldDifference *difference) {
+        MapWorldDifference *difference,
+        const RaceAssumptions *given = nullptr) {
     // The twin backend's session runs FV optimized_cpu for loading and the
     // prestart and hands the timeline to the twin (ExecuteTwinTimeline).
     ReplaySimulationSession simulationSession(options.backend);
@@ -1782,7 +1834,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             error.diagnostic =
                     simulationSession.CudaInitializationDiagnostic();
         }
-        return Result<ReplayFileValidationResult>::Failure(
+        return Result<RaceValidation>::Failure(
                 std::move(error));
     }
 
@@ -1794,22 +1846,30 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             BuildReplaySimulationDefinition(
                     *prepared.vehicleSources, preload.WaterDefinition());
     if (!definition) {
-        return Result<ReplayFileValidationResult>::Failure(
+        return Result<RaceValidation>::Failure(
                 DefinitionError(definition.Error(), identity));
     }
     if (const auto error = SetMapOfRace(mapInput, route, prepared,
                                         simulationSession, preload.CellSize(),
                                         options.backend, definition.Value())) {
-        return Result<ReplayFileValidationResult>::Failure(
+        return Result<RaceValidation>::Failure(
                 DefinitionError(*error, identity));
     }
 
     simulationSession.ActivateStaticScene();
     SetStartLine(replayFile, mapInput, simulationSession, definition.Value());
     ReplayValidationConfiguration configuration = requestedConfiguration;
-    configuration.ghostClockMs = RecordedClockMs(
-            replayFile, route.validationMode, simulationSession,
-            definition.Value(), requestedConfiguration);
+    RaceAssumptions assumed;
+    if (given != nullptr) {
+        assumed = *given;
+        configuration.validationPrestartMs = given->countdownMs;
+        configuration.ghostClockMs = given->ghostClockMs;
+        SetRecordedDrive(given->drive, definition.Value());
+    } else {
+        configuration.ghostClockMs = RecordedClockMs(
+                replayFile, route.validationMode, simulationSession,
+                definition.Value(), requestedConfiguration);
+    }
     const auto recordedCountdownMs = [&] {
         return RecordedCountdownMs(
                 replayFile, route.validationMode, simulationSession,
@@ -1817,7 +1877,9 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     };
     if (options.backend == SimulationBackend::Twin) {
         // The twin's own run cannot tell: it is never exact.
-        configuration.validationPrestartMs = recordedCountdownMs();
+        if (given == nullptr) {
+            configuration.validationPrestartMs = recordedCountdownMs();
+        }
         simulationSession.ConfigureTwinTimeline(
                 options.twin, configuration.validationPrestartMs);
     }
@@ -1832,7 +1894,14 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
     ReplayFileValidationBuild validation = validate();
-    if (validation && options.backend != SimulationBackend::Twin &&
+    const bool validWithoutAssumptions =
+            validation && given == nullptr &&
+            validation.Value().validation.status ==
+                    ReplayValidationStatus::Valid &&
+            configuration.validationPrestartMs == StockCountdownMs &&
+            configuration.ghostClockMs == 0u;
+    if (validation && given == nullptr &&
+        options.backend != SimulationBackend::Twin &&
         LeavesRecordingAtStart(validation.Value().validation)) {
         configuration.validationPrestartMs = recordedCountdownMs();
         if (configuration.validationPrestartMs !=
@@ -1841,27 +1910,18 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             validation = validate();
         }
     }
-    if (validation && CouldBeAnotherDrive(validation.Value().validation,
-                                          definition.Value())) {
-        RecordedDrive drive = FindRecordedDrive(
+    // Without a search the drive repeats all that can be told apart.
+    assumed.drive.repeats = true;
+    if (validation && given == nullptr &&
+        CouldBeAnotherDrive(validation.Value().validation,
+                            definition.Value())) {
+        assumed.drive = FindRecordedDrive(
                 replayFile, route.validationMode, simulationSession,
                 definition.Value(), configuration);
-        const bool repeats = drive.repeats;
-        const bool scriptsStopped = drive.scriptsStopped;
-        SetRecordedDrive(std::move(drive), definition.Value());
-        if (definition.Value().raceClockMs != 0u ||
-            !definition.Value().raceClips.startDelays.empty() ||
-            definition.Value().raceClips.bodyAsOnGround ||
-            !definition.Value().ticksWithoutFrame.empty() ||
-            !definition.Value().ticksWithMoreFrames.empty() ||
-            !definition.Value().raceClips.scriptDraws.empty() ||
-            definition.Value().raceClips.scriptStart != nullptr) {
+        SetRecordedDrive(assumed.drive, definition.Value());
+        if (assumed.HasDrive()) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
-        }
-        if (validation) {
-            validation.Value().repeats = repeats;
-            validation.Value().scriptsStopped = scriptsStopped;
         }
     }
     if (!validation) {
@@ -1879,11 +1939,21 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             error.diagnostic =
                     simulationSession.CudaInitializationDiagnostic();
         }
-        return Result<ReplayFileValidationResult>::Failure(
+        return Result<RaceValidation>::Failure(
                 std::move(error));
     }
-    return Result<ReplayFileValidationResult>::Success(
-            std::move(validation).Value());
+    assumed.countdownMs = configuration.validationPrestartMs;
+    assumed.ghostClockMs = configuration.ghostClockMs;
+    std::optional<ReplayInvalidCause> cause;
+    if (given == nullptr && options.backend != SimulationBackend::Twin &&
+        validation.Value().validation.wrongSimulation) {
+        cause = FindInvalidCause(replayFile, route.validationMode,
+                                 simulationSession, definition.Value(),
+                                 configuration, validation.Value().validation);
+    }
+    return Result<RaceValidation>::Success(RaceValidation{
+            std::move(validation).Value(), std::move(assumed),
+            validWithoutAssumptions, std::move(cause)});
 }
 
 // Whether TMUnlimiter stored something in the map that only the mod builds.
@@ -1991,7 +2061,7 @@ std::vector<EMapWorld> OtherWorlds(const ReplayFile &replay,
 // recorded, or which one, but the recording shows it: it was driven in the
 // world that reproduces more of it, and in the likelier one when both do as
 // well.
-Result<ReplayFileValidationResult> ValidateInRecordedWorld(
+Result<RaceValidation> ValidateInRecordedWorld(
         const ReplayFile &replayFile,
         const ReplayAssetRoute &route,
         const PreparedAssets &prepared,
@@ -2003,7 +2073,7 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
     CGameCtnReplayMapInput map = replayFile.MapInput();
     map.SetWorld(*world);
     MapWorldDifference difference;
-    Result<ReplayFileValidationResult> best = ValidateInWorld(
+    Result<RaceValidation> best = ValidateInWorld(
             replayFile, map, route, prepared, identity, options,
             configuration, &difference);
     if (!best) return best;
@@ -2046,7 +2116,7 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
         map = replayFile.MapInput();
         map.SetWorld(other);
         tmnf::simulation::ResetGameRandomSequence();
-        Result<ReplayFileValidationResult> next = ValidateInWorld(
+        Result<RaceValidation> next = ValidateInWorld(
                 replayFile, map, route, prepared, identity, options,
                 configuration, nullptr);
         if (!next) continue;
@@ -2113,12 +2183,14 @@ struct RecordedMap {
     // was tried for more of the map.
     bool repeats = false;
     std::string triedFile;
+    // The map as the replay has it, if playerFile is set.
+    std::optional<CGameCtnReplayMapInput> stored = std::nullopt;
 };
 
 // Validates in the recorded world, and when that does not repeat the recording
 // also on the map of the player's own file; that one counts when more of the
 // recording is repeated on it. `replay` then has it.
-Result<ReplayFileValidationResult> ValidateOnRecordedMap(
+Result<RaceValidation> ValidateOnRecordedMap(
         const ValidationState &context,
         ReplayFile &replay,
         const ReplayAssetRoute &route,
@@ -2127,7 +2199,7 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
         const ValidationOptions &options,
         const ReplayValidationConfiguration &configuration,
         RecordedMap *recorded) {
-    Result<ReplayFileValidationResult> validation = ValidateInRecordedWorld(
+    Result<RaceValidation> validation = ValidateInRecordedWorld(
             replay, route, prepared, identity, options, configuration,
             &recorded->world);
     // The twin's own run is never exact.
@@ -2148,7 +2220,7 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
     replay.SetMapInput(playerFile->map);
     EMapWorld world = EMapWorld::Game;
     tmnf::simulation::ResetGameRandomSequence();
-    Result<ReplayFileValidationResult> second = ValidateInRecordedWorld(
+    Result<RaceValidation> second = ValidateInRecordedWorld(
             replay, route, prepared, identity, options, configuration, &world);
     const bool better =
             second &&
@@ -2164,7 +2236,160 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
     }
     recorded->world = world;
     recorded->playerFile = std::move(playerFile);
+    recorded->stored = std::move(stored);
     return second;
+}
+
+// The version of the mod that builds a map as `world`, as far as it is known.
+std::string TMUnlimiterVersionOf(const ReplayFile &replay, EMapWorld world) {
+    switch (world) {
+    case EMapWorld::TMUnlimiter13: return "1.3";
+    case EMapWorld::TMUnlimiter1302: return "1.3.0.2";
+    case EMapWorld::TMUnlimiter20: return "2.0";
+    case EMapWorld::TMUnlimiter:
+    case EMapWorld::Game: break;
+    }
+    switch (replay.MapInput().TMUnlimiter().version) {
+    case ETMUnlimiterVersion::V04: return "0.4";
+    case ETMUnlimiterVersion::V06: return "0.6";
+    case ETMUnlimiterVersion::V07: return "0.7";
+    case ETMUnlimiterVersion::V11: return "1.1";
+    case ETMUnlimiterVersion::V12: return "1.2";
+    case ETMUnlimiterVersion::V13: return "1.3";
+    case ETMUnlimiterVersion::V20: return "2.0";
+    case ETMUnlimiterVersion::None: break;
+    }
+    return {};
+}
+
+// What a valid replay needs of the assumptions it was validated with. The game
+// makes none, so there are some only when it finds the replay invalid.
+std::vector<ValidationCaveat> CaveatsOf(
+        const ReplayFile &replay,
+        const ReplayAssetRoute &route,
+        const PreparedAssets &prepared,
+        const ReplayIdentity &identity,
+        const ValidationOptions &options,
+        const ReplayValidationConfiguration &configuration,
+        const RecordedMap &recorded,
+        const RaceValidation &validation) {
+    struct Assumed {
+        EMapWorld world;
+        bool playerFile;
+        RaceAssumptions race;
+    };
+    using Kind = ValidationCaveatKind;
+    Assumed assumed{recorded.world, recorded.playerFile.has_value(),
+                    validation.assumed};
+    // What 2.0 saves is in the map for the mod alone, also when an older version
+    // made it. The game only gets a placeholder of it. A plain map stays one.
+    const TMUnlimiterMapSettings &settings = replay.MapInput().TMUnlimiter();
+    const bool onlyForMod = settings.version == ETMUnlimiterVersion::V20 ||
+                            (settings.savedByVersion20 &&
+                             settings.version != ETMUnlimiterVersion::None);
+    if (!onlyForMod && !assumed.playerFile &&
+        assumed.world == EMapWorld::Game &&
+        validation.validWithoutAssumptions) {
+        return {};
+    }
+
+    const auto has = [onlyForMod](const Assumed &of, Kind kind) {
+        const RecordedDrive &drive = of.race.drive;
+        switch (kind) {
+        case Kind::CountdownLength:
+            return of.race.countdownMs != StockCountdownMs;
+        case Kind::MapWorld: return onlyForMod || of.world != EMapWorld::Game;
+        case Kind::MapFile: return of.playerFile;
+        case Kind::RaceClock: return drive.raceClockMs != 0u;
+        case Kind::RecordingClock: return of.race.ghostClockMs != 0u;
+        case Kind::FrameTimes: return of.race.NeedsFrameTimes();
+        case Kind::RandomNumbers: return !drive.scriptDraws.empty();
+        case Kind::ScriptState: return drive.scriptStart != nullptr;
+        }
+        return false;
+    };
+    const auto drop = [](Assumed &from, Kind kind) {
+        RecordedDrive &drive = from.race.drive;
+        switch (kind) {
+        case Kind::CountdownLength:
+            from.race.countdownMs = StockCountdownMs;
+            break;
+        case Kind::MapWorld: from.world = EMapWorld::Game; break;
+        case Kind::MapFile: from.playerFile = false; break;
+        case Kind::RaceClock: drive.raceClockMs = 0u; break;
+        case Kind::RecordingClock: from.race.ghostClockMs = 0u; break;
+        case Kind::FrameTimes:
+            drive.clipStartDelays.clear();
+            drive.bodyAsOnGround = false;
+            drive.ticksWithoutFrame.clear();
+            drive.ticksWithMoreFrames.clear();
+            break;
+        case Kind::RandomNumbers: drive.scriptDraws.clear(); break;
+        case Kind::ScriptState: drive.scriptStart = nullptr; break;
+        }
+    };
+    ValidationOptions exact = options;
+    if (exact.backend != SimulationBackend::Reference) {
+        exact.backend = SimulationBackend::OptimizedCpu;
+    }
+    const auto accepts = [&](const Assumed &with) {
+        CGameCtnReplayMapInput map =
+                !with.playerFile && recorded.stored.has_value()
+                        ? *recorded.stored
+                        : replay.MapInput();
+        map.SetWorld(with.world);
+        tmnf::simulation::ResetGameRandomSequence();
+        const Result<RaceValidation> run = ValidateInWorld(
+                replay, map, route, prepared, identity, exact, configuration,
+                nullptr, &with.race);
+        return run && run.Value().validation.status ==
+                              ReplayValidationStatus::Valid;
+    };
+    constexpr Kind Kinds[] = {
+            Kind::CountdownLength, Kind::MapWorld,       Kind::MapFile,
+            Kind::RaceClock,       Kind::RecordingClock, Kind::FrameTimes,
+            Kind::RandomNumbers,   Kind::ScriptState};
+    const auto count = [&](const Assumed &of) {
+        return std::count_if(std::begin(Kinds), std::end(Kinds),
+                             [&](Kind kind) { return has(of, kind); });
+    };
+    if (count(assumed) == 0) return {};
+    if (!onlyForMod) {
+        Assumed nothing = assumed;
+        for (const Kind kind : Kinds) drop(nothing, kind);
+        if (accepts(nothing)) return {};
+    }
+    // The last one that is left is needed.
+    for (const Kind kind : Kinds) {
+        if (!has(assumed, kind) || count(assumed) == 1 ||
+            (kind == Kind::MapWorld && onlyForMod)) {
+            continue;
+        }
+        Assumed fewer = assumed;
+        drop(fewer, kind);
+        if (accepts(fewer)) assumed = std::move(fewer);
+    }
+
+    std::vector<ValidationCaveat> caveats;
+    for (const Kind kind : Kinds) {
+        if (!has(assumed, kind)) continue;
+        ValidationCaveat caveat;
+        caveat.kind = kind;
+        if (kind == Kind::CountdownLength) {
+            caveat.recordedMs = assumed.race.countdownMs;
+            caveat.stockMs = StockCountdownMs;
+        } else if (kind == Kind::RaceClock) {
+            const std::uint32_t clockMs = assumed.race.drive.raceClockMs;
+            if (clockMs < LongRunningClockMs / 2u) caveat.recordedMs = clockMs;
+        } else if (kind == Kind::RecordingClock) {
+            caveat.recordedMs = assumed.race.ghostClockMs;
+        } else if (kind == Kind::MapWorld) {
+            caveat.world = ToPublicMapWorld(assumed.world);
+            caveat.version = TMUnlimiterVersionOf(replay, assumed.world);
+        }
+        caveats.push_back(std::move(caveat));
+    }
+    return caveats;
 }
 
 Result<ValidationReport> RunReplayValidation(
@@ -2233,7 +2458,7 @@ Result<ValidationReport> RunReplayValidation(
     const PreparedAssets prepared = preparedResult.Value();
 
     RecordedMap recorded;
-    Result<ReplayFileValidationResult> validation = ValidateOnRecordedMap(
+    Result<RaceValidation> validation = ValidateOnRecordedMap(
             context, replayFile, route, prepared, identity, options,
             configuration, &recorded);
     if (!validation) {
@@ -2245,9 +2470,17 @@ Result<ValidationReport> RunReplayValidation(
     report.mapWorld = ToPublicMapWorld(recorded.world);
     report.usesPlayerMapFile = recorded.playerFile.has_value();
     report.notSimulated = NotSimulated(replayFile, options.backend);
-    if (!validation.Value().repeats) {
+    const RecordedDrive &drive = validation.Value().assumed.drive;
+    if (!drive.repeats) {
         AddWhyNotRepeated(report.notSimulated, replayFile.MapInput().Clips(),
-                          validation.Value().scriptsStopped);
+                          drive.scriptsStopped);
+    }
+    if (report.valid) {
+        report.caveats = CaveatsOf(replayFile, route, prepared, identity,
+                                   options, configuration, recorded,
+                                   validation.Value());
+    } else if (report.wrongSimulation) {
+        report.cause = ToPublicCause(validation.Value().cause);
     }
     report.missingBlocks = prepared.missingBlocks;
     return Result<ValidationReport>::Success(std::move(report));

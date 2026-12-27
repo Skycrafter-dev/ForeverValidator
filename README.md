@@ -131,11 +131,11 @@ Custom cars and custom physics are not supported.
 Replays driven with the mod TMUnlimiter and maps made with it are recognised:
 their blocks are placed as the mod places them, and the clips and triggers that
 change the car run on every backend but Vulkan. Block types made by players are
-read from the `Blocks` folder of the player's TrackMania documents. Scripts,
-moving blocks and random starts are not simulated; the report names what a map
-has of them (`tmunlimiter_not_simulated`) and the blocks that were not found
-(`missing_blocks`). Textures that players drew for them only matter to a viewer:
-the sandbox names those that the folder `Blocks/Textures` does not have.
+read from the `Blocks` folder of the player's TrackMania documents. The report
+names what a map has that is not simulated (`tmunlimiter_not_simulated`) and the
+blocks that were not found (`missing_blocks`). Textures that players drew for
+them only matter to a viewer: the sandbox names those that the folder
+`Blocks/Textures` does not have.
 
 Replays made with scripted inputs (TAS) are detected from their input clock.
 They are still checked against their ghost, but reported as
@@ -163,7 +163,40 @@ forevervalidator --pak-dir "/path/to/Packs" --out-dir results/ replays/
 Exit status: 0 valid, 1 invalid, another nonzero code when the replay can't
 be decoded, the assets can't be loaded or the simulation can't run.
 
-The JSON report has the environment, car, mode, replay provenance, whether
+The verdict in the JSON report (`forevervalidator-result-v2`):
+
+| Field | |
+| --- | --- |
+| `status` | `valid`, `invalid`, or `unavailable` when there is nothing to compare |
+| `caveats` | what a valid replay needs that the game's own validation does not have. Empty: the game accepts the replay as well |
+| `reason` | `null` for a valid replay, else its `kind`: `wrong_simulation`, `race_time_mismatch`, `respawn_count_mismatch`, `stunts_score_mismatch`, `scripted_replay`, `incompatible_replay_version`, ... |
+
+```json
+"status":"valid","caveats":[{"kind":"countdown_length","recorded_ms":2540,"stock_ms":2600},{"kind":"map_world","world":"tmunlimiter","version":"1.3"}],"reason":null
+```
+
+| `kind` of a caveat | The replay repeats with |
+| --- | --- |
+| `countdown_length` | a countdown of `recorded_ms`; the game validates with `stock_ms` |
+| `map_world` | the map as `world` builds and runs it: the mod `tmunlimiter`, with its `version` if that is known |
+| `map_file` | the player's own file of the map, which holds more of it than the replay |
+| `race_clock` | the map open for `recorded_ms` before the race; without `recorded_ms`: for long |
+| `recording_clock` | the clock of the server that recorded it at `recorded_ms` as the race started |
+| `frame_times` | frames drawn at other times than one per tick |
+| `random_numbers` | the random numbers that the map's scripts drew |
+| `script_state` | what an earlier try left to the map's scripts |
+
+Each kind comes at most once, and only when the replay is not valid without it.
+
+Instead of `wrong_simulation` the reason says more when the file itself shows
+more: `state_reloaded` (`at_ms`: the recorded car jumps, without a respawn,
+back to a state it had before, because another program loaded a saved one),
+`position_written` (`at_ms`: it jumps, without a respawn, to another place,
+which the game itself does not do) or `other_game_version` (`version`: recorded
+with a version from before the game's release. That is the likely cause, not a
+shown one: those versions are not available to repeat the race with).
+
+The report also has the environment, car, mode, replay provenance, whether
 inputs match the ghost, expected and simulated results, trajectory counts,
 maximum deviation and the first divergence. For scripted replays, the CLI also
 prints the classification to stderr.

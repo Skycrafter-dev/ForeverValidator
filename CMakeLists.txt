@@ -653,6 +653,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_executable(forevervalidator-recorded-replay-tests
         tests/recorded_replay_tests.cpp)
     target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE
+        forevervalidator_json
         forevervalidator_native
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
@@ -671,7 +672,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                  optimized-cpu-1 optimized-cpu-2 optimized-cpu-3
                  optimized-cpu-4 optimized-cpu-5 optimized-cpu-6
                  sandbox-1 sandbox-2 sandbox-3
-                 sandbox-4 sandbox-5 sandbox-6 maps
+                 sandbox-4 sandbox-5 sandbox-6 maps invalid
                  ${recorded_gpu_parts})
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests
