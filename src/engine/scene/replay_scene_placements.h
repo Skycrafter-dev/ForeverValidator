@@ -194,6 +194,7 @@ public:
     std::vector<GmIso4> StartLineSpawns() const;
 
 private:
+    std::vector<GmIso4> SurvivingStartLineSpawns() const;
     void AppendLogicalStart(const CGameCtnBlock &block);
     void AppendBlock(const CGameCtnBlock &block,
                      ReplaySceneInstallationOrdinal ordinal);
