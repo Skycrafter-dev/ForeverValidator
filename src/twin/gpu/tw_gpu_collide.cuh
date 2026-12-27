@@ -550,7 +550,8 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
         const I3 ell = ShapePose(car, carIso, absorb, k);
         const float radA[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]};
         const V3 irad{car.irad[k][0], car.irad[k][1], car.irad[k][2]};
-        const float rm = fmaxf(radA[0], fmaxf(radA[1], radA[2])) * 1.0001f;   // EdgeOut's bound and margin base for this shape
+        float rm = fmaxf(radA[0], fmaxf(radA[1], radA[2])) * 1.0001f;   // EdgeOut's bound and margin base for this shape
+        if constexpr (kSpheres) rm *= fmaxf(1.0f, car.sphere[k]);   // CarShapes::Touch: a corner it takes is that far away
         const float mb = 0.01f + 1e-5f * ((fabsf(ell.t.x) + fabsf(ell.t.y)) + fabsf(ell.t.z));
         const V3 cs{ell.t.x * 0x1p-15f, ell.t.y * 0x1p-15f, ell.t.z * 0x1p-15f};   // EdgeOut's centre, 2^-15 c (exact)
         const int n0 = n;

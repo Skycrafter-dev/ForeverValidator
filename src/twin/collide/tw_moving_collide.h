@@ -75,9 +75,9 @@ TW_HD inline Touch TouchOf(const Frame &f, float sphere, const Corners &corners)
     const float *v = corners.v;
     V3 vu[3];
     for (int c = 0; c < 3; ++c) vu[c] = L::TPoint(f.toUnit, V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]});
-    // the unit sphere is beyond one side of the triangle's box
-    constexpr float kReach = 1.001f;
-    const auto beyond = [](float a, float b, float c) { return (a > kReach && b > kReach && c > kReach) || (a < -kReach && b < -kReach && c < -kReach); };
+    // the unit sphere is beyond one side of the triangle's box (CarShapes::Touch)
+    const float reach = 1.001f * N::Max(1.0f, sphere);
+    const auto beyond = [reach](float a, float b, float c) { return (a > reach && b > reach && c > reach) || (a < -reach && b < -reach && c < -reach); };
     if (beyond(vu[0].x, vu[1].x, vu[2].x) || beyond(vu[0].y, vu[1].y, vu[2].y) || beyond(vu[0].z, vu[1].z, vu[2].z)) return t;
     const N::SphereTriangle<float> round = N::SphereTriangleOf<float>(f.toUnit, sphere, V3{corners.n[0], corners.n[1], corners.n[2]});
     N::UnitContact<float, bool, true>(vu, kDirEpsSq, kCollisionDistance, &t.face, &t.feature, &t.P, &t.N, &t.Sep, &t.K, &round);

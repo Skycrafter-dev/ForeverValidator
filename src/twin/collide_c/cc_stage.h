@@ -183,7 +183,7 @@ private:
     void OslabCount(std::uint32_t mask, step::CollisionCache *const *caches) const;
     void OslabTime(Memo *const *memos, std::uint32_t ready) const;
     struct LaneConst {   // the shapes' constants, lane k = shape k
-        alignas(32) float lr[9][8], lt[3][8], rad[3][8], r2[3][8], rmax[8], rmin[8], ratio[8];
+        alignas(32) float lr[9][8], lt[3][8], rad[3][8], touch[8], r2[3][8], rmax[8], rmin[8], ratio[8];
         std::int32_t wheel[8];
     };
     LaneConst lc_{};

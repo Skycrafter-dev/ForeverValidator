@@ -89,7 +89,7 @@ struct CarShapesG {
     float lr[8][9];     // shape -> car rotation (columns), wheel shapes: the rest surface pose
     float lt[8][3];
     float rad[8][3];
-    float r2[8][3];     // rad^2 (the box's Q_aa weights)
+    float r2[8][3];     // (rad x CarShapes::Touch)^2 (the box's Q_aa weights)
     float irad[8][3];   // 1 / rad
     float hc[8][3];     // 2.002 x the ellipsoid's half extents along the car's axes, sqrt(sum_i rad_i^2 lr_{i,a}^2), rounded up:
                         // phase 2's front test (BoxPlaneMask)

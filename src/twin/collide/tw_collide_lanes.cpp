@@ -58,7 +58,7 @@ bool ExactCollisionLanes::Init(const world::WorldPackView &view, const ExactColl
     const CarShapes &car = single.Car();
     for (int k = 0; k < 8; ++k) {
         std::memcpy(scRadii_[k], car.shape[k].radii, sizeof scRadii_[k]);
-        sc_[k] = cq::MakeShapeConst(car.shape[k].radii);
+        sc_[k] = FilterConst(car.shape[k].radii, car.Touch(k));
     }
     for (PoolMemo &p : pool_) p.have = false;
     for (PoolMemo &p : own_) p.have = false;
@@ -212,7 +212,7 @@ void ExactCollisionLanes::DetectShapesLanes(int L, const ShapePose *const *shape
             const float *r = shapes[l][k].radii;
             if (!(r[0] == scRadii_[k][0] && r[1] == scRadii_[k][1] && r[2] == scRadii_[k][2])) {
                 for (int a = 0; a < 3; ++a) scRadii_[k][a] = r[a];
-                sc_[k] = cq::MakeShapeConst(r);
+                sc_[k] = FilterConst(r, shapes[l][k].touch);
             }
         }
         ShapeBox(shapes[l][0], &boxes[l][0]);

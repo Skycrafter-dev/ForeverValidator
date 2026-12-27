@@ -28,9 +28,10 @@ public:
         clips_ = &clips;
         for (std::uint32_t setup = 0; setup < (clips.shapes != nullptr ? clips.carCount : 1u); ++setup) {
             const CarShapes &car = clips.shapes != nullptr ? clips.shapes[setup] : world.Car();
-            for (const CarShape &shape : car.shape) {
+            for (int k = 0; k < 8; ++k) {
+                const CarShape &shape = car.shape[k];
                 const Iso &pose = shape.wheel >= 0 ? car.wheelRest[shape.wheel] : shape.bodyPose;
-                reach_ = std::max(reach_, Length(pose.t) + std::max({shape.radii[0], shape.radii[1], shape.radii[2]}));
+                reach_ = std::max(reach_, Length(pose.t) + std::max({shape.radii[0], shape.radii[1], shape.radii[2]}) * car.Touch(k));
             }
         }
         reach_ = (reach_ + 0.01f) * 1.01f;
