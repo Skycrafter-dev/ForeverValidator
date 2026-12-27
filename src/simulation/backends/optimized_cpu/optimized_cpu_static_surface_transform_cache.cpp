@@ -401,12 +401,15 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         const GmVec3 &packetMinimum, const GmVec3 &packetMaximum) const {
     // Room for the passes to come: a little on every side, and more where the
     // car goes, as fast as since the last pass.
-    constexpr float Margin = 0.5f;
-    constexpr float Passes = 20.0f;
-    constexpr float LongestWay = 12.0f;
+    constexpr float Margin = 0.35f;
+    constexpr float Passes = 45.0f;
+    constexpr float LongestWay = 24.0f;
+    constexpr float LongestStep = 1.0f;
     const auto way = [&](float corner, float lastCorner) {
-        const float value = (corner - lastCorner) * Passes;
-        return std::fabs(value) <= LongestWay ? value : 0.0f;
+        const float step = corner - lastCorner;
+        return std::fabs(step) <= LongestStep
+                ? std::clamp(step * Passes, -LongestWay, LongestWay)
+                : 0.0f;
     };
     const GmVec3 ahead = {way(packetMinimum.x, lastPacketCorner_.x),
                           way(packetMinimum.y, lastPacketCorner_.y),

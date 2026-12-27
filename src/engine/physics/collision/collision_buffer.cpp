@@ -49,26 +49,6 @@ void CHmsCollisionBuffer::AddPhysicalCollision(
     collisions.push_back(collision);
 }
 
-u32 CHmsCollisionBuffer::PhysicalCollisionCount() const {
-    return static_cast<u32>(collisions.size());
-}
-
-SHmsPhysicalCollision *CHmsCollisionBuffer::PhysicalCollisionAtOrNull(
-        u32 index) {
-    if (index >= collisions.size()) {
-        return nullptr;
-    }
-    return &collisions[index];
-}
-
-const SHmsPhysicalCollision *CHmsCollisionBuffer::PhysicalCollisionAtOrNull(
-        u32 index) const {
-    if (index >= collisions.size()) {
-        return nullptr;
-    }
-    return &collisions[index];
-}
-
 CHmsCollisionBuffer::CHmsCollisionBuffer(void) {
     collisions.reserve(0x32u);
 }
@@ -80,39 +60,42 @@ SHmsSphereBufferContact::SHmsSphereBufferContact(void) = default;
 void SHmsSphereBufferContact::MergeAndAddToCollisions(
         CHmsCollisionBuffer &target) {
     CHmsCollisionBuffer &source = *this;
-    u32 sourceCount = source.PhysicalCollisionCount();
-    u32 firstTargetCollision = target.PhysicalCollisionCount();
+    const u32 sourceCount = source.PhysicalCollisionCount();
+    const u32 firstTargetCollision = target.PhysicalCollisionCount();
 
+    u32 primaryCount = 0u;
     for (u32 sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++) {
-        SHmsPhysicalCollision *collision =
-                source.PhysicalCollisionAtOrNull(sourceIndex);
-        if (collision != nullptr && collision->sphereMergePrimary != 0) {
-            target.AddPhysicalCollision(*collision);
+        const SHmsPhysicalCollision &collision =
+                *source.PhysicalCollisionAtOrNull(sourceIndex);
+        if (collision.sphereMergePrimary) {
+            target.AddPhysicalCollision(collision);
+            primaryCount++;
         }
     }
 
-    u32 targetCountAfterFlagged = target.PhysicalCollisionCount();
-    for (u32 sourceIndex = 0; sourceIndex < sourceCount; sourceIndex++) {
-        SHmsPhysicalCollision *collision =
-                source.PhysicalCollisionAtOrNull(sourceIndex);
-        if (collision == nullptr || collision->sphereMergePrimary != 0) {
+    for (u32 sourceIndex = 0;
+         sourceIndex < sourceCount && primaryCount != sourceCount;
+         sourceIndex++) {
+        const SHmsPhysicalCollision &collision =
+                *source.PhysicalCollisionAtOrNull(sourceIndex);
+        if (collision.sphereMergePrimary) {
             continue;
         }
 
-        u32 targetIndex = firstTargetCollision;
-        for (; targetIndex < targetCountAfterFlagged; targetIndex++) {
-            SHmsPhysicalCollision *targetCollision =
-                    target.PhysicalCollisionAtOrNull(targetIndex);
-            if (targetCollision == nullptr ||
-                collision->extraNegated.IsNearlyEqual(targetCollision->extraNegated) ||
+        u32 primaryIndex = 0u;
+        for (; primaryIndex < primaryCount; primaryIndex++) {
+            const SHmsPhysicalCollision &primary =
+                    *target.PhysicalCollisionAtOrNull(
+                            firstTargetCollision + primaryIndex);
+            if (collision.extraNegated.IsNearlyEqual(primary.extraNegated) ||
                 PhysicsTolerance::SphereContactNormalAlignment <
-                    collision->impulseNormal.Dot(targetCollision->impulseNormal)) {
+                    collision.impulseNormal.Dot(primary.impulseNormal)) {
                 break;
             }
         }
 
-        if (targetIndex == targetCountAfterFlagged) {
-            target.AddPhysicalCollision(*collision);
+        if (primaryIndex == primaryCount) {
+            target.AddPhysicalCollision(collision);
         }
     }
 
