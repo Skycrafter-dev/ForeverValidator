@@ -91,6 +91,8 @@ public:
     // The shape of the contact that a script handles, as text.
     std::uint32_t ContactTreeLetter(bool car, std::uint32_t index) const;
     bool RespawnByScript(ReplayVehicleBody &body);
+    void GiveUp() { race_.GiveUp(); }
+    bool HasGivenUp() const { return race_.Progress().raceGivenUp; }
     const GmIso4 &SpawnLocation(bool respawn) const;
     void SetSpawnLocation(bool respawn, const GmIso4 &location);
     // Where scripts put the start in an earlier try, which holds for this one.

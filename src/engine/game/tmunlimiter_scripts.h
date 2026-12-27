@@ -100,7 +100,7 @@ struct TMUnlimiterMapScripts {
         using forevervalidator::scripts::HostFunction;
         if (!HasProgram()) return false;
         for (const HostFunction function :
-             {HostFunction::PlayerGiveUp, HostFunction::PickerCustomGetCamVal,
+             {HostFunction::PickerCustomGetCamVal,
               HostFunction::PickerCustomSetCamVal,
               HostFunction::RaceGetPlayerCameraPicker,
               HostFunction::RaceGetCustomCameraPicker}) {

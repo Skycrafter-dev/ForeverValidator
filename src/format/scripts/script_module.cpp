@@ -30,8 +30,9 @@ constexpr std::array<Operands, 256> InstructionOperands = OperandTable();
 class Reader {
 public:
     Reader(const std::uint8_t *data, std::size_t size, std::size_t offset,
-           ScriptModule &module)
-        : data_(data), size_(size), offset_(offset), module_(module) {}
+           bool wideFlags, ScriptModule &module)
+        : data_(data), size_(size), offset_(offset), wideFlags_(wideFlags),
+          module_(module) {}
 
     bool Module() {
         debug_ = Number() == 0u;
@@ -518,16 +519,20 @@ private:
         return instruction;
     }
 
-    std::uint64_t Flags() {
-        const std::uint64_t high = Raw32();
-        return (high << 32u) | Raw32();
+    // What kind of type it is, which one of the flags has to say.
+    std::uint64_t Flags(std::uint64_t kind) {
+        std::uint64_t flags = Raw32();
+        if (wideFlags_) flags = (flags << 32u) | Raw32();
+        if ((flags & kind) == 0u) Fail();
+        return flags;
     }
 
     // What a declaration of any kind begins with.
     void Declaration(std::string &name, std::string &nameSpace,
-                     std::uint64_t &flags, std::uint32_t &size) {
+                     std::uint64_t kind, std::uint64_t &flags,
+                     std::uint32_t &size) {
         name = Text();
-        flags = Flags();
+        flags = Flags(kind);
         size = Bounded(MaximumEntries);
         nameSpace = Text();
         constexpr std::uint64_t shared = 1u << 22u;
@@ -536,9 +541,10 @@ private:
 
     void Enumeration() {
         ScriptModule::Enumeration type;
+        constexpr std::uint64_t enumeration = 1u << 26u;
         std::uint64_t flags = 0u;
         std::uint32_t size = 0u;
-        Declaration(type.name, type.nameSpace, flags, size);
+        Declaration(type.name, type.nameSpace, enumeration, flags, size);
         for (std::uint32_t left = Count(); left != 0u && good_; --left) {
             Text();
             Raw32();
@@ -548,17 +554,17 @@ private:
 
     void Alias() {
         ScriptModule::Alias type;
+        constexpr std::uint64_t alias = 1u << 28u;
         std::uint64_t flags = 0u;
         std::uint32_t size = 0u;
-        Declaration(type.name, type.nameSpace, flags, size);
+        Declaration(type.name, type.nameSpace, alias, flags, size);
         type.token = static_cast<Token>(Bounded(0xffu));
         module_.aliases.push_back(std::move(type));
     }
 
     void ClassName(ScriptClass &type) {
-        Declaration(type.name, type.nameSpace, type.flags, type.size);
         constexpr std::uint64_t object = 1u << 21u;
-        if ((type.flags & object) == 0u) Fail();
+        Declaration(type.name, type.nameSpace, object, type.flags, type.size);
     }
 
     void ClassFunctions(std::size_t index) {
@@ -602,6 +608,7 @@ private:
     const std::uint8_t *data_;
     std::size_t size_;
     std::size_t offset_;
+    bool wideFlags_;
     ScriptModule &module_;
     bool good_ = true;
     bool debug_ = false;
@@ -614,12 +621,18 @@ private:
 bool ReadScriptModule(const std::uint8_t *data, std::size_t size,
                       std::size_t *offset, ScriptModule *out) {
     if (*offset > size) return false;
-    ScriptModule module;
-    Reader reader(data, size, *offset, module);
-    if (!reader.Module()) return false;
-    *offset = reader.Offset();
-    *out = std::move(module);
-    return true;
+    // The first maps of version 2.0 come from an older AngelScript, which
+    // stored the flags of a type in 32 bits.
+    for (const bool wideFlags : {true, false}) {
+        ScriptModule module;
+        Reader reader(data, size, *offset, wideFlags, module);
+        if (reader.Module()) {
+            *offset = reader.Offset();
+            *out = std::move(module);
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace forevervalidator::scripts

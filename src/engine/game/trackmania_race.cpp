@@ -160,6 +160,12 @@ void CTrackManiaRace::OnCheckpoint(CTrackManiaPlayer *checkpointPlayer,
     TellWaypoint(RaceWaypoint::Checkpoint, checkpointBlock);
 }
 
+void CTrackManiaRace::GiveUp() {
+    if (!progress_.raceCompleted) {
+        progress_.raceGivenUp = true;
+    }
+}
+
 void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
                                    CGameCtnBlock *finishBlock) {
     (void)finishPlayer;
@@ -168,7 +174,7 @@ void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
     progress_.lastBlockRole = blockInfo != nullptr
             ? static_cast<u32>(blockInfo->RaceRole())
             : 0u;
-    if (progress_.raceCompleted ||
+    if (IsOver() ||
         progress_.currentLapCheckpointCount <
                 progress_.requiredCheckpointCount) {
         return;
@@ -219,7 +225,7 @@ int CTrackManiaRace::InternalOnCheckpoint(
     (void)score;
     (void)triggerMobil;
     (void)playSound;
-    if (playerInfo == nullptr ||
+    if (progress_.raceGivenUp || playerInfo == nullptr ||
         checkpointIndex >= checkpointSlotsPassed_.size() ||
         checkpointSlot >= checkpointSlotsPassed_.size()) {
         return 0;
