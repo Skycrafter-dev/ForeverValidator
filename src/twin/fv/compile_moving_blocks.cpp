@@ -67,7 +67,8 @@ bool CompileMovingBlocks(const CudaHostScene &scene, const CudaHostStaticConfigu
     // FV's order: its groups, in each its bodies that are not static in the order they were installed
     std::vector<std::uint32_t> order;
     for (std::uint32_t i = 0; i < scene.surfaceMotions.size(); ++i)
-        if (scene.surfaceMotions[i].mover != CudaSceneSurfaceMotion::Still) order.push_back(i);
+        if (scene.surfaceMotions[i].mover != CudaSceneSurfaceMotion::Still && scene.surfaces[i].allowsStaticCollisionRecordAppend)
+            order.push_back(i);   // (the car never meets the others)
     const auto actorOf = [&](std::uint32_t surface) { return scene.surfaces[surface].actorIndex; };
     const auto groupOf = [&](std::uint32_t surface) {
         return static_cast<std::uint32_t>(scene.actors[actorOf(surface)].itemProperties.collisionGroup);

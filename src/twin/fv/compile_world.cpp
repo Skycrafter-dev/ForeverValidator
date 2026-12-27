@@ -285,7 +285,7 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
         const std::uint32_t group = static_cast<std::uint32_t>(actor.itemProperties.collisionGroup);
         const bool targetGroup = group == 1u || group == 3u || group == 4u;
         if (actor.itemProperties.collisionStatic && s.allowsStaticCollisionRecordAppend && targetGroup) return 1;
-        if (!actor.itemProperties.collisionStatic && targetGroup) return 2;
+        if (!actor.itemProperties.collisionStatic && s.allowsStaticCollisionRecordAppend && targetGroup) return 2;
         return 0;
     };
     for (const CudaSceneSurface &s : scene.surfaces)
