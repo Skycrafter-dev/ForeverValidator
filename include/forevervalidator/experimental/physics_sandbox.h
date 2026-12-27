@@ -90,7 +90,8 @@ enum class PhysicsSandboxInputAction : std::uint8_t {
     RaceRunning,
     FinishLine,
     Respawn,
-    // Only for the scripts of a TMUnlimiter map.
+    // Only for the scripts of a TMUnlimiter map: a replay of any other map has
+    // these keys as Unmapped.
     Horn,
     TMUnlimiterKey1,
     TMUnlimiterKey2,

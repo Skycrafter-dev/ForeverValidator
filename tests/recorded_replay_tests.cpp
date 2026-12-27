@@ -276,6 +276,16 @@ bool SandboxFollows(const std::string &packs,
                 replay.playerMapFile) {
         return Fail(replay, "the player's map file it was completed from");
     }
+    // A key that only the scripts of a map read is an unknown one elsewhere.
+    const auto inputs = sandbox.ReadInputs();
+    if (!inputs) return Fail(replay, inputs.Error().diagnostic);
+    const bool hasScripts = (recorded.MapInput().TMUnlimiter().contents &
+                             TMUnlimiterScripts) != 0u;
+    for (const PhysicsSandboxInputEvent &event : inputs.Value()) {
+        if (event.action >= PhysicsSandboxInputAction::Horn && !hasScripts) {
+            return Fail(replay, "a key for scripts on a map without them");
+        }
+    }
     // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
             {trajectory.SampleCount(), 100u,

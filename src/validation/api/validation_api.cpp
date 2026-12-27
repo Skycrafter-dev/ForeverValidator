@@ -2232,6 +2232,13 @@ PhysicsSandboxError SandboxError(
     return error;
 }
 
+// Keys that do nothing but on a map whose scripts read them.
+bool IsScriptKey(ReplayInputActionKind action) {
+    return action == ReplayInputActionKind::Horn ||
+           action == ReplayInputActionKind::TMUnlimiterKey1 ||
+           action == ReplayInputActionKind::TMUnlimiterKey2;
+}
+
 PhysicsSandboxInputAction ToSandboxAction(ReplayInputActionKind action) {
     switch (action) {
     case ReplayInputActionKind::Accelerate:
@@ -4352,6 +4359,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             SetRecordedDrive(std::move(drive), definition.Value());
         }
 
+        const bool hasScripts = (replay.MapInput().TMUnlimiter().contents &
+                                 TMUnlimiterScripts) != 0u;
         std::vector<PhysicsSandboxInputEvent> inputs;
         if (impl_->options.timelineMode ==
             PhysicsSandboxTimelineMode::Canonical) {
@@ -4376,10 +4385,14 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                                     PhysicsSandboxErrorCode::ReplayLoadingFailed,
                                     "sandbox replay input time is out of range"));
                 }
-                inputs.push_back({
-                        static_cast<std::int32_t>(relative),
-                        ToSandboxAction(event.action),
-                        ToSandboxValue(event.value)});
+                const std::int32_t timeMs = static_cast<std::int32_t>(relative);
+                if (IsScriptKey(event.action) && !hasScripts) {
+                    inputs.push_back({timeMs, PhysicsSandboxInputAction::Unmapped,
+                                      {}});
+                    continue;
+                }
+                inputs.push_back({timeMs, ToSandboxAction(event.action),
+                                  ToSandboxValue(event.value)});
             }
         }
 
