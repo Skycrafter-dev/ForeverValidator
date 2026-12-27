@@ -38,6 +38,12 @@
 #include "tw_state.h"
 #include "vec3.h"
 
+// The response's device form (RespondDev), on NVIDIA and AMD.
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define TW_RESP_DEVICE 1
+#else
+#define TW_RESP_DEVICE 0
+#endif
 #if defined(__SSE4_1__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include <smmintrin.h>
 #define TW_RESP_HAVE_X 1
@@ -1091,7 +1097,7 @@ TW_INLINE void RespondOrderedX(const CarForceConsts &k, TwinState &s, const M3 &
 
 #endif  // TW_RESP_HAVE_X
 
-#if defined(__CUDA_ARCH__)
+#if TW_RESP_DEVICE
 // ---------------------------------------------------------------------------
 // The device form (RespondDev): RespSortOrder and RespondOrdered with the same
 // operations in the same order (the same bits), their memory accesses grouped.
@@ -1444,7 +1450,11 @@ TW_INLINE void RespondOrderedDev(const CarForceConsts &k, TwinState &s, const M3
     V3 delta = V3{0.0f, 0.0f, 0.0f};
     const float l2 = S.z * S.z + (S.y * S.y + S.x * S.x);
     if (kSkin2 < l2) {
+#if defined(__CUDA_ARCH__)
         const float inv = tw::math::dev::RsqrtAll(l2);   // 1 / sqrt(l2), the same two roundings (tw_lanes.h)
+#else
+        const float inv = 1.0f / tw::math::sqrt(l2);
+#endif
         delta = S - (S * inv) * kSkin;
         s.pos[0] = s.pos[0] + delta.x;
         s.pos[1] = delta.y + s.pos[1];
@@ -1483,7 +1493,7 @@ TW_INLINE void RespondDev(const CarForceConsts &k, TwinState &s, const M3 &R, co
     }
     RespondOrderedDev(k, s, R, Rw, c, order, ord, packed, n, tick, out);
 }
-#endif  // __CUDA_ARCH__
+#endif  // TW_RESP_DEVICE
 
 // S3 response + S4 position correction for one substep. R: post-integration
 // rotation (= R(s.quat)); Rw: substep-start rotation.
@@ -1499,7 +1509,7 @@ TW_INLINE void RespondR(const CarForceConsts &k, TwinState &s, const M3 &R, cons
     // and reports the overflow; FV's CPU path has no cap, observed max 59).
     const bool overflow = n > kRespMaxContacts;
     if (overflow) n = kRespMaxContacts;
-#if defined(__CUDA_ARCH__)
+#if TW_RESP_DEVICE
     RespondDev(k, s, R, Rw, c, n, tick, out);   // the device form: the same bits, its loads grouped
 #else
     std::uint8_t order[kRespMaxContacts];
