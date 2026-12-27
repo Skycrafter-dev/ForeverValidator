@@ -377,6 +377,35 @@ bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
     return fail("not at the car as the race ends");
 }
 
+// A server's replay of a player on it: its samples have times of their own, on
+// a clock that started before the race. It repeats bit for bit for 224 s, until
+// a wheel meets grass where the map has fabric (the player's game had another
+// material there; the game itself rejects the replay too).
+bool FollowsServerReplay(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a server's replay: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    if (bytes.empty()) return fail("file missing");
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    auto context = CreateValidationContext(std::move(source).Value());
+    if (!context) return fail(context.Error().diagnostic);
+    ValidationOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    ReplayIdentity identity;
+    identity.name = "server replay";
+    const auto report = ValidateReplay(
+            context.Value(), {bytes.data(), bytes.size()}, identity, options);
+    if (!report) return fail(report.Error().diagnostic);
+    const auto &leaves = report.Value().firstExactDeviation;
+    if (report.Value().valid || !leaves) return fail("repeats to the end");
+    return leaves->ghostTimeMs == 224020 ||
+           fail("leaves the recording at " +
+                std::to_string(leaves->ghostTimeMs) + " ms");
+}
+
 struct MapAlone {
     const char *file;
     MapWorld world;
@@ -456,6 +485,10 @@ int main(int argc, char **argv) {
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-moving-finish"
                                         ".Replay.Gbx") &&
+                 passed;
+        passed = FollowsServerReplay(
+                         packs, std::string(argv[1]) +
+                                        "/server-sample-times.Replay.Gbx") &&
                  passed;
     }
     std::size_t next = 0u;

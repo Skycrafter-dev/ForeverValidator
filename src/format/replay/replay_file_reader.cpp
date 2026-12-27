@@ -2280,6 +2280,8 @@ struct GhostStateFormat {
     Nat32 encodedStateBytes = 0u;
     Nat32 sampleCount = 0u;
     Nat32 encodedSampleBytes = 0u;
+    // Where the samples' times start in a state without a fixed step.
+    std::size_t timesOffset = 0u;
 };
 
 bool ParseGhostStateFormat(Bytes archive, GhostStateFormat *out) {
@@ -2307,7 +2309,9 @@ bool ParseGhostStateFormat(Bytes archive, GhostStateFormat *out) {
     const std::size_t tailOffset =
             GhostStateDataOffset + out->encodedStateBytes;
     Nat32 firstStateOffset = 0u;
-    if (archive.size - tailOffset != 12u ||
+    // A server's replay of the players on it has a time for each sample.
+    const bool timed = out->fixedTimeStep == 0u;
+    if (archive.size - tailOffset < 12u ||
         !archive.ReadU32(tailOffset, &out->sampleCount) ||
         !archive.ReadU32(tailOffset + 4u, &firstStateOffset) ||
         !archive.ReadU32(tailOffset + 8u, &out->encodedSampleBytes) ||
@@ -2317,7 +2321,13 @@ bool ParseGhostStateFormat(Bytes archive, GhostStateFormat *out) {
         out->encodedStateBytes % out->encodedSampleBytes != 0u) {
         return false;
     }
-    return true;
+    const std::size_t rest = archive.size - tailOffset - 12u;
+    if (!timed) return rest == 0u;
+    Nat32 timeCount = 0u;
+    out->timesOffset = tailOffset + 16u;
+    return archive.ReadU32(tailOffset + 12u, &timeCount) &&
+           timeCount == out->sampleCount &&
+           rest == (static_cast<std::size_t>(timeCount) + 1u) * 4u;
 }
 
 bool IsCanonicalInputOnlyGhostState(const GhostStateFormat &format) {
@@ -2379,16 +2389,19 @@ ReplayFileReadError DecodeGhostTrajectory(
         return ReplayFileReadError::Success;
     }
     if (format.mobileClassId != TMNF_CLASS_CSceneVehicleCar ||
-        format.fixedTimeStep != GhostFixedTimeStep ||
+        format.fixedTimeStep > GhostFixedTimeStep ||
         format.encodingMode != GhostEncodingMode ||
         format.stateVersion != GhostStateVersion ||
         format.encodedSampleBytes != GhostEncodedSampleBytes) {
         return ReplayFileReadError::InvalidGhostState;
     }
 
+    const bool timed = format.fixedTimeStep == 0u;
     std::vector<GmVec3> positions;
+    std::vector<uint32_t> timesMs;
     try {
         positions.reserve(format.sampleCount);
+        if (timed) timesMs.resize(format.sampleCount);
         for (Nat32 sampleIndex = 0u;
              sampleIndex < format.sampleCount;
              ++sampleIndex) {
@@ -2400,16 +2413,22 @@ ReplayFileReadError DecodeGhostTrajectory(
                     TmnfArchiveBinary32::ReadLittleEndian(sample),
                     TmnfArchiveBinary32::ReadLittleEndian(sample + 4u),
                     TmnfArchiveBinary32::ReadLittleEndian(sample + 8u)});
+            if (timed && !archive.ReadU32(format.timesOffset + sampleIndex * 4u,
+                                          &timesMs[sampleIndex])) {
+                return ReplayFileReadError::InvalidGhostState;
+            }
         }
     } catch (const std::bad_alloc &) {
         return ReplayFileReadError::GhostTrajectoryAllocationFailed;
     }
 
     const ReplayGhostTrajectoryCreateResult createResult =
-            ReplayGhostTrajectory::CreateFixedStep(
-                    format.fixedStepMs,
-                    std::move(positions),
-                    outTrajectory);
+            timed ? ReplayGhostTrajectory::CreateTimed(
+                            std::move(timesMs), std::move(positions),
+                            outTrajectory)
+                  : ReplayGhostTrajectory::CreateFixedStep(
+                            format.fixedStepMs, std::move(positions),
+                            outTrajectory);
     switch (createResult) {
     case ReplayGhostTrajectoryCreateResult::Success:
         *outMetadata = {
@@ -2422,6 +2441,7 @@ ReplayFileReadError DecodeGhostTrajectory(
     case ReplayGhostTrajectoryCreateResult::InvalidFixedStep:
     case ReplayGhostTrajectoryCreateResult::TimestampOutOfRange:
         return ReplayFileReadError::GhostStateDecompressionFailed;
+    case ReplayGhostTrajectoryCreateResult::InvalidTimes:
     case ReplayGhostTrajectoryCreateResult::NonFinitePosition:
         return ReplayFileReadError::InvalidGhostState;
     case ReplayGhostTrajectoryCreateResult::MissingOutput:

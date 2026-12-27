@@ -1702,10 +1702,13 @@ Result<ReplayFileValidationResult> ValidateInWorld(
 
     simulationSession.ActivateStaticScene();
     ReplayValidationConfiguration configuration = requestedConfiguration;
+    configuration.ghostClockMs = RecordedClockMs(
+            replayFile, route.validationMode, simulationSession,
+            definition.Value(), requestedConfiguration);
     const auto recordedCountdownMs = [&] {
         return RecordedCountdownMs(
                 replayFile, route.validationMode, simulationSession,
-                definition.Value(), requestedConfiguration);
+                definition.Value(), configuration);
     };
     if (options.backend == SimulationBackend::Twin) {
         // The twin's own run cannot tell: it is never exact.
@@ -4158,22 +4161,24 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         session->SetRecordContactChecks(impl_->options.recordContactChecks);
         std::uint32_t prestartDurationMs = impl_->requestedPrestartDurationMs;
         if (!standaloneChallenge) {
+            ReplayValidationConfiguration start{
+                    std::numeric_limits<std::uint32_t>::max(),
+                    impl_->options.tickDurationMs, prestartDurationMs, {},
+                    SandboxInputTimeBaseMs};
+            start.ghostClockMs = RecordedClockMs(
+                    replay, route.validationMode, *session,
+                    definition.Value(), start);
             prestartDurationMs = RecordedCountdownMs(
                     replay, route.validationMode, *session,
-                    definition.Value(),
-                    {std::numeric_limits<std::uint32_t>::max(),
-                     impl_->options.tickDurationMs, prestartDurationMs, {},
-                     SandboxInputTimeBaseMs});
+                    definition.Value(), start);
+            start.validationPrestartMs = prestartDurationMs;
             // An ordinary recording shows by its own drive that the map is
             // right; only one that does not needs the search for another.
             const bool checksMap = recordingDecidesMap && !asksForMap &&
                                    !known.has_value();
             RecordedDrive drive = FindRecordedDrive(
                     replay, route.validationMode, *session, definition.Value(),
-                    {std::numeric_limits<std::uint32_t>::max(),
-                     impl_->options.tickDurationMs, prestartDurationMs, {},
-                     SandboxInputTimeBaseMs},
-                    checksMap);
+                    start, checksMap);
             if (checksMap && drive.repeats) {
                 KnownMaps().Add(replayFingerprint,
                                 {mapInput.World(), std::nullopt});

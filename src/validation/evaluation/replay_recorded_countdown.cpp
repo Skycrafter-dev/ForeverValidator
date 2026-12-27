@@ -13,6 +13,8 @@
 #include "simulation/runtime/replay_simulation_session.h"
 #include "validation/evaluation/replay_recorded_run.h"
 #include "validation/evaluation/replay_validation_result.h"
+#include "validation/evaluation/replay_validation_session.h"
+
 namespace {
 
 // The recorded positions that tell countdowns apart: a car that starts even
@@ -72,11 +74,13 @@ public:
         return exact;
     }
 
-    // The car after every tick of a countdown that long.
-    std::vector<CountdownState> Countdown(std::uint32_t countdownMs) {
+    // The car after every tick of a countdown that long, and of the race up to
+    // the recorded position `samples`.
+    std::vector<CountdownState> Countdown(std::uint32_t countdownMs,
+                                          std::uint32_t samples = 1u) {
         std::vector<CountdownState> states;
         ReplayControlPlan plan;
-        if (!BuildPlan(countdownMs, 1u, &plan) || plan.ticks.empty() ||
+        if (!BuildPlan(countdownMs, samples, &plan) || plan.ticks.empty() ||
             session_.StartIncremental(definition_, plan.ticks.front(),
                                       Seed()) !=
                     ReplaySimulationRunResult::Success) {
@@ -94,6 +98,10 @@ public:
             states.push_back({plan.ticks[tick].timeMs, state->frame});
         }
         return states;
+    }
+
+    void SetClock(std::uint32_t clockMs) {
+        configuration_.ghostClockMs = clockMs;
     }
 
 private:
@@ -115,7 +123,7 @@ private:
     ReplayValidationMode validationMode_;
     ReplaySimulationSession &session_;
     const ReplaySimulationDefinition &definition_;
-    const ReplayValidationConfiguration &configuration_;
+    ReplayValidationConfiguration configuration_;
 };
 
 std::uint32_t FindCountdownMs(CountdownSearch &search,
@@ -183,6 +191,84 @@ std::uint32_t FindCountdownMs(CountdownSearch &search,
     return best;
 }
 
+std::uint32_t FindClockMs(CountdownSearch &search,
+                          const ReplayGhostTrajectory &trajectory,
+                          std::uint32_t countdownMs,
+                          std::uint32_t tickMs) {
+    // The first position that is not where the car waits.
+    std::size_t moved = 1u;
+    while (moved < trajectory.SampleCount() &&
+           SamePosition(trajectory.PositionAt(moved),
+                        trajectory.PositionAt(0u))) {
+        ++moved;
+    }
+    if (moved + StartSamples > trajectory.SampleCount() ||
+        trajectory.SampleTimeMs(moved) > 60000u) {
+        return 0u;
+    }
+    const std::uint32_t movedMs =
+            static_cast<std::uint32_t>(trajectory.SampleTimeMs(moved));
+    for (const CountdownState &state : search.Countdown(
+                 countdownMs, static_cast<std::uint32_t>(moved) + 1u)) {
+        // The game records the position the last tick started from.
+        const std::uint32_t recordedMs = state.timeMs + tickMs;
+        if (!SamePosition(state.frame.position,
+                          trajectory.PositionAt(moved)) ||
+            countdownMs + movedMs < recordedMs) {
+            continue;
+        }
+        const std::uint32_t clockMs = countdownMs + movedMs - recordedMs;
+        search.SetClock(clockMs);
+        if (search.ExactSamples(countdownMs, StartSamples) == StartSamples) {
+            return clockMs;
+        }
+    }
+    return 0u;
+}
+
+// Runs `find`, which returns a time, with a search over the recording's start;
+// `fallbackMs` when there is none.
+template <typename Find>
+std::uint32_t SearchStart(
+        const ReplayFile &replayFile,
+        ReplayValidationMode validationMode,
+        const ReplaySimulationSession &prepared,
+        const ReplaySimulationDefinition &simulationDefinition,
+        const ReplayValidationConfiguration &configuration,
+        std::uint32_t fallbackMs,
+        const Find &find) {
+    const std::uint32_t validationMs = configuration.validationPrestartMs;
+    if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
+        !replayFile.CompatibilityMetadata().IsCompatible() ||
+        validationMs % configuration.controlTickMs != 0u ||
+        validationMs > 60000u) {
+        return fallbackMs;
+    }
+    ReplayGhostTrajectory own;
+    const ReplayGhostTrajectory &positions =
+            RecordedPositions(replayFile, configuration, &own);
+    if (positions.Empty()) return fallbackMs;
+    const std::unique_ptr<ReplaySimulationSession> session =
+            prepared.ClonePrepared(
+                    forevervalidator::SimulationBackend::OptimizedCpu);
+    if (!session) return fallbackMs;
+    // A validation runs in its own scope already, and scopes do not nest.
+    std::optional<tmnf::simulation::DeterministicExecutionScope>
+            deterministicScope;
+    if (!tmnf::simulation::DeterministicExecutionScope::IsActive()) {
+        deterministicScope.emplace();
+        if (!deterministicScope->Established()) return fallbackMs;
+    }
+    const std::uint32_t randomState =
+            tmnf::simulation::CaptureGameRandomState();
+    CountdownSearch search(replayFile, validationMode, *session,
+                           simulationDefinition, configuration);
+    const std::uint32_t foundMs = find(search, positions, validationMs,
+                                       configuration.controlTickMs);
+    tmnf::simulation::RestoreGameRandomState(randomState);
+    return foundMs;
+}
+
 }  // namespace
 
 std::uint32_t RecordedCountdownMs(
@@ -191,34 +277,20 @@ std::uint32_t RecordedCountdownMs(
         const ReplaySimulationSession &prepared,
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration) {
-    const std::uint32_t validationMs = configuration.validationPrestartMs;
-    if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
-        !replayFile.CompatibilityMetadata().IsCompatible() ||
-        replayFile.GhostTrajectory().Empty() ||
-        validationMs % configuration.controlTickMs != 0u ||
-        validationMs > 60000u) {
-        return validationMs;
-    }
-    const std::unique_ptr<ReplaySimulationSession> session =
-            prepared.ClonePrepared(
-                    forevervalidator::SimulationBackend::OptimizedCpu);
-    if (!session) return validationMs;
-    // A validation runs in its own scope already, and scopes do not nest.
-    std::optional<tmnf::simulation::DeterministicExecutionScope>
-            deterministicScope;
-    if (!tmnf::simulation::DeterministicExecutionScope::IsActive()) {
-        deterministicScope.emplace();
-        if (!deterministicScope->Established()) return validationMs;
-    }
-    const std::uint32_t randomState =
-            tmnf::simulation::CaptureGameRandomState();
-    CountdownSearch search(replayFile, validationMode, *session,
-                           simulationDefinition, configuration);
-    const std::uint32_t countdownMs = FindCountdownMs(
-            search, replayFile.GhostTrajectory(), validationMs,
-            configuration.controlTickMs);
-    tmnf::simulation::RestoreGameRandomState(randomState);
-    return countdownMs;
+    return SearchStart(replayFile, validationMode, prepared,
+                       simulationDefinition, configuration,
+                       configuration.validationPrestartMs, FindCountdownMs);
+}
+
+std::uint32_t RecordedClockMs(
+        const ReplayFile &replayFile,
+        ReplayValidationMode validationMode,
+        const ReplaySimulationSession &prepared,
+        const ReplaySimulationDefinition &simulationDefinition,
+        const ReplayValidationConfiguration &configuration) {
+    if (!replayFile.GhostTrajectory().HasOwnTimes()) return 0u;
+    return SearchStart(replayFile, validationMode, prepared,
+                       simulationDefinition, configuration, 0u, FindClockMs);
 }
 
 bool LeavesRecordingAtStart(const ReplayValidationResult &validation) {

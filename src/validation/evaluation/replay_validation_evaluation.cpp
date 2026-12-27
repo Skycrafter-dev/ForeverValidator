@@ -71,16 +71,14 @@ ReplayValidationStatus StatusFromComparison(
 
 ReplayValidationDeviation MakeDeviation(
         u32 comparisonOrdinal,
-        u32 samplePeriodMs,
-        u32 validationPrestartMs,
+        const ReplayValidationPlan &plan,
         float distance,
         const ReplayTrajectoryObservation &observation) {
     ReplayValidationDeviation deviation;
     deviation.comparisonOrdinal = comparisonOrdinal;
-    deviation.ghostTimeMs = static_cast<s32>(
-            comparisonOrdinal * samplePeriodMs);
+    deviation.ghostTimeMs = plan.SampleTimeMs(comparisonOrdinal);
     deviation.simulationTimeMs =
-            static_cast<s32>(validationPrestartMs) +
+            static_cast<s32>(plan.validationPrestartMs) +
             deviation.ghostTimeMs;
     deviation.distance = distance;
     deviation.simulatedPosition = observation.simulatedPosition;
@@ -123,21 +121,18 @@ std::optional<s32> EvaluateTrajectory(
             output.outcome = ReplayValidationOutcome::Error;
             output.observationError = ReplayObservationError::NonFiniteDistance;
             output.firstDivergence = MakeDeviation(
-                    comparisonOrdinal, plan.samplePeriodMs,
-                    plan.validationPrestartMs, 0.0f, observation);
+                    comparisonOrdinal, plan, 0.0f, observation);
             break;
         }
 
         ++output.comparedExactGhostStateCount;
         if (!output.firstExactDeviation.has_value() && comparison.distance > 0.0f) {
             output.firstExactDeviation = MakeDeviation(
-                    comparisonOrdinal, plan.samplePeriodMs,
-                    plan.validationPrestartMs, comparison.distance, observation);
+                    comparisonOrdinal, plan, comparison.distance, observation);
         }
         if (output.maxDeviation < comparison.distance) {
             output.maxDeviation = comparison.distance;
-            output.maxDeviationTimeMs = static_cast<s32>(
-                    comparisonOrdinal * plan.samplePeriodMs);
+            output.maxDeviationTimeMs = plan.SampleTimeMs(comparisonOrdinal);
             output.maxDeviationDistance = comparison.distance;
         }
         if (comparison.distance >= ReplayValidationThreshold) {
@@ -145,8 +140,7 @@ std::optional<s32> EvaluateTrajectory(
             output.outcome = ReplayValidationOutcome::WrongSimulation;
             output.wrongSimulation = true;
             output.firstDivergence = MakeDeviation(
-                    comparisonOrdinal, plan.samplePeriodMs,
-                    plan.validationPrestartMs, comparison.distance, observation);
+                    comparisonOrdinal, plan, comparison.distance, observation);
             break;
         }
     }
