@@ -3,7 +3,9 @@
 // dyna_core.cpp, without copies of the collisions and of the body's state.
 
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <typeinfo>
 #include <vector>
 
 #include "engine/core/binary32_math.h"
@@ -15,6 +17,9 @@
 #include "engine/physics/geometry/plug_surface.h"
 #include "engine/physics/world/hms_zone.h"
 #include "engine/scene/plug_solid.h"
+#include "engine/scene/scene_vehicle_car_internal.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
 namespace {
 
@@ -249,7 +254,7 @@ void RespondWithHandlerB(const SHmsPhysicalCollision &collision,
     Respond(collision, nullptr, &contactB);
 }
 
-GM_INLINE void RespondToCollision(const SHmsPhysicalCollision &collision) {
+void RespondToCollision(const SHmsPhysicalCollision &collision) {
     CHmsCorpus *const a = collision.CorpusA();
     CHmsCorpus *const b = collision.CorpusB();
     const CHmsItem::SHmsCollisionGroupPair &pair =
@@ -277,6 +282,425 @@ GM_INLINE void RespondToCollision(const SHmsPhysicalCollision &collision) {
 
 }  // namespace
 
+using forevervalidator::simulation::Cross;
+using forevervalidator::simulation::Dot;
+using forevervalidator::simulation::OptimizedCpuBinary32SqrtX86Sse2;
+using forevervalidator::simulation::OptimizedCpuColumns3;
+using forevervalidator::simulation::OptimizedCpuVector3;
+using namespace SceneVehicleCarDynamics;
+
+// A car's answer to contacts with bodies that do not move: what SolveImpulse,
+// CSceneVehicleCar::AbsorbContact and the impulse do, in one piece. A contact
+// changes the body's two speeds only, so all else is prepared once.
+struct OptimizedCpuCarContactAccess {
+    CHmsCorpus *corpus;
+    CHmsDyna *dyna;
+    CSceneVehicleCar *car;
+    const CSceneVehicleCarTuning *tuning;
+    u32 dynamicType;
+    float inverseMass;
+    float inverseSolidMass;
+    OptimizedCpuColumns3 rotation;
+    OptimizedCpuColumns3 rotationTransposed;
+    OptimizedCpuColumns3 writeRotationTransposed;
+    OptimizedCpuColumns3 inverseInertia;
+    OptimizedCpuColumns3 impulseInertia;
+    OptimizedCpuVector3 position;
+    OptimizedCpuVector3 worldCenter;
+    OptimizedCpuVector3 solidCenter;
+
+    // False when the contacts have to take the general way.
+    GM_INLINE bool Prepare(CHmsCorpus &body);
+    // False, with nothing changed, for a contact that has to take it.
+    GM_INLINE bool Respond(const SHmsPhysicalCollision &collision);
+
+private:
+    struct Contact {
+        const CHmsCorpus *peer;
+        EPlugSurfaceMaterialId material;
+        OptimizedCpuVector3 normal;
+        OptimizedCpuVector3 point;
+        OptimizedCpuVector3 speed;
+        float speedAlongNormal;
+    };
+
+    GM_INLINE void Absorb(CPlugTree *tree,
+                          const Contact &contact,
+                          OptimizedCpuVector3 &replacement);
+    GM_INLINE void AbsorbWithWheel(CSceneVehicleCar::SSimulationWheel &wheel,
+                                   const Contact &contact,
+                                   OptimizedCpuVector3 &replacement);
+    GM_INLINE void AbsorbWithBody(const Contact &contact,
+                                  OptimizedCpuVector3 &replacement);
+    GM_INLINE void ApplyImpulse(float restitution,
+                                float speedAlongNormal,
+                                OptimizedCpuVector3 normal,
+                                OptimizedCpuVector3 point);
+};
+
+GM_INLINE bool OptimizedCpuCarContactAccess::Prepare(CHmsCorpus &body) {
+    corpus = &body;
+    dyna = body.Dynamics();
+    CHmsItem *const item = body.Item();
+    if (dyna == nullptr || !dyna->UsesFullAngularDynamics() ||
+        item == nullptr || item->SceneMobilOwner() == nullptr ||
+        item->WantsAbsorbContactCallback() == 0 ||
+        !item->RequestsLocalContactPayloadForCollisionResponse() ||
+        item->CorpusCount() == 0u || item->CorpusAt(0u) != corpus) {
+        return false;
+    }
+    CSceneMobil &owner = *item->SceneMobilOwner();
+    if (typeid(owner) != typeid(CSceneVehicleCar)) {
+        return false;
+    }
+    car = static_cast<CSceneVehicleCar *>(&owner);
+    if (car->HmsItem() != item || car->contactObserver_ != nullptr ||
+        car->Tunings() == nullptr || item->Solid() == nullptr) {
+        return false;
+    }
+    tuning = car->Tunings()->ActiveTuning();
+    if (tuning == nullptr ||
+        tuning->wheelForceMode !=
+                CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse) {
+        return false;
+    }
+
+    const CPlugPhysicalParameters &solid =
+            item->Solid()->Physical().Parameters();
+    const CHmsDyna::CHmsStateDyna &state = dyna->CurrentState();
+    dynamicType = item->DynamicTypeForSolveImpulse();
+    inverseMass = dyna->InverseMass();
+    inverseSolidMass = 1.0f / solid.mass;
+    rotation = OptimizedCpuColumns3::Of(state.rotation);
+    rotationTransposed = rotation.Transposed();
+    writeRotationTransposed =
+            OptimizedCpuColumns3::Of(dyna->WriteState().rotation).Transposed();
+    inverseInertia = OptimizedCpuColumns3::Of(state.inverseInertiaWorld);
+    impulseInertia = OptimizedCpuColumns3::Of(solid.impulseInertia);
+    position = OptimizedCpuVector3::Of(state.position);
+    worldCenter = rotation.Transform(OptimizedCpuVector3::Of(
+                          dyna->Parameters().localCenterOfMass)) +
+                  position;
+    solidCenter = OptimizedCpuVector3::Of(solid.localCenterOfMass);
+    return true;
+}
+
+GM_INLINE bool OptimizedCpuCarContactAccess::Respond(
+        const SHmsPhysicalCollision &collision) {
+    CHmsCorpus *const a = collision.CorpusA();
+    const bool sideA = a == corpus;
+    const CHmsCorpus *const peer = sideA ? collision.CorpusB() : a;
+    const CHmsItem::SHmsCollisionGroupPair &pair =
+            collision.CollisionGroupPair();
+    if ((!sideA && collision.CorpusB() != corpus) || !pair.solveImpulse ||
+        peer->Dynamics() != nullptr ||
+        peer->WantsAbsorbContactForCollisionResponse() != 0 ||
+        peer->Item()->DynamicTypeForSolveImpulse() >= dynamicType) {
+        return false;
+    }
+    const CHmsCollisionContactSide firstSide =
+            pair.ContactSideForCollisionResponse(
+                    a->Item()->CollisionGroupForCollisionResponse());
+    if (!pair.ContactHandlerEnabledForResponse(
+                sideA ? firstSide
+                      : CHmsItem::SHmsCollisionGroupPair::
+                                OppositeContactSideForCollisionResponse(
+                                        firstSide))) {
+        return false;
+    }
+
+    const CHmsDyna::CHmsStateDyna &state = dyna->CurrentState();
+    const OptimizedCpuVector3 worldPoint =
+            OptimizedCpuVector3::Of(collision.contactPoint);
+    OptimizedCpuVector3 worldSpeed =
+            OptimizedCpuVector3::Of(state.linearSpeed) +
+            Cross(OptimizedCpuVector3::Of(state.angularSpeed),
+                  worldPoint - worldCenter);
+    OptimizedCpuVector3 worldReplacement =
+            OptimizedCpuVector3::Of(collision.separation);
+    if (sideA) {
+        worldReplacement = worldReplacement.Negated();
+        // The other body's speed minus this one, turned around: that makes
+        // each zero a negative one.
+        worldSpeed = (OptimizedCpuVector3::Zero() - worldSpeed).Negated();
+    }
+
+    Contact contact;
+    contact.peer = peer;
+    contact.material = sideA ? collision.materialB : collision.materialA;
+    contact.normal = rotationTransposed.Transform(
+            OptimizedCpuVector3::Of(collision.impulseNormal));
+    contact.point = rotationTransposed.Transform(worldPoint - position);
+    contact.speed = rotationTransposed.Transform(worldSpeed);
+    contact.speedAlongNormal = Dot(contact.normal, contact.speed);
+    OptimizedCpuVector3 replacement =
+            rotationTransposed.Transform(worldReplacement);
+
+    Absorb(sideA ? collision.TreeA() : collision.TreeB(), contact, replacement);
+
+    GmVec3 pending;
+    rotation.Transform(replacement).Store(pending);
+    dyna->AddReplacement(pending);
+    return true;
+}
+
+GM_INLINE void OptimizedCpuCarContactAccess::Absorb(
+        CPlugTree *tree,
+        const Contact &contact,
+        OptimizedCpuVector3 &replacement) {
+    if (contact.material == EPlugSurfaceMaterialId_Water ||
+        contact.material == EPlugSurfaceMaterialId_GolfBall) {
+        replacement = OptimizedCpuVector3::Zero();
+        return;
+    }
+
+    car->airControl.refreshMemory = true;
+    CSceneVehicleCar::SSimulationWheel *touching = nullptr;
+    for (CSceneVehicleCar::SSimulationWheel &wheel : car->wheels) {
+        if (wheel.surfaceHandler.Tree() == tree) {
+            touching = &wheel;
+            break;
+        }
+    }
+
+    CSceneVehicleCar::SContacts &contacts = car->contacts;
+    const float impact = std::fabs(contact.speedAlongNormal);
+    if (touching == nullptr || !(contact.normal.Y() > 0.2f)) {
+        contacts.bodyImpactBucket = contacts.bodyImpactBucket + impact;
+    } else if (!IsFrontVehicleWheel(touching->axle)) {
+        contacts.rearWheelImpactBucket =
+                contacts.rearWheelImpactBucket + impact;
+    } else {
+        contacts.frontWheelImpactBucket =
+                impact + contacts.frontWheelImpactBucket;
+    }
+
+    if (touching != nullptr) {
+        contacts.lastWheelContactMaterial = contact.material;
+        AbsorbWithWheel(*touching, contact, replacement);
+        contacts.wheelContactCount++;
+        return;
+    }
+    AbsorbWithBody(contact, replacement);
+}
+
+GM_INLINE void OptimizedCpuCarContactAccess::AbsorbWithWheel(
+        CSceneVehicleCar::SSimulationWheel &wheel,
+        const Contact &contact,
+        OptimizedCpuVector3 &replacement) {
+    constexpr float SineOfQuarterPi = 0.70710677f;
+    CSceneVehicleCar::SSimulationWheel::SRealTimeState &state =
+            wheel.realTimeState;
+    const bool stands = std::fabs(contact.normal.X()) < SineOfQuarterPi;
+    state.contactPresent = stands;
+    if (stands) {
+        state.contactNormalSampleCount++;
+        (OptimizedCpuVector3::Of(state.accumulatedContactNormal) +
+         contact.normal)
+                .Store(state.accumulatedContactNormal);
+        state.contactMaterial = contact.material;
+    } else {
+        car->contacts.lateralSlowDownContactActive = true;
+        contact.point.Store(state.rejectedNormalContactPoint);
+        state.rejectedNormalContact = true;
+    }
+
+    writeRotationTransposed
+            .Transform(OptimizedCpuVector3::Of(
+                               contact.peer->LocalLocation().rotation.basisZ) *
+                       contact.peer->ForwardLength())
+            .Store(state.peerZAxisInCarLocal);
+    state.peerCorpusId = contact.peer->Id();
+    contact.point.Store(state.latestContactPoint);
+
+    // ApplyFollowAbsorbReplacement.
+    bool replacementClampBlocked = true;
+    const float replacementY = replacement.Y();
+    if (replacementY > 0.0f) {
+        replacementClampBlocked = false;
+        float absorbed = replacementY;
+        const float damperAbsorbMax =
+                tuning->suspension.damperModulationMaxAbsorb;
+        if (damperAbsorbMax >= -ScalarEpsilon) {
+            const float clamped = state.damperAbsorb - damperAbsorbMax;
+            if (clamped <= replacementY) {
+                absorbed = clamped;
+                replacementClampBlocked = true;
+            }
+        }
+        if (absorbed > state.maxReplacementY) {
+            state.maxReplacementY = absorbed;
+        }
+        replacement =
+                replacement - OptimizedCpuVector3::Of(0.0f, absorbed, 0.0f);
+    }
+
+    const bool metal = contact.material == EPlugSurfaceMaterialId_Metal;
+    if (!(contact.speedAlongNormal < 0.0f)) {
+        return;
+    }
+    if (!stands) {
+        ApplyImpulse(
+                -(metal ? tuning->contactResponse.bodyContactImpulseMetal
+                        : tuning->contactResponse.bodyContactImpulseOther),
+                contact.speedAlongNormal, contact.normal,
+                OptimizedCpuVector3::Of(contact.point.X(), solidCenter.Y(),
+                                        contact.point.Z()));
+        return;
+    }
+
+    // ApplyFollowAbsorbImpulse.
+    const float restitution =
+            -(metal ? tuning->contactResponse.wheelContactImpulseMetal
+                    : tuning->contactResponse.wheelContactImpulseOther);
+    const float verticalSpeed = contact.normal.Y() * contact.speedAlongNormal;
+    if (replacementClampBlocked || !(verticalSpeed < 0.0f)) {
+        ApplyImpulse(restitution, contact.speedAlongNormal, contact.normal,
+                     contact.point);
+        return;
+    }
+    const float remainingAlongNormal =
+            Dot(contact.normal,
+                contact.speed -
+                        OptimizedCpuVector3::Of(0.0f, verticalSpeed, 0.0f));
+    if (remainingAlongNormal < 0.0f) {
+        ApplyImpulse(restitution, remainingAlongNormal, contact.normal,
+                     OptimizedCpuVector3::Of(
+                             wheel.surfaceHandler.CurrentPose().translation));
+    }
+}
+
+GM_INLINE void OptimizedCpuCarContactAccess::AbsorbWithBody(
+        const Contact &contact,
+        OptimizedCpuVector3 &replacement) {
+    if (contact.normal.Y() < -0.75f &&
+        tuning->handlingModel == CSceneVehicleCarHandlingModel_GearedDrive) {
+        replacement = contact.normal * Dot(contact.normal, replacement);
+    }
+
+    CSceneVehicleCar::SContacts &contacts = car->contacts;
+    (OptimizedCpuVector3::Of(contacts.bodyContactPointSum) + contact.point)
+            .Store(contacts.bodyContactPointSum);
+    (OptimizedCpuVector3::Of(contacts.bodyContactNormalSum) + contact.normal)
+            .Store(contacts.bodyContactNormalSum);
+    contacts.bodyContactCount++;
+    contacts.bodyContactPresent = true;
+    contacts.lastBodyContactMaterial = contact.material;
+
+    // AbsorbBodyContactWithImpulse.
+    if (!(contact.speedAlongNormal < 0.0f)) {
+        return;
+    }
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning->contactResponse;
+    const bool metal = contact.material == EPlugSurfaceMaterialId_Metal;
+    const float restitution = -(metal ? response.bodyContactImpulseMetal
+                                      : response.bodyContactImpulseOther);
+    const float tangentLimit = metal ? response.bodyContactTangentLimitMetal
+                                     : response.bodyContactTangentLimitOther;
+    const OptimizedCpuVector3 normalSpeed =
+            contact.normal * contact.speedAlongNormal;
+    OptimizedCpuVector3 tangentSpeed = contact.speed - normalSpeed;
+    const float normalLength =
+            OptimizedCpuBinary32SqrtX86Sse2(Dot(normalSpeed, normalSpeed));
+    const float tangentLength =
+            OptimizedCpuBinary32SqrtX86Sse2(Dot(tangentSpeed, tangentSpeed));
+    const float tangentMaximum = normalLength * tangentLimit;
+    if (tangentLength > tangentMaximum) {
+        tangentSpeed = tangentSpeed * (tangentMaximum / tangentLength);
+    }
+    const OptimizedCpuVector3 against = (tangentSpeed + normalSpeed).Negated();
+    const float againstLength =
+            OptimizedCpuBinary32SqrtX86Sse2(Dot(against, against));
+    if (ScalarEpsilon < againstLength) {
+        const OptimizedCpuVector3 direction = against * (1.0f / againstLength);
+        ApplyImpulse(restitution, Dot(contact.speed, direction), direction,
+                     contact.point);
+    }
+}
+
+// CSceneVehicleCar::ComputeAndApplyContactImpulse.
+GM_INLINE void OptimizedCpuCarContactAccess::ApplyImpulse(
+        float restitution,
+        float speedAlongNormal,
+        OptimizedCpuVector3 normal,
+        OptimizedCpuVector3 point) {
+    const OptimizedCpuVector3 lever = point - solidCenter;
+    const OptimizedCpuVector3 angularUnit =
+            impulseInertia.Transform(Cross(lever, normal));
+    const float effectiveInverseMass =
+            inverseSolidMass + Dot(normal, Cross(angularUnit, lever));
+    const OptimizedCpuVector3 impulse =
+            normal * ((restitution - 1.0f) * speedAlongNormal /
+                      effectiveInverseMass);
+
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning->contactResponse;
+    CHmsDyna::CHmsStateDyna &state = dyna->CurrentState();
+    const OptimizedCpuVector3 worldImpulse = rotation.Transform(impulse);
+    const OptimizedCpuVector3 worldLever =
+            (rotation.Transform(point) + position) - worldCenter;
+
+    const OptimizedCpuVector3 linearBefore =
+            OptimizedCpuVector3::Of(state.linearSpeed);
+    OptimizedCpuVector3 linear = linearBefore + worldImpulse * inverseMass;
+    const float squareBefore = Dot(linearBefore, linearBefore);
+    const float squareAfter = Dot(linear, linear);
+    if (squareBefore < squareAfter &&
+        response.pointImpulseLinearSpeedGrowthLimitSq <
+                squareAfter - squareBefore) {
+        linear = OptimizedCpuVector3::Zero();
+    }
+    linear.Store(state.linearSpeed);
+
+    const float angularScale = response.pointImpulseAngularScale;
+    const OptimizedCpuVector3 angularDelta =
+            inverseInertia.Transform(Cross(worldLever, worldImpulse)) *
+            angularScale *
+            OptimizedCpuVector3::Of(1.0f, response.pointImpulseAngularYScale,
+                                    1.0f);
+    OptimizedCpuVector3 angular =
+            OptimizedCpuVector3::Of(state.angularSpeed) + angularDelta;
+    const float angularSquare = Dot(angular, angular);
+    const float maximum = response.pointImpulseAngularSpeedMax;
+    if (angularSquare > maximum * maximum) {
+        angular = angular *
+                  Binary32::FromDouble(
+                          static_cast<double>(maximum) /
+                          static_cast<double>(OptimizedCpuBinary32SqrtX86Sse2(
+                                  angularSquare)));
+    }
+    angular.Store(state.angularSpeed);
+
+    GmVec3 &sum = car->forceAccumulators.impulse;
+    (impulse + OptimizedCpuVector3::Of(sum)).Store(sum);
+}
+
+namespace {
+
+// A handler may do anything, so what was prepared does not outlive the general
+// way.
+void RespondToCollisions(
+        const SHmsPhysicalCollision *const *order, u32 count) {
+    OptimizedCpuCarContactAccess car;
+    bool prepared = false;
+    for (u32 index = 0u; index < count; index++) {
+        const SHmsPhysicalCollision &collision = *order[index];
+        if (!prepared) {
+            CHmsCorpus *const a = collision.CorpusA();
+            prepared = car.Prepare(a->Dynamics() != nullptr
+                                           ? *a
+                                           : *collision.CorpusB());
+        }
+        if (!prepared || !car.Respond(collision)) {
+            RespondToCollision(collision);
+            prepared = false;
+        }
+    }
+}
+
+}  // namespace
+
 void CHmsZoneDynamic::ComputeCollisionResponseOptimizedCpu() {
     const u32 count = collisionBuffer_.PhysicalCollisionCount();
     if (count == 0u) {
@@ -285,9 +709,7 @@ void CHmsZoneDynamic::ComputeCollisionResponseOptimizedCpu() {
     if (count <= MaximumShortSort) {
         std::array<const SHmsPhysicalCollision *, MaximumShortSort> order;
         ShortSortOrder(collisionBuffer_, count, order);
-        for (u32 index = 0u; index < count; index++) {
-            RespondToCollision(*order[index]);
-        }
+        RespondToCollisions(order.data(), count);
         return;
     }
     collisionBuffer_.SortForCollisionResponse();
