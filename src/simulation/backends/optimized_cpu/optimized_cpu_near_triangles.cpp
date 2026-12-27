@@ -31,6 +31,16 @@ namespace near_avx2 {
 #undef FV_PACKET_TARGET
 }  // namespace near_avx2
 
+namespace near_avx512 {
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,avx512vl,avx512dq")))
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_INLINE
+#undef FV_PACKET_TARGET
+}  // namespace near_avx512
+
 namespace near_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx")))
@@ -110,6 +120,8 @@ bool PrepareOptimizedCpuNearLanes(
         OptimizedCpuNearLanes *lanes) noexcept {
 #if FV_NEAR_HAS_X86_PACKET
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return near_avx512::PrepareNearLanes(prepared, lanes);
     case OptimizedCpuPacketIsa::Avx2:
         return near_avx2::PrepareNearLanes(prepared, lanes);
     case OptimizedCpuPacketIsa::Avx:
@@ -134,6 +146,8 @@ std::size_t FindOptimizedCpuNearContacts(
         OptimizedCpuPacketTriangle *contacts) noexcept {
 #if FV_NEAR_HAS_X86_PACKET
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return near_avx512::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
     case OptimizedCpuPacketIsa::Avx2:
         return near_avx2::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
     case OptimizedCpuPacketIsa::Avx:

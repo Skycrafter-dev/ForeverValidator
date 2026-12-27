@@ -258,6 +258,7 @@ void PrepareDirectLaneStarPacked(
         const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared) noexcept {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
     case OptimizedCpuPacketIsa::Avx2:
         return direct_lane_avx2::PrepareDirectLaneStarPacked(rootLocation, movingPlan, prepared);
     case OptimizedCpuPacketIsa::Avx:
@@ -275,6 +276,7 @@ bool DirectLaneStarBoundsPacked(
         forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
                 *bounds) noexcept {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
     case OptimizedCpuPacketIsa::Avx2:
         return direct_lane_avx2::DirectLaneStarBoundsPacked(rootLocation, movingPlan, bounds);
     case OptimizedCpuPacketIsa::Avx:
@@ -291,6 +293,7 @@ std::size_t CollectDirectLaneStarTraversalLanesPacked(
         const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
         EllipsoidPacketTraversalLanes *lanes) {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
     case OptimizedCpuPacketIsa::Avx2:
         return direct_lane_avx2::CollectDirectLaneStarTraversalLanesPacked(rootLocation, movingPlan, lanes);
     case OptimizedCpuPacketIsa::Avx:

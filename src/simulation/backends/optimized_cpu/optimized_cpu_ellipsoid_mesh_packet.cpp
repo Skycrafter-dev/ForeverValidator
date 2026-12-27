@@ -152,6 +152,16 @@ namespace packet_avx2 {
 #undef FV_PACKET_INLINE
 }  // namespace packet_avx2
 
+namespace packet_avx512 {
+#define FV_PACKET_TARGET __attribute__((target("avx2,avx512vl,avx512dq")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_TARGET
+#undef FV_PACKET_INLINE
+}  // namespace packet_avx512
+
 namespace packet_avx {
 #define FV_PACKET_TARGET __attribute__((target("avx")))
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
@@ -184,6 +194,8 @@ bool RunPacket(
         const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy,
         std::uint32_t *hitMask) noexcept {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return packet_avx512::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
     case OptimizedCpuPacketIsa::Avx2:
         return packet_avx2::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
     case OptimizedCpuPacketIsa::Avx:
@@ -204,6 +216,8 @@ bool RunPacketTriangles(
         std::size_t triangleCount,
         std::uint32_t *hitMask) noexcept {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return packet_avx512::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, hitMask);
     case OptimizedCpuPacketIsa::Avx2:
         return packet_avx2::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, hitMask);
     case OptimizedCpuPacketIsa::Avx:
@@ -220,8 +234,8 @@ bool RunPacketTriangles(
 
 }  // namespace
 
-// The best instruction set the processor and the system have (AVX needs the
-// system to save its registers), lowered by FOREVERVALIDATOR_CPU.
+// The best instruction set the processor and the system have (AVX and AVX-512
+// need the system to save their registers), lowered by FOREVERVALIDATOR_CPU.
 OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
 #if FV_E031_HAS_X86_PACKET
     static const OptimizedCpuPacketIsa isa = []() noexcept {
@@ -234,19 +248,32 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
         constexpr int OsXsave = 1 << 27;
         constexpr int Avx = 1 << 28;
         constexpr unsigned long long XmmAndYmmState = 0x6ull;
+        constexpr unsigned long long Avx512State = 0xe6ull;
         if ((registers[2] & (OsXsave | Avx)) == (OsXsave | Avx) &&
             (_xgetbv(0) & XmmAndYmmState) == XmmAndYmmState) {
             best = OptimizedCpuPacketIsa::Avx;
             if (highest >= 7) {
                 __cpuidex(registers, 7, 0);
-                constexpr int Avx2 = 1 << 5;
-                if ((registers[1] & Avx2) != 0) best = OptimizedCpuPacketIsa::Avx2;
+                constexpr unsigned int Avx2 = 1u << 5;
+                constexpr unsigned int Avx512 =
+                        (1u << 16) | (1u << 17) | (1u << 31);  // F, DQ, VL
+                const unsigned int features =
+                        static_cast<unsigned int>(registers[1]);
+                if ((features & Avx2) != 0u) {
+                    best = (features & Avx512) == Avx512 &&
+                                   (_xgetbv(0) & Avx512State) == Avx512State
+                            ? OptimizedCpuPacketIsa::Avx512
+                            : OptimizedCpuPacketIsa::Avx2;
+                }
             }
         }
 #else
         __builtin_cpu_init();
         if (__builtin_cpu_supports("avx2") != 0) {
-            best = OptimizedCpuPacketIsa::Avx2;
+            best = __builtin_cpu_supports("avx512vl") != 0 &&
+                           __builtin_cpu_supports("avx512dq") != 0
+                    ? OptimizedCpuPacketIsa::Avx512
+                    : OptimizedCpuPacketIsa::Avx2;
         } else if (__builtin_cpu_supports("avx") != 0) {
             best = OptimizedCpuPacketIsa::Avx;
         }
@@ -257,7 +284,8 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
                     std::strcmp(asked, "scalar") == 0 ? OptimizedCpuPacketIsa::Scalar
                     : std::strcmp(asked, "sse2") == 0 ? OptimizedCpuPacketIsa::Sse2
                     : std::strcmp(asked, "avx") == 0  ? OptimizedCpuPacketIsa::Avx
-                                                      : OptimizedCpuPacketIsa::Avx2;
+                    : std::strcmp(asked, "avx2") == 0 ? OptimizedCpuPacketIsa::Avx2
+                                                      : OptimizedCpuPacketIsa::Avx512;
             if (limit < best) best = limit;
         }
         return best;
