@@ -89,11 +89,9 @@ public:
     void SetGravity(const scripts::geometry::Vector &gravity) {
         vehicle_.SetGravity({gravity.x, gravity.y, gravity.z});
     }
-    scripts::ScriptCarBox CarBox() const {
+    scripts::geometry::Vector Size() const {
         const GmVec3 scale = vehicle_.CarScale();
-        scripts::ScriptCarBox box;
-        box.scale = {scale.x, scale.y, scale.z};
-        return box;
+        return {scale.x, scale.y, scale.z};
     }
 
     bool Block(bool blocked) {

@@ -652,11 +652,9 @@ public:
     __device__ void SetGravity(const scripts::geometry::Vector &gravity) {
         candidate_.raceClips.gravity = {gravity.x, gravity.y, gravity.z};
     }
-    __device__ scripts::ScriptCarBox CarBox() const {
+    __device__ scripts::geometry::Vector Size() const {
         const GmVec3 scale = CarScale(run_, Setup());
-        scripts::ScriptCarBox box;
-        box.scale = {scale.x, scale.y, scale.z};
-        return box;
+        return {scale.x, scale.y, scale.z};
     }
 
     __device__ bool Block(bool blocked) {

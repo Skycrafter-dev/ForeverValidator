@@ -18,13 +18,6 @@
 // addresses in comments are those of TMUnlimiter 2.0.7.
 namespace forevervalidator::scripts {
 
-// The box around a car's shapes, for scripts.
-struct ScriptCarBox {
-    geometry::Vector scale{1.0f, 1.0f, 1.0f};
-    geometry::Vector center{};
-    geometry::Vector halfDiagonal{};
-};
-
 // What came of a block that a script used as a checkpoint or finish.
 enum class ScriptWaypoint : std::uint32_t {
     NotSimulated,
@@ -41,7 +34,8 @@ enum class ScriptWaypoint : std::uint32_t {
 //   void UpdateBody(bool asOnGround)
 //       from the numbers of the car's tuning as they are now
 //   geometry::Vector Gravity(), void SetGravity(const geometry::Vector &)
-//   ScriptCarBox CarBox()
+//   geometry::Vector Size()
+//       of the car, a factor for each axis
 //   bool Block(bool blocked)
 //   bool RunAction(std::uint32_t set, std::uint32_t axes)
 //       a parameter set, and the axes of the gravity that it gives a value.
@@ -1127,14 +1121,12 @@ private:
             m.ReturnObject(HostAddress(HostObject::Car));
             break;
         case F::PlayerGetVehicleScale:
-            StoreVector(m, m.Argument(1u), race_.CarBox().scale);
+            StoreVector(m, m.Argument(1u), race_.Size());
             break;
+        // The box around the car's wheels and parts, as the mod adds it up
+        // when it sets the car up (1005f28e, 1005edeb), is not known here.
         case F::PlayerGetVehicleBBoxCenter:
-            StoreVector(m, m.Argument(1u), race_.CarBox().center);
-            break;
-        case F::PlayerGetVehicleBBoxHalfDiag:
-            StoreVector(m, m.Argument(1u), race_.CarBox().halfDiagonal);
-            break;
+        case F::PlayerGetVehicleBBoxHalfDiag: m.Refuse(); break;
         case F::PlayerGetCurrentVehicleId:
             ReturnText(m, facts_.carNames + 8u * CarNumber());
             break;
