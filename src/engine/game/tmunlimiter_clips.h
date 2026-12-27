@@ -128,7 +128,7 @@ struct TMUnlimiterClip {
     std::uint32_t clip = 0u;  // index in the race's clips
     std::vector<TMUnlimiterClipEffect> effects;
     // Version 1.3: what the clip runs instead of effects, race_clip_script.h.
-    std::vector<std::uint8_t> script;
+    std::vector<std::uint8_t> script{};
 };
 
 enum class ETMUnlimiterParameterOperation : std::uint8_t {
@@ -146,8 +146,8 @@ struct TMUnlimiterParameterChange {
     std::uint32_t natural = 0u;  // instead of `value` for a whole number
     std::string text;
     // A curve, or a list with a number for each gear, in place of the car's own.
-    ReplayTuningCurveDefinition curve;
-    std::vector<float> list;
+    ReplayTuningCurveDefinition curve{};
+    std::vector<float> list{};
 };
 
 struct TMUnlimiterParameterSet {
