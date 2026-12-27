@@ -108,7 +108,7 @@ struct TwSpawn {               // a respawn location
     float quat[4];             // x y z w, FV's GmQuat::Set(rotation) (computed at compile)
     std::uint32_t iso[12];     // FV GmIso4 words: basisX, basisY, basisZ, translation (golden matching)
     std::uint32_t rot;         // TwinState::placedRot of a car placed here: 0 if quat gives iso's rotation matrix exactly,
-                               // else an id >= 1, the same for spawns with the same matrix
+                               // else 1 + the index of the first spawn with this matrix
 };
 
 struct TwRaceMap {
@@ -246,13 +246,11 @@ TW_HD inline void TwRespawnPlace(TwinState &s, const TwSpawn &spawn, float wheel
 
 // The body's rotation matrix (columns): the quaternion's, or the spawn's of a car that has not turned since it was placed.
 TW_HD inline model::M3 TwBodyRot(const TwRaceMap &m, const TwinState &s) {
-    if (s.placedRot != 0u)
-        for (std::uint32_t i = 0; i < m.spawnCount; ++i)
-            if (m.spawns[i].rot == s.placedRot) {
-                float r[9];
-                std::memcpy(r, m.spawns[i].iso, sizeof r);
-                return model::M3{model::V3{r[0], r[1], r[2]}, model::V3{r[3], r[4], r[5]}, model::V3{r[6], r[7], r[8]}};
-            }
+    if (__builtin_expect(s.placedRot != 0u, 0)) {
+        float r[9];
+        std::memcpy(r, m.spawns[s.placedRot - 1u].iso, sizeof r);
+        return model::M3{model::V3{r[0], r[1], r[2]}, model::V3{r[3], r[4], r[5]}, model::V3{r[6], r[7], r[8]}};
+    }
     return model::rot_from_quat(s.quat);
 }
 // placedRot after an integration from angular velocity w (dyna_core.cpp IntegrateDyna: at |w|^2 <= 1e-10 the matrix and the

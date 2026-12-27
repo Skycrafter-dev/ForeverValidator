@@ -155,7 +155,6 @@ bool SurfaceMoves(const CudaHostScene &scene, std::uint32_t surface) {
 
 struct SpawnTable {
     std::vector<race::TwSpawn> spawns;
-    std::uint32_t rotations = 0u;   // distinct matrices that their quaternion does not give (TwSpawn::rot ids)
     std::uint16_t For(const GmIso4 &iso) {
         std::uint32_t words[12];
         float f[12];
@@ -179,9 +178,9 @@ struct SpawnTable {
         bool same = true;
         for (int k = 0; k < 9; ++k) same = same && r[k] == f[k];
         if (!same) {
-            for (const race::TwSpawn &o : spawns)
-                if (std::memcmp(o.iso, words, 36) == 0) s.rot = o.rot;
-            if (s.rot == 0u) s.rot = ++rotations;
+            std::size_t first = 0u;
+            while (first < spawns.size() && std::memcmp(spawns[first].iso, words, 36) != 0) ++first;
+            s.rot = static_cast<std::uint32_t>(first + 1u);
         }
         spawns.push_back(s);
         return static_cast<std::uint16_t>(spawns.size() - 1u);
