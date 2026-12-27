@@ -589,6 +589,13 @@ target_link_libraries(forevervalidator-twin-stunt-packet-tests PRIVATE foreverva
 forevervalidator_configure_target(forevervalidator-twin-stunt-packet-tests)
 add_test(NAME forevervalidator-twin-stunt-packet COMMAND forevervalidator-twin-stunt-packet-tests)
 
+# A car whose size a map changed, as the cards' judges measure it.
+add_executable(forevervalidator-twin-car-size-tests "${TW_REPO_ROOT}/tests/twin/twin_car_size_tests.cpp")
+target_include_directories(forevervalidator-twin-car-size-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-car-size-tests PRIVATE forevervalidator_native)
+forevervalidator_configure_target(forevervalidator-twin-car-size-tests)
+add_test(NAME forevervalidator-twin-car-size COMMAND forevervalidator-twin-car-size-tests)
+
 # The contact code against the game's: response order with ties, world payload, levers.
 add_executable(forevervalidator-twin-contact-tests "${TW_REPO_ROOT}/tests/twin/twin_contact_tests.cpp")
 target_include_directories(forevervalidator-twin-contact-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})

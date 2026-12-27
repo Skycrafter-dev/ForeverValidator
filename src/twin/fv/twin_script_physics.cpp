@@ -135,7 +135,7 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
         clips.carCount = 1u;
         clips.models = nullptr;
         clips.shapes = map.changesShapes != 0u ? &car.shapes : nullptr;
-        clips.scales = &car.scale;
+        clips.scales = nullptr;   // (CarScale)
         clips.magnets = 0u;
         step.car = &k;
         step.clips = &clips;
@@ -367,7 +367,7 @@ bool ScriptPhysics::Begin(const ScriptStart &start) { return impl_->Begin(start)
 bool ScriptPhysics::Step(const ReplayControlTick &tick) { return impl_->Step(tick); }
 const TwinState &ScriptPhysics::State() const { return impl_->s; }
 const CudaCandidatePhysicsState &ScriptPhysics::Car() const { return impl_->car.state; }
-float ScriptPhysics::CarScale() const { return impl_->car.scale; }
+GmVec3 ScriptPhysics::CarScale() const { return impl_->car.scale; }
 std::uint32_t ScriptPhysics::CarModel() const { return impl_->run.car->car; }
 const tw::step::Events &ScriptPhysics::Events() const { return impl_->events; }
 const TwinState &ScriptPhysics::AfterStep() const { return impl_->afterStep; }

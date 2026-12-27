@@ -250,7 +250,7 @@ struct CudaRaceClipState {
     std::uint16_t waited = 0u;
     std::uint32_t raceStarted = 0u;
     std::uint32_t raceStartTimeMs = 0u;
-    float carScale = 1.0f;  // of the setup
+    GmVec3 carScale{1.0f, 1.0f, 1.0f};  // ReplayVehicleSimulation::CarScale
     GmVec3 gravity{0.0f, -10.0f, 0.0f};  // ReplayVehicleSimulation::Gravity
     // ReplayPhysicsWorld::RuntimeClone::blockClockMs
     std::uint32_t blockClockMs = 0u;

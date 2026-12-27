@@ -336,7 +336,7 @@ struct CudaPackedStaticConfigurationHeader {
     CudaPackedRaceClips raceClips{};
     float linearSpeedCap = 0.0f;  // only with race clips
     std::uint32_t raceClockMs = 0u;
-    float carScale = 1.0f;
+    GmVec3 carScale{1.0f, 1.0f, 1.0f};
     CudaBlockClock blockClock = CudaBlockClock::Still;
     CudaStaticConfigurationSection ticksWithoutFrame{};
     GmVec3 gravity{};  // the setup's, only with race clips

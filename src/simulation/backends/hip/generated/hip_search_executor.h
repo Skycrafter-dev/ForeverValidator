@@ -246,11 +246,13 @@ struct HipSearchOtherCar {
     std::uint32_t shapeCount = 0u;
     std::uint32_t shapeSources[HipSearchMaximumDistanceShapes]{};
     std::int32_t shapeWheels[HipSearchMaximumDistanceShapes]{};
+    std::uint32_t shapeRound[HipSearchMaximumDistanceShapes]{};
     double shapes[HipSearchMaximumDistanceShapes][10]{};
     double radius = 0.0;
     double bodyCenter[3]{};
     double bodyRadius = 0.0;
     float wheelRadii[4][3]{};
+    std::uint32_t wheelRound[4]{};
     float wheelShapeRestPoses[4][12]{};  // as HipSearchEvaluatorConfiguration's
 };
 
@@ -301,6 +303,7 @@ struct HipSearchEvaluatorConfiguration {
     // the twin: it places a wheel's collision shape from its suspension
     // (WheelShapeDistance).
     float wheelShapeRestPoses[4][12]{};
+    std::uint32_t wheelRound[4]{};  // PhysicsSandboxEllipsoid::sphere
     // The conditions' windowed rules (always/once, ConditionWindowsTick), the
     // `once` ones the base met before the first simulated tick, and the last
     // window's end (the run is followed that far).
@@ -316,6 +319,7 @@ struct HipSearchEvaluatorConfiguration {
     // Append these host/device-only extensions after the Vulkan layout.
     std::uint32_t carTriggerExpressionCount = 0u;  // full bound range including the distance prefix
     std::int32_t distanceShapeWheels[HipSearchMaximumDistanceShapes]{}; // -1 for chassis
+    std::uint32_t distanceShapeRound[HipSearchMaximumDistanceShapes]{}; // PhysicsSandboxEllipsoid::sphere
     // The programs' reads of the latest ticks (experimental::TemporalHistory,
     // one per candidate): ticks_at_least answers and value channels over the
     // condition and Custom programs together. An instruction's `value` is its

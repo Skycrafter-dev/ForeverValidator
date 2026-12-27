@@ -120,7 +120,7 @@ struct CudaCandidatePhysicsState {
         ReplayRaceProgress progress;
     } race;
     struct {
-        float carScale;
+        GmVec3 carScale;
         std::uint32_t blockClockMs;
         std::uint32_t car;   // always the race's own
     } raceClips;
@@ -200,7 +200,7 @@ __device__ inline void SetBody(CHmsDyna::CHmsStateDyna &b, const float pos[3], c
 
 // What scripts have made of the car (TwinScriptPhysics::Read).
 __device__ inline void ReadScripts(const model::TwinState &s, const dev::ScriptedCar &scripts, CudaCandidatePhysicsState &state) {
-    state.raceClips.carScale = scripts.scale;
+    state.raceClips.carScale = {scripts.scale[0], scripts.scale[1], scripts.scale[2]};
     state.raceClips.car = static_cast<std::uint16_t>(scripts.car);
     CHmsDyna::CHmsStateDyna &b = state.body.current;
     static_assert(sizeof b.rotation == 9u * sizeof(float));
@@ -237,7 +237,7 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     const std::uint32_t car = c.clips != nullptr && c.clips->models != nullptr ? c.clips->models[s.raceClips.setup] : 0u;
     const float(*rest)[12] = car == 0u ? evaluator.wheelShapeRestPoses : evaluator.otherCars[car - 1u].wheelShapeRestPoses;
     const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
-    state.raceClips.carScale = scale;
+    state.raceClips.carScale = {scale, scale, scale};
     state.raceClips.car = static_cast<std::uint16_t>(car);
     state.raceClips.blockClockMs =
             c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;

@@ -910,7 +910,7 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
     header.gravity = setup.gravity;
     header.magnets = setup.magnets ? 1u : 0u;
     header.strongMagnets = setup.strongMagnets ? 1u : 0u;
-    header.carScale = setup.scale;
+    header.carScale = {setup.scale, setup.scale, setup.scale};
     const std::uint64_t before = index * sizeof(header);
     header.totalSize -= before;
     for (HipStaticConfigurationSection *section :

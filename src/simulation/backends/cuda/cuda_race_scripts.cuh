@@ -206,8 +206,7 @@ __device__ inline GmVec3 CarScale(
     const bool own = scale.x != 0.0f || scale.y != 0.0f || scale.z != 0.0f;
     if (given != nullptr) *given = own;
     if (own) return scale;
-    const float ofSetup = run.first[setup].carScale;
-    return {ofSetup, ofSetup, ofSetup};
+    return run.first[setup].carScale;
 }
 
 // ReplayVehicleCollisionModel::SetScale and
@@ -233,7 +232,7 @@ __device__ __noinline__ void ScaleCar(RaceScriptRun<State> &run) {
     }
     // A sphere stays one, and so does a wheel's radius.
     const float largest = fmaxf(fmaxf(scale.x, scale.y), scale.z);
-    car.carScale = largest;
+    car.carScale = scale;
     const std::uint32_t count = from->collisionShapes.count;
     // A shape comes behind the one it hangs on in the archive's order.
     for (std::uint32_t order = 0u; order < count; ++order) {

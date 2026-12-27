@@ -87,7 +87,7 @@ struct ScriptCar {
     CudaCandidatePhysicsState state;   // as the exact engines have it
     race::TwSpawn place;               // TwinState::placedRot 1: the body's matrix is not its quaternion's, but this one
     collide::CarShapes shapes;         // ScriptMap::changesShapes
-    float scale;                       // how many times its usual size the car is
+    GmVec3 scale;                      // how many times its usual size the car is along its x, y and z
     CudaVehicleTuning taken;           // the tuning that the car's numbers have been made of
     std::uint32_t takenSetup;          // and its setup; kNothing: none yet
     std::uint32_t takenMaterials;      // with materials that a script wrote

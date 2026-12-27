@@ -3790,7 +3790,8 @@ bool CheckTriggerZones(const simulation::CudaSearchEvaluatorConfiguration &evalu
 }
 
 // The radii of each wheel's collision shape (a sphere's radius on all three).
-std::array<GmVec3, 4> WheelShapeRadii(const VehicleSimulationDefinition &vehicle) {
+std::array<GmVec3, 4> WheelShapeRadii(
+        const VehicleSimulationDefinition &vehicle, std::uint32_t (&round)[4]) {
     const auto &wheels = vehicle.wheels.wheels;
     std::array<GmVec3, 4> radii{};
     for (std::size_t wheel = 0u; wheel < radii.size() && wheel < wheels.size(); ++wheel) {
@@ -3799,6 +3800,7 @@ std::array<GmVec3, 4> WheelShapeRadii(const VehicleSimulationDefinition &vehicle
             const GmVec3 &half = entry.shape.localBounds.halfExtents;
             if (entry.shape.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere)) {
                 radii[wheel] = {std::fabs(half.y), std::fabs(half.y), std::fabs(half.y)};
+                round[wheel] = 1u;
             } else if (entry.shape.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) {
                 radii[wheel] = {std::fabs(half.x), std::fabs(half.y), std::fabs(half.z)};
             }
@@ -3829,7 +3831,7 @@ void FillWheelShapeRestPoses(const VehicleSimulationDefinition &vehicle, float (
 bool FillWheelShapes(const ReplaySimulationDefinition &definition,
                      simulation::CudaSearchEvaluatorConfiguration *evaluator,
                      std::vector<simulation::CudaSearchConditionInstruction> *condition) {
-    const std::array<GmVec3, 4> radii = WheelShapeRadii(definition.vehicle);
+    const std::array<GmVec3, 4> radii = WheelShapeRadii(definition.vehicle, evaluator->wheelRound);
     FillWheelShapeRestPoses(definition.vehicle, evaluator->wheelShapeRestPoses);
     bool used = false;
     const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
@@ -3964,10 +3966,11 @@ std::vector<std::uint32_t> ShapePlacesOnGpu(const VehicleSimulationDefinition &v
 
 // A car's collision shapes and the sphere around them all, into the fields of
 // CudaSearchEvaluatorConfiguration or CudaSearchOtherCar.
-template <typename Shapes, typename Sources, typename Wheels>
+template <typename Shapes, typename Sources, typename Wheels, typename Round>
 bool FillDistanceShapes(
         const VehicleSimulationDefinition &vehicle,
         std::uint32_t &shapes, Shapes &shapeOf, Sources &sources, Wheels &wheels,
+        Round &round,
         double &bodyBoundRadius, std::string *error) {
     const PhysicsSandboxOtherCar car = SandboxCar(vehicle);
     const auto &ellipsoids = car.carEllipsoids;
@@ -3989,6 +3992,7 @@ bool FillDistanceShapes(
         const auto wheel = std::find(wheelShapes.begin(), wheelShapes.end(), shapeIndex);
         wheels[shapes] = wheel == wheelShapes.end()
                 ? -1 : static_cast<std::int32_t>(wheel - wheelShapes.begin());
+        round[shapes] = ellipsoid.sphere ? 1u : 0u;
         double *shape = shapeOf[shapes++];
         shape[0] = ellipsoid.position.x;
         shape[1] = ellipsoid.position.y;
@@ -4016,7 +4020,8 @@ bool FillDistanceShapes(
     return FillDistanceShapes(
             vehicle, configuration->distanceShapeCount,
             configuration->distanceShapes, configuration->distanceShapeSources,
-            configuration->distanceShapeWheels, *bodyBoundRadius, error);
+            configuration->distanceShapeWheels, configuration->distanceShapeRound,
+            *bodyBoundRadius, error);
 }
 
 // The body sphere around walls: at the centre of the shapes' box, as wide as
@@ -4106,11 +4111,11 @@ bool FillOtherCars(const ReplaySimulationDefinition &definition,
         const VehicleSimulationDefinition &vehicle = definition.otherCars[index].vehicle;
         simulation::CudaSearchOtherCar &car = evaluator->otherCars[index];
         if (!FillDistanceShapes(vehicle, car.shapeCount, car.shapes, car.shapeSources,
-                                car.shapeWheels, car.radius, error)) {
+                                car.shapeWheels, car.shapeRound, car.radius, error)) {
             return false;
         }
         FillBodySphere(car.shapes, car.shapeCount, car.bodyCenter, &car.bodyRadius);
-        const std::array<GmVec3, 4> radii = WheelShapeRadii(vehicle);
+        const std::array<GmVec3, 4> radii = WheelShapeRadii(vehicle, car.wheelRound);
         for (std::size_t wheel = 0u; wheel < radii.size(); ++wheel) {
             car.wheelRadii[wheel][0] = radii[wheel].x;
             car.wheelRadii[wheel][1] = radii[wheel].y;

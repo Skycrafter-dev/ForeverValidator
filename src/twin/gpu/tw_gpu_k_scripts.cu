@@ -148,7 +148,7 @@ __device__ void BeginScripts(const ScriptRun &run, std::uint32_t lane, const Dev
     l.clips.carCount = 1u;
     l.clips.models = nullptr;
     l.clips.shapes = nullptr;   // (packs.shapes)
-    l.clips.scales = &l.car.scale;
+    l.clips.scales = nullptr;   // (ScriptedCar::scale)
     l.clips.magnets = 0u;
     l.packs = packs;
     l.packs.k = &l.Car();
@@ -268,7 +268,7 @@ __device__ ScriptedCar CarOfScripts(const ScriptRun &run, std::uint32_t lane) {
     ScriptLane &l = LaneOf(run, lane);
     const auto &wheels = l.car.state.vehicle.wheels.values;
     static_assert(sizeof l.car.state.body.current.rotation == 9u * sizeof(float) && sizeof wheels[0].restPose == 12u * sizeof(float));
-    return {&l.car.state.body.current.rotation, {&wheels[0].restPose, &wheels[1].restPose, &wheels[2].restPose, &wheels[3].restPose}, &l.afterStep, l.car.scale, l.run.car->car, l.respawnsAfterStep, l.car.state.race.progress.raceGivenUp,
+    return {&l.car.state.body.current.rotation, {&wheels[0].restPose, &wheels[1].restPose, &wheels[2].restPose, &wheels[3].restPose}, &l.afterStep, {l.car.scale.x, l.car.scale.y, l.car.scale.z}, l.run.car->car, l.respawnsAfterStep, l.car.state.race.progress.raceGivenUp,
             l.car.failed != 0u || l.run.Failed()};
 }
 

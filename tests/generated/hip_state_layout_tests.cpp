@@ -44,7 +44,7 @@ ReplaySimulationInstanceClone BuildState() {
     state.runtime.vehicle.raceClips.crossing = 7u;
     state.runtime.vehicle.raceClips.waited = 2u;
     state.runtime.vehicle.raceClips.distance = 1234.5f;
-    state.runtime.vehicle.carScale = {0.5f, 0.5f, 0.5f};
+    state.runtime.vehicle.carScale = {0.5f, 2.0f, -1.0f};
     state.runtime.vehicle.gravity = {1.0f, -2.0f, 3.0f};
     state.runtime.vehicle.raceStartTimeMs = 2600u;
     state.race.checkpointSlotsPassed = {1u, 0u, 1u, 0u};
@@ -111,8 +111,8 @@ int main() {
                          is.vehicle.parkedSetups == was.vehicle.parkedSetups);
     same &= kept("the race's start", is.vehicle.raceStartTimeMs == 2600u);
     same &= kept("the car's size", is.vehicle.carScale.x == 0.5f &&
-                                     is.vehicle.carScale.y == 0.5f &&
-                                     is.vehicle.carScale.z == 0.5f);
+                                     is.vehicle.carScale.y == 2.0f &&
+                                     is.vehicle.carScale.z == -1.0f);
     same &= kept("the gravity", is.vehicle.gravity.x == 1.0f &&
                                         is.vehicle.gravity.y == -2.0f &&
                                         is.vehicle.gravity.z == 3.0f);

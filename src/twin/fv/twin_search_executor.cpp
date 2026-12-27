@@ -461,7 +461,7 @@ public:
         vehicle.wheels.count = 4u;
         const tw::model::TwinRaceClips *const clips = view->clips;
         const float scale = clips != nullptr && clips->scales != nullptr ? clips->scales[s.raceClips.setup] : 1.0f;
-        state.raceClips.carScale = scale;
+        state.raceClips.carScale = {scale, scale, scale};
         const std::uint32_t car = clips != nullptr && clips->models != nullptr ? clips->models[s.raceClips.setup] : 0u;
         state.raceClips.car = static_cast<std::uint16_t>(car);
         if (clips != nullptr && clips->blocks != nullptr) {

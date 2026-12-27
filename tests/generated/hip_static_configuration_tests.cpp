@@ -353,7 +353,8 @@ bool CheckCarSize() {
         std::memcpy(&wheelShape, shapes + sizeof(body), sizeof(wheelShape));
         std::memcpy(&body, shapes + 4u * sizeof(body), sizeof(body));
         const VehicleWheelDefinition &wheel = header.wheels.wheels[1];
-        if (header.collisionShapes.count != 5u || header.carScale != scale ||
+        if (header.collisionShapes.count != 5u || header.carScale.x != scale ||
+            header.carScale.y != scale || header.carScale.z != scale ||
             wheel.restSurfacePose.translation.y != -0.5f * scale ||
             wheel.rollingRadius != 0.4f ||
             body.localBounds.halfExtents.z != 2.0f * scale ||

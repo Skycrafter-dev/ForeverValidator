@@ -258,6 +258,20 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
                         const PhysicsSandboxStateView &state, bool atTickEnd) {
     namespace metric = car_trigger_distance;
     const auto vec = [](const Vector3 &v) { return metric::Vec{v.x, v.y, v.z}; };
+    const auto times = [](const Vector3 &a, const Vector3 &b) {
+        return metric::Vec{a.x * b.x, a.y * b.y, a.z * b.z};
+    };
+    // PhysicsSandboxContactCheck::carScale
+    const auto radii = [&](const PhysicsSandboxEllipsoid &shape,
+                           const Vector3 &size) {
+        const float largest = std::max({size.x, size.y, size.z});
+        const metric::Vec grown = times(
+                shape.radii, shape.sphere
+                                     ? Vector3{largest, largest, largest}
+                                     : size);
+        return metric::Vec{std::fabs(grown.x), std::fabs(grown.y),
+                           std::fabs(grown.z)};
+    };
     double nearest = 1.0e300;
     const auto measure = [&](const metric::Pose &pose, std::uint32_t clockMs) {
         for (const auto &trigger : scene.checkpointTriggers) {
@@ -292,10 +306,10 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
                             vec(car.position),
                             {car.rotationX, car.rotationY, car.rotationZ,
                              car.rotationW},
-                            vec(shape.position),
+                            times(shape.position, state.carScale),
                             {shape.rotationX, shape.rotationY, shape.rotationZ,
                              shape.rotationW},
-                            vec(shape.radii)),
+                            radii(shape, state.carScale)),
                     state.blockClockMs);
         }
         return nearest;
@@ -308,7 +322,7 @@ double DistanceToFinish(const PhysicsSandboxSceneView &scene,
             const PhysicsSandboxTransform &at = check.shapes[shape];
             metric::Pose pose{};
             pose.center = vec(at.translation);
-            pose.radii = vec(car[shape].radii);
+            pose.radii = radii(car[shape], check.carScale);
             pose.axisX = vec(at.basisX);
             pose.axisY = vec(at.basisY);
             pose.axisZ = vec(at.basisZ);

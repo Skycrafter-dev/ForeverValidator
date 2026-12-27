@@ -19,7 +19,7 @@ struct ScriptedCar {
     const void *rotation;                // of the body: GmMat3
     const void *wheelRest[4];            // the wheels' poses at rest: GmIso4
     const model::TwinState *afterStep;   // the tick's last step, before the scripts saw it
-    float scale;
+    float scale[3];
     std::uint32_t car;                   // CSceneVehicleCar's kind
     std::uint32_t respawnsAfterStep;
     bool givenUp;

@@ -62,6 +62,8 @@ ENTITIES = (
     "ConditionLocalSpeed",
     "ConditionAngles",
     "ForCarScale",
+    "FarthestScale",
+    "RadiiScale",
     "ConditionSource",
     "ReadPreviousValues",
     "struct TriggerPlace",

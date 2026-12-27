@@ -2146,6 +2146,19 @@ __device__ inline double ForCarScale(double length, float scale) {
     return static_cast<double>(static_cast<float>(length) * scale);
 }
 
+// At least as large as the car is along any axis. A script can turn a size
+// negative, which mirrors the car.
+__device__ inline float FarthestScale(const GmVec3 &scale) {
+    return fmaxf(fmaxf(fabsf(scale.x), fabsf(scale.y)), fabsf(scale.z));
+}
+
+// What the radii of a shape are multiplied by: a round one stays round.
+__device__ inline GmVec3 RadiiScale(const GmVec3 &scale, bool round) {
+    if (!round) return {fabsf(scale.x), fabsf(scale.y), fabsf(scale.z)};
+    const float largest = fabsf(fmaxf(fmaxf(scale.x, scale.y), scale.z));
+    return {largest, largest, largest};
+}
+
 __device__ DeviceConditionValue ConditionSource(
         CudaSearchConditionValue source,
         const CudaCandidatePhysicsState &state,
@@ -2339,6 +2352,7 @@ struct ShapesOfCar {
     const double (*shapes)[10];
     const std::uint32_t *sources;
     const std::int32_t *wheels;
+    const std::uint32_t *round;
     const double *bodyCenter;
     double bodyRadius;
     double radius;
@@ -2348,10 +2362,10 @@ __device__ inline ShapesOfCar CarShapes(
         const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t car) {
     if (car == 0u) {
         return {evaluator.distanceShapeCount, evaluator.distanceShapes, evaluator.distanceShapeSources,
-                evaluator.distanceShapeWheels, evaluator.bodyCenter, evaluator.bodyRadius, evaluator.values[6]};
+                evaluator.distanceShapeWheels, evaluator.distanceShapeRound, evaluator.bodyCenter, evaluator.bodyRadius, evaluator.values[6]};
     }
     const CudaSearchOtherCar &other = evaluator.otherCars[car - 1u];
-    return {other.shapeCount, other.shapes, other.shapeSources, other.shapeWheels,
+    return {other.shapeCount, other.shapes, other.shapeSources, other.shapeWheels, other.shapeRound,
             other.bodyCenter, other.bodyRadius, other.radius};
 }
 
@@ -2367,7 +2381,7 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     const metric::Vec position = asVec(body.position);
     const auto &q = body.rotationQuat;
     const metric::Quat rotation{q.x, q.y, q.z, q.w};
-    const float carScale = state.raceClips.carScale;
+    const GmVec3 carScale = state.raceClips.carScale;
     const ShapesOfCar car = CarShapes(evaluator, state.raceClips.car);
     double best = DBL_MAX;
     for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
@@ -2380,8 +2394,9 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
         const auto count = static_cast<std::uint32_t>(trigger[2]);
         for (std::uint32_t s = 0u; s < car.count; ++s) {
             const double *shape = car.shapes[s];
-            const metric::Vec radii{ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
-                                    ForCarScale(shape[9], carScale)};
+            const GmVec3 radiiScale = RadiiScale(carScale, car.round[s] != 0u);
+            const metric::Vec radii{ForCarScale(shape[7], radiiScale.x), ForCarScale(shape[8], radiiScale.y),
+                                    ForCarScale(shape[9], radiiScale.z)};
             const auto wheel = car.wheels[s];
             metric::Pose pose{};
             if (wheel >= 0) {
@@ -2393,8 +2408,8 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                                          asVec(local.rotation.basisZ), radii);
             } else {
                 pose = metric::BodyPose(position, rotation,
-                                        {ForCarScale(shape[0], carScale), ForCarScale(shape[1], carScale),
-                                         ForCarScale(shape[2], carScale)},
+                                        {ForCarScale(shape[0], carScale.x), ForCarScale(shape[1], carScale.y),
+                                         ForCarScale(shape[2], carScale.z)},
                                         {shape[3], shape[4], shape[5], shape[6]}, radii);
             }
             const auto &c = pose.center;
@@ -2574,11 +2589,14 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
             const std::uint32_t car = state.raceClips.car;
             const float *const other =
                     car == 0u || geometry == nullptr ? nullptr : geometry->otherCars[car - 1u].wheelRadii[wheel];
+            const bool round = geometry != nullptr &&
+                               (car == 0u ? geometry->wheelRound : geometry->otherCars[car - 1u].wheelRound)[wheel] != 0u;
+            const GmVec3 scale = RadiiScale(state.raceClips.carScale, round);
             stack[size - 1u] = {forevervalidator::experimental::WheelShapeDistance(
                     body, onBody,
-                    ForCarScale(other == nullptr ? instruction.x : other[0], state.raceClips.carScale),
-                    ForCarScale(other == nullptr ? instruction.y : other[1], state.raceClips.carScale),
-                    ForCarScale(other == nullptr ? instruction.z : other[2], state.raceClips.carScale),
+                    ForCarScale(other == nullptr ? instruction.x : other[0], scale.x),
+                    ForCarScale(other == nullptr ? instruction.y : other[1], scale.y),
+                    ForCarScale(other == nullptr ? instruction.z : other[2], scale.z),
                     point.x, point.y, point.z)};
             continue;
         }
@@ -2884,16 +2902,16 @@ __device__ inline double TriggerDistance(
         const TriggerPlace &place,
         const Vec &p,
         const GmQuat &rotation,
-        float carScale) {
+        const GmVec3 &carScale) {
     double best = 1e300;
     const std::uint32_t first = static_cast<std::uint32_t>(place.trigger[1]);
     const std::uint32_t count = static_cast<std::uint32_t>(place.trigger[2]);
     for (std::uint32_t s = 0u; s < car.count; ++s) {
         const double *shape = car.shapes[s];
         const Vec center = Add(p, Rotate(rotation.x, rotation.y, rotation.z,
-                                         rotation.w, {ForCarScale(shape[0], carScale),
-                                                      ForCarScale(shape[1], carScale),
-                                                      ForCarScale(shape[2], carScale)}));
+                                         rotation.w, {ForCarScale(shape[0], carScale.x),
+                                                      ForCarScale(shape[1], carScale.y),
+                                                      ForCarScale(shape[2], carScale.z)}));
         // orientation = rotation * shape rotation
         const double ax = rotation.x, ay = rotation.y, az = rotation.z, aw = rotation.w;
         const double bx = shape[3], by = shape[4], bz = shape[5], bw = shape[6];
@@ -2901,8 +2919,9 @@ __device__ inline double TriggerDistance(
         const double oy = aw * by - ax * bz + ay * bw + az * bx;
         const double oz = aw * bz + ax * by - ay * bx + az * bw;
         const double ow = aw * bw - ax * bx - ay * by - az * bz;
-        const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
-                                 ForCarScale(shape[9], carScale)};
+        const GmVec3 radiiScale = RadiiScale(carScale, car.round[s] != 0u);
+        const double radii[3] = {ForCarScale(shape[7], radiiScale.x), ForCarScale(shape[8], radiiScale.y),
+                                 ForCarScale(shape[9], radiiScale.z)};
         const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
         for (std::uint32_t t = first; t < first + count; ++t) {
             Vec corners[3];
@@ -2928,17 +2947,18 @@ __device__ inline bool SlotPassed(const CudaCheckpointSlots &slots,
 // How far the car's shapes reach from its body centre along a unit
 // direction (support function of the ellipsoids; ForeverTAS's Reach).
 __device__ inline double BodyReach(const ShapesOfCar &car,
-                                   const GmQuat &rotation, Vec direction, float carScale) {
+                                   const GmQuat &rotation, Vec direction, const GmVec3 &carScale) {
     const Vec local = Rotate(-rotation.x, -rotation.y, -rotation.z, rotation.w, direction);
     double farthest = 0.0;
     for (std::uint32_t s = 0u; s < car.count; ++s) {
         const double *shape = car.shapes[s];
         const Vec inShape = Rotate(-shape[3], -shape[4], -shape[5], shape[6], local);
-        const Vec scaled{inShape.x * ForCarScale(shape[7], carScale), inShape.y * ForCarScale(shape[8], carScale),
-                         inShape.z * ForCarScale(shape[9], carScale)};
-        const Vec offset{ForCarScale(shape[0], carScale) - car.bodyCenter[0] * carScale,
-                         ForCarScale(shape[1], carScale) - car.bodyCenter[1] * carScale,
-                         ForCarScale(shape[2], carScale) - car.bodyCenter[2] * carScale};
+        const GmVec3 radiiScale = RadiiScale(carScale, car.round[s] != 0u);
+        const Vec scaled{inShape.x * ForCarScale(shape[7], radiiScale.x), inShape.y * ForCarScale(shape[8], radiiScale.y),
+                         inShape.z * ForCarScale(shape[9], radiiScale.z)};
+        const Vec offset{ForCarScale(shape[0], carScale.x) - car.bodyCenter[0] * carScale.x,
+                         ForCarScale(shape[1], carScale.y) - car.bodyCenter[1] * carScale.y,
+                         ForCarScale(shape[2], carScale.z) - car.bodyCenter[2] * carScale.z};
         farthest = fmax(farthest, Dot(offset, local) + sqrt(Dot(scaled, scaled)));
     }
     return farthest;
@@ -2949,10 +2969,10 @@ __device__ inline double BodyReach(const ShapesOfCar &car,
 __device__ inline double AroundDistance(const CudaSearchEvaluatorConfiguration &evaluator,
                                         const ShapesOfCar &car,
                                         std::uint32_t trigger, double straight,
-                                        const Vec &p, const GmQuat &rotation, float carScale) {
+                                        const Vec &p, const GmQuat &rotation, const GmVec3 &carScale) {
     const Vec body = Add(p, Rotate(rotation.x, rotation.y, rotation.z, rotation.w,
-                                   {car.bodyCenter[0] * carScale, car.bodyCenter[1] * carScale,
-                                    car.bodyCenter[2] * carScale}));
+                                   {car.bodyCenter[0] * carScale.x, car.bodyCenter[1] * carScale.y,
+                                    car.bodyCenter[2] * carScale.z}));
     const experimental::around_walls::Path path = experimental::around_walls::PathTo(
             evaluator.aroundWalls + evaluator.aroundWallsOffsets[trigger], body.x, body.y,
             body.z);
@@ -2979,7 +2999,7 @@ __device__ inline double NearestTrigger(
         const CudaCheckpointSlots &passed,
         const Vec &p,
         const GmQuat &rotation,
-        float carScale,
+        const GmVec3 &carScale,
         std::uint32_t blockClockMs,
         const StraightTo &straightTo) {
     const bool anySlot = evaluator.values[0] == 0.0 && evaluator.values[3] < 0.0;
@@ -3030,12 +3050,12 @@ __device__ inline double CarDistance(
         const GmVec3 &position,
         const GmQuat &rotation,
         std::uint32_t carNumber,
-        float carScale,
+        const GmVec3 &carScale,
         std::uint32_t blockClockMs) {
     const Vec p{position.x, position.y, position.z};
     const ShapesOfCar car = CarShapes(evaluator, carNumber);
     return NearestTrigger(evaluator, car, passed, p, rotation, carScale, blockClockMs, [&](const TriggerPlace &place) {
-        const double coarse = place.BoxDistance(p.x, p.y, p.z) - car.radius * carScale;
+        const double coarse = place.BoxDistance(p.x, p.y, p.z) - car.radius * FarthestScale(carScale);
         return coarse > 4.0 ? coarse : TriggerDistance(car, place, p, rotation, carScale);
     });
 }
@@ -3414,7 +3434,7 @@ __device__ __noinline__ double DistanceAtCheck(
     const auto radiiOf = [&](std::uint32_t s) -> const GmVec3 & {
         return shapes[car.sources[s]].localBounds.halfExtents;
     };
-    const float carScale = candidate.raceClips.carScale;
+    const GmVec3 &carScale = candidate.raceClips.carScale;
     return NearestTrigger(evaluator, car, passed, p, candidate.body.current.rotationQuat, carScale,
                           candidate.raceClips.blockClockMs, [&](const TriggerPlace &place) {
         double coarse = 1e300;

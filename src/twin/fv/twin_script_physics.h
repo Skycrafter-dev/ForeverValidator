@@ -67,7 +67,7 @@ public:
     const tw::model::TwinState &State() const;
     // The car as its scripts see it, after the tick.
     const forevervalidator::simulation::CudaCandidatePhysicsState &Car() const;
-    float CarScale() const;
+    GmVec3 CarScale() const;
     std::uint32_t CarModel() const;
     const tw::step::Events &Events() const;             // of the tick
     // The tick between its physics and the scripts' frame after it.
