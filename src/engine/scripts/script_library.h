@@ -328,6 +328,10 @@ private:
         case F::ListFind: {
             const std::uint32_t count = m.Load(list);
             const std::uint32_t values = m.Load(list + 4u);
+            if (m.Type(element).kind == ScriptTypeKind::List) {
+                m.Refuse();
+                break;
+            }
             std::uint32_t found = 0xffffffffu;
             for (std::uint32_t index = 0u; index < count && m.Runs();
                  ++index) {
