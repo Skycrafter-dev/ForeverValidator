@@ -20,6 +20,7 @@
 #define TW_GPU_UTIL_CUH
 #define TW_GPU_ARCH_CUH
 #define TW_GPU_FINISH_H
+#define TW_GPU_SCRIPTS_CUH
 #define __HIPCC__ 1   // (GlobalTimer: wall_clock64)
 #define __device__
 #define __forceinline__ inline
@@ -268,6 +269,7 @@ struct ToyJobs {
     static constexpr bool kSlices = true;
     static constexpr bool kClips = Clips;
     static constexpr bool kOnlySetups = false;
+    static constexpr bool kScripts = false;
     static constexpr int kSaveQuads = 1;
     std::uint32_t count;
     const ToyJob *jobs;
