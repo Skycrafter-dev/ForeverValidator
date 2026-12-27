@@ -2301,6 +2301,7 @@ std::vector<ValidationCaveat> CaveatsOf(
         case Kind::FrameTimes: return of.race.NeedsFrameTimes();
         case Kind::RandomNumbers: return !drive.scriptDraws.empty();
         case Kind::ScriptState: return drive.scriptStart != nullptr;
+        case Kind::PuzzleMap: break;  // not assumed for a run
         }
         return false;
     };
@@ -2322,6 +2323,7 @@ std::vector<ValidationCaveat> CaveatsOf(
             break;
         case Kind::RandomNumbers: drive.scriptDraws.clear(); break;
         case Kind::ScriptState: drive.scriptStart = nullptr; break;
+        case Kind::PuzzleMap: break;
         }
     };
     ValidationOptions exact = options;
@@ -2475,6 +2477,9 @@ Result<ValidationReport> RunReplayValidation(
         report.caveats = CaveatsOf(replayFile, route, prepared, identity,
                                    options, configuration, recorded,
                                    validation.Value());
+        if (report.metadata.playMode == PlayMode::Puzzle) {
+            report.caveats.push_back({ValidationCaveatKind::PuzzleMap});
+        }
     } else if (report.wrongSimulation) {
         report.cause = ToPublicCause(validation.Value().cause);
     }

@@ -37,6 +37,7 @@ struct RecordedReplay {
 };
 
 constexpr RecordedReplay Replays[] = {
+        {"puzzle.Replay.Gbx", "a race on a Puzzle map", MapWorld::Game},
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
          MapWorld::Game},
@@ -194,6 +195,7 @@ struct ExpectedVerdict {
 };
 
 constexpr ExpectedVerdict Caveats[] = {
+        {"puzzle.Replay.Gbx", R"([{"kind":"puzzle_map"}])"},
         {"recorded-countdown.Replay.Gbx",
          R"([{"kind":"countdown_length","recorded_ms":2510,"stock_ms":2600}])"},
         // The car drives as in the game, but 2.0 saved the map.
@@ -614,8 +616,8 @@ bool Recognizes(const std::string &packs, const std::string &maps,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -6:
-    // a sixth of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -8:
+    // an eighth of the replays, so that no test takes long]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -662,7 +664,7 @@ int main(int argc, char **argv) {
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        const std::string sixth = "-" + std::to_string(next++ % 6u + 1u);
+        const std::string eighth = "-" + std::to_string(next++ % 8u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -670,7 +672,7 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *part) {
-            return only.empty() || only == part + sixth;
+            return only.empty() || only == part + eighth;
         };
         if (runs("reference")) {
             passed = Validates(packs, tracks, replay, bytes,

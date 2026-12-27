@@ -217,6 +217,7 @@ const char *ValidationCaveatKindName(ValidationCaveatKind kind) noexcept {
     case ValidationCaveatKind::FrameTimes: return "frame_times";
     case ValidationCaveatKind::RandomNumbers: return "random_numbers";
     case ValidationCaveatKind::ScriptState: return "script_state";
+    case ValidationCaveatKind::PuzzleMap: return "puzzle_map";
     }
     return "unknown";
 }

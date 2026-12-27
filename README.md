@@ -185,6 +185,7 @@ The verdict in the JSON report (`forevervalidator-result-v2`):
 | `frame_times` | frames drawn at other times than one per tick |
 | `random_numbers` | the random numbers that the map's scripts drew |
 | `script_state` | what an earlier try left to the map's scripts |
+| `puzzle_map` | the blocks that the player placed on a Puzzle map, as the replay has them; the game says neither valid nor invalid of such replays |
 
 Each kind comes at most once, and only when the replay is not valid without it.
 
