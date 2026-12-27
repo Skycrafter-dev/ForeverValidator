@@ -45,7 +45,7 @@ constexpr std::size_t MotionSamplesBack = 2u;
 // What a moving block's clock, or the frames, have to give to be the right
 // ones: so many recorded positions more.
 constexpr std::size_t MotionSamplesGained = 5u;
-// So many positions more are enough to compare the clocks.
+// The clocks are compared on so many positions more at first.
 constexpr std::size_t MotionSamplesFollowed = 20u;
 // The clocks that come closest are tried with every way the game can have
 // drawn its frames, and at most so many drives are followed at a time.
@@ -492,25 +492,38 @@ private:
                 tried.push_back({clockMs, RunWithClock(best, clockMs)});
             }
         }
-        std::stable_sort(tried.begin(), tried.end(),
-                         [](const ClockRun &left, const ClockRun &right) {
-                             return left.run.exactSamples !=
-                                                    right.run.exactSamples
-                                     ? left.run.exactSamples >
-                                               right.run.exactSamples
-                                     : left.run.missedBy < right.run.missedBy;
-                         });
+        std::stable_sort(tried.begin(), tried.end(), IsCloser);
+        // Those that repeat all of that go on until one repeats the race.
+        const std::size_t last = best.exactSamples + MotionSamplesFollowed;
+        auto one = tried.begin();
+        for (; last < samples_.size() && one != tried.end() &&
+               one->run.exactSamples == last;
+             ++one) {
+            one->run = RunWithClock(best, one->clockMs, samples_.size());
+            if (one->run.exactSamples == samples_.size()) {
+                std::rotate(tried.begin(), one, one + 1);
+                return tried;
+            }
+        }
+        std::stable_sort(tried.begin(), one, IsCloser);
         return tried;
+    }
+
+    static bool IsCloser(const ClockRun &left, const ClockRun &right) {
+        return left.run.exactSamples != right.run.exactSamples
+                       ? left.run.exactSamples > right.run.exactSamples
+                       : left.run.missedBy < right.run.missedBy;
     }
 
     // From a little before the first position that is not given. Leaves the
     // clock as it was.
-    DriveRun RunWithClock(const DriveRun &best, std::uint32_t clockMs) {
+    DriveRun RunWithClock(const DriveRun &best, std::uint32_t clockMs,
+                          std::size_t samplesMore = MotionSamplesFollowed) {
         const CrossingStart start = MotionStart(best, clockMs);
         const std::uint32_t nowMs =
                 std::exchange(definition_.raceClockMs, clockMs);
         const std::size_t followed = std::exchange(
-                followedSamples_, best.exactSamples + MotionSamplesFollowed);
+                followedSamples_, best.exactSamples + samplesMore);
         DriveRun run = ContinueFrom(start, best.crossings);
         followedSamples_ = followed;
         definition_.raceClockMs = nowMs;
