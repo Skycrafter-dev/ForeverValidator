@@ -98,6 +98,8 @@ struct CHmsZoneDynamic : CHmsZone {
             void);
     void ComputeCollisionResponse(
             CHmsCollisionBuffer &collisionBuffer);
+    void ComputeCollisionResponseOptimizedCpu(
+            void);
     void PhysicsStep2(
             void);
     void PhysicsStep2OptimizedCpu(

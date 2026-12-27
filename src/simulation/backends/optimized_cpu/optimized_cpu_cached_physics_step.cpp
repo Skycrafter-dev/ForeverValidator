@@ -65,7 +65,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
         CHmsCorpus *corpus = dynamicCorpuses_[corpusIndex];
         if (!corpus->IsExcludedFromInitialForcePass()) {
             computeForces(corpus, dt);
-            corpus->Dynamics()->DoPreCollisionDynamic(dt);
+            corpus->Dynamics()->DoPreCollisionDynamicOptimizedCpu(dt);
         }
     }
     collisionManagerZone_->PrepareCollisions();
@@ -90,7 +90,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                 collisionBuffer_.Clear();
                 detectCollisions(
                         *collisionManagerZone, collisionBuffer_, corpus);
-                ComputeCollisionResponse();
+                ComputeCollisionResponseOptimizedCpu();
                 continue;
             }
             if (!dyna->IsDynamicActive()) {
@@ -126,11 +126,11 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                      remainingSplitCount--) {
                     NotifyBeforeCollisionSubstep(*corpus, splitDt);
                     computeForces(corpus, splitDt);
-                    dyna->DoPreCollisionDynamic(splitDt);
+                    dyna->DoPreCollisionDynamicOptimizedCpu(splitDt);
                     collisionBuffer_.Clear();
                     detectCollisions(
                             *collisionManagerZone, collisionBuffer_, corpus);
-                    ComputeCollisionResponse();
+                    ComputeCollisionResponseOptimizedCpu();
                     dyna->DoPostCollisionDynamic();
                     NotifyAfterCollisionSubstep(*corpus, splitDt);
                     remainingDt = ((remainingDt) - (splitDt));
@@ -139,11 +139,11 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
 
             NotifyBeforeCollisionSubstep(*corpus, remainingDt);
             computeForces(corpus, remainingDt);
-            dyna->DoPreCollisionDynamic(remainingDt);
+            dyna->DoPreCollisionDynamicOptimizedCpu(remainingDt);
             collisionBuffer_.Clear();
             detectCollisions(
                     *collisionManagerZone, collisionBuffer_, corpus);
-            ComputeCollisionResponse();
+            ComputeCollisionResponseOptimizedCpu();
             dyna->DoPostCollisionDynamic();
             NotifyAfterCollisionSubstep(*corpus, remainingDt);
             dyna->CopyTempToState();

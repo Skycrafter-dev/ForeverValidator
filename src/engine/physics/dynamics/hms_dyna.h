@@ -115,6 +115,8 @@ struct CHmsDyna {
             float dt) const;
     void DoPreCollisionDynamic(
             float dt);
+    void DoPreCollisionDynamicOptimizedCpu(
+            float dt);
     void AddImpulse(
             const GmVec3 &impulse,
             const GmVec3 &point);
