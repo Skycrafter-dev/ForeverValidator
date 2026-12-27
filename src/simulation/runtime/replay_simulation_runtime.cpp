@@ -979,7 +979,9 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return execution;
     }
-    if (!state.definition->optimizedCpuStadiumSpecializationsEnabled) {
+    if (state.stuntsEnabled
+                ? !state.definition->optimizedCpuStadiumSpecializationsEnabled
+                : !state.definition->optimizedCpuNativeStepEnabled) {
         // The processor's rounding and square root hold for every car.
         const Binary32::NativeSqrtScope nativeMath;
         return StepOptimizedCpu(tick);
@@ -1013,13 +1015,11 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
 
     state.BeforePhysics(tick, execution);
 
-    if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {
-        state.optimizedCpuVehicleForces.BeginTick(
-                car,
-                forevervalidator::simulation::
-                        OptimizedCpuBinary32MathPath::X86Sse2,
-                enabledComputeForcesCallback);
-    }
+    state.optimizedCpuVehicleForces.BeginTick(
+            car,
+            forevervalidator::simulation::
+                    OptimizedCpuBinary32MathPath::X86Sse2,
+            enabledComputeForcesCallback);
     state.BeginContactChecks();
     if (state.optimizedCpuStaticTransforms != nullptr &&
         state.optimizedCpuStaticTransforms->IsCertifiedFor(
