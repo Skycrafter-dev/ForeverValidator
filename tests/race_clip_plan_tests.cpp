@@ -537,6 +537,18 @@ void ParameterSets() {
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
 
+    constexpr std::uint16_t MaterialOfTyres = 243u;
+    const auto followsTyres = [&](std::uint32_t material) {
+        triggers.parameterSets[1].changes[0] = {MaterialOfTyres, Operation::Set,
+                                                0.0f, material, {}};
+        return RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20);
+    };
+    Check(followsTyres(EPlugSurfaceMaterialId_Rubber) &&
+                  followsTyres(EPlugSurfaceMaterialId_Ice),
+          "tyres of ice touch the road like those of rubber");
+    Check(!followsTyres(EPlugSurfaceMaterialId_Concrete) && !followsTyres(800u),
+          "other tyres are not followed");
+
     triggers.parameterSets[1].changes[0] = {ScaleOfCar, Operation::Set, 0.5f,
                                             0u, {}};
     Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),

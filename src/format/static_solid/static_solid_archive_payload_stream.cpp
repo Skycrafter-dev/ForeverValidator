@@ -28,10 +28,10 @@
 #include "format/static_solid/static_solid_descriptor_dependency_queue.h"
 #include "format/static_solid/static_solid_external_node_paths.h"
 #include "format/static_solid/static_solid_loose_trees.h"
+#include "format/static_solid/static_solid_tree_storage.h"
 #include "format/archive/tmnf_archive_ids.h"
 static constexpr size_t StaticSolidArchiveSharedNameCacheCapacity = 128u;
 // Each nested node is a level of the parser's own recursion.
-static constexpr u32 StaticSolidArchiveMaximumNodeDepth = 128u;
 static constexpr size_t StaticSolidLooseTreeNameLimit = 0x10000u;
 
 namespace {
@@ -296,7 +296,7 @@ int StaticSolidArchiveStream::SkipOrBreakUnknownChunk(
 }
 
 int StaticSolidArchiveStream::ParseEmbeddedNodeArchive(u32 classId) {
-    if (archiveNodeDepth >= StaticSolidArchiveMaximumNodeDepth) {
+    if (archiveNodeDepth >= StaticSolidMaximumTreeDepth) {
         return 0;
     }
     ++archiveNodeDepth;
@@ -394,7 +394,7 @@ int StaticSolidArchiveStream::ParseNodeArchiveInternal(
         u32 classId,
         int nested,
         int applyFeedback) {
-    if (archiveNodeDepth >= StaticSolidArchiveMaximumNodeDepth) {
+    if (archiveNodeDepth >= StaticSolidMaximumTreeDepth) {
         return 0;
     }
     ++archiveNodeDepth;

@@ -65,6 +65,9 @@ inline constexpr std::uint32_t MaximumCarChanges = 6u;
 // Whether two setups agree in everything a map can change, bit for bit.
 bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b);
 
+// Equal for setups that SameRaceCar finds equal.
+std::uint64_t RaceCarKey(const RaceCarSetup &setup);
+
 // A car with a value for everything a map can change, for asking what a map's
 // changes lead to before the car is known.
 RaceCarSetup AnyRaceCar();

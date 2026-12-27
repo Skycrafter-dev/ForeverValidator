@@ -765,11 +765,15 @@ ValidationFailureReason PreloadReason(ReplayChallengePreloadResult result) {
 }
 
 // What a map that does not load can fail from, for its diagnostic.
-std::string NotSimulatedText(const ReplayFile &replay,
+std::string NotSimulatedText(const std::vector<TMUnlimiterFeature> &features,
                              const std::vector<std::string> &missingBlocks) {
     std::string text;
-    for (const TMUnlimiterFeature feature :
-         NotSimulated(replay, SimulationBackend::OptimizedCpu)) {
+    for (const TMUnlimiterFeature feature : features) {
+        // These keep no map from loading.
+        if (feature == TMUnlimiterFeature::Magnets ||
+            feature == TMUnlimiterFeature::CarCollisions) {
+            continue;
+        }
         text += text.empty() ? "; TMUnlimiter content not simulated: " : ", ";
         text += TMUnlimiterFeatureName(feature);
     }
@@ -800,7 +804,9 @@ ValidationError PreloadError(
             PreloadReason(result),
             identity,
             ("replay challenge preload failed" +
-             NotSimulatedText(replay, missingBlocks))
+             NotSimulatedText(
+                     NotSimulated(replay, SimulationBackend::OptimizedCpu),
+                     missingBlocks))
                     .c_str());
 }
 
@@ -2972,6 +2978,16 @@ struct PhysicsSandbox::Impl {
                 definition,
                 controlPlan->Tick(0u),
                 inputMetadata.validationSeed);
+        if (start == ReplaySimulationRunResult::MapStartUnavailable) {
+            deterministicScope.Restore();
+            const PhysicsSandboxRaceRules &rules = scene->raceRules;
+            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
+                                 ("sandbox map has no start" +
+                                  NotSimulatedText(rules.notSimulated,
+                                                   rules.missingBlocks))
+                                         .c_str()));
+        }
         if (start != ReplaySimulationRunResult::Success) {
             deterministicScope.Restore();
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
@@ -4293,7 +4309,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                             PhysicsSandboxErrorCode::MapLoadingFailed,
                             ("sandbox map could not be loaded" +
                              NotSimulatedText(
-                                     replay,
+                                     NotSimulated(
+                                             replay,
+                                             SimulationBackend::OptimizedCpu),
                                      prepared.Value().missingBlocks))
                                     .c_str(),
                             std::move(error)));

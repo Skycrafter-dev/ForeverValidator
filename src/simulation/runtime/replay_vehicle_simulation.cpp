@@ -123,16 +123,7 @@ void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
     return;
   }
   // The first setup is the race's own car as it is made, which has its tuning.
-  clipTunings_.reserve(plan.setups.size() - 1u);
-  for (std::size_t index = 1u; index < plan.setups.size(); ++index) {
-    auto clipTuning = std::make_unique<ClipTuning>();
-    clipTuning->tuning.ResetToDefaults();
-    clipTuning->unusedStruct.ResetSimulationState();
-    clipTuning->installation.Install(plan.setups[index].tuning,
-                                     clipTuning->tuning,
-                                     clipTuning->unusedStruct);
-    clipTunings_.push_back(std::move(clipTuning));
-  }
+  clipTunings_.resize(plan.setups.size() - 1u);
   if (plan.scripts != nullptr) {
     scripts_ = std::make_unique<ReplayVehicleScripts>(plan, *this);
     if (plan.scripts->Handles(
@@ -372,16 +363,29 @@ ReplayVehicleSimulation::ScriptPlayer(std::uint32_t timeMs,
 }
 
 CSceneVehicleCarTuning &
+ReplayVehicleSimulation::ClipTuningOf(std::size_t setup) const {
+  std::unique_ptr<ClipTuning> &clipTuning = clipTunings_[setup - 1u];
+  if (clipTuning == nullptr) {
+    clipTuning = std::make_unique<ClipTuning>();
+    clipTuning->tuning.ResetToDefaults();
+    clipTuning->unusedStruct.ResetSimulationState();
+    clipTuning->installation.Install(raceClips_->setups[setup].tuning,
+                                     clipTuning->tuning,
+                                     clipTuning->unusedStruct);
+  }
+  return clipTuning->tuning;
+}
+
+CSceneVehicleCarTuning &
 ReplayVehicleSimulation::TuningOf(std::size_t setup) noexcept {
-  return setup == 0u ? vehicles_.front()->tuning
-                     : clipTunings_[setup - 1u]->tuning;
+  return setup == 0u ? vehicles_.front()->tuning : ClipTuningOf(setup);
 }
 
 const CSceneVehicleCarTuning &
 ReplayVehicleSimulation::CurrentTuning() const noexcept {
   return raceClipProgress_.setup == 0u
              ? vehicles_.front()->tuning
-             : clipTunings_[raceClipProgress_.setup - 1u]->tuning;
+             : ClipTuningOf(raceClipProgress_.setup);
 }
 
 void ReplayVehicleSimulation::InstallCurrentSetup() noexcept {
