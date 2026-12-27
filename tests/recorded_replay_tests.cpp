@@ -306,23 +306,23 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
-// A PC without the player's file of a map builds another one, and its number
-// says so; the same files give the same number.
-bool FingerprintTellsMaps(const std::string &packs, const std::string &tracks,
+// A replay opened before the player has the map's file and again after: the
+// file counts at once, and the number of the map says that it is another one.
+bool TakesPlayerFileLater(const std::string &packs, const std::string &tracks,
                           const std::string &path) {
     const auto fail = [](const std::string &problem) {
-        std::cerr << "a map's fingerprint: " << problem << '\n';
+        std::cerr << "a map file that comes later: " << problem << '\n';
         return false;
     };
     const AssetBytes bytes = ReadBytes(path);
     std::uint64_t fingerprints[3] = {};
     for (std::size_t load = 0u; load < 3u; ++load) {
-        auto source = OpenInstalledPackDirectory(packs, {}, tracks);
+        const bool hasFile = load > 0u;
+        auto source = OpenInstalledPackDirectory(
+                packs, {}, hasFile ? tracks : tracks + "/none");
         if (!source) return fail(source.Error().diagnostic);
         PhysicsSandboxOptions options;
         options.backend = SimulationBackend::OptimizedCpu;
-        // With its world given, a map is built from the replay alone.
-        if (load == 2u) options.mapWorld = MapWorld::TMUnlimiter;
         auto created =
                 CreatePhysicsSandbox(std::move(source).Value(), options);
         if (!created) return fail(created.Error().diagnostic);
@@ -332,13 +332,17 @@ bool FingerprintTellsMaps(const std::string &packs, const std::string &tracks,
         if (!loaded) return fail(loaded.Error().diagnostic);
         const auto scene = sandbox.ReadScene();
         if (!scene) return fail(scene.Error().diagnostic);
-        fingerprints[load] = scene.Value().raceRules.mapFingerprint;
+        const PhysicsSandboxRaceRules &rules = scene.Value().raceRules;
+        if (rules.usesPlayerMapFile != hasFile) {
+            return fail(hasFile ? "not used" : "used without being there");
+        }
+        fingerprints[load] = rules.mapFingerprint;
     }
-    if (fingerprints[0] == 0u || fingerprints[0] != fingerprints[1]) {
-        return fail("is not the same for the same files");
+    if (fingerprints[1] == 0u || fingerprints[1] != fingerprints[2]) {
+        return fail("the same map has two fingerprints");
     }
-    if (fingerprints[0] == fingerprints[2]) {
-        return fail("is the same without the player's file");
+    if (fingerprints[0] == fingerprints[1]) {
+        return fail("two maps have the same fingerprint");
     }
     return true;
 }
@@ -529,7 +533,7 @@ int main(int argc, char **argv) {
                  passed;
     }
     if (only.empty() || only == "maps") {
-        passed = FingerprintTellsMaps(
+        passed = TakesPlayerFileLater(
                          packs, tracks,
                          std::string(argv[1]) +
                                  "/tmunlimiter-07-inverted.Replay.Gbx") &&

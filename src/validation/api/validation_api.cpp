@@ -1995,6 +1995,10 @@ struct RecordedMap {
     EMapWorld world = EMapWorld::Game;
     // Set when only the player's own file of the map has all of it.
     std::optional<PlayerMap> playerFile;
+    // Whether the recording is repeated on it, and else the player's file that
+    // was tried for more of the map.
+    bool repeats = false;
+    std::string triedFile;
 };
 
 // Validates in the recorded world, and when that does not repeat the recording
@@ -2018,10 +2022,14 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
         return approximate ? result.status == ReplayValidationStatus::Valid
                            : ReproducesRecording(result);
     };
-    if (validation && repeats(validation.Value().validation)) return validation;
+    if (validation && repeats(validation.Value().validation)) {
+        recorded->repeats = true;
+        return validation;
+    }
     std::optional<PlayerMap> playerFile =
             MapFromPlayerFile(context, replay);
     if (!playerFile.has_value()) return validation;
+    recorded->triedFile = playerFile->path;
     CGameCtnReplayMapInput stored = replay.MapInput();
     replay.SetMapInput(playerFile->map);
     EMapWorld world = EMapWorld::Game;
@@ -2453,6 +2461,12 @@ public:
     void Add(std::uint64_t replayFingerprint, RecordedMap map) {
         constexpr std::size_t Limit = 256u;
         const std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &entry : known_) {
+            if (entry.first == replayFingerprint) {
+                entry.second = std::move(map);
+                return;
+            }
+        }
         if (known_.size() >= Limit) known_.erase(known_.begin());
         known_.emplace_back(replayFingerprint, std::move(map));
     }
@@ -2467,6 +2481,24 @@ KnownRecordedMaps &KnownMaps() {
     return maps;
 }
 
+// The remembered answer. One that does not repeat the recording is asked again
+// once the player has a file of the map that was not tried: they put it into
+// their folder after they opened the replay.
+std::optional<RecordedMap> FindKnownMap(const ValidationState &context,
+                                        const ReplayFile &replay,
+                                        std::uint64_t replayFingerprint) {
+    std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint);
+    if (known.has_value() && !known->repeats &&
+        !known->playerFile.has_value()) {
+        const std::optional<PlayerMap> file =
+                MapFromPlayerFile(context, replay);
+        if (file.has_value() && file->path != known->triedFile) {
+            return std::nullopt;
+        }
+    }
+    return known;
+}
+
 // How the map was when a replay was recorded; `replay` gets the player's map
 // file when that is it. Every sandbox of a replay asks (the race view, each
 // search thread), so the answer is remembered.
@@ -2477,7 +2509,8 @@ RecordedMap MapOfRecording(
         const ReplayAssetRoute &route,
         const PreparedAssets &prepared,
         const ReplayIdentity &identity) {
-    if (std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint)) {
+    if (std::optional<RecordedMap> known =
+                FindKnownMap(context, replay, replayFingerprint)) {
         if (known->playerFile.has_value()) {
             replay.SetMapInput(known->playerFile->map);
         }
@@ -2485,7 +2518,8 @@ RecordedMap MapOfRecording(
     }
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
-    RecordedMap recorded{ExpectedWorld(replay, prepared), std::nullopt};
+    RecordedMap recorded{ExpectedWorld(replay, prepared), std::nullopt,
+                         false, {}};
     bool decided = false;
     {
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
@@ -4118,8 +4152,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 !impl_->options.mapWorld.has_value() && !standaloneChallenge &&
                 replay.HasValidationInput();
         const std::uint64_t replayFingerprint = Fingerprint(replayBytes);
-        const std::optional<RecordedMap> known =
-                KnownMaps().Find(replayFingerprint);
+        const std::optional<RecordedMap> known = FindKnownMap(
+                impl_->validationState, replay, replayFingerprint);
         const bool asksForMap =
                 recordingDecidesMap &&
                 preloadResult == ReplayChallengePreloadResult::Success &&
@@ -4134,7 +4168,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
             !impl_->options.mapWorld.has_value()) {
-            RecordedMap recorded{mapInput.World(), std::nullopt};
+            RecordedMap recorded{mapInput.World(), std::nullopt, false, {}};
             if (asksForMap) {
                 recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
@@ -4228,7 +4262,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     start, checksMap);
             if (checksMap && drive.repeats) {
                 KnownMaps().Add(replayFingerprint,
-                                {mapInput.World(), std::nullopt});
+                                {mapInput.World(), std::nullopt, true, {}});
             } else if (checksMap) {
                 const RecordedMap recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
