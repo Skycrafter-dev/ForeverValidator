@@ -2,7 +2,6 @@
 namespace {
 
 constexpr float ReplayValidationDeviationThreshold = 0.1f;
-constexpr std::int64_t ReplayValidationRaceTimeToleranceMs = 10;
 
 void SetInvalidComparison(
         ReplayValidationComparison &comparison,

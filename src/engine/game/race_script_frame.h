@@ -72,6 +72,7 @@ public:
         namespace host = forevervalidator::scripts::host_memory;
         if (!Good(machine_.Initialise())) return false;
         Host(host::FrameTime) = timeMs;
+        TakeFromPlace();
         const std::uint32_t clip = Constant(
                 facts_.challenge +
                 forevervalidator::scripts::challenge_record::GlobalClip);
@@ -89,6 +90,22 @@ public:
         Host(host::LastClip) = 0u;
         Host(host::StartedClips) = 0u;
         Host(host::StartedClips + 4u) = 0u;
+        TakeFromPlace();
+    }
+
+    // After every step of the game, with what the car had before it moved.
+    FV_SCRIPT_HD void Stepped(const GmMat3 &rotation, const GmVec3 &position) {
+        namespace host = forevervalidator::scripts::host_memory;
+        constexpr std::uint32_t Words = host::CarPlaceWords;
+        const float *turn = reinterpret_cast<const float *>(&rotation);
+        const float *place = reinterpret_cast<const float *>(&position);
+        for (std::uint32_t word = 0u; word < Words; ++word) {
+            std::uint32_t &last =
+                    Host(host::CarPlaces + 4u * (Words + word));
+            Host(host::CarPlaces + 4u * word) = last;
+            last = forevervalidator::scripts::math::BitsOf(
+                    word < 9u ? turn[word] : place[word - 9u]);
+        }
     }
 
     // One of the events that the game itself calls, only in the module without
@@ -214,6 +231,18 @@ public:
     }
 
 private:
+    FV_SCRIPT_HD void TakeFromPlace() {
+        namespace host = forevervalidator::scripts::host_memory;
+        const std::uint32_t One =
+                forevervalidator::scripts::math::BitsOf(1.0f);
+        for (std::uint32_t word = 0u; word < 2u * host::CarPlaceWords;
+             ++word) {
+            const std::uint32_t number = word % host::CarPlaceWords;
+            Host(host::CarPlaces + 4u * word) =
+                    number == 0u || number == 4u || number == 8u ? One : 0u;
+        }
+    }
+
     using Result = forevervalidator::scripts::ScriptResult;
 
     FV_SCRIPT_HD bool Good(Result result) const {

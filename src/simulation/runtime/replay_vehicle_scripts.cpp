@@ -49,8 +49,9 @@ public:
                               std::uint32_t offset) {
         switch (object) {
         case scripts::HostObject::Car:
-            return scripts::fields::OfCar(RaceScriptCarAccess(vehicle_.Car()),
-                                          offset);
+            return scripts::fields::OfCar(
+                    RaceScriptCarAccess(vehicle_.Car()),
+                    scripts_.CarPlaces(), offset);
         case scripts::HostObject::Dyna:
             return scripts::fields::OfDyna(
                     body_.Dyna().WriteState(), body_.Dyna().CurrentState(),
@@ -99,7 +100,11 @@ public:
         return vehicle_.ContactTreeLetter(car, index);
     }
     void ChangeBlock(std::uint32_t record) { scripts_.PlaceBlock(record); }
-    bool Respawn() { return vehicle_.RespawnByScript(body_); }
+    bool Respawn() {
+        if (!vehicle_.RespawnByScript(body_)) return false;
+        scripts_.RespawnedByScript();
+        return true;
+    }
     bool GiveUp() { return false; }
     bool Scale(const scripts::geometry::Vector &) { return false; }
     bool SetSpawnRotation(bool respawn,
@@ -242,6 +247,15 @@ bool ReplayVehicleScripts::Contact(RaceScriptContact &contact,
     return handled;
 }
 
+void ReplayVehicleScripts::Stepped(ReplayVehicleBody &body) {
+    Race race(*this, vehicle_, body);
+    const CHmsDyna::CHmsStateDyna &before = body.Dyna().WriteState();
+    RaceScripts<Race>(program_, plan_.scripts->facts,
+                      plan_.scripts->groups.data(), tables_, memory_.data(),
+                      stack_.data(), race)
+            .Stepped(before.rotation, before.position);
+}
+
 void ReplayVehicleScripts::Respawn(ReplayVehicleBody &body) {
     ++respawnCount_;
     Race race(*this, vehicle_, body);
@@ -332,6 +346,7 @@ void ReplayVehicleScripts::Capture(RuntimeClone &clone) const {
 void ReplayVehicleScripts::Restore(const RuntimeClone &clone) {
     std::copy(clone.memory.begin(), clone.memory.end(), memory_.begin());
     respawnCount_ = clone.respawnCount;
+    ownRespawns_ = 0u;
     stopped_ = clone.stopped;
     bool changed = blocksChanged_;
     for (std::size_t index = 0u; index < changeable_.size() && !changed;

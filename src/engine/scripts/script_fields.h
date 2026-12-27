@@ -135,7 +135,6 @@ FV_SCRIPT_HD inline ScriptField OfCarState(const State &state,
     FV_SCRIPT_MEMBER(32u, state.surfaceFeedbackAccumulator, false)
     FV_SCRIPT_MEMBER(36u, state.feedbackSideSpringValue, false)
     FV_SCRIPT_MEMBER(40u, state.feedbackForwardSpringValue, false)
-    FV_SCRIPT_MEMBER(52u, state.corpusIso, false)
     FV_SCRIPT_MEMBER(108u, state.localLinearSpeed, false)
     FV_SCRIPT_MEMBER(128u, state.engineInputMemory, false)
     FV_SCRIPT_FLAG(132u, state.airControlRefreshMemory, false)
@@ -164,9 +163,25 @@ FV_SCRIPT_HD inline ScriptField OfEngine(const Engine &engine,
 }
 
 // VehicleCar. The game also has the car as it draws it, between the last two
-// steps; here a frame shows the car right after a step.
+// steps; here a frame shows the car right after a step. `places` are
+// host_memory::CarPlaces.
 template <class Car>
-FV_SCRIPT_HD inline ScriptField OfCar(const Car &car, std::uint32_t offset) {
+FV_SCRIPT_HD inline ScriptField OfCar(const Car &car,
+                                      const std::uint32_t *places,
+                                      std::uint32_t offset) {
+    constexpr std::uint32_t PlaceBytes = 48u;
+    constexpr std::uint32_t Before = 760u + 52u;
+    constexpr std::uint32_t Now = 928u + 52u;
+    constexpr std::uint32_t Shown = 1096u + 52u;
+    if (offset - Before < PlaceBytes) {
+        return Word(*places, offset - Before, false);
+    }
+    if (offset - Now < PlaceBytes) {
+        return Word(*places, PlaceBytes + offset - Now, false);
+    }
+    if (offset - Shown < PlaceBytes) {
+        return Word(*places, PlaceBytes + offset - Shown, false);
+    }
     FV_SCRIPT_MEMBER(80u, car.controls.lowSpeedGateA, true)
     FV_SCRIPT_MEMBER(84u, car.controls.lowSpeedGateB, true)
     FV_SCRIPT_MEMBER(88u, car.controls.steeringControl, true)

@@ -385,6 +385,16 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         return 1u + static_cast<std::uint32_t>(found.second - found.first);
     }
 
+    void AfterScriptedStep(const ReplayControlTick &tick,
+                           ReplaySimulationStepExecution &execution) {
+        vehicle.SteppedForScripts(body);
+        for (std::uint32_t count = vehicle.TakeScriptRespawns(); count != 0u;
+             --count) {
+            ++execution.respawnExecutedCount;
+            race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
+        }
+    }
+
     // The game draws after a frame's ticks, and moves the blocks then.
     void MoveBlocks(const ReplayControlTick &tick) noexcept {
         if (definition->blockPeriodsMs.empty() ||
@@ -648,6 +658,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
@@ -737,6 +748,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
@@ -848,6 +860,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;

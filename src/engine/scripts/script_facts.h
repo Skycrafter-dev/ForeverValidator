@@ -219,9 +219,14 @@ inline constexpr std::uint32_t StartedClips = 164u;
 // date: with every frame and every start.
 inline constexpr std::uint32_t ClipStarts = 172u;
 inline constexpr std::uint32_t Frames = 176u;
+// Where the car was in the step before the last one and in the last one, each
+// time before the step moved it: turn and position. Nowhere, the turn none,
+// until the first step after the start or a respawn.
+inline constexpr std::uint32_t CarPlaces = 180u;
+inline constexpr std::uint32_t CarPlaceWords = 12u;
 // Behind it: the values of those tuning numbers, the trigger groups that the
 // car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = 180u;
+inline constexpr std::uint32_t Bytes = CarPlaces + 2u * 4u * CarPlaceWords;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 29u;
 // In ScriptFacts::tuningsOfSets, and the two bits above it: the set gives the

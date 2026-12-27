@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "engine/game/race_clip_plan.h"
@@ -49,7 +50,17 @@ public:
 
     // The car gets its own numbers and the race its gravity back.
     void Respawn(ReplayVehicleBody &body);
+    // The game has made a step.
+    void Stepped(ReplayVehicleBody &body);
+    // scripts::host_memory::CarPlaces
+    const std::uint32_t *CarPlaces() const {
+        return Host(forevervalidator::scripts::host_memory::CarPlaces);
+    }
     std::uint32_t RespawnCount() const { return respawnCount_; }
+    void RespawnedByScript() { ++ownRespawns_; }
+    std::uint32_t TakeOwnRespawns() {
+        return std::exchange(ownRespawns_, 0u);
+    }
     bool Stopped() const { return stopped_; }
 
     // What scripts wrote over numbers of the car's tuning, null when they
@@ -79,6 +90,7 @@ private:
     std::vector<std::uint32_t> stack_;
     std::vector<std::uint32_t> changeable_;  // records of blocks
     std::uint32_t respawnCount_ = 0u;
+    std::uint32_t ownRespawns_ = 0u;
     bool stopped_ = false;
     bool runs_ = false;
     // A block may be other than the map has it.

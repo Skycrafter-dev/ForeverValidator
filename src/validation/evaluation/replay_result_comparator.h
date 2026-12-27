@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <optional>
 
+inline constexpr std::int32_t ReplayValidationRaceTimeToleranceMs = 10;
+
 enum class ReplayValidationComparisonResult : std::int32_t {
     Invalid = 0,
     Valid = 1,

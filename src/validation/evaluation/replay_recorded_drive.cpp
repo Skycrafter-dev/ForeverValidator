@@ -21,6 +21,7 @@
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
 #include "validation/evaluation/replay_recorded_run.h"
+#include "validation/evaluation/replay_result_comparator.h"
 #include "validation/evaluation/replay_validation_result.h"
 namespace {
 
@@ -267,7 +268,8 @@ private:
 
     bool Repeats(const DriveRun &run) const {
         return run.exactSamples == samples_.size() &&
-               run.finishLateMs.value_or(0) == 0;
+               std::abs(run.finishLateMs.value_or(0)) <=
+                       ReplayValidationRaceTimeToleranceMs;
     }
 
     // Leaves the best clock in the definition.

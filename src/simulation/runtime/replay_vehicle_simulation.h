@@ -94,6 +94,13 @@ public:
     // From the numbers that the scripts have written.
     void UpdateBodyForScripts();
     // Whether the map's scripts did something that is not simulated.
+    void SteppedForScripts(ReplayVehicleBody &body) {
+        if (scripts_ != nullptr) scripts_->Stepped(body);
+    }
+    // How often scripts have put the car back since the last call.
+    std::uint32_t TakeScriptRespawns() {
+        return scripts_ != nullptr ? scripts_->TakeOwnRespawns() : 0u;
+    }
     bool ScriptsStopped() const {
         return scripts_ != nullptr && scripts_->Stopped();
     }
