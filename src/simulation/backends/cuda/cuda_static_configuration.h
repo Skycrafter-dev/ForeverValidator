@@ -276,6 +276,7 @@ struct CudaPackedRaceClips {
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
     std::uint32_t bodyAsOnGround = 0u;
+    std::uint32_t countsDistance = 0u;
     CudaStaticConfigurationSection sideEffects{};
     CudaStaticConfigurationSection nextSetup{};
     CudaStaticConfigurationSection bodySetup{};
@@ -289,6 +290,9 @@ struct CudaPackedRaceClips {
     CudaStaticConfigurationSection carChangesOfAction{};
     CudaStaticConfigurationSection carChanges{};
     CudaStaticConfigurationSection carPointHeightOfSetup{};
+    // Empty unless a clip has a script.
+    CudaStaticConfigurationSection clipScripts{};
+    CudaStaticConfigurationSection scriptBytes{};
     GmVec3 cellSize{};
     GmInt3 firstCell{};
     GmInt3 cellCount{};

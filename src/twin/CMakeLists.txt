@@ -636,7 +636,7 @@ target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
 target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
 foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass 13-magnets 13-speed-magnets 20-moving-block 20-moving-finish
-        20-trigger-curve 20-other-car 20-older-respawn)
+        20-trigger-curve 20-other-car 20-older-respawn 13-clip-script 13-clip-script-2)
     add_test(NAME forevervalidator-twin-race-clips-${name} COMMAND forevervalidator-twin-race-clips-tests
         "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
     set_tests_properties(forevervalidator-twin-race-clips-${name} PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)

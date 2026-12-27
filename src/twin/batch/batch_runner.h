@@ -939,6 +939,7 @@ private:
         for (int a = 0; a < 4; ++a) quat[a] = s_.quat[a][l];
         car.rot = model::rot_from_quat(quat);
         for (int a = 0; a < 3; ++a) car.vel[a] = s_.vel[a][l];
+        for (int a = 0; a < 3; ++a) car.spin[a] = s_.angVel[a][l];
         car.tickMs = s_.tickMs[0][l];
         car.raceStartMs = s_.trbRouletteOriginMs[0][l];
         car.contact = (s_.contact[0][l] | s_.contact[1][l] | s_.contact[2][l] | s_.contact[3][l]) != 0u;
@@ -947,14 +948,15 @@ private:
         car.freewheel = s_.freewheel[0][l];
         if (!model::RunRaceClips(*policy_.clips, aos_[l].raceClips, car)) return;
         for (int a = 0; a < 3; ++a) s_.vel[a][l] = car.vel[a];
+        for (int a = 0; a < 3; ++a) s_.angVel[a][l] = car.spin[a];
         s_.groundedPrev[0][l] = car.groundedPrev;
         s_.magnetPull[0][l] = car.magnetPull;
         s_.freewheel[0][l] = car.freewheel;
         tfSync_ &= ~(1u << l);
-        if (!car.replaced) return;
+        if (!car.placed) return;
         ToAos(l);
         for (int a = 0; a < 3; ++a) aos_[l].pos[a] = car.pos[a];
-        model::StartOtherCar(*policy_.clips, aos_[l]);
+        if (car.replaced) model::StartOtherCar(*policy_.clips, aos_[l]);
     }
 
     // The narrow paths, out of Run's hot code (few lanes): forces + integration per lane (AoS), rare; the

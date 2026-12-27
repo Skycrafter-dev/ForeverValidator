@@ -65,7 +65,8 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
             !put(c.centreHeights, c.centreHeights != nullptr ? static_cast<std::size_t>(c.carCount) * MaximumRaceCars : 0u) ||
             !put(t.carChangesOfAction,
                  t.carChangesOfAction != nullptr ? static_cast<std::size_t>(c.carCount) * t.sideEffectCount : 0u) ||
-            !put(t.carChanges, c.carChangeCount) || !put(t.carPointHeightOfSetup, t.carPointHeightOfSetup != nullptr ? c.carCount : 0u))
+            !put(t.carChanges, c.carChangeCount) || !put(t.carPointHeightOfSetup, t.carPointHeightOfSetup != nullptr ? c.carCount : 0u) ||
+            !put(t.clipScripts, t.clipScripts != nullptr ? c.clipCount : 0u) || !put(t.scriptBytes, c.scriptByteCount))
             return false;
         c.cars = static_cast<const model::CarForceConsts *>(d->clipCars.ptr);
         if (c.shapes != nullptr) {

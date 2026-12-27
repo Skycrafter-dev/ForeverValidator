@@ -277,6 +277,7 @@ struct HipPackedRaceClips {
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
     std::uint32_t bodyAsOnGround = 0u;
+    std::uint32_t countsDistance = 0u;
     HipStaticConfigurationSection sideEffects{};
     HipStaticConfigurationSection nextSetup{};
     HipStaticConfigurationSection bodySetup{};
@@ -290,6 +291,9 @@ struct HipPackedRaceClips {
     HipStaticConfigurationSection carChangesOfAction{};
     HipStaticConfigurationSection carChanges{};
     HipStaticConfigurationSection carPointHeightOfSetup{};
+    // Empty unless a clip has a script.
+    HipStaticConfigurationSection clipScripts{};
+    HipStaticConfigurationSection scriptBytes{};
     GmVec3 cellSize{};
     GmInt3 firstCell{};
     GmInt3 cellCount{};

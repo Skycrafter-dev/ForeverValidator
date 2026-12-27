@@ -141,6 +141,22 @@ double SpeedError(const TwinState &a, const TwinState &b) {
     return std::sqrt(sum);
 }
 
+double PlaceError(const TwinState &a, const TwinState &b) {
+    double most = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        most = std::max(most, std::fabs(static_cast<double>(a.pos[i]) - b.pos[i]));
+        most = std::max(most, std::fabs(static_cast<double>(a.angVel[i]) - b.angVel[i]));
+    }
+    return most;
+}
+
+// Whether the car is where a clip runs a script.
+bool AtScript(const RaceClipTables &tables, const TwinState &s) {
+    if (tables.clipScripts == nullptr) return false;
+    const std::int32_t clip = race_clips::ClipAt(tables, {s.pos[0], s.pos[1], s.pos[2]});
+    return clip != RaceClipProgress::None && tables.clipScripts[clip].size != 0u;
+}
+
 // Whether two cars' magnets pull the same way: the axis is stored to 1e-4.
 bool SamePull(const TwinState &a, const TwinState &b) {
     const auto up = [](const TwinState &s) {
@@ -200,7 +216,8 @@ void TestReplay(const char *packs, const std::string &path) {
     std::vector<double> errors;
     double atClips = 0.0;          // on the ticks that end with a clip or trigger, and the ones after them
     std::uint32_t sinceClip = 2u;
-    int acted = 0, progressDiffers = 0, cars = 0, undecided = 0, feedbackDiffers = 0, pulled = 0, pullDiffers = 0;
+    int acted = 0, scripted = 0, progressDiffers = 0, cars = 0, undecided = 0, feedbackDiffers = 0, pulled = 0, pullDiffers = 0;
+    double placed = 0.0;
     std::vector<bool> seen(twinPacks.clipCars.size(), false);
     std::string where;
     bool finished = false;
@@ -227,7 +244,7 @@ void TestReplay(const char *packs, const std::string &path) {
         tw::model::CarTickIn a{}, b{};
         tw::model::SetOldFeedback(twinPacks.clips, twin, a);
         tw::model::SetOldFeedback(twinPacks.clips, game, b);
-        const auto t = tw::model::ProgressOf(twin.raceClips), g = tw::model::ProgressOf(game.raceClips);
+        const auto t = tw::model::ProgressOf(twinPacks.clips, twin.raceClips), g = tw::model::ProgressOf(twinPacks.clips, game.raceClips);
         const double error = SpeedError(twin, game);
         const bool open = (error > 1.0e-3 || twin.groundedPrev != game.groundedPrev) &&
                           LastDigitDecides(world, before, ticks[tick], twin);
@@ -238,9 +255,15 @@ void TestReplay(const char *packs, const std::string &path) {
         feedbackDiffers += !open && (a.oldScale != b.oldScale || a.oldDamping != b.oldDamping);
         pulled += game.magnetPull != 0u;
         pullDiffers += !SamePull(twin, game);
-        if (tw::model::ProgressOf(before.raceClips) != g) {
+        if (tw::model::ProgressOf(twinPacks.clips, before.raceClips) != g) {
             ++acted;
             sinceClip = 0u;
+        }
+        // (a script leaves nothing in the progress, and can move the car)
+        if (AtScript(twinPacks.clips.tables, before) || AtScript(twinPacks.clips.tables, game)) {
+            ++scripted;
+            sinceClip = 0u;
+            if (!open) placed = std::max(placed, PlaceError(twin, game));
         }
         if (!seen[g.setup]) {
             seen[g.setup] = true;
@@ -251,7 +274,7 @@ void TestReplay(const char *packs, const std::string &path) {
         before = game;
     }
     Check(pullDiffers == 0, name + ": the magnets pull another way on " + std::to_string(pullDiffers) + " ticks");
-    Check(acted != 0 || pulled != 0 || twinPacks.clips.blocks != nullptr, name + ": no clip or trigger did anything");
+    Check(acted != 0 || scripted != 0 || pulled != 0 || twinPacks.clips.blocks != nullptr, name + ": no clip or trigger did anything");
     Check(progressDiffers == 0, name + ": the clips' progress or the blocks' clock differs on " + std::to_string(progressDiffers) + " ticks" + where);
     Check(static_cast<std::size_t>(feedbackDiffers) * 1000u <= errors.size(),
           name + ": the body's force scale or damping differs on " + std::to_string(feedbackDiffers) + " ticks");
@@ -260,6 +283,8 @@ void TestReplay(const char *packs, const std::string &path) {
     std::printf("%s: %zu ticks, %d cars of %zu, the clips' progress changed %d times, magnets pull on %d ticks; speed error: median %.1e, 99%% %.1e, largest %.1e, at clips %.1e m/s; a last digit decides %d ticks\n",
                 name.c_str(), errors.size(), cars, twinPacks.clipCars.size(), acted, pulled, errors[errors.size() / 2u], p99, largest, atClips, undecided);
     Check(p99 < 1.0e-3 && atClips < 1.0e-3, name + ": the speed leaves the exact engine's by more than float noise");
+    if (scripted != 0) std::printf("%s: %d ticks at a script, place and spin within %.1e\n", name.c_str(), scripted, placed);
+    Check(placed < 1.0e-3, name + ": a script puts the car elsewhere or turns it otherwise");
     windows.Step(world);
     TestBatch(name, world, windows);
 }

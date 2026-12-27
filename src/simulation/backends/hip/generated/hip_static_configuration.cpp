@@ -773,7 +773,9 @@ bool AppendRaceClips(const RaceClipPlan &plan,
                          packed.carChangesOfAction) &&
            AppendSection(plan.carChanges, bytes, packed.carChanges) &&
            AppendSection(plan.carPointHeightOfSetup, bytes,
-                         packed.carPointHeightOfSetup);
+                         packed.carPointHeightOfSetup) &&
+           AppendSection(plan.clipScripts, bytes, packed.clipScripts) &&
+           AppendSection(plan.scriptBytes, bytes, packed.scriptBytes);
 }
 
 // The header at place `index`: sections are counted from their own header.
@@ -809,6 +811,7 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.groups, &header.raceClips.startDelays,
           &header.raceClips.carChangesOfAction, &header.raceClips.carChanges,
           &header.raceClips.carPointHeightOfSetup,
+          &header.raceClips.clipScripts, &header.raceClips.scriptBytes,
           &header.ticksWithoutFrame}) {
         section->offset -= before;
     }
@@ -892,6 +895,8 @@ bool PackHipStaticConfiguration(
                 source.raceClips.strongMagnetsOf13 ? 1u : 0u;
         packed.raceClips.bodyAsOnGround =
                 source.raceClips.bodyAsOnGround ? 1u : 0u;
+        packed.raceClips.countsDistance =
+                source.raceClips.countsDistance ? 1u : 0u;
         packed.raceClips.resetsBeforeRespawn =
                 source.raceClips.resetsBeforeRespawn ? 1u : 0u;
         packed.raceClips.cellSize = source.raceClips.cellSize;

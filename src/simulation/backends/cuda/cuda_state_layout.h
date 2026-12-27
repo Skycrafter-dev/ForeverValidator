@@ -262,6 +262,7 @@ struct CudaRaceClipState {
     std::uint16_t car = 0u;  // of the setup
     // ReplayVehicleSimulation::RuntimeClone::parkedSetups
     std::uint16_t parkedSetups[MaximumRaceCars] = {};
+    float distance = 0.0f;  // RaceClipProgress
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;
@@ -270,6 +271,7 @@ struct CudaRaceClipState {
         progress.started = started;
         progress.crossing = crossing;
         progress.waited = waited;
+        progress.distance = distance;
         return progress;
     }
     FV_RACE_CLIP_HD void SetProgress(const RaceClipProgress &progress) {
@@ -278,6 +280,7 @@ struct CudaRaceClipState {
         started = progress.started;
         crossing = progress.crossing;
         waited = progress.waited;
+        distance = progress.distance;
     }
 };
 

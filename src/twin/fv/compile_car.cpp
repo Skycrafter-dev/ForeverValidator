@@ -461,6 +461,11 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
     if (setupCount == 0u || setupCount > kLimit || plan.clips.size() >= kLimit || plan.startDelays.size() > kLimit ||
         plan.nextSetup.size() != setupCount * actions || plan.bodySetup.size() != setupCount * actions)
         return refuse();
+    // (see ProgressOf)
+    if (plan.countsDistance && std::any_of(plan.clips.begin(), plan.clips.end(), [](const RaceClip &clip) {
+            return clip.startedBit != NoRaceClipBit && clip.startedBit >= 32u;
+        }))
+        return refuse();
     std::vector<CarForceConsts> setups(setupCount);
     // the first setup with the same body, and with the same engine limit
     std::vector<std::uint32_t> bodyOf(setupCount), engineOf(setupCount);

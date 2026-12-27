@@ -58,6 +58,13 @@ __device__ inline RaceClipTables Tables(
                 first, packed.carPointHeightOfSetup);
     }
     tables.bodyAsOnGround = packed.bodyAsOnGround != 0u;
+    if (packed.clipScripts.count != 0u) {
+        tables.clipScripts = tuning::Section<RaceClipScriptRange>(
+                first, packed.clipScripts);
+        tables.scriptBytes = tuning::Section<std::uint8_t>(
+                first, packed.scriptBytes);
+        tables.countsDistance = packed.countsDistance != 0u;
+    }
     return tables;
 }
 
@@ -207,9 +214,13 @@ __device__ inline bool Run(
     const float speedKmh =
             ::race_clips::Dot(body.rotation.basisZ, body.linearSpeed) * 3.6f;
     RaceClipProgress progress = state.Progress();
+    RaceClipBody moved{body.position, body.linearSpeed, body.angularSpeed};
     const RaceCarUpdate update = AdvanceRaceClips(
             Tables(first), {body.rotation, body.position}, speedKmh,
-            raceTimeMs, progress, body.linearSpeed);
+            raceTimeMs, progress, moved);
+    body.position = moved.position;
+    body.linearSpeed = moved.speed;
+    body.angularSpeed = moved.spin;
     const HipPackedStaticConfigurationHeader *before =
             CarConfiguration(first, candidate);
     if (before->magnets != 0u) {
