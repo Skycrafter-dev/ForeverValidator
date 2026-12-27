@@ -147,7 +147,8 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         const void *,
         const void *,
         const std::vector<HipCandidateTimelineInput> &,
-        bool) noexcept {
+        bool,
+        const HipPackedRaceScripts *) noexcept {
     HipTimelineBatchResult result;
     result.status = HipTimelineStatus::DeviceFailure;
     result.diagnostic =

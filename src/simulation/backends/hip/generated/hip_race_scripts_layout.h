@@ -53,6 +53,8 @@ struct HipPackedRaceScripts {
     std::uint32_t writtenCurves = 0u;
     // The most materials of a car, 0 when scripts write none.
     std::uint32_t materialCount = 0u;
+    // The most shapes of a car, 0 when scripts do not change its size.
+    std::uint32_t shapeCount = 0u;
     // Some blocks can be moved or lose their collision.
     std::uint32_t changesBlocks = 0u;
     scripts::ScriptFacts facts{};
@@ -102,6 +104,7 @@ struct HipRaceScriptPlaces {
     std::uint32_t car = 0u;
     std::uint32_t keys = 0u;
     std::uint32_t materials = 0u;
+    std::uint32_t shapes = 0u;
     std::uint32_t words = 0u;  // of a candidate
 
     static constexpr std::uint32_t Memory = sizeof(HipRaceScriptState) / 4u;

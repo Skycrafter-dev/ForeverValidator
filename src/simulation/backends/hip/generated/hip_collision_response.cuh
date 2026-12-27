@@ -153,24 +153,24 @@ __device__ inline void AddReplacement(
                     scratch.replacementSumZ);
         }
         candidate.body.dynamicActive = true;
-        return;
-    }
-    auto &items = candidate.body.collisionReplacements;
-    if (items.count <
-        sizeof(items.values) / sizeof(items.values[0])) {
-        items.values[items.count++] = replacement;
+    } else {
+        auto &items = candidate.body.collisionReplacements;
+        if (items.count <
+            sizeof(items.values) / sizeof(items.values[0])) {
+            items.values[items.count++] = replacement;
+            candidate.body.dynamicActive = true;
+            return;
+        }
+        if (scratch.replacementOverflowCount >=
+            HipCollisionReplacementOverflowCapacity) {
+            overflow = true;
+            return;
+        }
+        detail::ReplacementOverflowAt(
+                scratch,
+                scratch.replacementOverflowCount++) = replacement;
         candidate.body.dynamicActive = true;
-        return;
     }
-    if (scratch.replacementOverflowCount >=
-        HipCollisionReplacementOverflowCapacity) {
-        overflow = true;
-        return;
-    }
-    detail::ReplacementOverflowAt(
-            scratch,
-            scratch.replacementOverflowCount++) = replacement;
-    candidate.body.dynamicActive = true;
 }
 
 __device__ inline void Accumulate(

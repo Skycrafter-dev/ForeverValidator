@@ -153,7 +153,7 @@ struct RadiusConsts {
 
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
-    static constexpr std::uint32_t kVersion = 7u;
+    static constexpr std::uint32_t kVersion = 8u;
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     std::uint32_t size = sizeof(CarForceConsts);
@@ -240,17 +240,29 @@ struct CarForceConsts {
     std::uint32_t materialCount;
     std::uint8_t remap[32];       // natural surface id -> material row
     CarMaterial material[32];
-    std::uint8_t fakeTextureRed[128 * 128];   // row-major (z index * 128 + x index)
 
     CompiledCurve curve[kCurveCount];
+    std::uint8_t fakeTextureRed[128 * 128];   // row-major (z index * 128 + x index); last: a car of a map's scripts has none of its own
 };
 
-// Derived fields and curve padding; idempotent (compile and loaders call it).
-inline void FinalizeCarForceConsts(CarForceConsts *k) {
+// Derived fields and curve padding; idempotent (compile and loaders call it). In parts, for a car whose numbers a map's
+// scripts write during the race (fv/twin_script_car.cuh).
+TW_HD inline void FinalizeBody(CarForceConsts *k) {
     k->gravityYOnly = (k->gravity[0] == 0.0f && k->gravity[2] == 0.0f && (k->changes & kCarMagnets) == 0u) ? 1u : 0u;
-    for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
+    for (int w = 0; w < 4; ++w) {
+        const float rx = k->wheel[w].rest[0] - k->com[0], rz = k->wheel[w].rest[2] - k->com[2];
+        k->bumpDenom[w] = k->invMass + (k->inertiaInvBody[2] * (rx * rx) + k->inertiaInvBody[0] * (rz * rz));
+    }
+    k->bumpW[0] = -k->inertiaInvBody[0] * k->angularImpulseScale;
+    k->bumpW[1] = k->inertiaInvBody[2] * k->angularImpulseScale;
+}
+TW_HD inline void FinalizeTuning(CarForceConsts *k) {
     k->invAssistFullSpeed = 1.0f / k->assistFullSpeed;
     k->steerSmall = (k->wheelSpeedBase >= 2.0f && k->wheelSpeedScale >= 0.0f) ? 1u : 0u;
+    for (auto &c : k->curve)
+        for (std::uint32_t j = c.thresholds; j < 16u; ++j) c.thr[j] = __builtin_inff();
+}
+TW_HD inline void FinalizeMaterials(CarForceConsts *k) {
     for (auto &m : k->material) {
         m.fakeInvPeriodX = m.fakePeriodX != 0.0f ? 1.0f / m.fakePeriodX : 0.0f;
         m.fakeInvPeriodZ = m.fakePeriodZ != 0.0f ? 1.0f / m.fakePeriodZ : 0.0f;
@@ -266,15 +278,13 @@ inline void FinalizeCarForceConsts(CarForceConsts *k) {
         k->byIdFakeDepth[id] = m.fakeDepthMax;
         k->byIdFakeUses[id] = m.usesFakeTexture ? 1.0f : 0.0f;
     }
-    for (int w = 0; w < 4; ++w) {
-        const float rx = k->wheel[w].rest[0] - k->com[0], rz = k->wheel[w].rest[2] - k->com[2];
-        k->bumpDenom[w] = k->invMass + (k->inertiaInvBody[2] * (rx * rx) + k->inertiaInvBody[0] * (rz * rz));
-    }
-    k->bumpW[0] = -k->inertiaInvBody[0] * k->angularImpulseScale;
-    k->bumpW[1] = k->inertiaInvBody[2] * k->angularImpulseScale;
+}
+inline void FinalizeCarForceConsts(CarForceConsts *k) {
+    for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
     for (int w = 3; w >= 0; --w) (k->wheel[w].front ? k->halfSpanFront : k->halfSpanRear) = k->wheel[w].halfSpanSigned;
-    for (auto &c : k->curve)
-        for (std::uint32_t j = c.thresholds; j < 16u; ++j) c.thr[j] = __builtin_inff();
+    FinalizeBody(k);
+    FinalizeTuning(k);
+    FinalizeMaterials(k);
 }
 
 // Map water zone (world data, board 20 owns it; FV CSceneVehicleWaterZone).

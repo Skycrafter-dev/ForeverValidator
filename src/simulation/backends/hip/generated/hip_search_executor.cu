@@ -3412,15 +3412,19 @@ __device__ __noinline__ double DistanceAtCheck(
         return hip::collision::detail::ShapeWorldPose(
                 car.sources[s], shapes, candidate, body);
     };
+    // (the configuration has the shapes as large as the car is now)
+    const auto radiiOf = [&](std::uint32_t s) -> const GmVec3 & {
+        return shapes[car.sources[s]].localBounds.halfExtents;
+    };
     const float carScale = candidate.raceClips.carScale;
     return NearestTrigger(evaluator, car, passed, p, candidate.body.current.rotationQuat, carScale,
                           candidate.raceClips.blockClockMs, [&](const TriggerPlace &place) {
         double coarse = 1e300;
         for (std::uint32_t s = 0u; s < car.count; ++s) {
             const GmVec3 &c = placed(s).translation;
-            const double *shape = car.shapes[s];
+            const GmVec3 &size = radiiOf(s);
             coarse = fmin(coarse, place.BoxDistance(c.x, c.y, c.z) -
-                                          ForCarScale(fmax(fmax(shape[7], shape[8]), shape[9]), carScale));
+                                          fmax(fmax(size.x, size.y), size.z));
         }
         if (coarse > 4.0) return coarse;
         double best = 1e300;
@@ -3428,13 +3432,12 @@ __device__ __noinline__ double DistanceAtCheck(
         const std::uint32_t count = static_cast<std::uint32_t>(place.trigger[2]);
         for (std::uint32_t s = 0u; s < car.count; ++s) {
             const GmIso4 world = placed(s);
-            const double *shape = car.shapes[s];
+            const GmVec3 &size = radiiOf(s);
             const Vec axisX{world.rotation.basisX.x, world.rotation.basisX.y, world.rotation.basisX.z};
             const Vec axisY{world.rotation.basisY.x, world.rotation.basisY.y, world.rotation.basisY.z};
             const Vec axisZ{world.rotation.basisZ.x, world.rotation.basisZ.y, world.rotation.basisZ.z};
             const Vec centre{world.translation.x, world.translation.y, world.translation.z};
-            const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
-                                     ForCarScale(shape[9], carScale)};
+            const double radii[3] = {size.x, size.y, size.z};
             const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
             for (std::uint32_t t = first; t < first + count; ++t) {
                 Vec corners[3];

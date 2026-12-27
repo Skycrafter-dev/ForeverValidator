@@ -48,7 +48,7 @@ struct CudaCheckpointSlots {
     std::uint32_t count = 0u;
     std::uint32_t words[WordCount]{};
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
     __host__ __device__ bool Get(std::uint32_t index) const {
         return (words[index / WordBits] &
                 (1u << (index % WordBits))) != 0u;
@@ -146,7 +146,7 @@ struct CudaVehicleState {
     CSceneVehicleCar::SForceAccumulators forceAccumulators{};
 };
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 namespace cuda::facts {
 
 __device__ inline std::uint32_t WheelCount(

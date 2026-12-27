@@ -359,7 +359,7 @@ bool PackHipStaticConfiguration(
         std::vector<std::byte> *destination,
         HipPackedStaticConfigurationHeader *header = nullptr) noexcept;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
 namespace hip::facts {
 
 __device__ inline const GmBoxAligned &ShapeLocalBounds(

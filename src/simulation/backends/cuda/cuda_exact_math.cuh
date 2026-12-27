@@ -1,7 +1,9 @@
 #ifndef FOREVERVALIDATOR_CUDA_EXACT_MATH_CUH
 #define FOREVERVALIDATOR_CUDA_EXACT_MATH_CUH
 
+#if !defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 #include <cuda_runtime.h>
+#endif
 
 #include <cstdint>
 

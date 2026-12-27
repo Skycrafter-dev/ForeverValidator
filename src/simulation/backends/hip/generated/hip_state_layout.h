@@ -49,7 +49,7 @@ struct HipCheckpointSlots {
     std::uint32_t count = 0u;
     std::uint32_t words[WordCount]{};
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
     __host__ __device__ bool Get(std::uint32_t index) const {
         return (words[index / WordBits] &
                 (1u << (index % WordBits))) != 0u;
@@ -147,7 +147,7 @@ struct HipVehicleState {
     CSceneVehicleCar::SForceAccumulators forceAccumulators{};
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
 namespace hip::facts {
 
 __device__ inline std::uint32_t WheelCount(

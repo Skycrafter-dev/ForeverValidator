@@ -358,7 +358,7 @@ bool PackCudaStaticConfiguration(
         std::vector<std::byte> *destination,
         CudaPackedStaticConfigurationHeader *header = nullptr) noexcept;
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 namespace cuda::facts {
 
 __device__ inline const GmBoxAligned &ShapeLocalBounds(

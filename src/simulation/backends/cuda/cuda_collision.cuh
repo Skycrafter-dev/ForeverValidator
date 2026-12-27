@@ -348,6 +348,14 @@ __device__ inline CudaCollisionSearchReference OrderedCollisionAt(
                     scratch.slot]);
 }
 
+// Contacts that are kept in another form (twin/fv/twin_script_car.cuh).
+template <typename Contacts>
+__device__ inline auto OrderedCollisionAt(
+        const Contacts &contacts,
+        std::uint32_t index) -> decltype(contacts.Ordered(index)) {
+    return contacts.Ordered(index);
+}
+
 __device__ inline void InitializeResponseOrder(
         CudaCollisionScratch &) {}
 
