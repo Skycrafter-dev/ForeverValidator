@@ -22,6 +22,7 @@
 #include "simulation/runtime/replay_vehicle_body.h"
 #include "simulation/runtime/replay_vehicle_simulation.h"
 #include "simulation/runtime/replay_validation_spawn.h"
+#include "engine/core/binary32_math.h"
 #include "engine/game/game_random_sequence.h"
 #include "engine/game/trackmania_race.h"
 namespace {
@@ -979,6 +980,8 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         return execution;
     }
     if (!state.definition->optimizedCpuStadiumSpecializationsEnabled) {
+        // The processor's rounding and square root hold for every car.
+        const Binary32::NativeSqrtScope nativeMath;
         return StepOptimizedCpu(tick);
     }
     state.race.ClearAcceptedCheckpointEvents();
