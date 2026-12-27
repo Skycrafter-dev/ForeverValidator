@@ -1,6 +1,8 @@
 #include "validation/evaluation/replay_recorded_drive.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -66,7 +68,7 @@ constexpr std::uint32_t FrameRates[] = {60u,  120u, 144u, 240u, 75u,
 // So many random numbers of a recording's scripts are looked for, so many
 // values are tried for one at first, evenly spread, and so many drives are
 // followed at a time.
-constexpr std::size_t MostDraws = 4096u;
+constexpr std::size_t MostDraws = 65536u;
 constexpr std::size_t DrawsBack = 48u;
 constexpr std::uint32_t DrawValues = 32u;
 constexpr std::uint32_t RandomNumbers = 32768u;
@@ -74,11 +76,40 @@ constexpr std::size_t MostDrawnDrives = 256u;
 // Two numbers drawn together are tried on so fine a grid, and so many of the
 // closest pairs are followed.
 constexpr std::uint32_t PairValues = 24u;
+// When the car is driven another way with nearly every one of them.
+constexpr std::uint32_t MorePairValues = 80u;
+constexpr std::size_t PairsApart = 200u;
 constexpr std::size_t PairsFollowed = 6u;
+constexpr std::size_t OtherPairsFollowed = 48u;
+constexpr std::size_t MorePairsFollowed = 256u;
+// See TryHiddenPair.
+constexpr std::uint32_t MostTicksLate = 2u;
+// See Approach.
+constexpr std::uint32_t ApproachSteps = 48u;
+constexpr std::int32_t ApproachApart = 64;
+constexpr std::int32_t NearestAround = 16;
+constexpr float NearestMissedBy = 2e-7f;  // squared metres
 // So many pairs with which the car is right and then at once so far off
 // (squared metres) leave another reason for that.
 constexpr std::uint32_t PairsAlike = 3u;
 constexpr float PairMissedBy = 1e-6f;
+// Pairs that are right for as long, until the scripts draw again: so many are
+// looked at, and so many of them can be the one the next pair comes after.
+constexpr std::uint32_t PairsLookedAt = 2048u;
+constexpr std::size_t OtherPairs = 64u;
+// See TrySequence: the pair is one of the last so many, it can come so many
+// numbers after the one before (the game draws up to 10000 in a second), and
+// it can lie so far beside the line of the pairs that are nearly right.
+constexpr std::size_t SequencePairsBack = 4u;
+constexpr std::uint32_t SequenceSteps[] = {0x8000u, 0x40000u, 0x400000u};
+constexpr double LineBeside = 2.0;
+// Pairs for a direction, see TryDirections.
+constexpr double Middle = (RandomNumbers - 1u) / 2.0;
+constexpr double DirectionsPast = 2.0;
+constexpr std::int32_t DirectionsTried = 60;
+constexpr double DirectionsAround = 2e-4;
+constexpr double DirectionsBeside = 3e-6;
+constexpr float HardlyMissedDigits = 8.0f;
 // A race that ends a little too early is tried so many times with some frames
 // less, at most so many.
 constexpr std::uint32_t FewerFramesTried = 8u;
@@ -114,6 +145,9 @@ struct DriveRun {
     std::vector<CrossingStart> recent;
     // How far the car is from the first recorded position it does not give.
     float missedBy = std::numeric_limits<float>::infinity();
+    GmVec3 missed{0.0f, 0.0f, 0.0f};
+    // The largest part of that in last digits of the stored position.
+    float missedDigits = std::numeric_limits<float>::infinity();
     // Scripts only, when all positions are right: how much later than recorded
     // the race ends.
     std::optional<std::int32_t> finishLateMs;
@@ -992,6 +1026,12 @@ private:
             if (position.x != recorded.x || position.y != recorded.y ||
                 position.z != recorded.z) {
                 run.missedBy = Distance(position, recorded);
+                run.missed = {position.x - recorded.x, position.y - recorded.y,
+                              position.z - recorded.z};
+                run.missedDigits = std::max(
+                        {LastDigits(position.x, recorded.x),
+                         LastDigits(position.y, recorded.y),
+                         LastDigits(position.z, recorded.z)});
                 break;
             }
             if (!wrongPass.has_value() && !PassedAsRecorded(*now, end)) {
@@ -1038,6 +1078,13 @@ private:
         const std::int32_t around = static_cast<std::int32_t>(TickMs);
         return passed >= passedAt(timeMs - around) &&
                passed <= passedAt(timeMs + around);
+    }
+
+    static float LastDigits(float value, float recorded) {
+        const float size = std::abs(recorded);
+        return std::abs(value - recorded) /
+               (std::nextafter(size, std::numeric_limits<float>::infinity()) -
+                size);
     }
 
     static float Distance(const GmVec3 &left, const GmVec3 &right) {
@@ -1106,7 +1153,14 @@ private:
             TryToFinish(best, better);
         } else {
             const std::vector<Drawn> drawn = DrawnBy(best);
-            if (!drawn.empty()) TryDraws(best, drawn, better);
+            TrySequence(best, better);
+            if (!better.found && !drawn.empty()) {
+                TryDraws(best, drawn, better);
+            }
+            if (!better.found) {
+                TryPairs(best, DrawnAfter(drawn, pairsChosen_), better);
+            }
+            if (!better.found) TryHiddenPairs(best, drawn, better);
             if (!better.found) TryPairs(best, drawn, better);
             if (!better.found) TryRates(best, false, better);
             if (!better.found) TryStarts(best, StartStates(best), better);
@@ -1126,6 +1180,8 @@ private:
             TryDraws(best, DrawnBy(best), better);
             if (better.found) return;
         }
+        TryLastPush(best, better);
+        if (better.found) return;
         std::vector<From> starts{{definition_.raceClips.scriptStart, best}};
         const std::vector<ScriptState> states = StartStates(best);
         const auto from = [&](const ScriptState &start) {
@@ -1332,9 +1388,18 @@ private:
         draws_ = draws;
         // Where the scripts read them they stay in the same place.
         std::vector<std::uint16_t> &all = definition_.raceClips.scriptDraws;
-        all.assign(MostDraws, ScriptDraws::Unknown);
-        std::copy_n(draws.begin(), std::min(draws.size(), all.size()),
-                    all.begin());
+        if (all.size() != MostDraws) {
+            all.assign(MostDraws, ScriptDraws::Unknown);
+            drawsSet_ = 0u;
+        }
+        const std::size_t count = std::min(draws.size(), all.size());
+        std::copy_n(draws.begin(), count, all.begin());
+        if (count < drawsSet_) {
+            std::fill(all.begin() + static_cast<std::ptrdiff_t>(count),
+                      all.begin() + static_cast<std::ptrdiff_t>(drawsSet_),
+                      ScriptDraws::Unknown);
+        }
+        drawsSet_ = count;
     }
     std::vector<std::uint16_t> WithDraw(std::uint32_t number,
                                         std::uint32_t value) const {
@@ -1401,27 +1466,38 @@ private:
                (onlyFinish_ && run.passedSamples > best.passedSamples);
     }
 
+    // Back to a recorded position, null for the start.
+    bool GoTo(const CrossingStart &start, std::size_t &tick) {
+        tick = 0u;
+        if (start.snapshot == nullptr) return Start();
+        if (!session_.PrepareRuntimeCloneRestore(*start.snapshot)) return false;
+        session_.RestoreRuntimeClone(*start.snapshot);
+        tick = samples_[start.sample];
+        return true;
+    }
+
+    // Drives to the sample after a number was drawn, from the one before.
+    bool DrivePast(const Drawn &draw) {
+        std::size_t tick = 0u;
+        if (!GoTo(draw.start, tick)) return false;
+        const std::size_t end = samples_[draw.until];
+        driven_ += end - tick;
+        return end == tick ||
+               session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                               .result == ReplaySimulationRunResult::Success;
+    }
+    // How many numbers the scripts have drawn by then.
+    std::uint32_t DrawsUntil(const Drawn &draw) {
+        if (!DrivePast(draw)) return 0u;
+        const Snapshot after = session_.CaptureRuntimeClone();
+        return after == nullptr ? 0u : DrawCount(*after);
+    }
+
     // A drive from where a number was drawn, null when the scripts came to the
     // same as with a number before.
     std::optional<DriveRun> WithNumber(const Drawn &draw, const DriveRun &best,
                                        std::set<std::string> &seen) {
-        std::size_t tick = 0u;
-        if (draw.start.snapshot == nullptr) {
-            if (!Start()) return std::nullopt;
-        } else {
-            if (!session_.PrepareRuntimeCloneRestore(*draw.start.snapshot)) {
-                return std::nullopt;
-            }
-            session_.RestoreRuntimeClone(*draw.start.snapshot);
-            tick = samples_[draw.start.sample];
-        }
-        const std::size_t end = samples_[draw.until];
-        driven_ += end - tick;
-        if (end > tick &&
-            session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
-                            .result != ReplaySimulationRunResult::Success) {
-            return std::nullopt;
-        }
+        if (!DrivePast(draw)) return std::nullopt;
         const Snapshot after = session_.CaptureRuntimeClone();
         if (after == nullptr) return std::nullopt;
         keyHasVariables_ = true;
@@ -1519,25 +1595,451 @@ private:
     // together lead the car right.
     void TryPairs(const DriveRun &best, const std::vector<Drawn> &drawn,
                   Improvement &better) {
-        std::size_t left = DrawsBack;
+        std::size_t left = sequence_.on ? SequencePairsBack : DrawsBack;
         for (std::size_t later = drawn.size();
              later-- > 1u && left != 0u && !DrivenEnough() && !better.found;
              --left) {
             const Drawn &first = drawn[later - 1u];
             if (first.start.sample == drawn[later].start.sample &&
                 first.until == drawn[later].until) {
-                TryPair(best, first, better);
+                TryPair(best, first, better, nullptr);
             }
         }
     }
 
-    void TryPair(const DriveRun &best, const Drawn &first,
-                 Improvement &better) {
-        struct Pair {
-            std::int32_t one = 0;
-            std::int32_t other = 0;
-            DriveRun run;
+    // Two numbers that a script only draws when an earlier one has it do so,
+    // such as a push that comes by chance.
+    void TryHiddenPairs(const DriveRun &best, const std::vector<Drawn> &drawn,
+                        Improvement &better) {
+        const std::vector<std::uint16_t> known = draws_;
+        std::size_t left = DrawsBack;
+        for (auto draw = drawn.rbegin(); draw != drawn.rend() && left != 0u &&
+                                         !DrivenEnough() && !better.found;
+             ++draw, --left) {
+            std::uint32_t usual = draw->number + 1u;
+            for (const Drawn &one : drawn) {
+                if (one.until == draw->until) {
+                    usual = std::max(usual, one.number + 1u);
+                }
+            }
+            for (const std::uint32_t value : {0u, RandomNumbers - 1u}) {
+                SetDraws(WithDraw(draw->number, value));
+                if (DrawsUntil(*draw) >= usual + 2u) {
+                    TryHiddenPair(best, *draw, better);
+                }
+                if (better.found) break;
+                SetDraws(known);
+            }
+        }
+    }
+    // Also as if the game had drawn no frame for a tick or two then.
+    void TryHiddenPair(const DriveRun &best, const Drawn &draw,
+                       Improvement &better) {
+        Drawn first = draw;
+        ++first.number;
+        const Frames known = KnownFrames();
+        for (std::uint32_t late = 0u; late <= MostTicksLate; ++late) {
+            TryPair(best, first, better, nullptr);
+            if (better.found) {
+                better.frames = KnownFrames();
+                return;
+            }
+            const std::optional<std::uint32_t> timeMs =
+                    DrawnAtMs(draw, first.number + 2u);
+            if (!timeMs.has_value()) break;
+            Frames frames = KnownFrames();
+            std::vector<std::uint32_t> &more = frames.more;
+            more.erase(std::remove(more.begin(), more.end(), *timeMs),
+                       more.end());
+            std::vector<std::uint32_t> &without = frames.without;
+            without.insert(std::lower_bound(without.begin(), without.end(),
+                                            *timeMs),
+                           *timeMs);
+            SetFrames(frames);
+        }
+        SetFrames(known);
+    }
+    // The tick after which the scripts have drawn so many numbers.
+    std::optional<std::uint32_t> DrawnAtMs(const Drawn &draw,
+                                           std::uint32_t count) {
+        std::size_t tick = 0u;
+        if (!GoTo(draw.start, tick)) return std::nullopt;
+        for (; tick < samples_[draw.until]; ++tick) {
+            ++driven_;
+            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
+                ReplaySimulationRunResult::Success) {
+                break;
+            }
+            const Snapshot now = session_.CaptureRuntimeClone();
+            if (now == nullptr) break;
+            // The frame comes after the tick before.
+            if (DrawCount(*now) >= count && tick != 0u) {
+                return plan_.ticks[tick - 1u].timeMs;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // What is not known when a pair is looked for, and the pair's place.
+    struct Pair {
+        std::int32_t one = 0;
+        std::int32_t other = 0;
+        DriveRun run;
+    };
+    struct PairChosen {
+        DriveRun before;
+        Drawn first;
+        std::vector<std::uint16_t> known;
+        // Whether it follows from the pair before it, so that no other one
+        // can be the right one.
+        bool inSequence = false;
+    };
+    // Where the pairs are that nearly give the recorded drive.
+    struct PairLine {
+        std::int32_t Pair::*along = &Pair::one;
+        std::int32_t Pair::*across = &Pair::other;
+        // Pairs for a direction, see TryDirections.
+        bool directions = false;
+        bool up = false;
+        double right = 0.0;
+        // Of any other line.
+        std::int32_t from = 0;
+        std::int32_t at = 0;
+        double rise = 0.0;
+
+        bool IsNear(const Pair &pair) const {
+            if (directions) {
+                const double length = pair.*along - Middle;
+                return (length > 0.0) == up &&
+                       std::abs((pair.*across - Middle) / length - right) <=
+                               DirectionsAround;
+            }
+            return std::abs(at + rise * (pair.*along - from) -
+                            pair.*across) <= LineBeside;
+        }
+    };
+    // A drive with the numbers that lead to it.
+    struct NumberedDrive {
+        std::vector<std::uint16_t> draws;
+        DriveRun run;
+    };
+
+    static std::vector<Drawn> DrawnAfter(
+            std::vector<Drawn> drawn, const std::vector<PairChosen> &chosen) {
+        if (!chosen.empty()) {
+            const std::uint32_t last = chosen.back().first.number + 1u;
+            drawn.erase(std::remove_if(drawn.begin(), drawn.end(),
+                                       [last](const Drawn &draw) {
+                                           return draw.number <= last;
+                                       }),
+                        drawn.end());
+        }
+        return drawn;
+    }
+
+    // The scripts' random numbers are the C library's, one sequence with those
+    // the game itself uses. So a pair says which ones can come after it, and
+    // only a few of those are near a line of pairs.
+    static std::uint32_t NextRandom(std::uint32_t state) {
+        return state * 214013u + 2531011u;
+    }
+    static std::uint32_t RandomNumber(std::uint32_t state) {
+        return (state >> 16u) & (RandomNumbers - 1u);
+    }
+
+    // The pair that comes after the one chosen last. False if none explains
+    // the recorded drive.
+    template <class TryPairOf, class Explained, class Found>
+    bool TryNextInSequence(const PairLine &line, std::uint32_t number,
+                           const std::vector<std::uint16_t> &known,
+                           const TryPairOf &tryPair, const Explained &explains,
+                           const Found &found) {
+        const std::uint32_t before = pairsChosen_.back().first.number;
+        if (before + 1u >= number || number > known.size()) return false;
+        for (std::uint32_t low = 0u; low < 0x10000u; ++low) {
+            std::uint32_t state =
+                    NextRandom(std::uint32_t{known[before]} << 16u | low);
+            if (RandomNumber(state) != known[before + 1u]) continue;
+            for (std::uint32_t after = 0u; after < sequence_.end; ++after) {
+                state = NextRandom(state);
+                if (after < sequence_.begin) continue;
+                Pair pair;
+                pair.one = static_cast<std::int32_t>(RandomNumber(state));
+                pair.other = static_cast<std::int32_t>(
+                        RandomNumber(NextRandom(state)));
+                if (!line.IsNear(pair)) continue;
+                if (DrivenEnough()) return false;
+                const std::optional<Pair> tried =
+                        tryPair(pair.one, pair.other);
+                if (tried.has_value() && explains(*tried)) {
+                    found(*tried);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The next pair by the sequence of the one before. If that one does not
+    // follow from another one, any that gives the same drive can be right.
+    void TrySequence(const DriveRun &best, Improvement &better) {
+        if (pairsChosen_.empty()) return;
+        const std::vector<std::uint16_t> draws = draws_;
+        const std::vector<PairChosen> chosen = pairsChosen_;
+        const PairChosen &last = chosen.back();
+        std::vector<NumberedDrive> ways{{draws, best}};
+        std::vector<Drawn> drawn = DrawnAfter(DrawnBy(best), chosen);
+        if (drawn.size() < 2u) return;
+        if (!last.inSequence) {
+            std::vector<NumberedDrive> others;
+            Improvement none;
+            SetDraws(last.known);
+            TryPair(last.before, last.first, none, &others);
+            for (NumberedDrive &other : others) {
+                ways.push_back(std::move(other));
+            }
+        }
+        sequence_ = {};
+        sequence_.on = true;
+        pairsBeat_ = &best;
+        for (const std::uint32_t end : SequenceSteps) {
+            sequence_.end = end;
+            for (const NumberedDrive &way : ways) {
+                if (DrivenEnough() || better.found) break;
+                SetDraws(way.draws);
+                pairsChosen_ = chosen;
+                TryPairs(way.run, DrawnAfter(DrawnBy(way.run), chosen),
+                         better);
+            }
+            sequence_.begin = end;
+        }
+        pairsBeat_ = nullptr;
+        sequence_ = {};
+        if (better.found) return;
+        SetDraws(draws);
+        pairsChosen_ = chosen;
+    }
+
+    // A push after the last recorded position, which only shows in the time of
+    // the finish. The first numbers of the sequence that give that time are
+    // taken: up to three, one by which the script pushes and a pair.
+    void TryLastPush(const DriveRun &best, Improvement &better) {
+        std::size_t from = 0u;
+        if (pairsChosen_.empty() || !finishMs_.has_value() ||
+            !GoTo(best.crossings.empty() ? CrossingStart{}
+                                         : best.crossings.back(),
+                  from)) {
+            return;
+        }
+        const std::size_t last = samples_.back();
+        if (from < last &&
+            session_.AdvanceIncremental(plan_.ticks, from, last - from)
+                            .result != ReplaySimulationRunResult::Success) {
+            return;
+        }
+        const Snapshot atLast = session_.CaptureRuntimeClone();
+        if (atLast == nullptr) return;
+        const std::vector<std::uint16_t> known = draws_;
+        const CrossingStart start{samples_.size() - 1u, atLast};
+        const auto finish = [&](std::uint32_t number,
+                                const std::array<std::uint32_t, 3> &values) {
+            SetDraws(known);
+            for (std::uint32_t index = 0u; index < values.size(); ++index) {
+                SetDraws(WithDraw(number + index, values[index]));
+            }
+            return DriveToFinish(start);
         };
+        const Snapshot plain = DriveToFinish(start);
+        if (plain == nullptr) return;
+        const std::vector<std::uint32_t> states = StatesAfterLastPair(known);
+        const std::uint32_t firstNumber = DrawCount(*atLast);
+        const std::uint32_t endNumber = DrawCount(*plain);
+        for (std::uint32_t number = firstNumber;
+             number < endNumber && number < MostDraws - 3u; ++number) {
+            const Snapshot low = finish(number, {0u, 0u, 0u});
+            const Snapshot high =
+                    finish(number, {RandomNumbers - 1u, 0u, 0u});
+            if (low == nullptr || high == nullptr ||
+                (SamePlace(*low, *plain) && SamePlace(*high, *plain))) {
+                continue;
+            }
+            std::vector<std::uint32_t> now = states;
+            for (std::uint32_t after = 0u;
+                 after < SequenceSteps[0] && !DrivenEnough(); ++after) {
+                for (std::uint32_t &state : now) {
+                    const std::uint32_t one = state;
+                    const std::uint32_t two = NextRandom(one);
+                    const std::uint32_t three = NextRandom(two);
+                    state = two;
+                    const Snapshot end = finish(
+                            number, {RandomNumber(one), RandomNumber(two),
+                                     RandomNumber(three)});
+                    if (end == nullptr || !FinishedInTime(*end)) continue;
+                    DriveRun run =
+                            Start() ? Follow(0u, 0u, {}) : DriveRun{};
+                    if (!Repeats(run)) continue;
+                    better = {true, {}, std::move(run), {}};
+                    return;
+                }
+            }
+        }
+        SetDraws(known);
+    }
+    // What the sequence can be at after the pair chosen last.
+    std::vector<std::uint32_t> StatesAfterLastPair(
+            const std::vector<std::uint16_t> &known) const {
+        std::vector<std::uint32_t> states;
+        const std::uint32_t one = pairsChosen_.back().first.number;
+        if (known.size() < one + 2u) return states;
+        for (std::uint32_t low = 0u; low < 0x10000u; ++low) {
+            const std::uint32_t state =
+                    NextRandom(std::uint32_t{known[one]} << 16u | low);
+            if (RandomNumber(state) == known[one + 1u]) {
+                states.push_back(NextRandom(state));
+            }
+        }
+        return states;
+    }
+    // Drives on to the time of the recorded finish.
+    Snapshot DriveToFinish(const CrossingStart &start) {
+        std::size_t tick = 0u;
+        if (!GoTo(start, tick)) return nullptr;
+        std::size_t end = tick;
+        while (end < plan_.ticks.size() &&
+               RaceMs(end) <= static_cast<std::int32_t>(*finishMs_)) {
+            ++end;
+        }
+        driven_ += end - tick;
+        if (session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                    .result != ReplaySimulationRunResult::Success) {
+            return nullptr;
+        }
+        return session_.CaptureRuntimeClone();
+    }
+    bool FinishedInTime(const ReplaySimulationInstanceClone &end) const {
+        return end.race.progress.raceCompleted &&
+               static_cast<std::int32_t>(
+                       end.race.preparedEventTimeMs -
+                       plan_.ticks[samples_.front()].timeMs) ==
+                       static_cast<std::int32_t>(*finishMs_);
+    }
+    static bool SamePlace(const ReplaySimulationInstanceClone &left,
+                          const ReplaySimulationInstanceClone &right) {
+        const GmVec3 &one = left.runtime.body.currentState.position;
+        const GmVec3 &other = right.runtime.body.currentState.position;
+        return one.x == other.x && one.y == other.y && one.z == other.z;
+    }
+
+    // Goes on from a pair as if the car's place grew evenly with both numbers,
+    // for as long as that leads closer to the recorded one.
+    template <class TryPairOf, class Done>
+    void Approach(Pair &pair, const TryPairOf &tryPair, const Done &done) {
+        std::int32_t apart = ApproachApart;
+        for (std::uint32_t step = 0u;
+             step < ApproachSteps && !done(pair) && !DrivenEnough(); ++step) {
+            const auto beside = [&](std::int32_t one, std::int32_t other)
+                    -> std::optional<Pair> {
+                for (const std::int32_t way : {apart, -apart}) {
+                    std::optional<Pair> next =
+                            tryPair(pair.one + way * one,
+                                    pair.other + way * other);
+                    if (next.has_value() &&
+                        next->run.exactSamples == pair.run.exactSamples) {
+                        return next;
+                    }
+                }
+                return std::nullopt;
+            };
+            const std::optional<Pair> byOne = beside(1, 0);
+            const std::optional<Pair> byOther = beside(0, 1);
+            std::optional<Pair> closest;
+            const auto keep = [&](std::optional<Pair> next) {
+                if (next.has_value() &&
+                    IsBetter(next->run, closest ? closest->run : pair.run)) {
+                    closest = std::move(next);
+                }
+            };
+            if (byOne.has_value() && byOther.has_value()) {
+                const GmVec3 &now = pair.run.missed;
+                const auto change = [&](const Pair &next, double by) {
+                    const GmVec3 &then = next.run.missed;
+                    return std::array<double, 3>{(double{then.x} - now.x) / by,
+                                                 (double{then.y} - now.y) / by,
+                                                 (double{then.z} - now.z) / by};
+                };
+                const auto times = [](const std::array<double, 3> &left,
+                                      const std::array<double, 3> &right) {
+                    return left[0] * right[0] + left[1] * right[1] +
+                           left[2] * right[2];
+                };
+                const std::array<double, 3> one =
+                        change(*byOne, byOne->one - pair.one);
+                const std::array<double, 3> other =
+                        change(*byOther, byOther->other - pair.other);
+                const std::array<double, 3> missed{now.x, now.y, now.z};
+                const double a = times(one, one);
+                const double b = times(one, other);
+                const double c = times(other, other);
+                const double divisor = a * c - b * b;
+                if (divisor > 0.0) {
+                    const double u = times(one, missed);
+                    const double v = times(other, missed);
+                    const double toOne = (b * v - c * u) / divisor;
+                    const double toOther = (b * u - a * v) / divisor;
+                    for (const double part : {1.0, 0.5, 0.25}) {
+                        const double nextOne = pair.one + part * toOne;
+                        const double nextOther = pair.other + part * toOther;
+                        if (std::abs(nextOne) >= RandomNumbers ||
+                            std::abs(nextOther) >= RandomNumbers) {
+                            continue;
+                        }
+                        keep(tryPair(static_cast<std::int32_t>(
+                                             std::lround(nextOne)),
+                                     static_cast<std::int32_t>(
+                                             std::lround(nextOther))));
+                    }
+                }
+            }
+            keep(byOne);
+            keep(byOther);
+            if (closest.has_value()) {
+                pair = std::move(*closest);
+            } else if (apart == 1) {
+                break;
+            } else {
+                apart = std::max(apart / 4, 1);
+            }
+        }
+        // As close as places are stored: what the car does then goes up and
+        // down from one number to the next.
+        for (std::int32_t away = 1;
+             away <= NearestAround && pair.run.missedBy < NearestMissedBy &&
+             !done(pair) && !DrivenEnough();
+             ++away) {
+            std::optional<Pair> closest;
+            for (std::int32_t one = -away; one <= away; ++one) {
+                const std::int32_t step = std::abs(one) == away ? 1 : 2 * away;
+                for (std::int32_t other = -away; other <= away; other += step) {
+                    std::optional<Pair> next =
+                            tryPair(pair.one + one, pair.other + other);
+                    if (next.has_value() &&
+                        IsBetter(next->run,
+                                 closest ? closest->run : pair.run)) {
+                        closest = std::move(next);
+                    }
+                }
+            }
+            if (closest.has_value()) {
+                pair = std::move(*closest);
+                away = 0;
+            }
+        }
+    }
+
+    // With `all`, every pair that is right for the longest time goes there.
+    void TryPair(const DriveRun &best, const Drawn &first,
+                 Improvement &better, std::vector<NumberedDrive> *all,
+                 std::uint32_t values = PairValues) {
         const std::vector<std::uint16_t> known = draws_;
         std::set<std::string> seen;
         const auto tryPair = [&](std::int32_t one, std::int32_t other)
@@ -1557,31 +2059,66 @@ private:
         const auto closer = [](const Pair &left, const Pair &right) {
             return IsBetter(left.run, right.run);
         };
-        const auto found = [&](const Pair &pair) {
+        const auto choose = [&](const Pair &pair) {
             SetDraws(known);
             SetDraws(WithDraw(first.number,
                               static_cast<std::uint32_t>(pair.one)));
             SetDraws(WithDraw(first.number + 1u,
                               static_cast<std::uint32_t>(pair.other)));
-            better = {true, {}, pair.run, {}};
         };
-        constexpr auto Apart =
-                static_cast<std::int32_t>(RandomNumbers / PairValues);
+        const auto found = [&](const Pair &pair) {
+            choose(pair);
+            better = {true, {}, pair.run, {}};
+            while (!pairsChosen_.empty() &&
+                   pairsChosen_.back().first.number >= first.number) {
+                pairsChosen_.pop_back();
+            }
+            pairsChosen_.push_back({best, first, known, sequence_.on});
+        };
+        const auto explains = [&](const Pair &pair) {
+            return all == nullptr &&
+                   Explains(pairsBeat_ != nullptr ? *pairsBeat_ : best,
+                            pair.run);
+        };
+        const auto lineKnown = sequence_.lines.find(first.number);
+        if (sequence_.on && lineKnown != sequence_.lines.end()) {
+            if (!lineKnown->second.has_value() ||
+                !TryNextInSequence(*lineKnown->second, first.number, known,
+                                   tryPair, explains, found)) {
+                SetDraws(known);
+            }
+            return;
+        }
+        if (sequence_.on) sequence_.lines[first.number] = std::nullopt;
+        const auto apartAtFirst =
+                static_cast<std::int32_t>(RandomNumbers / values);
         std::vector<Pair> pairs;
-        for (std::uint32_t index = 0u; index < PairValues * PairValues;
+        for (std::uint32_t index = 0u; index < values * values;
              ++index) {
-            const auto at = [](std::uint32_t place) {
-                return static_cast<std::int32_t>(place) * Apart + Apart / 2;
+            const auto at = [apartAtFirst](std::uint32_t place) {
+                return static_cast<std::int32_t>(place) * apartAtFirst +
+                       apartAtFirst / 2;
             };
             std::optional<Pair> pair =
-                    tryPair(at(index / PairValues), at(index % PairValues));
+                    tryPair(at(index / values), at(index % values));
             if (pair.has_value()) pairs.push_back(std::move(*pair));
         }
         std::stable_sort(pairs.begin(), pairs.end(), closer);
+        const bool goesOn = pairs.size() >= PairsApart && all == nullptr &&
+                            values < MorePairValues;
+        // The others can lead to another way of touching the ground.
+        std::vector<Pair> others;
+        for (std::size_t index = PairsFollowed;
+             index < std::min(pairs.size(), values < MorePairValues
+                                                        ? OtherPairsFollowed
+                                                        : MorePairsFollowed);
+             ++index) {
+            others.push_back(std::move(pairs[index]));
+        }
         pairs.resize(std::min(pairs.size(), PairsFollowed));
-        for (Pair &pair : pairs) {
-            for (std::int32_t apart = Apart / 2;
-                 apart != 0 && !Explains(best, pair.run) && !DrivenEnough();) {
+        const auto follow = [&](Pair &pair) {
+            for (std::int32_t apart = apartAtFirst / 2;
+                 apart != 0 && !explains(pair) && !DrivenEnough();) {
                 std::optional<Pair> closest;
                 for (std::int32_t side = 0; side < 9; ++side) {
                     if (side == 4) continue;
@@ -1599,7 +2136,11 @@ private:
                     apart /= 2;
                 }
             }
-            if (Explains(best, pair.run)) return found(pair);
+            Approach(pair, tryPair, explains);
+            return explains(pair);
+        };
+        for (Pair &pair : pairs) {
+            if (follow(pair) && !sequence_.on) return found(pair);
         }
         // Many pairs come to nearly the same, those of one direction for
         // example. They lie on a line, and one of them is the right one.
@@ -1609,6 +2150,23 @@ private:
                                               first.until;
                                    }),
                     pairs.end());
+        if (pairs.empty() && all == nullptr && !sequence_.on) {
+            std::optional<Pair> closest;
+            for (Pair &pair : others) {
+                if (DrivenEnough()) break;
+                if (follow(pair)) return found(pair);
+                if (pair.run.exactSamples > first.until &&
+                    pair.run.exactSamples > best.exactSamples &&
+                    (!closest.has_value() || closer(pair, *closest))) {
+                    closest = std::move(pair);
+                }
+            }
+            if (closest.has_value()) return found(*closest);
+            if (goesOn && !DrivenEnough()) {
+                SetDraws(known);
+                return TryPair(best, first, better, all, MorePairValues);
+            }
+        }
         if (pairs.size() < 2u) return SetDraws(known);
         const auto ends = [&](std::int32_t Pair::*along) {
             const auto found = std::minmax_element(
@@ -1632,6 +2190,86 @@ private:
         // does next can have another reason.
         std::optional<Pair> closest;
         std::uint32_t alike = 0u;
+        std::uint32_t asLong = 0u;
+        // Whether nothing else needs a try.
+        const auto consider = [&](const Pair &pair) {
+            if (explains(pair)) {
+                found(pair);
+                return true;
+            }
+            if (pair.run.exactSamples <= best.exactSamples) return false;
+            if (!closest.has_value() || closer(pair, *closest)) {
+                if (!closest.has_value() ||
+                    pair.run.exactSamples > closest->run.exactSamples) {
+                    alike = 0u;
+                    asLong = 0u;
+                    if (all != nullptr) all->clear();
+                }
+                closest = pair;
+            }
+            if (pair.run.exactSamples != closest->run.exactSamples) {
+                return false;
+            }
+            if (all != nullptr) {
+                if (all->size() < OtherPairs) {
+                    choose(pair);
+                    all->push_back({draws_, pair.run});
+                    SetDraws(known);
+                }
+                return ++asLong == PairsLookedAt;
+            }
+            // Exact, and then far off at once.
+            if (closest->run.missedBy > PairMissedBy && ++alike == PairsAlike) {
+                found(*closest);
+                return true;
+            }
+            return false;
+        };
+        const auto pairOf = [&](std::int32_t at, std::int32_t next) {
+            return one ? tryPair(at, next) : tryPair(next, at);
+        };
+        const Pair &right =
+                *std::min_element(pairs.begin(), pairs.end(), closer);
+        PairLine line;
+        line.along = along;
+        line.across = across;
+        line.directions =
+                (from.*along - Middle) * (to.*along - Middle) > 0.0 &&
+                std::abs((from.*along - Middle) * rise -
+                         (from.*across - Middle) * length) <
+                        DirectionsPast * static_cast<double>(length);
+        line.up = right.*along > Middle;
+        line.right = (right.*across - Middle) / (right.*along - Middle);
+        line.from = from.*along;
+        line.at = from.*across;
+        line.rise = static_cast<double>(rise) / static_cast<double>(length);
+        if (sequence_.on) {
+            sequence_.lines[first.number] = line;
+            if (!TryNextInSequence(line, first.number, known, tryPair,
+                                   explains, found)) {
+                SetDraws(known);
+            }
+            return;
+        }
+        if (line.directions) {
+            if (TryDirections(line.up, line.right, pairOf, consider)) {
+                return;
+            }
+        } else if (TryLine(from, to, along, across, first.until, pairOf,
+                           consider)) {
+            return;
+        }
+        if (closest.has_value() && all == nullptr) return found(*closest);
+        SetDraws(known);
+    }
+
+    // The pairs on the line through two of them.
+    template <class PairOf, class Consider>
+    bool TryLine(const Pair &from, const Pair &to, std::int32_t Pair::*along,
+                 std::int32_t Pair::*across, std::size_t until,
+                 const PairOf &pairOf, const Consider &consider) {
+        const std::int64_t length = to.*along - from.*along;
+        const std::int64_t rise = to.*across - from.*across;
         for (const std::int32_t step : {1, -1}) {
             const Pair &start = step > 0 ? from : to;
             // The line is known better with every pair on it.
@@ -1644,37 +2282,94 @@ private:
                         start.*across +
                         rise * (at - start.*along) / length + aside;
                 for (std::int64_t beside = -1; beside <= 1; ++beside) {
-                    const auto next = static_cast<std::int32_t>(line + beside);
-                    const std::optional<Pair> pair =
-                            one ? tryPair(at, next) : tryPair(next, at);
+                    const std::optional<Pair> pair = pairOf(
+                            at, static_cast<std::int32_t>(line + beside));
                     if (!pair.has_value()) continue;
-                    if (Explains(best, pair->run)) return found(*pair);
-                    if (pair->run.exactSamples > best.exactSamples) {
-                        if (!closest.has_value() || closer(*pair, *closest)) {
-                            if (!closest.has_value() ||
-                                pair->run.exactSamples >
-                                        closest->run.exactSamples) {
-                                alike = 0u;
-                            }
-                            closest = pair;
-                        }
-                        // Exact, and then far off at once.
-                        if (pair->run.exactSamples ==
-                                    closest->run.exactSamples &&
-                            pair->run.missedBy > PairMissedBy &&
-                            ++alike == PairsAlike) {
-                            return found(*closest);
-                        }
-                    }
-                    if (pair->run.exactSamples > first.until + 1u) {
+                    if (consider(*pair)) return true;
+                    if (pair->run.exactSamples > until + 1u) {
                         aside += beside;
                         break;
                     }
                 }
             }
         }
-        if (closest.has_value()) return found(*closest);
-        SetDraws(known);
+        return false;
+    }
+
+    // Two numbers for a direction: the line goes through the middle of all
+    // numbers. First the directions around the one that is nearly right, then
+    // every pair of those with which the car is hardly off. `right` is how
+    // much the number across changes with the one along the line.
+    template <class PairOf, class Consider>
+    bool TryDirections(bool up, double right, const PairOf &pairOf,
+                       const Consider &consider) {
+        constexpr auto Last = static_cast<std::int32_t>(RandomNumbers) - 1;
+        const auto tryBetween = [&](std::int32_t at, double lowest,
+                                    double highest, const auto &tried) {
+            double low = Middle + lowest * (at - Middle);
+            double high = Middle + highest * (at - Middle);
+            if (low > high) std::swap(low, high);
+            const auto end = static_cast<std::int32_t>(std::floor(high));
+            for (auto next = static_cast<std::int32_t>(std::ceil(low));
+                 next <= end && !DrivenEnough(); ++next) {
+                const std::optional<Pair> pair = pairOf(at, next);
+                if (!pair.has_value()) continue;
+                tried((next - Middle) / (at - Middle), pair->run);
+                if (consider(*pair)) return true;
+            }
+            return false;
+        };
+        struct Tried {
+            double direction = 0.0;
+            std::size_t exactSamples = 0u;
+            float missedDigits = 0.0f;
+        };
+        std::vector<Tried> around;
+        const auto note = [&](double direction, const DriveRun &run) {
+            around.push_back({direction, run.exactSamples, run.missedDigits});
+        };
+        for (std::int32_t back = 0; back < DirectionsTried; ++back) {
+            if (tryBetween(up ? Last - back : back, right - DirectionsAround,
+                           right + DirectionsAround, note)) {
+                return true;
+            }
+        }
+        std::size_t most = 0u;
+        for (const Tried &one : around) {
+            most = std::max(most, one.exactSamples);
+        }
+        around.erase(std::remove_if(around.begin(), around.end(),
+                                    [most](const Tried &one) {
+                                        return one.exactSamples != most &&
+                                               one.missedDigits >
+                                                       HardlyMissedDigits;
+                                    }),
+                     around.end());
+        std::sort(around.begin(), around.end(),
+                  [](const Tried &left, const Tried &right) {
+                      return left.direction < right.direction;
+                  });
+        std::vector<std::pair<double, double>> ranges;
+        for (const Tried &one : around) {
+            const double from = one.direction - DirectionsBeside;
+            const double to = one.direction + DirectionsBeside;
+            if (!ranges.empty() && ranges.back().second >= from) {
+                ranges.back().second = to;
+            } else {
+                ranges.push_back({from, to});
+            }
+        }
+        const auto nothing = [](double, const DriveRun &) {};
+        for (std::int32_t back = 0;
+             back < static_cast<std::int32_t>(RandomNumbers) / 2; ++back) {
+            for (const auto &[lowest, highest] : ranges) {
+                if (tryBetween(up ? Last - back : back, lowest, highest,
+                               nothing)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // A number and the values of it that make a difference.
@@ -1924,6 +2619,20 @@ private:
     // When the recorded race ended, on a map with scripts.
     std::optional<std::uint32_t> finishMs_;
     std::vector<std::uint16_t> draws_;
+    std::size_t drawsSet_ = 0u;  // so many in definition_
+    // The pairs in them that were looked for, in the order they were drawn.
+    std::vector<PairChosen> pairsChosen_;
+    // For TrySequence: how many numbers after the last pair, and the lines of
+    // the pairs by their first number.
+    struct {
+        bool on = false;
+        std::uint32_t begin = 0u;
+        std::uint32_t end = 0u;
+        std::map<std::uint32_t, std::optional<PairLine>> lines;
+    } sequence_;
+    // The drive that pairs have to be better than, null for the one they
+    // start from.
+    const DriveRun *pairsBeat_ = nullptr;
     ReplayControlPlan plan_;
     std::uint32_t seed_ = 0u;
     std::size_t samplesAfterClock_ = 0u;
