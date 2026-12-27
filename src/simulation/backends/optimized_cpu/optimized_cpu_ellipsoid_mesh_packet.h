@@ -19,6 +19,10 @@ struct alignas(32) OptimizedCpuPacketFloatLanes {
 
 struct alignas(32) OptimizedCpuPreparedEllipsoidMeshPacket {
     static constexpr std::size_t Width = 8u;
+    // Archived TMNF Stadium meshes in the broad replay corpus peak at depth
+    // 20. Deeper valid meshes remain exact through the scalar fallback because
+    // the certified depth is rejected before any packet collision is emitted.
+    static constexpr std::size_t TraversalCapacity = 24u;
 
     OptimizedCpuPacketFloatLanes worldXx;
     OptimizedCpuPacketFloatLanes worldXy;
@@ -58,6 +62,23 @@ struct OptimizedCpuCertifiedStaticMeshPacket {
                hierarchy.count != 0u;
     }
 };
+
+// A triangle of a static surface, by its cell, and the lanes that may touch it.
+struct OptimizedCpuPacketTriangle {
+    u32 recordIndex = 0u;
+    u32 cellIndex = 0u;
+    std::uint32_t laneMask = 0u;
+};
+
+// The packet against these triangles only, in the order of their cells: what
+// the whole mesh gives if no lane touches any other triangle.
+bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        std::uint32_t *hitMask) noexcept;
 
 bool PrepareOptimizedCpuEllipsoidMeshPacket(
         const OptimizedCpuEllipsoidMeshPacketLane *lanes,

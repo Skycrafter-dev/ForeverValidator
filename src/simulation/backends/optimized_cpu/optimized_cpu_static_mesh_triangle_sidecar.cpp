@@ -418,40 +418,49 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         first.x * second.y - first.y * second.x,
     };
     const double area = std::sqrt(cross.SquaredLength());
-    const double longest = std::sqrt(std::max(
+    const auto [shortestSquared, longestSquared] = std::minmax(
             {first.SquaredLength(), second.SquaredLength(),
-             edge(1u, 2u).SquaredLength()}));
+             edge(1u, 2u).SquaredLength()});
+    const double longest = std::sqrt(longestSquared);
     // No car reaches farther from a triangle that it touches.
     constexpr double Reach = 8.0;
     constexpr double Unlimited = 1.0e8;
     OptimizedCpuStaticMeshTrianglePlane plane;
     plane.slack = static_cast<float>(Unlimited);
+    plane.edgeSlack = static_cast<float>(Unlimited);
     if (0.0 < area) {
         plane.normal = {static_cast<float>(cross.x / area),
                         static_cast<float>(cross.y / area),
                         static_cast<float>(cross.z / area)};
         plane.slack = static_cast<float>(std::min(
                 Unlimited, 1.0 + (longest + Reach) * longest / area));
+        plane.edgeSlack = static_cast<float>(std::min(
+                Unlimited,
+                1.0 + (longest + Reach) / std::sqrt(shortestSquared)));
     }
     return plane;
 }
 
 }  // namespace
 
-float OptimizedCpuMeshPointMargin(
-        const GmIso4 &meshIso, float extent) noexcept {
-    const GmVec3 &x = meshIso.rotation.basisX;
-    const GmVec3 &y = meshIso.rotation.basisY;
-    const GmVec3 &z = meshIso.rotation.basisZ;
+float OptimizedCpuRotationSkew(const GmMat3 &rotation) noexcept {
+    const GmVec3 &x = rotation.basisX;
+    const GmVec3 &y = rotation.basisY;
+    const GmVec3 &z = rotation.basisZ;
     float skew = std::fabs(x.Dot(x) - 1.0f);
     skew = std::max(skew, std::fabs(y.Dot(y) - 1.0f));
     skew = std::max(skew, std::fabs(z.Dot(z) - 1.0f));
     skew = std::max(skew, std::fabs(x.Dot(y)));
     skew = std::max(skew, std::fabs(x.Dot(z)));
     skew = std::max(skew, std::fabs(y.Dot(z)));
-    // A mirrored mesh would turn its triangles' fronts around.
-    if (!(skew < OptimizedCpuRotationTolerance) ||
-        !(x.Cross(y).Dot(z) > 0.0f)) {
+    return x.Cross(y).Dot(z) > 0.0f ? skew
+                                    : std::numeric_limits<float>::infinity();
+}
+
+float OptimizedCpuMeshPointMargin(
+        const GmIso4 &meshIso, float extent) noexcept {
+    const float skew = OptimizedCpuRotationSkew(meshIso.rotation);
+    if (!(skew < OptimizedCpuRotationTolerance)) {
         return 0.0f;
     }
     // The collision's points in the mesh's and the ellipsoid's space are off
@@ -521,6 +530,8 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         rebuilt.sourceCellCount_ = cells.size();
         rebuilt.maximumTraversalDepth_ = maximumTraversalDepth;
         rebuilt.packetCells_.resize(cells.size());
+        rebuilt.parentCells_.resize(cells.size());
+        std::vector<u32> path(maximumTraversalDepth + 1u);
         for (std::size_t cellIndex = 0u;
              cellIndex < cells.size();
              ++cellIndex) {
@@ -530,6 +541,9 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             packet.bounds = source.Bounds();
             packet.subtreeEntryCount = source.SubtreeEntryCount();
             packet.depth = traversalDepths[cellIndex];
+            path[packet.depth] = static_cast<u32>(cellIndex);
+            rebuilt.parentCells_[cellIndex] =
+                    path[packet.depth == 0u ? 0u : packet.depth - 1u];
             if (source.ContainsTriangle()) {
                 packet.triangleIndex = source.TriangleIndex();
                 packet.containsTriangle = 1u;
@@ -641,6 +655,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     sourceCellCount_ = 0u;
     maximumTraversalDepth_ = 0u;
     traversalDepths_.clear();
+    parentCells_.clear();
     packetCells_.clear();
     packetGroups_.clear();
     triangles_.clear();

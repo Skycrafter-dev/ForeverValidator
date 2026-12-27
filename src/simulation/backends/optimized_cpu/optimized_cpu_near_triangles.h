@@ -1,0 +1,132 @@
+#ifndef FOREVERVALIDATOR_OPTIMIZED_CPU_NEAR_TRIANGLES_H
+#define FOREVERVALIDATOR_OPTIMIZED_CPU_NEAR_TRIANGLES_H
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "engine/core/gm_types.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
+
+// The triangles of the static scene around the car, in the world's space, to
+// find out which of them an ellipsoid of the car can touch at all. The exact
+// collision then runs on those, with the arithmetic it always had.
+//
+// Why no contact gets lost: the exact collision only makes one if the center
+// of the ellipsoid is in front of the triangle's plane, no farther than the
+// ellipsoid reaches along the normal, and a point of the triangle (or of the
+// line of one of its edges, within it) lies in the ellipsoid. All of that
+// holds in the world's space too, up to the rounding on both ways: a few units
+// in the last place of the coordinates for the mesh as a whole
+// (OptimizedCpuNearMargins::mesh), and of those within the mesh for its points
+// against each other, which also tilts the planes of narrow triangles and
+// turns short edges (the slacks of OptimizedCpuStaticMeshTrianglePlane). The
+// tests here give way by many times that much, and are off for a transform
+// that does not keep lengths and angles.
+struct OptimizedCpuNearTriangle {
+    // Its box, with the margin.
+    GmVec3 minimum{};
+    GmVec3 maximum{};
+    // Its plane: points with Dot(normal, point) == distance. The collision
+    // only takes centers in front of it.
+    GmVec3 normal{};
+    float distance = 0.0f;
+    float margin = 0.0f;
+    u32 recordIndex = 0u;
+    // In the hierarchy of the record's mesh; WholeRecord for a record whose
+    // surface only the ordinary collision handles (its box is the record's).
+    u32 cellIndex = 0u;
+
+    static constexpr u32 WholeRecord = 0xffffffffu;
+};
+
+struct alignas(32) OptimizedCpuNearBoxes8 {
+    std::array<float, 8u> minimumX;
+    std::array<float, 8u> minimumY;
+    std::array<float, 8u> minimumZ;
+    std::array<float, 8u> maximumX;
+    std::array<float, 8u> maximumY;
+    std::array<float, 8u> maximumZ;
+};
+
+// Triangles in the order of the records and of their meshes' cells, complete
+// for every query inside the region.
+class OptimizedCpuNearTriangleSet {
+public:
+    void Clear(void) noexcept;
+    void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
+    bool Meets(const OptimizedCpuNearTriangle &triangle) const noexcept;
+    void Add(const OptimizedCpuNearTriangle &triangle);
+    bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
+
+    std::size_t Size(void) const noexcept { return triangles_.size(); }
+    const OptimizedCpuNearTriangle *Triangles(void) const noexcept {
+        return triangles_.data();
+    }
+    const OptimizedCpuNearBoxes8 *Boxes(void) const noexcept {
+        return boxes_.data();
+    }
+
+private:
+    bool available_ = false;
+    GmVec3 minimum_{};
+    GmVec3 maximum_{};
+    std::vector<OptimizedCpuNearTriangle> triangles_;
+    std::vector<OptimizedCpuNearBoxes8> boxes_;
+};
+
+// The ellipsoids of a packet, in the world's space.
+struct alignas(32) OptimizedCpuNearLanes {
+    // The x, y and z of each half axis.
+    OptimizedCpuPacketFloatLanes axes[3u][3u];
+    OptimizedCpuPacketFloatLanes minimum[3u];
+    OptimizedCpuPacketFloatLanes maximum[3u];
+    // The box around all of them.
+    GmVec3 minimumOfAll;
+    GmVec3 maximumOfAll;
+};
+
+// False if a lane's rotation is none, which the margins do not allow for.
+bool PrepareOptimizedCpuNearLanes(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        OptimizedCpuNearLanes *lanes) noexcept;
+
+// The triangles that a lane of the packet can touch, in order; returns how
+// many. The scratch and the output have room for Size() of them.
+std::size_t FindOptimizedCpuNearContacts(
+        const OptimizedCpuNearTriangleSet &set,
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const OptimizedCpuNearLanes &lanes,
+        u32 *triangleIndices,
+        OptimizedCpuPacketTriangle *contacts) noexcept;
+
+// How far off the exact collision with a mesh at some place can be.
+struct OptimizedCpuNearMargins {
+    // Of the mesh as a whole; 0 if its place is no rigid motion, which the
+    // tests here do not allow for.
+    float mesh = 0.0f;
+    // Of its points against each other, per unit of distance; the distance is
+    // that of the queries from the mesh's origin.
+    float point = 0.0f;
+    float reach = 0.0f;
+};
+
+// For queries in this region of the world.
+OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
+        const GmIso4 &meshIso,
+        const GmVec3 &minimum,
+        const GmVec3 &maximum) noexcept;
+
+// The triangle in the world's space.
+OptimizedCpuNearTriangle MakeOptimizedCpuNearTriangle(
+        const OptimizedCpuStaticMeshTriangleData &triangle,
+        const OptimizedCpuStaticMeshTrianglePlane &plane,
+        const GmIso4 &meshIso,
+        const OptimizedCpuNearMargins &margins) noexcept;
+
+// A record that only the ordinary collision handles.
+OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
+        const GmBoxAligned &bounds, u32 recordIndex) noexcept;
+
+#endif

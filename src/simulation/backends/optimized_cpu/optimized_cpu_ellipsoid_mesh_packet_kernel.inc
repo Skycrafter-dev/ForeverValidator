@@ -965,3 +965,105 @@ FV_PACKET_TARGET bool RunPacket(
     *hitMask = execution.hitMask;
     return true;
 }
+
+// The packet against the triangles of these cells. A lane reaches a triangle
+// as in RunPacket: if its box meets those of the cell and of all its parents.
+FV_PACKET_TARGET bool RunPacketTriangles(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *candidates,
+        std::size_t candidateCount,
+        std::uint32_t *hitMask) noexcept {
+    const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy =
+            mesh.hierarchy;
+    if (hierarchy.maximumTraversalDepth > PacketTraversalCapacity) {
+        return false;
+    }
+    const Iso3x8 ellipsoidWorld = LoadIso(setup);
+    const Vec3x8 radii = {
+        Load(setup.radiiX.values),
+        Load(setup.radiiY.values),
+        Load(setup.radiiZ.values),
+    };
+    const Vec3x8 inverseRadii = {
+        Load(setup.inverseRadiiX.values),
+        Load(setup.inverseRadiiY.values),
+        Load(setup.inverseRadiiZ.values),
+    };
+    const Iso3x8 ellipsoidToMesh =
+            Compose(ellipsoidWorld, BroadcastIso(mesh.meshInverse));
+    const Boxx8 meshBounds =
+            TransformEllipsoidBox(ellipsoidToMesh, radii);
+    const Iso3x8 meshToEllipsoid = Inverse(ellipsoidToMesh);
+    PacketExecution execution{
+        setup,
+        ScaleRows(meshToEllipsoid, inverseRadii),
+        meshToEllipsoid,
+        radii,
+        inverseRadii,
+        &mesh.meshIso,
+        meshBounds,
+        MaskForBits(activeMask),
+        {},
+        {},
+        false,
+        0u,
+    };
+
+    struct alignas(32) ParentMask {
+        V8F value;
+    };
+    // The lanes that meet the last cell looked at on each level, and all of
+    // that cell's parents.
+    std::array<ParentMask, PacketTraversalCapacity> parentMasks;
+    std::array<u32, PacketTraversalCapacity> parentCells;
+    for (std::size_t depth = 0u; depth < hierarchy.maximumTraversalDepth;
+         ++depth) {
+        parentCells[depth] = std::numeric_limits<u32>::max();
+    }
+    std::array<u32, PacketTraversalCapacity> open;
+
+    for (std::size_t index = 0u; index < candidateCount; ++index) {
+        const u32 cellIndex = candidates[index].cellIndex;
+        const OptimizedCpuStaticMeshPacketCell &cell =
+                hierarchy.packetCells[cellIndex];
+        V8F laneMask = BoundsMask(
+                execution.meshBounds,
+                cell.bounds,
+                And(execution.packetMask,
+                    MaskForBits(candidates[index].laneMask)));
+        if (Bits(laneMask) == 0u) {
+            continue;
+        }
+        V8F parentMask = execution.packetMask;
+        std::size_t openCount = 0u;
+        u32 parent = hierarchy.parents[cellIndex];
+        for (;;) {
+            const std::size_t depth = hierarchy.packetCells[parent].depth;
+            if (parentCells[depth] == parent) {
+                parentMask = parentMasks[depth].value;
+                break;
+            }
+            open[openCount++] = parent;
+            if (depth == 0u) {
+                break;
+            }
+            parent = hierarchy.parents[parent];
+        }
+        while (openCount != 0u) {
+            parent = open[--openCount];
+            const OptimizedCpuStaticMeshPacketCell &parentCell =
+                    hierarchy.packetCells[parent];
+            parentMask = BoundsMask(
+                    execution.meshBounds, parentCell.bounds, parentMask);
+            parentMasks[parentCell.depth].value = parentMask;
+            parentCells[parentCell.depth] = parent;
+        }
+        laneMask = And(laneMask, parentMask);
+        execution.CollideTriangle(
+                mesh.triangles->TriangleAt(cell.triangleIndex), laneMask);
+    }
+    *hitMask = execution.hitMask;
+    return true;
+}

@@ -12,6 +12,7 @@
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_scene_fingerprint.h"
 
@@ -137,6 +138,15 @@ public:
             u32 temporalSlotOrdinal,
             const GmBoxAligned &movingBounds,
             TemporalCandidateSpan *result) const noexcept;
+    // The triangles of all static surfaces that a lane of the packet can touch,
+    // by record and cell; valid until the next call.
+    struct NearContacts {
+        const OptimizedCpuPacketTriangle *data = nullptr;
+        std::size_t size = 0u;
+    };
+    bool NearContactsFor(
+            const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+            NearContacts *result) const noexcept;
     bool WholeTreeBoundsOverlapAnySurface(
             const GmBoxAligned &movingBounds) const noexcept;
     bool BroadPhaseArithmeticIsBoundedFor(
@@ -162,6 +172,11 @@ private:
             const CPlugTree &movingTree,
             bool *entryTagMatches) const noexcept;
 
+    void CollectSurfaceRecords(
+            const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
+    void CollectNearTriangles(
+            const GmVec3 &packetMinimum, const GmVec3 &packetMaximum) const;
+
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
     std::size_t sourceRecordCount_ = 0u;
@@ -184,6 +199,11 @@ private:
     mutable std::array<TemporalCandidateEntry, 64u>
             ordinalTemporalCandidates_{};
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
+    // The triangles around the car and on its way, which every pass searches.
+    mutable OptimizedCpuNearTriangleSet nearTriangles_;
+    mutable GmVec3 lastPacketCorner_{};
+    mutable std::vector<u32> nearIndices_;
+    mutable std::vector<OptimizedCpuPacketTriangle> nearContacts_;
 };
 
 // The triangle grids of a map's meshes. They depend on the mesh alone and take

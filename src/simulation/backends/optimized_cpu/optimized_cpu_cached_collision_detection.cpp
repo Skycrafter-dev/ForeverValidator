@@ -395,6 +395,104 @@ std::size_t CollectCompiledPlanTraversalLanes(
     return laneCount;
 }
 
+void AddCollidedSphereContacts(
+        CHmsCollisionManagerSZone &zone,
+        EllipsoidPacketTraversalLanes &lanes,
+        std::uint32_t collidedMask) {
+    while (collidedMask != 0u) {
+        const unsigned int laneIndex =
+                static_cast<unsigned int>(__builtin_ctz(collidedMask));
+        zone.AddSphereContactOnce(lanes[laneIndex].sphereContact);
+        collidedMask &= collidedMask - 1u;
+    }
+}
+
+#if defined(__i386__) || defined(__x86_64__)
+constexpr unsigned int MxcsrControlMask = 0xffc0u;
+constexpr unsigned int DeterministicMxcsrControl = 0x1f80u;
+
+// The collision of a full packet with the triangles around the car that its
+// lanes can touch. False, before any contact, if one of them belongs to a
+// surface that only the ordinary collision handles.
+bool DetectPreparedPacketAgainstNearTriangles(
+        CHmsCollisionManagerSZone &zone,
+        const OptimizedCpuStaticSurfaceTransformGroup &transforms,
+        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees,
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
+                &laneBounds,
+        EllipsoidPacketTraversalLanes &lanes,
+        std::uint32_t *collidedMask) {
+    // The search leaves the floating status as it was.
+    const unsigned int savedMxcsr = _mm_getcsr();
+    OptimizedCpuStaticSurfaceTransformGroup::NearContacts contacts;
+    const bool found = transforms.NearContactsFor(prepared, &contacts);
+    if (_mm_getcsr() != savedMxcsr) {
+        _mm_setcsr(savedMxcsr);
+    }
+    if (!found) {
+        return false;
+    }
+    for (std::size_t index = 0u; index < contacts.size; ++index) {
+        if (contacts.data[index].cellIndex ==
+            OptimizedCpuNearTriangle::WholeRecord) {
+            return false;
+        }
+    }
+
+    for (std::size_t first = 0u, last = 0u; first < contacts.size;
+         first = last) {
+        const u32 recordIndex = contacts.data[first].recordIndex;
+        std::uint32_t touchedMask = 0u;
+        for (last = first; last < contacts.size &&
+                           contacts.data[last].recordIndex == recordIndex;
+             ++last) {
+            touchedMask |= contacts.data[last].laneMask;
+        }
+        CHmsCollisionManagerSColOctreeCell *record = &staticTrees[recordIndex];
+        const std::uint32_t activeMask = touchedMask &
+                forevervalidator::simulation::
+                        OptimizedCpuStaticBoundsOverlapPacket8(
+                                laneBounds, record->Bounds());
+        if (activeMask == 0u) {
+            continue;
+        }
+        std::array<u32, EllipsoidPacketWidth> firstNew;
+        for (std::size_t laneIndex = 0u; laneIndex < EllipsoidPacketWidth;
+             ++laneIndex) {
+            if ((activeMask & (1u << laneIndex)) != 0u) {
+                firstNew[laneIndex] =
+                        lanes[laneIndex].buffer->PhysicalCollisionCount();
+            }
+        }
+        std::uint32_t hitMask = 0u;
+        GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+                prepared,
+                activeMask,
+                *transforms.CertifiedMeshPacketAt(recordIndex),
+                contacts.data + first,
+                last - first,
+                &hitMask);
+        *collidedMask |= hitMask;
+        for (std::size_t laneIndex = 0u; laneIndex < EllipsoidPacketWidth;
+             ++laneIndex) {
+            if ((hitMask & (1u << laneIndex)) == 0u) {
+                continue;
+            }
+            EllipsoidPacketTraversalLane &lane = lanes[laneIndex];
+            CompletePacketCollisionMaterials(
+                    *lane.buffer,
+                    firstNew[laneIndex],
+                    *lane.surface,
+                    *record->SurfaceData().surface);
+            zone.TagNewStaticCollisions(
+                    lane.buffer, firstNew[laneIndex], lane.tree, record);
+        }
+    }
+    return true;
+}
+#endif
+
 bool DetectEllipsoidPacketAgainstStaticGroup(
         CHmsCollisionManagerSZone &zone,
         const GmIso4 &movingIso,
@@ -455,44 +553,6 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
 
     const bool certifiedFullPacket =
             directLaneStar && laneCount == EllipsoidPacketWidth;
-    const u32 *sharedCandidateCurrent = nullptr;
-    std::size_t sharedCandidateRemaining = 0u;
-    std::array<const u32 *, EllipsoidPacketWidth> candidateCurrent;
-    std::array<std::size_t, EllipsoidPacketWidth> candidateRemaining;
-    if (certifiedFullPacket) {
-        // A direct lane star never emits a surface for its root, so temporal
-        // ordinal zero is reserved. The refreshed root box contains every
-        // direct lane and therefore yields one ordered conservative candidate
-        // span for the whole packet.
-        GmBoxAligned packetBounds;
-        movingTree.GetTransformedCollisionBox(movingIso, packetBounds);
-        OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpan span;
-        if (!transforms.TemporalCandidateSpanFor(
-                    movingTree,
-                    0u,
-                    packetBounds,
-                    &span)) {
-            return false;
-        }
-        sharedCandidateCurrent = span.data;
-        sharedCandidateRemaining = span.size;
-    } else {
-        for (std::size_t laneIndex = 0u;
-             laneIndex < laneCount;
-             ++laneIndex) {
-            OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpan span;
-            if (!transforms.TemporalCandidateSpanFor(
-                        *lanes[laneIndex].tree,
-                        lanes[laneIndex].temporalSlotOrdinal,
-                        lanes[laneIndex].bounds,
-                        &span)) {
-                return false;
-            }
-            candidateCurrent[laneIndex] = span.data;
-            candidateRemaining[laneIndex] = span.size;
-        }
-    }
-
     std::array<OptimizedCpuEllipsoidMeshPacketLane, EllipsoidPacketWidth>
             packetLanes;
     OptimizedCpuPreparedEllipsoidMeshPacket preparedPacket;
@@ -556,6 +616,59 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
 #else
     const bool usePacketBoundsOverlap = false;
 #endif
+#if defined(__i386__) || defined(__x86_64__)
+    if (usePacketBoundsOverlap &&
+        (_mm_getcsr() & MxcsrControlMask) == DeterministicMxcsrControl &&
+        DetectPreparedPacketAgainstNearTriangles(
+                zone,
+                transforms,
+                staticTrees,
+                preparedPacket,
+                packedLaneBounds,
+                lanes,
+                &collidedMask)) {
+        AddCollidedSphereContacts(zone, lanes, collidedMask);
+        return true;
+    }
+#endif
+
+    const u32 *sharedCandidateCurrent = nullptr;
+    std::size_t sharedCandidateRemaining = 0u;
+    std::array<const u32 *, EllipsoidPacketWidth> candidateCurrent;
+    std::array<std::size_t, EllipsoidPacketWidth> candidateRemaining;
+    if (certifiedFullPacket) {
+        // A direct lane star never emits a surface for its root, so temporal
+        // ordinal zero is reserved. The refreshed root box contains every
+        // direct lane and therefore yields one ordered conservative candidate
+        // span for the whole packet.
+        GmBoxAligned packetBounds;
+        movingTree.GetTransformedCollisionBox(movingIso, packetBounds);
+        OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpan span;
+        if (!transforms.TemporalCandidateSpanFor(
+                    movingTree,
+                    0u,
+                    packetBounds,
+                    &span)) {
+            return false;
+        }
+        sharedCandidateCurrent = span.data;
+        sharedCandidateRemaining = span.size;
+    } else {
+        for (std::size_t laneIndex = 0u;
+             laneIndex < laneCount;
+             ++laneIndex) {
+            OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpan span;
+            if (!transforms.TemporalCandidateSpanFor(
+                        *lanes[laneIndex].tree,
+                        lanes[laneIndex].temporalSlotOrdinal,
+                        lanes[laneIndex].bounds,
+                        &span)) {
+                return false;
+            }
+            candidateCurrent[laneIndex] = span.data;
+            candidateRemaining[laneIndex] = span.size;
+        }
+    }
 
     for (;;) {
         u32 staticTreeIndex;
@@ -702,12 +815,7 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
         }
     }
 
-    while (collidedMask != 0u) {
-        const unsigned int laneIndex =
-                static_cast<unsigned int>(__builtin_ctz(collidedMask));
-        zone.AddSphereContactOnce(lanes[laneIndex].sphereContact);
-        collidedMask &= collidedMask - 1u;
-    }
+    AddCollidedSphereContacts(zone, lanes, collidedMask);
     return true;
 }
 
@@ -717,8 +825,6 @@ bool TrySkipWholeTreeBoundsEmpty(
         const OptimizedCpuStaticSurfaceTransformGroup &transforms) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const unsigned int savedMxcsr = _mm_getcsr();
-    constexpr unsigned int MxcsrControlMask = 0xffc0u;
-    constexpr unsigned int DeterministicMxcsrControl = 0x1f80u;
     constexpr unsigned int InexactStatus = 0x20u;
     if ((savedMxcsr & MxcsrControlMask) != DeterministicMxcsrControl ||
         (savedMxcsr & InexactStatus) == 0u ||

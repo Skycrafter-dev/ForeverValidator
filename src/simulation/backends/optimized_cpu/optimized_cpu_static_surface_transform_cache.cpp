@@ -1,5 +1,6 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -295,6 +296,142 @@ void OptimizedCpuStaticSurfaceTransformGroup::ObserveWholePassResult(
     }
 }
 
+// The surfaces whose boxes meet these bounds, in order.
+void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
+        const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const {
+    recordIndices->clear();
+    OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
+    if (surfaceBvh_.CandidateSpanFor(bounds, &acceleratedSpan)) {
+        if (acceleratedSpan.size != 0u) {
+            recordIndices->assign(
+                    acceleratedSpan.data,
+                    acceleratedSpan.data + acceleratedSpan.size);
+        }
+        return;
+    }
+    u32 sourceIndex = 0u;
+    while (sourceIndex < sourceRecordCount_) {
+        const CHmsCollisionManagerSColOctreeCell &record =
+                sourceRecords_[sourceIndex];
+        if (!forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
+                    bounds, record.Bounds())) {
+            sourceIndex += record.SubtreeEntryCount();
+            continue;
+        }
+        if (record.ContainsSurface()) {
+            recordIndices->push_back(sourceIndex);
+        }
+        ++sourceIndex;
+    }
+}
+
+void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
+        const GmVec3 &packetMinimum, const GmVec3 &packetMaximum) const {
+    // Room for the passes to come: a little on every side, and more where the
+    // car goes, as fast as since the last pass.
+    constexpr float Margin = 0.5f;
+    constexpr float Passes = 20.0f;
+    constexpr float LongestWay = 12.0f;
+    const auto way = [&](float corner, float lastCorner) {
+        const float value = (corner - lastCorner) * Passes;
+        return std::fabs(value) <= LongestWay ? value : 0.0f;
+    };
+    const GmVec3 ahead = {way(packetMinimum.x, lastPacketCorner_.x),
+                          way(packetMinimum.y, lastPacketCorner_.y),
+                          way(packetMinimum.z, lastPacketCorner_.z)};
+    const GmVec3 minimum = {
+        packetMinimum.x - Margin + std::min(ahead.x, 0.0f),
+        packetMinimum.y - Margin + std::min(ahead.y, 0.0f),
+        packetMinimum.z - Margin + std::min(ahead.z, 0.0f),
+    };
+    const GmVec3 maximum = {
+        packetMaximum.x + Margin + std::max(ahead.x, 0.0f),
+        packetMaximum.y + Margin + std::max(ahead.y, 0.0f),
+        packetMaximum.z + Margin + std::max(ahead.z, 0.0f),
+    };
+    nearTriangles_.Reset(minimum, maximum);
+    const GmBoxAligned region = {
+        {(minimum.x + maximum.x) * 0.5f,
+         (minimum.y + maximum.y) * 0.5f,
+         (minimum.z + maximum.z) * 0.5f},
+        {(maximum.x - minimum.x) * 0.5f + 0.01f,
+         (maximum.y - minimum.y) * 0.5f + 0.01f,
+         (maximum.z - minimum.z) * 0.5f + 0.01f},
+    };
+    CollectSurfaceRecords(region, &nearIndices_);
+    for (const u32 recordIndex : nearIndices_) {
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh =
+                certifiedMeshPackets_[recordIndex];
+        OptimizedCpuNearMargins margins;
+        if (mesh.IsAvailable() &&
+            mesh.hierarchy.maximumTraversalDepth <=
+                    OptimizedCpuPreparedEllipsoidMeshPacket::
+                            TraversalCapacity) {
+            margins = OptimizedCpuNearMarginsFor(
+                    mesh.meshIso, minimum, maximum);
+        }
+        if (margins.mesh == 0.0f) {
+            nearTriangles_.Add(MakeOptimizedCpuNearRecord(
+                    sourceRecords_[recordIndex].Bounds(), recordIndex));
+            continue;
+        }
+        GmBoxAligned query;
+        query.SetMult(region, mesh.meshInverse);
+        query.halfExtents.x += margins.mesh;
+        query.halfExtents.y += margins.mesh;
+        query.halfExtents.z += margins.mesh;
+        const OptimizedCpuStaticMeshPacketCell *const cells =
+                mesh.hierarchy.packetCells;
+        for (std::size_t cellIndex = 0u; cellIndex < mesh.hierarchy.count;) {
+            const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
+            if (!forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
+                        query, cell.bounds)) {
+                cellIndex += cell.subtreeEntryCount;
+                continue;
+            }
+            if (cell.ContainsTriangle()) {
+                OptimizedCpuNearTriangle triangle =
+                        MakeOptimizedCpuNearTriangle(
+                                mesh.triangles->TriangleAt(cell.triangleIndex),
+                                mesh.triangles->PlaneAt(cell.triangleIndex),
+                                mesh.meshIso,
+                                margins);
+                triangle.recordIndex = recordIndex;
+                triangle.cellIndex = static_cast<u32>(cellIndex);
+                if (nearTriangles_.Meets(triangle)) {
+                    nearTriangles_.Add(triangle);
+                }
+            }
+            ++cellIndex;
+        }
+    }
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        NearContacts *result) const noexcept {
+    OptimizedCpuNearLanes lanes;
+    if (!PrepareOptimizedCpuNearLanes(prepared, &lanes)) {
+        return false;
+    }
+    if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll)) {
+        try {
+            CollectNearTriangles(lanes.minimumOfAll, lanes.maximumOfAll);
+            nearIndices_.resize(nearTriangles_.Size());
+            nearContacts_.resize(nearTriangles_.Size());
+        } catch (const std::bad_alloc &) {
+            nearTriangles_.Clear();
+            return false;
+        }
+    }
+    lastPacketCorner_ = lanes.minimumOfAll;
+    result->size = FindOptimizedCpuNearContacts(
+            nearTriangles_, prepared, lanes,
+            nearIndices_.data(), nearContacts_.data());
+    result->data = nearContacts_.data();
+    return true;
+}
+
 bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
         const CPlugTree &movingTree,
         u32 temporalSlotOrdinal,
@@ -355,34 +492,8 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
         entry->validityBounds.halfExtents.x += FatMargin;
         entry->validityBounds.halfExtents.y += FatMargin;
         entry->validityBounds.halfExtents.z += FatMargin;
-        entry->candidateRecordIndices.clear();
-
-        OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
-        if (surfaceBvh_.CandidateSpanFor(
-                    entry->validityBounds, &acceleratedSpan)) {
-            if (acceleratedSpan.size != 0u) {
-                entry->candidateRecordIndices.assign(
-                        acceleratedSpan.data,
-                        acceleratedSpan.data + acceleratedSpan.size);
-            }
-        } else {
-            u32 sourceIndex = 0u;
-            while (sourceIndex < sourceRecordCount_) {
-                const CHmsCollisionManagerSColOctreeCell &record =
-                        sourceRecords_[sourceIndex];
-                if (!forevervalidator::simulation::
-                            OptimizedCpuStaticBoundsOverlap(
-                                    entry->validityBounds,
-                                    record.Bounds())) {
-                    sourceIndex += record.SubtreeEntryCount();
-                    continue;
-                }
-                if (record.ContainsSurface()) {
-                    entry->candidateRecordIndices.push_back(sourceIndex);
-                }
-                ++sourceIndex;
-            }
-        }
+        CollectSurfaceRecords(
+                entry->validityBounds, &entry->candidateRecordIndices);
         result->size = entry->candidateRecordIndices.size();
         result->data = result->size == 0u
                 ? nullptr
@@ -435,6 +546,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::ClearTemporalCandidates(
         entry = TemporalCandidateEntry{};
     }
     temporalCandidates_.clear();
+    nearTriangles_.Clear();
 }
 
 OptimizedCpuStaticSurfaceTransformCache::

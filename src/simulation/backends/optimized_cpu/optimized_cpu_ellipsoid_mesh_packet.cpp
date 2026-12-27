@@ -30,10 +30,8 @@ namespace {
 
 constexpr std::size_t PacketWidth =
         OptimizedCpuPreparedEllipsoidMeshPacket::Width;
-// Archived TMNF Stadium meshes in the broad replay corpus peak at depth 20.
-// Deeper valid meshes remain exact through the scalar fallback because the
-// certified depth is rejected before any packet collision is emitted.
-constexpr std::size_t PacketTraversalCapacity = 24u;
+constexpr std::size_t PacketTraversalCapacity =
+        OptimizedCpuPreparedEllipsoidMeshPacket::TraversalCapacity;
 
 bool IsFiniteTransform(const GmIso4 &transform) noexcept {
     const float values[] = {
@@ -198,6 +196,26 @@ bool RunPacket(
     return false;
 }
 
+bool RunPacketTriangles(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        std::uint32_t *hitMask) noexcept {
+    switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx2:
+        return packet_avx2::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, hitMask);
+    case OptimizedCpuPacketIsa::Avx:
+        return packet_avx::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, hitMask);
+    case OptimizedCpuPacketIsa::Sse2:
+        return packet_sse2::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, hitMask);
+    case OptimizedCpuPacketIsa::Scalar:
+        break;
+    }
+    return false;
+}
+
 #endif
 
 }  // namespace
@@ -339,6 +357,27 @@ bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary
             mesh.hierarchy,
             hitMask);
 #else
+    return false;
+#endif
+}
+
+bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        std::uint32_t *hitMask) noexcept {
+    *hitMask = 0u;
+#if FV_E031_HAS_X86_PACKET
+    return RunPacketTriangles(
+            prepared, activeMask, mesh, triangles, triangleCount, hitMask);
+#else
+    (void)prepared;
+    (void)activeMask;
+    (void)mesh;
+    (void)triangles;
+    (void)triangleCount;
     return false;
 #endif
 }

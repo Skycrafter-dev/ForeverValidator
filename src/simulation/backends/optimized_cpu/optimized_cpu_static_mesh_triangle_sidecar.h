@@ -28,10 +28,16 @@ struct OptimizedCpuStaticMeshTrianglePlane {
     // How much farther off than its points the plane can be within reach of
     // the triangle: narrow triangles tilt with the rounding of their points.
     float slack = 0.0f;
+    // The same for its edges' lines: that of a very short edge can turn.
+    float edgeSlack = 0.0f;
 };
 
 // How far a rotation's columns may be from unit length and right angles.
 inline constexpr float OptimizedCpuRotationTolerance = 2.0e-4f;
+
+// How far they are at most; infinite for a mirroring, which turns triangles'
+// fronts around.
+float OptimizedCpuRotationSkew(const GmMat3 &rotation) noexcept;
 
 // How far off the exact collision's points can be from those of a mesh at this
 // place, for queries up to this far from the origin; 0 if the place is no
@@ -76,6 +82,8 @@ struct OptimizedCpuStaticMeshPacketGroup {
 struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const GmMeshOctreeCell *cells = nullptr;
     const std::uint8_t *depths = nullptr;
+    // Each cell's parent (the root's is itself).
+    const u32 *parents = nullptr;
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
     const OptimizedCpuStaticMeshPacketGroup *packetGroups = nullptr;
     std::size_t count = 0u;
@@ -133,11 +141,13 @@ public:
         if (result == nullptr || sourceCells_ == nullptr ||
             sourceCellCount_ == 0u ||
             traversalDepths_.size() != sourceCellCount_ ||
+            parentCells_.size() != sourceCellCount_ ||
             packetCells_.size() != sourceCellCount_) {
             return false;
         }
         result->cells = sourceCells_;
         result->depths = traversalDepths_.data();
+        result->parents = parentCells_.data();
         result->packetCells = packetCells_.data();
         result->packetGroups = packetGroups_.empty()
                 ? nullptr
@@ -173,6 +183,7 @@ private:
     std::size_t sourceCellCount_ = 0u;
     std::size_t maximumTraversalDepth_ = 0u;
     std::vector<std::uint8_t> traversalDepths_;
+    std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
     std::vector<OptimizedCpuStaticMeshTriangleData> triangles_;
