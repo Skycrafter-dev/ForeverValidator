@@ -34,6 +34,8 @@ enum class ERaceCarFreeWheeling : std::uint32_t { Stays, Ends, Starts };
 struct RaceCarSideEffects {
     GmVec3 addedSpeed{0.0f, 0.0f, 0.0f};  // in the map's axes
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
+    // What scripts have done to the materials of the car ends.
+    bool resetsMaterials = false;
 };
 
 // A car the race can be driven with, by the name the map uses for it. The first

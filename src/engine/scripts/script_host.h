@@ -102,6 +102,9 @@ public:
             }
             if (HostObjectOf(address) == HostObject::Tuning) {
                 KeepTuning(HostOffsetOf(address));
+            } else if (HostObjectOf(address) == HostObject::Material) {
+                *memory_.At(facts_.hostMemory +
+                            host_memory::MaterialsChanged) = 1u;
             }
             return true;
         }
@@ -136,10 +139,20 @@ public:
         host[host_memory::TuningChanged / 4u] &= ~given;
         const bool other =
                 race_.RunAction(set, given / host_memory::SetsGravityX);
+        if ((given & host_memory::ResetsMaterials) != 0u) ForgetMaterials();
         // Another car comes with its own numbers.
-        if (other) host[host_memory::TuningChanged / 4u] = 0u;
+        if (other) {
+            host[host_memory::TuningChanged / 4u] = 0u;
+            ForgetMaterials();
+        }
         host[host_memory::Setup / 4u] = race_.Setup();
         return other;
+    }
+
+    // The car has its own materials again.
+    FV_SCRIPT_HD void ForgetMaterials() {
+        *memory_.At(facts_.hostMemory + host_memory::MaterialsCar) = 0u;
+        *memory_.At(facts_.hostMemory + host_memory::MaterialsChanged) = 0u;
     }
 
 private:
@@ -159,6 +172,7 @@ private:
         case HostObject::Player: return Player(offset);
         case HostObject::Tuning: return Tuning(offset, true);
         case HostObject::ModelTuning: return Tuning(offset, false);
+        case HostObject::Material: return Material(offset);
         case HostObject::Car:
             if (offset == LightTrailsOffset) {
                 return Memory(host_memory::LightTrails, true);
@@ -229,6 +243,42 @@ private:
                                            std::uint32_t number) const {
         return Constant(facts_.tuningValues +
                         (setup * facts_.tuningCount + number) * 4u);
+    }
+
+    // ---- The car's materials ----------------------------------------------
+
+    // The number of the car now, and among the constants its materials.
+    FV_SCRIPT_HD std::uint32_t CarNumber() {
+        const std::uint32_t setup =
+                *memory_.At(facts_.hostMemory + host_memory::Setup);
+        return Constant(facts_.carOfSetups + setup * 4u);
+    }
+    FV_SCRIPT_HD std::uint32_t MaterialRecord() {
+        return Constant(facts_.materialsOfCars + CarNumber() * 4u);
+    }
+
+    FV_SCRIPT_HD ScriptField Material(std::uint32_t offset) {
+        const std::uint32_t number = offset >> HostIndexShift;
+        const std::uint32_t word =
+                vehicle_material::WordAt(offset & ((1u << HostIndexShift) - 1u));
+        const std::uint32_t record = MaterialRecord();
+        const std::uint32_t count = Constant(record);
+        if (number >= count || word == vehicle_material::Words) return {};
+        std::uint32_t *kept = memory_.At(facts_.materials);
+        std::uint32_t &from =
+                *memory_.At(facts_.hostMemory + host_memory::MaterialsCar);
+        if (from != CarNumber() + 1u) {
+            from = CarNumber() + 1u;
+            const std::uint32_t words = count * vehicle_material::Words;
+            for (std::uint32_t one = 0u; one < words; ++one) {
+                kept[one] = Constant(record + (1u + count + one) * 4u);
+            }
+        }
+        ScriptField field;
+        field.kind = ScriptField::Kind::Word;
+        field.writable = true;
+        field.place = kept + number * vehicle_material::Words + word;
+        return field;
     }
 
     // ---- Curves ----------------------------------------------------------
@@ -904,7 +954,22 @@ private:
                                                  m.Argument(1u))
                                    : 0u);
             break;
-        // Materials of the car, the tuning's name.
+        case F::VehicleCarGetVehicleMaterialCount:
+            m.Return(Constant(MaterialRecord()));
+            break;
+        case F::VehicleCarGetVehicleMaterial:
+            if (m.Argument(1u) >= Constant(MaterialRecord())) {
+                m.Raise();
+            } else {
+                m.ReturnObject(
+                        HostAddress(HostObject::Material, m.Argument(1u)));
+            }
+            break;
+        case F::VehicleMaterialGetMaterialId:
+            m.Return(Constant(MaterialRecord() + 4u +
+                              (HostOffsetOf(object) >> HostIndexShift) * 4u));
+            break;
+        // The tuning's name.
         default: Numbers(m, TuningFunctionOf(function), object); break;
         }
     }

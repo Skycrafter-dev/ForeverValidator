@@ -289,6 +289,8 @@ void ReplayVehicleSimulation::SetSpawnLocation(bool respawn,
 
 // Installs a setup's tuning with what the scripts wrote over it.
 void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
+  vehicle_->materials.SetNumbers(scripts_ == nullptr ? nullptr
+                                                     : scripts_->Materials());
   const ReplayVehicleTuningDefinition *written =
       scripts_ == nullptr ? nullptr : scripts_->Tuning(setup);
   if (written == nullptr) {

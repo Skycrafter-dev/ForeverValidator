@@ -815,6 +815,11 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
         heights.push_back(CarPointHeight(other.vehicle.collisionModel));
     }
     plan.carPointHeight = heights.front();
+    std::vector<const VehicleMaterialSetDefinition *> materials{
+            &vehicle.materials};
+    for (const RaceCarChoice &other : otherCars) {
+        materials.push_back(&other.vehicle.materials);
+    }
 
     // One action for each parameter set.
     const std::vector<bool> used = UsedParameterSets(triggers);
@@ -899,7 +904,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
     plan.resetsBeforeRespawn = true;
     if (frames) {
         plan.scripts = BuildRaceScriptPlan(
-                triggers, plan.setups, carNames,
+                triggers, plan.setups, carNames, materials,
                 [&](std::size_t set, RaceCarSetup &car) {
                     RaceCarSideEffects effects;
                     std::vector<std::uint32_t> carChanges;
@@ -907,6 +912,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                     if (actions[set]) {
                         actions[set](car, effects, carChanges, body);
                     }
+                    return effects;
                 });
         if (plan.scripts == nullptr) return {};
         if (triggers.scripts != nullptr && triggers.scripts->SeesClips()) {

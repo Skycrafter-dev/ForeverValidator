@@ -68,7 +68,9 @@ public:
     // What scripts wrote over numbers of the car's tuning, null when they
     // wrote nothing; the same pointer as long as the numbers are the same.
     const ReplayVehicleTuningDefinition *Tuning(std::uint32_t setup);
-    // Null without one that a script set.
+    // What they wrote over the materials of the car, vehicle_material::Words
+    // for each, null when they wrote nothing.
+    const std::uint32_t *Materials() const;
 
     void Capture(RuntimeClone &clone) const;
     void Restore(const RuntimeClone &clone);

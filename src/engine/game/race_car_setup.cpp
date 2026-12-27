@@ -564,6 +564,7 @@ bool Apply(const TMUnlimiterParameterChange &change,
         if (change.operation == Operation::None) {
             changeTo(0u);
             car = cars.front().original;
+            effects.resetsMaterials = true;
             updatesBody = true;
         }
         return true;
@@ -576,6 +577,7 @@ bool Apply(const TMUnlimiterParameterChange &change,
             const RaceCarSetup &first = cars.front().original;
             car.tuning = first.tuning;
             car.tuningNumber = 0u;
+            effects.resetsMaterials = true;
             car.linearSpeedCap = first.linearSpeedCap;
             car.scale = first.scale;
             updatesBody = true;

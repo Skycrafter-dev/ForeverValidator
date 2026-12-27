@@ -331,6 +331,12 @@ std::optional<ReplayTuningCurveDefinition> ReplayVehicleScripts::Curve(
     return curve;
 }
 
+const std::uint32_t *ReplayVehicleScripts::Materials() const {
+    if (*Host(scripts::host_memory::MaterialsChanged) == 0u) return nullptr;
+    const scripts::ScriptFacts &facts = plan_.scripts->facts;
+    return Host(facts.materials - facts.hostMemory);
+}
+
 const ReplayVehicleTuningDefinition *
 ReplayVehicleScripts::Tuning(std::uint32_t setup) {
     const std::uint32_t changed = *Host(scripts::host_memory::TuningChanged);

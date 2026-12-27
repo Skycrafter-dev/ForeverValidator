@@ -90,6 +90,7 @@ public:
         Host(host::LastClip) = 0u;
         Host(host::StartedClips) = 0u;
         Host(host::StartedClips + 4u) = 0u;
+        host_.ForgetMaterials();
         TakeFromPlace();
     }
 

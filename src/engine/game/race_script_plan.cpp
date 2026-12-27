@@ -377,11 +377,38 @@ std::uint32_t WriteCurve(FactWriter &out, std::uint32_t curveClass,
     return object;
 }
 
+std::uint32_t WriteMaterials(FactWriter &out,
+                             const VehicleMaterialSetDefinition &set) {
+    const auto count = static_cast<std::uint32_t>(set.materials.size());
+    const std::uint32_t record =
+            out.Reserve((1u + count + count * vehicle_material::Words) * 4u);
+    out.Set(record, count);
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        const VehicleMaterialDefinition &material = set.materials[index];
+        out.Set(record + (1u + index) * 4u, material.naturalId);
+        const float words[vehicle_material::Words] = {
+                material.blendableValues.x,
+                material.blendableValues.y,
+                material.blendableValues.z,
+                material.blendableValues.w,
+                material.fakeContactSpeedScale,
+                material.fakeContactDepthMax,
+                material.feedbackSpeedDivisor,
+                material.feedbackScale};
+        for (std::uint32_t word = 0u; word < vehicle_material::Words; ++word) {
+            out.Set(record + (1u + count + index * vehicle_material::Words +
+                              word) * 4u,
+                    Bits(words[word]));
+        }
+    }
+    return record;
+}
+
 // Whether what a set gives a curve or number does not depend on what the car
 // had there.
 bool SetGives(std::size_t set, std::uint32_t offset,
-              const std::function<void(std::size_t set, RaceCarSetup &car)>
-                      &runSet) {
+              const std::function<RaceCarSideEffects(
+                      std::size_t set, RaceCarSetup &car)> &runSet) {
     RaceCarSetup cars[2];
     if (TuningCurve(offset, cars[0].tuning) != nullptr) {
         std::optional<ReplayTuningCurveDefinition> *curves[2];
@@ -416,8 +443,9 @@ bool RaceScriptPlan::Handles(
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::vector<std::string> &carNames,
-        const std::function<void(std::size_t set, RaceCarSetup &car)>
-                &runSet) {
+        const std::vector<const VehicleMaterialSetDefinition *> &materials,
+        const std::function<RaceCarSideEffects(std::size_t set,
+                                               RaceCarSetup &car)> &runSet) {
     auto result = std::make_shared<RaceScriptPlan>();
     RaceScriptPlan &plan = *result;
     const TMUnlimiterMapScripts none;
@@ -467,6 +495,27 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     facts.tunings = reserveMemory(facts.tuningCount);
     facts.curves = reserveMemory((facts.tuningCount - facts.firstCurve) *
                                  (car_curve::Bytes / 4u));
+    if (scripts.Call(HostFunction::VehicleCarGetVehicleMaterialCount) ||
+        scripts.Call(HostFunction::VehicleCarGetVehicleMaterial)) {
+        std::size_t most = 0u;
+        std::vector<std::uint32_t> records;
+        for (const VehicleMaterialSetDefinition *set : materials) {
+            records.push_back(WriteMaterials(out, *set));
+            most = std::max(most, set->materials.size());
+        }
+        facts.materials = reserveMemory(static_cast<std::uint32_t>(most) *
+                                        vehicle_material::Words);
+        facts.materialsOfCars =
+                out.Reserve(static_cast<std::uint32_t>(records.size()) * 4u);
+        for (std::uint32_t car = 0u; car < records.size(); ++car) {
+            out.Set(facts.materialsOfCars + car * 4u, records[car]);
+        }
+        facts.carOfSetups =
+                out.Reserve(static_cast<std::uint32_t>(setups.size()) * 4u);
+        for (std::uint32_t setup = 0u; setup < setups.size(); ++setup) {
+            out.Set(facts.carOfSetups + setup * 4u, setups[setup].car);
+        }
+    }
     facts.triggerGroupCount =
             static_cast<std::uint32_t>(clips.triggerGroups.size());
     facts.groupsInside = reserveMemory(1u + 2u * facts.triggerGroupCount);
@@ -578,7 +627,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         }
         RaceCarSetup cars[2];
         cars[1].gravity = {1.0f, 1.0f, 1.0f};
-        for (RaceCarSetup &car : cars) runSet(set, car);
+        for (RaceCarSetup &car : cars) {
+            if (runSet(set, car).resetsMaterials) {
+                mask |= host_memory::ResetsMaterials;
+            }
+        }
         const GmVec3 &a = cars[0].gravity;
         const GmVec3 &b = cars[1].gravity;
         if (a.x == b.x) mask |= host_memory::SetsGravityX;

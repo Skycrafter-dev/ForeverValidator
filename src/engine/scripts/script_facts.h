@@ -150,6 +150,17 @@ inline constexpr std::uint32_t Changed = 12u;
 inline constexpr std::uint32_t Bytes = 24u;
 }  // namespace clip_block_state
 
+// What the car does on a kind of ground.
+namespace vehicle_material {
+inline constexpr std::uint32_t Words = 8u;
+// Which word the game has at an offset, Words for none that is known.
+FV_SCRIPT_HD constexpr std::uint32_t WordAt(std::uint32_t offset) {
+    return offset >= 20u && offset < 36u   ? (offset - 20u) / 4u
+           : offset >= 48u && offset < 64u ? (offset - 32u) / 4u
+                                           : Words;
+}
+}  // namespace vehicle_material
+
 // The game's curve (CFuncKeysReal), as an object of a script's class.
 namespace curve_object {
 inline constexpr std::uint32_t Pairs = 20u;  // the address of an array<Vec2>
@@ -241,14 +252,20 @@ inline constexpr std::uint32_t Frames = 176u;
 // until the first step after the start or a respawn.
 inline constexpr std::uint32_t CarPlaces = 180u;
 inline constexpr std::uint32_t CarPlaceWords = 12u;
-// Behind it: the values of those tuning numbers, the trigger groups that the
-// car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = CarPlaces + 2u * 4u * CarPlaceWords;
+// The car that the race's materials are from, counted from 1. 0: none.
+inline constexpr std::uint32_t MaterialsCar =
+        CarPlaces + 2u * 4u * CarPlaceWords;
+inline constexpr std::uint32_t MaterialsChanged = MaterialsCar + 4u;
+// Behind it: the values of those tuning numbers, the car's materials, the
+// trigger groups that the car is in, the states of blocks.
+inline constexpr std::uint32_t Bytes = MaterialsChanged + 4u;
 // So many numbers of a tuning can the scripts of a map use.
-inline constexpr std::uint32_t MaximumTunings = 29u;
-// In ScriptFacts::tuningsOfSets, and the two bits above it: the set gives the
-// race's gravity along x, y, z a value.
-inline constexpr std::uint32_t SetsGravityX = 1u << MaximumTunings;
+inline constexpr std::uint32_t MaximumTunings = 28u;
+// In ScriptFacts::tuningsOfSets: the set gives the car its own materials back.
+inline constexpr std::uint32_t ResetsMaterials = 1u << MaximumTunings;
+// And the two bits above it: the set gives the race's gravity along x, y, z a
+// value.
+inline constexpr std::uint32_t SetsGravityX = ResetsMaterials << 1u;
 }  // namespace host_memory
 
 // Where a linked program has the records and what the race's memory holds.
@@ -279,6 +296,13 @@ struct ScriptFacts {
     std::uint32_t hostMemory = 0u;  // host_memory
     std::uint32_t tunings = 0u;
     std::uint32_t curves = 0u;  // car_curve, one after another
+    // The materials of the car, vehicle_material::Words each, if scripts ask
+    // for them. Among the constants for each of the race's setups the number of
+    // its car, and for each car the address of the count of its materials with
+    // the number of each and then what they are at first.
+    std::uint32_t materials = 0u;
+    std::uint32_t carOfSetups = 0u;
+    std::uint32_t materialsOfCars = 0u;
     // How many trigger groups the car is in, and for each in the order in which
     // it got into them the number and how many boxes it is in this frame.
     std::uint32_t groupsInside = 0u;
