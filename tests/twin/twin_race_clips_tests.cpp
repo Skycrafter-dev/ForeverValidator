@@ -219,6 +219,7 @@ void TestReplay(const char *packs, const std::string &path) {
     std::vector<double> errors;
     double atClips = 0.0;          // on the ticks that end with a clip or trigger, and the ones after them
     std::uint32_t sinceClip = 2u;
+    bool acting = false;           // the clips' progress changed on the tick before
     int acted = 0, scripted = 0, progressDiffers = 0, cars = 0, undecided = 0, feedbackDiffers = 0, pulled = 0, pullDiffers = 0;
     double placed = 0.0;
     std::vector<bool> seen(twinPacks.clipCars.size(), false);
@@ -258,10 +259,13 @@ void TestReplay(const char *packs, const std::string &path) {
         feedbackDiffers += !open && (a.oldScale != b.oldScale || a.oldDamping != b.oldDamping);
         pulled += game.magnetPull != 0u;
         pullDiffers += !SamePull(twin, game);
-        if (tw::model::ProgressOf(twinPacks.clips, before.raceClips) != g) {
+        // (a clip that works on every tick leaves nothing to look at around it: all ticks count alike then)
+        const bool acts = tw::model::ProgressOf(twinPacks.clips, before.raceClips) != g;
+        if (acts) {
             ++acted;
-            sinceClip = 0u;
+            if (!acting) sinceClip = 0u;
         }
+        acting = acts;
         // (a script leaves nothing in the progress, and can move the car)
         if (AtScript(twinPacks.clips.tables, before) || AtScript(twinPacks.clips.tables, game)) {
             ++scripted;
