@@ -809,7 +809,12 @@ __device__ __forceinline__ unsigned FKey(float f) {
 }
 __device__ __forceinline__ float FUnkey(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
 
+// (AMD: called, not copied into the lane runner, which holds nearly all its registers around it)
+#if defined(__HIPCC__)
+__device__ __noinline__ void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+#else
 __device__ inline void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+#endif
     DetectT<false>(w, w.car, pos, R, absorb, out, nullptr);
 }
 
