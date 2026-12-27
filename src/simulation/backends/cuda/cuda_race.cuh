@@ -10,6 +10,11 @@ namespace forevervalidator::simulation::cuda::race {
 
 using race_scripts::NoRaceScripts;
 
+// CTrackManiaRace::IsOver
+__device__ inline bool IsOver(const ReplayRaceProgress &progress) {
+    return progress.raceCompleted || progress.raceGivenUp;
+}
+
 namespace detail {
 
 __device__ inline void SetSpawn(
@@ -35,7 +40,8 @@ __device__ inline bool AcceptCheckpointSlot(
         const GmIso4 &spawn,
         bool hasSpawn) {
     CudaRacePhysicsState &race = candidate.race;
-    if (checkpointIndex >= race.checkpointSlotsPassed.count ||
+    if (race.progress.raceGivenUp ||
+        checkpointIndex >= race.checkpointSlotsPassed.count ||
         checkpointSlot >= race.checkpointSlotsPassed.count ||
         race.checkpointSlotsPassed.Get(checkpointSlot)) {
         return false;
@@ -113,7 +119,7 @@ __device__ inline void Finish(
     CudaRacePhysicsState &race = candidate.race;
     ReplayRaceProgress &progress = race.progress;
     progress.lastBlockRole = actor.checkpointRole;
-    if (progress.raceCompleted ||
+    if (IsOver(progress) ||
         progress.currentLapCheckpointCount <
                 progress.requiredCheckpointCount) {
         return;

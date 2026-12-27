@@ -3116,6 +3116,7 @@ struct PhysicsSandbox::Impl {
         view.completedLaps = state->race.completedLapCount;
         view.totalLaps = state->race.requiredLapCount;
         view.raceCompleted = state->race.raceCompleted;
+        view.raceGivenUp = state->race.raceGivenUp;
         view.acceptedCheckpointEvents.reserve(state->acceptedCheckpointEvents.size());
         for (const auto &event : state->acceptedCheckpointEvents) {
             view.acceptedCheckpointEvents.push_back({event.checkpointSlot, event.checkpointIndex,
@@ -5562,6 +5563,7 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     view.completedLaps = race.completedLapCount;
     view.totalLaps = race.requiredLapCount;
     view.raceCompleted = race.raceCompleted;
+    view.raceGivenUp = race.raceGivenUp;
     if (race.raceCompleted) {
         if (best.state.finishTime.present) {
             const std::uint64_t prestartNs =

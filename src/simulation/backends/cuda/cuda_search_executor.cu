@@ -4617,6 +4617,10 @@ __global__ __launch_bounds__(
                 configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
+        if constexpr (Scripted) {
+            // This tick and all later ones count for nothing.
+            if (state.race.progress.raceGivenUp) break;
+        }
         std::int64_t stuntPoints = -1;
         if constexpr (SimulateStunts) {
             if (state.stunts.replayStuntsEnabled)

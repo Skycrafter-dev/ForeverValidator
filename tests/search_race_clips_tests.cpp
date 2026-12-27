@@ -50,6 +50,9 @@ struct Replay {
     std::uint32_t nearFinishAtMs = 0u;
     // The car's state, up to this time in place of RaceMs.
     std::uint32_t untilMs = 0u;
+    // The driver lets go here, and the map's scripts give up at this time.
+    std::uint32_t inputsUntilMs = 0u;
+    std::uint32_t givesUpAtMs = 0u;
 };
 
 constexpr Replay Replays[] = {
@@ -84,6 +87,9 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-scripts.Replay.Gbx"},
         {"tmunlimiter-20-script-air.Replay.Gbx"},
         {"tmunlimiter-20-script-finish.Replay.Gbx", 92600u},
+        // One gives up when the car has stood still for too long.
+        {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 33300u, 3000u,
+         32590u},
         // Scaled blocks: their surfaces turn otherwise than their boxes.
         {"tmunlimiter-20-scaled.Replay.Gbx"},
         {"tmunlimiter-13-scaled-turned.Replay.Gbx"},
@@ -168,7 +174,9 @@ std::vector<PhysicsSandboxInputEvent> RecordedInputs(
         const Replay &replay, std::vector<PhysicsSandboxInputEvent> start) {
     const auto box = Load(packs, bytes, replay, SimulationBackend::Reference,
                           PhysicsSandboxTimelineMode::RecordedReplay);
-    const auto longest = static_cast<std::int64_t>(LongestMs(replay));
+    const auto longest = static_cast<std::int64_t>(
+            replay.inputsUntilMs != 0u ? replay.inputsUntilMs
+                                       : LongestMs(replay));
     for (auto input : Require(box.ReadInputs())) {
         if (input.action == PhysicsSandboxInputAction::RaceRunning ||
             input.timeMs >= longest) {
@@ -359,6 +367,25 @@ double TwinDistanceToFinish(
 #endif
 }
 
+// That a race on its own gives up when it should, and stays that way.
+void CheckGivingUp(PhysicsSandbox box, const Replay &replay,
+                   const std::vector<PhysicsSandboxInputEvent> &inputs) {
+    static_cast<void>(Require(box.ReplaceInputs(inputs)));
+    for (const std::uint32_t timeMs :
+         {replay.givesUpAtMs - 10u, replay.givesUpAtMs, replay.untilMs}) {
+        auto state = Require(box.ReadState());
+        state = Require(box.AdvanceTicks((timeMs - state.timeMs) / 10u));
+        if (state.timeMs != timeMs ||
+            state.raceGivenUp != (timeMs >= replay.givesUpAtMs) ||
+            state.raceCompleted) {
+            throw std::runtime_error(
+                    std::string(state.raceGivenUp ? "has given up"
+                                                  : "has not given up") +
+                    " at " + std::to_string(state.timeMs) + " ms");
+        }
+    }
+}
+
 // The number of bests compared; throws on the first that differs.
 std::uint32_t Check(const std::string &packs,
                     const std::string &bytes,
@@ -370,6 +397,12 @@ std::uint32_t Check(const std::string &packs,
     const auto scene = Require(cpu.ReadScene());
     const auto recorded = RecordedInputs(
             packs, bytes, replay, Require(cpu.ReadInputs()));
+    if (replay.givesUpAtMs != 0u) {
+        CheckGivingUp(Load(packs, bytes, replay, SimulationBackend::Reference),
+                      replay, recorded);
+        CheckGivingUp(Load(packs, bytes, replay, engine.backend), replay,
+                      recorded);
+    }
     // (a finish: changes near it, or hardly any candidate still gets there)
     const std::vector<std::uint32_t> starts =
             LongestMs(replay) != RaceMs
@@ -448,6 +481,12 @@ std::uint32_t Check(const std::string &packs,
                     }
                 }
                 const auto &best = result.bestState;
+                if (state.raceGivenUp || best.raceGivenUp) {
+                    throw std::runtime_error(
+                            "best of batch " + std::to_string(batch) +
+                            " is after its race was given up (" +
+                            std::to_string(best.timeMs) + " ms)");
+                }
                 if (state.timeMs != best.timeMs ||
                     !Same(state.car, best.car)) {
                     throw std::runtime_error(

@@ -717,7 +717,11 @@ public:
         ++run_.ownRespawns;
         return true;
     }
-    __device__ bool GiveUp() { return false; }
+    __device__ bool GiveUp() {
+        ReplayRaceProgress &progress = candidate_.race.progress;
+        if (!progress.raceCompleted) progress.raceGivenUp = true;
+        return true;
+    }
     __device__ bool Scale(const scripts::geometry::Vector &scale) {
         if (scale.x == 0.0f && scale.y == 0.0f && scale.z == 0.0f) {
             return false;
@@ -813,8 +817,11 @@ template<typename State>
 __device__ __noinline__ bool Run(
         RaceScriptRun<State> &run,
         const CallArguments &arguments) {
-    if (run.state->stopped != 0u || run.Failed()) return false;
     const State &candidate = *run.candidate;
+    if (run.state->stopped != 0u || run.Failed() ||
+        candidate.race.progress.raceGivenUp) {
+        return false;
+    }
     Race<State> race(run);
     RaceScripts<Race<State>> called = With(run, race);
     bool handled = false;
@@ -1088,7 +1095,7 @@ __device__ inline std::uint32_t HearInputs(
         std::uint32_t &respawns) {
     State &candidate = *run.candidate;
     std::uint32_t respawned = 0u;
-    if (candidate.race.progress.raceCompleted ||
+    if (race::IsOver(candidate.race.progress) ||
         candidate.raceClips.raceStarted == 0u) {
         return respawned;
     }
@@ -1125,7 +1132,7 @@ __device__ inline void RunFrames(
         RaceScriptRun<State> &run,
         const HipControlTick &tick) {
     State &candidate = *run.candidate;
-    if (candidate.race.progress.raceCompleted) return;
+    if (race::IsOver(candidate.race.progress)) return;
     const std::uint32_t frames = FramesAfter(run, tick.timeMs - tick.periodMs);
     CallArguments drawn;
     if (candidate.raceClips.raceStarted == 0u) {
