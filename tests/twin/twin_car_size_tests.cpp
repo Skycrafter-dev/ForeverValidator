@@ -89,7 +89,8 @@ int main() {
     evaluator->wheelRound[1] = 1u;
 
     const auto state = std::make_unique<CudaCandidatePhysicsState>();
-    state->body.current.rotationQuat = {0.0f, 0.0f, 0.0f, 1.0f};
+    state->body.current.rotationQuat = {};
+    state->body.current.rotationQuat.w = 1.0f;
     state->body.current.rotation.basisX = {1.0f, 0.0f, 0.0f};
     state->body.current.rotation.basisY = {0.0f, 1.0f, 0.0f};
     state->body.current.rotation.basisZ = {0.0f, 0.0f, 1.0f};
