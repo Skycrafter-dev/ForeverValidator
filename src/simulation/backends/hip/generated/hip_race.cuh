@@ -2,10 +2,15 @@
 #ifndef FOREVERVALIDATOR_HIP_RACE_CUH
 #define FOREVERVALIDATOR_HIP_RACE_CUH
 
+#include "engine/scripts/script_host.h"
+#include "simulation/backends/hip/generated/hip_race_scripts_layout.h"
 #include "simulation/backends/hip/generated/hip_scene_layout.h"
 #include "simulation/backends/hip/generated/hip_state_layout.h"
 
 namespace forevervalidator::simulation::hip::race {
+
+using race_scripts::NoRaceScripts;
+
 namespace detail {
 
 __device__ inline void SetSpawn(
@@ -66,9 +71,11 @@ __device__ inline bool AcceptCheckpointSlot(
     return true;
 }
 
+template <typename Scripts>
 __device__ inline void Checkpoint(
         HipCandidatePhysicsState &candidate,
-        const HipSceneActor &actor) {
+        const HipSceneActor &actor,
+        Scripts &scripts) {
     HipRacePhysicsState &race = candidate.race;
     race.progress.lastBlockRole = actor.checkpointRole;
     race.progress.lastContactBlockId = actor.raceBlockId;
@@ -91,12 +98,19 @@ __device__ inline void Checkpoint(
                 actor.checkpointSlot, spawn, hasSpawn)) {
         race.progress.lastAcceptedBlockId =
                 race.progress.lastContactBlockId;
+        if constexpr (Scripts::Runs) {
+            scripts.PassWaypoint(
+                    ::forevervalidator::scripts::ScriptWaypoint::CheckPoint,
+                    actor.raceBlockId);
+        }
     }
 }
 
+template <typename Scripts>
 __device__ inline void Finish(
         HipCandidatePhysicsState &candidate,
-        const HipSceneActor &actor) {
+        const HipSceneActor &actor,
+        Scripts &scripts) {
     HipRacePhysicsState &race = candidate.race;
     ReplayRaceProgress &progress = race.progress;
     progress.lastBlockRole = actor.checkpointRole;
@@ -108,6 +122,11 @@ __device__ inline void Finish(
     if (race.replayPlayMode ==
         static_cast<std::uint32_t>(
                 EChallengePlayMode::Shortcut)) {
+        if constexpr (Scripts::Runs) {
+            scripts.PassWaypoint(
+                    ::forevervalidator::scripts::ScriptWaypoint::Finish,
+                    actor.raceBlockId);
+        }
         ++progress.finishCount;
         progress.completedLapCount = 1u;
         progress.raceCompleted = true;
@@ -120,6 +139,14 @@ __device__ inline void Finish(
                 candidate, finishSlot, finishSlot,
                 unusedSpawn, false)) {
         return;
+    }
+    if constexpr (Scripts::Runs) {
+        const bool last = progress.requiredLapCount != 0u &&
+                progress.completedLapCount + 1u >= progress.requiredLapCount;
+        scripts.PassWaypoint(
+                last ? ::forevervalidator::scripts::ScriptWaypoint::Finish
+                     : ::forevervalidator::scripts::ScriptWaypoint::Lap,
+                actor.raceBlockId);
     }
     ++progress.finishCount;
     ++progress.completedLapCount;
@@ -135,9 +162,11 @@ __device__ inline void Finish(
 
 }  // namespace detail
 
+template <typename Scripts = const NoRaceScripts>
 __device__ inline void OnTriggerContact(
         HipCandidatePhysicsState &candidate,
-        const HipSceneActor &actor) {
+        const HipSceneActor &actor,
+        Scripts &scripts = NoRaceScripts{}) {
     if (!actor.hasCheckpoint ||
         actor.checkpointRole ==
                 static_cast<std::uint32_t>(
@@ -153,11 +182,11 @@ __device__ inline void OnTriggerContact(
     switch (static_cast<BlockRaceRole>(
             actor.checkpointRole)) {
     case BlockRaceRole::Checkpoint:
-        detail::Checkpoint(candidate, actor);
+        detail::Checkpoint(candidate, actor, scripts);
         return;
     case BlockRaceRole::FinishLine:
     case BlockRaceRole::StartFinishLine:
-        detail::Finish(candidate, actor);
+        detail::Finish(candidate, actor, scripts);
         return;
     default:
         return;

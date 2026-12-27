@@ -104,35 +104,38 @@ bool ReplayStaticCorpus::IsMainBody() const {
             purpose == StaticScenePurpose::Clip);
 }
 
-namespace {
-
-// Whether there is a surface in the tree; every tree above one follows it.
-bool SetTreeCollision(CPlugTree &tree, bool enabled) {
+bool SetSurfaceCollision(CPlugTree &tree, bool enabled) {
+    // Every tree above a surface follows it.
     bool any = tree.Surface() != nullptr;
     for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
         if (CPlugTree *child = tree.GetChild(index)) {
-            any = SetTreeCollision(*child, enabled) || any;
+            any = SetSurfaceCollision(*child, enabled) || any;
         }
     }
     if (any) tree.SetCollisionEnabled(enabled);
     return any;
 }
 
-bool AnySurfaceCollides(const CPlugTree &tree) {
-    if (tree.Surface() != nullptr && tree.AllowsSurfaceCollision()) return true;
-    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
-        const CPlugTree *child = tree.GetChild(index);
-        if (child != nullptr && AnySurfaceCollides(*child)) return true;
+CollidingSurfaces CountCollidingSurfaces(const CPlugTree &tree) {
+    CollidingSurfaces surfaces;
+    if (tree.Surface() != nullptr) {
+        surfaces.all = 1u;
+        surfaces.count = tree.AllowsSurfaceCollision() ? 1u : 0u;
     }
-    return false;
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (const CPlugTree *child = tree.GetChild(index)) {
+            const CollidingSurfaces below = CountCollidingSurfaces(*child);
+            surfaces.all += below.all;
+            surfaces.count += below.count;
+        }
+    }
+    return surfaces;
 }
-
-}  // namespace
 
 void ReplayStaticCorpus::SetCollision(bool enabled) {
     CPlugTree *tree = body_.CollisionTree();
-    if (tree != nullptr && AnySurfaceCollides(*tree) != enabled) {
-        SetTreeCollision(*tree, enabled);
+    if (tree != nullptr && (CountCollidingSurfaces(*tree).count != 0u) != enabled) {
+        SetSurfaceCollision(*tree, enabled);
     }
 }
 

@@ -39,6 +39,7 @@
 #include "simulation/backends/cuda/cuda_modifier_event_ops.cuh"
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
 #include "simulation/backends/cuda/cuda_race_clips.cuh"
+#include "simulation/backends/cuda/cuda_race_scripts.cuh"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
@@ -97,6 +98,7 @@ enum class DeviceCandidateStatus : std::uint32_t {
     Cancelled,
     CapacityExceeded,
     UnsupportedPhysicsTransition,
+    ScriptMemoryExceeded,
 };
 
 using cuda_search_detail::BetterSample;
@@ -4269,7 +4271,8 @@ template <
         typename State,
         bool SimulateStunts,
         CudaHandlingSpecialization Handling,
-        bool EightOrderedEllipsoids>
+        bool EightOrderedEllipsoids,
+        bool Scripted>
 __global__ __launch_bounds__(
         SimulationBlockSize,
         SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(
@@ -4331,7 +4334,8 @@ __global__ __launch_bounds__(
         SliceLimits limits,
         std::uint32_t *__restrict__ running,
         std::uint32_t *__restrict__ resumeWords,
-        TemporalBuffers temporal) {
+        TemporalBuffers temporal,
+        CudaRaceScriptLaunch scriptLaunch) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
@@ -4440,6 +4444,8 @@ __global__ __launch_bounds__(
     } else if (finishCheckpointTicks != nullptr) {
         finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     }
+    auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
+            state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
     if (sliced) {
         resumeWords[slot] = 1u;
@@ -4467,9 +4473,16 @@ __global__ __launch_bounds__(
                         tickDurationMs;
         const std::int64_t suffixTime =
                 publicTime - mutableFromTimeMs;
+        ReplayScriptInputs scriptInputs;
         while (hasNextEvent && nextEvent.timeMs <= suffixTime) {
             ApplyControlEvent(
                     controlState, nextEvent, mutableFromTimeMs);
+            if constexpr (Scripted) {
+                cuda::race_scripts::AddInput(
+                        scriptInputs, nextEvent.action,
+                        cuda_search_detail::IsActiveSwitch(nextEvent),
+                        nextEvent.value);
+            }
             hasNextEvent = inputCursor.Next(&nextEvent);
         }
         CudaControlTick tick = baselineTicks[tickIndex];
@@ -4481,6 +4494,7 @@ __global__ __launch_bounds__(
                 !state.race.progress.raceCompleted) {
                 finishCheckpointStates[slot] = state;
                 finishCheckpointTicks[slot] = tickIndex;
+                if constexpr (Scripted) scripts.Keep();
             }
         }
         const GmVec3 previousPosition = state.body.current.position;
@@ -4494,7 +4508,7 @@ __global__ __launch_bounds__(
                 state.race.progress.completedLapCount,
                 state.race.progress.finishCount};
         ApplyControlPrefix(state, tick);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
@@ -4506,19 +4520,29 @@ __global__ __launch_bounds__(
                 (tick.actionFlags &
                  CudaControlActionSuppressVehicleForceCallbacks) ==
                 0u;
+        const auto respawned = [&]() {
+            ++state.incrementalRespawnCount;
+            if constexpr (SimulateStunts) {
+                cuda::stunts::ApplyRespawnPenalty(state.stunts);
+            }
+        };
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::BeforePhysics(
+                         scripts, tick, scriptInputs);
+                 count != 0u; --count) {
+                respawned();
+            }
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount; ++respawn) {
+             !Scripted && respawn < tick.respawnAtCheckpointCount;
+             ++respawn) {
             if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
                         tick)) {
-                ++state.incrementalRespawnCount;
-                if constexpr (SimulateStunts) {
-                    cuda::stunts::ApplyRespawnPenalty(
-                            state.stunts);
-                }
+                respawned();
             }
         }
         // the Distance target: measured where the physics looks for contacts
@@ -4528,9 +4552,8 @@ __global__ __launch_bounds__(
         DistanceCheckObserver checkObserver;
         if (configuredEvaluator.kind == CudaSearchEvaluatorKind::Distance) {
             checkObserver = {&configuredEvaluator,
-                             cuda::race_clips::CarConfiguration(
-                                     static_cast<const CudaPackedStaticConfigurationHeader *>(configurationData),
-                                     state),
+                             cuda::race_scripts::CarConfiguration(
+                                     configurationData, state, scripts),
                              &slotsBeforeStep, &checkDistance, &checks};
         }
         const cuda::physics::Status physicsStatus =
@@ -4545,13 +4568,10 @@ __global__ __launch_bounds__(
                         Handling>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        cuda::race_clips::CarConfiguration(
-                                static_cast<const
-                                        CudaPackedStaticConfigurationHeader *>(
-                                        configurationData),
-                                state),
-                        state, candidateScratch, checkObserver);
-        if (tick.respawnAtCheckpointCount != 0u) {
+                        cuda::race_scripts::CarConfiguration(
+                                configurationData, state, scripts),
+                        state, candidateScratch, checkObserver, scripts);
+        if (Scripted || tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
             // respawn moved the car after it)
             state.body.temporary.position = previousPosition;
@@ -4577,10 +4597,21 @@ __global__ __launch_bounds__(
                 return;
             }
         }
-        cuda::race_clips::FinishStep(
-                static_cast<const CudaPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::Stepped(scripts);
+                 count != 0u; --count) {
+                respawned();
+            }
+            if (scripts.Failed()) {
+                statuses[slot] = scripts.unsupported
+                        ? DeviceCandidateStatus::CapacityExceeded
+                        : DeviceCandidateStatus::ScriptMemoryExceeded;
+                candidateBestSamples[slot + 1u] = DeviceSample{};
+                return;
+            }
+        }
+        cuda::race_scripts::FinishStep(
+                configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
         std::int64_t stuntPoints = -1;
@@ -4800,7 +4831,8 @@ __global__ __launch_bounds__(
 template <
         typename State,
         bool SimulateStunts,
-        bool EightOrderedEllipsoids>
+        bool EightOrderedEllipsoids,
+        bool Scripted>
 __global__ void RefineSearchFinishTimesKernel(
         const void *sceneData,
         const void *configurationData,
@@ -4845,7 +4877,8 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t scratchStride,
         std::uint32_t shapeCapacity,
         const std::uint32_t *cancellation,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount || !activeCandidates[slot]) {
@@ -4916,6 +4949,10 @@ __global__ void RefineSearchFinishTimesKernel(
             responseOrderScratch;
     DeviceControlState controlState = *mutableBoundaryControls;
     std::uint32_t firstTickIndex = 0u;
+    auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
+            static_cast<CudaCandidatePhysicsState &>(state),
+            configurationData, sceneData, scriptLaunch, slot, false);
+    bool atCheckpoint = false;
     if constexpr (!SimulateStunts) {
         const std::uint32_t firstEvaluationTick =
                 evaluationStartTimeMs <= branchTimeMs
@@ -4935,6 +4972,7 @@ __global__ void RefineSearchFinishTimesKernel(
             targetTickIndex >= checkpointTick) {
             state = finishCheckpointStates[slot];
             firstTickIndex = checkpointTick;
+            atCheckpoint = true;
             const std::int64_t checkpointPublicTime =
                     branchTimeMs +
                     static_cast<std::int64_t>(firstTickIndex) *
@@ -4947,6 +4985,15 @@ __global__ void RefineSearchFinishTimesKernel(
                         controlState, nextEvent, mutableFromTimeMs);
                 hasNextEvent = inputCursor.Next(&nextEvent);
             }
+        }
+    }
+    if constexpr (Scripted) {
+        if (atCheckpoint) {
+            scripts.TakeKept();
+        } else {
+            scripts = cuda::race_scripts::OpenLaunch<true>(
+                    static_cast<CudaCandidatePhysicsState &>(state),
+                    configurationData, sceneData, scriptLaunch, slot);
         }
     }
     for (std::uint32_t tickIndex = firstTickIndex;
@@ -4963,9 +5010,16 @@ __global__ void RefineSearchFinishTimesKernel(
                         tickDurationMs;
         const std::int64_t suffixTime =
                 publicTime - mutableFromTimeMs;
+        ReplayScriptInputs scriptInputs;
         while (hasNextEvent && nextEvent.timeMs <= suffixTime) {
             ApplyControlEvent(
                     controlState, nextEvent, mutableFromTimeMs);
+            if constexpr (Scripted) {
+                cuda::race_scripts::AddInput(
+                        scriptInputs, nextEvent.action,
+                        cuda_search_detail::IsActiveSwitch(nextEvent),
+                        nextEvent.value);
+            }
             hasNextEvent = inputCursor.Next(&nextEvent);
         }
         CudaControlTick tick = baselineTicks[tickIndex];
@@ -4973,7 +5027,7 @@ __global__ void RefineSearchFinishTimesKernel(
         tick.stuntsInput =
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
@@ -4984,58 +5038,79 @@ __global__ void RefineSearchFinishTimesKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+        const auto respawned = [&]() {
+            ++state.incrementalRespawnCount;
+            if constexpr (SimulateStunts) {
+                cuda::stunts::ApplyRespawnPenalty(state.stunts);
+            }
+        };
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::BeforePhysics(
+                         scripts, tick, scriptInputs);
+                 count != 0u; --count) {
+                respawned();
+            }
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount; ++respawn) {
+             !Scripted && respawn < tick.respawnAtCheckpointCount;
+             ++respawn) {
             if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
                         tick)) {
-                ++state.incrementalRespawnCount;
-                if constexpr (SimulateStunts) {
-                    cuda::stunts::ApplyRespawnPenalty(state.stunts);
-                }
+                respawned();
             }
         }
+        // Whether that is all of this candidate.
+        const auto answered = [&](cuda::physics::Status physicsStatus) {
+            if constexpr (Scripted) {
+                if (scripts.Failed()) {
+                    statuses[slot] = scripts.unsupported
+                            ? DeviceCandidateStatus::CapacityExceeded
+                            : DeviceCandidateStatus::ScriptMemoryExceeded;
+                    return true;
+                }
+            }
+            if (physicsStatus != cuda::physics::Status::Success ||
+                refinement.failed) {
+                statuses[slot] =
+                        DeviceCandidateStatus::UnsupportedPhysicsTransition;
+                return true;
+            }
+            if (refinement.rejected) {
+                sample = {};
+                return true;
+            }
+            if (refinement.present) {
+                if (refinement.estimate.lowerBoundNs < prestartNs ||
+                    refinement.estimate.upperBoundNs < prestartNs) {
+                    statuses[slot] =
+                            DeviceCandidateStatus::
+                                    UnsupportedPhysicsTransition;
+                    return true;
+                }
+                sample.score = static_cast<double>(
+                        refinement.estimate.upperBoundNs - prestartNs);
+                sample.timeMs = sample.score / 1000000.0;
+                sample.preciseFinish = true;
+                return true;
+            }
+            return false;
+        };
         const cuda::physics::Status physicsStatus =
                 cuda::finish::StepAndRefine<
                         false, true, true, true,
                         EightOrderedEllipsoids, true>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        cuda::race_clips::CarConfiguration(
-                                static_cast<const
-                                        CudaPackedStaticConfigurationHeader *>(
-                                        configurationData),
-                                state),
+                        cuda::race_scripts::CarConfiguration(
+                                configurationData, state, scripts),
                         state, tick, candidateScratch, refinement,
                         1u,
-                        incumbentUpperNs);
-        if (physicsStatus != cuda::physics::Status::Success ||
-            refinement.failed) {
-            statuses[slot] =
-                    DeviceCandidateStatus::UnsupportedPhysicsTransition;
-            return;
-        }
-        if (refinement.rejected) {
-            sample = {};
-            return;
-        }
-        if (refinement.present) {
-            if (refinement.estimate.lowerBoundNs < prestartNs ||
-                refinement.estimate.upperBoundNs < prestartNs) {
-                statuses[slot] =
-                        DeviceCandidateStatus::
-                                UnsupportedPhysicsTransition;
-                return;
-            }
-            sample.score = static_cast<double>(
-                    refinement.estimate.upperBoundNs - prestartNs);
-            sample.timeMs = sample.score / 1000000.0;
-            sample.preciseFinish = true;
-            return;
-        }
+                        incumbentUpperNs, scripts);
+        if (answered(physicsStatus)) return;
         if constexpr (SimulateStunts) {
             const cuda::stunts::Status stuntStatus =
                     cuda::stunts::Update(state, tick);
@@ -5045,10 +5120,19 @@ __global__ void RefineSearchFinishTimesKernel(
                 return;
             }
         }
-        cuda::race_clips::FinishStep(
-                static_cast<const CudaPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::Stepped(scripts);
+                 count != 0u; --count) {
+                respawned();
+            }
+            if (state.race.progress.raceCompleted) {
+                cuda::finish::FinishAtTickStart(
+                        tick, incumbentUpperNs, refinement);
+            }
+            if (answered(cuda::physics::Status::Success)) return;
+        }
+        cuda::race_scripts::FinishStep(
+                configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
     }
@@ -5056,6 +5140,7 @@ __global__ void RefineSearchFinishTimesKernel(
             DeviceCandidateStatus::UnsupportedPhysicsTransition;
 }
 
+template <bool Scripted>
 __global__ void CaptureSearchWinnerStateKernel(
         const void *sceneData,
         const void *configurationData,
@@ -5103,7 +5188,8 @@ __global__ void CaptureSearchWinnerStateKernel(
         bool resumed,
         SliceLimits limits,
         std::uint32_t *running,
-        std::uint32_t *resumeWords) {
+        std::uint32_t *resumeWords,
+        CudaRaceScriptLaunch scriptLaunch) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
     if (blockIdx.x != 0u || threadIdx.x != 0u) {
         return;
@@ -5175,6 +5261,8 @@ __global__ void CaptureSearchWinnerStateKernel(
                 record, tickIndex, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState);
     }
+    auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
+            state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends before the winner's tick)
     if (sliced) {
         resumeWords[0] = 1u;
@@ -5200,9 +5288,16 @@ __global__ void CaptureSearchWinnerStateKernel(
                         tickDurationMs;
         const std::int64_t suffixTime =
                 publicTime - mutableFromTimeMs;
+        ReplayScriptInputs scriptInputs;
         while (hasNextEvent && nextEvent.timeMs <= suffixTime) {
             ApplyControlEvent(
                     controlState, nextEvent, mutableFromTimeMs);
+            if constexpr (Scripted) {
+                cuda::race_scripts::AddInput(
+                        scriptInputs, nextEvent.action,
+                        cuda_search_detail::IsActiveSwitch(nextEvent),
+                        nextEvent.value);
+            }
             hasNextEvent = inputCursor.Next(&nextEvent);
         }
         CudaControlTick tick = baselineTicks[tickIndex];
@@ -5210,7 +5305,7 @@ __global__ void CaptureSearchWinnerStateKernel(
         tick.stuntsInput =
                 StuntsFromState(controlState, prestartDurationMs);
         ApplyControlPrefix(state, tick);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
@@ -5221,29 +5316,36 @@ __global__ void CaptureSearchWinnerStateKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+        const auto respawned = [&]() {
+            ++state.incrementalRespawnCount;
+            cuda::stunts::ApplyRespawnPenalty(state.stunts);
+        };
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::BeforePhysics(
+                         scripts, tick, scriptInputs);
+                 count != 0u; --count) {
+                respawned();
+            }
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount; ++respawn) {
+             !Scripted && respawn < tick.respawnAtCheckpointCount;
+             ++respawn) {
             if (cuda::race_clips::Respawn(
                         state,
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
                         tick)) {
-                ++state.incrementalRespawnCount;
-                cuda::stunts::ApplyRespawnPenalty(
-                        state.stunts);
+                respawned();
             }
         }
         const cuda::physics::Status physicsStatus =
                 cuda::physics::Step<false, false, true>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
-                        cuda::race_clips::CarConfiguration(
-                                static_cast<const
-                                        CudaPackedStaticConfigurationHeader *>(
-                                        configurationData),
-                                state),
-                        state, candidateScratch);
+                        cuda::race_scripts::CarConfiguration(
+                                configurationData, state, scripts),
+                        state, candidateScratch, {}, scripts);
         if (physicsStatus != cuda::physics::Status::Success) {
             statuses[slot] =
                     DeviceCandidateStatus::UnsupportedPhysicsTransition;
@@ -5258,10 +5360,20 @@ __global__ void CaptureSearchWinnerStateKernel(
                 return;
             }
         }
-        cuda::race_clips::FinishStep(
-                static_cast<const CudaPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::Stepped(scripts);
+                 count != 0u; --count) {
+                respawned();
+            }
+            if (scripts.Failed()) {
+                statuses[slot] = scripts.unsupported
+                        ? DeviceCandidateStatus::CapacityExceeded
+                        : DeviceCandidateStatus::ScriptMemoryExceeded;
+                return;
+            }
+        }
+        cuda::race_scripts::FinishStep(
+                configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
     }
@@ -5340,6 +5452,10 @@ __global__ void FinalizeSearchBatchKernel(
                    DeviceCandidateStatus::UnsupportedPhysicsTransition) {
             result.status =
                     CudaSearchStatus::UnsupportedPhysicsTransition;
+        } else if (statuses[slot] ==
+                   DeviceCandidateStatus::ScriptMemoryExceeded) {
+            result.status = CudaSearchStatus::ScriptMemoryExceeded;
+            break;
         }
         if (activeCandidates[slot]) {
             ++result.evaluatedCandidateCount;
@@ -5522,6 +5638,32 @@ struct CudaSearchExecutor::Impl {
     // candidate's tick loop between two slices, and the winner capture's.
     DeviceAllocation<std::uint32_t> simulationResume;
     DeviceAllocation<std::uint32_t> captureResume;
+    // The scripts of the candidates and at the branch, for a map with any.
+    DeviceAllocation<std::uint32_t> scriptWords;
+    DeviceAllocation<std::uint32_t> scriptStart;
+    std::uint32_t scriptMemoryWords = 0u;
+    CudaCandidateScripts globalBestScripts;
+
+    bool Scripted() const { return configuration.scripts.has_value(); }
+
+    CudaRaceScriptPlaces ScriptPlaces() const {
+        return PlaceCudaRaceScripts(
+                *configuration.scripts, scriptMemoryWords,
+                configuration.evaluator.kind ==
+                        CudaSearchEvaluatorKind::FinishTime);
+    }
+    CudaRaceScriptLaunch ScriptLaunch() const {
+        CudaRaceScriptLaunch launch;
+        if (!Scripted()) return launch;
+        launch.places = ScriptPlaces();
+        launch.words = scriptWords.Get();
+        launch.start = scriptStart.Get();
+        return launch;
+    }
+    // The words of the scripts for so many candidates.
+    std::size_t ScriptWords(std::size_t candidates) const {
+        return Scripted() ? candidates * ScriptPlaces().words : 0u;
+    }
     // a slice's running word (SlicedLaunch), and the host's copy
     DeviceAllocation<std::uint32_t> sliceRunning;
     PinnedWords sliceRunningHost;
@@ -5589,6 +5731,8 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(responseOrderScratch);
         ADD_BYTES(simulationResume);
         ADD_BYTES(captureResume);
+        ADD_BYTES(scriptWords);
+        ADD_BYTES(scriptStart);
         ADD_BYTES(sliceRunning);
         ADD_BYTES(cancellation);
         ADD_BYTES(globalBestSample);
@@ -5809,20 +5953,36 @@ struct CudaSearchExecutor::Impl {
             CudaHandlingSpecialization Handling,
             bool EightOrderedEllipsoids>
     const void *SimulationKernel() const {
+        if constexpr (Handling == CudaHandlingSpecialization::Generic) {
+            if (Scripted()) {
+                return SimulationKernel<Handling, EightOrderedEllipsoids,
+                                        true>();
+            }
+        }
+        return SimulationKernel<Handling, EightOrderedEllipsoids, false>();
+    }
+
+    template <
+            CudaHandlingSpecialization Handling,
+            bool EightOrderedEllipsoids,
+            bool WithScripts>
+    const void *SimulationKernel() const {
         if (SimulatesStunts()) {
             return reinterpret_cast<const void *>(
                     SimulateSearchCandidatesKernel<
                             CudaCandidateState,
                             true,
                             Handling,
-                            EightOrderedEllipsoids>);
+                            EightOrderedEllipsoids,
+                            WithScripts>);
         }
         return reinterpret_cast<const void *>(
                 SimulateSearchCandidatesKernel<
                         CudaCandidatePhysicsState,
                         false,
                         Handling,
-                        EightOrderedEllipsoids>);
+                        EightOrderedEllipsoids,
+                        WithScripts>);
     }
 
     template <CudaHandlingSpecialization Handling>
@@ -6060,6 +6220,7 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMeshCellScratch;
         DeviceAllocation<std::uint16_t> nextResponseOrderScratch;
         DeviceAllocation<std::uint32_t> nextSimulationResume;
+        DeviceAllocation<std::uint32_t> nextScriptWords;
         DeviceAllocation<std::uint64_t> nextTemporalHistories;
         if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
             !nextFinishRefinements.Allocate(
@@ -6114,6 +6275,7 @@ struct CudaSearchExecutor::Impl {
             !nextMeshRangeScratch.Allocate(meshRangeSlots) ||
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
+            !nextScriptWords.Allocate(ScriptWords(candidates)) ||
             !nextSimulationResume.Allocate(
                     SimulationResumeSlots(candidates)) ||
             !nextTemporalHistories.Allocate(candidates * TemporalWords())) {
@@ -6184,6 +6346,7 @@ struct CudaSearchExecutor::Impl {
         responseOrderScratch =
                 std::move(nextResponseOrderScratch);
         simulationResume = std::move(nextSimulationResume);
+        scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
         UpdateResidentBytes();
@@ -6297,7 +6460,8 @@ struct CudaSearchExecutor::Impl {
         const bool tables = !configuration.aroundWallsTables.empty();
         std::uint32_t reruns = 0u;
         for (bool rerun = false;; rerun = true, ++reruns) {
-            const cudaError_t backup = tables ? CopyGlobalBest(rerun) : cudaSuccess;
+            const cudaError_t backup =
+                    tables || Scripted() ? CopyGlobalBest(rerun) : cudaSuccess;
             if (backup != cudaSuccess) {
                 CudaSearchBatchExecution result;
                 result.status = CudaSearchStatus::DeviceFailure;
@@ -6309,6 +6473,21 @@ struct CudaSearchExecutor::Impl {
             CudaSearchBatchExecution result = Execute(
                     firstCandidateId, candidateCount, baseline, cancellationRequested);
             result.aroundWallsReruns = reruns;
+            if (result.status == CudaSearchStatus::ScriptMemoryExceeded) {
+                scriptMemoryWords = std::min(
+                        scriptMemoryWords * 2u,
+                        configuration.scripts->memoryWords);
+                if (!scriptWords.Allocate(
+                            ScriptWords(configuration.maximumBatchSize))) {
+                    result.status = CudaSearchStatus::CapacityExceeded;
+                    result.diagnostic =
+                            "CUDA search device allocation failed: the "
+                            "map's scripts need more memory";
+                    return result;
+                }
+                UpdateResidentBytes();
+                continue;
+            }
             if (result.status != CudaSearchStatus::Success || !tables) {
                 return result;
             }
@@ -6579,7 +6758,8 @@ struct CudaSearchExecutor::Impl {
                 limits,
                 running,
                 simulationResume.Get(),
-                TemporalView());
+                TemporalView(),
+                ScriptLaunch());
         };
         // (asked while waiting for a slice; the kernels read the flag)
         const auto cancelRequested = [&]() {
@@ -6617,14 +6797,15 @@ struct CudaSearchExecutor::Impl {
             CudaSearchEvaluatorKind::FinishTime) {
             const auto launchFinishRefinement =
                     [&](auto stateType, auto simulateStunts,
-                        auto eightOrderedEllipsoids) {
+                        auto eightOrderedEllipsoids, auto withScripts) {
                 using State = decltype(stateType);
                 constexpr bool SimulateStunts =
                         decltype(simulateStunts)::value;
                 constexpr bool EightOrderedEllipsoids =
                         decltype(eightOrderedEllipsoids)::value;
                 RefineSearchFinishTimesKernel<
-                        State, SimulateStunts, EightOrderedEllipsoids>
+                        State, SimulateStunts, EightOrderedEllipsoids,
+                        decltype(withScripts)::value>
                         <<<simulationBlocks, SimulationBlockSize>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
@@ -6669,16 +6850,24 @@ struct CudaSearchExecutor::Impl {
                         configuration.maximumBatchSize,
                         collisionShapeCount,
                         cancellation.Get(),
-                        candidateCount);
+                        candidateCount,
+                        ScriptLaunch());
             };
-            if (eightOrderedEllipsoids) {
-                launchFinishRefinement(
-                        CudaCandidatePhysicsState{}, std::false_type{},
-                        std::true_type{});
+            const auto launchForShapes = [&](auto withScripts) {
+                if (eightOrderedEllipsoids) {
+                    launchFinishRefinement(
+                            CudaCandidatePhysicsState{}, std::false_type{},
+                            std::true_type{}, withScripts);
+                } else {
+                    launchFinishRefinement(
+                            CudaCandidatePhysicsState{}, std::false_type{},
+                            std::false_type{}, withScripts);
+                }
+            };
+            if (Scripted()) {
+                launchForShapes(std::true_type{});
             } else {
-                launchFinishRefinement(
-                        CudaCandidatePhysicsState{}, std::false_type{},
-                        std::false_type{});
+                launchForShapes(std::false_type{});
             }
         }
         cudaEventRecord(finishRefined.Get());
@@ -6717,7 +6906,10 @@ struct CudaSearchExecutor::Impl {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
                                            std::uint32_t *running) {
-                CaptureSearchWinnerStateKernel<<<1u, 1u>>>(
+                const auto capture = Scripted()
+                        ? &CaptureSearchWinnerStateKernel<true>
+                        : &CaptureSearchWinnerStateKernel<false>;
+                capture<<<1u, 1u>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
                         branchState.Get(),
@@ -6767,7 +6959,8 @@ struct CudaSearchExecutor::Impl {
                         resumed,
                         limits,
                         running,
-                        captureResume.Get());
+                        captureResume.Get(),
+                        ScriptLaunch());
                 return cudaGetLastError();
             };
             // (the winner's whole run, whether or not the search stops)
@@ -6921,7 +7114,7 @@ struct CudaSearchExecutor::Impl {
         // (a GPU the driver reset may answer with anything)
         if (static_cast<std::uint32_t>(hostSummary.status) >
                     static_cast<std::uint32_t>(
-                            CudaSearchStatus::UnsupportedPhysicsTransition) ||
+                            CudaSearchStatus::ScriptMemoryExceeded) ||
             hostSummary.admittedCandidateCount == 0u ||
             hostSummary.admittedCandidateCount > candidateCount ||
             hostSummary.evaluatedCandidateCount > candidateCount ||
@@ -6990,6 +7183,32 @@ struct CudaSearchExecutor::Impl {
                     return result;
                 }
                 result.deviceToHostBytes += scoringReadings.Bytes();
+            }
+            if (Scripted() && configuration.captureBestState) {
+                if (hostSummary.bestChanged &&
+                    result.status == CudaSearchStatus::Success) {
+                    const CudaRaceScriptPlaces places = ScriptPlaces();
+                    std::vector<std::uint32_t> words(
+                            CudaRaceScriptPlaces::Memory + places.memoryWords);
+                    error = cudaMemcpy(
+                            words.data(),
+                            scriptWords.Get() +
+                                    static_cast<std::size_t>(
+                                            bestSample.candidateSlot) *
+                                            places.words,
+                            words.size() * sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToHost);
+                    if (error != cudaSuccess) {
+                        result.status = CudaSearchStatus::DeviceFailure;
+                        result.diagnostic = CudaFailure(
+                                "copying the CUDA winner's scripts", error);
+                        return result;
+                    }
+                    result.deviceToHostBytes +=
+                            words.size() * sizeof(std::uint32_t);
+                    globalBestScripts = UnpackCudaCandidateScripts(words);
+                }
+                result.best.scripts = globalBestScripts;
             }
             result.best.score = bestSample.score;
             result.best.evaluationTick = bestSample.evaluationTick;
@@ -7375,7 +7594,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         // water is a third faster than the generic kernel on full GPUs; dry,
         // it is within 1% of it.
         impl->handlingSpecialization =
-                gearedDrive && packedConfiguration.water.present
+                gearedDrive && packedConfiguration.water.present &&
+                                !configuration.scripts.has_value()
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
@@ -7610,6 +7830,19 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                         sharedEligibleIndices.size());
         const std::size_t candidates =
                 preparedConfiguration.maximumBatchSize;
+        std::vector<std::uint32_t> scriptStart;
+        if (impl->Scripted()) {
+            // Most scripts use a fraction of what they may.
+            constexpr std::uint32_t LeastMemory = 2048u;
+            scriptStart = PackCudaCandidateScripts(
+                    preparedConfiguration.branchScripts);
+            impl->scriptMemoryWords = std::min(
+                    std::max(LeastMemory,
+                             2u * static_cast<std::uint32_t>(
+                                          preparedConfiguration.branchScripts
+                                                  .memory.size())),
+                    preparedConfiguration.scripts->memoryWords);
+        }
         const std::size_t eventSlots =
                 static_cast<std::size_t>(candidateEvents);
         const std::size_t winnerSampleSlots =
@@ -7653,6 +7886,8 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         if (!impl->shapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
             !impl->branchState.Allocate(1u) ||
+            !impl->scriptStart.Allocate(scriptStart.size()) ||
+            !impl->scriptWords.Allocate(impl->ScriptWords(candidates)) ||
             !impl->mutableBoundaryControls.Allocate(1u) ||
             !impl->baselineTicks.Allocate(
                     preparedConfiguration.baselineTicks.size()) ||
@@ -7825,6 +8060,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 sizeof(inputPartition.mutableBoundaryControls);
         UPLOAD(impl->scoringReadFields, preparedConfiguration.scoringReadFields,
                "uploading CUDA scoring field identifiers");
+        UPLOAD(impl->scriptStart, scriptStart, "uploading CUDA map scripts");
         UPLOAD(impl->baselineTicks,
                preparedConfiguration.baselineTicks,
                "uploading CUDA baseline ticks");

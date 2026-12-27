@@ -657,12 +657,22 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    set(recorded_gpu_parts)
+    foreach(sixth RANGE 1 6)
+        if(FOREVERVALIDATOR_ENABLE_CUDA)
+            list(APPEND recorded_gpu_parts cuda-${sixth})
+        endif()
+        if(FOREVERVALIDATOR_ENABLE_HIP)
+            list(APPEND recorded_gpu_parts hip-${sixth})
+        endif()
+    endforeach()
     foreach(part reference-1 reference-2 reference-3
                  reference-4 reference-5 reference-6
                  optimized-cpu-1 optimized-cpu-2 optimized-cpu-3
                  optimized-cpu-4 optimized-cpu-5 optimized-cpu-6
                  sandbox-1 sandbox-2 sandbox-3
-                 sandbox-4 sandbox-5 sandbox-6 maps)
+                 sandbox-4 sandbox-5 sandbox-6 maps
+                 ${recorded_gpu_parts})
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${part})
@@ -676,10 +686,10 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
     foreach(engine cuda hip)
-        foreach(part RANGE 1 25)   # one search each: the CPU's repeat of it takes most of the time
+        foreach(part RANGE 1 28)   # one search each: the CPU's repeat of it takes most of the time
             add_test(NAME forevervalidator-search-race-clips-${engine}-${part}
                      COMMAND forevervalidator-search-race-clips-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/25)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/28)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()

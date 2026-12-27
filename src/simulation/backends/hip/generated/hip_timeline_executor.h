@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "simulation/backends/hip/generated/hip_race_scripts_layout.h"
 #include "simulation/backends/hip/generated/hip_state_layout.h"
 
 namespace forevervalidator::simulation {
@@ -57,6 +58,9 @@ enum class HipTimelineStatus : std::uint32_t {
 struct HipCandidateTimelineInput {
     HipCandidateState initialState{};
     std::vector<HipControlTick> ticks;
+    // Only for a map with scripts; the inputs are for each tick.
+    HipCandidateScripts scripts;
+    std::vector<ReplayScriptInputs> scriptInputs;
 };
 
 struct HipCandidateTimelineOutput {
@@ -67,6 +71,7 @@ struct HipCandidateTimelineOutput {
     std::uint32_t executedRespawnCount = 0u;
     HipCandidateState finalState{};
     std::vector<HipTimelineObservation> observations;
+    HipCandidateScripts scripts;
 };
 
 struct HipTimelineExecutionMetrics {
@@ -98,7 +103,9 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
         const std::vector<HipCandidateTimelineInput> &candidates,
-        bool cancellationRequested = false) noexcept;
+        bool cancellationRequested = false,
+        // Of the configuration, null for a map without scripts.
+        const HipPackedRaceScripts *scripts = nullptr) noexcept;
 
 const char *HipTimelineStatusName(HipTimelineStatus status) noexcept;
 

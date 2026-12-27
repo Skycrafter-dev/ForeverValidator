@@ -14,6 +14,7 @@
 #include "simulation/backends/cuda/cuda_finish_time_refinement.cuh"
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
 #include "simulation/backends/cuda/cuda_race_clips.cuh"
+#include "simulation/backends/cuda/cuda_race_scripts.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
@@ -175,6 +176,7 @@ __device__ void RecordObservation(
             state.race.progress.lastPrepareTimeMs;
 }
 
+template <bool Scripted>
 __global__ void RefineFinishTimesKernel(
         const void *sceneData,
         const void *configurationData,
@@ -184,7 +186,8 @@ __global__ void RefineFinishTimesKernel(
         const std::uint8_t *required,
         DeviceFinishRefinement *outputs,
         cuda::collision::CudaCollisionScratch *scratch,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (candidate >= candidateCount || !required[candidate]) {
@@ -196,12 +199,15 @@ __global__ void RefineFinishTimesKernel(
                     configurationData);
     CudaCandidateState &state = states[candidate];
     const DeviceTimelineDescriptor descriptor = descriptors[candidate];
+    auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
+            static_cast<CudaCandidatePhysicsState &>(state),
+            configurationData, sceneData, scriptLaunch, candidate);
     for (std::uint32_t index = 0u;
          index < descriptor.tickCount; ++index) {
         const CudaControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
                     state, tick, configuration);
         }
@@ -209,8 +215,15 @@ __global__ void RefineFinishTimesKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+        if constexpr (Scripted) {
+            state.incrementalRespawnCount +=
+                    cuda::race_scripts::BeforePhysics(
+                            scripts, tick,
+                            scriptLaunch.inputs[
+                                    descriptor.firstTick + index]);
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount; ++respawn) {
+             !Scripted && respawn < tick.respawnAtCheckpointCount; ++respawn) {
             if (cuda::race_clips::Respawn(
                         state, configuration, tick)) {
                 ++state.incrementalRespawnCount;
@@ -219,8 +232,10 @@ __global__ void RefineFinishTimesKernel(
         const cuda::physics::Status status =
                 cuda::finish::StepAndRefine(
                 scene,
-                cuda::race_clips::CarConfiguration(configuration, state), state, tick,
-                scratch[candidate], outputs[candidate]);
+                cuda::race_scripts::CarConfiguration(
+                        configuration, state, scripts),
+                state, tick, scratch[candidate], outputs[candidate], 1u,
+                ~std::uint64_t{0}, scripts);
         if (status != cuda::physics::Status::Success) {
             outputs[candidate].failed = true;
             return;
@@ -229,12 +244,23 @@ __global__ void RefineFinishTimesKernel(
             outputs[candidate].failed) {
             return;
         }
-        cuda::race_clips::FinishStep(configuration, state, tick.timeMs);
+        if constexpr (Scripted) {
+            state.incrementalRespawnCount +=
+                    cuda::race_scripts::Stepped(scripts);
+            if (state.race.progress.raceCompleted) {
+                cuda::finish::FinishAtTickStart(
+                        tick, ~std::uint64_t{0}, outputs[candidate]);
+                return;
+            }
+        }
+        cuda::race_scripts::FinishStep(
+                configuration, state, tick.timeMs, scripts);
         state.firstStep = false;
     }
     outputs[candidate].failed = true;
 }
 
+template <bool Scripted>
 __global__ void ExecuteTimelineKernel(
         const void *sceneData,
         const void *configurationData,
@@ -245,7 +271,8 @@ __global__ void ExecuteTimelineKernel(
         DeviceTimelineResult *results,
         cuda::collision::CudaCollisionScratch *scratch,
         const std::uint32_t *cancellation,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (candidate >= candidateCount) {
@@ -268,6 +295,8 @@ __global__ void ExecuteTimelineKernel(
         result.failureTick = UINT32_MAX;
         return;
     }
+    auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
+            state, configurationData, sceneData, scriptLaunch, candidate);
     for (std::uint32_t index = 0u;
          index < descriptor.tickCount; ++index) {
         if (atomicAdd(
@@ -280,7 +309,7 @@ __global__ void ExecuteTimelineKernel(
         const CudaControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
@@ -291,8 +320,21 @@ __global__ void ExecuteTimelineKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+        const auto respawned = [&]() {
+            ++result.executedRespawnCount;
+            ++state.incrementalRespawnCount;
+            cuda::stunts::ApplyRespawnPenalty(state.stunts);
+        };
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::BeforePhysics(
+                         scripts, tick,
+                         scriptLaunch.inputs[descriptor.firstTick + index]);
+                 count != 0u; --count) {
+                respawned();
+            }
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount;
+             !Scripted && respawn < tick.respawnAtCheckpointCount;
              ++respawn) {
             if (cuda::race_clips::Respawn(
                         state,
@@ -300,10 +342,7 @@ __global__ void ExecuteTimelineKernel(
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
                         tick)) {
-                ++result.executedRespawnCount;
-                ++state.incrementalRespawnCount;
-                cuda::stunts::ApplyRespawnPenalty(
-                        state.stunts);
+                respawned();
             }
         }
         const cuda::physics::Status physicsStatus =
@@ -311,12 +350,9 @@ __global__ void ExecuteTimelineKernel(
                         static_cast<
                                 const CudaPackedSceneHeader *>(
                                 sceneData),
-                        cuda::race_clips::CarConfiguration(
-                                static_cast<const
-                                        CudaPackedStaticConfigurationHeader *>(
-                                        configurationData),
-                                state),
-                        state, scratch[candidate]);
+                        cuda::race_scripts::CarConfiguration(
+                                configurationData, state, scripts),
+                        state, scratch[candidate], {}, scripts);
         if (physicsStatus != cuda::physics::Status::Success) {
             result.status =
                     CudaTimelineStatus::
@@ -344,6 +380,17 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
+        if constexpr (Scripted) {
+            for (std::uint32_t count = cuda::race_scripts::Stepped(scripts);
+                 count != 0u; --count) {
+                respawned();
+            }
+            if (scripts.Failed()) {
+                result.status = CudaTimelineStatus::CapacityExceeded;
+                result.failureTick = index;
+                return;
+            }
+        }
         if (tick.observe) {
             if (result.observationCount >=
                 descriptor.observationCapacity) {
@@ -361,10 +408,8 @@ __global__ void ExecuteTimelineKernel(
         }
         // (a car that takes the place of another in the frame after the tick
         // comes somewhere else: the tick's own place was before that)
-        cuda::race_clips::FinishStep(
-                static_cast<const CudaPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
+        cuda::race_scripts::FinishStep(
+                configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
         ++result.executedTickCount;
@@ -385,7 +430,8 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
         const std::vector<CudaCandidateTimelineInput> &candidates,
-        bool cancellationRequested) noexcept {
+        bool cancellationRequested,
+        const CudaPackedRaceScripts *scripts) noexcept {
     CudaTimelineBatchResult result;
     if (deviceScene == nullptr ||
         deviceStaticConfiguration == nullptr ||
@@ -400,6 +446,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         std::vector<CudaCandidateState> states;
         std::vector<DeviceTimelineDescriptor> descriptors;
         std::vector<CudaControlTick> ticks;
+        std::vector<ReplayScriptInputs> scriptInputs;
         std::uint64_t observationCount = 0u;
         std::uint64_t tickCount = 0u;
         states.reserve(candidates.size());
@@ -442,6 +489,12 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
             descriptors.push_back(descriptor);
             ticks.insert(ticks.end(), candidate.ticks.begin(),
                          candidate.ticks.end());
+            if (scripts != nullptr) {
+                scriptInputs.insert(scriptInputs.end(),
+                                    candidate.scriptInputs.begin(),
+                                    candidate.scriptInputs.end());
+                scriptInputs.resize(ticks.size());
+            }
             tickCount += candidate.ticks.size();
             observationCount += candidateObservations;
         }
@@ -464,13 +517,23 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         DeviceAllocation<cuda::collision::CudaCollisionScratch>
                 deviceScratch;
         DeviceAllocation<std::uint32_t> deviceCancellation;
+        DeviceAllocation<std::uint32_t> deviceScriptWords;
+        DeviceAllocation<ReplayScriptInputs> deviceScriptInputs;
+        CudaRaceScriptLaunch scriptLaunch;
+        if (scripts != nullptr) {
+            scriptLaunch.places = PlaceCudaRaceScripts(
+                    *scripts, scripts->memoryWords, true);
+        }
         if (!deviceStates.Allocate(states.size()) ||
             !deviceDescriptors.Allocate(descriptors.size()) ||
             !deviceTicks.Allocate(ticks.size()) ||
             !deviceObservations.Allocate(observations.size()) ||
             !deviceResultsAllocation.Allocate(deviceResults.size()) ||
             !deviceScratch.Allocate(candidates.size()) ||
-            !deviceCancellation.Allocate(1u)) {
+            !deviceCancellation.Allocate(1u) ||
+            !deviceScriptWords.Allocate(candidates.size() *
+                                        scriptLaunch.places.words) ||
+            !deviceScriptInputs.Allocate(scriptInputs.size())) {
             result.status = CudaTimelineStatus::DeviceFailure;
             result.diagnostic =
                     "CUDA timeline device allocation failed";
@@ -486,7 +549,25 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 deviceTicks.Bytes() + deviceObservations.Bytes() +
                 deviceResultsAllocation.Bytes() +
                 deviceScratch.Bytes() +
-                deviceCancellation.Bytes();
+                deviceCancellation.Bytes() + deviceScriptWords.Bytes() +
+                deviceScriptInputs.Bytes();
+        scriptLaunch.words = deviceScriptWords.Get();
+        scriptLaunch.inputs = deviceScriptInputs.Get();
+        // Every candidate's scripts as they start.
+        const auto uploadScripts = [&]() {
+            for (std::size_t index = 0u;
+                 scripts != nullptr && index < candidates.size(); ++index) {
+                const std::vector<std::uint32_t> words = PackCudaCandidateScripts(
+                        candidates[index].scripts);
+                const cudaError_t copyError = cudaMemcpy(
+                        deviceScriptWords.Get() +
+                                index * scriptLaunch.places.words,
+                        words.data(), words.size() * sizeof(std::uint32_t),
+                        cudaMemcpyHostToDevice);
+                if (copyError != cudaSuccess) return copyError;
+            }
+            return cudaSuccess;
+        };
 
         const auto transferStart =
                 std::chrono::steady_clock::now();
@@ -508,12 +589,14 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         COPY_TO_DEVICE(deviceDescriptors, descriptors);
         COPY_TO_DEVICE(deviceTicks, ticks);
         COPY_TO_DEVICE(deviceResultsAllocation, deviceResults);
+        COPY_TO_DEVICE(deviceScriptInputs, scriptInputs);
 #undef COPY_TO_DEVICE
         const std::uint32_t cancellation =
                 cancellationRequested ? 1u : 0u;
         cudaError_t cudaResult = cudaMemcpy(
                 deviceCancellation.Get(), &cancellation,
                 sizeof(cancellation), cudaMemcpyHostToDevice);
+        if (cudaResult == cudaSuccess) cudaResult = uploadScripts();
         if (cudaResult != cudaSuccess) {
             result.status = CudaTimelineStatus::DeviceFailure;
             result.diagnostic = CudaFailure(
@@ -546,14 +629,17 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 (static_cast<std::uint32_t>(candidates.size()) +
                  Threads - 1u) /
                 Threads;
-        ExecuteTimelineKernel<<<blocks, Threads>>>(
+        const auto execute = scripts != nullptr
+                ? &ExecuteTimelineKernel<true>
+                : &ExecuteTimelineKernel<false>;
+        execute<<<blocks, Threads>>>(
                 deviceScene, deviceStaticConfiguration,
                 deviceStates.Get(), deviceDescriptors.Get(),
                 deviceTicks.Get(), deviceObservations.Get(),
                 deviceResultsAllocation.Get(),
                 deviceScratch.Get(),
                 deviceCancellation.Get(),
-                static_cast<std::uint32_t>(candidates.size()));
+                static_cast<std::uint32_t>(candidates.size()), scriptLaunch);
         cudaResult = cudaGetLastError();
         if (cudaResult != cudaSuccess) {
             result.status = CudaTimelineStatus::DeviceFailure;
@@ -601,6 +687,19 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                     observations.data(), deviceObservations.Get(),
                     deviceObservations.Bytes(),
                     cudaMemcpyDeviceToHost);
+        }
+        std::vector<CudaCandidateScripts> finalScripts(candidates.size());
+        for (std::size_t index = 0u; scripts != nullptr &&
+             cudaResult == cudaSuccess && index < candidates.size(); ++index) {
+            std::vector<std::uint32_t> words(
+                    CudaRaceScriptPlaces::Memory +
+                    scriptLaunch.places.memoryWords);
+            cudaResult = cudaMemcpy(
+                    words.data(),
+                    deviceScriptWords.Get() + index * scriptLaunch.places.words,
+                    words.size() * sizeof(std::uint32_t),
+                    cudaMemcpyDeviceToHost);
+            finalScripts[index] = UnpackCudaCandidateScripts(words);
         }
         if (cudaResult != cudaSuccess) {
             result.status = CudaTimelineStatus::DeviceFailure;
@@ -674,6 +773,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                         deviceFinishRefinements.Bytes(),
                         cudaMemcpyHostToDevice);
             }
+            if (cudaResult == cudaSuccess) cudaResult = uploadScripts();
             if (cudaResult != cudaSuccess) {
                 result.status = CudaTimelineStatus::DeviceFailure;
                 result.diagnostic = CudaFailure(
@@ -696,14 +796,18 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 return result;
             }
             cudaEventRecord(refinementStart.Get());
-            RefineFinishTimesKernel<<<blocks, Threads>>>(
+            const auto refine = scripts != nullptr
+                    ? &RefineFinishTimesKernel<true>
+                    : &RefineFinishTimesKernel<false>;
+            refine<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,
                     deviceStates.Get(), deviceDescriptors.Get(),
                     deviceTicks.Get(), deviceFinishRequired.Get(),
                     deviceFinishRefinements.Get(),
                     deviceScratch.Get(),
                     static_cast<std::uint32_t>(
-                            candidates.size()));
+                            candidates.size()),
+                    scriptLaunch);
             cudaResult = cudaGetLastError();
             if (cudaResult == cudaSuccess) {
                 cudaEventRecord(refinementEnd.Get());
@@ -779,6 +883,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
             output.executedRespawnCount =
                     deviceOutput.executedRespawnCount;
             output.finalState = states[index];
+            output.scripts = std::move(finalScripts[index]);
             const DeviceTimelineDescriptor &descriptor =
                     descriptors[index];
             const std::uint32_t outputObservationCount =

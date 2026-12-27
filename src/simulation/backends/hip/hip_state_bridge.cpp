@@ -19,6 +19,9 @@ CudaTimelineBatchResult ToCudaResult(
         converted.executedTickCount = candidate.executedTickCount;
         converted.executedRespawnCount = candidate.executedRespawnCount;
         converted.finalState = BitCopy<CudaCandidateState>(candidate.finalState);
+        converted.scripts = {candidate.scripts.memory,
+                             candidate.scripts.respawnCount,
+                             candidate.scripts.stopped};
         converted.observations.reserve(candidate.observations.size());
         for (const HipTimelineObservation &observation :
              candidate.observations) {
@@ -36,6 +39,12 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.deviceScene = source.deviceScene;
     result.deviceStaticConfiguration = source.deviceStaticConfiguration;
     result.branchState = BitCopy<HipCandidateState>(source.branchState);
+    if (source.scripts) {
+        result.scripts = BitCopy<HipPackedRaceScripts>(*source.scripts);
+        result.branchScripts = {source.branchScripts.memory,
+                                source.branchScripts.respawnCount,
+                                source.branchScripts.stopped};
+    }
     result.baselineTicks.reserve(source.baselineTicks.size());
     for (const CudaControlTick &tick : source.baselineTicks) {
         result.baselineTicks.push_back(BitCopy<HipControlTick>(tick));
@@ -137,6 +146,9 @@ CudaSearchBatchExecution ToCudaResult(
                 source.best.metricValues[i];
     }
     result.best.state = BitCopy<CudaCandidateState>(source.best.state);
+    result.best.scripts = {source.best.scripts.memory,
+                           source.best.scripts.respawnCount,
+                           source.best.scripts.stopped};
     result.best.inputs.reserve(source.best.inputs.size());
     for (const HipSearchInputEvent &input : source.best.inputs) {
         result.best.inputs.push_back(BitCopy<CudaSearchInputEvent>(input));

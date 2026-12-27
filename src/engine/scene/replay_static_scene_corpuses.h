@@ -13,6 +13,15 @@
 class CGameCtnBlock;
 class ReplaySceneBlockPlacements;
 
+// The surfaces in a tree, and how many of them collide.
+struct CollidingSurfaces {
+    u32 all = 0u;
+    u32 count = 0u;
+};
+CollidingSurfaces CountCollidingSurfaces(const CPlugTree &tree);
+// For every surface in the tree. Returns whether there is one.
+bool SetSurfaceCollision(CPlugTree &tree, bool enabled);
+
 class ReplayStaticCorpusBody {
 public:
     bool ConstructStaticMobil(const StaticSolidPrototype &prototype,

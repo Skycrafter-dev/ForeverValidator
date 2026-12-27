@@ -10,6 +10,8 @@
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/scene/static_scene_model.h"
 
+struct RaceScriptPlan;
+
 namespace forevervalidator::simulation {
 
 enum class HipSceneBuildResult : std::uint8_t {
@@ -126,6 +128,17 @@ struct HipSceneSurfaceMotion {
     std::uint32_t linkCount = 0u;
 };
 
+// Which block of the map a body belongs to, for a map with scripts.
+struct HipSceneActorBlock {
+    static constexpr std::uint32_t None = 0xffffffffu;
+    // Something else that is not the ground or the decoration.
+    static constexpr std::uint32_t Unlisted = 0xfffffffeu;
+
+    std::uint32_t placement = None;
+    // The body that scripts change (ReplayStaticCorpus::IsMainBody).
+    std::uint32_t isMainBody = 0u;
+};
+
 struct HipHostScene {
     static constexpr std::uint32_t SchemaVersion = 2u;
 
@@ -149,6 +162,11 @@ struct HipHostScene {
     std::vector<tmunlimiter_motion::Key> motionKeys;
     std::vector<HipSceneSurfaceMotion> surfaceMotions;
     std::vector<GmIso4> motionLinks;
+    // Only for a map with scripts: for each actor and surface; the name of
+    // the surface's part is at its place in `names`, up to a 0.
+    std::vector<HipSceneActorBlock> actorBlocks;
+    std::vector<std::uint32_t> surfaceNames;
+    std::vector<std::uint8_t> names;
 
     void Clear() noexcept;
     bool Valid(const HipSceneBuildLimits &limits = {}) const noexcept;
@@ -157,7 +175,9 @@ struct HipHostScene {
 HipSceneBuildResult BuildHipHostScene(
         const StaticSceneModelCollection &source,
         HipHostScene *destination,
-        const HipSceneBuildLimits &limits = {}) noexcept;
+        const HipSceneBuildLimits &limits = {},
+        // Of the map: what they may change has to be there.
+        const RaceScriptPlan *scripts = nullptr) noexcept;
 const char *HipSceneBuildResultName(
         HipSceneBuildResult result) noexcept;
 

@@ -440,6 +440,19 @@ bool RaceScriptPlan::Handles(
                    forevervalidator::scripts::ScriptModuleInfo::None;
 }
 
+bool RaceScriptsChangeBlock(const RaceScriptPlan &plan,
+                            std::uint32_t placement) {
+    using namespace forevervalidator::scripts;
+    if (placement >= plan.numberOfPlacement.size()) return false;
+    const std::uint32_t number = plan.numberOfPlacement[placement];
+    if (number >= plan.facts.blockCount) return false;
+    const std::size_t state =
+            (plan.facts.blocks - ConstantBase + number * block_record::Bytes +
+             block_record::State) /
+            4u;
+    return plan.image.constants[state] != 0u;
+}
+
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::vector<std::string> &carNames,

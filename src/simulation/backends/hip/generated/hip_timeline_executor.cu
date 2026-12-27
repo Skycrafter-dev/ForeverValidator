@@ -16,6 +16,7 @@
 #include "simulation/backends/hip/generated/hip_finish_time_refinement.cuh"
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
 #include "simulation/backends/hip/generated/hip_race_clips.cuh"
+#include "simulation/backends/hip/generated/hip_race_scripts.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
@@ -177,6 +178,7 @@ __device__ void RecordObservation(
             state.race.progress.lastPrepareTimeMs;
 }
 
+template <bool Scripted>
 __global__ void RefineFinishTimesKernel(
         const void *sceneData,
         const void *configurationData,
@@ -186,7 +188,8 @@ __global__ void RefineFinishTimesKernel(
         const std::uint8_t *required,
         DeviceFinishRefinement *outputs,
         hip::collision::HipCollisionScratch *scratch,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (candidate >= candidateCount || !required[candidate]) {
@@ -198,12 +201,15 @@ __global__ void RefineFinishTimesKernel(
                     configurationData);
     HipCandidateState &state = states[candidate];
     const DeviceTimelineDescriptor descriptor = descriptors[candidate];
+    auto scripts = hip::race_scripts::OpenLaunch<Scripted>(
+            static_cast<HipCandidatePhysicsState &>(state),
+            configurationData, sceneData, scriptLaunch, candidate);
     for (std::uint32_t index = 0u;
          index < descriptor.tickCount; ++index) {
         const HipControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             hip::race_clips::PrepareStep(
                     state, tick, configuration);
         }
@@ -211,8 +217,15 @@ __global__ void RefineFinishTimesKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
+        if constexpr (Scripted) {
+            state.incrementalRespawnCount +=
+                    hip::race_scripts::BeforePhysics(
+                            scripts, tick,
+                            scriptLaunch.inputs[
+                                    descriptor.firstTick + index]);
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount; ++respawn) {
+             !Scripted && respawn < tick.respawnAtCheckpointCount; ++respawn) {
             if (hip::race_clips::Respawn(
                         state, configuration, tick)) {
                 ++state.incrementalRespawnCount;
@@ -221,8 +234,10 @@ __global__ void RefineFinishTimesKernel(
         const hip::physics::Status status =
                 hip::finish::StepAndRefine(
                 scene,
-                hip::race_clips::CarConfiguration(configuration, state), state, tick,
-                scratch[candidate], outputs[candidate]);
+                hip::race_scripts::CarConfiguration(
+                        configuration, state, scripts),
+                state, tick, scratch[candidate], outputs[candidate], 1u,
+                ~std::uint64_t{0}, scripts);
         if (status != hip::physics::Status::Success) {
             outputs[candidate].failed = true;
             return;
@@ -231,12 +246,23 @@ __global__ void RefineFinishTimesKernel(
             outputs[candidate].failed) {
             return;
         }
-        hip::race_clips::FinishStep(configuration, state, tick.timeMs);
+        if constexpr (Scripted) {
+            state.incrementalRespawnCount +=
+                    hip::race_scripts::Stepped(scripts);
+            if (state.race.progress.raceCompleted) {
+                hip::finish::FinishAtTickStart(
+                        tick, ~std::uint64_t{0}, outputs[candidate]);
+                return;
+            }
+        }
+        hip::race_scripts::FinishStep(
+                configuration, state, tick.timeMs, scripts);
         state.firstStep = false;
     }
     outputs[candidate].failed = true;
 }
 
+template <bool Scripted>
 __global__ void ExecuteTimelineKernel(
         const void *sceneData,
         const void *configurationData,
@@ -247,7 +273,8 @@ __global__ void ExecuteTimelineKernel(
         DeviceTimelineResult *results,
         hip::collision::HipCollisionScratch *scratch,
         const std::uint32_t *cancellation,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (candidate >= candidateCount) {
@@ -270,6 +297,8 @@ __global__ void ExecuteTimelineKernel(
         result.failureTick = UINT32_MAX;
         return;
     }
+    auto scripts = hip::race_scripts::OpenLaunch<Scripted>(
+            state, configurationData, sceneData, scriptLaunch, candidate);
     for (std::uint32_t index = 0u;
          index < descriptor.tickCount; ++index) {
         if (atomicAdd(
@@ -282,7 +311,7 @@ __global__ void ExecuteTimelineKernel(
         const HipControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
-        if (!state.firstStep) {
+        if (!Scripted && !state.firstStep) {
             hip::race_clips::PrepareStep(
                     state, tick,
                     static_cast<const
@@ -293,8 +322,21 @@ __global__ void ExecuteTimelineKernel(
         state.vehicle.mobil.physicsUpdatesEnabled =
                 (tick.actionFlags &
                  HipControlActionSuppressVehicleForceCallbacks) == 0u;
+        const auto respawned = [&]() {
+            ++result.executedRespawnCount;
+            ++state.incrementalRespawnCount;
+            hip::stunts::ApplyRespawnPenalty(state.stunts);
+        };
+        if constexpr (Scripted) {
+            for (std::uint32_t count = hip::race_scripts::BeforePhysics(
+                         scripts, tick,
+                         scriptLaunch.inputs[descriptor.firstTick + index]);
+                 count != 0u; --count) {
+                respawned();
+            }
+        }
         for (std::uint32_t respawn = 0u;
-             respawn < tick.respawnAtCheckpointCount;
+             !Scripted && respawn < tick.respawnAtCheckpointCount;
              ++respawn) {
             if (hip::race_clips::Respawn(
                         state,
@@ -302,10 +344,7 @@ __global__ void ExecuteTimelineKernel(
                                 HipPackedStaticConfigurationHeader *>(
                                 configurationData),
                         tick)) {
-                ++result.executedRespawnCount;
-                ++state.incrementalRespawnCount;
-                hip::stunts::ApplyRespawnPenalty(
-                        state.stunts);
+                respawned();
             }
         }
         const hip::physics::Status physicsStatus =
@@ -313,12 +352,9 @@ __global__ void ExecuteTimelineKernel(
                         static_cast<
                                 const HipPackedSceneHeader *>(
                                 sceneData),
-                        hip::race_clips::CarConfiguration(
-                                static_cast<const
-                                        HipPackedStaticConfigurationHeader *>(
-                                        configurationData),
-                                state),
-                        state, scratch[candidate]);
+                        hip::race_scripts::CarConfiguration(
+                                configurationData, state, scripts),
+                        state, scratch[candidate], {}, scripts);
         if (physicsStatus != hip::physics::Status::Success) {
             result.status =
                     HipTimelineStatus::
@@ -346,6 +382,17 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
+        if constexpr (Scripted) {
+            for (std::uint32_t count = hip::race_scripts::Stepped(scripts);
+                 count != 0u; --count) {
+                respawned();
+            }
+            if (scripts.Failed()) {
+                result.status = HipTimelineStatus::CapacityExceeded;
+                result.failureTick = index;
+                return;
+            }
+        }
         if (tick.observe) {
             if (result.observationCount >=
                 descriptor.observationCapacity) {
@@ -363,10 +410,8 @@ __global__ void ExecuteTimelineKernel(
         }
         // (a car that takes the place of another in the frame after the tick
         // comes somewhere else: the tick's own place was before that)
-        hip::race_clips::FinishStep(
-                static_cast<const HipPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
+        hip::race_scripts::FinishStep(
+                configurationData, state, tick.timeMs, scripts);
         state.firstStep = false;
         ++state.controlCursor;
         ++result.executedTickCount;
@@ -387,7 +432,8 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
         const std::vector<HipCandidateTimelineInput> &candidates,
-        bool cancellationRequested) noexcept {
+        bool cancellationRequested,
+        const HipPackedRaceScripts *scripts) noexcept {
     HipTimelineBatchResult result;
     if (deviceScene == nullptr ||
         deviceStaticConfiguration == nullptr ||
@@ -402,6 +448,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         std::vector<HipCandidateState> states;
         std::vector<DeviceTimelineDescriptor> descriptors;
         std::vector<HipControlTick> ticks;
+        std::vector<ReplayScriptInputs> scriptInputs;
         std::uint64_t observationCount = 0u;
         std::uint64_t tickCount = 0u;
         states.reserve(candidates.size());
@@ -444,6 +491,12 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
             descriptors.push_back(descriptor);
             ticks.insert(ticks.end(), candidate.ticks.begin(),
                          candidate.ticks.end());
+            if (scripts != nullptr) {
+                scriptInputs.insert(scriptInputs.end(),
+                                    candidate.scriptInputs.begin(),
+                                    candidate.scriptInputs.end());
+                scriptInputs.resize(ticks.size());
+            }
             tickCount += candidate.ticks.size();
             observationCount += candidateObservations;
         }
@@ -466,13 +519,23 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         DeviceAllocation<hip::collision::HipCollisionScratch>
                 deviceScratch;
         DeviceAllocation<std::uint32_t> deviceCancellation;
+        DeviceAllocation<std::uint32_t> deviceScriptWords;
+        DeviceAllocation<ReplayScriptInputs> deviceScriptInputs;
+        HipRaceScriptLaunch scriptLaunch;
+        if (scripts != nullptr) {
+            scriptLaunch.places = PlaceHipRaceScripts(
+                    *scripts, scripts->memoryWords, true);
+        }
         if (!deviceStates.Allocate(states.size()) ||
             !deviceDescriptors.Allocate(descriptors.size()) ||
             !deviceTicks.Allocate(ticks.size()) ||
             !deviceObservations.Allocate(observations.size()) ||
             !deviceResultsAllocation.Allocate(deviceResults.size()) ||
             !deviceScratch.Allocate(candidates.size()) ||
-            !deviceCancellation.Allocate(1u)) {
+            !deviceCancellation.Allocate(1u) ||
+            !deviceScriptWords.Allocate(candidates.size() *
+                                        scriptLaunch.places.words) ||
+            !deviceScriptInputs.Allocate(scriptInputs.size())) {
             result.status = HipTimelineStatus::DeviceFailure;
             result.diagnostic =
                     "HIP timeline device allocation failed";
@@ -488,7 +551,25 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 deviceTicks.Bytes() + deviceObservations.Bytes() +
                 deviceResultsAllocation.Bytes() +
                 deviceScratch.Bytes() +
-                deviceCancellation.Bytes();
+                deviceCancellation.Bytes() + deviceScriptWords.Bytes() +
+                deviceScriptInputs.Bytes();
+        scriptLaunch.words = deviceScriptWords.Get();
+        scriptLaunch.inputs = deviceScriptInputs.Get();
+        // Every candidate's scripts as they start.
+        const auto uploadScripts = [&]() {
+            for (std::size_t index = 0u;
+                 scripts != nullptr && index < candidates.size(); ++index) {
+                const std::vector<std::uint32_t> words = PackHipCandidateScripts(
+                        candidates[index].scripts);
+                const hipError_t copyError = hipMemcpy(
+                        deviceScriptWords.Get() +
+                                index * scriptLaunch.places.words,
+                        words.data(), words.size() * sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice);
+                if (copyError != hipSuccess) return copyError;
+            }
+            return hipSuccess;
+        };
 
         const auto transferStart =
                 std::chrono::steady_clock::now();
@@ -510,12 +591,14 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         COPY_TO_DEVICE(deviceDescriptors, descriptors);
         COPY_TO_DEVICE(deviceTicks, ticks);
         COPY_TO_DEVICE(deviceResultsAllocation, deviceResults);
+        COPY_TO_DEVICE(deviceScriptInputs, scriptInputs);
 #undef COPY_TO_DEVICE
         const std::uint32_t cancellation =
                 cancellationRequested ? 1u : 0u;
         hipError_t hipResult = hipMemcpy(
                 deviceCancellation.Get(), &cancellation,
                 sizeof(cancellation), hipMemcpyHostToDevice);
+        if (hipResult == hipSuccess) hipResult = uploadScripts();
         if (hipResult != hipSuccess) {
             result.status = HipTimelineStatus::DeviceFailure;
             result.diagnostic = HipFailure(
@@ -548,14 +631,17 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 (static_cast<std::uint32_t>(candidates.size()) +
                  Threads - 1u) /
                 Threads;
-        ExecuteTimelineKernel<<<blocks, Threads>>>(
+        const auto execute = scripts != nullptr
+                ? &ExecuteTimelineKernel<true>
+                : &ExecuteTimelineKernel<false>;
+        execute<<<blocks, Threads>>>(
                 deviceScene, deviceStaticConfiguration,
                 deviceStates.Get(), deviceDescriptors.Get(),
                 deviceTicks.Get(), deviceObservations.Get(),
                 deviceResultsAllocation.Get(),
                 deviceScratch.Get(),
                 deviceCancellation.Get(),
-                static_cast<std::uint32_t>(candidates.size()));
+                static_cast<std::uint32_t>(candidates.size()), scriptLaunch);
         hipResult = hipGetLastError();
         if (hipResult != hipSuccess) {
             result.status = HipTimelineStatus::DeviceFailure;
@@ -603,6 +689,19 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                     observations.data(), deviceObservations.Get(),
                     deviceObservations.Bytes(),
                     hipMemcpyDeviceToHost);
+        }
+        std::vector<HipCandidateScripts> finalScripts(candidates.size());
+        for (std::size_t index = 0u; scripts != nullptr &&
+             hipResult == hipSuccess && index < candidates.size(); ++index) {
+            std::vector<std::uint32_t> words(
+                    HipRaceScriptPlaces::Memory +
+                    scriptLaunch.places.memoryWords);
+            hipResult = hipMemcpy(
+                    words.data(),
+                    deviceScriptWords.Get() + index * scriptLaunch.places.words,
+                    words.size() * sizeof(std::uint32_t),
+                    hipMemcpyDeviceToHost);
+            finalScripts[index] = UnpackHipCandidateScripts(words);
         }
         if (hipResult != hipSuccess) {
             result.status = HipTimelineStatus::DeviceFailure;
@@ -676,6 +775,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                         deviceFinishRefinements.Bytes(),
                         hipMemcpyHostToDevice);
             }
+            if (hipResult == hipSuccess) hipResult = uploadScripts();
             if (hipResult != hipSuccess) {
                 result.status = HipTimelineStatus::DeviceFailure;
                 result.diagnostic = HipFailure(
@@ -698,14 +798,18 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 return result;
             }
             hipEventRecord(refinementStart.Get());
-            RefineFinishTimesKernel<<<blocks, Threads>>>(
+            const auto refine = scripts != nullptr
+                    ? &RefineFinishTimesKernel<true>
+                    : &RefineFinishTimesKernel<false>;
+            refine<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,
                     deviceStates.Get(), deviceDescriptors.Get(),
                     deviceTicks.Get(), deviceFinishRequired.Get(),
                     deviceFinishRefinements.Get(),
                     deviceScratch.Get(),
                     static_cast<std::uint32_t>(
-                            candidates.size()));
+                            candidates.size()),
+                    scriptLaunch);
             hipResult = hipGetLastError();
             if (hipResult == hipSuccess) {
                 hipEventRecord(refinementEnd.Get());
@@ -781,6 +885,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
             output.executedRespawnCount =
                     deviceOutput.executedRespawnCount;
             output.finalState = states[index];
+            output.scripts = std::move(finalScripts[index]);
             const DeviceTimelineDescriptor &descriptor =
                     descriptors[index];
             const std::uint32_t outputObservationCount =

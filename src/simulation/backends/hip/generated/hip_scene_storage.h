@@ -39,6 +39,9 @@ struct HipPackedSceneHeader {
     HipSceneSection motionKeys{};
     HipSceneSection surfaceMotions{};
     HipSceneSection motionLinks{};
+    HipSceneSection actorBlocks{};
+    HipSceneSection surfaceNames{};
+    HipSceneSection names{};
 };
 
 struct HipSceneTransferMetrics {

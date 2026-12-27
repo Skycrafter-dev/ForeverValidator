@@ -1,4 +1,5 @@
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+
 #include "simulation/backends/cuda/cuda_clear_padding.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <variant>
 
 #include "engine/game/replay_vehicle_dyna_definition.h"
+#include "engine/scripts/script_memory.h"
 
 namespace forevervalidator::simulation {
 namespace {
@@ -399,6 +401,85 @@ CudaStaticConfigurationBuildResult AddRaceClips(
     return CudaStaticConfigurationBuildResult::Success;
 }
 
+// Where scripts' numbers of the tuning went: a number changes nothing but its
+// own place in the engines' tuning, which two values of it show.
+CudaStaticConfigurationBuildResult AddScriptTunings(
+        const RaceScriptPlan &plan,
+        std::vector<CudaScriptTuning> &tunings) {
+    using Result = CudaStaticConfigurationBuildResult;
+    constexpr std::size_t Words = sizeof(CudaVehicleTuning) / 4u;
+    const std::size_t first =
+            (plan.facts.tuningOffsets - scripts::ConstantBase) / 4u;
+    for (std::uint32_t index = 0u; index < plan.facts.tuningCount; ++index) {
+        const std::uint32_t offset = plan.image.constants[first + index];
+        CudaScriptTuning place;
+        if (index >= plan.facts.firstCurve) {
+            ReplayVehicleTuningDefinition definition;
+            std::optional<ReplayTuningCurveDefinition> *const curve =
+                    TuningCurve(offset, definition);
+            if (curve == nullptr) return Result::InvalidSource;
+            curve->emplace();
+            (*curve)->keys.resize(1u);
+            CudaVehicleTuning tuning{};
+            std::vector<CudaTuningCurveKey> keys;
+            const Result added =
+                    AddCurves(definition.curves, tuning, keys, 1u);
+            if (added != Result::Success) return added;
+            for (std::uint32_t id = 0u; id < tuning.curves.size(); ++id) {
+                if (tuning.curves[id].keyCount == 0u) continue;
+                place = {CudaScriptTuning::Kind::Curve, id};
+            }
+            tunings.push_back(place);
+            continue;
+        }
+        // The same objects each time, so that the bytes between their members
+        // are the same too.
+        ReplayVehicleTuningDefinition definition;
+        CudaVehicleTuning tuning;
+        const auto wordsWith = [&](std::uint32_t value,
+                                   std::array<std::uint32_t, Words> &words) {
+            std::memset(&tuning, 0, sizeof(tuning));
+            if (!WriteTuningWord(offset, value, definition)) return false;
+            CopyTuningScalars(definition, tuning);
+            std::memcpy(words.data(), &tuning, sizeof(tuning));
+            return true;
+        };
+        // A flag only holds whether a word is 0.
+        constexpr std::uint32_t Any = 0x01010100u;
+        std::array<std::uint32_t, Words> without;
+        std::array<std::uint32_t, Words> with;
+        if (!wordsWith(0u, without) || !wordsWith(Any, with)) {
+            return Result::InvalidSource;
+        }
+        for (std::uint32_t word = 0u; word < Words; ++word) {
+            const std::uint32_t changed = without[word] ^ with[word];
+            if (changed == 0u) continue;
+            if (place.kind != CudaScriptTuning::Kind::Unused) {
+                return Result::InvalidSource;
+            }
+            place = {CudaScriptTuning::Kind::Word, word * 4u};
+            if (changed == Any) continue;
+            std::uint32_t byte = 0u;
+            while (byte < 3u && (changed >> (byte * 8u) & 0xffu) == 0u) ++byte;
+            if (changed != 1u << (byte * 8u)) return Result::InvalidSource;
+            place = {CudaScriptTuning::Kind::Flag, word * 4u + byte};
+        }
+        tunings.push_back(place);
+    }
+    return Result::Success;
+}
+
+CudaStaticConfigurationBuildResult AddRaceScripts(
+        const ReplaySimulationDefinition &source,
+        CudaHostStaticConfiguration &result) {
+    if (source.raceClips.scripts == nullptr) {
+        return CudaStaticConfigurationBuildResult::Success;
+    }
+    result.ticksWithoutFrame = source.ticksWithoutFrame;
+    result.ticksWithMoreFrames = source.ticksWithMoreFrames;
+    return AddScriptTunings(*source.raceClips.scripts, result.scriptTunings);
+}
+
 // What a car brings along, `car` alone or with the setups of a race.
 bool ValidCar(const CudaHostStaticConfiguration &car) {
     for (const CudaTuningCurve &curve : car.tuning.curves) {
@@ -732,6 +813,9 @@ CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
             result.ticksWithoutFrame = source.ticksWithoutFrame;
         }
         build = AddRaceClips(source, result, limits);
+        if (build == CudaStaticConfigurationBuildResult::Success) {
+            build = AddRaceScripts(source, result);
+        }
         if (build != CudaStaticConfigurationBuildResult::Success) {
             return build;
         }
@@ -776,6 +860,37 @@ bool AppendRaceClips(const RaceClipPlan &plan,
            AppendSection(plan.scriptBytes, bytes, packed.scriptBytes);
 }
 
+bool AppendRaceScripts(const CudaHostStaticConfiguration &source,
+                       std::vector<std::byte> &bytes,
+                       CudaPackedRaceScripts &packed) {
+    packed = DescribeCudaRaceScripts(source);
+    const RaceScriptPlan &plan = *source.raceClips.scripts;
+    const scripts::ScriptImage &image = plan.image;
+    return AppendSection(image.code, bytes, packed.code) &&
+           AppendSection(image.functions, bytes, packed.functions) &&
+           AppendSection(image.lives, bytes, packed.lives) &&
+           AppendSection(image.guards, bytes, packed.guards) &&
+           AppendSection(image.variables, bytes, packed.variables) &&
+           AppendSection(image.types, bytes, packed.types) &&
+           AppendSection(image.classes, bytes, packed.classes) &&
+           AppendSection(image.members, bytes, packed.members) &&
+           AppendSection(image.interfaces, bytes, packed.interfaces) &&
+           AppendSection(image.virtualFunctions, bytes,
+                         packed.virtualFunctions) &&
+           AppendSection(image.modules, bytes, packed.modules) &&
+           AppendSection(image.initialisers, bytes, packed.initialisers) &&
+           AppendSection(image.constants, bytes, packed.constants) &&
+           AppendSection(plan.groups, bytes, packed.groups) &&
+           AppendSection(plan.numberOfPlacement, bytes,
+                         packed.numberOfPlacement) &&
+           AppendSection(plan.placementOfNumber, bytes,
+                         packed.placementOfNumber) &&
+           AppendSection(source.raceClips.scriptDraws, bytes, packed.draws) &&
+           AppendSection(source.scriptTunings, bytes, packed.tunings) &&
+           AppendSection(source.ticksWithMoreFrames, bytes,
+                         packed.ticksWithMoreFrames);
+}
+
 // The header at place `index`: sections are counted from their own header.
 // `car` has the sections of the setup's car.
 CudaPackedStaticConfigurationHeader HeaderOfSetup(
@@ -810,7 +925,16 @@ CudaPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.carChangesOfAction, &header.raceClips.carChanges,
           &header.raceClips.carPointHeightOfSetup,
           &header.raceClips.clipScripts, &header.raceClips.scriptBytes,
-          &header.ticksWithoutFrame}) {
+          &header.ticksWithoutFrame, &header.scripts.code,
+          &header.scripts.functions, &header.scripts.lives,
+          &header.scripts.guards, &header.scripts.variables,
+          &header.scripts.types, &header.scripts.classes,
+          &header.scripts.members, &header.scripts.interfaces,
+          &header.scripts.virtualFunctions, &header.scripts.modules,
+          &header.scripts.initialisers, &header.scripts.constants,
+          &header.scripts.groups, &header.scripts.numberOfPlacement,
+          &header.scripts.placementOfNumber, &header.scripts.draws,
+          &header.scripts.tunings, &header.scripts.ticksWithMoreFrames}) {
         section->offset -= before;
     }
     header.forceFields.count /= static_cast<std::uint32_t>(setupCount);
@@ -888,7 +1012,11 @@ bool PackCudaStaticConfiguration(
                 static_cast<std::uint32_t>(source.carSetups.size());
         packed.raceClips.waitsForStart =
                 source.raceClips.WaitsForStart() ? 1u : 0u;
-        packed.raceClips.hasMagnets = source.raceClips.hasMagnets ? 1u : 0u;
+        packed.raceClips.gravityVaries =
+                source.raceClips.hasMagnets ||
+                                source.raceClips.scripts != nullptr
+                        ? 1u
+                        : 0u;
         packed.raceClips.strongMagnetsOf13 =
                 source.raceClips.strongMagnetsOf13 ? 1u : 0u;
         packed.raceClips.bodyAsOnGround =
@@ -921,6 +1049,10 @@ bool PackCudaStaticConfiguration(
         }
         if (!source.carSetups.empty() &&
             !AppendRaceClips(source.raceClips, bytes, packed.raceClips)) {
+            return false;
+        }
+        if (source.raceClips.scripts != nullptr &&
+            !AppendRaceScripts(source, bytes, packed.scripts)) {
             return false;
         }
         // A header for each car, with its sections.
@@ -981,6 +1113,102 @@ bool PackCudaStaticConfiguration(
     } catch (...) {
         return false;
     }
+}
+
+CudaPackedRaceScripts DescribeCudaRaceScripts(
+        const CudaHostStaticConfiguration &source) {
+    CudaPackedRaceScripts packed;
+    if (source.raceClips.scripts == nullptr) return packed;
+    const RaceScriptPlan &plan = *source.raceClips.scripts;
+    const scripts::ScriptImage &image = plan.image;
+    packed.present = 1u;
+    packed.handlesContacts =
+            plan.Handles(scripts::ScriptEvent::VehicleCollision) ? 1u : 0u;
+    packed.mainModule = image.mainModule;
+    packed.globalWords = image.globalWords;
+    packed.memoryWords = image.memoryWords;
+    packed.stackWords = image.stackWords;
+    packed.facts = plan.facts;
+    packed.writtenCurves = plan.facts.tuningCount - plan.facts.firstCurve;
+    if (packed.writtenCurves != 0u) {
+        for (const CudaCarSetup &setup : source.carSetups) {
+            std::uint32_t keys = 0u;
+            for (const CudaTuningCurve &curve : setup.tuning.curves) {
+                keys += curve.keyCount;
+            }
+            packed.keysOfSetup = std::max(packed.keysOfSetup, keys);
+        }
+    }
+    if (plan.facts.materials != 0u) {
+        packed.materialCount =
+                static_cast<std::uint32_t>(source.materials.size());
+        for (const CudaHostStaticConfiguration &other : source.otherCars) {
+            packed.materialCount = std::max(
+                    packed.materialCount,
+                    static_cast<std::uint32_t>(other.materials.size()));
+        }
+    }
+    for (const std::uint32_t placement : plan.placementOfNumber) {
+        if (RaceScriptsChangeBlock(plan, placement)) packed.changesBlocks = 1u;
+    }
+    return packed;
+}
+
+std::vector<std::uint32_t> PackCudaCandidateScripts(
+        const CudaCandidateScripts &scripts) {
+    CudaRaceScriptState state;
+    state.respawnCount = scripts.respawnCount;
+    state.stopped = scripts.stopped ? 1u : 0u;
+    std::vector<std::uint32_t> words(CudaRaceScriptPlaces::Memory);
+    std::memcpy(words.data(), &state, sizeof(state));
+    words.insert(words.end(), scripts.memory.begin(), scripts.memory.end());
+    return words;
+}
+
+CudaCandidateScripts UnpackCudaCandidateScripts(
+        const std::vector<std::uint32_t> &words) {
+    CudaCandidateScripts scripts;
+    constexpr std::size_t Memory = CudaRaceScriptPlaces::Memory;
+    if (words.size() <= Memory) return scripts;
+    CudaRaceScriptState state;
+    std::memcpy(&state, words.data(), sizeof(state));
+    scripts.respawnCount = state.respawnCount;
+    scripts.stopped = state.stopped != 0u;
+    const std::size_t used = std::min<std::size_t>(
+            words[Memory + scripts::ScriptMemory::HeapTop],
+            words.size() - Memory);
+    scripts.memory.assign(words.begin() + Memory,
+                          words.begin() + Memory + used);
+    return scripts;
+}
+
+CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
+                                          std::uint32_t memoryWords,
+                                          bool keeps) noexcept {
+    // The car's configuration has 64 bit members.
+    const auto align = [](std::uint32_t words) { return (words + 3u) & ~3u; };
+    CudaRaceScriptPlaces places;
+    places.memoryWords = std::min(memoryWords, packed.memoryWords);
+    places.stack = align(CudaRaceScriptPlaces::Memory + places.memoryWords);
+    if (keeps) {
+        places.kept = places.stack;
+        places.stack *= 2u;
+    }
+    places.car = align(places.stack + packed.stackWords);
+    places.keys = places.car +
+                  align(sizeof(CudaPackedStaticConfigurationHeader) / 4u);
+    const std::uint32_t keys =
+            packed.writtenCurves == 0u
+                    ? 0u
+                    : packed.keysOfSetup +
+                              packed.writtenCurves *
+                                      CudaPackedRaceScripts::MaximumCurveKeys;
+    places.materials =
+            places.keys + align(keys * sizeof(CudaTuningCurveKey) / 4u);
+    places.words = places.materials +
+                   align(packed.materialCount *
+                         sizeof(VehicleMaterialDefinition) / 4u);
+    return places;
 }
 
 static_assert(std::is_trivially_copyable_v<CudaVehicleTuning>);

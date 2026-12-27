@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "simulation/backends/cuda/cuda_race_scripts_layout.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 
 namespace forevervalidator::simulation {
@@ -252,27 +253,30 @@ struct CudaHostStaticConfiguration {
     CudaBlockClock blockClock = CudaBlockClock::Still;
     // ReplaySimulationDefinition::ticksWithoutFrame
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // The same for ticksWithMoreFrames. Only RaceClipPlan::scripts need it.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
+    // For each number of the car's tuning that scripts write.
+    std::vector<CudaScriptTuning> scriptTunings;
 
     void Clear() noexcept;
     bool Valid(const CudaStaticConfigurationBuildLimits &limits = {})
             const noexcept;
 };
 
+// What a launch has to know of the map's scripts; the sections are empty.
+CudaPackedRaceScripts DescribeCudaRaceScripts(
+        const CudaHostStaticConfiguration &source);
+
 CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
         const ReplaySimulationDefinition &source,
         CudaHostStaticConfiguration *destination,
         const CudaStaticConfigurationBuildLimits &limits = {}) noexcept;
 
-struct CudaStaticConfigurationSection {
-    std::uint64_t offset = 0u;
-    std::uint32_t count = 0u;
-    std::uint32_t stride = 0u;
-};
-
 struct CudaPackedRaceClips {
     std::uint32_t setupCount = 0u;  // 0: nothing changes the car
     std::uint32_t waitsForStart = 0u;
-    std::uint32_t hasMagnets = 0u;  // the gravity is CudaRaceClipState's
+    // By magnets or scripts: the gravity is CudaRaceClipState's.
+    std::uint32_t gravityVaries = 0u;
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
     std::uint32_t bodyAsOnGround = 0u;
@@ -341,6 +345,7 @@ struct CudaPackedStaticConfigurationHeader {
     std::uint32_t car = 0u;  // RaceCarSetup::car
     // CSceneVehicleCar::SGearedDriveState, once the body follows the tuning.
     float wheelLongitudinalSpan = 0.0f;
+    CudaPackedRaceScripts scripts{};
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin

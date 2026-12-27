@@ -3697,21 +3697,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
             ? 0.0f
             : cuda::facts::Tuning(configuration).bodyAirResponse.
                       airborneSolidFeedback0;
-    candidate.body.parameters.mass =
-            candidate.body.physicalParameters.mass;
-    candidate.body.parameters.bodyInertiaLike =
-            candidate.body.physicalParameters.impulseInertia;
-    candidate.body.parameters.linearDampingScale =
-            candidate.body.physicalParameters.linearFluidFriction;
-    candidate.body.parameters.angularDampingScale =
-            candidate.body.physicalParameters.physicalResponseCoefA;
-    candidate.body.parameters.maxStepDistance =
-            candidate.body.physicalParameters.physicalResponseCoefB;
-    candidate.body.parameters.forceScale =
-            candidate.body.physicalParameters.
-                    vehicleContactFeedbackScale;
-    candidate.body.parameters.localCenterOfMass =
-            candidate.body.physicalParameters.localCenterOfMass;
+    dynamics::RefreshBodyParameters(candidate);
 
     GmVec3 linearSpeed = force_detail::WorldToLocal(
             candidate.body, candidate.body.current.linearSpeed);

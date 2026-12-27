@@ -151,6 +151,13 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::Game},
         {"tmunlimiter-20-trigger-curve.Replay.Gbx",
          "a trigger that gives the car a whole new curve", MapWorld::Game},
+        {"tmunlimiter-20-scripts.Replay.Gbx",
+         "a map with scripts", MapWorld::Game},
+        {"tmunlimiter-20-script-start.Replay.Gbx",
+         "a car in the air that is let go after a script saw the start",
+         MapWorld::Game},
+        {"tmunlimiter-20-script-finish.Replay.Gbx",
+         "a script that ends the race between two ticks", MapWorld::Game},
         {"tmunlimiter-20-script-curve.Replay.Gbx",
          "a script that writes a curve whose keys are joined by lines",
          MapWorld::Game},
@@ -525,8 +532,9 @@ bool Recognizes(const std::string &packs, const std::string &maps,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -6:
-    // a sixth of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox|cuda|hip, and
+    // -1 to -6: a sixth of the replays, so that no test takes long]. cuda and hip
+    // only when named: they need a graphics card.
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -590,6 +598,14 @@ int main(int argc, char **argv) {
         if (runs("optimized-cpu")) {
             passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::OptimizedCpu) && passed;
+        }
+        for (const auto &[part, backend] :
+             {std::pair{"cuda", SimulationBackend::Cuda},
+              std::pair{"hip", SimulationBackend::Hip}}) {
+            if (only == part + sixth) {
+                passed = Validates(packs, tracks, replay, bytes, backend) &&
+                         passed;
+            }
         }
         if (runs("sandbox")) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;

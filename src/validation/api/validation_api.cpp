@@ -486,7 +486,9 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
 // Whether an engine runs RaceClipPlan::scripts.
 constexpr bool FollowsEveryFrame(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
+           backend == SimulationBackend::OptimizedCpu ||
+           backend == SimulationBackend::Cuda ||
+           backend == SimulationBackend::Hip;
 }
 
 // Whether all cars the triggers ask for are cars of the game.
@@ -5485,6 +5487,9 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                         PhysicsSandboxErrorCode::SimulationFailed,
                         "CUDA winning state conversion failed"));
     }
+    clone.runtime.vehicle.scripts = {best.scripts.memory,
+                                     best.scripts.respawnCount,
+                                     best.scripts.stopped};
 
     PhysicsSandboxStateView view;
     view.tick = best.state.controlCursor - prestartTicks;

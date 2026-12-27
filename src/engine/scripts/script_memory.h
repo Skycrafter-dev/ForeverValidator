@@ -14,6 +14,9 @@ public:
     static constexpr std::uint32_t SizeClasses = 24u;
     static constexpr std::uint32_t HeapTop = 0u;
     static constexpr std::uint32_t FirstFree = 1u;
+    // Not 0 once something did not fit: no block is so small as to be in
+    // that list.
+    static constexpr std::uint32_t Full = FirstFree;
     // How many random numbers the scripts have drawn.
     static constexpr std::uint32_t DrawCount = FirstFree + SizeClasses;
     static constexpr std::uint32_t HeaderWords = DrawCount + 1u;
@@ -81,7 +84,10 @@ public:
             words_[FirstFree + size] = words_[block + 1u];
         } else {
             block = words_[HeapTop];
-            if (!Holds(block, size)) return 0u;
+            if (!Holds(block, size)) {
+                words_[Full] = 1u;
+                return 0u;
+            }
             words_[HeapTop] = block + (1u << size);
         }
         words_[block] = size;

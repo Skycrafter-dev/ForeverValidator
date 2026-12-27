@@ -80,6 +80,10 @@ constexpr Replay Replays[] = {
         // Clips that run scripts of version 1.3.
         {"tmunlimiter-13-clip-script.Replay.Gbx"},
         {"tmunlimiter-13-clip-script-2.Replay.Gbx"},
+        // Maps whose own scripts run each frame; the last ends the race.
+        {"tmunlimiter-20-scripts.Replay.Gbx"},
+        {"tmunlimiter-20-script-start.Replay.Gbx"},
+        {"tmunlimiter-20-script-finish.Replay.Gbx", 92600u},
         // Scaled blocks: their surfaces turn otherwise than their boxes.
         {"tmunlimiter-20-scaled.Replay.Gbx"},
         {"tmunlimiter-13-scaled-turned.Replay.Gbx"},
@@ -549,8 +553,13 @@ int RunTests(int argc, char **argv) {
 int main(int argc, char **argv) { return RunTests(argc, argv); }
 #else
 // A search has to be set up and run in the 1 MB of stack that a thread gets on
-// Windows. Its compilers use far more of it than GCC, so this is less.
-constexpr std::size_t TestStackBytes = 384u * 1024u;
+// Windows. Its compilers use far more of it than GCC, so this is less, but for
+// a graphics card, whose driver alone takes more than that on Linux.
+std::size_t TestStackBytes(const std::string &backend) {
+    const bool usesDriver =
+            backend == "cuda" || backend == "hip" || backend == "twin-gpu";
+    return (usesDriver ? 1024u : 384u) * 1024u;
+}
 
 int main(int argc, char **argv) {
     struct Arguments {
@@ -561,7 +570,8 @@ int main(int argc, char **argv) {
     pthread_attr_t attributes;
     pthread_t thread;
     if (pthread_attr_init(&attributes) != 0 ||
-        pthread_attr_setstacksize(&attributes, TestStackBytes) != 0 ||
+        pthread_attr_setstacksize(
+                &attributes, TestStackBytes(argc > 2 ? argv[2] : "")) != 0 ||
         pthread_create(&thread, &attributes, [](void *raw) -> void * {
             auto &given = *static_cast<Arguments *>(raw);
             given.result = RunTests(given.argc, given.argv);

@@ -33,6 +33,11 @@ struct RaceScriptPlan {
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };
 
+// Whether scripts can change the block at a placement: move it, or turn its
+// collision off and on.
+bool RaceScriptsChangeBlock(const RaceScriptPlan &plan,
+                            std::uint32_t placement);
+
 // `switches` are the changes that switch blocks, for each set in the order in
 // which it makes them. `setups` are the race's and `materials` those of its cars; `runSet` changes a car as a parameter set does, or as
 // the change to the car with a name does, counted on behind the sets. Null

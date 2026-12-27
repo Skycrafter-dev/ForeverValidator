@@ -198,6 +198,20 @@ __device__ inline std::uint32_t RaceTimeMs(
             : 0u;
 }
 
+// ReplayVehicleSimulation::TurnMagnets
+__device__ inline void TurnMagnets(
+        const HipPackedStaticConfigurationHeader *first,
+        HipCandidatePhysicsState &candidate) {
+    const HipPackedStaticConfigurationHeader *setup =
+            CarConfiguration(first, candidate);
+    if (setup->magnets == 0u) return;
+    candidate.raceClips.gravity = ::race_clips::MagnetGravity(
+            candidate.body.write.rotation, setup->strongMagnets != 0u,
+            candidate.vehicle.frameHistory.physicsPrevious.forwardSpeed,
+            setup->linearSpeedCap,
+            first->raceClips.strongMagnetsOf13 != 0u);
+}
+
 // ReplayVehicleSimulation::DrawFrame. Whether another car came.
 template<typename Candidate>
 __device__ inline bool Run(
@@ -223,13 +237,7 @@ __device__ inline bool Run(
     body.angularSpeed = moved.spin;
     const HipPackedStaticConfigurationHeader *before =
             CarConfiguration(first, candidate);
-    if (before->magnets != 0u) {
-        state.gravity = ::race_clips::MagnetGravity(
-                candidate.body.write.rotation, before->strongMagnets != 0u,
-                candidate.vehicle.frameHistory.physicsPrevious.forwardSpeed,
-                before->linearSpeedCap,
-                first->raceClips.strongMagnetsOf13 != 0u);
-    }
+    TurnMagnets(first, candidate);
     std::uint32_t installed = state.setup;
     for (std::uint32_t index = 0u; index < update.carChangeCount; ++index) {
         installed = detail::ChangeCar(
@@ -288,12 +296,14 @@ __device__ inline void Reset(
     detail::InstallSetup(candidate, first);
 }
 
-// transition::Respawn, which leaves the body's constants as they are.
+// transition::Respawn, which leaves the body's constants as they are. Not
+// `draws`: the scripts of the map see to the frames.
 template<typename Candidate>
 __device__ inline bool Respawn(
         Candidate &candidate,
         const HipPackedStaticConfigurationHeader *first,
-        const HipControlTick &tick) {
+        const HipControlTick &tick,
+        bool draws = true) {
     const bool clips = first->raceClips.setupCount != 0u;
     const bool resetsBefore =
             clips && first->raceClips.resetsBeforeRespawn != 0u;
@@ -315,7 +325,7 @@ __device__ inline bool Respawn(
         if (!resetsBefore) {
             Reset(first, candidate);
         }
-        Run(first, candidate, tick.timeMs);
+        if (draws) Run(first, candidate, tick.timeMs);
     }
     return true;
 }

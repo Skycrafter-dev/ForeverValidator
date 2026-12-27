@@ -8,6 +8,7 @@
 #include "simulation/backends/hip/generated/hip_exact_math.cuh"
 #include "simulation/backends/hip/generated/hip_memory.cuh"
 #include "simulation/backends/hip/generated/hip_collision_layout.h"
+#include "simulation/backends/hip/generated/hip_race_scripts_layout.h"
 #include "simulation/backends/hip/generated/hip_scene_storage.h"
 #include "simulation/backends/hip/generated/hip_state_layout.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
@@ -448,6 +449,7 @@ __device__ inline void AddMain(
     destination.sphereMergePrimary = value.sphereMergePrimary;
     destination.extraNegated = value.extraNegated;
     destination.movingShapeIndex = value.movingShapeIndex;
+    destination.staticSurfaceIndex = value.staticSurfaceIndex;
     destination.staticActorIndex = value.staticActorIndex;
 }
 
@@ -1543,16 +1545,30 @@ __device__ inline GmVec3 MovedBoostAxis(
                  mover.forwardLength);
 }
 
-// The contacts of a shape of the car with a surface that moves.
+// The same where scripts have put the block.
+__device__ inline GmVec3 PlacedBoostAxis(
+        const HipPackedSceneHeader *scene,
+        std::uint32_t surfaceIndex,
+        const GmIso4 &location) {
+    return Scale(location.rotation.basisZ,
+                 SceneSection<HipSceneMover>(scene, scene->movers)
+                         [SceneSection<HipSceneSurfaceMotion>(
+                                  scene, scene->surfaceMotions)[surfaceIndex]
+                                  .mover]
+                                 .forwardLength);
+}
+
+// The contacts of a shape of the car with a surface that moves, when its
+// block is at `location`.
 template<bool TrackDiagnostics, typename Scratch>
-__device__ __noinline__ Status MovingSurfaceContacts(
+__device__ __forceinline__ Status SurfaceContactsAt(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         std::uint32_t surfaceIndex,
         const HipVehicleCollisionShape &shape,
         std::uint32_t shapeIndex,
         const GmIso4 &shapeWorld,
-        std::uint32_t clockMs,
+        GmIso4 location,
         Scratch &scratch) {
     HipSceneSurface surface = SceneSection<HipSceneSurface>(
             scene, scene->surfaces)[surfaceIndex];
@@ -1565,11 +1581,6 @@ __device__ __noinline__ Status MovingSurfaceContacts(
                     scene, scene->surfaceMotions)[surfaceIndex];
     const GmIso4 *links = SceneSection<GmIso4>(
             scene, scene->motionLinks) + motion.firstLink;
-    GmIso4 location = MoverLocation(
-            scene,
-            SceneSection<HipSceneMover>(
-                    scene, scene->movers)[motion.mover],
-            clockMs);
     for (std::uint32_t link = 0u; link < motion.linkCount; ++link) {
         location = Compose(links[link], location);
     }
@@ -1588,6 +1599,43 @@ __device__ __noinline__ Status MovingSurfaceContacts(
                 scratch);
     }
     return scratch.overflow ? Status::Overflow : Status::Success;
+}
+
+template<bool TrackDiagnostics, typename Scratch>
+__device__ __noinline__ Status MovingSurfaceContacts(
+        const HipPackedSceneHeader *scene,
+        const HipPackedStaticConfigurationHeader *configuration,
+        std::uint32_t surfaceIndex,
+        const HipVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        std::uint32_t clockMs,
+        Scratch &scratch) {
+    const std::uint32_t mover = SceneSection<HipSceneSurfaceMotion>(
+            scene, scene->surfaceMotions)[surfaceIndex].mover;
+    return SurfaceContactsAt<TrackDiagnostics>(
+            scene, configuration, surfaceIndex, shape, shapeIndex, shapeWorld,
+            MoverLocation(scene,
+                          SceneSection<HipSceneMover>(
+                                  scene, scene->movers)[mover],
+                          clockMs),
+            scratch);
+}
+
+// The same where scripts have put the block.
+template<bool TrackDiagnostics, typename Scratch>
+__device__ __noinline__ Status PlacedSurfaceContacts(
+        const HipPackedSceneHeader *scene,
+        const HipPackedStaticConfigurationHeader *configuration,
+        std::uint32_t surfaceIndex,
+        const HipVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        const GmIso4 &location,
+        Scratch &scratch) {
+    return SurfaceContactsAt<TrackDiagnostics>(
+            scene, configuration, surfaceIndex, shape, shapeIndex, shapeWorld,
+            location, scratch);
 }
 
 __device__ inline void BuildMeshCellCache(
@@ -2065,12 +2113,14 @@ template <
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
         bool TriggerOnly = false,
-        typename Scratch = HipCollisionScratch>
+        typename Scratch = HipCollisionScratch,
+        typename Scripts = race_scripts::NoRaceScripts>
 __device__ inline Status Detect(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         const HipCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const Scripts &scripts = {}) {
     detail::Clear<TrackDiagnostics>(scratch);
     if constexpr (!TrustedInputs) {
         if (scene == nullptr || configuration == nullptr ||
@@ -2523,6 +2573,23 @@ __device__ inline Status Detect(
                     }
                     const HipSceneSurface &surface =
                             surfaces[hit.surfaceIndex];
+                    if constexpr (Scripts::Runs) {
+                        typename Scripts::BlockPlace place;
+                        if (scripts.FindBlock(surface.actorIndex, place)) {
+                            if (!place.collides) continue;
+                            if (place.moved &&
+                                detail::Moves(scene, hit.surfaceIndex)) {
+                                const Status status =
+                                        detail::PlacedSurfaceContacts<false>(
+                                                scene, configuration,
+                                                hit.surfaceIndex, shape,
+                                                shapeIndex, shapeWorld,
+                                                place.location, scratch);
+                                if (status != Status::Success) return status;
+                                continue;
+                            }
+                        }
+                    }
                     if (detail::Moves(scene, hit.surfaceIndex)) {
                         if (!detail::MeetsMover(
                                     scene, surface, candidate)) {
@@ -2664,6 +2731,23 @@ __device__ inline Status Detect(
                         surfaces[cell.surfaceIndex];
                 if constexpr (TrackDiagnostics) {
                     ++scratch.accelerationSurfaceVisits;
+                }
+                if constexpr (Scripts::Runs) {
+                    typename Scripts::BlockPlace place;
+                    if (scripts.FindBlock(surface.actorIndex, place)) {
+                        if (!place.collides) continue;
+                        if (place.moved &&
+                            detail::Moves(scene, cell.surfaceIndex)) {
+                            const Status status = detail::
+                                    PlacedSurfaceContacts<TrackDiagnostics>(
+                                            scene, configuration,
+                                            cell.surfaceIndex, shape,
+                                            shapeIndex, shapeWorld,
+                                            place.location, scratch);
+                            if (status != Status::Success) return status;
+                            continue;
+                        }
+                    }
                 }
                 if (detail::Moves(scene, cell.surfaceIndex)) {
                     if (!detail::MeetsMover(
