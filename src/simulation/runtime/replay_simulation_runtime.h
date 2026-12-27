@@ -169,6 +169,8 @@ private:
             RuntimeClone preTickRuntime,
             CTrackManiaRace::RuntimeClone preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
+    bool KeepFinishTick(const ReplayControlTick &tick);
+    bool RepeatFinishTicks();
 
     struct State;
     std::unique_ptr<State> state_;
