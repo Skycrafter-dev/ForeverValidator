@@ -659,20 +659,20 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     set(recorded_gpu_parts)
-    foreach(sixth RANGE 1 6)
+    foreach(eighth RANGE 1 8)
         if(FOREVERVALIDATOR_ENABLE_CUDA)
-            list(APPEND recorded_gpu_parts cuda-${sixth})
+            list(APPEND recorded_gpu_parts cuda-${eighth})
         endif()
         if(FOREVERVALIDATOR_ENABLE_HIP)
-            list(APPEND recorded_gpu_parts hip-${sixth})
+            list(APPEND recorded_gpu_parts hip-${eighth})
         endif()
     endforeach()
-    foreach(part reference-1 reference-2 reference-3
-                 reference-4 reference-5 reference-6
-                 optimized-cpu-1 optimized-cpu-2 optimized-cpu-3
-                 optimized-cpu-4 optimized-cpu-5 optimized-cpu-6
-                 sandbox-1 sandbox-2 sandbox-3
-                 sandbox-4 sandbox-5 sandbox-6 maps invalid
+    foreach(part reference-1 reference-2 reference-3 reference-4
+                 reference-5 reference-6 reference-7 reference-8
+                 optimized-cpu-1 optimized-cpu-2 optimized-cpu-3 optimized-cpu-4
+                 optimized-cpu-5 optimized-cpu-6 optimized-cpu-7 optimized-cpu-8
+                 sandbox-1 sandbox-2 sandbox-3 sandbox-4
+                 sandbox-5 sandbox-6 sandbox-7 sandbox-8 maps invalid
                  ${recorded_gpu_parts})
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests

@@ -545,6 +545,9 @@ enum class ValidationCaveatKind : std::uint8_t {
     FrameTimes,       // when the recording PC drew frames
     RandomNumbers,    // that the map's scripts drew
     ScriptState,      // that an earlier try left to the map's scripts
+    // The blocks that the player placed are taken as the replay has them. The
+    // game says neither valid nor invalid of replays on Puzzle maps.
+    PuzzleMap,
 };
 
 struct ValidationCaveat {
