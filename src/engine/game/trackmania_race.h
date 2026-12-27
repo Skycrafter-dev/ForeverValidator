@@ -256,10 +256,14 @@ public:
                              CHmsPhysicalContact &contact) override;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
+    // What a tick's finish estimate goes back to: all but the stunts' state of
+    // a race without stunts, which nothing reads.
+    void CaptureFinishTickClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
     void RestoreRuntimeClone(RuntimeClone clone) noexcept;
 
 private:
+    void CaptureStuntClone(RuntimeClone &clone) const;
     static constexpr std::size_t ReplayStuntInputHistoryCount = 32u;
     static constexpr std::size_t ReplayStuntLocationHistoryCount = 20u;
 

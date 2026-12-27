@@ -797,7 +797,8 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
             !state.race.Progress().raceCompleted &&
             CaptureRuntimeClone(state.finishTickSnapshot.runtime);
     if (finishPreCaptured) {
-        state.race.CaptureRuntimeClone(state.finishTickSnapshot.race);
+        state.race.CaptureFinishTickClone(
+                state.finishTickSnapshot.race);
     }
     state.phase = Phase::Stepping;
 
@@ -866,7 +867,8 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
             !state.race.Progress().raceCompleted &&
             CaptureRuntimeClone(state.finishTickSnapshot.runtime);
     if (finishPreCaptured) {
-        state.race.CaptureRuntimeClone(state.finishTickSnapshot.race);
+        state.race.CaptureFinishTickClone(
+                state.finishTickSnapshot.race);
     }
     state.phase = Phase::Stepping;
 
@@ -948,7 +950,8 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
             !state.race.Progress().raceCompleted &&
             CaptureRuntimeClone(state.finishTickSnapshot.runtime);
     if (finishPreCaptured) {
-        state.race.CaptureRuntimeClone(state.finishTickSnapshot.race);
+        state.race.CaptureFinishTickClone(
+                state.finishTickSnapshot.race);
     }
     state.phase = Phase::Stepping;
 

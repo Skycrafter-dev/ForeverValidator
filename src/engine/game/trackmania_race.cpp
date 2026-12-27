@@ -366,6 +366,13 @@ CTrackManiaRace::CaptureRuntimeClone() const {
 }
 
 void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
+    CaptureFinishTickClone(clone);
+    if (!replayStuntsEnabled_) {
+        CaptureStuntClone(clone);
+    }
+}
+
+void CTrackManiaRace::CaptureFinishTickClone(RuntimeClone &clone) const {
     clone.player = player;
     clone.checkpointSlotsPassed = checkpointSlotsPassed_;
     clone.playerSpawnLocation = playerSpawnLocation_;
@@ -376,6 +383,16 @@ void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
     clone.replayNbLaps = replayNbLaps_;
     clone.progress = progress_;
     clone.replayStuntsEnabled = replayStuntsEnabled_;
+    clone.stuntsScore = stuntsScore_;
+    clone.stuntEvents = stuntEvents_;
+    clone.acceptedCheckpointEvents = acceptedCheckpointEvents_;
+    clone.acceptedCheckpointEventCount = acceptedCheckpointEventCount_;
+    if (replayStuntsEnabled_) {
+        CaptureStuntClone(clone);
+    }
+}
+
+void CTrackManiaRace::CaptureStuntClone(RuntimeClone &clone) const {
     clone.replayStuntStateAvailable = replayStuntStateAvailable_;
     clone.replayStuntsTimeLimitMs = replayStuntsTimeLimitMs_;
     clone.replayStuntsRaceStartTimeMs = replayStuntsRaceStartTimeMs_;
@@ -398,10 +415,6 @@ void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
     clone.replayStuntBadLanding = replayStuntBadLanding_;
     clone.replayStuntScoreAtTimeLimit = replayStuntScoreAtTimeLimit_;
     clone.replayStuntFigureScores = replayStuntFigureScores_;
-    clone.stuntsScore = stuntsScore_;
-    clone.stuntEvents = stuntEvents_;
-    clone.acceptedCheckpointEvents = acceptedCheckpointEvents_;
-    clone.acceptedCheckpointEventCount = acceptedCheckpointEventCount_;
 }
 
 bool CTrackManiaRace::PrepareRuntimeCloneRestore(
