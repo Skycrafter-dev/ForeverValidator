@@ -90,7 +90,7 @@ public:
         vehicle_.SetGravity({gravity.x, gravity.y, gravity.z});
     }
     scripts::ScriptCarBox CarBox() const {
-        const GmVec3 scale = vehicle_.CarScaleOfAxes();
+        const GmVec3 scale = vehicle_.CarScale();
         scripts::ScriptCarBox box;
         box.scale = {scale.x, scale.y, scale.z};
         return box;

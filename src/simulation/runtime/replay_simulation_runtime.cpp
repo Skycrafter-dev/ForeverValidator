@@ -1288,7 +1288,7 @@ std::uint32_t ReplaySimulationRuntime::BlockClockMs() const {
     return state_->world.BlockClockMs();
 }
 
-float ReplaySimulationRuntime::CarScale() const {
+GmVec3 ReplaySimulationRuntime::CarScale() const {
     return state_->vehicle.CarScale();
 }
 

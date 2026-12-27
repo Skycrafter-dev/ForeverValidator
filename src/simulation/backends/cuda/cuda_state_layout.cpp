@@ -567,7 +567,9 @@ CudaStateConversionResult EncodeCudaCandidateState(
     destination->firstStep = source.runtime.firstStep;
     destination->stuntsEnabled = source.runtime.stuntsEnabled;
     destination->raceClips.SetProgress(source.runtime.vehicle.raceClips);
-    destination->raceClips.carScale = source.runtime.vehicle.carScale;
+    // (one number so far: a sphere grows by the largest)
+    const GmVec3 &size = source.runtime.vehicle.carScale;
+    destination->raceClips.carScale = std::max({size.x, size.y, size.z});
     destination->raceClips.gravity = source.runtime.vehicle.gravity;
     destination->raceClips.missesControls =
             source.runtime.vehicle.missesControls ? 1u : 0u;
@@ -656,7 +658,8 @@ CudaStateConversionResult DecodeCudaCandidateState(
         result.runtime.stuntsEnabled = source.stuntsEnabled;
         result.runtime.vehicle.raceClips = source.raceClips.Progress();
         result.runtime.vehicle.carNumber = source.raceClips.car;
-        result.runtime.vehicle.carScale = source.raceClips.carScale;
+        const float size = source.raceClips.carScale;
+        result.runtime.vehicle.carScale = {size, size, size};
         result.runtime.vehicle.gravity = source.raceClips.gravity;
         result.runtime.vehicle.missesControls =
                 source.raceClips.missesControls != 0u;

@@ -10,6 +10,7 @@
 #include <forevervalidator/validation.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -556,6 +557,88 @@ bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
     return fail("not at the car as the race ends");
 }
 
+// The size a script gives the car, as a sandbox tells it: with the car's shapes
+// at rest it gives the ones the physics looked for contacts with.
+bool TellsSizeOfAxes(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "the size of each axis: " << problem << '\n';
+        return false;
+    };
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+    const AssetBytes bytes = ReadBytes(path);
+    for (const SimulationBackend backend :
+         {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
+        auto source = OpenInstalledPackDirectory(packs);
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = backend;
+        options.recordContactChecks = true;
+        auto created =
+                CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        ReplayIdentity identity;
+        identity.name = path;
+        const auto loaded =
+                sandbox.LoadReplay({bytes.data(), bytes.size()}, identity);
+        if (!loaded) return fail(loaded.Error().diagnostic);
+        const auto scene = sandbox.ReadScene();
+        if (!scene) return fail(scene.Error().diagnostic);
+        const auto &shapes = scene.Value().carEllipsoids;
+        const auto &wheels = scene.Value().carWheelShapes;
+        std::size_t changed = 0u;
+        for (std::uint64_t tick = loaded.Value().tick;
+             tick < loaded.Value().durationMs / options.tickDurationMs;
+             ++tick) {
+            const auto state = sandbox.AdvanceTicks(1u);
+            if (!state) return fail(state.Error().diagnostic);
+            const Vector3 &size = state.Value().carScale;
+            if (size.x == 1.0f && size.y == 1.0f && size.z == 1.0f) continue;
+            ++changed;
+            const float largest = std::max({size.x, size.y, size.z});
+            for (std::size_t wheel = 0u; wheel < wheels.size(); ++wheel) {
+                const auto &shape = shapes[wheels[wheel]];
+                const Vector3 &radii = state.Value().wheelShapes[wheel].radii;
+                const Vector3 grown =
+                        shape.sphere ? Vector3{largest, largest, largest}
+                                     : size;
+                if (!near(radii.x, shape.radii.x * grown.x) ||
+                    !near(radii.y, shape.radii.y * grown.y) ||
+                    !near(radii.z, shape.radii.z * grown.z)) {
+                    return fail("a wheel's radii at " +
+                                std::to_string(state.Value().timeMs) + " ms");
+                }
+            }
+            for (const auto &check : state.Value().contactChecks) {
+                // How far a part of the body is from the car's middle.
+                const Vector3 &part = check.carScale;
+                for (std::size_t index = 0u; index < shapes.size(); ++index) {
+                    if (std::find(wheels.begin(), wheels.end(),
+                                  static_cast<std::int32_t>(index)) !=
+                        wheels.end()) {
+                        continue;
+                    }
+                    const Vector3 &rest = shapes[index].position;
+                    const Vector3 &there = check.shapes[index].translation;
+                    const float away = std::hypot(rest.x * part.x,
+                                                  rest.y * part.y,
+                                                  rest.z * part.z);
+                    const float is = std::hypot(there.x - check.position.x,
+                                                there.y - check.position.y,
+                                                there.z - check.position.z);
+                    if (std::fabs(away - is) > 1e-3f) {
+                        return fail("a part of the body at " +
+                                    std::to_string(state.Value().timeMs) +
+                                    " ms");
+                    }
+                }
+            }
+        }
+        if (changed == 0u) return fail("never changes");
+    }
+    return true;
+}
+
 // A script that gives up when the car stands still for too long, which it does
 // with nothing but the first keys: the attempt has no finish then, in the same
 // tick on both engines, and again from a state saved before it.
@@ -723,6 +806,11 @@ int main(int argc, char **argv) {
         passed = MeetsMovingFinish(
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-moving-finish"
+                                        ".Replay.Gbx") &&
+                 passed;
+        passed = TellsSizeOfAxes(
+                         packs, std::string(argv[1]) +
+                                        "/tmunlimiter-20-script-car-size"
                                         ".Replay.Gbx") &&
                  passed;
         passed = GivesUp(packs,

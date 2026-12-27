@@ -37,7 +37,7 @@ public:
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
         std::uint32_t carNumber = 0u;  // of the setup in raceClips
-        float carScale = 1.0f;  // of the setup in raceClips
+        GmVec3 carScale{1.0f, 1.0f, 1.0f};  // CarScale()
         GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;
         bool missesControls = false;
@@ -121,12 +121,8 @@ public:
     const GmVec3 &Gravity() const { return gravity_; }
 
     // By triggers or scripts, along the car's x, y and z.
-    GmVec3 CarScaleOfAxes() const noexcept;
+    GmVec3 CarScale() const noexcept;
     void InstallScale() noexcept;
-    float CarScale() const {
-        const GmVec3 scale = CarScaleOfAxes();
-        return std::max({scale.x, scale.y, scale.z});
-    }
 
     // The one that is in the race now: triggers can put another in its place.
     CSceneVehicleCar &Car() { return vehicle_->car; }

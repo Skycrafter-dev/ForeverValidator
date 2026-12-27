@@ -187,6 +187,9 @@ struct PhysicsSandboxEllipsoid {
     float rotationW = 1.0f;
     Vector3 position{};
     Vector3 radii{};
+    // Stays round when the car changes its size
+    // (PhysicsSandboxContactCheck::carScale).
+    bool sphere = false;
 };
 
 struct PhysicsSandboxVector2 {
@@ -487,9 +490,11 @@ struct PhysicsSandboxContactCheck {
     float rotationY = 0.0f;
     float rotationZ = 0.0f;
     float rotationW = 1.0f;
-    // The ellipsoids are this many times as large as carEllipsoids has them:
-    // a TMUnlimiter map can change the car's size during the race.
-    float carScale = 1.0f;
+    // How many times as large the car is as carEllipsoids has it, along its x,
+    // y and z: a TMUnlimiter map can change its size during the race. A shape's
+    // position is multiplied by it, and its radii too (radii.x by x, however
+    // the shape is turned); all radii of a sphere by the largest of the three.
+    Vector3 carScale{1.0f, 1.0f, 1.0f};
     // PhysicsSandboxStateView::blockClockMs then: a check meets the blocks
     // where the tick before left them.
     std::uint32_t blockClockMs = 0u;
@@ -539,9 +544,9 @@ struct PhysicsSandboxStateView {
     // front right, rear left, rear right). CPU backends.
     PhysicsSandboxTransform body{};
     std::array<PhysicsSandboxWheelShape, 4> wheelShapes{};
-    // The car's size, 1 unless a TMUnlimiter map changed it. The wheel shapes
-    // have it. CPU backends.
-    float carScale = 1.0f;
+    // The car's size as PhysicsSandboxContactCheck::carScale, 1 unless a
+    // TMUnlimiter map changed it. The wheel shapes have it. CPU backends.
+    Vector3 carScale{1.0f, 1.0f, 1.0f};
     // The clock of the scene's moving blocks (BlockMotionTransform).
     std::uint32_t blockClockMs = 0u;
     // The car in the race: 0 its own, else one more than its number in
