@@ -87,18 +87,26 @@ int main() {
     const HipStateConversionResult decode =
             forevervalidator::simulation::DecodeHipCandidateState(
                     encoded, &decoded);
-    if (decode != HipStateConversionResult::Success ||
-        ReplaySimulationInstanceSemanticHash(original) !=
-                ReplaySimulationInstanceSemanticHash(decoded) ||
-        decoded.runtime.vehicle.raceClips !=
-                original.runtime.vehicle.raceClips ||
-        decoded.runtime.vehicle.raceStartTimeMs != 2600u ||
-        decoded.runtime.vehicle.carScale != 0.5f ||
-        decoded.incrementalRespawnCount != 3u ||
-        decoded.runtime.finishTime != original.runtime.finishTime) {
-        std::cerr << "state round trip changed future-affecting data\n";
+    if (decode != HipStateConversionResult::Success) {
+        std::cerr << "state decode failed\n";
         return 1;
     }
+    const auto &was = original.runtime;
+    const auto &is = decoded.runtime;
+    const auto kept = [](const char *what, bool same) {
+        if (!same) std::cerr << "state round trip changed " << what << '\n';
+        return same;
+    };
+    bool same = kept("future-affecting data",
+                     ReplaySimulationInstanceSemanticHash(original) ==
+                             ReplaySimulationInstanceSemanticHash(decoded));
+    same &= kept("the race clips",
+                 is.vehicle.raceClips == was.vehicle.raceClips);
+    same &= kept("the race's start", is.vehicle.raceStartTimeMs == 2600u);
+    same &= kept("the car's size", is.vehicle.carScale == 0.5f);
+    same &= kept("the respawns", decoded.incrementalRespawnCount == 3u);
+    same &= kept("the finish time", is.finishTime == was.finishTime);
+    if (!same) return 1;
     ReplaySimulationInstanceClone checkpointBoundary = BuildState();
     checkpointBoundary.race.checkpointSlotsPassed.resize(
             forevervalidator::simulation::HipCheckpointSlotCapacity);
