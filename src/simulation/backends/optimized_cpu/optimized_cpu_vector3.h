@@ -4,6 +4,9 @@
 // Three floats that are calculated together, each as it would be alone. The
 // fourth lane holds what the inputs left there and is never stored.
 
+#include <cstdint>
+#include <cstring>
+
 #include "engine/core/gm_types.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
 
@@ -172,6 +175,27 @@ struct OptimizedCpuColumns3 {
                z * direction.RepeatZ();
     }
 };
+
+// 1.0f / CIsqrt(value). Of a value close to one, as the squared length of a
+// turned unit vector is, both roundings follow from the distance to one in
+// last places. Compared with the original for every float in that range.
+GM_INLINE float OptimizedCpuInverseSqrt(float value) noexcept {
+    std::int32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    constexpr std::int32_t One = 0x3f800000;
+    const std::int32_t places =
+            static_cast<std::int32_t>(static_cast<std::uint32_t>(bits) -
+                                      static_cast<std::uint32_t>(One));
+    if (places >= -8190 && places <= 2897) {
+        const std::int32_t above = One - (places & ~1);
+        const std::int32_t below = One + ((3 - places) >> 2);
+        const std::int32_t inverse = places < 0 ? below : above;
+        float result;
+        std::memcpy(&result, &inverse, sizeof(result));
+        return result;
+    }
+    return 1.0f / OptimizedCpuBinary32SqrtX86Sse2(value);
+}
 
 }  // namespace forevervalidator::simulation
 
