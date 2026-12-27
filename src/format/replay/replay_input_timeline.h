@@ -96,6 +96,8 @@ struct ReplayInputMetadata {
     std::optional<int32_t> raceTimeMs;
     std::optional<uint32_t> respawnCount;
     std::optional<uint32_t> stuntScore;
+    // When the car passed checkpoints, lap lines and the finish.
+    std::vector<int32_t> checkpointTimesMs;
 };
 
 enum class ReplayInputProvenance {

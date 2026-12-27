@@ -1652,6 +1652,7 @@ struct GhostMetadata {
     std::optional<Nat32> raceTime;
     std::optional<Nat32> respawnCount;
     std::optional<Nat32> stuntScore;
+    std::vector<std::int32_t> checkpointTimesMs;
 };
 
 struct GhostSections {
@@ -1732,6 +1733,28 @@ void CaptureGhostMetadata(
     }
 }
 
+// A time and a score for each.
+void CaptureCheckpointTimes(Bytes bytes,
+                            std::size_t offset,
+                            std::size_t end,
+                            GhostMetadata &metadata) {
+    Nat32 count = 0u;
+    if (!bytes.ReadU32(offset + 12u, &count) ||
+        count > (end - offset - 16u) / 8u) {
+        return;
+    }
+    metadata.checkpointTimesMs.clear();
+    for (Nat32 index = 0u; index < count; ++index) {
+        Nat32 timeMs = 0u;
+        if (!bytes.ReadU32(offset + 16u + 8u * std::size_t{index}, &timeMs)) {
+            return;
+        }
+        metadata.checkpointTimesMs.push_back(static_cast<std::int32_t>(
+                std::min<Nat32>(timeMs, std::numeric_limits<
+                                                std::int32_t>::max())));
+    }
+}
+
 std::optional<std::size_t> AdvanceGhostChunk(
         Bytes bytes,
         std::size_t offset,
@@ -1765,6 +1788,8 @@ std::optional<std::size_t> AdvanceGhostChunk(
              chunkId == 0x03092008u ||
              chunkId == 0x0309200au)) {
             CaptureGhostMetadata(bytes, offset, chunkId, sections.metadata);
+        } else if (chunkId == 0x0309200bu) {
+            CaptureCheckpointTimes(bytes, offset, next, sections.metadata);
         }
     } else if (chunkId == 0x0309200cu) {
         next = offset + 8u;
@@ -2084,6 +2109,7 @@ ReplayFileReadError DecodeGhostInputMetadata(
         return ReplayFileReadError::InvalidRequest;
     }
     *out = ReplayInputMetadata{};
+    out->checkpointTimesMs = sections.metadata.checkpointTimesMs;
     out->durationMs = durationMs;
     out->validationSeed = validationSeed;
     if (sections.metadata.raceTime.has_value()) {
