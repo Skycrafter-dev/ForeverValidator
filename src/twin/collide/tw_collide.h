@@ -66,6 +66,9 @@ struct CarShapes {
     CarShape shape[8];
     Iso wheelRest[4];        // FV wheel restSurfacePose (car frame), canonical wheel order
     float sphere[8] = {};    // the radius of a shape that is a sphere to FV (cc_lanes.h UnitContact), 0 of an ellipsoid
+    // How far shape k meets triangles, in radii: FV's sphere takes a corner past an edge's end up to its squared radius
+    // away (cc_lanes.h UnitContact), so one of more than a metre reaches beyond itself.
+    float Touch(int k) const { return sphere[k] > 1.0f ? sphere[k] : 1.0f; }
     bool HasSpheres() const {
         for (const float radius : sphere)
             if (radius > 0.0f) return true;
@@ -77,6 +80,7 @@ struct CarShapes {
 struct ShapePose {
     Iso world;
     float radii[3];
+    float touch = 1.0f;   // CarShapes::Touch: the boxes and filters take the radii this many times
 };
 
 // Shape world poses from the car pose (exactly FV's composition).
@@ -87,6 +91,8 @@ void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, co
 //   ShapeBoxes -> ExactCollision::UpdateMemo -> ShapeFilters -> ExactCollision::DetectFiltered
 // The shapes' closed, inflated world AABBs (the BVH leaf test) and their union.
 void ShapeBoxes(const ShapePose shapes[8], Box3 q[8], Box3 *u);
+// The prefilter's constants of a shape (radii, CarShapes::Touch).
+cq::ShapeConst FilterConst(const float radii[3], float touch);
 // Per shape the prefilter's frame against the (updated) memo: tw_car_query MakeShapeFilter.
 void ShapeFilters(const cq::Memo &memo, const ShapePose shapes[8], const Box3 q[8], cq::ShapeFilter sf[8]);
 
@@ -235,7 +241,7 @@ private:
     mutable std::atomic<std::uint64_t> frameMismatches_{0};   // checkFrames test mode
     mutable std::atomic<std::uint64_t> setupMismatches_{0};   // checkSetup test mode
     struct LaneConsts {   // the 8 shapes' constants, SoA (lane = shape)
-        alignas(32) float lr[9][8], lt[3][8], rad[3][8], r2[3][8], rmax[8], rmin[8], ratio[8];
+        alignas(32) float lr[9][8], lt[3][8], rad[3][8], touch[8], r2[3][8], rmax[8], rmin[8], ratio[8];
         int wheel[8];
     } lane_{};
     void LaneShapes(const float pos[3], const float quat[4], const float absorb[4], ShapePose shapes[8], Box3 q[8], Box3 *u, float wr[9][8],

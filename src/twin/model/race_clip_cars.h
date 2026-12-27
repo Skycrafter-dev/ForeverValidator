@@ -200,7 +200,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     // this moment then, and else stays what it was until the car's next forces.
     const std::uint32_t prev = car.groundedPrev;
     if (update.body != RaceCarUpdate::NoBody) {
-        car.groundedPrev = car.contact ? 1u : 0u;
+        car.groundedPrev = car.contact || update.bodyAsOnGround ? 1u : 0u;
         if (update.body != state.setup) {   // changed again since, which the body has not taken yet
             state.oldSetup = static_cast<std::uint16_t>(update.body);
             car.groundedPrev |= kOldFeedback;

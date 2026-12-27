@@ -344,13 +344,6 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
-        cuda::race_clips::FinishStep(
-                static_cast<const CudaPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
-        state.firstStep = false;
-        ++state.controlCursor;
-        ++result.executedTickCount;
         if (tick.observe) {
             if (result.observationCount >=
                 descriptor.observationCapacity) {
@@ -366,6 +359,15 @@ __global__ void ExecuteTimelineKernel(
                             result.observationCount]);
             ++result.observationCount;
         }
+        // (a car that takes the place of another in the frame after the tick
+        // comes somewhere else: the tick's own place was before that)
+        cuda::race_clips::FinishStep(
+                static_cast<const CudaPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
+        state.firstStep = false;
+        ++state.controlCursor;
+        ++result.executedTickCount;
     }
     result.status = CudaTimelineStatus::Success;
     result.failureTick = UINT32_MAX;

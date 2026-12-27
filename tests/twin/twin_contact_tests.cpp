@@ -2,6 +2,8 @@
 //   sort     RespSortOrder gives the order of CHmsCollisionBuffer::SortForCollisionResponse, full ties included (a wheel on
 //            two coplanar surfaces: the last contact names the wheel's material and block);
 //   payload  the noise narrow phase's way back to world (noise::WorldPayload) gives the bits of FV's composed maps;
+//   spheres  a round shape and a triangle, anywhere around it, touch where GmCollision_Sphere_Mesh says: one of more than a
+//            metre takes corners beyond its surface, of the triangles whose box meets its own;
 //   levers   a contact's impulse turns the car with the game's lever (world positions rounded at map coordinates).
 #include <algorithm>
 #include <cmath>
@@ -13,9 +15,12 @@
 
 #include "cc_lanes.h"
 #include "engine/physics/collision/hms_collision.h"
+#include "engine/physics/geometry/gm_surface.h"
+#include "engine/physics/geometry/gmsurf_collision.h"
 #include "impulse.h"
 #include "response.h"
 #include "tw_exact_fast.h"
+#include "tw_moving_collide.h"
 
 namespace {
 
@@ -121,6 +126,83 @@ void TestPayload() {
     }
 }
 
+void TestSpheres() {
+    namespace M = tw::collide::moving;
+    std::mt19937 random(11u);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    const auto direction = [&] {
+        GmVec3 v{unit(random), unit(random), unit(random)};
+        const float inverse = 1.0f / std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        return GmVec3{v.x * inverse, v.y * inverse, v.z * inverse};
+    };
+    const auto place = [&](float reach) {
+        GmIso4 iso;
+        const GmVec3 x = direction(), y = direction();
+        const GmVec3 z = x.Cross(y).NormalizeForCollision(1.0e-10f);
+        iso.rotation.basisX = x;
+        iso.rotation.basisY = z.Cross(x);
+        iso.rotation.basisZ = z;
+        iso.translation = {500.0f + reach * unit(random), 50.0f + reach * unit(random), 500.0f + reach * unit(random)};
+        return iso;
+    };
+    int touches = 0, beyond = 0, differ = 0;
+    for (int round = 0; round < 200000; ++round) {
+        const float radius = 1.65f + 1.35f * unit(random);
+        const GmIso4 meshIso = place(0.0f), sphereIso = place(1.5f * radius);
+        std::vector<GmVec3> corners;
+        for (int c = 0; c < 3; ++c) corners.push_back({2.0f * unit(random), 2.0f * unit(random), 2.0f * unit(random)});
+        GmSurfMeshTriangle triangle;
+        triangle.vertexIndex = {0u, 1u, 2u};
+        GmSurfMesh mesh;
+        if (!mesh.SetGeometry(corners, {triangle}, {}, GmSurfMesh::PlaneSource::Generated)) {
+            Check(false, "a mesh of one triangle", round);
+            return;
+        }
+        GmSurfSphere sphere;
+        sphere.radius = radius;
+        CHmsCollisionBuffer found;
+        found.Reset(4u);
+        const bool game = GmCollision_Sphere_Mesh({&sphere, &sphereIso, true}, {&mesh, &meshIso, true}, found) != 0;
+
+        M::Shape shape{};
+        shape.world = M::IsoOf(sphereIso);
+        shape.rad = {radius, radius, radius};
+        shape.irad = {1.0f / radius, 1.0f / radius, 1.0f / radius};
+        shape.sphere = radius;
+        const M::Frame frame = M::FrameOf(shape, M::IsoOf(meshIso));
+        M::Corners at;
+        for (int c = 0; c < 3; ++c) {
+            at.v[3 * c] = corners[c].x;
+            at.v[3 * c + 1] = corners[c].y;
+            at.v[3 * c + 2] = corners[c].z;
+        }
+        const GmVec3 normal = mesh.Triangle(0u).normal;
+        at.n[0] = normal.x; at.n[1] = normal.y; at.n[2] = normal.z;
+        const M::Touch touch = M::TouchOf(frame, radius, at);
+        const bool twin = touch.face || touch.feature;
+        if (twin != game) {   // on the edge of a rule
+            ++differ;
+            continue;
+        }
+        if (!game) continue;
+        ++touches;
+        M::V3 P, N, S;
+        tw::collide_c::noise::WorldPayload<float, bool, true>(frame.mesh, frame.back, shape.rad, shape.irad, touch.P, touch.N, touch.Sep,
+                                                              tw::exact::kDirEpsSq, &P, &N, &S, &shape.sphere);
+        const GmCollision &contact = found.GetCollision(0u);
+        const auto near = [](const M::V3 &a, const GmVec3 &b, float within) {
+            return std::fabs(a.x - b.x) < within && std::fabs(a.y - b.y) < within && std::fabs(a.z - b.z) < within;
+        };
+        Check(near(P, contact.contactPoint, 2.0e-3f), "a sphere's contact point = the game's", round);
+        Check(near(N, contact.impulseNormal, 5.0e-3f), "a sphere's contact normal = the game's", round);
+        const float x = contact.contactPoint.x - sphereIso.translation.x, y = contact.contactPoint.y - sphereIso.translation.y,
+                    z = contact.contactPoint.z - sphereIso.translation.z;
+        beyond += std::sqrt(x * x + y * y + z * z) > 1.01f * radius;
+    }
+    Check(touches > 10000 && beyond > 500, "spheres that touch, also beyond their surface", beyond);
+    Check(differ <= 5, "a sphere touches a triangle when the game's does", differ);
+}
+
 // One wheel contact far from the map's origin: the change of the angular velocity against the game's operations
 // (AddVehicleImpulse: world point minus world centre of mass, both rounded), and against the unrounded lever, which must differ.
 void TestLevers() {
@@ -188,11 +270,12 @@ void TestLevers() {
 int main() {
     TestSort();
     TestPayload();
+    TestSpheres();
     TestLevers();
     if (failures != 0) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;
     }
-    std::puts("twin contacts: order, world payload and levers are the game's");
+    std::puts("twin contacts: order, world payload, spheres and levers are the game's");
     return 0;
 }

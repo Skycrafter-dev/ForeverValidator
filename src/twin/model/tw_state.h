@@ -80,6 +80,23 @@ struct alignas(64) TwinState : detail::TwinStateFields {
     RaceClipState raceClips;
 };
 
+// What a car remembers that handles as kOlderRadius or kOlderSlip (car_force_consts.h) stands in words of the circular burnout,
+// which only a geared car makes. brnNormal[0]: the tag, which tells it from one, and the bits; a reset of the car clears it.
+// brnNormal[1]: the angle it slides at; [2], brnCenter[0]: since when and for how long it slips; [1]: when it last steered.
+constexpr std::int32_t kOlderTag = 0x7FE5A700;   // (no number's bits)
+constexpr std::int32_t kOlderPhase = 3, kOlderDirect = 1, kOlderCaptured = 2;   // kOlderRadius: 0 holds, 1 slides, 2 at the angle
+constexpr std::int32_t kOlderLeft = 4, kOlderRight = 8;                         // the way it steered when it began to slide
+constexpr std::int32_t kOlderSteerSlip = 16;                                    // kOlderSlip: slipped when it last steered
+inline void SetOlderMemory(TwinState &s, std::int32_t bits, float angle, std::uint32_t slipStart, std::uint32_t slipTicks,
+                           std::uint32_t steerTick) {
+    bits |= kOlderTag;
+    std::memcpy(&s.brnNormal[0], &bits, sizeof bits);
+    s.brnNormal[1] = angle;
+    std::memcpy(&s.brnNormal[2], &slipStart, sizeof slipStart);
+    std::memcpy(&s.brnCenter[0], &slipTicks, sizeof slipTicks);
+    std::memcpy(&s.brnCenter[1], &steerTick, sizeof steerTick);
+}
+
 static_assert(sizeof(TwinState) == kTwinStateBytes, "TwinState must be 448 bytes");
 static_assert(alignof(TwinState) == 64, "TwinState must be 64-byte aligned");
 static_assert(std::is_trivially_copyable<TwinState>::value, "TwinState must be trivially copyable");

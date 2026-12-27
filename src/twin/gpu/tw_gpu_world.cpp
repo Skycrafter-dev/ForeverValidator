@@ -210,7 +210,8 @@ static CarShapesG ShapesOf(const collide::CarShapes &car) {
         for (int a = 0; a < 3; ++a) {
             out.lt[k][a] = local.t[a];
             out.rad[k][a] = sh.radii[a];
-            out.r2[k][a] = sh.radii[a] * sh.radii[a];
+            const float reach = sh.radii[a] * car.Touch(k);
+            out.r2[k][a] = reach * reach;
             out.irad[k][a] = 1.0f / sh.radii[a];
         }
         for (int a = 0; a < 3; ++a) {   // the half extent along car axis a: sqrt(sum_i rad_i^2 lr_{i,a}^2) (lr's columns i)

@@ -346,13 +346,6 @@ __global__ void ExecuteTimelineKernel(
                 return;
             }
         }
-        hip::race_clips::FinishStep(
-                static_cast<const HipPackedStaticConfigurationHeader *>(
-                        configurationData),
-                state, tick.timeMs);
-        state.firstStep = false;
-        ++state.controlCursor;
-        ++result.executedTickCount;
         if (tick.observe) {
             if (result.observationCount >=
                 descriptor.observationCapacity) {
@@ -368,6 +361,15 @@ __global__ void ExecuteTimelineKernel(
                             result.observationCount]);
             ++result.observationCount;
         }
+        // (a car that takes the place of another in the frame after the tick
+        // comes somewhere else: the tick's own place was before that)
+        hip::race_clips::FinishStep(
+                static_cast<const HipPackedStaticConfigurationHeader *>(
+                        configurationData),
+                state, tick.timeMs);
+        state.firstStep = false;
+        ++state.controlCursor;
+        ++result.executedTickCount;
     }
     result.status = HipTimelineStatus::Success;
     result.failureTick = UINT32_MAX;

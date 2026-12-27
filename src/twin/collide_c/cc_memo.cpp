@@ -504,9 +504,10 @@ void ShapeBoxes(const collide::ShapePose shapes[8], ShapeTable *st, Box3 *u) {
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
             x[f] = r0; x[f + 1] = r1; x[f + 2] = r2; x[f + 3] = r3;
         }
-        const __m128 rad[3] = {_mm_setr_ps(p[0]->radii[0], p[1]->radii[0], p[2]->radii[0], p[3]->radii[0]),
-                               _mm_setr_ps(p[0]->radii[1], p[1]->radii[1], p[2]->radii[1], p[3]->radii[1]),
-                               _mm_setr_ps(p[0]->radii[2], p[1]->radii[2], p[2]->radii[2], p[3]->radii[2])};
+        const __m128 touch = _mm_setr_ps(p[0]->touch, p[1]->touch, p[2]->touch, p[3]->touch);
+        const __m128 rad[3] = {_mm_mul_ps(_mm_setr_ps(p[0]->radii[0], p[1]->radii[0], p[2]->radii[0], p[3]->radii[0]), touch),
+                               _mm_mul_ps(_mm_setr_ps(p[0]->radii[1], p[1]->radii[1], p[2]->radii[1], p[3]->radii[1]), touch),
+                               _mm_mul_ps(_mm_setr_ps(p[0]->radii[2], p[1]->radii[2], p[2]->radii[2], p[3]->radii[2]), touch)};
         const __m128 sign = _mm_set1_ps(-0.0f);
         for (int a = 0; a < 3; ++a) {
             const __m128 c = x[9 + a];
@@ -545,9 +546,10 @@ void ShapeFilters(const Memo &memo, const collide::ShapePose shapes[8], ShapeTab
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
             R[f] = r0; R[f + 1] = r1; R[f + 2] = r2; R[f + 3] = r3;
         }
-        const __m128 rad[3] = {_mm_setr_ps(p[0]->radii[0], p[1]->radii[0], p[2]->radii[0], p[3]->radii[0]),
-                               _mm_setr_ps(p[0]->radii[1], p[1]->radii[1], p[2]->radii[1], p[3]->radii[1]),
-                               _mm_setr_ps(p[0]->radii[2], p[1]->radii[2], p[2]->radii[2], p[3]->radii[2])};
+        const __m128 touch = _mm_setr_ps(p[0]->touch, p[1]->touch, p[2]->touch, p[3]->touch);
+        const __m128 rad[3] = {_mm_mul_ps(_mm_setr_ps(p[0]->radii[0], p[1]->radii[0], p[2]->radii[0], p[3]->radii[0]), touch),
+                               _mm_mul_ps(_mm_setr_ps(p[0]->radii[1], p[1]->radii[1], p[2]->radii[1], p[3]->radii[1]), touch),
+                               _mm_mul_ps(_mm_setr_ps(p[0]->radii[2], p[1]->radii[2], p[2]->radii[2], p[3]->radii[2]), touch)};
         const __m128 r2[3] = {mul(rad[0], rad[0]), mul(rad[1], rad[1]), mul(rad[2], rad[2])};   // ShapeConst::r2
         const __m128 rmax = _mm_max_ps(rad[0], _mm_max_ps(rad[1], rad[2])), rmin = _mm_min_ps(rad[0], _mm_min_ps(rad[1], rad[2]));
         const __m128 ratio = _mm_div_ps(rmax, rmin);

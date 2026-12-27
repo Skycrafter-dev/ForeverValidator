@@ -405,7 +405,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
 
 #if defined(__AVX512F__)
 // ---- per-survivor 16-lane narrow phase (StageOptions::narrow16) -----------------------------------
-// Each lane holds one survivor: its shape pose (ShapePose: world iso + radii, 15 floats), its instance's iso
+// Each lane holds one survivor: its shape pose (ShapePose: world iso, radii, touch), its instance's iso
 // (12 floats) and its mesh-local vertices (9 floats), each loaded as a 16-float row and transposed. Each lane
 // makes its own FV meshToUnit (noise::MakeMeshToUnitInv, the jobs' operations) and the way back, so a lane's
 // contact has the bits of the per-(shape, instance) job path; lanes need not share a shape, an instance or
@@ -413,10 +413,11 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
 struct Stage16 {                            // one survivor of a packet: the memo's cq::Ref with `model` replaced by `row`
     std::uint32_t instance;                 // its instance (its iso: 12 floats)
     std::uint32_t modelTri;                 // its vertices (9 floats)
-    std::uint32_t row;                      // its shape pose (15 floats) at rows + row x stride; its shape: row & 7
+    std::uint32_t row;                      // its shape pose (16 floats) at rows + row x kPoseFloats; its shape: row & 7
     std::uint32_t tri;                      // its Raw::tri
 };
-static_assert(sizeof(collide::ShapePose) == 15 * sizeof(float), "ShapePose: 15 floats");
+constexpr int kPoseFloats = 16;
+static_assert(sizeof(collide::ShapePose) == kPoseFloats * sizeof(float), "ShapePose: 16 floats");
 static_assert(sizeof(Raw) == 15 * sizeof(float) && offsetof(Raw, K) == 36 && offsetof(Raw, primary) == 48 && offsetof(Raw, tri) == 52 &&
                   offsetof(Raw, shape) == 56 && sizeof(bool) == 1,
               "Narrow16: a Raw is 15 words (P N Sep K, primary, tri, shape)");
@@ -429,12 +430,12 @@ CC_LI void StageOne(Stage16 *g, const cq::Ref *rf, std::uint32_t row) {
 }
 
 // res[l]: lane l's contact when bit l of *hit is set (res: 16 slots); *faceOut (if given): the hits that are FACEs (primaries).
-// Each survivor's rows: its shape pose at rows + row x kStride floats, its instance's iso, its vertices; each read as a 16-float row.
+// Each survivor's rows: its shape pose at rows + row x kPoseFloats, its instance's iso, its vertices; each read as a 16-float row.
 // irad[a][k]: 1 / radius a of shape k (the same division as per lane, so the same bits).
 // Scheduled before register allocation with register pressure in view (GCC's sched1 + sched-pressure; x86 runs only the
 // post-allocation pass by default): fewer spills of the 48 transposed rows, whose reloads were half of the blocked loads.
 // Same operations, so the same bits.
-template <int kStride, bool kSpheres = false>
+template <bool kSpheres = false>
 __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Narrow16(const Stage16 *pk, std::uint32_t nl, const float *rows, const world::Instance *inst,
                                         const exact::TriVerts *verts, const float (*irad)[16], Raw *res, std::uint16_t *hit,
                                         NoiseCounts *stats, std::uint16_t *faceOut = nullptr, const float *sphere = nullptr,
@@ -457,7 +458,7 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
 #pragma GCC unroll 16
     for (std::uint32_t l = 0; l < 16; ++l) {
         const Stage16 &g = pk[l < nl ? l : 0u];
-        a[l] = _mm512_loadu_ps(rows + std::size_t(g.row) * kStride);
+        a[l] = _mm512_loadu_ps(rows + std::size_t(g.row) * kPoseFloats);
         b[l] = _mm512_loadu_ps(inst[g.instance].iso);
         c[l] = _mm512_loadu_ps(reinterpret_cast<const float *>(&verts[g.modelTri]));
     }
@@ -1103,13 +1104,16 @@ bool CcCollision::Init(const world::WorldPackView &view, const collide::CarShape
         const collide::CarShape &sh = car.shape[k];
         const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
         for (int j = 0; j < 9; ++j) lc_.lr[j][k] = local.r[j];
+        lc_.touch[k] = car.Touch(k);
+        float reach[3];
         for (int a = 0; a < 3; ++a) {
             lc_.lt[a][k] = local.t[a];
             lc_.rad[a][k] = sh.radii[a];
-            lc_.r2[a][k] = sh.radii[a] * sh.radii[a];
+            reach[a] = sh.radii[a] * lc_.touch[k];
+            lc_.r2[a][k] = reach[a] * reach[a];
         }
-        lc_.rmax[k] = std::max(sh.radii[0], std::max(sh.radii[1], sh.radii[2]));
-        lc_.rmin[k] = std::min(sh.radii[0], std::min(sh.radii[1], sh.radii[2]));
+        lc_.rmax[k] = std::max(reach[0], std::max(reach[1], reach[2]));
+        lc_.rmin[k] = std::min(reach[0], std::min(reach[1], reach[2]));
         lc_.ratio[k] = lc_.rmax[k] / lc_.rmin[k];
         lc_.wheel[k] = sh.wheel;
         if (sh.wheel < 0) bodyShapes_ |= 1u << k;
@@ -1185,7 +1189,7 @@ void CcCollision::DetectPose(const float pos[3], const float quat[4], const floa
         for (std::uint32_t i = 0; i < ns; ++i) StageOne(&o1.stage[i], &ref[o1.sv.e[i]], o1.sv.k[i]);
         const float *rows = reinterpret_cast<const float *>(o1.shapes);
         for (std::uint32_t p0 = 0; p0 < ns; p0 += 16u)
-            (sphere_ != nullptr ? Narrow16<15, true> : Narrow16<15>)(&o1.stage[p0], std::min<std::uint32_t>(16u, ns - p0), rows, view_->instances.begin(),
+            (sphere_ != nullptr ? Narrow16<true> : Narrow16<>)(&o1.stage[p0], std::min<std::uint32_t>(16u, ns - p0), rows, view_->instances.begin(),
                                                                      verts_, irad_, &o1.res[p0], &o1.hits[p0 / 16u], nullptr, nullptr, sphere_, view_->modelTris.begin());
         out.n = 0;
         out.overflow = false;
@@ -1379,8 +1383,8 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
             for (int a = 0; a < 3; ++a) wt[a] = add(add(add(mul(Rc[0][a], vx), mul(Rc[1][a], vy)), mul(Rc[2][a], vz)), p[a]);
         }
         const Z r0 = bc(c.rad[0][k]), r1 = bc(c.rad[1][k]), r2 = bc(c.rad[2][k]);
-        {   // the rows (ShapePose: world r[9], t[3], radii[3]) for the narrow phase: lane l's row of shape k
-            Z f[16] = {wr[0], wr[1], wr[2], wr[3], wr[4], wr[5], wr[6], wr[7], wr[8], wt[0], wt[1], wt[2], r0, r1, r2, _mm512_setzero_ps()};
+        {   // the rows (ShapePose: world r[9], t[3], radii[3], touch) for the narrow phase: lane l's row of shape k
+            Z f[16] = {wr[0], wr[1], wr[2], wr[3], wr[4], wr[5], wr[6], wr[7], wr[8], wt[0], wt[1], wt[2], r0, r1, r2, bc(c.touch[k])};
             noise::Transpose16(f);
             for (int l = 0; l < 16; ++l) _mm512_store_ps(fs.rows[l][k], f[l]);
         }
@@ -1587,7 +1591,7 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
         fs.face.resize(stg.size() / 16u + 1u);
     }
     for (std::uint32_t p0 = 0; p0 < ns; p0 += 16u)
-        (sphere_ != nullptr ? Narrow16<16, true> : Narrow16<16>)(&stg[p0], std::min<std::uint32_t>(16u, ns - p0), &fs.rows[0][0][0], v.instances.begin(),
+        (sphere_ != nullptr ? Narrow16<true> : Narrow16<>)(&stg[p0], std::min<std::uint32_t>(16u, ns - p0), &fs.rows[0][0][0], v.instances.begin(),
                                                                  vt, irad_, &fs.res[p0], &fs.hits[p0 / 16u], nullptr, &fs.face[p0 / 16u], sphere_, v.modelTris.begin());
 #if CC_STEADYSTATS
     stLap();
@@ -1992,22 +1996,22 @@ void CcCollision::PrepareLane(const float pos[3], const float quat[4], const flo
         for (int a = 0; a < 3; ++a) wt[a] = add(add(add(mul(bc(Rc[0][a]), vx), mul(bc(Rc[1][a]), vy)), mul(bc(Rc[2][a]), vz)), bc(pos[a]));
     }
     const Y r0 = ld(c.rad[0]), r1 = ld(c.rad[1]), r2 = ld(c.rad[2]);
-    // the rows (ShapePose: world r[9], t[3], radii[3]) for the narrow phase: an 8 x 16 transpose, row k = shape k
+    // the rows (ShapePose: world r[9], t[3], radii[3], touch) for the narrow phase: an 8 x 16 transpose, row k = shape k
     {
-        const Y fl[16] = {wr[0], wr[1], wr[2], wr[3], wr[4], wr[5], wr[6], wr[7], wr[8], wt[0], wt[1], wt[2], r0, r1, r2, _mm256_setzero_ps()};
+        const Y fl[16] = {wr[0], wr[1], wr[2], wr[3], wr[4], wr[5], wr[6], wr[7], wr[8], wt[0], wt[1], wt[2], r0, r1, r2, ld(c.touch)};
 #if defined(__AVX512F__)
         __m512 f[16];
         for (int i = 0; i < 8; ++i) f[i] = _mm512_insertf32x8(_mm512_castps256_ps512(fl[i]), fl[i + 8], 1);   // lanes 0-7: field i, 8-15: field i+8
         for (int i = 8; i < 16; ++i) f[i] = _mm512_setzero_ps();
         noise::Transpose16(f);   // now f[k] (k < 8): fields 0..7 of shape k in lanes 0..7; f[k + 8]: its fields 8..15
-        for (int k = 0; k < 8; ++k)   // fields 0-7 from f[k], 8-14 from f[k + 8]: one masked store of 15 floats
-            _mm512_mask_storeu_ps(&rows[k], static_cast<__mmask16>(0x7FFF), _mm512_shuffle_f32x4(f[k], f[k + 8], _MM_SHUFFLE(1, 0, 1, 0)));
+        for (int k = 0; k < 8; ++k)   // fields 0-7 from f[k], 8-15 from f[k + 8]
+            _mm512_storeu_ps(&rows[k], _mm512_shuffle_f32x4(f[k], f[k + 8], _MM_SHUFFLE(1, 0, 1, 0)));
 #else
         alignas(32) float tmp[16][8];
         for (int i = 0; i < 16; ++i) _mm256_store_ps(tmp[i], fl[i]);
         for (int k = 0; k < 8; ++k) {
             float *o = reinterpret_cast<float *>(&rows[k]);
-            for (int i = 0; i < 15; ++i) o[i] = tmp[i][k];
+            for (int i = 0; i < 16; ++i) o[i] = tmp[i][k];
         }
 #endif
     }

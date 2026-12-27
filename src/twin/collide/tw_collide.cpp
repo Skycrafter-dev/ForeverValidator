@@ -170,6 +170,11 @@ struct Scratch {
 
 }  // namespace
 
+cq::ShapeConst FilterConst(const float radii[3], float touch) {
+    const float reach[3] = {radii[0] * touch, radii[1] * touch, radii[2] * touch};
+    return cq::MakeShapeConst(reach);
+}
+
 void ShapePoses(const CarShapes &car, const float pos[3], const float quat[4], const float absorb[4], ShapePose out[8]) {
     ShapePoses(car, pos, model::rot_from_quat(quat), absorb, out);   // FV GmMat3::Set(GmQuat)
 }
@@ -189,6 +194,7 @@ void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, co
         for (int c = 0; c < 3; ++c) { out[k].world.r[3 * c] = w.r.c[c].x; out[k].world.r[3 * c + 1] = w.r.c[c].y; out[k].world.r[3 * c + 2] = w.r.c[c].z; }
         out[k].world.t[0] = w.t.x; out[k].world.t[1] = w.t.y; out[k].world.t[2] = w.t.z;
         for (int a = 0; a < 3; ++a) out[k].radii[a] = sh.radii[a];
+        out[k].touch = car.Touch(static_cast<int>(k));
     }
 }
 
@@ -236,7 +242,8 @@ bool ExactCollision::Init(const world::WorldPackView &view, const CarShapes &car
         const Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
         for (int j = 0; j < 9; ++j) lane_.lr[j][k] = local.r[j];
         for (int a = 0; a < 3; ++a) { lane_.lt[a][k] = local.t[a]; lane_.rad[a][k] = sh.radii[a]; }
-        const cq::ShapeConst c = cq::MakeShapeConst(sh.radii);
+        lane_.touch[k] = car.Touch(k);
+        const cq::ShapeConst c = FilterConst(sh.radii, lane_.touch[k]);
         for (int a = 0; a < 3; ++a) lane_.r2[a][k] = c.r2[a];
         lane_.rmax[k] = c.rmax;
         lane_.rmin[k] = c.rmin;
@@ -307,7 +314,8 @@ void ExactCollision::LaneShapes(const float pos[3], const float quat[4], const f
     }
     // the boxes: h = |r[a]| r0 + |r[3+a]| r1 + |r[6+a]| r2, eps = 1e-3 + 1e-6 |c|, (c - h) - eps .. (c + h) + eps
     alignas(32) float lo[3][8], hi[3][8];
-    const F r0 = F::load(lane_.rad[0]), r1 = F::load(lane_.rad[1]), r2 = F::load(lane_.rad[2]);
+    const F touch = F::load(lane_.touch);
+    const F r0 = F::load(lane_.rad[0]) * touch, r1 = F::load(lane_.rad[1]) * touch, r2 = F::load(lane_.rad[2]) * touch;
     for (int a = 0; a < 3; ++a) {
         const F c = F::load(wt[a]);
         const F h = (math::abs(F::load(wr[a])) * r0 + math::abs(F::load(wr[3 + a])) * r1) + math::abs(F::load(wr[6 + a])) * r2;
@@ -324,6 +332,7 @@ void ExactCollision::LaneShapes(const float pos[3], const float quat[4], const f
             q[k].lo[a] = lo[a][k];
             q[k].hi[a] = hi[a][k];
         }
+        shapes[k].touch = lane_.touch[k];
         *u = Union(*u, q[k]);
     }
 }
@@ -783,9 +792,10 @@ void ShapeBoxes(const ShapePose shapes[8], Box3 q[8], Box3 *u) {
     *u = EmptyBox();
     for (int k = 0; k < 8; ++k) {
         const ShapePose &sp = shapes[k];
+        const float r0 = sp.radii[0] * sp.touch, r1 = sp.radii[1] * sp.touch, r2 = sp.radii[2] * sp.touch;
         for (int a = 0; a < 3; ++a) {
             const float c = sp.world.t[a];
-            const float h = std::fabs(sp.world.r[a]) * sp.radii[0] + std::fabs(sp.world.r[3 + a]) * sp.radii[1] + std::fabs(sp.world.r[6 + a]) * sp.radii[2];
+            const float h = std::fabs(sp.world.r[a]) * r0 + std::fabs(sp.world.r[3 + a]) * r1 + std::fabs(sp.world.r[6 + a]) * r2;
             const float eps = 1e-3f + 1e-6f * std::fabs(c);
             q[k].lo[a] = c - h - eps; q[k].hi[a] = c + h + eps;
         }
@@ -795,7 +805,7 @@ void ShapeBoxes(const ShapePose shapes[8], Box3 q[8], Box3 *u) {
 
 void ShapeFilters(const cq::Memo &memo, const ShapePose shapes[8], const Box3 q[8], cq::ShapeFilter sf[8]) {
     for (int k = 0; k < 8; ++k)
-        cq::MakeShapeFilter(memo, shapes[k].world.r, shapes[k].world.t, cq::MakeShapeConst(shapes[k].radii), q[k], &sf[k]);
+        cq::MakeShapeFilter(memo, shapes[k].world.r, shapes[k].world.t, FilterConst(shapes[k].radii, shapes[k].touch), q[k], &sf[k]);
 }
 
 const cq::Memo &ExactCollision::UpdateMemo(ExactCache &cc, const Box3 &u, CollideStats *stats) const {

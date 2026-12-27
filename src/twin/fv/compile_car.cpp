@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 
@@ -86,12 +87,28 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     if (number > cfg.otherCars.size()) { *diag = "no such car"; return false; }
     const CudaHostStaticConfiguration &made = number == 0u ? cfg : cfg.otherCars[number - 1u];
     const auto &dp = original ? cfg.dynaParameters : cfg.carSetups[setup].dynaParameters;
-    k.lateral = t.handlingModel == 1u && !original ? 1u : 0u;
-    k.longitudinalTorque = t.slipResponse.longitudinalTorqueScale;
-    if (t.handlingModel != 5u && k.lateral == 0u) {
-        *diag = "handling model is not GearedDrive (5), nor Lateral (1) after a trigger";
+    if (t.handlingModel != 5u && original) {
+        *diag = "handling model is not GearedDrive (5)";
         return false;
     }
+    switch (t.handlingModel) {
+    case 5u: k.older = tw::model::kGeared; break;
+    case 1u: k.older = tw::model::kOlderLateral; break;
+    case 3u: k.older = tw::model::kOlderRadius; break;
+    case 4u: k.older = tw::model::kOlderSlip; break;
+    default: k.older = tw::model::kOlderSpringsOnly; break;
+    }
+    k.slowsDownLater = static_cast<std::int32_t>(t.handlingModel) >= 4 ? 1u : 0u;
+    k.longitudinalTorque = t.slipResponse.longitudinalTorqueScale;
+    k.slipTorqueCap = t.slipResponse.rolloverTorqueCap;
+    k.steerMemoryTicks = t.slipResponse.steeringMemoryTicks;
+    k.slipSlowDownEnabled = t.slipResponse.slipSlowdownEnabled ? 1u : 0u;
+    k.slipSlowDownTicks = t.slipResponse.slipSlowdownTicks;
+    const auto &rs = t.radiusSteering;
+    k.radius = {rs.steerTorqueSpeedScale, rs.angularDampingLinear, rs.angularDampingQuadratic,
+                rs.lateralFrictionLinear, rs.lateralFrictionQuadratic, rs.captureExitSideSpeedMax,
+                rs.inputSteerRadiusScale, rs.slippingFrictionScale, rs.capturedAngleRate,
+                rs.capturedAngleRadiusScale, rs.steerAngleLimit, rs.steerAngleFromInputScale};
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
     k.changes = original ? 0u : tw::model::kCarOfClips;
@@ -278,7 +295,7 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     kb.durationF = static_cast<float>(b.durationTicks);
     kb.duration2F = static_cast<float>(b.durationTicks * 2u);
     kb.exitDurationF = static_cast<float>(b.exitDurationTicks);
-    if (b.exitDurationTicks == 0u || b.durationTicks == 0u) { *diag = "zero burnout duration"; return false; }
+    if (k.older == tw::model::kGeared && (b.exitDurationTicks == 0u || b.durationTicks == 0u)) { *diag = "zero burnout duration"; return false; }
 
     const auto &in = gd.input;
     auto &ke = k.engine;
@@ -383,12 +400,23 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     };
     for (const auto &c : curves)
         if (!CompileCurve(made, t, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
-    if (k.lateral != 0u) {
-        // these getters of the lateral cars never go from one key to the next gradually (CudaTuning's forceConstant)
-        for (const auto curve : {tw::model::kCurveAccel, tw::model::kCurveSteerSlowDown, tw::model::kCurveLatSlowDown}) {
+    if (k.older != tw::model::kGeared) {
+        // these getters of the older cars never go from one key to the next gradually (CudaTuning's forceConstant)
+        const auto keepSteps = [&k](tw::model::CurveId curve) {
             std::fill(std::begin(k.curve[curve].slope), std::end(k.curve[curve].slope), 0.0f);
             k.curve[curve].linear = 0u;
+        };
+        if (k.older != tw::model::kOlderSlip) {
+            keepSteps(tw::model::kCurveAccel);
+            keepSteps(tw::model::kCurveSteerSlowDown);
         }
+        if (k.slowsDownLater == 0u) keepSteps(tw::model::kCurveLatSlowDown);
+        if (k.older == tw::model::kOlderRadius &&
+            (!CompileCurve(made, t, CudaTuningCurveId::RadiusSteeringRadiusFromSpeed, 1.0f, &k.curve[tw::model::kCurveSteerRadius], diag,
+                           "steerRadius") ||
+             !CompileCurve(made, t, CudaTuningCurveId::RadiusSteeringMaxFrictionFromSpeed, 1.0f,
+                           &k.curve[tw::model::kCurveSideLimit], diag, "sideLimit")))
+            return false;
         if (!CompileCurve(made, t, CudaTuningCurveId::RolloverLateralFromSpeed, 1.0f, &k.curve[tw::model::kCurveRolloverLateral], diag,
                           "rolloverLateral") ||
             !CompileCurve(made, t, CudaTuningCurveId::RolloverLateralCoefficientFromAngle, 1.0f,
@@ -436,8 +464,10 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
     std::vector<CarForceConsts> setups(setupCount);
     // the first setup with the same body, and with the same engine limit
     std::vector<std::uint32_t> bodyOf(setupCount), engineOf(setupCount);
+    bool slips = false;
     for (std::size_t setup = 0; setup < setupCount; ++setup) {
         if (!CompileCarForceConsts(cfg, &setups[setup], diag, setup)) return false;
+        slips = slips || setups[setup].older == tw::model::kOlderSlip;
         std::uint32_t &body = bodyOf[setup], &engine = engineOf[setup];
         while (!SameBody(setups[body], setups[setup])) ++body;
         while (setups[engine].engine.rpmMax != setups[setup].engine.rpmMax) ++engine;
@@ -456,11 +486,11 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         car.left[modelOf(car.setup)] = out->leftAs[car.setup];
         car.left[modelOf(now)] = 0u;   // (it is not left)
     };
+    std::map<RaceClipCars::Car, std::uint32_t> numbers;
     const auto carNumber = [&](const RaceClipCars::Car &car) {
-        const std::size_t number = static_cast<std::size_t>(
-                std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
-        if (number == out->cars.size()) out->cars.push_back(car);
-        return static_cast<std::uint32_t>(number);
+        const auto [known, added] = numbers.emplace(car, static_cast<std::uint32_t>(out->cars.size()));
+        if (added) out->cars.push_back(car);
+        return known->second;
     };
     RaceClipCars::Car first{0u, bodyOf[0], engineOf[0], {}};
     for (std::uint32_t model = 0u; model <= cfg.otherCars.size(); ++model) first.left[model] = model;   // (as made)
@@ -472,6 +502,7 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         CarForceConsts constants = setups[car.setup];
         TakeBody(setups[car.body], &constants);
         constants.engine.rpmMax = setups[car.engine].engine.rpmMax;
+        if (slips) constants.changes |= tw::model::kCarSlipMemory;
         out->constants.push_back(constants);
         for (std::size_t action = 0; action < actions; ++action) {
             const std::uint32_t setup = plan.nextSetup[car.setup * actions + action];

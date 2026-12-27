@@ -90,9 +90,11 @@ enum CurveId : std::uint32_t {
     kCurveWaterFriction,          // speed
     kCurveLatSlowDown,            // speed (M5 getter: authored interpolation)
     kCurveCount,
-    // of a car with the lateral handling, in the places of curves that only the geared cars have
+    // of a car with an older handling, in the places of curves that only the geared cars have
     kCurveRolloverLateral = kCurveDonutRollover,          // speed
     kCurveRolloverLateralAngle = kCurveBurnoutRollover,   // raw |lateral axis . y|
+    kCurveSteerRadius = kCurveBurnoutRadius,              // speed (kOlderRadius)
+    kCurveSideLimit = kCurveBurnoutLatSpeed,              // side speed (kOlderRadius)
 };
 
 // ---------------------------------------------------------------------------
@@ -132,10 +134,26 @@ struct EngineConsts {
 constexpr std::uint32_t kCarOfClips = 1u;
 constexpr std::uint32_t kCarMagnets = 2u;         // falls along its own up axis: CarTickIn::gravity
 constexpr std::uint32_t kCarStrongMagnets = 4u;   // and faster with its speed
+constexpr std::uint32_t kCarSlipMemory = 8u;      // another of the cars handles as kOlderSlip: remembers for it since when it slips
+
+// CarForceConsts::older: how a car handles that a map's triggers put in place of the Stadium car, FV's model numbers
+constexpr std::uint32_t kGeared = 0u;             // GearedDrive (5), as the Stadium car
+constexpr std::uint32_t kOlderLateral = 1u;       // Snow, Desert and Rally cars
+constexpr std::uint32_t kOlderSpringsOnly = 2u;   // Standard (0) and numbers without a model: nothing drives or steers it
+constexpr std::uint32_t kOlderRadius = 3u;        // RadiusSteering: old tunings of the Coast and Island cars
+constexpr std::uint32_t kOlderSlip = 4u;          // SlipResponse: another one of theirs
+
+// Of a car that handles as kOlderRadius (FV's radiusSteering tuning).
+struct RadiusConsts {
+    float torqueSpeedScale, angularDampingLinear, angularDampingQuadratic;
+    float frictionLinear, frictionQuadratic, exitSideSpeedMax;
+    float inputRadiusScale, slippingFrictionScale, capturedAngleRate;
+    float capturedAngleRadiusScale, angleLimit, angleFromInputScale;
+};
 
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
-    static constexpr std::uint32_t kVersion = 6u;
+    static constexpr std::uint32_t kVersion = 7u;
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     std::uint32_t size = sizeof(CarForceConsts);
@@ -156,11 +174,13 @@ struct CarForceConsts {
     // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = (bumpW[0] l.z, 0, bumpW[1] l.x) * J.y at lever l
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2
     float bumpW[2];                      // -Dx, Dz, each * angularImpulseScale
-    // Which car a map's triggers can put in place of the Stadium car: 1 handles as FV's model Lateral (Snow, Desert and
-    // Rally cars), 0 as GearedDrive (the others).
-    std::uint32_t lateral;
-    float longitudinalTorque;            // slipResponse.longitudinalTorqueScale, read of a lateral car only
-    float spare[21];                     // room for derived constants without a layout change
+    std::uint32_t older;                 // kGeared or how else it handles; the rest up to `spare` is read of the others only
+    float longitudinalTorque;            // slipResponse.longitudinalTorqueScale
+    std::uint32_t slowsDownLater;        // the slowdown by a side contact lasts on (as the geared cars')
+    RadiusConsts radius;
+    float slipTorqueCap;                 // slipResponse of kOlderSlip
+    std::uint32_t steerMemoryTicks, slipSlowDownEnabled, slipSlowDownTicks;
+    float spare[4];                      // room for derived constants without a layout change
     // material rows by natural surface id (derived; lane lookups of the batch kernel)
     alignas(64) float byIdBlend[4][32];
     alignas(64) float byIdFakePeriodX[32], byIdFakePeriodZ[32], byIdFakeInvX[32], byIdFakeInvZ[32];

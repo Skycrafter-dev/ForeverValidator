@@ -120,15 +120,17 @@ TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3
 // kSpheres: some shapes are FV's spheres. FV tests those in the mesh's metres with the triangle's stored normal, which its
 // merge compares too (K). The metres show at the end vertex: the endpoint-B form compares a distance with a squared radius
 // and takes its root, so it depends on the unit. N is not a unit vector there, and FV leaves a sphere's like that
-// (WorldPayload).
+// (WorldPayload). A sphere of more than a metre so takes corners beyond its surface, of the triangles that FV asks it about:
+// those whose box in the mesh's axes meets the sphere's (the cube around it in its own axes, taken into the mesh's).
 template <class F>
 struct SphereTriangle {
     F radius;            // in metres; 0: the shape is an ellipsoid, and the rest is not read
     V3<F> n, stored;     // the triangle's stored normal in unit space, and as it is
+    M3<F> toUnit;        // the mesh's axes in unit space
 };
 template <class F>
 TW_EXL_GENERIC SphereTriangle<F> SphereTriangleOf(const I3<F> &meshToUnit, const F &radius, const V3<F> &stored) {
-    return {radius, Scale(TDir(meshToUnit.r, stored), radius), stored};
+    return {radius, Scale(TDir(meshToUnit.r, stored), radius), stored, meshToUnit.r};
 }
 template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kCollisionDistance, B *face, B *feat, V3<F> *P, V3<F> *N, V3<F> *Sep, V3<F> *Kn,
@@ -193,7 +195,20 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
         unit = Select(zero < sphere->radius, sphere->radius, one);
         inUnits = d / unit;
     }
-    const B okB = AndNot(AndNot(endB, unit < d), AndNot(endB, minD < d));
+    B okB = AndNot(AndNot(endB, unit < d), AndNot(endB, minD < d));
+    if constexpr (kSpheres) {
+        const B beyond = okB & (one < d);
+        if (Bits(beyond)) {
+            for (int a = 0; a < 3; ++a) {   // along a mesh axis, both sides over the squared radius
+                const V3<F> &axis = sphere->toUnit.c[a];
+                const F half = Max(axis.x, zero - axis.x) + Max(axis.y, zero - axis.y) + Max(axis.z, zero - axis.z);
+                const F at[3] = {Dot(vu[0], axis), Dot(vu[1], axis), Dot(vu[2], axis)};
+                const B above = (half < at[0]) & (half < at[1]) & (half < at[2]);
+                const B below = (half < zero - at[0]) & (half < zero - at[1]) & (half < zero - at[2]);
+                okB = AndNot(okB, beyond & (above | below));
+            }
+        }
+    }
     *feat = okF | okB;
     const F dd = Select(endB, Sqrt(inUnits), d);
     const F inv = one / dd;

@@ -123,6 +123,18 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
     if (vehicle.missesControls)
         out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kMissesControls);
     const tw::model::CarForceConsts &car = packs->clipCars[setup];
+    const auto &radius = vehicle.car.radiusSteering;
+    if (vehicle.car.gearedDrive.burnoutPhase != CSceneVehicleCarBurnoutPhase_CircularDrift &&
+        (radius.phase != CSceneVehicleCarRadiusSteeringPhase_Idle || (car.changes & tw::model::kCarSlipMemory) != 0u)) {
+        const auto &slip = vehicle.car.slipMemory;
+        std::int32_t bits = radius.phase == CSceneVehicleCarRadiusSteeringPhase_DirectInput         ? tw::model::kOlderDirect
+                            : radius.phase == CSceneVehicleCarRadiusSteeringPhase_CapturedSlipAngle ? tw::model::kOlderCaptured
+                                                                                                    : 0;
+        if (radius.previousSteerSign != 0.0f)
+            bits |= radius.previousSteerSign > 0.0f ? tw::model::kOlderRight : tw::model::kOlderLeft;
+        if (slip.steeringMemorySlip) bits |= tw::model::kOlderSteerSlip;
+        tw::model::SetOlderMemory(*out, bits, radius.steerAngle, slip.startTick, slip.elapsedTicks, slip.steeringMemoryTick);
+    }
     const GmVec3 &pull = vehicle.gravity;
     if ((car.changes & tw::model::kCarMagnets) != 0u &&
         (pull.x != car.gravity[0] || pull.y != car.gravity[1] || pull.z != car.gravity[2])) {

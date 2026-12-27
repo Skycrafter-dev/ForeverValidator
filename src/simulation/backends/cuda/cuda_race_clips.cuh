@@ -51,9 +51,12 @@ __device__ inline RaceClipTables Tables(
                 first, packed.carChangesOfAction);
         tables.carChanges = tuning::Section<std::uint8_t>(
                 first, packed.carChanges);
+    }
+    if (packed.carPointHeightOfSetup.count != 0u) {
         tables.carPointHeightOfSetup = tuning::Section<float>(
                 first, packed.carPointHeightOfSetup);
     }
+    tables.bodyAsOnGround = packed.bodyAsOnGround != 0u;
     return tables;
 }
 
@@ -91,11 +94,13 @@ __device__ inline void CopyBody(
 // CSceneVehicleCar::UpdateBodyFromTuning
 __device__ inline void UpdateBody(
         CudaCandidatePhysicsState &candidate,
-        const CudaPackedStaticConfigurationHeader *configuration) {
+        const CudaPackedStaticConfigurationHeader *configuration,
+        bool asOnGround) {
     const ReplayVehicleTuningBodyAirResponse &air =
             configuration->tuning.bodyAirResponse;
     CopyBody(candidate.body, configuration->dynaParameters);
-    if (!vehicle::force_detail::IsGroundContact(candidate.vehicle)) {
+    if (!asOnGround &&
+        !vehicle::force_detail::IsGroundContact(candidate.vehicle)) {
         candidate.body.parameters.forceScale = air.airborneSolidFeedback1;
         candidate.body.parameters.linearDampingScale =
                 air.airborneSolidFeedback0;
@@ -228,7 +233,8 @@ __device__ inline bool Run(
         }
     }
     if (update.body != RaceCarUpdate::NoBody) {
-        detail::UpdateBody(candidate, first + update.body);
+        detail::UpdateBody(
+                candidate, first + update.body, update.bodyAsOnGround);
     }
     if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
         candidate.vehicle.controls.forcedLowSpeedFriction =
@@ -281,7 +287,8 @@ __device__ inline bool Respawn(
             clips && first->raceClips.resetsBeforeRespawn != 0u;
     if (resetsBefore && candidate.race.playerSpawnLocation.present) {
         Reset(first, candidate);
-        detail::UpdateBody(candidate, first);
+        detail::UpdateBody(
+                candidate, first, first->raceClips.bodyAsOnGround != 0u);
     }
     const CudaPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
