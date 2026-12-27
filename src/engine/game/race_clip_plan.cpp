@@ -793,6 +793,12 @@ bool ScriptsChangeCar(const TMUnlimiterClips &triggers) {
                    forevervalidator::scripts::HostFunction::PlayerTransform);
 }
 
+bool ScriptsScaleCar(const TMUnlimiterClips &triggers) {
+    return triggers.scripts != nullptr &&
+           triggers.scripts->Call(
+                   forevervalidator::scripts::HostFunction::PlayerScaleVehicle);
+}
+
 bool ScriptsNameCars(const TMUnlimiterClips &triggers) {
     return ScriptsChangeCar(triggers) ||
            (triggers.scripts != nullptr &&
@@ -979,6 +985,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                     return effects;
                 });
         if (plan.scripts == nullptr) return {};
+        plan.changesScale |= ScriptsScaleCar(triggers);
         if (AskForClips(triggers) ||
             (triggers.scripts != nullptr && triggers.scripts->SeesClips())) {
             plan.cellSize = cellSize;
@@ -1092,7 +1099,14 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
         }
     }
     // And few enough different cars for a plan, whatever the car's own numbers.
-    return PlanForAnyCar(clips, version).Active();
+    const RaceClipPlan plan = PlanForAnyCar(clips, version);
+    // The size that a trigger or a script gave last holds, but a setup does not
+    // tell whether a trigger gave its size again.
+    const bool triggersScaleCar = std::any_of(
+            plan.setups.begin(), plan.setups.end(),
+            [](const RaceCarSetup &car) { return car.scale != 1.0f; });
+    if (triggersScaleCar && ScriptsScaleCar(clips)) return false;
+    return plan.Active();
 }
 
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,

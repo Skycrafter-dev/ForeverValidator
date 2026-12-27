@@ -43,7 +43,8 @@ struct RaceClipPlan {
     // when no action does any of it.
     std::vector<RaceCarChanges> carChangesOfAction;
     std::vector<std::uint8_t> carChanges;
-    bool changesScale = false;  // whether any setup has another scale than 1
+    // Whether any setup has another scale than 1 or scripts give the car one.
+    bool changesScale = false;
     bool hasMagnets = false;
     bool strongMagnetsOf13 = false;  // MagnetGravity
     // Versions 2.0.0 and 2.0.1: RaceCarUpdate::bodyAsOnGround whenever a car's
