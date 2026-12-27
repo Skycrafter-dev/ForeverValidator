@@ -1427,6 +1427,16 @@ __device__ inline float SignNonNegative(float value) {
     return value < 0.0f ? -1.0f : 1.0f;
 }
 
+// The two signs of a wheel's side force. They only matter under a limit below
+// zero, which TMUnlimiter can set.
+__device__ inline float SignOfSideForce(float value) {
+    return value > 0.0f ? 1.0f : -1.0f;
+}
+
+__device__ inline float SignOfDriveSideForce(float value) {
+    return signbit(value) ? -1.0f : 1.0f;
+}
+
 template <bool ReuseWorldCenter = false>
 __device__ inline void WheelSuspensionForce(
         HipCandidatePhysicsState &candidate,
@@ -1810,7 +1820,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
             wheel.realTime.slipping = false;
         } else {
             const float capped =
-                    SignNonNegative(sideForce) * maximumSide;
+                    SignOfSideForce(sideForce) * maximumSide;
             sideForce =
                     (1.0f -
                      hip::facts::Tuning(configuration).gearedDrive.
@@ -1918,7 +1928,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
                             driveSideFrictionSlipBlend *
                             fabsf(sideForce);
             sideForce =
-                    SignNonNegative(sideForce) * blended;
+                    SignOfDriveSideForce(sideForce) * blended;
         }
         float sideTorque =
                 hip::facts::Tuning(configuration).gearedDrive.
@@ -2813,7 +2823,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
                     (1.0f -
                      hip::facts::Tuning(configuration).gearedDrive.
                              sideFrictionSlipBlend) *
-                            SignNonNegative(requested) * maximum +
+                            SignOfSideForce(requested) * maximum +
                     hip::facts::Tuning(configuration).gearedDrive.
                             sideFrictionSlipBlend *
                             requested;
@@ -2953,7 +2963,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
                             fabsf(requested);
             sideLimit += maximum;
             sideRequested += fabsf(requested);
-            requested = SignNonNegative(requested) * clipped;
+            requested = SignOfDriveSideForce(requested) * clipped;
             slipped = true;
         }
         float sideTorque =

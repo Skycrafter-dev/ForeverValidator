@@ -1,6 +1,7 @@
-// Twin collision for a car whose size changes during the race (a clip or a trigger of a TMUnlimiter map): a stage
-// for each size over the same world, picked by the car's setup. A cache that another size's stage filled counts as
-// empty (the stages' owner keys), and a map whose car keeps its size has none of this.
+// Twin collision for a car whose shapes change during the race (a clip or a trigger of a TMUnlimiter map gives it another
+// size or puts another car in its place): a stage for each set of shapes over the same world, picked by the car's setup. A
+// cache that another one's stage filled counts as empty (the stages' owner keys), and a map whose car keeps its shapes has
+// none of this. Only C's narrow phase knows spheres, so a car with some always has that one.
 // Header-only for the same reason as tw_collision_choice.h.
 #ifndef TW_ISA_SIZED_COLLISION_H
 #define TW_ISA_SIZED_COLLISION_H
@@ -58,11 +59,15 @@ private:
         }
         if (choice.useC) {
             auto stage = std::make_unique<collide_c::CcCollision>();
-            if (!stage->Init(view, car, error, choice.c, &c)) return nullptr;
+            collide_c::StageOptions options = choice.c;
+            options.noise = options.noise || car.HasSpheres();
+            if (!stage->Init(view, car, error, options, &c)) return nullptr;
             return stage;
         }
         auto stage = std::make_unique<collide::ExactCollision>();
-        if (!stage->Init(view, car, error, choice.b, &b)) return nullptr;
+        collide::CollideOptions options = choice.b;
+        if (car.HasSpheres()) options.narrow = &collide_c::noise::Narrow;
+        if (!stage->Init(view, car, error, options, &b)) return nullptr;
         return stage;
     }
     const step::CollisionStage &Of(const model::TwinState &s) const { return *ofSetup_[s.raceClips.setup]; }

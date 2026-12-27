@@ -1,7 +1,9 @@
 #include "format/replay/tmunlimiter_map_reader.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -347,7 +349,7 @@ bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
             return false;
         }
         if (value) entry.value = cursor.Real();
-        if (text) entry.blocks = cursor.Text();
+        if (text) entry.blocks = cursor.ShortText();
         if (effect) {
             entry.effect = *effect;
             out->push_back(std::move(entry));
@@ -558,8 +560,45 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
-TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
-                                           const TMUnlimiterArchive &archive) {
+std::vector<float> Reals(Cursor &cursor) {
+    std::vector<float> values(cursor.Count(MaximumEntries, 4u));
+    for (float &value : values) value = cursor.Real();
+    return values;
+}
+
+// The chunks of the game's curve (CFuncKeysReal), without a node's head.
+ReplayTuningCurveDefinition ReadCurve(Cursor &cursor) {
+    constexpr std::uint32_t Positions = 0x05002001u;
+    constexpr std::uint32_t Name = 0x05002003u;
+    constexpr std::uint32_t Values = 0x0501a001u;
+    constexpr std::uint32_t End = 0xfacade01u;
+    ReplayTuningCurveDefinition curve;
+    std::vector<float> positions;
+    std::vector<float> values;
+    for (std::uint32_t chunk = cursor.U32(); cursor.Good() && chunk != End;
+         chunk = cursor.U32()) {
+        if (chunk == Positions) {
+            positions = Reals(cursor);
+        } else if (chunk == Name) {
+            if (cursor.U32() != 0xffffffffu) cursor.Fail();
+        } else if (chunk == Values) {
+            values = Reals(cursor);
+            curve.interpolation = cursor.U32() == 1u
+                    ? ReplayTuningCurveInterpolation::Constant
+                    : ReplayTuningCurveInterpolation::Linear;
+        } else {
+            cursor.Fail();
+        }
+    }
+    if (positions.empty() || positions.size() != values.size()) cursor.Fail();
+    for (std::size_t index = 0u; index < positions.size() && cursor.Good();
+         ++index) {
+        curve.keys.push_back({positions[index], values[index]});
+    }
+    return curve;
+}
+
+TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor) {
     TMUnlimiterParameterSet set;
     set.name = cursor.Text();
     const std::uint32_t count = cursor.Count(MaximumEntries, 5u);
@@ -588,12 +627,7 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
         } else if (kind == 'l') {
             cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 4u)} * 4u);
         } else {
-            std::size_t offset = cursor.Offset();
-            if (!cursor.Good() || !archive.skipNode(&offset)) {
-                cursor.Fail();
-                break;
-            }
-            cursor.SetOffset(offset);
+            change.curve = ReadCurve(cursor);
         }
         set.changes.push_back(std::move(change));
     }
@@ -645,11 +679,30 @@ void ReadPlacement20(Cursor &cursor, std::uint32_t flags,
     if ((flags & 2u) != 0u) change.rotation = cursor.Real3();
     if ((flags & 4u) != 0u) change.scale = cursor.Real3();
     if ((flags & 8u) != 0u) {
-        const bool byScript = (cursor.U8() & 8u) != 0u;
-        contents |= TMUnlimiterMovingBlocks;
-        if (!byScript) {
-            cursor.Skip(std::size_t{cursor.Count(MaximumEntries, 28u)} * 28u);
+        const std::uint8_t kind = cursor.U8();
+        const std::uint8_t wave = kind & 7u;
+        if (wave > static_cast<std::uint8_t>(
+                           TMUnlimiterMotion::Wave::SawDown)) {
+            cursor.Fail();
+            return;
         }
+        contents |= TMUnlimiterMovingBlocks;
+        auto motion = std::make_shared<TMUnlimiterMotion>();
+        motion->wave = static_cast<TMUnlimiterMotion::Wave>(wave);
+        const bool byScript = (kind & 8u) != 0u;
+        motion->keys.resize(byScript ? 0u
+                                     : cursor.Count(MaximumEntries, 28u));
+        for (TMUnlimiterMotion::Key &key : motion->keys) {
+            key.timeMs = cursor.U32();
+            key.position = cursor.Real3();
+            key.rotation = cursor.Real3();
+        }
+        std::stable_sort(motion->keys.begin(), motion->keys.end(),
+                         [](const TMUnlimiterMotion::Key &left,
+                            const TMUnlimiterMotion::Key &right) {
+                             return left.timeMs < right.timeMs;
+                         });
+        change.motion = std::move(motion);
     }
 }
 
@@ -687,7 +740,7 @@ void ReadBlocks20(Cursor &cursor, const TMUnlimiterArchive &archive,
             ReadPlacement20(cursor, flags, trigger.change, moves);
             if ((flags & 0x10u) != 0u) SkipIndices(cursor);
             if (groups != 0u) {
-                contents |= moves;
+                if (moves != 0u) contents |= TMUnlimiterMovingTriggers;
                 data.clips.triggerBlocks.push_back(std::move(trigger));
             }
             continue;
@@ -877,6 +930,7 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     settings.noPylons = (flags & 0x10u) != 0u;
     settings.emptyTrackBase = (flags & 0x20u) != 0u;
     if ((flags & 0x80u) != 0u) settings.contents |= TMUnlimiterRandomStart;
+    settings.motionFromRaceStart = (flags & 0x200u) != 0u;
     if (settings.decoration != ETMUnlimiterDecoration::Nothing) {
         if ((flags & 4u) != 0u) settings.decorationOffset = cursor.Real3();
         if ((flags & 8u) != 0u) settings.decorationScale = cursor.Real3();
@@ -895,7 +949,7 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
-        data.clips.parameterSets.push_back(ReadParameterSet20(cursor, archive));
+        data.clips.parameterSets.push_back(ReadParameterSet20(cursor));
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
@@ -941,13 +995,15 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
     for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
          ++index) {
-        std::string ignored;
+        // Its name, its environment and its author.
+        std::string name;
         std::size_t offset = cursor.Offset();
-        if (!archive.readName(&offset, &ignored)) {
+        if (!archive.readName(&offset, &name)) {
             cursor.Fail();
             break;
         }
         cursor.SetOffset(offset);
+        if (index % 3u == 0u) data.clips.cars.push_back(std::move(name));
     }
     ReadBlocks20(cursor, archive, triggerGroups, data);
     return cursor.Good() && cursor.AtEnd();
@@ -1215,8 +1271,10 @@ bool CountsForOldIndex(const std::string &name, const std::string &collection,
 
 constexpr std::uint32_t ClipClass = 0x03079000u;
 constexpr std::uint32_t ClipFirstChunk = 0x03079004u;
-constexpr std::uint32_t ClipActionsChunk = 0x3f00300fu;
-constexpr std::uint32_t ClipScriptChunk = 0x3f00400fu;
+// The first 1.3 wrote them without the F at the end.
+constexpr std::uint32_t ClipActionsChunk = 0x3f003000u;
+constexpr std::uint32_t ClipScriptChunk = 0x3f004000u;
+constexpr std::uint32_t ClipChunkEnding = 0xfu;
 constexpr std::uint32_t SkippableChunk = 0x534b4950u;
 
 // Version 1.3 saves the actions of a clip inside the clip, right behind its
@@ -1233,7 +1291,10 @@ bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
             continue;
         }
         cursor.Skip(4u);
-        const std::uint32_t chunk = cursor.U32();
+        std::uint32_t chunk = cursor.U32();
+        if ((chunk & ClipChunkEnding) == ClipChunkEnding) {
+            chunk &= ~ClipChunkEnding;
+        }
         if ((chunk == ClipActionsChunk || chunk == ClipScriptChunk) &&
             cursor.U32() == SkippableChunk) {
             found = true;

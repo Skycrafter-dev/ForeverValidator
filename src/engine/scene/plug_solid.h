@@ -28,6 +28,10 @@ struct CPlugSolid : CPlug {
     void MakeTreeIdsUnique(void);
     void SetTree(CPlugTree *tree, int refreshFlags);
     void SetOwnedTree(std::unique_ptr<CPlugTree> tree, int refreshFlags);
+    // Puts a tree that was in a solid before in place of the one there is, and
+    // returns that one.
+    std::unique_ptr<CPlugTree> ExchangeTree(
+            std::unique_ptr<CPlugTree> tree) noexcept;
     void AddTree(CPlugTree *tree);
     void SetUseModel(int useModel);
     CPlugSolid *CreateModelInstance(void);

@@ -19,6 +19,7 @@ void ReplaySceneBlockPlacements::Clear() {
     dedicatedCollisionPlacements_.clear();
     pylonPlacements_.clear();
     installationStream_.clear();
+    knownMobils_.clear();
     retainedLogicalStartPlacements_.clear();
     nextInstallationOrdinal_ = 0u;
 }
@@ -40,6 +41,7 @@ void ReplaySceneBlockPlacements::AppendPylonMobil(
             nextInstallationOrdinal_++;
     ReplayScenePylonPlacement placement(mobil, worldIso, ordinal);
     pylonPlacements_.push_back(placement);
+    knownMobils_.insert(&mobil);
     installationStream_.emplace_back(std::move(placement));
 }
 
@@ -66,6 +68,7 @@ void ReplaySceneBlockPlacements::AppendBlock(
     if (hasDedicated) {
         dedicatedCollisionPlacements_.push_back(placement);
     }
+    placement.AddMobilsTo(&knownMobils_);
     installationStream_.emplace_back(std::move(placement));
 }
 
@@ -227,7 +230,7 @@ ReplaySceneBlockPlacements::InstallationStream() const {
 
 bool ReplaySceneBlockPlacements::ContainsMobil(
         const CSceneMobil *mobil) const {
-    return mobil != nullptr && std::any_of(
+    return mobil != nullptr && knownMobils_.count(mobil) != 0u && std::any_of(
             installationStream_.begin(),
             installationStream_.end(),
             [mobil](const ReplaySceneInstallation &installation) {

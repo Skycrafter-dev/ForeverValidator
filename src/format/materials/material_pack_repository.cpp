@@ -151,14 +151,16 @@ std::optional<ResolvedMaterialDefinition> MaterialPackRepository::ResolvePath(
     try {
         ResolvedMaterialDefinition resolved;
         resolved.material = *source;
-        const std::optional<DecorationTerrainModifierRemapPath> remap =
-                impl_->remaps.FindDecorationTerrainModifier(sourcePath);
-        if (!remap) {
-            return resolved;
+        if (const auto dirt =
+                    impl_->remaps.FindDecorationTerrainModifier(sourcePath)) {
+            resolved.remaps.terrainModifierDirt = impl_->Load(dirt->target);
         }
-        std::optional<MaterialAssetDefinition> target =
-                impl_->Load(remap->target);
-        resolved.remaps.terrainModifierDirt = std::move(target);
+        // A material its folder does not replace stays as it is.
+        if (const auto covered =
+                    impl_->remaps.FindCoveredTerrainModifier(sourcePath)) {
+            resolved.remaps.terrainModifierCovered =
+                    impl_->Load(covered->target);
+        }
         return resolved;
     } catch (const std::bad_alloc &) {
         return std::nullopt;

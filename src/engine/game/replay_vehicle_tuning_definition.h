@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "engine/core/gm_types.h"
@@ -276,5 +277,15 @@ struct ReplayVehicleTuningDefinition {
 };
 
 ReplayVehicleTuningDefinition MakeDefaultVehicleTuningDefinition();
+
+// The tunings in a car's tuning file. The game only uses the active one.
+struct VehicleTuningSet {
+    struct Named {
+        std::string name;
+        ReplayVehicleTuningDefinition tuning;
+    };
+    std::vector<Named> tunings;
+    std::uint32_t active = 0u;
+};
 
 #endif // TMNF_REPLAY_VEHICLE_TUNING_DEFINITION_H

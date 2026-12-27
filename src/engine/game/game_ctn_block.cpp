@@ -175,13 +175,14 @@ GmIso4 CGameCtnBlock::MobilLocation(void) const {
 GmIso4 CGameCtnBlock::PlacedLocation(void) const {
     GmIso4 location = MobilLocation();
     if (change_) {
-        ApplyTMUnlimiterChange(*change_, direction, location);
+        ApplyTMUnlimiterChange(*change_, location);
     }
     return location;
 }
 
-std::optional<GmMat3> CGameCtnBlock::BoundsRotation(void) const {
-    return change_ ? TMUnlimiterBoundsRotation(*change_, MobilLocation())
+std::optional<ScaledCorpusLocation> CGameCtnBlock::ScaledLocation(void) const {
+    return change_ ? TMUnlimiterScaledLocation(*change_, direction,
+                                               PlacedLocation())
                    : std::nullopt;
 }
 

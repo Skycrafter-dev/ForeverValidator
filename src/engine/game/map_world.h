@@ -1,6 +1,8 @@
 #ifndef TMNF_MAP_WORLD_H
 #define TMNF_MAP_WORLD_H
 
+#include "engine/game/tmunlimiter_map.h"
+
 #include <cstdint>
 
 // Which program builds the world from a map's blocks. TMUnlimiter is a mod
@@ -17,15 +19,27 @@ enum class EMapWorld : std::uint8_t {
     // last to the first. The order decides which one a wheel stands on where
     // two blocks have a surface in the same place, such as a boost on a road.
     TMUnlimiter13,
+    // Version 2.0 running a map of an older one: it builds the world as that
+    // version, but gives a respawning car its own parameters back before the
+    // game resets it, the others after that. Its magnets keep the strength that
+    // a clip gave them, and it makes the surfaces of scaled blocks itself.
+    TMUnlimiter20,
 };
 
 constexpr bool IsTMUnlimiterWorld(EMapWorld world) {
     return world != EMapWorld::Game;
 }
 
-constexpr bool CreatesLastBlockFirst(EMapWorld world) {
+constexpr bool IsTMUnlimiter13World(EMapWorld world) {
     return world == EMapWorld::TMUnlimiter13 ||
            world == EMapWorld::TMUnlimiter1302;
+}
+
+constexpr bool CreatesLastBlockFirst(EMapWorld world,
+                                     ETMUnlimiterVersion version) {
+    return IsTMUnlimiter13World(world) ||
+           (world == EMapWorld::TMUnlimiter20 &&
+            version == ETMUnlimiterVersion::V13);
 }
 
 #endif

@@ -58,6 +58,7 @@ struct DevWorld {
     const RankE *rankE;          // per rank: the plane prefilter's edge planes
     const float *iso;
     const OutRecG *outRec;
+    const float *normals;        // 3 per model triangle, the stored ones: only when a car has spheres (else null)
     std::uint32_t root;
     unsigned long long *stats;   // TW_GPU_DETECT_STATS: per-warp counters of the tick's calls (DetectAt), null otherwise
     int repeat;                  // TW_GPU_DETECT_REPEAT (measurement): each tick's detection runs this many times (1)
@@ -285,10 +286,11 @@ __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso,
 }
 
 // The narrow phase's payload: the unit-space contact back to world through FV's c2w / n2w (N::WorldPayload).
+template <bool kSpheres>
 __device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn, const V3 &S, V3 *oP, V3 *oN,
                                         V3 *oS) {
-    N::WorldPayload<float, bool>(mesh, back, V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]}, V3{car.irad[k][0], car.irad[k][1], car.irad[k][2]}, P,
-                                 Nn, S, w.k.dirEpsSq, oP, oN, oS);
+    N::WorldPayload<float, bool, kSpheres>(mesh, back, V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]}, V3{car.irad[k][0], car.irad[k][1], car.irad[k][2]}, P,
+                                 Nn, S, w.k.dirEpsSq, oP, oN, oS, &car.sphere[k]);
 }
 
 __device__ __forceinline__ void FillOutV(model::RespContact &o, const V3 &P, const V3 &Nw, const V3 &S, bool primary, const OutRecG &r, int k) {
@@ -532,8 +534,8 @@ __device__ __forceinline__ unsigned long long PlaneFilter(unsigned long long m, 
     return pass;
 }
 // Shape by shape over the candidates (rank << 8 | shape mask, in rank order): the plane prefilter, the narrow phase and
-// the merge on the fly.
-template <bool kCount>
+// the merge on the fly. kSpheres: shapes may be spheres (CarShapesG::sphere).
+template <bool kCount, bool kSpheres>
 __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &car, const I3 &carIso, const float absorb[4], const std::uint32_t *cand, int nc, unsigned shapes,
                                           std::uint32_t lost, GpuContacts &out, DetectCount *cnt) {
     constexpr int kMax = model::kRespMaxContacts;
@@ -614,7 +616,16 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
                 V3 vu[3];
                 for (int c = 0; c < 3; ++c) vu[c] = L::TPoint(f.m2u, V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]});
                 if constexpr (kCount) { if (second) ++cnt->second; else ++cnt->ucRuns; }
-                UnitContactW(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn);
+                if constexpr (kSpheres) {
+                    N::SphereTriangle<float> round{};
+                    if (car.sphere[k] > 0.0f) {
+                        const float *stored = w.normals + 3u * rd.w;
+                        round = N::SphereTriangleOf<float>(f.m2u, car.sphere[k], V3{stored[0], stored[1], stored[2]});
+                    }
+                    N::UnitContact<float, bool, true>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn, &round);
+                } else {
+                    UnitContactW(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn);
+                }
             }
             if (!second) {
                 if (!(face || feat)) continue;
@@ -626,7 +637,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
                 if (n >= kMax) { full = true; break; }
             }
             V3 oP, oN, oS;
-            Payload(w, car, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
+            Payload<kSpheres>(w, car, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
             if (second) {
                 int j = 0;
                 for (; j < np; ++j) {
@@ -650,8 +661,8 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
 // The walk with the union box over NodeQ nodes (children pushed last first; the leaves' records sorted by first rank, so
 // the ranks come out increasing); at a leaf, each rank whose quantized box meets the union box is tested exactly against
 // the 8 shape boxes, and one that meets a shape's box is a candidate (rank << 8 | shape mask); then ShapesOut.
-// car: w.car, or the shapes of a car of another size (DevPacks::shapes).
-template <bool kCount>
+// car: w.car, or the shapes of a car of another size or of another car (DevPacks::shapes).
+template <bool kCount, bool kSpheres = false>
 __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out, DetectCount *cnt) {
     const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
     Box box[8], u;
@@ -787,7 +798,7 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
             }
         }
     }
-    ShapesOut<kCount>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
+    ShapesOut<kCount, kSpheres>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
 }
 
 // Order-preserving keys for float min / max with __reduce_*_sync (integers); no NaN here.

@@ -10,28 +10,26 @@ ReplayRecordedInputOutcome ObserveReplayRecordedInputOutcome(
         const ReplayInputTimeline &timeline,
         std::uint32_t inputTimeBaseMs) {
     ReplayRecordedInputOutcome outcome;
-    const std::vector<ReplayInputEvent> &events = timeline.Events();
-    for (const ReplayInputEvent &event : events) {
-        if (event.timeMs >= inputTimeBaseMs &&
-            event.action == ReplayInputActionKind::Respawn &&
+    // The race ends with the first press of the finish. The file can go on after
+    // it: the game keeps recording while the player looks at the result.
+    for (const ReplayInputEvent &event : timeline.Events()) {
+        if (event.timeMs < inputTimeBaseMs) {
+            continue;
+        }
+        if (event.action == ReplayInputActionKind::Respawn &&
             event.value.IsActive()) {
             ++outcome.respawnCount;
         }
-    }
-
-    if (events.empty()) {
-        return outcome;
-    }
-    const ReplayInputEvent &finalEvent = events.back();
-    if (finalEvent.action != ReplayInputActionKind::FinishLine ||
-        !finalEvent.value.IsCanonicalPress() ||
-        finalEvent.timeMs < inputTimeBaseMs) {
-        return outcome;
-    }
-    const std::uint32_t elapsedMs = finalEvent.timeMs - inputTimeBaseMs;
-    if (elapsedMs <= static_cast<std::uint32_t>(
-                             std::numeric_limits<std::int32_t>::max())) {
-        outcome.finishRaceTimeMs = static_cast<std::int32_t>(elapsedMs);
+        if (event.action != ReplayInputActionKind::FinishLine ||
+            !event.value.IsCanonicalPress()) {
+            continue;
+        }
+        const std::uint32_t elapsedMs = event.timeMs - inputTimeBaseMs;
+        if (elapsedMs <= static_cast<std::uint32_t>(
+                                 std::numeric_limits<std::int32_t>::max())) {
+            outcome.finishRaceTimeMs = static_cast<std::int32_t>(elapsedMs);
+        }
+        break;
     }
     return outcome;
 }

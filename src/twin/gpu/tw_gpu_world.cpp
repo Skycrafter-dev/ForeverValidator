@@ -219,6 +219,7 @@ static CarShapesG ShapesOf(const collide::CarShapes &car) {
             out.hc[k][a] = std::nextafter(static_cast<float>(2.002 * std::sqrt(q)), 1e30f);
         }
         out.wheel[k] = sh.wheel;
+        out.sphere[k] = car.sphere[k];
     }
     return out;
 }

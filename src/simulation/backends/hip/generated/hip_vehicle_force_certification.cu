@@ -36,7 +36,7 @@ __global__ void ExecuteVehicleForceKernel(
     }
     if (beginEnvironment) {
         hip::environment::BeginForcePass(
-                state->body, configuration);
+                state->body, configuration, state->raceClips.gravity);
     }
     *status = static_cast<std::uint32_t>(
             hip::vehicle::ComputeForcesModel6(

@@ -77,3 +77,13 @@ RefineReplayFinishTime(const ReplayFinishSubstep &substep,
                              estimate)
                    : std::nullopt;
 }
+
+std::optional<forevervalidator::FinishTimeEstimate>
+ReplayFinishTimeAtTickStart(std::uint32_t tickTimeMs) {
+    if (tickTimeMs == 0u) return std::nullopt;
+    const std::uint64_t startNs =
+            static_cast<std::uint64_t>(tickTimeMs) *
+            NanosecondsPerMillisecond;
+    return forevervalidator::FinishTimeEstimate{
+            startNs - 1u, startNs, startNs};
+}

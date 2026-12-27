@@ -15,6 +15,7 @@ namespace tw::gpu::dev {
 // every shape, [25] those ranks, [26] edge rejects, [27] merged contacts, [28] leaf hits, [29] box pairs the phase-2 plane tests drop, [30] ranks UnionFront drops, [31] pairs the edge planes reject (sums over the lanes).
 // One call site of Detect (one inlined copy: two copies of the walk in the hot code cost instruction cache).
 __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+    if (w.normals != nullptr) return DetectSized(w, w.car, pos, R, absorb, out);   // the car may have spheres
     const bool st = w.stats != nullptr;
     if (!st) {
         for (int i = 0; i < w.repeat; ++i) Detect(w, pos, R, absorb, out);   // repeat (measurement): the same output each time
@@ -73,7 +74,7 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
 
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out) {
-    DetectT<false>(w, car, pos, R, absorb, out, nullptr);
+    DetectT<false, true>(w, car, pos, R, absorb, out, nullptr);
 }
 
 }  // namespace tw::gpu::dev

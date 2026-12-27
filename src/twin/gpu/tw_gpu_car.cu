@@ -60,7 +60,11 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
             !put(t.nextSetup, static_cast<std::size_t>(c.carCount) * t.sideEffectCount) || !put(t.clips, c.clipCount) ||
             !put(t.clipAtCell, cells) || !put(t.boxes, t.boxCount) || !put(t.boxGroups, c.boxGroupCount) ||
             !put(t.groups, c.groupCount) || !put(t.startDelays, t.startDelayCount) ||
-            !put(c.afterRespawn, c.afterRespawn != nullptr ? c.carCount : 0u))
+            !put(c.afterRespawn, c.afterRespawn != nullptr ? c.carCount : 0u) || !put(c.models, c.models != nullptr ? c.carCount : 0u) ||
+            !put(c.centreHeights, c.centreHeights != nullptr ? static_cast<std::size_t>(c.carCount) * MaximumRaceCars : 0u) ||
+            !put(t.carChangesOfAction,
+                 t.carChangesOfAction != nullptr ? static_cast<std::size_t>(c.carCount) * t.sideEffectCount : 0u) ||
+            !put(t.carChanges, c.carChangeCount) || !put(t.carPointHeightOfSetup, t.carPointHeightOfSetup != nullptr ? c.carCount : 0u))
             return false;
         c.cars = static_cast<const model::CarForceConsts *>(d->clipCars.ptr);
         if (c.shapes != nullptr) {
@@ -69,8 +73,26 @@ bool CarPacks::Upload(const model::CarForceConsts &car, const model::WaterZone *
                 !d->clipScales.Put(c.scales, sizeof(float) * c.carCount, error))
                 return false;
             d->shapes = static_cast<const CarShapesG *>(d->clipShapes.ptr);
-            d->scales = static_cast<const float *>(d->clipScales.ptr);
-            c.scales = d->scales;
+            c.scales = static_cast<const float *>(d->clipScales.ptr);
+        }
+        if (c.blocks != nullptr) {
+            model::MovingBlocks b = *c.blocks;
+            used = 0;
+            auto putBlocks = [&](auto &array, std::size_t count) {
+                using T = std::remove_reference_t<decltype(*array)>;
+                DevBuffer &buffer = d->blockTables[used++];
+                if (count == 0u) return true;   // (never read)
+                if (!buffer.Put(array, sizeof(T) * count, error)) return false;
+                array = static_cast<T *>(buffer.ptr);
+                return true;
+            };
+            if (!putBlocks(b.surfaces, b.surfaceCount) || !putBlocks(b.movers, b.moverCount) || !putBlocks(b.keys, b.keyCount) ||
+                !putBlocks(b.links, b.linkCount) || !putBlocks(b.cells, b.cellCount) || !putBlocks(b.tris, b.triCount) ||
+                !putBlocks(b.ticksWithoutFrame, b.tickWithoutFrameCount))
+                return false;
+            b.locate = nullptr;
+            if (!d->blocks.Put(&b, sizeof b, error)) return false;
+            c.blocks = static_cast<const model::MovingBlocks *>(d->blocks.ptr);
         }
         if (!d->clips.Put(&c, sizeof c, error)) return false;
         d->c = static_cast<const model::TwinRaceClips *>(d->clips.ptr);

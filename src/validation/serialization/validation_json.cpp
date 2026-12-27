@@ -255,6 +255,8 @@ void AppendValidationResultJson(
         json.Append(",\"map_world\":\"tmunlimiter-1.3.0.2\"");
     } else if (report.mapWorld == MapWorld::TMUnlimiter13) {
         json.Append(",\"map_world\":\"tmunlimiter-1.3\"");
+    } else if (report.mapWorld == MapWorld::TMUnlimiter20) {
+        json.Append(",\"map_world\":\"tmunlimiter-2.0\"");
     }
     if (!report.notSimulated.empty()) {
         json.Append(",\"tmunlimiter_not_simulated\":[");

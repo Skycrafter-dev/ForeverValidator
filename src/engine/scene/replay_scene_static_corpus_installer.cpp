@@ -80,10 +80,17 @@ StaticSolidPrototype PlacedSolid(const ReplaySceneBlockPlacement &placement,
             : prototype;
 }
 
-float ForwardLength(const ReplaySceneBlockPlacement &placement) {
-    const std::optional<TMUnlimiterBlockChange> &change =
-            placement.Block().Change();
-    return change ? TMUnlimiterForwardLength(*change) : 1.0f;
+// What the block's change gives each of its models, beside the solid.
+void SetChange(const ReplaySceneBlockPlacement &placement,
+               StaticSceneModel &model) {
+    model.SetScaledLocation(placement.ScaledLocation());
+    if (const std::optional<TMUnlimiterBlockChange> &change =
+                placement.Block().Change()) {
+        model.SetForwardLength(TMUnlimiterForwardLength(*change));
+        if (change->motion != nullptr) {
+            model.SetMover({change->motion, placement.WorldIso()});
+        }
+    }
 }
 
 bool AddCompositeModel(
@@ -107,8 +114,12 @@ bool AddCompositeModel(
     }
     StaticSceneModel model(std::move(prototype), worldIso, purpose);
     model.SetProvenance(std::move(provenance));
-    model.SetForwardLength(ForwardLength(placement));
-    model.SetBoundsRotation(placement.BoundsRotation());
+    SetChange(placement, model);
+    // Version 2.0 leaves the size of the helper alone.
+    if (purpose == StaticScenePurpose::Helper && placement.Block().Change() &&
+        placement.Block().Change()->version == ETMUnlimiterVersion::V20) {
+        model.SetScaledLocation(std::nullopt);
+    }
     return models.Add(std::move(model));
 }
 
@@ -179,6 +190,12 @@ bool AddCheckpointTriggerModel(
     model.SetItemProperties(placement.CheckpointTriggerProperties());
     model.SetCheckpoint(placement.CheckpointIdentity(),
                         placement.BlockSpawnIso());
+    model.SetScaledLocation(placement.CheckpointTriggerScaledLocation());
+    const std::optional<TMUnlimiterBlockChange> &change =
+            placement.Block().Change();
+    if (change.has_value() && change->motion != nullptr) {
+        model.SetMover({change->motion, placement.WorldIso()});
+    }
     return models.Add(std::move(model));
 }
 
@@ -202,8 +219,7 @@ bool AddSubMobilModels(
                 BlockPurpose(placement, StaticScenePurpose::SubMobil));
         model.SetProvenance(
                 BlockProvenance(placement, componentIndex++));
-        model.SetForwardLength(ForwardLength(placement));
-        model.SetBoundsRotation(placement.BoundsRotation());
+        SetChange(placement, model);
         if (!models.Add(std::move(model))) {
             return false;
         }
@@ -246,8 +262,7 @@ bool AddBlockPlacement(
                                       placement,
                                       StaticScenePurpose::PlacedBlock));
             model.SetProvenance(BlockProvenance(placement));
-            model.SetForwardLength(ForwardLength(placement));
-            model.SetBoundsRotation(placement.BoundsRotation());
+            SetChange(placement, model);
             if (isDedicatedCollision) {
                 const std::optional<CHmsItem::Properties> properties =
                         placement.DedicatedCollisionProperties();

@@ -1,6 +1,7 @@
 #ifndef TMNF_REPLAY_MAP_SCENE_H
 #define TMNF_REPLAY_MAP_SCENE_H
 
+#include <cstdint>
 #include <memory>
 
 #include "engine/physics/collision/hms_collision_manager.h"
@@ -44,6 +45,9 @@ public:
             CSceneVehicleCar *vehicle,
             CTrackManiaRace &race,
             CHmsCollisionManagerSZone *&selectedZone);
+    // Puts the blocks that move where they are when their clock shows this
+    // time.
+    void MoveBlocks(std::uint32_t clockMs);
     bool FirstStartLineSpawnLocation(GmIso4 &location) const;
     // The installed static models (twin world compile, docs/twin/m2-world.md).
     const StaticSceneModelCollection &Models() const noexcept { return models_; }

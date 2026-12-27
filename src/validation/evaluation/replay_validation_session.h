@@ -14,6 +14,13 @@ struct ReplaySimulationDefinition;
 class ReplayFile;
 class ReplaySimulationSession;
 
+// The recorded positions at the times of the race. `own` holds them when they
+// are not the file's as they are.
+const ReplayGhostTrajectory &RecordedPositions(
+        const ReplayFile &replayFile,
+        const ReplayValidationConfiguration &configuration,
+        ReplayGhostTrajectory *own);
+
 class ReplayValidationReplay {
 public:
     ReplayValidationReplay(const ReplayInputTimeline &inputTimeline,

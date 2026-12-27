@@ -347,20 +347,7 @@ std::unique_ptr<GmSurfMesh> GmSurfMesh::CloneScaled(
     for (GmVec3 &vertex : clone->vertices) {
         vertex = scaled(vertex);
     }
-    // TMUnlimiter's own normal: it divides by the length where the game
-    // multiplies by its inverse, and leaves the plane's distance.
-    for (GmSurfMeshTriangle &triangle : clone->triangles) {
-        const GmVec3 &corner = clone->vertices[triangle.vertexIndex[0]];
-        const GmVec3 a = GmMath::Subtract(
-                clone->vertices[triangle.vertexIndex[1]], corner);
-        const GmVec3 b = GmMath::Subtract(
-                clone->vertices[triangle.vertexIndex[2]], corner);
-        const float x = a.y * b.z - a.z * b.y;
-        const float y = a.z * b.x - a.x * b.z;
-        const float z = a.x * b.y - a.y * b.x;
-        const float length = CIsqrt(x * x + y * y + z * z);
-        triangle.normal = {x / length, y / length, z / length};
-    }
+    clone->RefreshScaledNormals();
     // The boxes keep their order and grow with the vertices.
     for (GmMeshOctreeCell &cell : clone->octreeCells) {
         GmBoxAligned bounds = cell.Bounds();
@@ -369,6 +356,53 @@ std::unique_ptr<GmSurfMesh> GmSurfMesh::CloneScaled(
         cell.SetBounds(bounds);
     }
     return clone;
+}
+
+std::unique_ptr<GmSurfMesh> GmSurfMesh::CloneScaledThrough(
+        const GmMat3 &toScaled,
+        const GmVec3 &scale) const {
+    GmIso4 there;
+    there.SetIdentity();
+    there.rotation = toScaled;
+    GmIso4 scaling;
+    scaling.SetIdentity();
+    scaling.rotation.basisX.x = scale.x;
+    scaling.rotation.basisY.y = scale.y;
+    scaling.rotation.basisZ.z = scale.z;
+    GmIso4 back;
+    back.SetInverse(there);
+    auto clone = std::make_unique<GmSurfMesh>(*this);
+    for (GmVec3 &vertex : clone->vertices) {
+        vertex.Mult(there);
+        vertex.Mult(scaling);
+        vertex.Mult(back);
+    }
+    clone->RefreshScaledNormals();
+    for (GmMeshOctreeCell &cell : clone->octreeCells) {
+        GmBoxAligned bounds = cell.Bounds();
+        bounds.Mult(there);
+        bounds.Mult(scaling);
+        bounds.Mult(back);
+        cell.SetBounds(bounds);
+    }
+    return clone;
+}
+
+// TMUnlimiter's own normal: it divides by the length where the game multiplies
+// by its inverse, and leaves the plane's distance.
+void GmSurfMesh::RefreshScaledNormals() {
+    for (GmSurfMeshTriangle &triangle : triangles) {
+        const GmVec3 &corner = vertices[triangle.vertexIndex[0]];
+        const GmVec3 a = GmMath::Subtract(
+                vertices[triangle.vertexIndex[1]], corner);
+        const GmVec3 b = GmMath::Subtract(
+                vertices[triangle.vertexIndex[2]], corner);
+        const float x = a.y * b.z - a.z * b.y;
+        const float y = a.z * b.x - a.x * b.z;
+        const float z = a.x * b.y - a.y * b.x;
+        const float length = CIsqrt(x * x + y * y + z * z);
+        triangle.normal = {x / length, y / length, z / length};
+    }
 }
 
 void GmSurfMesh::TransformByNOMat(const GmIso4 &transform) {

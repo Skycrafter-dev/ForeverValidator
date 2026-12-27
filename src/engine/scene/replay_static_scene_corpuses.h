@@ -51,9 +51,15 @@ public:
     StaticScenePurpose Purpose() const;
     const CHmsItem &Item() const;
     const CHmsCorpus &Corpus() const;
+    // Whether the body leaves its place during a race.
+    bool Moves() const;
+    // Puts it where it is when the blocks' clock shows this time.
+    void MoveTo(u32 clockMs);
 
 private:
     ReplayStaticCorpusBody body_;
+    std::optional<TMUnlimiterMover> mover_;
+    std::vector<tmunlimiter_motion::Key> motionKeys_;
     CGameCtnReplayCheckpointTrigger checkpointTrigger;
     StaticScenePurpose purpose = StaticScenePurpose::PlacedBlock;
     std::optional<
@@ -89,9 +95,12 @@ public:
     u32 InstallRaceTriggerHooks(ReplayCheckpointContactObserver &observer);
     ReplayStaticCorpus *CorpusAt(u32 index);
     const ReplayStaticCorpus *CorpusAt(u32 index) const;
+    void MoveTo(u32 clockMs);
 
 private:
     std::vector<std::unique_ptr<ReplayStaticCorpus>> corpuses;
+    // Those that move.
+    std::vector<ReplayStaticCorpus *> moving_;
 };
 
 class ReplayDedicatedCollisionCorpusCollection {
@@ -101,6 +110,7 @@ public:
     u32 Count() const;
     ReplayStaticCorpus *CorpusAt(u32 index);
     const ReplayStaticCorpus *CorpusAt(u32 index) const;
+    void MoveTo(u32 clockMs) { corpuses_.MoveTo(clockMs); }
 
 private:
     ReplayStaticCorpusCollection corpuses_;

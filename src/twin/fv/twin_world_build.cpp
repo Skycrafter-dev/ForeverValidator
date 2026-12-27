@@ -48,8 +48,17 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         if (diag) *diag = "twin world: missing static models or simulation definition";
         return false;
     }
-    // car pack + water (fv/compile_car.cpp)
+    // the scene (blocks that move need the car tables of clips)
     auto t0 = std::chrono::steady_clock::now();
+    auto scene = std::make_unique<sim::CudaHostScene>();
+    const auto sr = sim::BuildCudaHostScene(*src.models, scene.get(), TwinSceneBuildLimits());
+    if (sr != sim::CudaSceneBuildResult::Success) {
+        if (diag) *diag = std::string("twin world: BuildCudaHostScene failed: ") + sim::CudaSceneBuildResultName(sr);
+        return false;
+    }
+    out->sceneMs = MsSince(t0);
+    // car pack + water (fv/compile_car.cpp)
+    t0 = std::chrono::steady_clock::now();
     auto cfg = std::make_unique<sim::CudaHostStaticConfiguration>();
     const auto cr = sim::BuildCudaHostStaticConfiguration(*src.definition, cfg.get());
     if (cr != sim::CudaStaticConfigurationBuildResult::Success) {
@@ -62,7 +71,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         return false;
     }
     RaceClipCars cars;
-    if (!CompileRaceClipCars(*cfg, &cars, &why)) {
+    if (!CompileRaceClipCars(*cfg, !scene->movers.empty(), &cars, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
     }
@@ -75,6 +84,14 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipCarOrigins = std::move(cars.cars);
         out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
         if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
+        out->clipSetupsLeftAs = std::move(cars.leftAs);
+        out->clipCarModels = std::move(cars.models);
+        out->clipCentreHeights = std::move(cars.centreHeights);
+        if (!out->clipCarModels.empty()) {
+            out->clips.models = out->clipCarModels.data();
+            out->clips.centreHeights = out->clipCentreHeights.data();
+        }
+        out->clips.raceClockMs = cfg->raceClockMs;
         if (!out->clipShapes.empty()) {
             out->clips.shapes = out->clipShapes.data();
             out->clips.scales = out->clipScales.data();
@@ -83,10 +100,13 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipPlan.nextSetup = std::move(cars.next);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
+        out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
+        out->clips.resetsBeforeRespawn = out->clipPlan.resetsBeforeRespawn ? 1u : 0u;
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
         out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
+        out->clips.carChangeCount = static_cast<std::uint32_t>(out->clipPlan.carChanges.size());
         out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
     }
     if (!CompileWaterZone(*cfg, &out->water, &out->waterCells, &why)) {
@@ -97,14 +117,6 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     out->carMs = MsSince(t0);
 
     // world package (fv/compile_world.cpp)
-    t0 = std::chrono::steady_clock::now();
-    auto scene = std::make_unique<sim::CudaHostScene>();
-    const auto sr = sim::BuildCudaHostScene(*src.models, scene.get(), TwinSceneBuildLimits());
-    if (sr != sim::CudaSceneBuildResult::Success) {
-        if (diag) *diag = std::string("twin world: BuildCudaHostScene failed: ") + sim::CudaSceneBuildResultName(sr);
-        return false;
-    }
-    out->sceneMs = MsSince(t0);
     t0 = std::chrono::steady_clock::now();
     WorldCompileInputs in;
     in.scene = scene.get();
@@ -134,6 +146,10 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         if (diag) *diag = "twin collision: " + cch::UnknownDiagnostic(stageName);
         return false;
     }
+    if (!scene->movers.empty()) {
+        if (!CompileMovingBlocks(*scene, *cfg, out->view, &out->movingBlocks, diag)) return false;
+        out->clips.blocks = &out->movingBlocks.blocks;
+    }
     if (!out->collision.Init(out->view, out->shapes, &why, choice.b)) {
         if (diag) *diag = "twin collision: " + why;
         return false;
@@ -159,6 +175,11 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         }
     }
     out->useC = choice.useC;
+    if (out->clips.blocks != nullptr) {
+        auto moving = std::make_unique<tw::collide::MovingCollision>();
+        moving->Init(*out->StillStage(), out->collision, out->clips);
+        out->collisionMoving = std::move(moving);
+    }
     out->collisionName = choice.name;
     out->worldMs = MsSince(t0);
 
@@ -249,7 +270,7 @@ bool ImportSandboxState(const twin::TwinWorld &world, const forevervalidator::ex
         if (diag) *diag = "twin import: the sandbox state has no runtime clone";
         return false;
     }
-    return ImportFvClone(world, *clone, 0u, out, diag);
+    return ImportFvClone(world, *clone, out, diag);
 }
 
 }  // namespace tw::fv

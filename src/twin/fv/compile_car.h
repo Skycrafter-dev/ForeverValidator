@@ -4,11 +4,13 @@
 #ifndef TW_FV_COMPILE_CAR_H
 #define TW_FV_COMPILE_CAR_H
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "car_force_consts.h"
+#include "engine/game/race_car_setup.h"
 
 namespace forevervalidator::simulation {
 struct CudaHostStaticConfiguration;
@@ -17,7 +19,8 @@ struct CudaHostStaticConfiguration;
 namespace tw::fv {
 
 // Fills `out`. Refuses (returns false, reason in `diag`) anything the kernel
-// does not model: handling model != 5, wheel force mode != 2, != 4 wheels,
+// does not model: a handling model other than GearedDrive (5) or, of a car that
+// triggers bring, Lateral (1), wheel force mode != 2, != 4 wheels,
 // non-diagonal body inertia, Ball force fields, non-power-of-two fake-contact
 // periods, curves above 15 keys or unsorted. Model 6 paths that never fire for
 // StadiumCar (side-speed kill for lateralForceScale < 0, large steer angles,
@@ -33,14 +36,24 @@ struct RaceClipCars {
         std::uint32_t setup;    // its number in RaceClipPlan
         std::uint32_t body;     // the setup that its mass, centre of mass, inertia and angular damping are from
         std::uint32_t engine;   // the setup that its engine's limit is from
-        bool operator==(const Car &o) const { return setup == o.setup && body == o.body && engine == o.engine; }
+        // The setup (leftAs) that each other car model (RaceCarSetup::car) was left in, when triggers put one in place
+        // of another; 0 for its own.
+        std::array<std::uint32_t, MaximumRaceCars> left;
+        bool operator==(const Car &o) const {
+            return setup == o.setup && body == o.body && engine == o.engine && left == o.left;
+        }
     };
     std::vector<Car> cars;
     std::vector<tw::model::CarForceConsts> constants;   // of each
     std::vector<std::uint32_t> next;                    // [car * actions + action], as RaceClipPlan::nextSetup
     std::vector<std::uint32_t> afterRespawn;            // of each; empty: always the original car
+    // TwinRaceClips::models and centreHeights; empty unless there are other car models.
+    std::vector<std::uint8_t> models;
+    std::vector<float> centreHeights;
+    std::vector<std::uint32_t> leftAs;                  // of each setup of the plan: the one that Car::left counts it as
 };
-bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, RaceClipCars *out,
+// always: the original car even without clips (a map whose blocks move).
+bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, bool always, RaceClipCars *out,
                          std::string *diag);
 
 // Water zone cells are copied into `cells` (the zone points into it).

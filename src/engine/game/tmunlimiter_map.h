@@ -2,6 +2,8 @@
 #define TMNF_TMUNLIMITER_MAP_H
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include "engine/core/gm_types.h"
 
@@ -30,6 +32,8 @@ enum ETMUnlimiterContent : std::uint32_t {
     TMUnlimiterRandomStart = 1u << 6,
     // Mod data this reader does not know.
     TMUnlimiterUnknown = 1u << 7,
+    // Triggers that move like blocks.
+    TMUnlimiterMovingTriggers = 1u << 8,
 };
 
 // Block types that players made count as this environment's in every map.
@@ -54,12 +58,35 @@ enum class ETMUnlimiterRespawn : std::uint8_t {
     Never,
 };
 
+// How a block of version 2.0 moves, in its own axes, over and over.
+struct TMUnlimiterMotion {
+    enum class Wave : std::uint8_t {
+        Sine,
+        Triangle,
+        Square,
+        SawUp,
+        SawDown,
+    };
+    struct Key {
+        std::uint32_t timeMs = 0u;
+        GmVec3 position{0.0f, 0.0f, 0.0f};  // metres
+        GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
+    };
+    // How the time runs through the keys.
+    Wave wave = Wave::Sine;
+    // In the order of their times. Without keys only a script moves the block.
+    std::vector<Key> keys;
+};
+
 // How a block differs from the one the game would place.
 struct TMUnlimiterBlockChange {
     // The version whose rules place the block; the versions differ.
     ETMUnlimiterVersion version = ETMUnlimiterVersion::V13;
     // As version 1.3.0.2 does (EMapWorld::TMUnlimiter1302).
     bool roundsAnglesOnce = false;
+    // Version 2.0 places a block of an older one (EMapWorld::TMUnlimiter20): as
+    // that version did, but for the last digits of a scaled block's shapes.
+    bool placedByV20 = false;
     GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
     GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
     GmVec3 scale{1.0f, 1.0f, 1.0f};
@@ -79,6 +106,8 @@ struct TMUnlimiterBlockChange {
     bool noCollision = false;
     // Only the picture is gone.
     bool invisible = false;
+    // Null for a block that stays where it is.
+    std::shared_ptr<const TMUnlimiterMotion> motion;
 
     bool Any() const {
         return offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f ||
@@ -88,7 +117,7 @@ struct TMUnlimiterBlockChange {
                vanillaTerrain || classicMode ||
                spawn != ETMUnlimiterSpawn::Game ||
                respawn != ETMUnlimiterRespawn::Game || noTrigger ||
-               noCheckpoint || noCollision || invisible;
+               noCheckpoint || noCollision || invisible || motion != nullptr;
     }
 };
 
@@ -110,6 +139,9 @@ struct TMUnlimiterMapSettings {
     bool vanillaMode = false;
     bool noPylons = false;
     bool emptyTrackBase = false;
+    // Blocks move by the time of the race, not by the clock that runs since the
+    // map was opened.
+    bool motionFromRaceStart = false;
     // Terrain placed as blocks is stored where it goes. Otherwise its zone's
     // height has to be taken off first.
     bool terrainStoredInPlace = false;

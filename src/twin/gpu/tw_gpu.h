@@ -117,9 +117,10 @@ public:
     ~CollisionPacks();
     CollisionPacks(const CollisionPacks &) = delete;
     CollisionPacks &operator=(const CollisionPacks &) = delete;
-    // built: BuildHostWorld's result for this view and car, made earlier (null: built here)
+    // built: BuildHostWorld's result for this view and car, made earlier (null: built here); storedNormals: a car that
+    // clips can bring has spheres (this one's are seen here)
     bool Upload(const world::WorldPackView &view, const collide::CarShapes &car, std::string *error,
-                const HostWorld *built = nullptr);
+                const HostWorld *built = nullptr, bool storedNormals = false);
     std::size_t Bytes() const;
     // TW_GPU_DETECT_STATS at Upload: the tick's detections' per-warp counters since then (tw_gpu_k_detect.cu DetectAt)
     static constexpr int kDetectStats = 32;   // TW_GPU_DETECT_STATS counters (tw_gpu_k_detect.cu DetectAt)

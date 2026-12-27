@@ -75,7 +75,13 @@ bool PackCudaScene(
             !AppendSection(source.octreeCells, bytes,
                            packed.octreeCells) ||
             !AppendSection(source.accelerationCells, bytes,
-                           packed.accelerationCells)) {
+                           packed.accelerationCells) ||
+            !AppendSection(source.movers, bytes, packed.movers) ||
+            !AppendSection(source.motionKeys, bytes, packed.motionKeys) ||
+            !AppendSection(source.surfaceMotions, bytes,
+                           packed.surfaceMotions) ||
+            !AppendSection(source.motionLinks, bytes,
+                           packed.motionLinks)) {
             return false;
         }
         packed.totalSize = bytes.size();

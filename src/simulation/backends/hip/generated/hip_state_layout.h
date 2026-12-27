@@ -236,6 +236,13 @@ struct HipRaceState : HipRacePhysicsState {
 
 // What the map's race clips did to the car so far: RaceClipProgress and the
 // start of the race, without padding.
+// ReplayPhysicsWorld::RuntimeClone without its blockClockMs, which the Vulkan
+// programs do not know (HipRaceClipState).
+struct HipWorldState {
+    std::uint32_t schemePeriodMs = 0u;
+    std::uint32_t tickTimeMs = 0u;
+};
+
 struct HipRaceClipState {
     std::uint64_t started = 0u;
     std::uint32_t setup = 0u;
@@ -245,6 +252,17 @@ struct HipRaceClipState {
     std::uint32_t raceStarted = 0u;
     std::uint32_t raceStartTimeMs = 0u;
     float carScale = 1.0f;  // of the setup
+    GmVec3 gravity{0.0f, -10.0f, 0.0f};  // ReplayVehicleSimulation::Gravity
+    // ReplayPhysicsWorld::RuntimeClone::blockClockMs
+    std::uint32_t blockClockMs = 0u;
+    // Whether the car looks for moving triggers in this step: it was not
+    // standing when the step began.
+    std::uint32_t meetsMovingTriggers = 0u;
+    // The car came during the last step and does not get the next one's keys.
+    std::uint16_t missesControls = 0u;
+    std::uint16_t car = 0u;  // of the setup
+    // ReplayVehicleSimulation::RuntimeClone::parkedSetups
+    std::uint16_t parkedSetups[MaximumRaceCars] = {};
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;
@@ -272,7 +290,7 @@ struct HipCandidatePhysicsState {
     std::uint32_t validationSeed = 0u;
     std::uint32_t randomState = 1u;
     std::uint64_t controlCursor = 0u;
-    ReplayPhysicsWorld::RuntimeClone world{};
+    HipWorldState world{};
     HipDynamicBodyState body{};
     HipVehicleState vehicle{};
     HipRacePhysicsState race{};

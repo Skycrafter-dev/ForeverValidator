@@ -466,6 +466,8 @@ enum class MapWorld : std::uint8_t {
     TMUnlimiter1302,
     // As its version 1.3, which creates the blocks in the opposite order.
     TMUnlimiter13,
+    // As its version 2.0 runs a map of an older one.
+    TMUnlimiter20,
 };
 
 // What TMUnlimiter can put into a map beyond the game's own content.
@@ -477,6 +479,9 @@ enum class TMUnlimiterFeature : std::uint8_t {
     Triggers,      // clips and triggers that change the car or the world
     Scripts,
     RandomStart,  // the race starts at one of several start lines
+    // Their pull depends on when the game drew each frame, which no replay
+    // tells. Simulated as if one was drawn right at every tick.
+    Magnets,
     Unknown,      // mod data of a version this library does not know
 };
 

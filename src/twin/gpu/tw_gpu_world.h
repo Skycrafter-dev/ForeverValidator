@@ -63,7 +63,7 @@ struct alignas(64) RankN {
     float plane[4];
     std::uint32_t instance, tri;
     float v[9];
-    std::uint32_t pad;
+    std::uint32_t modelTri;  // of its stored normal (DevWorld::normals), else not read
 };
 static_assert(sizeof(RankN) == 64, "RankN: half a line");
 
@@ -94,6 +94,7 @@ struct CarShapesG {
     float hc[8][3];     // 2.002 x the ellipsoid's half extents along the car's axes, sqrt(sum_i rad_i^2 lr_{i,a}^2), rounded up:
                         // phase 2's front test (BoxPlaneMask)
     std::int32_t wheel[8];   // canonical wheel of a wheel shape (absorb index), -1 for a body shape
+    float sphere[8];         // collide::CarShapes::sphere: read by DetectSized only
 };
 
 struct CollisionConsts {

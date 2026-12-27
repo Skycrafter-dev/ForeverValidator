@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "engine/core/gm_types.h"
+#include "engine/physics/dynamics/scaled_corpus_location.h"
 #include "engine/game/tmunlimiter_map.h"
 #include "engine/resources/static_solid_asset.h"
 
@@ -23,20 +24,26 @@ enum class TMUnlimiterBlockPart {
     Helper,
 };
 
+// An angle in radians with the last digits the mod gets.
+float TMUnlimiterRadians(float degrees);
+
 // Whether version 1.3.0.2 turns the block to other last digits than the others.
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change);
 
+// Whether version 2.0 places the block of a 1.3 map with other last digits.
+bool TMUnlimiter20PlacesDifferently(const TMUnlimiterBlockChange &change);
+
 // Changes the location the game gives a block's model.
 void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
-                            ECardinalDir direction,
                             GmIso4 &location);
 
-// The rotation the boxes around a block's shapes are made with, when it is not
-// the one of its location. 1.3 writes the location of a scaled block again,
-// with a rounded quarter turn, after the game has made the boxes.
-std::optional<GmMat3> TMUnlimiterBoundsRotation(
+// Where the shapes of a scaled block go. The mod leaves the scale in the block's
+// location, and turns the shapes again without it after the game has placed
+// them. `location` is where the change puts the block.
+std::optional<ScaledCorpusLocation> TMUnlimiterScaledLocation(
         const TMUnlimiterBlockChange &change,
-        const GmIso4 &gameLocation);
+        ECardinalDir direction,
+        const GmIso4 &location);
 
 // How long the block's own forward axis is in the race: 1.3 and 2.0 leave the
 // scale in it, so a boost of a block stretched to five times its length is five

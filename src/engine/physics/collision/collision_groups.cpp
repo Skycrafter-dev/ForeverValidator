@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "engine/core/cmw_nod.h"
@@ -10,6 +12,7 @@
 #include "engine/physics/collision/gm_collision_buffer.h"
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/collision/hms_collision_manager.h"
+#include "engine/physics/collision/static_surface_placement.h"
 #include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/physics/dynamics/hms_item.h"
@@ -196,14 +199,13 @@ void CHmsCollisionManager::SGroup::AddCorpus(CHmsCorpus *corpus) {
 
 
 void CHmsCollisionManager::SGroup::ClearAllStatic() {
+    std::unordered_set<const CHmsCorpus *> moving;
+    moving.reserve(movingCorpuses.size());
+    for (const MovingCorpusState &state : movingCorpuses) {
+        moving.insert(state.corpus);
+    }
     for (CHmsCorpus *corpus : allCorpuses) {
-        const auto moving = std::find_if(
-                movingCorpuses.begin(),
-                movingCorpuses.end(),
-                [corpus](const MovingCorpusState &state) {
-                    return state.corpus == corpus;
-                });
-        if (moving == movingCorpuses.end()) {
+        if (moving.insert(corpus).second) {
             AddNonStaticCorpus(corpus);
         }
     }
@@ -214,25 +216,19 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
         CHmsCorpus *corpus,
         CPlugTree *tree,
         const GmIso4 &parentIso,
-        const GmIso4 *parentBoundsIso,
+        const StaticTreePath *parents,
         std::vector<SColOctreeCell> &staticSurfaceRecords) {
     if (!tree->HasWorldBox()) {
         return;
     }
 
     GmIso4 iso;
-    GmIso4 boundsIso;
     if (tree->HasLocalTransform()) {
         iso.SetMult(tree->LocalIso(), parentIso);
-        if (parentBoundsIso != nullptr) {
-            boundsIso.SetMult(tree->LocalIso(), *parentBoundsIso);
-        }
     } else {
         iso = parentIso;
-        if (parentBoundsIso != nullptr) {
-            boundsIso = *parentBoundsIso;
-        }
     }
+    const StaticTreePath path{tree, parents};
 
     u32 childCount = tree->GetChildCount();
     for (u32 childIndex = 0; childIndex < childCount; childIndex++) {
@@ -240,7 +236,7 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
             corpus,
             tree->GetChild(childIndex),
             iso,
-            parentBoundsIso != nullptr ? &boundsIso : nullptr,
+            &path,
             staticSurfaceRecords);
     }
 
@@ -253,8 +249,11 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
     }
 
     GmBoxAligned bounds;
-    bounds.SetMult(surface->GeomBox(),
-                   parentBoundsIso != nullptr ? boundsIso : iso);
+    bounds.SetMult(surface->GeomBox(), iso);
+    if (const std::optional<ScaledCorpusLocation> &scaled =
+                corpus->ScaledLocation()) {
+        PlaceScaledSurface(*scaled, path, surface->GeomBox(), iso, bounds);
+    }
     staticSurfaceRecords.push_back(SColOctreeCell::Surface(
             bounds, iso, *surface, *tree, *corpus));
 }
@@ -317,24 +316,40 @@ void CHmsCollisionManager::SGroup::UpdateStaticCollisionTrees(int mode) {
 
     ClearAllStatic();
 
+    // Where each body stands in the moving list, so that a map of many
+    // thousand blocks does not search the list for every one of them.
+    std::unordered_map<const CHmsCorpus *, std::size_t> places;
+    places.reserve(movingCorpuses.size());
+    for (std::size_t place = 0u; place < movingCorpuses.size(); ++place) {
+        places.emplace(movingCorpuses[place].corpus, place);
+    }
+
     std::vector<SColOctreeCell> staticSurfaceRecords;
     for (CHmsCorpus *corpus : allCorpuses) {
         if (!corpus->Item()->HasStaticCollisionTree()) {
             continue;
         }
 
-        RemoveNonStaticCorpus(corpus);
-
-        GmIso4 corpusIso = *corpus->VirtualLocationIso();
-        GmIso4 boundsIso = corpusIso;
-        if (corpus->BoundsRotation()) {
-            boundsIso.rotation = *corpus->BoundsRotation();
+        // As RemoveNonStaticCorpus: the last one takes the free place.
+        if (const auto found = places.find(corpus); found != places.end()) {
+            const std::size_t place = found->second;
+            places.erase(found);
+            UnregisterCollisionPairsFor(*corpus);
+            if (place + 1u != movingCorpuses.size()) {
+                movingCorpuses[place] = movingCorpuses.back();
+                places[movingCorpuses[place].corpus] = place;
+            }
+            movingCorpuses.pop_back();
         }
+
+        const GmIso4 corpusIso = corpus->ScaledLocation()
+                                         ? corpus->ScaledLocation()->location
+                                         : *corpus->VirtualLocationIso();
         AddStaticSurfacesFromTree(
             corpus,
             corpus->CollisionTree(),
             corpusIso,
-            corpus->BoundsRotation() ? &boundsIso : nullptr,
+            nullptr,
             staticSurfaceRecords);
     }
 

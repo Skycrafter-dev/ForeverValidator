@@ -3,6 +3,7 @@
 
 #include "engine/core/engine_types.h"
 #include <stddef.h>
+#include <string>
 #include <vector>
 
 #include "format/vehicle_tuning/archive_ids.h"
@@ -35,6 +36,12 @@ private:
 class VehicleTuningArchiveDocument {
 public:
     int Load(const std::vector<unsigned char> &sourceBytes);
+    // The tuning to read, of those in the file. The one that is in use at first
+    // is ActiveIndex().
+    u32 ActiveIndex() const { return activeIndex; }
+    int Select(u32 index);
+    // The name of each tuning, in the file's order. Empty for one without.
+    std::vector<std::string> Names() const;
 
     u32 ReadU32At(size_t offset, int *ok) const;
     float ReadF32At(size_t offset, int *ok) const;
@@ -54,6 +61,7 @@ private:
     int ScanTuningChunkOffsets(std::vector<size_t> *offsets) const;
 
     std::vector<unsigned char> bytes;
+    std::vector<size_t> tuningOffsets;
     size_t bodyOffset = 0u;
     size_t activeStart = 0u;
     size_t activeEnd = 0u;

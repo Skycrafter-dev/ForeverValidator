@@ -2,6 +2,7 @@
 #include "simulation/replay/replay_challenge_factory.h"
 #include <algorithm>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "engine/game/game_ctn_collection.h"
@@ -30,25 +31,16 @@ bool ChallengeContainsBlock(const CGameCtnChallenge &challenge,
             });
 }
 
+// `index` is where the block stood in the challenge's list.
 bool CreateInitialBlockMobil(CGameCtnChallenge &challenge,
-                             CGameCtnBlock *block) {
-    if (!ChallengeContainsBlock(challenge, block)) {
+                             CGameCtnBlock *block,
+                             std::size_t index) {
+    const auto &blocks = challenge.Blocks();
+    if ((index >= blocks.size() || blocks[index].get() != block) &&
+        !ChallengeContainsBlock(challenge, block)) {
         return false;
     }
     challenge.CreateMobilForBlock(block);
-    return true;
-}
-
-bool QueueInitialBlockMobil(CGameCtnChallenge &challenge,
-                            CGameCtnBlock *block,
-                            bool mobilAlreadyCreated = false) {
-    if (!ChallengeContainsBlock(challenge, block)) {
-        return false;
-    }
-    if (!mobilAlreadyCreated) {
-        challenge.CreateMobilForBlock(block);
-    }
-    challenge.AddBlockToAddList(block);
     return true;
 }
 
@@ -212,7 +204,7 @@ bool InstallConstructedChallengeZones(
     // none, or that is higher than the pylons the game has models for.
     constexpr u32 HighestPylon = 15u;
     const bool noDefaultPylon =
-            IsTMUnlimiterWorld(challenge.World()) &&
+            challenge.BuiltByTMUnlimiter() &&
             (challenge.TMUnlimiter().noPylons ||
              decorationDefinition->mapSize.y -
                              decorationDefinition->defaultZoneHeight >
@@ -229,6 +221,8 @@ bool InstallConstructedChallengeZones(
             !scene.ConstructionZones().empty(),
             scene.DefaultPylonBlockInfo() != nullptr && !noDefaultPylon);
     challenge.CreateBlocksAndPylons();
+    const std::unordered_set<const CGameCtnBlock *> immediate(
+            immediateInitialMobils.begin(), immediateInitialMobils.end());
     for (u32 pass = 0u; pass < 2u; ++pass) {
         std::size_t index = 0u;
         while (index < challenge.Blocks().size()) {
@@ -251,11 +245,8 @@ bool InstallConstructedChallengeZones(
                 }
                 continue;
             }
-            if (pass != 0u &&
-                std::find(immediateInitialMobils.begin(),
-                          immediateInitialMobils.end(),
-                          block) != immediateInitialMobils.end() &&
-                CreateInitialBlockMobil(challenge, block)) {
+            if (pass != 0u && immediate.count(block) != 0u &&
+                CreateInitialBlockMobil(challenge, block, index)) {
                 // United snapshots this mobil before the next authored
                 // non-terrain block can alter the field-unit neighbourhood.
                 // The deferred add keeps the terrain-first queue order.
@@ -292,6 +283,7 @@ CGameCtnBlock *CreateConstructedBlock(
         change.version = challenge.TMUnlimiter().version;
         change.roundsAnglesOnce =
                 challenge.World() == EMapWorld::TMUnlimiter1302;
+        change.placedByV20 = challenge.World() == EMapWorld::TMUnlimiter20;
         block->SetChange(change);
     }
     block->SetMaterialRemaps(
@@ -446,14 +438,23 @@ void QueueInitialBlockMobils(
         const std::vector<CGameCtnBlock *> &authored,
         const std::vector<CGameCtnBlock *> &automaticBase,
         const std::vector<CGameCtnBlock *> &alreadyCreated) {
-    const auto queue = [&challenge,
-                        &alreadyCreated](CGameCtnBlock *block) {
-        const bool mobilAlreadyCreated =
-                std::find(alreadyCreated.begin(),
-                          alreadyCreated.end(),
-                          block) != alreadyCreated.end();
-        (void)QueueInitialBlockMobil(
-                challenge, block, mobilAlreadyCreated);
+    const std::unordered_set<const CGameCtnBlock *> created(
+            alreadyCreated.begin(), alreadyCreated.end());
+    // Creating a mobil removes no block.
+    std::unordered_set<const CGameCtnBlock *> present;
+    present.reserve(challenge.Blocks().size());
+    for (const std::unique_ptr<CGameCtnBlock> &owned : challenge.Blocks()) {
+        present.insert(owned.get());
+    }
+    const auto queue = [&challenge, &created,
+                        &present](CGameCtnBlock *block) {
+        if (present.count(block) == 0u) {
+            return;
+        }
+        if (created.count(block) == 0u) {
+            challenge.CreateMobilForBlock(block);
+        }
+        challenge.AddBlockToAddList(block);
     };
 
     // United queues authored Flat/Frontier terrain, default terrain fill,
@@ -624,15 +625,15 @@ bool BuildReplayChallenge(
                             createdInitialMobils);
     SynchronizeColumnTerrainModifiers(*challenge);
 
-    const auto rejectedCount = [&removedInitialBlocks](
+    const std::unordered_set<const CGameCtnBlock *> removed(
+            removedInitialBlocks.begin(), removedInitialBlocks.end());
+    const auto rejectedCount = [&removed](
             const std::vector<CGameCtnBlock *> &blocks) {
         return static_cast<u32>(std::count_if(
                 blocks.begin(),
                 blocks.end(),
-                [&removedInitialBlocks](CGameCtnBlock *block) {
-                    return std::find(removedInitialBlocks.begin(),
-                                     removedInitialBlocks.end(),
-                                     block) != removedInitialBlocks.end();
+                [&removed](const CGameCtnBlock *block) {
+                    return removed.count(block) != 0u;
                 }));
     };
     const u32 rejectedAuthored = rejectedCount(authored);

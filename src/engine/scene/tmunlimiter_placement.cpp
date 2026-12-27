@@ -125,17 +125,19 @@ void ScaleSolidTree(CPlugTree &tree, const GmIso4 &parentLocation,
                     const GmVec3 &scale) {
     GmIso4 location;
     tree.ComposeCollisionIso(parentLocation, location);
-    const GmVec3 factor = ScaleInTree(location.rotation, scale);
     if (tree.Surface() != nullptr) {
-        std::unique_ptr<CPlugSurface> surface =
-                tree.Surface()->CloneScaled(factor);
+        std::unique_ptr<CPlugSurface> surface = tree.Surface()->CloneScaled(
+                ScaleInTree(location.rotation, scale));
         if (surface != nullptr) {
             tree.SetSurface(surface.release());
         }
     }
     if (tree.HasLocalTransform()) {
+        // Where a part sits is measured along the axes of what holds it.
         GmIso4 local = tree.LocalIso();
-        local.translation = Scaled(local.translation, factor);
+        local.translation =
+                Scaled(local.translation,
+                       ScaleInTree(parentLocation.rotation, scale));
         tree.SetLocation(local);
     }
     for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
@@ -143,6 +145,67 @@ void ScaleSolidTree(CPlugTree &tree, const GmIso4 &parentLocation,
             ScaleSolidTree(*child, location, scale);
         }
     }
+}
+
+// The turns of a tree and of those above it, the outermost first, in the order
+// the mod multiplies them.
+GmMat3 TurnOf(const std::vector<GmMat3> &turns) {
+    GmMat3 turn = IdentityRotation();
+    for (auto step = turns.rbegin(); step != turns.rend(); ++step) {
+        turn.LeftMult(*step);
+    }
+    return turn;
+}
+
+// Version 1.3's way: the location of the block keeps the scale, so meshes keep
+// their boxes and places. `turns` are the rotations above the tree, the
+// outermost first.
+void ScaleSolidTreeV13(CPlugTree &tree, std::vector<GmMat3> &turns,
+                       const GmVec3 &scale) {
+    const bool located = tree.HasLocalTransform();
+    if (located) turns.push_back(tree.LocalIso().rotation);
+    if (const CPlugSurface *shape = tree.Surface()) {
+        const GmVec3 factor = ScaleInTree(TurnOf(turns), scale);
+        const bool isMesh =
+                dynamic_cast<const GmSurfMesh *>(shape->Geometry()) != nullptr;
+        std::unique_ptr<CPlugSurface> surface = shape->CloneScaled(factor);
+        if (surface != nullptr) {
+            if (isMesh) surface->SetGeomBox(shape->GeomBox());
+            tree.SetSurface(surface.release());
+        }
+        if (!isMesh && located) {
+            GmIso4 local = tree.LocalIso();
+            local.translation = Scaled(local.translation, factor);
+            tree.SetLocation(local);
+        }
+    }
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (CPlugTree *child = tree.GetChild(index)) {
+            ScaleSolidTreeV13(*child, turns, scale);
+        }
+    }
+    if (located) turns.pop_back();
+}
+
+// Version 2.0's way to the same shapes: each point is turned into the block's
+// axes, scaled there and turned back. The boxes grow with the shapes.
+void ScaleSolidTreeV20(CPlugTree &tree, std::vector<GmMat3> &turns,
+                       const GmVec3 &scale) {
+    const bool located = tree.HasLocalTransform();
+    if (located) turns.push_back(tree.LocalIso().rotation);
+    if (tree.Surface() != nullptr) {
+        std::unique_ptr<CPlugSurface> surface =
+                tree.Surface()->CloneScaledThrough(TurnOf(turns), scale);
+        if (surface != nullptr) {
+            tree.SetSurface(surface.release());
+        }
+    }
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (CPlugTree *child = tree.GetChild(index)) {
+            ScaleSolidTreeV20(*child, turns, scale);
+        }
+    }
+    if (located) turns.pop_back();
 }
 
 void RemoveCollision(CPlugTree &tree) {
@@ -207,12 +270,11 @@ void Mirror(const TMUnlimiterBlockChange &change, GmMat3 &rotation) {
     }
 }
 
-bool RewritesTurn(const TMUnlimiterBlockChange &change) {
-    return HasScale(change) && change.version == ETMUnlimiterVersion::V13 &&
-           !OnlyInverted(change);
-}
-
 }  // namespace
+
+float TMUnlimiterRadians(float degrees) {
+    return AngleFromDegrees(degrees);
+}
 
 bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
     const auto differs = [](float degrees) {
@@ -223,27 +285,44 @@ bool TMUnlimiter1302TurnsDifferently(const TMUnlimiterBlockChange &change) {
            differs(change.rotation.z);
 }
 
+bool TMUnlimiter20PlacesDifferently(const TMUnlimiterBlockChange &change) {
+    return HasScale(change) && !OnlyInverted(change);
+}
+
 void ApplyTMUnlimiterChange(const TMUnlimiterBlockChange &change,
-                            ECardinalDir direction,
                             GmIso4 &location) {
     if (OnlyInverted(change)) {
         return;
-    }
-    if (RewritesTurn(change)) {
-        location.rotation = DirectionV13(direction);
     }
     MoveAndTurn(change, location);
     Mirror(change, location.rotation);
 }
 
-std::optional<GmMat3> TMUnlimiterBoundsRotation(
+std::optional<ScaledCorpusLocation> TMUnlimiterScaledLocation(
         const TMUnlimiterBlockChange &change,
-        const GmIso4 &gameLocation) {
-    if (!RewritesTurn(change)) return std::nullopt;
-    GmIso4 location = gameLocation;
-    MoveAndTurn(change, location);
-    Mirror(change, location.rotation);
-    return location.rotation;
+        ECardinalDir direction,
+        const GmIso4 &location) {
+    if (!HasScale(change) || OnlyInverted(change)) return std::nullopt;
+    ScaledCorpusLocation scaled;
+    scaled.location = location;
+    GmMat3 &axes = scaled.location.rotation;
+    axes.basisX = GmMath::Scale(axes.basisX, std::fabs(change.scale.x));
+    axes.basisY = GmMath::Scale(axes.basisY, std::fabs(change.scale.y));
+    axes.basisZ = GmMath::Scale(axes.basisZ, std::fabs(change.scale.z));
+    if (change.version == ETMUnlimiterVersion::V20) {
+        scaled.rotation = location.rotation;
+        scaled.sign = {1.0f, 1.0f, 1.0f};
+        scaled.turnsAll = true;
+        scaled.boxesAgain = true;
+        return scaled;
+    }
+    scaled.rotation = DirectionV13(direction);
+    scaled.boxesAgain = change.placedByV20;
+    if (HasRotation(change)) Turn(scaled.rotation, change);
+    scaled.sign = {std::copysign(1.0f, change.scale.x),
+                   std::copysign(1.0f, change.scale.y),
+                   std::copysign(1.0f, change.scale.z)};
+    return scaled;
 }
 
 float TMUnlimiterForwardLength(const TMUnlimiterBlockChange &change) {
@@ -320,11 +399,15 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         tree->SetLocation(location);
     }
     if (scale) {
-        GmIso4 block;
-        block.SetIdentity();
-        ScaleSolidTree(*tree, block,
-                       {std::fabs(change.scale.x), std::fabs(change.scale.y),
-                        std::fabs(change.scale.z)});
+        const GmVec3 size{std::fabs(change.scale.x),
+                          std::fabs(change.scale.y),
+                          std::fabs(change.scale.z)};
+        std::vector<GmMat3> turns;
+        if (change.version == ETMUnlimiterVersion::V20 || change.placedByV20) {
+            ScaleSolidTreeV20(*tree, turns, size);
+        } else {
+            ScaleSolidTreeV13(*tree, turns, size);
+        }
     }
     if (noCollision) {
         RemoveCollision(*tree);

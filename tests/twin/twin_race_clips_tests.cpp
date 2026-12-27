@@ -1,4 +1,4 @@
-// Twin on TMUnlimiter maps whose clips or triggers change the car, against the exact engine.
+// Twin on TMUnlimiter maps whose clips or triggers change the car or whose blocks move, against the exact engine.
 //
 //   twin_race_clips_tests REPLAY...   packs from FOREVERVALIDATOR_TEST_PACKS (not set: skipped, exit 77)
 //
@@ -7,7 +7,9 @@
 //   - the body's force scale and damping are the exact engine's on 99.9% of the ticks, and the speed within float noise
 //     on 99% and on every tick at a clip or trigger and after it (a change that comes a substep late or not at all is
 //     far outside it), without the ticks that the last digit of the car's place or speed decides;
-//   - at least one clip or trigger does something;
+//   - the moving blocks' clock is the exact engine's;
+//   - the car's magnets pull where the exact engine's do;
+//   - at least one clip or trigger does something, or the map's blocks move, or the car has magnets;
 // and the batch runner of every instruction set gives the same bits as the ticks one by one, at 8 and 16 lanes, from
 // starts all over the replay: lanes with different cars in one pass.
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -139,6 +141,16 @@ double SpeedError(const TwinState &a, const TwinState &b) {
     return std::sqrt(sum);
 }
 
+// Whether two cars' magnets pull the same way: the axis is stored to 1e-4.
+bool SamePull(const TwinState &a, const TwinState &b) {
+    const auto up = [](const TwinState &s) {
+        return s.magnetPull != 0u ? tw::model::UnpackPull(s.magnetPull) : tw::model::V3{0.0f, 1.0f, 0.0f};
+    };
+    const tw::model::V3 p = up(a), q = up(b);
+    return (a.magnetPull & tw::model::kPullStrong) == (b.magnetPull & tw::model::kPullStrong) &&
+           std::fabs(p.x - q.x) < 3.0e-4f && std::fabs(p.y - q.y) < 3.0e-4f && std::fabs(p.z - q.z) < 3.0e-4f;
+}
+
 // Whether the last digit of the car's place or speed decides a tick: a wheel that only just touches. A small car at
 // 1000 km/h has many such ticks, and no engine but the exact one gets them right.
 bool LastDigitDecides(const tx::TwinWorld &world, const TwinState &before, std::uint32_t controls, const TwinState &after) {
@@ -179,7 +191,8 @@ void TestReplay(const char *packs, const std::string &path) {
     auto controls = tx::TwinControlsFromEvents(world, inputs.Value(), 10u,
                                                static_cast<std::uint32_t>(loaded.Value().durationMs / 10) + 301u);
     auto imported = tx::TwinImportState(world, state.Value());
-    if (!controls || !imported) return Check(false, name + ": no twin state");
+    if (!controls || !imported)
+        return Check(false, name + ": no twin state: " + (controls ? imported.Error().diagnostic : controls.Error().diagnostic));
     std::vector<std::uint32_t> ticks(controls.Value().ticks.begin(), controls.Value().ticks.end());
     TwinState before = tx::internal::ToModel(imported.Value());
     Windows windows;
@@ -187,7 +200,7 @@ void TestReplay(const char *packs, const std::string &path) {
     std::vector<double> errors;
     double atClips = 0.0;          // on the ticks that end with a clip or trigger, and the ones after them
     std::uint32_t sinceClip = 2u;
-    int acted = 0, progressDiffers = 0, cars = 0, undecided = 0, feedbackDiffers = 0;
+    int acted = 0, progressDiffers = 0, cars = 0, undecided = 0, feedbackDiffers = 0, pulled = 0, pullDiffers = 0;
     std::vector<bool> seen(twinPacks.clipCars.size(), false);
     std::string where;
     bool finished = false;
@@ -219,10 +232,12 @@ void TestReplay(const char *packs, const std::string &path) {
         const bool open = (error > 1.0e-3 || twin.groundedPrev != game.groundedPrev) &&
                           LastDigitDecides(world, before, ticks[tick], twin);
         undecided += open;
-        if (t != g || twin.raceClips.raceStarted != game.raceClips.raceStarted) {
+        if (t != g || twin.raceClips.raceStarted != game.raceClips.raceStarted || twin.raceClips.blockTicks != game.raceClips.blockTicks) {
             if (progressDiffers++ == 0) where = " (first at " + std::to_string(game.tickMs) + " ms)";
         }
         feedbackDiffers += !open && (a.oldScale != b.oldScale || a.oldDamping != b.oldDamping);
+        pulled += game.magnetPull != 0u;
+        pullDiffers += !SamePull(twin, game);
         if (tw::model::ProgressOf(before.raceClips) != g) {
             ++acted;
             sinceClip = 0u;
@@ -235,14 +250,15 @@ void TestReplay(const char *packs, const std::string &path) {
         if (sinceClip++ < 2u && !open) atClips = std::max(atClips, error);
         before = game;
     }
-    Check(acted != 0, name + ": no clip or trigger did anything");
-    Check(progressDiffers == 0, name + ": the clips' progress differs on " + std::to_string(progressDiffers) + " ticks" + where);
+    Check(pullDiffers == 0, name + ": the magnets pull another way on " + std::to_string(pullDiffers) + " ticks");
+    Check(acted != 0 || pulled != 0 || twinPacks.clips.blocks != nullptr, name + ": no clip or trigger did anything");
+    Check(progressDiffers == 0, name + ": the clips' progress or the blocks' clock differs on " + std::to_string(progressDiffers) + " ticks" + where);
     Check(static_cast<std::size_t>(feedbackDiffers) * 1000u <= errors.size(),
           name + ": the body's force scale or damping differs on " + std::to_string(feedbackDiffers) + " ticks");
     std::sort(errors.begin(), errors.end());
     const double p99 = errors[(errors.size() - 1u) * 99u / 100u], largest = errors.back();
-    std::printf("%s: %zu ticks, %d cars of %zu, the clips' progress changed %d times; speed error: median %.1e, 99%% %.1e, largest %.1e, at clips %.1e m/s; a last digit decides %d ticks\n",
-                name.c_str(), errors.size(), cars, twinPacks.clipCars.size(), acted, errors[errors.size() / 2u], p99, largest, atClips, undecided);
+    std::printf("%s: %zu ticks, %d cars of %zu, the clips' progress changed %d times, magnets pull on %d ticks; speed error: median %.1e, 99%% %.1e, largest %.1e, at clips %.1e m/s; a last digit decides %d ticks\n",
+                name.c_str(), errors.size(), cars, twinPacks.clipCars.size(), acted, pulled, errors[errors.size() / 2u], p99, largest, atClips, undecided);
     Check(p99 < 1.0e-3 && atClips < 1.0e-3, name + ": the speed leaves the exact engine's by more than float noise");
     windows.Step(world);
     TestBatch(name, world, windows);

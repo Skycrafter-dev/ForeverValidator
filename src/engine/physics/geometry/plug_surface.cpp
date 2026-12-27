@@ -93,13 +93,25 @@ std::unique_ptr<CPlugSurface> CPlugSurface::CloneMeshSurface(void) const {
 
 std::unique_ptr<CPlugSurface> CPlugSurface::CloneScaled(
         const GmVec3 &factor) const {
+    return CloneScaledAlong(nullptr, factor);
+}
+
+std::unique_ptr<CPlugSurface> CPlugSurface::CloneScaledThrough(
+        const GmMat3 &toScaled, const GmVec3 &scale) const {
+    return CloneScaledAlong(&toScaled, scale);
+}
+
+std::unique_ptr<CPlugSurface> CPlugSurface::CloneScaledAlong(
+        const GmMat3 *toScaled, const GmVec3 &factor) const {
     if (geom == nullptr) {
         return nullptr;
     }
     std::unique_ptr<GmSurf> scaled;
     if (const auto *mesh =
                 dynamic_cast<const GmSurfMesh *>(geom->Surface())) {
-        scaled = mesh->CloneScaled(factor);
+        scaled = toScaled != nullptr
+                         ? mesh->CloneScaledThrough(*toScaled, factor)
+                         : mesh->CloneScaled(factor);
     } else if (const auto *sphere =
                        dynamic_cast<const GmSurfSphere *>(geom->Surface())) {
         auto copy = std::make_unique<GmSurfSphere>(*sphere);
@@ -134,6 +146,10 @@ void CPlugSurface::TranslateMeshVerticesAbove(float yThreshold,
 
 const GmSurf *CPlugSurface::Geometry(void) const {
     return geom != nullptr ? geom->Surface() : nullptr;
+}
+
+void CPlugSurface::SetGeomBox(const GmBoxAligned &box) {
+    if (geom != nullptr) geom->SetBounds(box);
 }
 
 const GmBoxAligned &CPlugSurface::GeomBox(void) const {

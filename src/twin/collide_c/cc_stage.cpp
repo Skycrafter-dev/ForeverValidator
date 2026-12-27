@@ -168,14 +168,17 @@ struct StageSrc {   // C's stage: C's memo, the pack's tables
     const float *Iso(std::uint32_t e) const { return v.instances[m.ref[e].instance].iso; }
     const float *VertBase() const { return reinterpret_cast<const float *>(verts); }
     std::uint32_t VertOffset(std::uint32_t e) const { return m.ref[e].modelTri * 9u; }
+    const float *Normal(std::uint32_t e) const { return v.modelTris[m.ref[e].modelTri].n; }
     std::uint32_t Tri(std::uint32_t e) const { return m.ref[e].local; }
 };
 struct PreSrc {     // B's stage (tw_collide.h PreNarrow): the memo's per-entry copies; Raw::tri = memo entry
     const cq::Memo &m;
+    const world::WorldPackView &v;
     std::uint32_t Inst(std::uint32_t e) const { return m.ref[e].instance; }
     const float *Iso(std::uint32_t e) const { return m.inst[m.ref[e].local].iso; }
     const float *VertBase() const { return reinterpret_cast<const float *>(m.verts.data()); }
     std::uint32_t VertOffset(std::uint32_t e) const { return e * 9u; }
+    const float *Normal(std::uint32_t e) const { return v.modelTris[m.ref[e].modelTri].n; }
     std::uint32_t Tri(std::uint32_t e) const { return e; }
 };
 
@@ -183,8 +186,9 @@ struct PreSrc {     // B's stage (tw_collide.h PreNarrow): the memo's per-entry 
 // 5 or 3 cost 4-8% more on search candidates, docs/twin/search-throughput.md)
 constexpr std::uint32_t kNoise16MinSurvivors = 10u;
 
+// sphere: CarShapes::sphere, or null without any.
 template <class Src>
-void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::Lists &lists, Scratch &sc, NoiseCounts *stats) {
+void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::Lists &lists, Scratch &sc, NoiseCounts *stats, const float *sphere) {
     ShapeMapF sm[8];
     for (int k = 0; k < 8; ++k) {
         const collide::ShapePose &sp = shapes[k];
@@ -279,7 +283,19 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
             for (int c = 0; c < 3; ++c) vu[c] = lanes::TPoint(m2u, mv[c]);
             B16 face, feat;
             lanes::V3<F16> P, N, S, Kn;
-            noise::UnitContact<F16, B16>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
+            noise::SphereTriangle<F16> sph;
+            if (sphere != nullptr) {
+                alignas(64) float r[16], nm[3][16];
+                for (int l = 0; l < 16; ++l) {
+                    const float *stored = src.Normal(sc.pe[j0 + (l < nl ? static_cast<std::uint32_t>(l) : 0u)]);
+                    r[l] = sphere[kx[l]];
+                    for (int a = 0; a < 3; ++a) nm[a][l] = stored[a];
+                }
+                sph = noise::SphereTriangleOf<F16>(m2u, F16{_mm512_load_ps(r)}, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
+                noise::UnitContact<F16, B16, true>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
+            } else {
+                noise::UnitContact<F16, B16>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
+            }
             const int lm = nl == 16 ? 0xFFFF : (1 << nl) - 1;
             const int fb = face.m & lm, eb = feat.m & lm & ~fb;
             if (stats) {
@@ -299,7 +315,11 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                 return t;
             };
             lanes::V3<F16> Pw, Nw, Sw;
-            noise::WorldPayload<F16, B16>(isoOf(MI), isoOf(BK), {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
+            if (sphere != nullptr)
+                noise::WorldPayload<F16, B16, true>(isoOf(MI), isoOf(BK), {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw,
+                                                    &Sw, &sph.radius);
+            else
+                noise::WorldPayload<F16, B16>(isoOf(MI), isoOf(BK), {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
             alignas(64) float X[12][16];
             const F16 *fields[12] = {&Pw.x, &Pw.y, &Pw.z, &Nw.x, &Nw.y, &Nw.z, &Sw.x, &Sw.y, &Sw.z, &Kn.x, &Kn.y, &Kn.z};
             for (int f = 0; f < 12; ++f) _mm512_store_ps(X[f], fields[f]->v);
@@ -333,7 +353,20 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
         for (int c = 0; c < 3; ++c) vu[c] = lanes::TPoint(m2u, mv[c]);   // FV's unit-space vertices
         B4 face, feat;
         lanes::V3<F4> P, N, S, Kn;
-        noise::UnitContact4(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
+        noise::SphereTriangle<F4> sph;
+        if (sphere != nullptr) {
+            alignas(16) float r[4], nm[3][4];
+            for (int l = 0; l < 4; ++l) {
+                const std::uint32_t pi = j0 + l < np ? j0 + l : j0;
+                const float *stored = src.Normal(sc.pe[pi]);
+                r[l] = sphere[sc.pk[pi]];
+                for (int a = 0; a < 3; ++a) nm[a][l] = stored[a];
+            }
+            sph = noise::SphereTriangleOf<F4>(m2u, F4{_mm_load_ps(r)}, {F4{_mm_load_ps(nm[0])}, F4{_mm_load_ps(nm[1])}, F4{_mm_load_ps(nm[2])}});
+            noise::UnitContact<F4, B4, true>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
+        } else {
+            noise::UnitContact4(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
+        }
         const int nl = static_cast<int>(std::min<std::uint32_t>(4u, np - j0));
         const int lm = (1 << nl) - 1;
         const int fb = lanes::Bits(face) & lm, eb = lanes::Bits(feat) & lm & ~fb;
@@ -353,8 +386,11 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
             fm4[l] = reinterpret_cast<const float *>(&sc.miso[sc.pf[pi]]);
         }
         lanes::V3<F4> Pw, Nw, Sw;
-        noise::WorldPayload<F4, B4>(GatherIso(fm4[0], fm4[1], fm4[2], fm4[3], 0), GatherIso(fb4[0], fb4[1], fb4[2], fb4[3], 0), {q[0], q[1], q[2]},
-                                    {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
+        const lanes::I3<F4> mesh4 = GatherIso(fm4[0], fm4[1], fm4[2], fm4[3], 0), back4 = GatherIso(fb4[0], fb4[1], fb4[2], fb4[3], 0);
+        if (sphere != nullptr)
+            noise::WorldPayload<F4, B4, true>(mesh4, back4, {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw, &sph.radius);
+        else
+            noise::WorldPayload<F4, B4>(mesh4, back4, {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
         alignas(16) float X[12][4];
         const F4 *fields[12] = {&Pw.x, &Pw.y, &Pw.z, &Nw.x, &Nw.y, &Nw.z, &Sw.x, &Sw.y, &Sw.z, &Kn.x, &Kn.y, &Kn.z};
         for (int f = 0; f < 12; ++f) _mm_store_ps(X[f], fields[f]->v);
@@ -398,10 +434,11 @@ CC_LI void StageOne(Stage16 *g, const cq::Ref *rf, std::uint32_t row) {
 // Scheduled before register allocation with register pressure in view (GCC's sched1 + sched-pressure; x86 runs only the
 // post-allocation pass by default): fewer spills of the 48 transposed rows, whose reloads were half of the blocked loads.
 // Same operations, so the same bits.
-template <int kStride>
+template <int kStride, bool kSpheres = false>
 __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Narrow16(const Stage16 *pk, std::uint32_t nl, const float *rows, const world::Instance *inst,
                                         const exact::TriVerts *verts, const float (*irad)[16], Raw *res, std::uint16_t *hit,
-                                        NoiseCounts *stats, std::uint16_t *faceOut = nullptr) {
+                                        NoiseCounts *stats, std::uint16_t *faceOut = nullptr, const float *sphere = nullptr,
+                                        const world::ModelTri *modelTris = nullptr) {
     using noise::F16;
     using noise::B16;
     // the packet's (row, tri) words as lane columns (16 Stage16 = 4 rows; lanes past nl: whatever the buffer holds, never output)
@@ -446,7 +483,17 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
     for (int k = 0; k < 3; ++k) vu[k] = lanes::TPoint(m2u, mv[k]);   // FV's unit-space vertices
     B16 face, feat;
     lanes::V3<F16> P, N, S, Kn;
-    noise::UnitContact<F16, B16>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
+    noise::SphereTriangle<F16> sph;
+    if constexpr (kSpheres) {
+        alignas(64) float r[16], nm[3][16];
+        for (std::uint32_t l = 0; l < 16; ++l) {
+            const Stage16 &g = pk[l < nl ? l : 0u];
+            r[l] = sphere[g.row & 7u];
+            for (int a = 0; a < 3; ++a) nm[a][l] = modelTris[g.modelTri].n[a];
+        }
+        sph = noise::SphereTriangleOf<F16>(m2u, F16{_mm512_load_ps(r)}, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
+    }
+    noise::UnitContact<F16, B16, kSpheres>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
     const int lm = nl == 16 ? 0xFFFF : (1 << nl) - 1;
     const int fb = face.m & lm, eb = feat.m & lm & ~fb;
     if (stats) {
@@ -458,7 +505,7 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
     if (faceOut != nullptr) *faceOut = static_cast<std::uint16_t>(fb);
     if (!(fb | eb)) return;
     lanes::V3<F16> Pw, Nw, Sw;
-    noise::WorldPayload<F16, B16>(mesh, bk, rad, invRad, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw);
+    noise::WorldPayload<F16, B16, kSpheres>(mesh, bk, rad, invRad, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw, &sph.radius);
     // the contacts as Raw rows (P N Sep K, primary, tri, shape: 15 words, padding bytes 0) by one transpose, every slot written
     // (only the hits' slots are read)
     __m512 o[16] = {Pw.x.v, Pw.y.v, Pw.z.v, Nw.x.v, Nw.y.v, Nw.z.v, Sw.x.v, Sw.y.v, Sw.z.v, Kn.x.v, Kn.y.v, Kn.z.v,
@@ -1051,6 +1098,7 @@ bool CcCollision::Init(const world::WorldPackView &view, const collide::CarShape
     car_ = car;
     opt_ = opt;
     bodyShapes_ = 0;
+    sphere_ = car_.HasSpheres() ? car_.sphere : nullptr;
     for (int k = 0; k < 8; ++k) {   // the shapes' constants in lanes (PrepareLane)
         const collide::CarShape &sh = car.shape[k];
         const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
@@ -1137,8 +1185,8 @@ void CcCollision::DetectPose(const float pos[3], const float quat[4], const floa
         for (std::uint32_t i = 0; i < ns; ++i) StageOne(&o1.stage[i], &ref[o1.sv.e[i]], o1.sv.k[i]);
         const float *rows = reinterpret_cast<const float *>(o1.shapes);
         for (std::uint32_t p0 = 0; p0 < ns; p0 += 16u)
-            Narrow16<15>(&o1.stage[p0], std::min<std::uint32_t>(16u, ns - p0), rows, view_->instances.begin(), verts_, irad_, &o1.res[p0],
-                         &o1.hits[p0 / 16u], nullptr);
+            (sphere_ != nullptr ? Narrow16<15, true> : Narrow16<15>)(&o1.stage[p0], std::min<std::uint32_t>(16u, ns - p0), rows, view_->instances.begin(),
+                                                                     verts_, irad_, &o1.res[p0], &o1.hits[p0 / 16u], nullptr, nullptr, sphere_, view_->modelTris.begin());
         out.n = 0;
         out.overflow = false;
         MergeFlat(o1.res.data(), o1.hits.data(), 0u, ns, outRec_, out);
@@ -1148,7 +1196,7 @@ void CcCollision::DetectPose(const float pos[3], const float quat[4], const floa
     if (LanesBatchable()) {   // lane = shape prepare (the same bits), the per-call narrow phase
         thread_local Scratch sc;
         PrepareLane(pos, quat, absorb, shapes, cc, nullptr);
-        NoiseNarrowT(StageSrc{*view_, cc.m, verts_}, shapes, cc.lists, sc, nullptr);
+        NoiseNarrowT(StageSrc{*view_, cc.m, verts_}, shapes, cc.lists, sc, nullptr, sphere_);
         out.n = 0;
         out.overflow = false;
         MergeOutLean(sc.rawn, outRec_, out);
@@ -1539,8 +1587,8 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
         fs.face.resize(stg.size() / 16u + 1u);
     }
     for (std::uint32_t p0 = 0; p0 < ns; p0 += 16u)
-        Narrow16<16>(&stg[p0], std::min<std::uint32_t>(16u, ns - p0), &fs.rows[0][0][0], v.instances.begin(), vt, irad_, &fs.res[p0],
-                     &fs.hits[p0 / 16u], nullptr, &fs.face[p0 / 16u]);
+        (sphere_ != nullptr ? Narrow16<16, true> : Narrow16<16>)(&stg[p0], std::min<std::uint32_t>(16u, ns - p0), &fs.rows[0][0][0], v.instances.begin(),
+                                                                 vt, irad_, &fs.res[p0], &fs.hits[p0 / 16u], nullptr, &fs.face[p0 / 16u], sphere_, v.modelTris.begin());
 #if CC_STEADYSTATS
     stLap();
 #endif
@@ -2122,7 +2170,7 @@ void CcCollision::Shapes(const collide::ShapePose shapes[8], step::SubstepContac
     Memo &m = cc.m;
     if (opt_.noise) {
         NoiseCounts nc;
-        NoiseNarrowT(StageSrc{v, m, verts_}, shapes, cc.lists, sc, stats ? &nc : nullptr);
+        NoiseNarrowT(StageSrc{v, m, verts_}, shapes, cc.lists, sc, stats ? &nc : nullptr, sphere_);
         if (stats) {
             stats->frames += nc.frames; stats->survivors += nc.survivors; stats->face += nc.face; stats->fvForm += nc.fvForm; stats->reject += nc.reject;
             for (int k = 0; k < 8; ++k) if (car_.shape[k].wheel < 0) stats->bodySurvivors += cc.lists.n[k];
@@ -2393,7 +2441,7 @@ namespace noise {
 void Narrow(const collide::PreNarrow &pre, step::SubstepContacts &out, collide::CollideStats *stats) {
     thread_local Scratch sc;
     NoiseCounts nc;
-    NoiseNarrowT(PreSrc{*pre.memo}, pre.shapes, *pre.lists, sc, stats ? &nc : nullptr);
+    NoiseNarrowT(PreSrc{*pre.memo, *pre.view}, pre.shapes, *pre.lists, sc, stats ? &nc : nullptr, pre.sphere);
     for (int k = 0; k < 8; ++k)
         if (!sc.rawn[k].empty()) collide::MergeShapeTo(*pre.memo, sc.rawn[k].data(), sc.rawn[k].size(), k, &sc.merged, out);
     if (stats) {

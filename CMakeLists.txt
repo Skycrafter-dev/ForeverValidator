@@ -594,6 +594,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-pack-sharing-tests)
     add_test(NAME forevervalidator-pack-sharing COMMAND forevervalidator-pack-sharing-tests)
 
+    add_executable(forevervalidator-terrain-modifier-material-tests tests/terrain_modifier_material_tests.cpp)
+    target_include_directories(forevervalidator-terrain-modifier-material-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-terrain-modifier-material-tests PRIVATE forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-terrain-modifier-material-tests)
+    add_test(NAME forevervalidator-terrain-modifier-material COMMAND forevervalidator-terrain-modifier-material-tests)
+    set_tests_properties(forevervalidator-terrain-modifier-material PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-pack-folder-name-tests tests/installed_pack_folder_name_tests.cpp)
     target_include_directories(forevervalidator-pack-folder-name-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(forevervalidator-pack-folder-name-tests PRIVATE forevervalidator_native)
@@ -634,6 +641,15 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-clip-plan
              COMMAND forevervalidator-race-clip-plan-tests)
 
+    add_executable(forevervalidator-tmunlimiter-motion-tests
+        tests/tmunlimiter_motion_tests.cpp)
+    target_link_libraries(forevervalidator-tmunlimiter-motion-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-tmunlimiter-motion-tests)
+    target_include_directories(forevervalidator-tmunlimiter-motion-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-tmunlimiter-motion
+             COMMAND forevervalidator-tmunlimiter-motion-tests)
+
     add_executable(forevervalidator-recorded-replay-tests
         tests/recorded_replay_tests.cpp)
     target_link_libraries(forevervalidator-recorded-replay-tests PRIVATE
@@ -641,9 +657,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    foreach(part reference-1 reference-2 reference-3 reference-4
-                 optimized-cpu-1 optimized-cpu-2 optimized-cpu-3 optimized-cpu-4
-                 sandbox-1 sandbox-2 sandbox-3 sandbox-4 maps)
+    foreach(part reference-1 reference-2 reference-3
+                 reference-4 reference-5 reference-6
+                 optimized-cpu-1 optimized-cpu-2 optimized-cpu-3
+                 optimized-cpu-4 optimized-cpu-5 optimized-cpu-6
+                 sandbox-1 sandbox-2 sandbox-3
+                 sandbox-4 sandbox-5 sandbox-6 maps)
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${part})
@@ -656,11 +675,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_native
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
-    foreach(engine cuda hip twin)
-        add_test(NAME forevervalidator-search-race-clips-${engine}
+    foreach(engine cuda hip)
+        foreach(part RANGE 1 22)   # one search each: the CPU's repeat of it takes most of the time
+            add_test(NAME forevervalidator-search-race-clips-${engine}-${part}
+                     COMMAND forevervalidator-search-race-clips-tests
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/22)
+            set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+    endforeach()
+    foreach(part RANGE 1 13)
+        add_test(NAME forevervalidator-search-race-clips-twin-${part}
                  COMMAND forevervalidator-search-race-clips-tests
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine})
-        set_tests_properties(forevervalidator-search-race-clips-${engine} PROPERTIES SKIP_RETURN_CODE 77)
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/13)
+        set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
     add_executable(forevervalidator-concurrent-load-tests

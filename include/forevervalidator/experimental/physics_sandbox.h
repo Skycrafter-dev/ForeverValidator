@@ -168,6 +168,9 @@ struct PhysicsSandboxCollisionTriangle {
     // Part of a block's helper: what the map editor shows of a block (a
     // checkpoint's arrow and frame), never shown in a race.
     bool helper = false;
+    // The scene's block motion that moves it (-1: it stays); its corners are
+    // where the map places it.
+    std::int32_t blockMotion = -1;
 };
 
 inline constexpr std::uint8_t kPhysicsSandboxUnknownMaterial = 0xffu;
@@ -346,6 +349,21 @@ struct PhysicsSandboxCheckpointTrigger {
             PhysicsSandboxCheckpointTriggerRole::Checkpoint;
     std::uint32_t checkpointSlot = 0u;
     std::vector<PhysicsSandboxCollisionTriangle> triangles;
+    std::int32_t blockMotion = -1;  // as its triangles'
+};
+
+// A part of a block that moves through keys (TMUnlimiter 2.0).
+struct PhysicsSandboxBlockMotion {
+    struct Key {
+        std::uint32_t timeMs = 0u;
+        Vector3 position{};
+        Vector3 angles{};  // radians
+    };
+    std::vector<Key> keys;
+    std::uint32_t wave = 0u;
+    // The block's place, which the keys move it from, and the part's.
+    PhysicsSandboxTransform blockTransform{};
+    PhysicsSandboxTransform restTransform{};
 };
 
 // What the race reads from the map besides its world: the environments,
@@ -377,6 +395,9 @@ struct PhysicsSandboxRaceRules {
     bool usesPlayerMapFile = false;
     // Its path (UTF-8) then. A viewer of the map has to read this file.
     std::string playerMapFile;
+    // The map as it was built: a number that differs when a block is missing
+    // or another one stands there, and is the same on every system.
+    std::uint64_t mapFingerprint = 0u;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,
@@ -386,7 +407,34 @@ inline bool operator!=(const PhysicsSandboxRaceRules &a,
     return !(a == b);
 }
 
+// TMUnlimiter runs a map's clips and moves its blocks once per frame, on a
+// clock that a replay does not store: what the replay's ghost shows of it.
+// Empty on a map without either.
+struct PhysicsSandboxRecordedFrames {
+    // What the race's clock showed when the race started; none for a map
+    // without blocks that move, or without a recording.
+    std::optional<std::uint32_t> clockAtStartMs;
+    // For each clip the car started, how many ticks later it began.
+    std::vector<std::uint8_t> clipStartDelays;
+    // Race times of the ticks, in order, that were not their frame's last.
+    std::vector<std::int32_t> ticksWithoutFrame;
+};
+
+// A car that a TMUnlimiter map can put in place of the race's own, as
+// PhysicsSandboxSceneView has that one.
+struct PhysicsSandboxOtherCar {
+    VehicleModel model = VehicleModel::Unknown;
+    std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
+    std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
+    float engineRevsMaximum = 0.0f;
+};
+
 struct PhysicsSandboxSceneView {
+    // The parts of the map that move, on a clock that starts with the race
+    // (blockClockWaitsForStart) or runs on from recordedFrames' (see
+    // BlockMotionTransform).
+    std::vector<PhysicsSandboxBlockMotion> blockMotions;
+    bool blockClockWaitsForStart = false;
     std::vector<PhysicsSandboxCollisionTriangle> collisionTriangles;
     // Car-local: the car's collision shapes at rest.
     std::vector<PhysicsSandboxEllipsoid> carEllipsoids;
@@ -395,10 +443,23 @@ struct PhysicsSandboxSceneView {
     std::array<std::int32_t, 4> carWheelShapes{{-1, -1, -1, -1}};
     std::vector<PhysicsSandboxCheckpointTrigger> checkpointTriggers;
     PhysicsSandboxRaceRules raceRules;
+    PhysicsSandboxRecordedFrames recordedFrames;
     // The car's engine at full revs: the most PhysicsSandboxCarState::rpm
     // reaches (its tuning's engine input maximum).
     float engineRevsMaximum = 0.0f;
+    std::vector<PhysicsSandboxOtherCar> otherCars;
 };
+
+// The clock of the scene's moving blocks at a race time (negative in the
+// countdown). A state of the race has its own: PhysicsSandboxStateView's
+// blockClockMs also knows the ticks after which no frame was drawn.
+std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
+                               std::int32_t raceTimeMs) noexcept;
+// What takes the motion's triangles from where the map places them to where
+// they are when the clock shows this time.
+PhysicsSandboxTransform BlockMotionTransform(
+        const PhysicsSandboxBlockMotion &motion,
+        std::uint32_t clockMs) noexcept;
 
 struct PhysicsSandboxAcceptedCheckpointEvent {
     std::uint32_t checkpointSlot = 0u;
@@ -424,6 +485,11 @@ struct PhysicsSandboxContactCheck {
     // The ellipsoids are this many times as large as carEllipsoids has them:
     // a TMUnlimiter map can change the car's size during the race.
     float carScale = 1.0f;
+    // PhysicsSandboxStateView::blockClockMs then: a check meets the blocks
+    // where the tick before left them.
+    std::uint32_t blockClockMs = 0u;
+    // PhysicsSandboxStateView::carNumber at the check.
+    std::uint32_t carNumber = 0u;
     std::vector<PhysicsSandboxTransform> shapes;
 };
 
@@ -467,6 +533,11 @@ struct PhysicsSandboxStateView {
     // The car's size, 1 unless a TMUnlimiter map changed it. The wheel shapes
     // have it. CPU backends.
     float carScale = 1.0f;
+    // The clock of the scene's moving blocks (BlockMotionTransform).
+    std::uint32_t blockClockMs = 0u;
+    // The car in the race: 0 its own, else one more than its number in
+    // PhysicsSandboxSceneView::otherCars. CPU backends.
+    std::uint32_t carNumber = 0u;
 };
 
 struct PhysicsSandboxCudaModifierWindow {
@@ -616,6 +687,7 @@ struct PhysicsSandboxCudaDistanceEvaluator {
     std::uint64_t eventIndex = 0u;
     // Around walls: one table per target trigger (around_walls_table.h),
     // in the order the map lists the triggers; empty measures straight.
+    // There is none (null) to a trigger that moves: that way is straight.
     // Shared with the caller: the corners a search fills on demand stay
     // filled in it for the next searches.
     std::vector<std::shared_ptr<PhysicsSandboxAroundWallsTable>> aroundWalls;

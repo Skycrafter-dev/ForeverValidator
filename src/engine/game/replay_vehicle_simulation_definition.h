@@ -2,6 +2,7 @@
 #define TMNF_REPLAY_VEHICLE_SIMULATION_DEFINITION_H
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -68,6 +69,8 @@ struct VehicleInitialParameters {
 struct VehicleSimulationDefinition {
     VehicleInitialParameters initialParameters{};
     ReplayVehicleTuningDefinition tuning{};
+    // Null unless a map can put another tuning of the car in place of it.
+    std::shared_ptr<const VehicleTuningSet> tunings;
     VehicleWheelSetDefinition wheels{};
     VehicleCollisionModelDefinition collisionModel{};
     VehicleMaterialSetDefinition materials{};

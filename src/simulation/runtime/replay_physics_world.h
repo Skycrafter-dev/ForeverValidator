@@ -21,6 +21,7 @@ public:
     struct RuntimeClone {
         std::uint32_t schemePeriodMs = 0u;
         std::uint32_t tickTimeMs = 0u;
+        std::uint32_t blockClockMs = 0u;
     };
     ReplayPhysicsWorld();
 
@@ -37,6 +38,10 @@ public:
     void InstallSimulationTimeAsCurrent() {
         commandBuffer_.InstallAsCurrent();
     }
+    // Puts the blocks that move where they are when their clock shows this
+    // time.
+    void MoveBlocks(std::uint32_t clockMs) noexcept;
+    std::uint32_t BlockClockMs() const noexcept { return blockClockMs_; }
     void Step();
     void StepOptimizedCpu();
     void StepOptimizedCpuNativeBinary32(
@@ -59,6 +64,8 @@ private:
     CHmsZoneDynamic zone_;
     CHmsCollisionManagerSZone *collisionZone_ = &localCollisionZone_;
     CMwCmdBufferCore commandBuffer_;
+    ReplayMapScene *mapScene_ = nullptr;
+    std::uint32_t blockClockMs_ = 0u;
 };
 
 #endif

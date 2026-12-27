@@ -31,7 +31,8 @@ __device__ inline vehicle::ForceStatus ForcePass(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt) {
-    environment::BeginForcePass(candidate.body, configuration);
+    environment::BeginForcePass(
+            candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
         return vehicle::ForceStatus::Success;
     }
@@ -121,6 +122,16 @@ __device__ inline Status Step(
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
             0.001f;
+    if (scene->movers.count != 0u) {
+        const collision::Status status = collision::MeetMovingTriggers(
+                scene, configuration, candidate, scratch);
+        if (status != collision::Status::Success) {
+            return static_cast<Status>(
+                    static_cast<std::uint32_t>(
+                            Status::CollisionFailureBase) +
+                    static_cast<std::uint32_t>(status));
+        }
+    }
     // StadiumCar is registered in the dynamic collision group, so the
     // authoritative zone excludes it from the initial ungrouped force pass.
     if (candidate.body.dynamicActive) {

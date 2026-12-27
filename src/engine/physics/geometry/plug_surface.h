@@ -26,6 +26,7 @@ struct CPlugSurfaceGeom : CPlug {
     void SetHasDefaultData(bool hasDefaultData);
     const GmBoxAligned &Bounds(void) const;
     void ComputeBoundingBox(void);
+    void SetBounds(const GmBoxAligned &bounds) { bounds_ = bounds; }
     void TranslateMeshVerticesAbove(float yThreshold, float yDelta);
     void TransformByNOMat(const GmIso4 &transform);
 
@@ -72,11 +73,16 @@ struct CPlugSurface : CPlug {
     // The same surface, scaled along the axes that `location` leads to.
     // Nothing for a shape that is neither a mesh, a sphere nor an ellipsoid.
     std::unique_ptr<CPlugSurface> CloneScaled(const GmVec3 &factor) const;
+    // The same for a scale along the axes `toScaled` turns to, with a mesh
+    // turned there and back. A sphere and an ellipsoid ignore the turn.
+    std::unique_ptr<CPlugSurface> CloneScaledThrough(
+            const GmMat3 &toScaled, const GmVec3 &scale) const;
     int SetMaterialCount(u32 materialCount);
     void ClearMaterials(void);
     void AttachSingleMaterial(CPlugMaterial &material);
     int SetMaterialAt(u32 localIndex, CPlugMaterial *material);
     const GmBoxAligned &GeomBox(void) const;
+    void SetGeomBox(const GmBoxAligned &box);
     u32 MaterialCount(void) const;
     CPlugMaterial *MaterialAt(u32 localIndex) const;
     CPlugMaterial *SingleMaterial(void) const;
@@ -95,6 +101,10 @@ struct CPlugSurface : CPlug {
             CGmCollisionBuffer &collisionBuffer);
 
 private:
+    // Without `toScaled` along the surface's own axes.
+    std::unique_ptr<CPlugSurface> CloneScaledAlong(
+            const GmMat3 *toScaled, const GmVec3 &factor) const;
+
     CMwNodRef<CPlugSurfaceGeom> geom;
     std::vector<CMwNodRef<CPlugMaterial>> materials;
 };

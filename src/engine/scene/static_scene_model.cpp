@@ -43,13 +43,14 @@ void StaticSceneModel::SetForwardLength(float length) {
     forwardLength_ = length;
 }
 
-void StaticSceneModel::SetBoundsRotation(
-        const std::optional<GmMat3> &rotation) {
-    boundsRotation_ = rotation;
+void StaticSceneModel::SetScaledLocation(
+        const std::optional<ScaledCorpusLocation> &scaled) {
+    scaledLocation_ = scaled;
 }
 
-const std::optional<GmMat3> &StaticSceneModel::BoundsRotation() const {
-    return boundsRotation_;
+const std::optional<ScaledCorpusLocation> &
+StaticSceneModel::ScaledLocation() const {
+    return scaledLocation_;
 }
 
 float StaticSceneModel::ForwardLength() const {
@@ -60,6 +61,14 @@ GmVec3 StaticSceneModel::BoostAxis() const {
     const GmVec3 &forward = worldIso_.rotation.basisZ;
     return {forward.x * forwardLength_, forward.y * forwardLength_,
             forward.z * forwardLength_};
+}
+
+void StaticSceneModel::SetMover(TMUnlimiterMover mover) {
+    mover_ = std::move(mover);
+}
+
+const std::optional<TMUnlimiterMover> &StaticSceneModel::Mover() const {
+    return mover_;
 }
 
 void StaticSceneModel::SetCheckpoint(

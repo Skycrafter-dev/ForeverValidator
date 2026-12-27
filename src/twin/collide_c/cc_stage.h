@@ -188,6 +188,7 @@ private:
     };
     LaneConst lc_{};
     alignas(64) float irad_[3][16] = {};   // Narrow16: 1 / radius a of shape k & 7
+    const float *sphere_ = nullptr;   // car_.sphere, null when no shape is one
     unsigned bodyShapes_ = 0;   // bit k: shape k is a body shape (Filter's body test)
 
     const world::WorldPackView *view_ = nullptr;

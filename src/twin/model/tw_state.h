@@ -53,24 +53,30 @@ struct TwinStateFields {
 
 constexpr std::size_t kTwinStateBytes = 448u;
 
-// How far a car is in a TMUnlimiter map's clips and triggers (race_clip_cars.h; RaceClipProgress packed). All zero: the
-// start of a race, and always so on a map without them. Not in the field list: the lanes keep it in the AoS copies.
+// How far a car is in a TMUnlimiter map's clips and triggers (race_clip_cars.h; RaceClipProgress packed), and where the
+// map's moving blocks are for it (moving_blocks.h). All zero: the start of a race, and always so on a map without any of
+// them. Not in the field list: the lanes keep it in the AoS copies.
 struct RaceClipState {
     std::uint16_t setup;         // the car's constants: TwinRaceClips::cars[setup]
     std::uint16_t lastClip;      // the last clip started + 1, 0: none
     std::uint16_t started[4];    // RaceClipProgress::started, low word first
     std::uint16_t crossing;
-    std::uint8_t waited;
-    std::uint8_t raceStarted;    // the race-start reset is done (at trbRouletteOriginMs)
     std::uint16_t oldSetup;      // groundedPrev has kOldFeedback: the setup the body still has force scale and damping of
+    std::uint32_t waited : 8;
+    std::uint32_t raceStarted : 1;          // the race-start reset is done (at trbRouletteOriginMs)
+    std::uint32_t meetsMovingTriggers : 1;  // the car looks for moving triggers in this tick (MeetsTriggers)
+    std::uint32_t blockTicks : 22;          // the moving blocks' clock (moving_blocks.h BlockTicksOf)
 };
-static_assert(sizeof(RaceClipState) == 18u, "RaceClipState: 18 bytes");
+static_assert(sizeof(RaceClipState) == 20u, "RaceClipState: 20 bytes");
+constexpr std::uint32_t kBlockTicksEnd = 1u << 22;
 // Bit of groundedPrev (bit 0: grounded): a clip changed the car, but its body keeps the old force scale and damping until
 // the car's next forces, which end the state.
 constexpr std::uint32_t kOldFeedback = 2u;
+// Another: the car came in place of another one after the game had given that one the controls of the next tick. The
+// next forces, without any controls, end it.
+constexpr std::uint32_t kMissesControls = 4u;
 
 struct alignas(64) TwinState : detail::TwinStateFields {
-    std::uint8_t reserved[kTwinStateBytes - sizeof(detail::TwinStateFields) - sizeof(RaceClipState)];
     RaceClipState raceClips;
 };
 

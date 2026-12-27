@@ -861,6 +861,13 @@ __device__ inline Status Respond(
                         shapes[collision.movingShapeIndex],
                         actors[collision.staticActorIndex],
                         configuration, candidate);
+        if (detail::Moves(scene, collision.staticSurfaceIndex)) {
+            contact.peerZAxis = response_detail::TransposeDirection(
+                    candidate.body.write.rotation,
+                    detail::MovedBoostAxis(
+                            scene, collision.staticSurfaceIndex,
+                            candidate.raceClips.blockClockMs));
+        }
         const GmVec3 originalSpeed =
                 response_detail::SpeedAtPoint(
                         candidate, collision.contactPoint);
@@ -902,6 +909,76 @@ __device__ inline Status Respond(
         response_detail::ApplyGenericImpulse(
                 candidate, collision, originalSpeed);
     }
+    return Status::Success;
+}
+
+// CHmsZoneDynamic::PhysicsStep2 before the car's own step: each moving trigger
+// looks for the car where the last tick left it.
+template <typename Scratch>
+__device__ __noinline__ Status MeetMovingTriggers(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        CudaCandidatePhysicsState &candidate,
+        Scratch &scratch) {
+    constexpr float StandingSpeedSquared = 1.0e-5f;
+    const GmVec3 &speed = candidate.body.current.linearSpeed;
+    candidate.raceClips.meetsMovingTriggers =
+            speed.y * speed.y + speed.x * speed.x + speed.z * speed.z >
+                            StandingSpeedSquared
+            ? 1u
+            : 0u;
+    const CudaSceneAccelerationCell *cells =
+            detail::SceneSection<CudaSceneAccelerationCell>(
+                    scene, scene->accelerationCells);
+    const CudaSceneSurface *surfaces =
+            detail::SceneSection<CudaSceneSurface>(
+                    scene, scene->surfaces);
+    const CudaSceneActor *actors =
+            detail::SceneSection<CudaSceneActor>(scene, scene->actors);
+    const CudaVehicleCollisionShape *shapes =
+            tuning::Section<CudaVehicleCollisionShape>(
+                    configuration, configuration->collisionShapes);
+    const GmIso4 bodyPose = detail::BodyPose(candidate.body);
+    const CudaSceneAccelerationRange triggers = scene->accelerationGroups[0];
+    detail::Clear<false>(scratch);
+    std::uint32_t body = 0u;
+    // The last branch holds the triggers that stand still.
+    while (body + cells[triggers.firstCell + body].subtreeEntryCount <
+           triggers.cellCount) {
+        const std::uint32_t end =
+                body + cells[triggers.firstCell + body].subtreeEntryCount;
+        std::uint32_t contacts = 0u;
+        std::uint32_t actor = UINT32_MAX;
+        for (std::uint32_t index = body + 1u; index < end; ++index) {
+            const CudaSceneAccelerationCell &cell =
+                    cells[triggers.firstCell + index];
+            if (!detail::Moves(scene, cell.surfaceIndex)) continue;
+            actor = surfaces[cell.surfaceIndex].actorIndex;
+            for (std::uint32_t shape = 0u;
+                 shape < configuration->collisionShapes.count; ++shape) {
+                const GmIso4 shapeWorld = detail::ShapeWorldPose(
+                        shape, shapes, candidate, bodyPose);
+                if (!detail::BoundsIntersect(
+                            detail::TransformBox(
+                                    shapes[shape].localBounds, shapeWorld),
+                            cell.bounds)) {
+                    continue;
+                }
+                scratch.shapeCollisionCount = 0u;
+                const Status status = detail::MovingSurfaceContacts<false>(
+                        scene, configuration, cell.surfaceIndex,
+                        shapes[shape], shape, shapeWorld,
+                        candidate.raceClips.blockClockMs, scratch);
+                if (status != Status::Success) return status;
+                contacts += scratch.shapeCollisionCount;
+            }
+        }
+        for (std::uint32_t index = 0u; index < contacts; ++index) {
+            race::OnTriggerContact(candidate, actors[actor]);
+        }
+        body = end;
+    }
+    scratch.shapeCollisionCount = 0u;
     return Status::Success;
 }
 
