@@ -306,6 +306,47 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
+// A replay opened before the player has the map's file and again after: the
+// file counts at once, and the number of the map says that it is another one.
+bool TakesPlayerFileLater(const std::string &packs, const std::string &tracks,
+                          const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a map file that comes later: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    std::uint64_t fingerprints[3] = {};
+    for (std::size_t load = 0u; load < 3u; ++load) {
+        const bool hasFile = load > 0u;
+        auto source = OpenInstalledPackDirectory(
+                packs, {}, hasFile ? tracks : tracks + "/none");
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = SimulationBackend::OptimizedCpu;
+        auto created =
+                CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
+                                               ReplayIdentity{path});
+        if (!loaded) return fail(loaded.Error().diagnostic);
+        const auto scene = sandbox.ReadScene();
+        if (!scene) return fail(scene.Error().diagnostic);
+        const PhysicsSandboxRaceRules &rules = scene.Value().raceRules;
+        if (rules.usesPlayerMapFile != hasFile) {
+            return fail(hasFile ? "not used" : "used without being there");
+        }
+        fingerprints[load] = rules.mapFingerprint;
+    }
+    if (fingerprints[1] == 0u || fingerprints[1] != fingerprints[2]) {
+        return fail("the same map has two fingerprints");
+    }
+    if (fingerprints[0] == fingerprints[1]) {
+        return fail("two maps have the same fingerprint");
+    }
+    return true;
+}
+
 // The finish line comes to the car: as the race ends, the car is at the
 // finish where the scene's block motions have it, and not where the map places
 // it.
@@ -375,6 +416,35 @@ bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
         }
     }
     return fail("not at the car as the race ends");
+}
+
+// A server's replay of a player on it: its samples have times of their own, on
+// a clock that started before the race. It repeats bit for bit for 224 s, until
+// a wheel meets grass where the map has fabric (the player's game had another
+// material there; the game itself rejects the replay too).
+bool FollowsServerReplay(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a server's replay: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    if (bytes.empty()) return fail("file missing");
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    auto context = CreateValidationContext(std::move(source).Value());
+    if (!context) return fail(context.Error().diagnostic);
+    ValidationOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    ReplayIdentity identity;
+    identity.name = "server replay";
+    const auto report = ValidateReplay(
+            context.Value(), {bytes.data(), bytes.size()}, identity, options);
+    if (!report) return fail(report.Error().diagnostic);
+    const auto &leaves = report.Value().firstExactDeviation;
+    if (report.Value().valid || !leaves) return fail("repeats to the end");
+    return leaves->ghostTimeMs == 224020 ||
+           fail("leaves the recording at " +
+                std::to_string(leaves->ghostTimeMs) + " ms");
 }
 
 struct MapAlone {
@@ -456,6 +526,17 @@ int main(int argc, char **argv) {
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-moving-finish"
                                         ".Replay.Gbx") &&
+                 passed;
+        passed = FollowsServerReplay(
+                         packs, std::string(argv[1]) +
+                                        "/server-sample-times.Replay.Gbx") &&
+                 passed;
+    }
+    if (only.empty() || only == "maps") {
+        passed = TakesPlayerFileLater(
+                         packs, tracks,
+                         std::string(argv[1]) +
+                                 "/tmunlimiter-07-inverted.Replay.Gbx") &&
                  passed;
     }
     std::size_t next = 0u;

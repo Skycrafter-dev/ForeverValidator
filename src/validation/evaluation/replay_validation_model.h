@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <forevervalidator/finish_time.h>
 
@@ -18,6 +19,9 @@ struct ReplayValidationConfiguration {
     std::uint32_t validationPrestartMs = 0u;
     ReplayRaceTransitionActions baseActions{};
     std::uint32_t inputTimeBaseMs = 0u;
+    // What the clock of the recorded positions shows as the race starts
+    // (RecordedClockMs).
+    std::uint32_t ghostClockMs = 0u;
 
     bool IsValid() const {
         return requestedSamples != 0u &&
@@ -30,6 +34,8 @@ struct ReplayValidationPlan {
     ReplayValidationMode validationMode = ReplayValidationMode::Race;
     std::size_t sampleCount = 0u;
     std::uint32_t samplePeriodMs = 0u;
+    // The samples' own times, when no period gives them.
+    std::vector<std::uint32_t> sampleTimesMs;
     std::uint32_t requestedSamples = 0u;
     std::size_t expectedSamples = 0u;
     std::uint32_t controlTickMs = 0u;
@@ -46,6 +52,12 @@ struct ReplayValidationPlan {
     EChallengePlayMode playMode = EChallengePlayMode::Race;
     bool isLapRace = false;
     std::uint32_t lapCount = 1u;
+
+    std::int32_t SampleTimeMs(std::uint32_t sample) const {
+        return static_cast<std::int32_t>(
+                sample < sampleTimesMs.size() ? sampleTimesMs[sample]
+                                              : sample * samplePeriodMs);
+    }
 };
 
 struct ReplayValidationMetadata {

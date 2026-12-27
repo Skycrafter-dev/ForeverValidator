@@ -380,8 +380,6 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t stuntsTimeLimitMs = 0u;
     // The world the map is built as, on every backend.
     MapWorld mapWorld = MapWorld::Game;
-    // Whether that world creates the map's blocks from the last to the first.
-    bool lastBlockFirst = false;
     // The clips and triggers of the map that change the car, as a number that
     // differs when they do; 0 without any.
     std::uint64_t carChanges = 0u;
@@ -397,6 +395,9 @@ struct PhysicsSandboxRaceRules {
     bool usesPlayerMapFile = false;
     // Its path (UTF-8) then. A viewer of the map has to read this file.
     std::string playerMapFile;
+    // The map as it was built: a number that differs when a block is missing
+    // or another one stands there, and is the same on every system.
+    std::uint64_t mapFingerprint = 0u;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,

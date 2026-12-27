@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "engine/core/cmw_nod.h"
@@ -197,14 +199,13 @@ void CHmsCollisionManager::SGroup::AddCorpus(CHmsCorpus *corpus) {
 
 
 void CHmsCollisionManager::SGroup::ClearAllStatic() {
+    std::unordered_set<const CHmsCorpus *> moving;
+    moving.reserve(movingCorpuses.size());
+    for (const MovingCorpusState &state : movingCorpuses) {
+        moving.insert(state.corpus);
+    }
     for (CHmsCorpus *corpus : allCorpuses) {
-        const auto moving = std::find_if(
-                movingCorpuses.begin(),
-                movingCorpuses.end(),
-                [corpus](const MovingCorpusState &state) {
-                    return state.corpus == corpus;
-                });
-        if (moving == movingCorpuses.end()) {
+        if (moving.insert(corpus).second) {
             AddNonStaticCorpus(corpus);
         }
     }
@@ -315,13 +316,31 @@ void CHmsCollisionManager::SGroup::UpdateStaticCollisionTrees(int mode) {
 
     ClearAllStatic();
 
+    // Where each body stands in the moving list, so that a map of many
+    // thousand blocks does not search the list for every one of them.
+    std::unordered_map<const CHmsCorpus *, std::size_t> places;
+    places.reserve(movingCorpuses.size());
+    for (std::size_t place = 0u; place < movingCorpuses.size(); ++place) {
+        places.emplace(movingCorpuses[place].corpus, place);
+    }
+
     std::vector<SColOctreeCell> staticSurfaceRecords;
     for (CHmsCorpus *corpus : allCorpuses) {
         if (!corpus->Item()->HasStaticCollisionTree()) {
             continue;
         }
 
-        RemoveNonStaticCorpus(corpus);
+        // As RemoveNonStaticCorpus: the last one takes the free place.
+        if (const auto found = places.find(corpus); found != places.end()) {
+            const std::size_t place = found->second;
+            places.erase(found);
+            UnregisterCollisionPairsFor(*corpus);
+            if (place + 1u != movingCorpuses.size()) {
+                movingCorpuses[place] = movingCorpuses.back();
+                places[movingCorpuses[place].corpus] = place;
+            }
+            movingCorpuses.pop_back();
+        }
 
         const GmIso4 corpusIso = corpus->ScaledLocation()
                                          ? corpus->ScaledLocation()->location

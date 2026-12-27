@@ -57,6 +57,12 @@ ReplayValidationPlan ReplayValidationReplay::BuildStreamPlan(
     plan.validationMode = validationMode;
     plan.sampleCount = ghostTrajectory_.SampleCount();
     plan.samplePeriodMs = ghostTrajectory_.FixedStepMs();
+    if (ghostTrajectory_.HasOwnTimes()) {
+        for (std::size_t i = 0u; i < ghostTrajectory_.SampleCount(); ++i) {
+            plan.sampleTimesMs.push_back(static_cast<std::uint32_t>(
+                    ghostTrajectory_.SampleTimeMs(i)));
+        }
+    }
     plan.requestedSamples = RequestedSamples(configuration);
     plan.expectedSamples = ExpectedSamples();
     plan.controlTickMs = configuration.controlTickMs;
@@ -93,6 +99,18 @@ ReplayValidationPlan ReplayValidationReplay::BuildStreamPlan(
     }
     plan.expectedRespawns = ExpectedRespawns();
     return plan;
+}
+
+const ReplayGhostTrajectory &RecordedPositions(
+        const ReplayFile &replayFile,
+        const ReplayValidationConfiguration &configuration,
+        ReplayGhostTrajectory *own) {
+    const ReplayGhostTrajectory &stored = replayFile.GhostTrajectory();
+    if (configuration.ghostClockMs == 0u || !stored.HasOwnTimes()) {
+        return stored;
+    }
+    *own = stored.From(configuration.ghostClockMs);
+    return *own;
 }
 
 ReplayValidationMetadata ReplayValidationReplay::BuildMetadata(
@@ -137,9 +155,10 @@ std::optional<ReplayFileValidationResult> ClassifyReplayCompatibility(
         replayFile.CompatibilityMetadata().IsCompatible()) {
         return std::nullopt;
     }
+    ReplayGhostTrajectory own;
     ReplayValidationReplay replay(
             replayFile.InputTimeline(),
-            replayFile.GhostTrajectory(),
+            RecordedPositions(replayFile, configuration, &own),
             replayFile.ChallengeMetadata().stuntsTimeLimitMs);
     ReplayFileValidationResult result = BuildReplayFileMetadata(
             replayFile, replay, configuration);
@@ -157,9 +176,10 @@ std::optional<ReplayFileValidationResult> ClassifyReplayInputAvailability(
     if (!configuration.IsValid() || replayFile.HasValidationInput()) {
         return std::nullopt;
     }
+    ReplayGhostTrajectory own;
     ReplayValidationReplay replay(
             replayFile.InputTimeline(),
-            replayFile.GhostTrajectory(),
+            RecordedPositions(replayFile, configuration, &own),
             replayFile.ChallengeMetadata().stuntsTimeLimitMs);
     ReplayFileValidationResult result = BuildReplayFileMetadata(
             replayFile, replay, configuration);
@@ -193,9 +213,10 @@ ReplayFileValidationBuild ValidateReplayFile(
                 std::move(*inputAvailability));
     }
 
+    ReplayGhostTrajectory own;
     ReplayValidationReplay replay(
             replayFile.InputTimeline(),
-            replayFile.GhostTrajectory(),
+            RecordedPositions(replayFile, configuration, &own),
             replayFile.ChallengeMetadata().stuntsTimeLimitMs);
     ReplayValidationPlan plan = replay.BuildStreamPlan(
             configuration, validationMode);

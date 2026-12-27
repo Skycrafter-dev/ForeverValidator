@@ -1702,10 +1702,13 @@ Result<ReplayFileValidationResult> ValidateInWorld(
 
     simulationSession.ActivateStaticScene();
     ReplayValidationConfiguration configuration = requestedConfiguration;
+    configuration.ghostClockMs = RecordedClockMs(
+            replayFile, route.validationMode, simulationSession,
+            definition.Value(), requestedConfiguration);
     const auto recordedCountdownMs = [&] {
         return RecordedCountdownMs(
                 replayFile, route.validationMode, simulationSession,
-                definition.Value(), requestedConfiguration);
+                definition.Value(), configuration);
     };
     if (options.backend == SimulationBackend::Twin) {
         // The twin's own run cannot tell: it is never exact.
@@ -1992,6 +1995,10 @@ struct RecordedMap {
     EMapWorld world = EMapWorld::Game;
     // Set when only the player's own file of the map has all of it.
     std::optional<PlayerMap> playerFile;
+    // Whether the recording is repeated on it, and else the player's file that
+    // was tried for more of the map.
+    bool repeats = false;
+    std::string triedFile;
 };
 
 // Validates in the recorded world, and when that does not repeat the recording
@@ -2015,10 +2022,14 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
         return approximate ? result.status == ReplayValidationStatus::Valid
                            : ReproducesRecording(result);
     };
-    if (validation && repeats(validation.Value().validation)) return validation;
+    if (validation && repeats(validation.Value().validation)) {
+        recorded->repeats = true;
+        return validation;
+    }
     std::optional<PlayerMap> playerFile =
             MapFromPlayerFile(context, replay);
     if (!playerFile.has_value()) return validation;
+    recorded->triedFile = playerFile->path;
     CGameCtnReplayMapInput stored = replay.MapInput();
     replay.SetMapInput(playerFile->map);
     EMapWorld world = EMapWorld::Game;
@@ -2345,6 +2356,53 @@ PhysicsSandboxSceneView BuildSandboxScene(
     return scene;
 }
 
+// No calculated position goes in: its last digit is the compiler's. The blocks
+// are as the replay or the player's own file has them.
+std::uint64_t MapFingerprint(const PhysicsSandboxSceneView &scene,
+                             const CGameCtnReplayMapInput &map) {
+    std::uint64_t hash = 0xcbf29ce484222325u;  // FNV-1a
+    const auto number = [&hash](std::uint64_t value) {
+        for (int byte = 0; byte < 8; ++byte) {
+            hash = (hash ^ ((value >> (8 * byte)) & 0xffu)) * 0x100000001b3u;
+        }
+    };
+    const auto text = [&hash, &number](const std::string &value) {
+        number(value.size());
+        for (const char letter : value) {
+            hash = (hash ^ static_cast<std::uint8_t>(letter)) *
+                   0x100000001b3u;
+        }
+    };
+    number(static_cast<std::uint64_t>(scene.raceRules.mapWorld));
+    number(map.BlockCount());
+    for (const CGameCtnReplayMapInputBlock &block : map.Blocks()) {
+        text(block.Identifier().Name());
+        text(block.CustomAuthor().value_or(std::string()));
+        number(static_cast<std::uint64_t>(block.Coordinate().x) << 32u |
+               block.Coordinate().y);
+        number(static_cast<std::uint64_t>(block.Coordinate().z) << 32u |
+               static_cast<std::uint32_t>(block.Direction()) << 1u |
+               (block.Change().has_value() && block.Change()->inverted
+                        ? 1u
+                        : 0u));
+    }
+    number(scene.collisionTriangles.size());
+    for (const PhysicsSandboxCollisionTriangle &triangle :
+         scene.collisionTriangles) {
+        number(static_cast<std::uint64_t>(triangle.material) << 33u |
+               static_cast<std::uint64_t>(triangle.helper) << 32u |
+               static_cast<std::uint32_t>(triangle.blockMotion));
+    }
+    number(scene.blockMotions.size());
+    number(scene.checkpointTriggers.size());
+    for (const PhysicsSandboxCheckpointTrigger &trigger :
+         scene.checkpointTriggers) {
+        number(static_cast<std::uint64_t>(trigger.role) << 32u |
+               static_cast<std::uint32_t>(trigger.triangles.size()));
+    }
+    return hash;
+}
+
 ReplayInputActionValue FromSandboxValue(
         const PhysicsSandboxInputValue &value) {
     switch (value.kind) {
@@ -2403,6 +2461,12 @@ public:
     void Add(std::uint64_t replayFingerprint, RecordedMap map) {
         constexpr std::size_t Limit = 256u;
         const std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &entry : known_) {
+            if (entry.first == replayFingerprint) {
+                entry.second = std::move(map);
+                return;
+            }
+        }
         if (known_.size() >= Limit) known_.erase(known_.begin());
         known_.emplace_back(replayFingerprint, std::move(map));
     }
@@ -2417,6 +2481,24 @@ KnownRecordedMaps &KnownMaps() {
     return maps;
 }
 
+// The remembered answer. One that does not repeat the recording is asked again
+// once the player has a file of the map that was not tried: they put it into
+// their folder after they opened the replay.
+std::optional<RecordedMap> FindKnownMap(const ValidationState &context,
+                                        const ReplayFile &replay,
+                                        std::uint64_t replayFingerprint) {
+    std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint);
+    if (known.has_value() && !known->repeats &&
+        !known->playerFile.has_value()) {
+        const std::optional<PlayerMap> file =
+                MapFromPlayerFile(context, replay);
+        if (file.has_value() && file->path != known->triedFile) {
+            return std::nullopt;
+        }
+    }
+    return known;
+}
+
 // How the map was when a replay was recorded; `replay` gets the player's map
 // file when that is it. Every sandbox of a replay asks (the race view, each
 // search thread), so the answer is remembered.
@@ -2427,7 +2509,8 @@ RecordedMap MapOfRecording(
         const ReplayAssetRoute &route,
         const PreparedAssets &prepared,
         const ReplayIdentity &identity) {
-    if (std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint)) {
+    if (std::optional<RecordedMap> known =
+                FindKnownMap(context, replay, replayFingerprint)) {
         if (known->playerFile.has_value()) {
             replay.SetMapInput(known->playerFile->map);
         }
@@ -2435,7 +2518,8 @@ RecordedMap MapOfRecording(
     }
     const std::uint32_t randomState =
             tmnf::simulation::CaptureGameRandomState();
-    RecordedMap recorded{ExpectedWorld(replay, prepared), std::nullopt};
+    RecordedMap recorded{ExpectedWorld(replay, prepared), std::nullopt,
+                         false, {}};
     bool decided = false;
     {
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
@@ -4068,8 +4152,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 !impl_->options.mapWorld.has_value() && !standaloneChallenge &&
                 replay.HasValidationInput();
         const std::uint64_t replayFingerprint = Fingerprint(replayBytes);
-        const std::optional<RecordedMap> known =
-                KnownMaps().Find(replayFingerprint);
+        const std::optional<RecordedMap> known = FindKnownMap(
+                impl_->validationState, replay, replayFingerprint);
         const bool asksForMap =
                 recordingDecidesMap &&
                 preloadResult == ReplayChallengePreloadResult::Success &&
@@ -4084,7 +4168,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
             !impl_->options.mapWorld.has_value()) {
-            RecordedMap recorded{mapInput.World(), std::nullopt};
+            RecordedMap recorded{mapInput.World(), std::nullopt, false, {}};
             if (asksForMap) {
                 recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
@@ -4158,25 +4242,27 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         session->SetRecordContactChecks(impl_->options.recordContactChecks);
         std::uint32_t prestartDurationMs = impl_->requestedPrestartDurationMs;
         if (!standaloneChallenge) {
+            ReplayValidationConfiguration start{
+                    std::numeric_limits<std::uint32_t>::max(),
+                    impl_->options.tickDurationMs, prestartDurationMs, {},
+                    SandboxInputTimeBaseMs};
+            start.ghostClockMs = RecordedClockMs(
+                    replay, route.validationMode, *session,
+                    definition.Value(), start);
             prestartDurationMs = RecordedCountdownMs(
                     replay, route.validationMode, *session,
-                    definition.Value(),
-                    {std::numeric_limits<std::uint32_t>::max(),
-                     impl_->options.tickDurationMs, prestartDurationMs, {},
-                     SandboxInputTimeBaseMs});
+                    definition.Value(), start);
+            start.validationPrestartMs = prestartDurationMs;
             // An ordinary recording shows by its own drive that the map is
             // right; only one that does not needs the search for another.
             const bool checksMap = recordingDecidesMap && !asksForMap &&
                                    !known.has_value();
             RecordedDrive drive = FindRecordedDrive(
                     replay, route.validationMode, *session, definition.Value(),
-                    {std::numeric_limits<std::uint32_t>::max(),
-                     impl_->options.tickDurationMs, prestartDurationMs, {},
-                     SandboxInputTimeBaseMs},
-                    checksMap);
+                    start, checksMap);
             if (checksMap && drive.repeats) {
                 KnownMaps().Add(replayFingerprint,
-                                {mapInput.World(), std::nullopt});
+                                {mapInput.World(), std::nullopt, true, {}});
             } else if (checksMap) {
                 const RecordedMap recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
@@ -4239,12 +4325,12 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         ? challenge.stuntsTimeLimitMs.value_or(
                                   DefaultChallengeStuntsTimeLimitMs)
                         : 0u;
-        rules.lastBlockFirst = CreatesLastBlockFirst(
-                mapInput.World(), mapInput.TMUnlimiter().version);
         // A map both build alike is the game's.
         const MapWorld mapWorld =
                 difference.any || HoldsTMUnlimiterContents(replay) ||
-                                rules.lastBlockFirst
+                                CreatesLastBlockFirst(
+                                        mapInput.World(),
+                                        mapInput.TMUnlimiter().version)
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;
@@ -4258,6 +4344,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;
         rules.playerMapFile = std::move(playerMapFile);
+        rules.mapFingerprint = MapFingerprint(scene, mapInput);
         PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
         if (!definition.Value().blockPeriodsMs.empty() &&
             !standaloneChallenge) {
@@ -4881,10 +4968,10 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
            a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
            a.mapWorld == b.mapWorld &&
-           a.lastBlockFirst == b.lastBlockFirst &&
            a.carChanges == b.carChanges && a.notSimulated == b.notSimulated &&
            a.missingBlocks == b.missingBlocks &&
-           a.usesPlayerMapFile == b.usesPlayerMapFile;
+           a.usesPlayerMapFile == b.usesPlayerMapFile &&
+           a.mapFingerprint == b.mapFingerprint;
 }
 
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()

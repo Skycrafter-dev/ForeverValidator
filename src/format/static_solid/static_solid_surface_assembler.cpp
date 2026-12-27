@@ -343,20 +343,25 @@ int StaticSolidSurfaceAssembler::InstallMaterialRemaps(
     int ok = 1;
     surfaceGraph.ForEachMaterialDefinition([&](
             const CGameCtnReplayStaticSolidArchiveMaterialDefinition &definition) {
-        const auto &terrainModifier =
-                definition.Remaps().terrainModifierDirt;
-        if (!terrainModifier) {
+        const MaterialRemapCollection &remaps = definition.Remaps();
+        if (!remaps.terrainModifierDirt && !remaps.terrainModifierCovered) {
             return 1;
         }
         const u32 materialIndex = MaterialIndexForNode(definition.Material());
         if (materialIndex == UINT32_MAX || materialIndex >= materialCount) {
             return 1;
         }
-        const u32 replacementMaterialId = static_cast<u32>(
-                terrainModifier->surface.MaterialId());
+        const auto surfaceMaterial =
+                [](const std::optional<MaterialAssetDefinition> &target)
+                        -> CPlugMaterial * {
+            return target ? PlugSurfaceMaterials().Default(static_cast<u32>(
+                                    target->surface.MaterialId()))
+                          : nullptr;
+        };
         CPlugMaterial *replacement =
-                PlugSurfaceMaterials().Default(replacementMaterialId);
-        CPlugMaterial *decorationSkin = PlugSurfaceMaterials().Default(0u);
+                surfaceMaterial(remaps.terrainModifierDirt);
+        CPlugMaterial *decorationSkin =
+                surfaceMaterial(remaps.terrainModifierCovered);
         if (!materialRemaps.Add(definition.Material().Payload(),
                                 MaterialAt(materialIndex),
                                 replacement,

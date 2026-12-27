@@ -594,6 +594,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-pack-sharing-tests)
     add_test(NAME forevervalidator-pack-sharing COMMAND forevervalidator-pack-sharing-tests)
 
+    add_executable(forevervalidator-terrain-modifier-material-tests tests/terrain_modifier_material_tests.cpp)
+    target_include_directories(forevervalidator-terrain-modifier-material-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-terrain-modifier-material-tests PRIVATE forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-terrain-modifier-material-tests)
+    add_test(NAME forevervalidator-terrain-modifier-material COMMAND forevervalidator-terrain-modifier-material-tests)
+    set_tests_properties(forevervalidator-terrain-modifier-material PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-pack-folder-name-tests tests/installed_pack_folder_name_tests.cpp)
     target_include_directories(forevervalidator-pack-folder-name-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(forevervalidator-pack-folder-name-tests PRIVATE forevervalidator_native)
