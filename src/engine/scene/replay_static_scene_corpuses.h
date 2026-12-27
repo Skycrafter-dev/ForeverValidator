@@ -65,13 +65,15 @@ public:
     bool IsMainBody() const;
     // Lets every surface of the body collide, or none.
     void SetCollision(bool enabled);
-    // Only of a block whose map lets scripts move it; null puts it back.
+    // Only of a block whose map lets scripts move it; null puts it back to
+    // where it is without them.
     void SetLocation(const GmIso4 *location);
 
 private:
     ReplayStaticCorpusBody body_;
     std::optional<TMUnlimiterMover> mover_;
     std::vector<tmunlimiter_motion::Key> motionKeys_;
+    u32 clockMs_ = 0u;  // of the last MoveTo
     CGameCtnReplayCheckpointTrigger checkpointTrigger;
     StaticScenePurpose purpose = StaticScenePurpose::PlacedBlock;
     std::optional<

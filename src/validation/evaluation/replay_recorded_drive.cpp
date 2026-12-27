@@ -347,14 +347,13 @@ private:
         SetDelays(delays);
         const std::uint32_t clockMs = definition_.raceClockMs;
         const Frames frames = KnownFrames();
-        if (definition_.raceClips.scripts != nullptr) {
-            TryScriptFrames(best, better);
-        } else {
-            TryFrames(best, better);
-        }
+        const bool scripts = definition_.raceClips.scripts != nullptr;
+        if (!scripts) TryFrames(best, better);
         if (!better.found && !definition_.blocksMoveFromRaceStart) {
             TryBlockClocks(best, better);
         }
+        // Far more to try than the clocks.
+        if (!better.found && scripts) TryScriptFrames(best, better);
         if (better.found) {
             better.delays = delays;
         } else {
