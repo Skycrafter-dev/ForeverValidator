@@ -461,6 +461,7 @@ struct ContactList {   // a scratch of cuda_collision_response.cuh
     static constexpr std::uint32_t kEnd = static_cast<std::uint32_t>(model::kRespMaxContacts);
     const ScriptMap *map;
     const CudaVehicleCollisionShape *shapes;
+    std::uint32_t wheelMaterial;   // that the car's tuning gives its wheels, if any
     const model::RespContact *contacts;
     std::uint8_t order[kEnd];
     std::uint8_t shapeOf[8];   // of each place in the car's tree
@@ -476,7 +477,8 @@ struct ContactList {   // a scratch of cuda_collision_response.cuh
         to.impulseNormal = {from.N[0], from.N[1], from.N[2]};
         to.contactPoint = {from.P[0], from.P[1], from.P[2]};
         to.movingShapeIndex = shapeOf[from.shape & 7u];
-        to.materialA = shapes[to.movingShapeIndex].surfaceMaterial;
+        const CudaVehicleCollisionShape &shape = shapes[to.movingShapeIndex];
+        to.materialA = shape.wheelIndex != UINT32_MAX && wheelMaterial < EPlugSurfaceMaterialId_Count ? wheelMaterial : shape.surfaceMaterial;
         to.materialB = from.material;
         to.staticActorIndex = (from.flags & model::kRespTrigger) != 0u ? map->actorOfTrigger[from.peerId] : from.peerId - 1u;
         to.staticSurfaceIndex = Surface(to.staticActorIndex, to.contactPoint);
@@ -531,6 +533,7 @@ __device__ __noinline__ inline void RespondToAll(const ScriptMap &map, Run &run,
     ContactList list;
     list.map = &map;
     list.shapes = exact::tuning::Section<CudaVehicleCollisionShape>(run.car, run.car->collisionShapes);
+    list.wheelMaterial = static_cast<std::uint32_t>(run.car->tuning.contactResponse.singleMaterial);
     list.contacts = contacts;
     list.collisionCount = static_cast<std::uint32_t>(count);
     list.replacementOverflowCount = 0u;
