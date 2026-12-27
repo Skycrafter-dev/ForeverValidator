@@ -27,6 +27,8 @@
 #define V8_permute_ps(a, control) fv_packet_sse2::permute_ps<control>(a)
 #define V8_permute2f128_ps(a, b, control) fv_packet_sse2::permute2f128_ps<control>(a, b)
 #define V8_castps256_ps128 fv_packet_sse2::castps256_ps128
+#define V8_join_ps fv_packet_sse2::join_ps
+#define V8_pick_ps fv_packet_sse2::pick_ps
 #define V8_castps_si256 fv_packet_sse2::castps_si256
 #define V8_castsi256_ps fv_packet_sse2::castsi256_ps
 #define V8_set1_epi32 fv_packet_sse2::set1_epi32

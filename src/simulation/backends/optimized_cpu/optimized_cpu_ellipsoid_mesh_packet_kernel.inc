@@ -966,6 +966,298 @@ FV_PACKET_TARGET bool RunPacket(
     return true;
 }
 
+FV_PACKET_INLINE Vec3x8 Pick(const Vec3x8 &values, V8I lanes) {
+    return {
+        V8_pick_ps(values.x, lanes),
+        V8_pick_ps(values.y, lanes),
+        V8_pick_ps(values.z, lanes),
+    };
+}
+
+FV_PACKET_INLINE Mat3x8 Pick(const Mat3x8 &values, V8I lanes) {
+    return {
+        V8_pick_ps(values.xx, lanes),
+        V8_pick_ps(values.xy, lanes),
+        V8_pick_ps(values.xz, lanes),
+        V8_pick_ps(values.yx, lanes),
+        V8_pick_ps(values.yy, lanes),
+        V8_pick_ps(values.yz, lanes),
+        V8_pick_ps(values.zx, lanes),
+        V8_pick_ps(values.zy, lanes),
+        V8_pick_ps(values.zz, lanes),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 Select(
+        V8F mask, const Vec3x8 &yes, const Vec3x8 &no) {
+    return {
+        Select(mask, yes.x, no.x),
+        Select(mask, yes.y, no.y),
+        Select(mask, yes.z, no.z),
+    };
+}
+
+// Lanes of ellipsoids with a triangle each.
+struct PacketPairs {
+    std::array<u32, PacketWidth> lanes;
+    std::array<const OptimizedCpuStaticMeshTriangleData *, PacketWidth>
+            triangles;
+    std::size_t count = 0u;
+};
+
+FV_PACKET_INLINE void LoadVertices(
+        const PacketPairs &pairs, Vec3x8 (&vertices)[3u]) {
+    __m128 rows[2u][3u][4u];
+    for (std::size_t half = 0u; half < 2u; ++half) {
+        for (std::size_t row = 0u; row < 4u; ++row) {
+            const float *const values = reinterpret_cast<const float *>(
+                    pairs.triangles[half * 4u + row]->vertices.data());
+            rows[half][0u][row] = _mm_loadu_ps(values);
+            rows[half][1u][row] = _mm_loadu_ps(values + 4);
+            rows[half][2u][row] = _mm_load_ss(values + 8);
+        }
+        _MM_TRANSPOSE4_PS(rows[half][0u][0u], rows[half][0u][1u],
+                          rows[half][0u][2u], rows[half][0u][3u]);
+        _MM_TRANSPOSE4_PS(rows[half][1u][0u], rows[half][1u][1u],
+                          rows[half][1u][2u], rows[half][1u][3u]);
+        rows[half][2u][0u] = _mm_movelh_ps(
+                _mm_unpacklo_ps(rows[half][2u][0u], rows[half][2u][1u]),
+                _mm_unpacklo_ps(rows[half][2u][2u], rows[half][2u][3u]));
+    }
+    vertices[0u] = {
+        V8_join_ps(rows[0u][0u][0u], rows[1u][0u][0u]),
+        V8_join_ps(rows[0u][0u][1u], rows[1u][0u][1u]),
+        V8_join_ps(rows[0u][0u][2u], rows[1u][0u][2u]),
+    };
+    vertices[1u] = {
+        V8_join_ps(rows[0u][0u][3u], rows[1u][0u][3u]),
+        V8_join_ps(rows[0u][1u][0u], rows[1u][1u][0u]),
+        V8_join_ps(rows[0u][1u][1u], rows[1u][1u][1u]),
+    };
+    vertices[2u] = {
+        V8_join_ps(rows[0u][1u][2u], rows[1u][1u][2u]),
+        V8_join_ps(rows[0u][1u][3u], rows[1u][1u][3u]),
+        V8_join_ps(rows[0u][2u][0u], rows[1u][2u][0u]),
+    };
+}
+
+// PacketExecution::CollideTriangle with another triangle in every lane. A
+// lane makes at most one contact with a triangle, so the cases are told apart
+// first and what they have in common is computed once.
+FV_PACKET_TARGET void CollidePairs(
+        PacketExecution &execution, PacketPairs &pairs) noexcept {
+    const std::uint32_t pairMask =
+            (1u << static_cast<std::uint32_t>(pairs.count)) - 1u;
+    for (std::size_t pair = pairs.count; pair < PacketWidth; ++pair) {
+        pairs.lanes[pair] = pairs.lanes[0u];
+        pairs.triangles[pair] = pairs.triangles[0u];
+    }
+    const V8I lanes = V8_setr_epi32(
+            static_cast<int>(pairs.lanes[0u]),
+            static_cast<int>(pairs.lanes[1u]),
+            static_cast<int>(pairs.lanes[2u]),
+            static_cast<int>(pairs.lanes[3u]),
+            static_cast<int>(pairs.lanes[4u]),
+            static_cast<int>(pairs.lanes[5u]),
+            static_cast<int>(pairs.lanes[6u]),
+            static_cast<int>(pairs.lanes[7u]));
+    Vec3x8 vertices[3u];
+    LoadVertices(pairs, vertices);
+    const Iso3x8 meshToUnit = {
+        Pick(execution.meshToUnit.rotation, lanes),
+        Pick(execution.meshToUnit.translation, lanes),
+    };
+    for (Vec3x8 &vertex : vertices) {
+        vertex = TransformPoint(meshToUnit, vertex);
+    }
+    const V8F zero = V8_setzero_ps();
+    const V8F one = V8_set1_ps(1.0f);
+    const Vec3x8 edge01 = Subtract(vertices[1u], vertices[0u]);
+    const Vec3x8 edge02 = Subtract(vertices[2u], vertices[0u]);
+    Vec3x8 triangleNormal = {
+        V8_sub_ps(V8_mul_ps(edge02.z, edge01.y),
+                      V8_mul_ps(edge02.y, edge01.z)),
+        V8_sub_ps(V8_mul_ps(edge01.z, edge02.x),
+                      V8_mul_ps(edge02.z, edge01.x)),
+        V8_sub_ps(V8_mul_ps(edge01.x, edge02.y),
+                      V8_mul_ps(edge02.x, edge01.y)),
+    };
+    const V8F normalLengthSquared = V8_add_ps(
+            V8_add_ps(
+                    V8_mul_ps(triangleNormal.y, triangleNormal.y),
+                    V8_mul_ps(triangleNormal.x, triangleNormal.x)),
+            V8_mul_ps(triangleNormal.z, triangleNormal.z));
+    const V8F usableNormal = And(
+            MaskForBits(pairMask),
+            V8_cmp_ps(
+                    V8_set1_ps(
+                            PhysicsTolerance::SurfaceDirectionLengthSquared),
+                    normalLengthSquared,
+                    _CMP_LT_OQ));
+    const V8F inverseNormalLength = V8_div_ps(
+            one,
+            V8_sqrt_ps(Select(usableNormal, normalLengthSquared, one)));
+    triangleNormal = Scale(triangleNormal, inverseNormalLength);
+
+    const V8F planeDistance = Dot(
+            Subtract(ZeroVector(), vertices[0u]), triangleNormal);
+    const V8F planeReject = Or(
+            V8_cmp_ps(one, planeDistance, _CMP_LT_OQ),
+            V8_cmp_ps(planeDistance, zero, _CMP_LT_OQ));
+    V8F remaining = AndNot(planeReject, usableNormal);
+    if (Bits(remaining) == 0u) {
+        return;
+    }
+    const V8F edgeReach = V8_sqrt_ps(Select(
+            remaining,
+            V8_sub_ps(one, V8_mul_ps(planeDistance, planeDistance)),
+            zero));
+    const Vec3x8 projectedPoint = Add(
+            ZeroVector(),
+            Scale(triangleNormal,
+                  V8_xor_ps(planeDistance, V8_set1_ps(-0.0f))));
+
+    V8F startFeature = zero;
+    V8F edgeFeature = zero;
+    V8F endFeature = zero;
+    Vec3x8 contactPoint = projectedPoint;
+    for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
+        const Vec3x8 &edgeStart = vertices[edgeIndex];
+        const Vec3x8 &edgeEnd =
+                vertices[edgeIndex == 2u ? 0u : edgeIndex + 1u];
+        const Vec3x8 edgeDirection =
+                Normalize(Subtract(edgeEnd, edgeStart), remaining);
+        const Vec3x8 edgeNormal = Cross(edgeDirection, triangleNormal);
+        const Vec3x8 fromStart = Subtract(projectedPoint, edgeStart);
+        const V8F edgeDistance = Dot(fromStart, edgeNormal);
+        remaining = AndNot(
+                V8_cmp_ps(edgeReach, edgeDistance, _CMP_LT_OQ), remaining);
+        const V8F outside = And(
+                remaining, V8_cmp_ps(zero, edgeDistance, _CMP_LT_OQ));
+        if (Bits(outside) == 0u) {
+            continue;
+        }
+        remaining = AndNot(outside, remaining);
+
+        const V8F beforeStart = And(
+                outside,
+                V8_cmp_ps(Dot(fromStart, edgeDirection), zero, _CMP_LT_OQ));
+        const V8F afterStart = AndNot(beforeStart, outside);
+        const V8F beforeEnd = And(
+                afterStart,
+                V8_cmp_ps(
+                        zero,
+                        Dot(Subtract(projectedPoint, edgeEnd), edgeDirection),
+                        _CMP_NLT_UQ));
+        const V8F afterEnd = AndNot(beforeEnd, afterStart);
+        startFeature = Or(startFeature, beforeStart);
+        edgeFeature = Or(edgeFeature, beforeEnd);
+        endFeature = Or(endFeature, afterEnd);
+        contactPoint = Select(beforeStart, edgeStart, contactPoint);
+        contactPoint = Select(
+                beforeEnd,
+                Add(projectedPoint,
+                    Scale(edgeNormal,
+                          V8_xor_ps(edgeDistance, V8_set1_ps(-0.0f)))),
+                contactPoint);
+        contactPoint = Select(afterEnd, edgeEnd, contactPoint);
+    }
+    const V8F face = And(
+            remaining, V8_cmp_ps(zero, planeDistance, _CMP_LT_OQ));
+
+    // The start and the end of an edge and the edge itself accept different
+    // distances, and the end takes a second root.
+    V8F feature = Or(Or(startFeature, edgeFeature), endFeature);
+    Vec3x8 normalUnit = triangleNormal;
+    V8F separationAlongNormal = V8_sub_ps(planeDistance, one);
+    if (Bits(feature) != 0u) {
+        const Vec3x8 featureToCenter =
+                Subtract(ZeroVector(), contactPoint);
+        const V8F distanceSquared = Dot(featureToCenter, featureToCenter);
+        const V8F startInvalid = Or(
+                V8_cmp_ps(
+                        V8_set1_ps(PhysicsTolerance::
+                                           SurfaceDirectionLengthSquared),
+                        distanceSquared,
+                        _CMP_NLT_UQ),
+                V8_cmp_ps(one, distanceSquared, _CMP_LT_OQ));
+        const V8F edgeInvalid = V8_cmp_ps(
+                V8_set1_ps(PhysicsTolerance::CollisionDistance),
+                distanceSquared,
+                _CMP_NLT_UQ);
+        V8F distance = V8_sqrt_ps(Select(feature, distanceSquared, one));
+        const V8F endInvalid = Or(
+                V8_cmp_ps(one, distance, _CMP_LT_OQ),
+                V8_cmp_ps(
+                        V8_set1_ps(PhysicsTolerance::
+                                           SurfaceDirectionLengthSquared),
+                        distance,
+                        _CMP_NLT_UQ));
+        endFeature = AndNot(endInvalid, endFeature);
+        feature = Or(Or(AndNot(startInvalid, startFeature),
+                        AndNot(edgeInvalid, edgeFeature)),
+                     endFeature);
+        distance = Select(feature, distance, one);
+        distance = Select(endFeature, V8_sqrt_ps(distance), distance);
+        const V8F inverseDistance = V8_div_ps(one, distance);
+        const Vec3x8 penetration = Scale(
+                featureToCenter,
+                V8_mul_ps(V8_sub_ps(distance, one), inverseDistance));
+        normalUnit = Select(
+                feature, Scale(featureToCenter, inverseDistance), normalUnit);
+        separationAlongNormal = Select(
+                feature,
+                Dot(penetration, triangleNormal),
+                separationAlongNormal);
+    }
+    const V8F hits = Or(feature, face);
+    const std::uint32_t hitBits = Bits(hits);
+    if (hitBits == 0u) {
+        return;
+    }
+    const Vec3x8 separationUnit =
+            Scale(triangleNormal, separationAlongNormal);
+
+    execution.EnsureOutputTransforms();
+    const Iso3x8 contactToWorld = {
+        Pick(execution.contactToWorld.rotation, lanes),
+        Pick(execution.contactToWorld.translation, lanes),
+    };
+    const Vec3x8 contactWorld = TransformPoint(contactToWorld, contactPoint);
+    const Vec3x8 normalWorld = Normalize(
+            TransformDirection(
+                    Pick(execution.normalToWorld.rotation, lanes), normalUnit),
+            hits);
+    const Vec3x8 separationWorld =
+            TransformDirection(contactToWorld.rotation, separationUnit);
+
+    alignas(32) std::array<float, PacketWidth> nx, ny, nz;
+    alignas(32) std::array<float, PacketWidth> sx, sy, sz;
+    alignas(32) std::array<float, PacketWidth> cx, cy, cz;
+    alignas(32) std::array<float, PacketWidth> ex, ey, ez;
+    Store(normalWorld, &nx, &ny, &nz);
+    Store(separationWorld, &sx, &sy, &sz);
+    Store(contactWorld, &cx, &cy, &cz);
+    Store(triangleNormal, &ex, &ey, &ez);
+    const std::uint32_t faceBits = Bits(face);
+    for (std::size_t pair = 0u; pair < pairs.count; ++pair) {
+        if ((hitBits & (1u << pair)) == 0u) {
+            continue;
+        }
+        const u32 lane = pairs.lanes[pair];
+        GmCollision &collision =
+                execution.setup.buffers[lane]->AddCollision();
+        collision.impulseNormal = {nx[pair], ny[pair], nz[pair]};
+        collision.separation = {sx[pair], sy[pair], sz[pair]};
+        collision.contactPoint = {cx[pair], cy[pair], cz[pair]};
+        collision.localMaterialA = execution.setup.materials[lane];
+        collision.localMaterialB = pairs.triangles[pair]->material;
+        collision.sphereMergePrimary = (faceBits & (1u << pair)) != 0u;
+        collision.extraNegated = {ex[pair], ey[pair], ez[pair]};
+        execution.hitMask |= 1u << lane;
+    }
+}
+
 // The packet against the triangles of these cells. A lane reaches a triangle
 // as in RunPacket: if its box meets those of the cell and of all its parents.
 FV_PACKET_TARGET bool RunPacketTriangles(
@@ -1023,6 +1315,7 @@ FV_PACKET_TARGET bool RunPacketTriangles(
         parentCells[depth] = std::numeric_limits<u32>::max();
     }
     std::array<u32, PacketTraversalCapacity> open;
+    PacketPairs pairs;
 
     for (std::size_t index = 0u; index < candidateCount; ++index) {
         const u32 cellIndex = candidates[index].cellIndex;
@@ -1060,9 +1353,22 @@ FV_PACKET_TARGET bool RunPacketTriangles(
             parentMasks[parentCell.depth].value = parentMask;
             parentCells[parentCell.depth] = parent;
         }
-        laneMask = And(laneMask, parentMask);
-        execution.CollideTriangle(
-                mesh.triangles->TriangleAt(cell.triangleIndex), laneMask);
+        const OptimizedCpuStaticMeshTriangleData *const triangle =
+                &mesh.triangles->TriangleAt(cell.triangleIndex);
+        for (std::uint32_t lanes = Bits(And(laneMask, parentMask));
+             lanes != 0u;
+             lanes &= lanes - 1u) {
+            pairs.lanes[pairs.count] =
+                    static_cast<u32>(__builtin_ctz(lanes));
+            pairs.triangles[pairs.count] = triangle;
+            if (++pairs.count == PacketWidth) {
+                CollidePairs(execution, pairs);
+                pairs.count = 0u;
+            }
+        }
+    }
+    if (pairs.count != 0u) {
+        CollidePairs(execution, pairs);
     }
     *hitMask = execution.hitMask;
     return true;

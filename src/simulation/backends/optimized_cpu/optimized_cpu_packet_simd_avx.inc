@@ -29,6 +29,7 @@
 #define V8_permute_ps(a, control) _mm256_permute_ps(a, control)
 #define V8_permute2f128_ps(a, b, control) _mm256_permute2f128_ps(a, b, control)
 #define V8_castps256_ps128 _mm256_castps256_ps128
+#define V8_join_ps(low, high) _mm256_insertf128_ps(_mm256_castps128_ps256(low), high, 1)
 #define V8_castps_si256 _mm256_castps_si256
 #define V8_castsi256_ps _mm256_castsi256_ps
 #define V8_set1_epi32 _mm256_set1_epi32
@@ -46,6 +47,7 @@
 #define V8_srli_epi32(a, count) fv_packet_avx_integers::srli_epi32<count>(a)
 #define V8_srai_epi32(a, count) fv_packet_avx_integers::srai_epi32<count>(a)
 #define V8_movemask_epi8 fv_packet_avx_integers::movemask_epi8
+#define V8_pick_ps fv_packet_avx_integers::pick_ps
 #else
 #define V8_and_si256 _mm256_and_si256
 #define V8_andnot_si256 _mm256_andnot_si256
@@ -55,4 +57,5 @@
 #define V8_srli_epi32(a, count) _mm256_srli_epi32(a, count)
 #define V8_srai_epi32(a, count) _mm256_srai_epi32(a, count)
 #define V8_movemask_epi8 _mm256_movemask_epi8
+#define V8_pick_ps(values, lanes) _mm256_permutevar8x32_ps(values, lanes)
 #endif

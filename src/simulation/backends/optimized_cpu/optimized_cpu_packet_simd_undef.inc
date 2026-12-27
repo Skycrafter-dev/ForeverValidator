@@ -17,6 +17,7 @@
 #undef V8_cmpeq_epi32
 #undef V8_cmpgt_epi32
 #undef V8_div_ps
+#undef V8_join_ps
 #undef V8_load_ps
 #undef V8_max_ps
 #undef V8_min_ps
@@ -27,6 +28,7 @@
 #undef V8_or_si256
 #undef V8_permute2f128_ps
 #undef V8_permute_ps
+#undef V8_pick_ps
 #undef V8_set1_epi32
 #undef V8_set1_ps
 #undef V8_setr_epi32
