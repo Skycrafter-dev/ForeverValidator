@@ -24,6 +24,7 @@ enum class SkinArchiveChunk : u32 {
 };
 
 constexpr u32 DecorationTerrainModifierChunk = 0x0303c000u;
+constexpr u32 DecorationCoveredModifierChunk = 0x03038015u;
 constexpr u32 BayCryptedCollectionSurfaceReplacements = 0x5601d808u;
 constexpr u32 FastBufferArchiveVersion = 10u;
 constexpr u32 MaxTerrainModifierCount = 128u;
@@ -240,16 +241,8 @@ bool ParseSkinMaterialRemaps(
 
 bool LoadTerrainModifierRules(
         const CPlugFilePack &pack,
-        const CatalogCollectionArchive &collection,
-        ArchiveNodeReference modifier,
+        const char *descriptorPath,
         std::vector<MaterialRemapRule> &rules) {
-    char descriptorPath[CGameCtnReplayStaticSolidDescriptorPathCapacity]{};
-    if (!collection.ExternalRefs().PlainPathForReference(
-                modifier, descriptorPath, sizeof(descriptorPath)) ||
-        descriptorPath[0] == '\0') {
-        return false;
-    }
-
     ByteBuffer descriptorBytes;
     if (!ExtractPackPath(pack, descriptorPath, descriptorBytes) ||
         descriptorBytes.Empty() || descriptorBytes.Size() > UINT32_MAX) {
@@ -305,6 +298,74 @@ bool LoadTerrainModifierRules(
                    rules);
 }
 
+bool LoadTerrainModifierRules(
+        const CPlugFilePack &pack,
+        const CatalogCollectionArchive &collection,
+        ArchiveNodeReference modifier,
+        std::vector<MaterialRemapRule> &rules) {
+    char descriptorPath[CGameCtnReplayStaticSolidDescriptorPathCapacity]{};
+    return collection.ExternalRefs().PlainPathForReference(
+                   modifier, descriptorPath, sizeof(descriptorPath)) &&
+           descriptorPath[0] != '\0' &&
+           LoadTerrainModifierRules(pack, descriptorPath, rules);
+}
+
+// The modifier a decoration gives to covered terrain, empty when it has none.
+std::string CoveredTerrainModifierPath(
+        const CPlugFilePack &pack,
+        const char *decorationPath) {
+    ByteBuffer bytes;
+    if (!ExtractPackPath(pack, decorationPath, bytes) ||
+        bytes.Size() < 8u || bytes.Size() > UINT32_MAX) {
+        return {};
+    }
+    const u32 byteCount = static_cast<u32>(bytes.Size());
+    BlockInfoDescriptorExternalRefs refs;
+    if (!refs.ParseGbx(bytes.Data(), byteCount) ||
+        refs.ClassId() != TMNF_CLASS_CGameCtnDecoration ||
+        !refs.AttachInstalledPackRelativeTo(&pack, decorationPath)) {
+        return {};
+    }
+    for (u32 offset = refs.BodyOffsetForFormatParser();
+         offset <= byteCount - 8u;
+         ++offset) {
+        if (TmnfFormat::ArchiveBinary::ReadU32LE(bytes.Data() + offset) !=
+            DecorationCoveredModifierChunk) {
+            continue;
+        }
+        BlockInfoSizeParseStream stream{};
+        stream.bytes = bytes.Data();
+        stream.byteCount = byteCount;
+        stream.offset = offset + 4u;
+        ArchiveNodeReference modifier = ArchiveNodeReference::Invalid();
+        char path[CGameCtnReplayStaticSolidDescriptorPathCapacity]{};
+        if (stream.ReadArchiveNodeRef(&modifier) && modifier.IsValid() &&
+            refs.PlainPathForReference(modifier, path, sizeof(path))) {
+            return path;
+        }
+        return {};
+    }
+    return {};
+}
+
+// Every decoration of a pack that covers terrain names the same modifier.
+bool LoadCoveredTerrainModifierRules(
+        const CPlugFilePack &pack,
+        std::vector<MaterialRemapRule> &rules) {
+    for (const CPlugFileFidContainer_SFileDesc &file : pack.files) {
+        char path[CGameCtnReplayStaticSolidDescriptorPathCapacity]{};
+        if (file.classId != TMNF_CLASS_CGameCtnDecoration ||
+            !pack.FileDescPlainPath(&file, path, sizeof(path))) {
+            continue;
+        }
+        const std::string modifier = CoveredTerrainModifierPath(pack, path);
+        if (!modifier.empty()) {
+            return LoadTerrainModifierRules(pack, modifier.c_str(), rules);
+        }
+    }
+    return true;
+}
+
 std::optional<std::string> ReplacementMaterialPath(
         const MaterialRemapRule &rule) {
     if (rule.replacementFolder.empty() ||
@@ -326,10 +387,27 @@ std::optional<std::string> ReplacementMaterialPath(
     }
 }
 
+std::optional<DecorationTerrainModifierRemapPath> FindReplacement(
+        const std::vector<MaterialRemapRule> &rules,
+        const std::string &sourceMaterialPath) {
+    for (const MaterialRemapRule &rule : rules) {
+        if (!Matches(rule, sourceMaterialPath)) {
+            continue;
+        }
+        std::optional<std::string> target = ReplacementMaterialPath(rule);
+        if (!target) {
+            return std::nullopt;
+        }
+        return DecorationTerrainModifierRemapPath{std::move(*target)};
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 struct SkinMaterialRemapCatalog::Impl {
     std::vector<MaterialRemapRule> rules;
+    std::vector<MaterialRemapRule> coveredRules;
 };
 
 SkinMaterialRemapCatalog::SkinMaterialRemapCatalog()
@@ -341,6 +419,7 @@ bool SkinMaterialRemapCatalog::Load(const CPlugFilePack &pack) {
     CatalogCollectionArchive collection;
     if (!collection.Load(&pack, pack.PackName().c_str())) {
         impl_->rules.clear();
+        impl_->coveredRules.clear();
         return true;
     }
     std::vector<ArchiveNodeReference> modifiers;
@@ -353,22 +432,23 @@ bool SkinMaterialRemapCatalog::Load(const CPlugFilePack &pack) {
             return false;
         }
     }
+    std::vector<MaterialRemapRule> coveredRules;
+    if (!LoadCoveredTerrainModifierRules(pack, coveredRules)) {
+        return false;
+    }
     impl_->rules = std::move(rules);
+    impl_->coveredRules = std::move(coveredRules);
     return true;
 }
 
 std::optional<DecorationTerrainModifierRemapPath>
 SkinMaterialRemapCatalog::FindDecorationTerrainModifier(
         const std::string &sourceMaterialPath) const {
-    for (const MaterialRemapRule &rule : impl_->rules) {
-        if (!Matches(rule, sourceMaterialPath)) {
-            continue;
-        }
-        std::optional<std::string> target = ReplacementMaterialPath(rule);
-        if (!target) {
-            return std::nullopt;
-        }
-        return DecorationTerrainModifierRemapPath{std::move(*target)};
-    }
-    return std::nullopt;
+    return FindReplacement(impl_->rules, sourceMaterialPath);
+}
+
+std::optional<DecorationTerrainModifierRemapPath>
+SkinMaterialRemapCatalog::FindCoveredTerrainModifier(
+        const std::string &sourceMaterialPath) const {
+    return FindReplacement(impl_->coveredRules, sourceMaterialPath);
 }

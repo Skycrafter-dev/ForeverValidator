@@ -57,6 +57,7 @@ struct MaterialAssetDefinition {
 
 struct MaterialRemapCollection {
     std::optional<MaterialAssetDefinition> terrainModifierDirt;
+    std::optional<MaterialAssetDefinition> terrainModifierCovered;
 };
 
 struct ResolvedMaterialDefinition {

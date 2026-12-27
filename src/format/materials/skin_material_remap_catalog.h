@@ -23,6 +23,11 @@ public:
     std::optional<DecorationTerrainModifierRemapPath>
     FindDecorationTerrainModifier(
             const std::string &sourceMaterialPath) const;
+    // The material under a block that covers the terrain (Stadium's fabric).
+    // The decorations of a pack name that modifier, not the collection.
+    std::optional<DecorationTerrainModifierRemapPath>
+    FindCoveredTerrainModifier(
+            const std::string &sourceMaterialPath) const;
 
 private:
     struct Impl;
