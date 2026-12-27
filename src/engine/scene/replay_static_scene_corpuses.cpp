@@ -92,6 +92,7 @@ bool ReplayStaticCorpus::Moves() const {
 }
 
 void ReplayStaticCorpus::MoveTo(u32 clockMs) {
+    clockMs_ = clockMs;
     body_.Corpus().SetLocation(TMUnlimiterMovedLocation(
             motionKeys_, mover_->motion->wave, mover_->blockLocation,
             clockMs));
@@ -136,7 +137,10 @@ void ReplayStaticCorpus::SetCollision(bool enabled) {
 }
 
 void ReplayStaticCorpus::SetLocation(const GmIso4 *location) {
-    if (mover_.has_value()) {
+    if (!mover_.has_value()) return;
+    if (location == nullptr && Moves()) {
+        MoveTo(clockMs_);
+    } else {
         body_.Corpus().SetLocation(location != nullptr
                                            ? *location
                                            : mover_->blockLocation);

@@ -45,6 +45,8 @@ constexpr std::size_t MotionSamplesBack = 2u;
 // What a moving block's clock, or the frames, have to give to be the right
 // ones: so many recorded positions more.
 constexpr std::size_t MotionSamplesGained = 5u;
+// So many positions more are enough to compare the clocks.
+constexpr std::size_t MotionSamplesFollowed = 20u;
 // The clocks that come closest are tried with every way the game can have
 // drawn its frames, and at most so many drives are followed at a time.
 constexpr std::size_t MotionClocksTried = 12u;
@@ -347,14 +349,13 @@ private:
         SetDelays(delays);
         const std::uint32_t clockMs = definition_.raceClockMs;
         const Frames frames = KnownFrames();
-        if (definition_.raceClips.scripts != nullptr) {
-            TryScriptFrames(best, better);
-        } else {
-            TryFrames(best, better);
-        }
+        const bool scripts = definition_.raceClips.scripts != nullptr;
+        if (!scripts) TryFrames(best, better);
         if (!better.found && !definition_.blocksMoveFromRaceStart) {
             TryBlockClocks(best, better);
         }
+        // Far more to try than the clocks.
+        if (!better.found && scripts) TryScriptFrames(best, better);
         if (better.found) {
             better.delays = delays;
         } else {
@@ -430,8 +431,9 @@ private:
             for (std::size_t index = 0u; index < tried.size(); ++index) {
                 if (!GainsEnough(best, tried[index].run)) break;
                 // The blocks that the car passed before have moved as well.
-                if (!HasPeriod(best, tried[index].clockMs, stepMs) ||
-                    !RepeatsFromStart(tried[index])) {
+                if (!HasPeriod(best, tried[index].clockMs, stepMs)) continue;
+                DriveRun whole = RunFromStart(tried[index].clockMs);
+                if (whole.exactSamples < tried[index].run.exactSamples) {
                     continue;
                 }
                 blockClocks_.clear();
@@ -441,7 +443,7 @@ private:
                 }
                 blockClockStepMs_ = stepMs;
                 definition_.raceClockMs = tried[index].clockMs;
-                better = {true, {}, std::move(tried[index].run), {}};
+                better = {true, {}, std::move(whole), {}};
                 return;
             }
             closest = std::move(tried);
@@ -507,18 +509,21 @@ private:
         const CrossingStart start = MotionStart(best, clockMs);
         const std::uint32_t nowMs =
                 std::exchange(definition_.raceClockMs, clockMs);
+        const std::size_t followed = std::exchange(
+                followedSamples_, best.exactSamples + MotionSamplesFollowed);
         DriveRun run = ContinueFrom(start, best.crossings);
+        followedSamples_ = followed;
         definition_.raceClockMs = nowMs;
         return run;
     }
 
-    bool RepeatsFromStart(const ClockRun &tried) {
+    DriveRun RunFromStart(std::uint32_t clockMs) {
         const std::uint32_t nowMs =
-                std::exchange(definition_.raceClockMs, tried.clockMs);
-        const bool repeats = Start() && Follow(0u, 0u, {}).exactSamples >=
-                                                tried.run.exactSamples;
+                std::exchange(definition_.raceClockMs, clockMs);
+        DriveRun run;
+        if (Start()) run = Follow(0u, 0u, {});
         definition_.raceClockMs = nowMs;
-        return repeats;
+        return run;
     }
 
     // A clock can put a block of another period in the right place by chance.
@@ -844,7 +849,8 @@ private:
         run.exactSamples = sample;
         run.crossings = std::move(crossings);
         CrossingStart before;
-        for (; run.exactSamples < samples_.size(); ++run.exactSamples) {
+        const std::size_t last = std::min(samples_.size(), followedSamples_);
+        for (; run.exactSamples < last; ++run.exactSamples) {
             const std::size_t end = samples_[run.exactSamples];
             if (end > tick &&
                 session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
@@ -1830,6 +1836,8 @@ private:
     std::uint32_t framesInTick_ = 0u;
     std::vector<FrameChoice> frameChoices_;
     bool keyHasVariables_ = false;
+    // Follow leaves the car there.
+    std::size_t followedSamples_ = std::numeric_limits<std::size_t>::max();
     // The ticks that start from a recorded position.
     std::vector<std::size_t> samples_;
 };

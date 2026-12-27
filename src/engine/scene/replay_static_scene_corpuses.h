@@ -67,6 +67,8 @@ public:
     void SetCollision(bool enabled);
     bool CollisionCanReturn() const { return collisionCanReturn_; }
     // Only of a block whose map lets scripts move it; null puts it back.
+    // Only of a block whose map lets scripts move it; null puts it back to
+    // where it is without them.
     void SetLocation(const GmIso4 *location);
 
 private:
@@ -74,6 +76,7 @@ private:
     std::optional<TMUnlimiterMover> mover_;
     bool collisionCanReturn_ = false;
     std::vector<tmunlimiter_motion::Key> motionKeys_;
+    u32 clockMs_ = 0u;  // of the last MoveTo
     CGameCtnReplayCheckpointTrigger checkpointTrigger;
     StaticScenePurpose purpose = StaticScenePurpose::PlacedBlock;
     std::optional<
