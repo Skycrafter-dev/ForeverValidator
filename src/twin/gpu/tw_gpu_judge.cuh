@@ -18,11 +18,19 @@
 #include <forevervalidator/experimental/trigger_zone.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 
+#include "race_clip_cars.h"
 #include "tw_gpu_session.h"
 #include "tw_race.h"
 #include "tw_search_angle.h"
 
+namespace tw::gpu::dev {
+// TMUnlimiterMovedLocation (tw_gpu_k_moving.cu)
+__device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, const GmIso4 &placed, std::uint32_t clockMs);
+}  // namespace tw::gpu::dev
+
 namespace tw::gpu::fvjudge {
+
+using dev::MovedBlockLocation;
 
 // ---- FV's state types, the members the evaluator reads ----
 struct GmVec3 {
@@ -110,6 +118,11 @@ struct CudaCandidatePhysicsState {
         std::uint32_t replayPlayMode;
         ReplayRaceProgress progress;
     } race;
+    struct {
+        float carScale;
+        std::uint32_t blockClockMs;
+        std::uint32_t car;   // always the race's own
+    } raceClips;
 };
 namespace cuda::facts {
 __device__ inline std::uint32_t WheelCount(const Vehicle &vehicle) { return vehicle.wheels.count; }
@@ -197,14 +210,22 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     state.vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
     state.vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
     state.vehicle.wheels.count = 4u;
-    const float(*rest)[12] = static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator)->wheelShapeRestPoses;
+    const CudaSearchEvaluatorConfiguration &evaluator = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
+    const std::uint32_t car = c.clips != nullptr && c.clips->models != nullptr ? c.clips->models[s.raceClips.setup] : 0u;
+    const float(*rest)[12] = car == 0u ? evaluator.wheelShapeRestPoses : evaluator.otherCars[car - 1u].wheelShapeRestPoses;
+    const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
+    state.raceClips.carScale = scale;
+    state.raceClips.car = static_cast<std::uint16_t>(car);
+    state.raceClips.blockClockMs =
+            c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
     for (int i = 0; i < 4; ++i) {
         state.vehicle.wheels.values[i].realTime = {s.contact[i] != 0u, s.slipping[i] != 0u, s.surface[i]};
         // at rest, lowered by the damper's absorb (FV's wheel update)
         GmIso4 &pose = state.vehicle.wheels.values[i].currentPose;
         pose.rotation = {{rest[i][0], rest[i][1], rest[i][2]}, {rest[i][3], rest[i][4], rest[i][5]},
                          {rest[i][6], rest[i][7], rest[i][8]}};
-        pose.translation = {rest[i][9], __fadd_rn(rest[i][10], -s.absorb[i]), rest[i][11]};
+        pose.translation = {__fmul_rn(rest[i][9], scale), __fadd_rn(__fmul_rn(rest[i][10], scale), -s.absorb[i]),
+                            __fmul_rn(rest[i][11], scale)};
     }
     state.vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
     state.vehicle.engine.gearIndex = s.gear;

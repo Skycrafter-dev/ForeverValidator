@@ -149,6 +149,10 @@ std::int16_t CellOf(float c, float size) {
     return static_cast<std::int16_t>(std::max(-32768.0f, std::min(32767.0f, f)));
 }
 
+bool SurfaceMoves(const CudaHostScene &scene, std::uint32_t surface) {
+    return !scene.movers.empty() && scene.surfaceMotions[surface].mover != forevervalidator::simulation::CudaSceneSurfaceMotion::Still;
+}
+
 struct SpawnTable {
     std::vector<race::TwSpawn> spawns;
     std::uint32_t rotations = 0u;   // distinct matrices that their quaternion does not give (TwSpawn::rot ids)
@@ -201,6 +205,9 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
     if (nActors >= (1u << (32 - kMetaActorShift))) return Refuse(diag, "too many actors");
 
     // ---- actors, race triggers ------------------------------------------------------
+    std::vector<std::uint8_t> moves(nActors, 0u);   // a block that moves
+    for (std::uint32_t si = 0; si < nSurfaces; ++si)
+        if (SurfaceMoves(scene, si) && scene.surfaces[si].actorIndex < nActors) moves[scene.surfaces[si].actorIndex] = 1u;
     std::vector<w::Actor> actors(nActors);
     std::vector<race::TwTrigger> triggers;
     std::vector<std::uint32_t> triggerActor;
@@ -227,7 +234,7 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
             if (src.itemProperties.collisionGroup == 1u) ++nonTriggerGroup1;
             continue;
         }
-        if (src.itemProperties.collisionGroup != 1u || !src.itemProperties.collisionStatic)
+        if (src.itemProperties.collisionGroup != 1u || (!src.itemProperties.collisionStatic && !moves[a]))
             return Refuse(diag, "race trigger actor " + std::to_string(a) + " outside static group 1");
         race::TwTrigger t{};
         t.role = src.hasCheckpoint ? static_cast<std::uint8_t>(src.checkpointRole) : static_cast<std::uint8_t>(race::kRoleNone);
@@ -341,6 +348,7 @@ bool CompileWorldPack(const WorldCompileInputs &in, w::WorldPack *out, std::stri
 
     LocalModel local;
     for (std::uint32_t si = 0; si < nSurfaces; ++si) {
+        if (SurfaceMoves(scene, si)) continue;   // (compile_moving_blocks.cpp)
         const CudaSceneSurface &s = scene.surfaces[si];
         const CudaSceneActor &actor = scene.actors[s.actorIndex];
         const std::uint32_t group = static_cast<std::uint32_t>(actor.itemProperties.collisionGroup);

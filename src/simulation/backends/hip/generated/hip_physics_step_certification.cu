@@ -30,7 +30,7 @@ __global__ void ExecutePreCollisionKernel(
         std::uint32_t *status) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     hip::environment::BeginForcePass(
-            state->body, configuration);
+            state->body, configuration, state->raceClips.gravity);
     hip::vehicle::ForceStatus forceStatus =
             hip::vehicle::ForceStatus::Success;
     if (state->vehicle.mobil.physicsUpdatesEnabled) {

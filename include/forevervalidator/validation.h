@@ -396,12 +396,17 @@ using CustomBlockProvider =
         std::function<void(const std::function<void(ByteView file)> &add)>;
 
 // Gives each of the player's map files that holds the map with this identifier
-// to `add`. Only asked for a replay whose recording is not reproduced: versions
+// to `add`, with its path (UTF-8). Only asked for a replay whose recording is not reproduced: versions
 // 0.6 and 0.7 of TMUnlimiter store things in the map's own file that the copy
 // in a replay has lost.
-using MapFileProvider =
-        std::function<void(const std::string &mapIdentifier,
-                           const std::function<void(ByteView file)> &add)>;
+using MapFileProvider = std::function<void(
+        const std::string &mapIdentifier,
+        const std::function<void(ByteView file, const std::string &path)>
+                &add)>;
+
+// Whether the player has this texture for the blocks of CustomBlockProvider.
+// Nothing is simulated differently without it: the blocks look plain.
+using BlockTextureCheck = std::function<bool(const std::string &name)>;
 
 bool IsNormalizedAssetIdentifier(std::string_view identifier) noexcept;
 
@@ -580,7 +585,8 @@ private:
     std::unique_ptr<Impl> impl_;
     friend Result<AssetSource> CreateAssetSource(
             AssetProvider provider, CustomBlockProvider customBlocks,
-            MapFileProvider mapFiles) noexcept;
+            MapFileProvider mapFiles,
+            BlockTextureCheck blockTextures) noexcept;
     friend Result<ValidationContext> CreateValidationContext(
             AssetSource source) noexcept;
     friend struct detail::PhysicsSandboxAssetSourceAccess;
@@ -589,7 +595,8 @@ private:
 Result<AssetSource> CreateAssetSource(
         AssetProvider provider,
         CustomBlockProvider customBlocks = {},
-        MapFileProvider mapFiles = {}) noexcept;
+        MapFileProvider mapFiles = {},
+        BlockTextureCheck blockTextures = {}) noexcept;
 
 class ValidationContext {
 public:

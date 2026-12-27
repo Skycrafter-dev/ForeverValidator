@@ -130,6 +130,9 @@ enum class ETMUnlimiterDecoration : std::uint8_t {
 
 struct TMUnlimiterMapSettings {
     ETMUnlimiterVersion version = ETMUnlimiterVersion::None;
+    // Version 2.0 saved the map and stored the version it is for: None for a
+    // plain map.
+    bool savedByVersion20 = false;
     ETMUnlimiterDecoration decoration = ETMUnlimiterDecoration::Everything;
     GmVec3 decorationOffset{0.0f, 0.0f, 0.0f};
     GmVec3 decorationScale{1.0f, 1.0f, 1.0f};

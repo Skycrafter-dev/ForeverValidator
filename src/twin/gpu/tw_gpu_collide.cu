@@ -11,6 +11,7 @@
 
 #include "tw_gpu_collide.cuh"
 #include "tw_gpu_packs.cuh"
+#include "tw_world_pack.h"
 #include "tw_gpu_stages.cuh"
 #include "tw_gpu_util.cuh"
 #include "tw_gpu_arch.cuh"
@@ -51,7 +52,7 @@ __global__ void BenchStatsKernel(DevWorld w, const DevWorld *gw, const DetectCas
         GpuContacts out;
         if constexpr (kCount) {
             DetectCount k{};
-            DetectT<true>(w, c.pos, model::rot_from_quat(c.quat), c.absorb, out, &k);
+            DetectT<true>(w, w.car, c.pos, model::rot_from_quat(c.quat), c.absorb, out, &k);
             atomicAdd(&acc[3], static_cast<unsigned long long>(k.nodes));
             atomicAdd(&acc[4], static_cast<unsigned long long>(k.childTests));
             atomicAdd(&acc[5], static_cast<unsigned long long>(k.leafHits));
@@ -80,7 +81,7 @@ CollisionPacks::CollisionPacks() = default;
 CollisionPacks::~CollisionPacks() = default;
 
 bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::CarShapes &car, std::string *error,
-                            const HostWorld *built) {
+                            const HostWorld *built, bool storedNormals) {
     HostWorld h;
     if (built != nullptr) {
         h = *built;
@@ -97,7 +98,7 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
         rankN[r].instance = h.rank[r].instance;
         rankN[r].tri = h.rank[r].tri;
         for (int j = 0; j < 9; ++j) rankN[r].v[j] = h.verts[std::size_t(9) * h.rank[r].modelTri + j];
-        rankN[r].pad = 0u;
+        rankN[r].modelTri = h.rank[r].modelTri;
     }
     if (!d->qnodes.Put(h.qnodes.data(), sizeof(NodeQ) * h.qnodes.size(), error) ||
         !d->rankBox.Put(h.rankBox.data(), sizeof(RankBox) * h.rankBox.size(), error) ||
@@ -106,6 +107,13 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
         !d->iso.Put(h.iso.data(), sizeof(float) * h.iso.size(), error) ||
         !d->outRec.Put(h.outRec.data(), sizeof(OutRecG) * h.outRec.size(), error))
         return false;
+    if (storedNormals) {
+        std::vector<float> normals;
+        normals.reserve(std::size_t(3) * view.modelTris.size());
+        for (const world::ModelTri &tri : view.modelTris) normals.insert(normals.end(), tri.n, tri.n + 3);
+        if (!d->normals.Put(normals.data(), sizeof(float) * normals.size(), error)) return false;
+        d->w.normals = static_cast<const float *>(d->normals.ptr);
+    }
     if (std::getenv("TW_GPU_DETECT_STATS") != nullptr) {
         if (!d->stats.Alloc(sizeof(unsigned long long) * kDetectStats, error) ||
             !Check(cudaMemset(d->stats.ptr, 0, sizeof(unsigned long long) * kDetectStats), "stats", error))
@@ -123,7 +131,7 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
     d->w.root = h.root;
     const char *repeat = std::getenv("TW_GPU_DETECT_REPEAT");
     d->w.repeat = repeat != nullptr ? std::max(1, std::atoi(repeat)) : 1;
-    d->bytes = d->qnodes.bytes + d->rankBox.bytes + d->rank.bytes + d->plane.bytes + d->iso.bytes + d->verts.bytes + d->outRec.bytes;
+    d->bytes = d->qnodes.bytes + d->rankBox.bytes + d->rank.bytes + d->plane.bytes + d->iso.bytes + d->verts.bytes + d->normals.bytes + d->outRec.bytes;
     dev_ = std::move(d);
     return true;
 }

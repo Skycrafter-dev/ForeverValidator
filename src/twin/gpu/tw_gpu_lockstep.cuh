@@ -26,6 +26,13 @@
 //   __device__ void Save(std::uint32_t j, const ParkSlot &p);              the lane's hook state of job j, parked (word q at
 //       p.at(q)); the lane's next job starts afresh
 //   __device__ void Load(std::uint32_t j, const ParkSlot &p);              ... resumed
+// and, for a batch in several launches (LaneRows::sliceTime != 0, chunk 0; all of the parking's but Ticks):
+//   static constexpr bool kSlices = true;
+//
+// Slices: a launch that ran for sliceTime ends at its lanes' next ticks, and the next launch of the same batch (same lanes,
+// rows and pool, LaneRows::launch + 1) goes on from there, so that no launch holds the GPU long whatever the jobs' ticks
+// (the display's watchdog resets the driver after 2 s). A lane's job stays with its lane: its state is the tick-start row it
+// has anyway, its schedule and the hook's words go to the slice rows. Results are the same bits however the batch is cut.
 //
 // The finish refinement (TickEnd, race::TwRefineFinish) needs the state at the start of the completing substep:
 // instead of a copy at every substep start, the lane keeps the tick's start state (before TickBegin, one copy a
@@ -61,6 +68,14 @@ struct LaneCounts {
     std::uint32_t replayDiffer;   // kVerify: ticks whose replay from the tick-start copy gave other bits
 };
 
+// What the launches of a batch tell each other and the host (zeroed before the batch; start and open before every launch).
+struct SliceWords {
+    unsigned long long start;     // the launch's first lanes' start (GlobalTimer)
+    unsigned long long open;      // the launch ended with work left
+    unsigned long long longest;   // the batch's longest launch so far
+    unsigned long long ran;       // the batch's launches that found work
+};
+
 // Global rows the runner keeps per lane (laneCount lanes): the tick-start state (16-byte word w of lane l at
 // tickStart[w * laneCount + l], uint4), and on a finish tick the tick's end state and the completing substep's start state.
 // Parking (quantum != 0): a parked job's rows (job-major by word: word w of job j at park[w * cap + j]): its tick-start
@@ -76,7 +91,24 @@ struct LaneRows {
     std::uint32_t marginShift;                  // max(margin, left >> marginShift) more
     std::uint32_t poolWindow;                   // ... and for the pool's jobs once it holds at most this many
     std::uint32_t parkJobs;                     // parking in a launch of at most this many jobs
+    // slices (sliceTime 0: the launch runs until the jobs are done): per lane kSliceQuads words (its job or kNoJob, t, the
+    // warp's tq, lost; substeps, extra) and the hook's (word w of lane l at slice[w * laneCount + l])
+    uint4 *slice;
+    SliceWords *words;
+    unsigned long long sliceTime;   // GlobalTimer's units
+    std::uint32_t launch;           // 0: the batch's first
 };
+
+// The device's constant-rate clock: ns on NVIDIA, hipDeviceAttributeWallClockRate on AMD.
+__device__ __forceinline__ unsigned long long GlobalTimer() {
+#if defined(__HIPCC__)
+    return static_cast<unsigned long long>(wall_clock64());
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
 
 // A parked job's hook words (Jobs::Save / Load): word q at p[q * stride].
 struct ParkSlot {
@@ -113,7 +145,11 @@ __device__ __forceinline__ void LoadTickStart(model::TwinState &s, const LaneRow
     for (int k = 0; k < kQuads; ++k) x[k] = t[static_cast<std::size_t>(k) * rows.laneCount];
 }
 
-enum : std::uint8_t { kMain = 0, kReplay = 1, kProbe = 2, kTake = 3, kIdle = 4, kParked = 5 };
+enum : std::uint8_t { kMain = 0, kReplay = 1, kProbe = 2, kTake = 3, kIdle = 4, kParked = 5, kSaved = 6 };
+
+constexpr int kSliceQuads = 2;
+constexpr std::uint32_t kNoJob = 0xFFFFFFFFu;
+constexpr std::uint32_t kSlicePasses = 8u;   // a warp looks at the clock every so many passes
 
 // One lane's schedule (the job, the tick, the substep, the finish bracket).
 struct Lane {
@@ -224,7 +260,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         std::memset(&rt, 0, sizeof rt);
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)
-            BeginClipTick(P, x, L.control, L.in, ev);
+            BeginClipTick(P, x, L.control, L.in, ev, &lost);
         else
             race::TwRaceTickBegin(*P.race, x, L.control, race::TwCtlRespawnField(L.control), x.tickMs + 10u, jobs.Car(P).restAbsorb, ev);
         const race::TwTickInputs ti = race::TwCtlPhysicsInputs(L.control);
@@ -232,6 +268,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         L.in.brake = ti.brake;
         L.in.steer = ti.steer;
         L.in.tickMs = x.tickMs;
+        if constexpr (Jobs::kClips) model::MissControls(x, L.in);
     };
     auto beginTick = [&]() {
         L.control = L.controls[L.t];
@@ -276,7 +313,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     auto endTick = [&]() {   // the tick is over (TickEnd but for the clips done): the hook, then the next tick or job
         if constexpr (Jobs::kClips) {
             const DevPacks &P = PacksAt(packs, L.world);
-            model::RunRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
+            model::EndClipTick(*P.clips, s, race::TwBodyRot(*P.race, s));
         }
         const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
@@ -313,13 +350,16 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         jobs.Save(j, ParkSlot{d + static_cast<std::size_t>(kQuads + 1) * cap, cap});
         L.mode = kParked;
     };
-    auto resumeJob = [&](std::uint32_t j) {   // a parked job again, from its tick's start
+    auto setJob = [&](std::uint32_t j) {
         const JobRef r = jobs.Ref(j);
-        const std::uint32_t cap = rows.cap;
         L.job = j;
         L.world = r.world;
         L.controls = r.controls;
         L.ticks = r.ticks;
+    };
+    auto resumeJob = [&](std::uint32_t j) {   // a parked job again, from its tick's start
+        const std::uint32_t cap = rows.cap;
+        setJob(j);
         uint4 *d = rows.park + j;
         uint4 *x = reinterpret_cast<uint4 *>(&s);
 #pragma unroll 4
@@ -339,11 +379,77 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     const std::uint32_t laneId = threadIdx.x & 31u;
     std::uint32_t chunkNext = 0u, chunkEnd = 0u;   // the warp's chunk of jobs (chunk mode)
     const long long k0 = clock64();
+    auto pushParked = [&](unsigned parked) {   // the warp's parked lanes into the rings (the whole warp)
+        const unsigned left = __reduce_max_sync(0xFFFFFFFFu, L.mode == kParked ? L.ticks - L.t : 0u);
+        const unsigned base = __shfl_sync(0xFFFFFFFFu, L.job - laneId, __ffs(parked) - 1);
+        __threadfence();
+        __syncwarp();
+        if (laneId == 0u) PushGroup(rows, next, base, parked, tq, left);
+    };
     L.mode = kTake;   // the first job from the pool too: lanes take jobs in the order they start (a block that starts late, behind
                       // another kernel's blocks, takes what is left then)
+    // slices
+    bool slices = false, stopping = false;   // warp-uniform: the launch's time is over, the lanes stop at their next ticks
+    std::uint32_t passes = 0u;
+    unsigned long long sliceStart = 0ull;    // lane 0's (0: the warp found no work)
+    if constexpr (Jobs::kSlices) {
+        slices = rows.sliceTime != 0ull && chunk == 0u && !kBarrier;
+        if (slices) {
+            constexpr unsigned kAll = 0xFFFFFFFFu;
+            const uint4 held = rows.launch != 0u ? __ldcg(rows.slice + lane) : make_uint4(kNoJob, 0u, 0u, 0u);
+            const unsigned holds = __ballot_sync(kAll, held.x != kNoJob);
+            const unsigned rings = parkOn ? RingMask(next, laneId) : 0u;
+            if (laneId == 0u && (holds != 0u || rings != 0u || Relaxed(next) < jobs.count)) {
+                const unsigned long long now = GlobalTimer();
+                const unsigned long long first = atomicCAS(&rows.words->start, 0ull, now);
+                sliceStart = first != 0ull ? first : now;
+                stopping = now > sliceStart && now - sliceStart >= rows.sliceTime;   // a block that started after the others' time
+                if (stopping) *reinterpret_cast<volatile unsigned long long *>(&rows.words->open) = 1ull;
+            }
+            if (__any_sync(kAll, stopping)) {   // (what the warp's lanes hold stays held)
+                if (rows.launch == 0u) __stcg(rows.slice + lane, held);
+                return;
+            }
+            if (holds != 0u) {
+                tq = __shfl_sync(kAll, held.z, __ffs(holds) - 1);
+                if (held.x != kNoJob) {
+                    const uint4 *d = rows.slice + lane;
+                    setJob(held.x);
+                    LoadTickStart(s, rows, lane);
+                    const uint4 c = __ldcg(d + rows.laneCount);
+                    L.t = held.y;
+                    L.counts = LaneCounts{c.x, c.y, held.w, 0u};
+                    jobs.Load(held.x, ParkSlot{rows.slice + static_cast<std::size_t>(kSliceQuads) * rows.laneCount + lane, rows.laneCount});
+                    beginTick();
+                }
+            }
+        }
+    }
     for (;;) {
+        if constexpr (Jobs::kSlices) {
+            if (slices) {
+                constexpr unsigned kAll = 0xFFFFFFFFu;
+                if (!stopping && ++passes % kSlicePasses == 0u)
+                    stopping = __any_sync(kAll, laneId == 0u && GlobalTimer() - sliceStart >= rows.sliceTime) != 0;
+                if (stopping) {
+                    if (L.mode == kMain && L.i == 0u) {   // a tick begun, no substep run yet
+                        if (parking) {
+                            parkLane();   // with its warp-mates parked before
+                        } else {
+                            uint4 *d = rows.slice + lane;
+                            __stcg(d, make_uint4(L.job, L.t, tq, L.counts.lost));
+                            __stcg(d + rows.laneCount, make_uint4(L.counts.substeps, L.counts.extra, 0u, 0u));
+                            jobs.Save(L.job, ParkSlot{rows.slice + static_cast<std::size_t>(kSliceQuads) * rows.laneCount + lane, rows.laneCount});
+                            L.mode = kSaved;
+                        }
+                    }
+                    if (!__any_sync(kAll, L.mode < kTake)) break;
+                }
+            }
+        }
         // lanes whose job is over take the next one
-        if (parkOn) {
+        if (stopping) {
+        } else if (parkOn) {
             constexpr unsigned kAll = 0xFFFFFFFFu;
             const bool fresh = L.mode == kMain && L.i == 0u;   // a tick begun, no substep run yet
             if (__ballot_sync(kAll, fresh && L.t >= tq) != 0u) {
@@ -366,13 +472,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
             }
             if (__ballot_sync(kAll, L.mode < kTake) == 0u) {   // every lane free: the group parks, the warp takes the waiting work
                 const unsigned parked = __ballot_sync(kAll, L.mode == kParked);
-                if (parked != 0u) {
-                    const unsigned left = __reduce_max_sync(kAll, L.mode == kParked ? L.ticks - L.t : 0u);
-                    const unsigned base = __shfl_sync(kAll, L.job - laneId, __ffs(parked) - 1);
-                    __threadfence();
-                    __syncwarp();
-                    if (laneId == 0u) PushGroup(rows, next, base, parked, tq, left);
-                }
+                if (parked != 0u) pushParked(parked);
                 // the waiting work with the most ticks left: the pool's next 32 jobs or the ring's head group
                 uint4 g = make_uint4(0u, 0u, 0u, 0u);
                 unsigned kind = 0u;   // 0 none, 1 the pool's jobs g.x.., 2 the ring's group g
@@ -458,7 +558,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         const std::uint32_t lost0 = lost;
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)   // the lanes' cars differ: their constants from global memory, the stages' modules
-            RunSubstepK<false>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
+            RunSubstepK<false, true>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
                                main ? clk : nullptr);
         else
             RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts,
@@ -486,7 +586,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                 float rem = step::kTickDt;
                 for (std::uint32_t k = 0; k < L.n; ++k) {
                     const float hk = k + 1u < L.n ? L.split : rem;
-                    RunSubstep(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
+                    RunSubstep<false, Jobs::kClips>(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
                     if (k + 1u < L.n) rem = rem - L.split;
                 }
                 L.in = in;
@@ -500,6 +600,8 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
             if (L.i == L.n) {
                 if (raceEv.raceCompleted == 0u || !L.found) {
                     const long long e0 = clock64();
+                    if constexpr (Jobs::kClips)
+                        if (raceEv.raceCompleted != 0u) FinishAtTickStart(s);
                     endTick();
                     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - e0);
                 } else {   // TickEnd (R4.2): the completing substep's start state again, then the bracket's probes
@@ -529,6 +631,23 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                 finishTick(L.bracket.Valid(), L.bracket.LowerNs());
         }
     }
+    if constexpr (Jobs::kSlices) {
+        if (slices) {
+            constexpr unsigned kAll = 0xFFFFFFFFu;
+            if (L.mode != kSaved) __stcg(rows.slice + lane, make_uint4(kNoJob, 0u, 0u, 0u));
+            if (stopping) {
+                const unsigned parked = __ballot_sync(kAll, L.mode == kParked), saved = __ballot_sync(kAll, L.mode == kSaved);
+                if (parked != 0u) pushParked(parked);
+                const unsigned rings = parkOn ? RingMask(next, laneId) : 0u;
+                if (laneId == 0u && (parked != 0u || saved != 0u || rings != 0u || Relaxed(next) < jobs.count))
+                    *reinterpret_cast<volatile unsigned long long *>(&rows.words->open) = 1ull;
+            }
+            if (laneId == 0u && sliceStart != 0ull) {
+                atomicMax(&rows.words->longest, GlobalTimer() - sliceStart);
+                atomicMax(&rows.words->ran, static_cast<unsigned long long>(rows.launch) + 1ull);
+            }
+        }
+    }
     if (clk != nullptr) clk[6] += static_cast<unsigned long long>(clock64() - k0);
 }
 
@@ -540,7 +659,8 @@ namespace tw::gpu {
 // `maxLanes`), their rows and the pool's counter. Before each launch: ResetPool; launch <<<blocks, threads>>> with
 // Rows() and Next(). Parking (PreparePark, quantum != 0): the parked jobs' rows for up to `jobs` jobs and the ring.
 struct LaneSpace {
-    DevBuffer tickStart, end, finishStart, next, park;
+    DevBuffer tickStart, end, finishStart, next, park, slice;
+    unsigned long long sliceTime = 0ull;   // PrepareSlices
     std::uint32_t blocks = 0u, threads = 0u, lanes = 0u;
     std::uint32_t cap = 0u, qcap = 0u, quantum = 0u, margin = 0u, marginShift = 31u, windowRounds = 2u, jobRounds = ~0u;
 
@@ -596,14 +716,22 @@ struct LaneSpace {
         }
         return true;
     }
-    dev::LaneRows Rows() const {
+    // A batch in launches of about `time` (GlobalTimer's units; 0: in one), the hook's words `hookQuads` (after Prepare).
+    bool PrepareSlices(int hookQuads, unsigned long long time, std::string *error) {
+        sliceTime = time;
+        const std::size_t bytes = sizeof(uint4) * static_cast<std::size_t>(dev::lockstep::kSliceQuads + hookQuads) * lanes;
+        return time == 0ull || slice.bytes == bytes || slice.Alloc(bytes, error);
+    }
+    // launch, words: a batch in slices, its launch (0: the first) and its words
+    dev::LaneRows Rows(std::uint32_t launch = 0u, dev::SliceWords *words = nullptr) const {
         const bool on = quantum != 0u && cap != 0u;
         return dev::LaneRows{static_cast<std::uint32_t *>(tickStart.ptr), static_cast<model::TwinState *>(end.ptr),
                              static_cast<model::TwinState *>(finishStart.ptr), lanes,
                              on ? static_cast<uint4 *>(park.ptr) : nullptr,
                              on ? reinterpret_cast<uint4 *>(static_cast<unsigned char *>(next.ptr) + dev::lockstep::kRingBytes) : nullptr, cap, qcap,
                              on ? quantum : 0u, margin, marginShift, windowRounds * lanes,
-                             jobRounds >= 0xFFFFu ? cap : std::min(cap, jobRounds * lanes)};
+                             jobRounds >= 0xFFFFu ? cap : std::min(cap, jobRounds * lanes),
+                             static_cast<uint4 *>(slice.ptr), words, words != nullptr ? sliceTime : 0ull, launch};
     }
     unsigned *Next() const { return static_cast<unsigned *>(next.ptr); }
     std::size_t RingBytes() const { return dev::lockstep::kRingBytes + sizeof(uint4) * dev::lockstep::kBuckets * qcap; }

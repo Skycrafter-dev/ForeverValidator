@@ -218,6 +218,7 @@ inline constexpr std::uint32_t HipSearchMaximumCustomVolumeVertices = 256u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriangles = 1024u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceShapes = 16u;
 inline constexpr std::uint32_t HipSearchMaximumDistanceTriggers = 128u;
+inline constexpr std::uint32_t HipSearchMaximumDistanceMotionKeys = 1024u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t HipSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t HipSearchEntrySpeed = 0x100u;
@@ -227,6 +228,30 @@ struct HipSearchScriptedObjective {
     std::uint32_t firstInstruction = 0u;
     std::uint32_t instructionCount = 0u;
     double target = 0.0;
+};
+
+// What moves a trigger of the Distance targets and conditions
+// (ReplayBlockMotion), its keys in distanceMotionKeys.
+struct HipSearchTriggerMotion {
+    ::GmIso4 block{};
+    ::GmIso4 rest{};
+    std::uint32_t firstKey = 0u;
+    std::uint32_t keyCount = 0u;
+    std::uint32_t wave = 0u;
+};
+
+// HipSearchEvaluatorConfiguration's distanceShape*, body* and values[6] of a
+// car that the map can put in place of the race's own, and its wheels' radii.
+struct HipSearchOtherCar {
+    std::uint32_t shapeCount = 0u;
+    std::uint32_t shapeSources[HipSearchMaximumDistanceShapes]{};
+    std::int32_t shapeWheels[HipSearchMaximumDistanceShapes]{};
+    double shapes[HipSearchMaximumDistanceShapes][10]{};
+    double radius = 0.0;
+    double bodyCenter[3]{};
+    double bodyRadius = 0.0;
+    float wheelRadii[4][3]{};
+    float wheelShapeRestPoses[4][12]{};  // as HipSearchEvaluatorConfiguration's
 };
 
 struct HipSearchEvaluatorConfiguration {
@@ -254,8 +279,15 @@ struct HipSearchEvaluatorConfiguration {
     double distanceTriggers[HipSearchMaximumDistanceTriggers][9]{};
     double distanceTriangles[HipSearchMaximumDistanceTriangles][9]{};
     double distanceShapes[HipSearchMaximumDistanceShapes][10]{};
-    // each of those shapes' index in the vehicle's collision shapes
-    // (archive order): where a contact check placed it
+    // Each trigger's motion from 1, 0 for one that stays; a moving one's
+    // triangles and box are where the map places it.
+    std::uint32_t distanceTriggerMotions[HipSearchMaximumDistanceTriggers]{};
+    std::uint32_t distanceMotionCount = 0u;
+    std::uint32_t distanceMotionKeyCount = 0u;
+    HipSearchTriggerMotion distanceMotions[HipSearchMaximumDistanceTriggers]{};
+    tmunlimiter_motion::Key distanceMotionKeys[HipSearchMaximumDistanceMotionKeys]{};
+    // where each of those shapes is in the configuration's collision shapes:
+    // a contact check places it there
     std::uint32_t distanceShapeSources[HipSearchMaximumDistanceShapes]{};
     // Distance around walls: the tables (device memory, set when uploaded;
     // null measures straight), each trigger's byte offset into them, and
@@ -295,6 +327,8 @@ struct HipSearchEvaluatorConfiguration {
     std::uint32_t temporalConditionReads = 0u;
     std::uint32_t temporalScriptedReads = 0u;
     std::uint32_t temporalReads[experimental::kMaximumTemporalPredicates]{};
+    // By HipRaceClipState::car, from 1.
+    HipSearchOtherCar otherCars[MaximumRaceCars - 1u]{};
 };
 
 struct HipSearchConditionConfiguration {

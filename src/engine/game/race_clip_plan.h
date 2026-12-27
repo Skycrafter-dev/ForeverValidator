@@ -26,6 +26,7 @@ struct RaceCarChoice {
 };
 
 struct RaceClipPlan {
+    // First each car as it is made, in the order of RaceCarSetup::car.
     std::vector<RaceCarSetup> setups;
     // What each action does besides the setup. A clip's action has its number.
     std::vector<RaceCarSideEffects> sideEffects;
@@ -85,10 +86,6 @@ struct RaceClipPlan {
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
 
-// Whether they can make a car larger or smaller.
-bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
-                          ETMUnlimiterVersion version);
-
 // Whether they can pull a car towards its own floor.
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
                          ETMUnlimiterVersion version);
@@ -100,10 +97,6 @@ bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 // Whether version 2.0 (EMapWorld::TMUnlimiter20) does something else to the car
 // in these clips of a map of an older version.
 bool TMUnlimiter20RunsClipsDifferently(const TMUnlimiterClips &clips);
-
-// Whether they can put another car in place of the race's.
-bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
-                        ETMUnlimiterVersion version);
 
 // Whether triggers of these clips ask for other tunings of a car.
 bool RaceClipsChangeTuning(const TMUnlimiterClips &clips);

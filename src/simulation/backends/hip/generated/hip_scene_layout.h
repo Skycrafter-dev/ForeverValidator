@@ -107,6 +107,25 @@ struct HipSceneAccelerationRange {
     std::uint32_t cellCount = 0u;
 };
 
+// A block that moves, or one of its parts (TMUnlimiterMover).
+struct HipSceneMover {
+    GmIso4 blockLocation{};
+    float forwardLength = 1.0f;  // StaticSceneModel::BoostAxis
+    std::uint32_t wave = 0u;
+    std::uint32_t firstKey = 0u;
+    std::uint32_t keyCount = 0u;
+};
+
+// How a surface hangs on the mover that carries it: its place is each of the
+// links in turn, applied to the place of the mover.
+struct HipSceneSurfaceMotion {
+    static constexpr std::uint32_t Still = 0xffffffffu;
+
+    std::uint32_t mover = Still;
+    std::uint32_t firstLink = 0u;
+    std::uint32_t linkCount = 0u;
+};
+
 struct HipHostScene {
     static constexpr std::uint32_t SchemaVersion = 2u;
 
@@ -122,6 +141,14 @@ struct HipHostScene {
     // CPU tests those as pairs, first), then the root of the static tree.
     std::array<HipSceneAccelerationRange, 5u> accelerationGroups{};
     std::vector<HipSceneAccelerationCell> accelerationCells;
+    // Blocks that move. The surfaces of such a block hold the place it was put
+    // at; their `worldBounds` hold every place it goes through. All four are
+    // empty for a map without them, otherwise `surfaceMotions` has an entry
+    // for each surface.
+    std::vector<HipSceneMover> movers;
+    std::vector<tmunlimiter_motion::Key> motionKeys;
+    std::vector<HipSceneSurfaceMotion> surfaceMotions;
+    std::vector<GmIso4> motionLinks;
 
     void Clear() noexcept;
     bool Valid(const HipSceneBuildLimits &limits = {}) const noexcept;

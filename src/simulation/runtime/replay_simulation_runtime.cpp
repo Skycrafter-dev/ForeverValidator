@@ -241,6 +241,9 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
         if (vehicle.missesControls) hash.Add(true);
+        for (const std::uint16_t setup : vehicle.parkedSetups) {
+            hash.Add(setup);
+        }
     }
     return hash.Value();
 }
@@ -395,6 +398,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
                                       body.Dyna().CurrentState().position,
                                       vehicle.CarScale(),
+                                      world.BlockClockMs(),
                                       static_cast<std::uint32_t>(
                                               vehicle.CarNumber())});
         const std::size_t first = contactCheckShapes.size();
@@ -980,6 +984,11 @@ void ReplaySimulationRuntime::EstimateFinishTime(
     const bool transitionReady =
             replay.result == ReplaySimulationRunResult::Success &&
             state.finishTransitionFound && transition.has_value();
+    // A finish that moves came to the car before its first substep.
+    const bool finishedAtTickStart =
+            replay.result == ReplaySimulationRunResult::Success &&
+            !state.finishTransitionFound &&
+            state.race.Progress().raceCompleted;
     const ReplayFinishSubstep substep{
             tick.timeMs,
             tick.periodMs,
@@ -993,6 +1002,9 @@ void ReplaySimulationRuntime::EstimateFinishTime(
     }
     state.race.RestoreRuntimeClone(finalRace);
     RestoreRuntimeClone(*finalRuntime);
+    if (finishedAtTickStart) {
+        state.finishTime = ReplayFinishTimeAtTickStart(tick.timeMs);
+    }
     if (!transitionReady) {
         return;
     }
@@ -1085,6 +1097,10 @@ ReplaySimulationRuntime::ContactCheckBodies() const {
 
 const std::vector<GmIso4> &ReplaySimulationRuntime::ContactCheckShapes() const {
     return state_->contactCheckShapes;
+}
+
+std::uint32_t ReplaySimulationRuntime::BlockClockMs() const {
+    return state_->world.BlockClockMs();
 }
 
 float ReplaySimulationRuntime::CarScale() const {

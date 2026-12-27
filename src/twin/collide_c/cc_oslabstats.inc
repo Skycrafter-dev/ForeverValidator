@@ -284,7 +284,7 @@ static const oslab::Slab *OslabLeaf(oslab::WorldLocal &wl, const world::WorldPac
 void CcCollision::OslabCount(std::uint32_t mask, step::CollisionCache *const *caches) const {
     using namespace oslab;
     Local &loc = Loc();
-    WorldLocal &wl = OslabWorld(this, fvb_);
+    WorldLocal &wl = OslabWorld(this, *fvb_);
     Row &row = wl.row;
     Front16Scratch &fs = Front16Scratch_();
     const PassSurvivors &ps = fs.pass;
@@ -345,7 +345,7 @@ void CcCollision::OslabCount(std::uint32_t mask, step::CollisionCache *const *ca
             const uint32_t rank = m.fv[e];
             const tw::Tri &tri = v.tris[m.ref[e].local];
             int nsl = 0;
-            const Slab *ls = OslabLeaf(wl, v, fvb_, wl.leafOf[rank], &nsl);
+            const Slab *ls = OslabLeaf(wl, v, *fvb_, wl.leafOf[rank], &nsl);
             const int b = static_cast<int>(e / 16u);
             if (b != blkCached) {   // the memo block's slabs (its valid entries)
                 blkCached = b;
@@ -433,7 +433,7 @@ void CcCollision::OslabTime(Memo *const *memos, std::uint32_t ready) const {
     using namespace oslab;
     if (ready == 0u) return;
     Local &loc = Loc();
-    WorldLocal &wl = OslabWorld(this, fvb_);
+    WorldLocal &wl = OslabWorld(this, *fvb_);
     Row &row = wl.row;
     Front16Scratch &fs = Front16Scratch_();
     const world::WorldPackView &v = *view_;
@@ -469,7 +469,7 @@ void CcCollision::OslabTime(Memo *const *memos, std::uint32_t ready) const {
         for (int i = 0; i < 5; ++i) if (rowsL[l][i].size() < cap) rowsL[l][i].resize(2 * cap);
         for (std::uint32_t e = 0; e < m.n; ++e) {
             int nsl = 0;
-            const Slab *ls = OslabLeaf(wl, v, fvb_, wl.leafOf[m.fv[e]], &nsl);
+            const Slab *ls = OslabLeaf(wl, v, *fvb_, wl.leafOf[m.fv[e]], &nsl);
             for (int a = 0; a < 3; ++a) rowsL[l][a][e] = static_cast<float>(ls[1].n[a]);
             rowsL[l][3][e] = static_cast<float>(ls[1].lo - kEps);
             rowsL[l][4][e] = static_cast<float>(ls[1].hi + kEps);

@@ -59,6 +59,7 @@ public:
 private:
     ReplayStaticCorpusBody body_;
     std::optional<TMUnlimiterMover> mover_;
+    std::vector<tmunlimiter_motion::Key> motionKeys_;
     CGameCtnReplayCheckpointTrigger checkpointTrigger;
     StaticScenePurpose purpose = StaticScenePurpose::PlacedBlock;
     std::optional<

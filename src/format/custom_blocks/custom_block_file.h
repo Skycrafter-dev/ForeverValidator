@@ -24,6 +24,8 @@ struct CustomBlockModel {
     std::string author;
     GmVec3 spawnPosition{};
     std::vector<CustomBlockSurface> surfaces;
+    // The names of the textures that the player drew for it.
+    std::vector<std::string> textures;
     // Of everything in the block, also what cannot be touched.
     GmVec3 boundsMinimum{};
     GmVec3 boundsMaximum{};

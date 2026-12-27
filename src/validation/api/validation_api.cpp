@@ -34,7 +34,9 @@
 #include "format/static_solid/static_solid_loose_trees.h"
 #include "format/vehicle_tuning/vehicle_tuning_archive.h"
 #include "engine/game/game_random_sequence.h"
+#include "engine/game/tmunlimiter_map_version.h"
 #include "engine/resources/block_info_catalog.h"
+#include "engine/scene/tmunlimiter_motion.h"
 #include "engine/scene/tmunlimiter_placement.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
@@ -88,12 +90,15 @@ struct CachedJoinedAssets {
     // What the map brings along itself; null without any.
     std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded;
     std::unique_ptr<ReplayAssetRepository> repository;
+    // The textures that players drew for these blocks.
+    std::vector<std::string> textures;
 };
 
 struct AssetProviders {
     AssetProvider files;
     CustomBlockProvider customBlocks;
     MapFileProvider mapFiles;
+    BlockTextureCheck blockTextures;
 };
 
 // A car that triggers of the map can put in place of the player's.
@@ -114,6 +119,8 @@ struct PreparedAssets {
     std::vector<OtherCarSources> otherCars;
     // The names of the map's blocks that are in none of them.
     std::vector<std::string> missingBlocks;
+    // Of the textures of its blocks, those that the player does not have.
+    std::vector<std::string> missingTextures;
 
     ReplayAssetRepository &MapAssets(
             const CGameCtnReplayMapInput &mapInput) const {
@@ -128,11 +135,13 @@ struct ValidationState {
     explicit ValidationState(AssetProviders value)
         : provider(std::move(value.files)),
           customBlockProvider(std::move(value.customBlocks)),
-          mapFileProvider(std::move(value.mapFiles)) {}
+          mapFileProvider(std::move(value.mapFiles)),
+          blockTextureCheck(std::move(value.blockTextures)) {}
 
     AssetProvider provider;
     CustomBlockProvider customBlockProvider;
     MapFileProvider mapFileProvider;
+    BlockTextureCheck blockTextureCheck;
     AssetBytes packlistBytes;
     std::unique_ptr<InstalledPackKeyCatalog> packKeys;
     std::vector<std::unique_ptr<CachedInstalledPack>> installedPacks;
@@ -458,35 +467,13 @@ void SetBlockMotion(const CGameCtnReplayMapInput &map,
             map.TMUnlimiter().motionFromRaceStart;
 }
 
-// Whether an engine lets a map's clips change the car.
-constexpr bool FollowsRaceClips(SimulationBackend backend) {
+// Whether an engine lets a map's clips change the car and moves its blocks.
+constexpr bool FollowsMapChanges(SimulationBackend backend) {
     return backend == SimulationBackend::Reference ||
            backend == SimulationBackend::OptimizedCpu ||
            backend == SimulationBackend::Cuda ||
            backend == SimulationBackend::Hip ||
            backend == SimulationBackend::Twin;
-}
-
-// A car that a clip or a trigger makes larger or smaller.
-constexpr bool FollowsCarScale(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
-}
-
-constexpr bool FollowsMagnets(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
-}
-
-// Another car in place of the race's.
-constexpr bool FollowsCarChange(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
-}
-
-constexpr bool FollowsMovingBlocks(SimulationBackend backend) {
-    return backend == SimulationBackend::Reference ||
-           backend == SimulationBackend::OptimizedCpu;
 }
 
 // Whether all cars the triggers ask for are cars of the game.
@@ -520,15 +507,12 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     const TMUnlimiterClips &clips = replay.MapInput().Clips();
     const ETMUnlimiterVersion version = ClipVersion(replay.MapInput());
     const bool magnets = clips.Any() && RaceClipsUseMagnets(clips, version);
-    if (clips.Any() && FollowsRaceClips(backend) &&
+    if (clips.Any() && FollowsMapChanges(backend) &&
         RaceClipsAreSimulated(clips, version) &&
-        (FollowsCarScale(backend) || !RaceClipsChangeScale(clips, version)) &&
-        (FollowsMagnets(backend) || !magnets) &&
-        (FollowsCarChange(backend) || !RaceClipsChangeCar(clips, version)) &&
         KnowsCarsOf(clips)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }
-    if (FollowsMovingBlocks(backend)) {
+    if (FollowsMapChanges(backend)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterMovingBlocks);
     }
     std::vector<TMUnlimiterFeature> features;
@@ -1357,10 +1341,12 @@ std::vector<std::string> UnknownBlocks(
     return unknown;
 }
 
-// The player's own block files of these types.
+// The player's own block files of these types. Adds the textures that players
+// drew for them.
 std::vector<CustomBlockModel> ReadCustomBlockFiles(
         const ValidationState &context,
-        const std::vector<std::string> &names) {
+        const std::vector<std::string> &names,
+        std::vector<std::string> &textures) {
     std::vector<CustomBlockModel> models;
     if (names.empty() || !context.customBlockProvider) return models;
     context.customBlockProvider([&](ByteView file) {
@@ -1369,6 +1355,8 @@ std::vector<CustomBlockModel> ReadCustomBlockFiles(
         if (model.has_value() &&
             std::binary_search(names.begin(), names.end(),
                                model->identifier)) {
+            textures.insert(textures.end(), model->textures.begin(),
+                            model->textures.end());
             models.push_back(std::move(*model));
         }
     });
@@ -1397,9 +1385,10 @@ std::unique_ptr<CustomBlockAssets> PrepareCustomBlocks(
         const std::vector<std::string> &names,
         std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded,
         const CachedPackAssets &own,
-        const ReplayIdentity &identity) {
+        const ReplayIdentity &identity,
+        std::vector<std::string> &textures) {
     std::vector<CustomBlockModel> models =
-            ReadCustomBlockFiles(context, names);
+            ReadCustomBlockFiles(context, names, textures);
     std::vector<StaticSolidAssetHandle> solids;
     if (embedded != nullptr) {
         const std::string environment =
@@ -1447,7 +1436,7 @@ bool SameEmbeddedBlocks(const TMUnlimiterEmbeddedBlocks *left,
 // The map's own pack together with those of the environments its other blocks
 // are from, and with the block types that players made. Nothing when every
 // block is the own environment's, or when none of the others is installed.
-ReplayAssetRepository *PrepareJoinedAssets(
+const CachedJoinedAssets *PrepareJoinedAssets(
         ValidationState &context,
         std::vector<std::string> unknown,
         const std::shared_ptr<const TMUnlimiterEmbeddedBlocks> &embedded,
@@ -1488,21 +1477,27 @@ ReplayAssetRepository *PrepareJoinedAssets(
     for (const auto &cached : context.joinedAssets) {
         if (cached->packNames == packNames && cached->customNames == unknown &&
             SameEmbeddedBlocks(cached->embedded.get(), embedded.get())) {
-            return cached->repository.get();
+            return cached.get();
         }
     }
+    std::vector<std::string> textures;
     std::unique_ptr<CustomBlockAssets> customBlocks =
-            PrepareCustomBlocks(context, unknown, embedded, own, identity);
+            PrepareCustomBlocks(context, unknown, embedded, own, identity,
+                                textures);
+    std::sort(textures.begin(), textures.end());
+    textures.erase(std::unique(textures.begin(), textures.end()),
+                   textures.end());
     if (others.empty() && customBlocks == nullptr) return nullptr;
     auto joined = std::make_unique<CachedJoinedAssets>();
     joined->packNames = std::move(packNames);
     joined->customNames = std::move(unknown);
+    joined->textures = std::move(textures);
     joined->embedded = embedded;
     joined->repository = JoinedAssetRepository::Open(
             *own.repository, others, std::move(customBlocks));
     if (!joined->repository) return nullptr;
     context.joinedAssets.push_back(std::move(joined));
-    return context.joinedAssets.back()->repository.get();
+    return context.joinedAssets.back().get();
 }
 
 Result<PreparedAssets> PrepareAssets(
@@ -1553,9 +1548,18 @@ Result<PreparedAssets> PrepareAssets(
         prepared.missingBlocks = UnknownBlocks(*catalog, mapInput);
     }
     if (!prepared.missingBlocks.empty()) {
-        prepared.allEnvironmentAssets = PrepareJoinedAssets(
+        const CachedJoinedAssets *joined = PrepareJoinedAssets(
                 context, prepared.missingBlocks,
                 mapInput.SharedEmbeddedBlocks(), *mapResult.Value(), identity);
+        if (joined != nullptr) {
+            prepared.allEnvironmentAssets = joined->repository.get();
+            for (const std::string &texture : joined->textures) {
+                if (context.blockTextureCheck &&
+                    !context.blockTextureCheck(texture)) {
+                    prepared.missingTextures.push_back(texture);
+                }
+            }
+        }
     }
     if (prepared.allEnvironmentAssets != nullptr) {
         prepared.missingBlocks = UnknownBlocks(
@@ -1581,17 +1585,17 @@ bool ReproducesRecording(const ReplayValidationResult &validation) {
 // How a map built with TMUnlimiter differs from the game's own.
 struct MapWorldDifference {
     bool any = false;
-    bool gameRemovesBlocks = false;
+    bool blockOutsideMap = false;
 };
 
 MapWorldDifference WorldDifference(
         const CGameCtnReplayChallengeMapPreload &preload,
         const PreparedAssets &prepared,
-        const CGameCtnReplayMapInput &mapInput) {
+        const ReplayFile &replay) {
     return {preload.WorldsDiffer() ||
                     prepared.allEnvironmentAssets != nullptr ||
-                    mapInput.Clips().Any(),
-            preload.GameRemovesBlocks()};
+                    replay.MapInput().Clips().Any(),
+            preload.BlockOutsideMap()};
 }
 
 void SetRecordedDrive(RecordedDrive drive,
@@ -1621,7 +1625,7 @@ std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
         SimulationBackend backend,
         ReplaySimulationDefinition &definition) {
     std::vector<RaceCarChoice> otherCars;
-    if (FollowsCarChange(backend)) {
+    if (FollowsMapChanges(backend)) {
         for (const OtherCarSources &other : prepared.otherCars) {
             ReplaySimulationDefinitionBuild car =
                     BuildReplaySimulationDefinition(*other.sources,
@@ -1679,7 +1683,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     }
 
     if (difference != nullptr) {
-        *difference = WorldDifference(preload, prepared, mapInput);
+        *difference = WorldDifference(preload, prepared, replayFile);
     }
 
     ReplaySimulationDefinitionBuild definition =
@@ -1772,28 +1776,30 @@ bool HoldsTMUnlimiterContents(const ReplayFile &replay) noexcept {
            stored.contents != 0u;
 }
 
-// The world to build a scenario's map as when no recording tells: the mod's for
-// a map saved while one of its versions up to 1.3 was running, or that holds
-// blocks of other environments or made by players. Those versions had their own
-// rules for every block; 2.0 kept the game's.
+// The world to build a map in as far as the map itself tells, by the rules of
+// TMUnlimiter: a recording can still have been driven in another one. Whether a
+// block lies outside the map is only known once the map was built.
 EMapWorld ExpectedWorld(const ReplayFile &replay,
-                        const PreparedAssets &prepared) noexcept {
-    const ETMUnlimiterVersion version =
-            replay.MapInput().TMUnlimiter().version;
-    if (version == ETMUnlimiterVersion::V13 &&
-        HoldsTMUnlimiterContents(replay)) {
-        return EMapWorld::TMUnlimiter13;
+                        const PreparedAssets &prepared,
+                        bool blockOutsideMap = false) {
+    const CGameCtnReplayMapInput &map = replay.MapInput();
+    const ReplayArchiveIdentifier &identifier =
+            replay.ChallengeMetadata().mapIdentifier;
+    TMUnlimiterMapEvidence evidence;
+    evidence.id = identifier.id;
+    evidence.environment = identifier.collection;
+    evidence.author = identifier.author;
+    evidence.ownBlocks = prepared.mapAssets->Catalog();
+    if (prepared.allEnvironmentAssets != nullptr) {
+        evidence.allBlocks = prepared.allEnvironmentAssets->Catalog();
     }
-    if (replay.MapInput().Clips().storedInTriggers) {
-        return EMapWorld::TMUnlimiter;
+    if (const auto decoration =
+                prepared.decorationAssets->DecorationSize(map)) {
+        evidence.decorationSize = decoration->mapSize;
     }
-    if (version == ETMUnlimiterVersion::None) {
-        return prepared.allEnvironmentAssets != nullptr
-                ? EMapWorld::TMUnlimiter
-                : EMapWorld::Game;
-    }
-    return version == ETMUnlimiterVersion::V20 ? EMapWorld::Game
-                                               : EMapWorld::TMUnlimiter;
+    evidence.blockOutsideMap = blockOutsideMap;
+    return WorldOfTMUnlimiterVersion(
+            RecognizeTMUnlimiterVersion(map, evidence));
 }
 
 // Whether version 1.3.0.2 makes another world of the map than 1.3.0.1.
@@ -1830,31 +1836,37 @@ bool TMUnlimiter20Differs(const ReplayFile &replay) {
 // in, the likelier first. A map says at most which version saved it, not which
 // one was running when it was driven.
 std::vector<EMapWorld> OtherWorlds(const ReplayFile &replay,
-                                   const PreparedAssets &prepared,
+                                   EMapWorld expected,
                                    const MapWorldDifference &difference) {
-    const ETMUnlimiterVersion version =
-            replay.MapInput().TMUnlimiter().version;
+    const TMUnlimiterMapSettings &stored = replay.MapInput().TMUnlimiter();
     // 2.0 stores everything it does, and builds the rest like the game.
-    if (version == ETMUnlimiterVersion::V20) return {};
+    if (stored.version == ETMUnlimiterVersion::V20) return {};
+    std::vector<EMapWorld> worlds;
     if (HoldsTMUnlimiterContents(replay)) {
-        std::vector<EMapWorld> worlds;
-        if (version != ETMUnlimiterVersion::V13) {
+        if (stored.version == ETMUnlimiterVersion::V13) {
             worlds.push_back(EMapWorld::TMUnlimiter13);
-        } else if (TMUnlimiter1302Differs(replay)) {
-            worlds.push_back(EMapWorld::TMUnlimiter1302);
+            if (TMUnlimiter1302Differs(replay)) {
+                worlds.push_back(EMapWorld::TMUnlimiter1302);
+            }
+        } else {
+            worlds.push_back(EMapWorld::TMUnlimiter);
+            worlds.push_back(EMapWorld::TMUnlimiter13);
         }
         if (TMUnlimiter20Differs(replay)) {
             worlds.push_back(EMapWorld::TMUnlimiter20);
         }
-        return worlds;
+        // The game reads such a map too, without what the mod stored. Of one
+        // that 2.0 saved it only gets a placeholder.
+        if (!stored.savedByVersion20) worlds.push_back(EMapWorld::Game);
+    } else {
+        if (difference.any || expected == EMapWorld::TMUnlimiter13) {
+            worlds.push_back(EMapWorld::Game);
+        }
+        if (difference.any) worlds.push_back(EMapWorld::TMUnlimiter);
+        worlds.push_back(EMapWorld::TMUnlimiter13);
     }
-    std::vector<EMapWorld> worlds;
-    if (difference.any) {
-        worlds.push_back(ExpectedWorld(replay, prepared) == EMapWorld::Game
-                                 ? EMapWorld::TMUnlimiter
-                                 : EMapWorld::Game);
-    }
-    worlds.push_back(EMapWorld::TMUnlimiter13);
+    worlds.erase(std::remove(worlds.begin(), worlds.end(), expected),
+                 worlds.end());
     return worlds;
 }
 
@@ -1878,14 +1890,17 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
             replayFile, map, route, prepared, identity, options,
             configuration, &difference);
     if (!best) return best;
-    if (!difference.any && !HoldsTMUnlimiterContents(replayFile)) {
+    if (*world == EMapWorld::TMUnlimiter && !difference.any &&
+        !HoldsTMUnlimiterContents(replayFile)) {
         // The older versions of the mod build this map as the game does.
         *world = EMapWorld::Game;
     }
-    // Only TMUnlimiter can have made a map that the game removes blocks from,
-    // so it is the mod's as soon as the recording fits that too.
+    // Only TMUnlimiter can have made a map with blocks that lie outside it, so
+    // it is the mod's as soon as the recording fits that too.
     const bool gameIsUnlikely =
-            difference.gameRemovesBlocks && *world == EMapWorld::Game;
+            *world == EMapWorld::Game && difference.any &&
+            ExpectedWorld(replayFile, prepared, difference.blockOutsideMap) !=
+                    EMapWorld::Game;
     const bool approximate = options.backend == SimulationBackend::Twin;
     const auto fits = [approximate](const ReplayValidationResult &result) {
         return approximate ? result.status == ReplayValidationStatus::Valid
@@ -1894,7 +1909,7 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
     if (!gameIsUnlikely && fits(best.Value().validation)) return best;
 
     std::vector<EMapWorld> others =
-            OtherWorlds(replayFile, prepared, difference);
+            OtherWorlds(replayFile, *world, difference);
     if (approximate && !others.empty()) {
         // The twin only follows a recording approximately: the exact engine
         // tells the worlds apart.
@@ -1911,6 +1926,7 @@ Result<ReplayFileValidationResult> ValidateInRecordedWorld(
         others = {recorded};
     }
     for (const EMapWorld other : others) {
+        map = replayFile.MapInput();
         map.SetWorld(other);
         tmnf::simulation::ResetGameRandomSequence();
         Result<ReplayFileValidationResult> next = ValidateInWorld(
@@ -1940,15 +1956,21 @@ bool CouldNeedPlayerFile(const ValidationState &context,
                    ETMUnlimiterVersion::None;
 }
 
+struct PlayerMap {
+    CGameCtnReplayMapInput map;
+    std::string path;  // of the player's file
+};
+
 // The replay's map with what TMUnlimiter 0.6 or 0.7 only stored in the map's own
 // file, when the player has that file and it holds any of it.
-std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
+std::optional<PlayerMap> MapFromPlayerFile(
         const ValidationState &context,
         const ReplayFile &replay) {
     const std::string &identifier = replay.ChallengeMetadata().mapIdentifier.id;
     if (!CouldNeedPlayerFile(context, replay)) return std::nullopt;
-    std::optional<CGameCtnReplayMapInput> found;
-    context.mapFileProvider(identifier, [&](ByteView file) {
+    std::optional<PlayerMap> found;
+    context.mapFileProvider(identifier, [&](ByteView file,
+                                            const std::string &path) {
         ReplayFile original;
         if (found.has_value() ||
             ReadChallengeBytes(
@@ -1958,7 +1980,9 @@ std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
             return;
         }
         CGameCtnReplayMapInput map = replay.MapInput();
-        if (map.TakeBlockMarks(original.MapInput())) found = std::move(map);
+        if (map.TakeBlockMarks(original.MapInput())) {
+            found = PlayerMap{std::move(map), path};
+        }
     });
     return found;
 }
@@ -1967,7 +1991,7 @@ std::optional<CGameCtnReplayMapInput> MapFromPlayerFile(
 struct RecordedMap {
     EMapWorld world = EMapWorld::Game;
     // Set when only the player's own file of the map has all of it.
-    std::optional<CGameCtnReplayMapInput> playerFile;
+    std::optional<PlayerMap> playerFile;
 };
 
 // Validates in the recorded world, and when that does not repeat the recording
@@ -1992,11 +2016,11 @@ Result<ReplayFileValidationResult> ValidateOnRecordedMap(
                            : ReproducesRecording(result);
     };
     if (validation && repeats(validation.Value().validation)) return validation;
-    std::optional<CGameCtnReplayMapInput> playerFile =
+    std::optional<PlayerMap> playerFile =
             MapFromPlayerFile(context, replay);
     if (!playerFile.has_value()) return validation;
     CGameCtnReplayMapInput stored = replay.MapInput();
-    replay.SetMapInput(*playerFile);
+    replay.SetMapInput(playerFile->map);
     EMapWorld world = EMapWorld::Game;
     tmnf::simulation::ResetGameRandomSequence();
     Result<ReplayFileValidationResult> second = ValidateInRecordedWorld(
@@ -2206,6 +2230,17 @@ PhysicsSandboxInputValue ToSandboxValue(
     return result;
 }
 
+PhysicsSandboxTransform ToPublicTransform(const GmIso4 &iso) {
+    return {ToPublicVector(iso.rotation.basisX),
+            ToPublicVector(iso.rotation.basisY),
+            ToPublicVector(iso.rotation.basisZ),
+            ToPublicVector(iso.translation)};
+}
+
+GmVec3 ToEngineVector(const Vector3 &value) {
+    return {value.x, value.y, value.z};
+}
+
 // The car's shapes and engine. The caller knows which model it is.
 PhysicsSandboxOtherCar SandboxCar(const VehicleSimulationDefinition &vehicle) {
     PhysicsSandboxOtherCar car;
@@ -2264,20 +2299,36 @@ PhysicsSandboxSceneView BuildSandboxScene(
                 ToPublicVector(triangle.b),
                 ToPublicVector(triangle.c),
                 triangle.material,
-                triangle.helper});
+                triangle.helper,
+                triangle.blockMotion});
     }
+    for (const ReplayBlockMotion &moving : session.BlockMotions()) {
+        PhysicsSandboxBlockMotion motion;
+        for (const tmunlimiter_motion::Key &key :
+             TMUnlimiterMotionKeys(*moving.mover.motion)) {
+            motion.keys.push_back({key.timeMs, ToPublicVector(key.position),
+                                   ToPublicVector(key.angles)});
+        }
+        motion.wave = static_cast<std::uint32_t>(moving.mover.motion->wave);
+        motion.blockTransform = ToPublicTransform(moving.mover.blockLocation);
+        motion.restTransform = ToPublicTransform(moving.rest);
+        scene.blockMotions.push_back(std::move(motion));
+    }
+    scene.blockClockWaitsForStart = definition.blocksMoveFromRaceStart;
 
     for (const ReplayCheckpointTriggerSurface &surface :
          session.CheckpointTriggerSurfaces()) {
         PhysicsSandboxCheckpointTrigger trigger;
         trigger.role = surface.role;
         trigger.checkpointSlot = surface.checkpointSlot;
+        trigger.blockMotion = surface.blockMotion;
         trigger.triangles.reserve(surface.triangles.size());
         for (const ReplayStaticCollisionTriangle &triangle :
              surface.triangles) {
             trigger.triangles.push_back({ToPublicVector(triangle.a),
                                          ToPublicVector(triangle.b),
                                          ToPublicVector(triangle.c)});
+            trigger.triangles.back().blockMotion = surface.blockMotion;
         }
         scene.checkpointTriggers.push_back(std::move(trigger));
     }
@@ -2378,7 +2429,7 @@ RecordedMap MapOfRecording(
         const ReplayIdentity &identity) {
     if (std::optional<RecordedMap> known = KnownMaps().Find(replayFingerprint)) {
         if (known->playerFile.has_value()) {
-            replay.SetMapInput(*known->playerFile);
+            replay.SetMapInput(known->playerFile->map);
         }
         return *std::move(known);
     }
@@ -2852,6 +2903,7 @@ struct PhysicsSandbox::Impl {
                                        ToPublicVector(shape.radii)};
         }
         view.carScale = state->carScale;
+        view.blockClockMs = state->blockClockMs;
         view.carNumber = state->car;
         const std::size_t shapeCount = state->contactCheckShapeCount;
         view.contactChecks.resize(state->contactCheckBodies.size());
@@ -2864,6 +2916,7 @@ struct PhysicsSandbox::Impl {
             out.rotationZ = placed.rotation.z;
             out.rotationW = placed.rotation.w;
             out.carScale = placed.carScale;
+            out.blockClockMs = placed.blockClockMs;
             out.carNumber = placed.car;
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
@@ -3264,24 +3317,12 @@ bool CheckTriggerZones(const simulation::CudaSearchEvaluatorConfiguration &evalu
     return true;
 }
 
-// The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
-// sphere's radius on all three) into the programs' instructions, and the
-// wheels' rest poses for the twin. Whether a program measures to one.
-bool FillWheelShapes(const ReplaySimulationDefinition &definition,
-                     simulation::CudaSearchEvaluatorConfiguration *evaluator,
-                     std::vector<simulation::CudaSearchConditionInstruction> *condition) {
-    const auto &wheels = definition.vehicle.wheels.wheels;
+// The radii of each wheel's collision shape (a sphere's radius on all three).
+std::array<GmVec3, 4> WheelShapeRadii(const VehicleSimulationDefinition &vehicle) {
+    const auto &wheels = vehicle.wheels.wheels;
     std::array<GmVec3, 4> radii{};
     for (std::size_t wheel = 0u; wheel < radii.size() && wheel < wheels.size(); ++wheel) {
-        const GmIso4 &rest = wheels[wheel].restSurfacePose;
-        const GmVec3 *const parts[4] = {&rest.rotation.basisX, &rest.rotation.basisY, &rest.rotation.basisZ,
-                                        &rest.translation};
-        for (int part = 0; part < 4; ++part) {
-            evaluator->wheelShapeRestPoses[wheel][3 * part] = parts[part]->x;
-            evaluator->wheelShapeRestPoses[wheel][3 * part + 1] = parts[part]->y;
-            evaluator->wheelShapeRestPoses[wheel][3 * part + 2] = parts[part]->z;
-        }
-        for (const VehicleCollisionShapeEntry &entry : definition.vehicle.collisionModel.ShapesInArchiveOrder()) {
+        for (const VehicleCollisionShapeEntry &entry : vehicle.collisionModel.ShapesInArchiveOrder()) {
             if (!entry.wheelRole.has_value() || *entry.wheelRole != wheels[wheel].collisionRole) continue;
             const GmVec3 &half = entry.shape.localBounds.halfExtents;
             if (entry.shape.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere)) {
@@ -3292,6 +3333,32 @@ bool FillWheelShapes(const ReplaySimulationDefinition &definition,
             break;
         }
     }
+    return radii;
+}
+
+// The rest poses of the wheels' collision shapes, for the twin.
+void FillWheelShapeRestPoses(const VehicleSimulationDefinition &vehicle, float (&poses)[4][12]) {
+    const auto &wheels = vehicle.wheels.wheels;
+    for (std::size_t wheel = 0u; wheel < std::size(poses) && wheel < wheels.size(); ++wheel) {
+        const GmIso4 &rest = wheels[wheel].restSurfacePose;
+        const GmVec3 *const parts[4] = {&rest.rotation.basisX, &rest.rotation.basisY, &rest.rotation.basisZ,
+                                        &rest.translation};
+        for (int part = 0; part < 4; ++part) {
+            poses[wheel][3 * part] = parts[part]->x;
+            poses[wheel][3 * part + 1] = parts[part]->y;
+            poses[wheel][3 * part + 2] = parts[part]->z;
+        }
+    }
+}
+
+// The wheels' collision shapes for WheelShapeDistance: each wheel's radii (a
+// sphere's radius on all three) into the programs' instructions, and the
+// wheels' rest poses for the twin. Whether a program measures to one.
+bool FillWheelShapes(const ReplaySimulationDefinition &definition,
+                     simulation::CudaSearchEvaluatorConfiguration *evaluator,
+                     std::vector<simulation::CudaSearchConditionInstruction> *condition) {
+    const std::array<GmVec3, 4> radii = WheelShapeRadii(definition.vehicle);
+    FillWheelShapeRestPoses(definition.vehicle, evaluator->wheelShapeRestPoses);
     bool used = false;
     const auto put = [&](simulation::CudaSearchConditionInstruction &instruction) {
         if (instruction.opcode != simulation::CudaSearchConditionOpcode::WheelShapeDistance) return;
@@ -3341,6 +3408,7 @@ bool FillPreviousValues(simulation::CudaSearchEvaluatorConfiguration *evaluator,
 // Explicit car-to-trigger expressions may append surfaces without changing
 // that prefix or its around-walls table indexing.
 bool AppendDistanceTrigger(
+        const ReplaySimulationSession &session,
         const ReplayCheckpointTriggerSurface &surface,
         simulation::CudaSearchEvaluatorConfiguration *configuration,
         std::uint32_t &triggers, std::uint32_t &count, std::string *error) {
@@ -3348,6 +3416,28 @@ bool AppendDistanceTrigger(
     if (triggers == simulation::CudaSearchMaximumDistanceTriggers) {
         *error = "the target has too many triggers for the GPU";
         return false;
+    }
+    if (surface.blockMotion >= 0) {
+        const ReplayBlockMotion &moving = session.BlockMotions()[
+                static_cast<std::size_t>(surface.blockMotion)];
+        const std::vector<tmunlimiter_motion::Key> keys =
+                TMUnlimiterMotionKeys(*moving.mover.motion);
+        std::uint32_t &keyCount = configuration->distanceMotionKeyCount;
+        if (keys.size() > simulation::CudaSearchMaximumDistanceMotionKeys -
+                                  keyCount) {
+            *error = "the target's triggers move through too many keys for the GPU";
+            return false;
+        }
+        std::copy(keys.begin(), keys.end(),
+                  configuration->distanceMotionKeys + keyCount);
+        // (a motion a moving trigger: there are no more of them)
+        configuration->distanceMotions[configuration->distanceMotionCount++] = {
+                moving.mover.blockLocation, moving.rest, keyCount,
+                static_cast<std::uint32_t>(keys.size()),
+                static_cast<std::uint32_t>(moving.mover.motion->wave)};
+        configuration->distanceTriggerMotions[triggers] =
+                configuration->distanceMotionCount;
+        keyCount += static_cast<std::uint32_t>(keys.size());
     }
     double *trigger = configuration->distanceTriggers[triggers++];
     trigger[0] = finishLine ? -1.0 : static_cast<double>(surface.checkpointSlot);
@@ -3381,13 +3471,39 @@ bool AppendDistanceTrigger(
     return true;
 }
 
+// Where the GPU has each of a car's collision shapes: in the order its tree is
+// walked, a shape after those that hang on it (BuildCudaHostStaticConfiguration).
+std::vector<std::uint32_t> ShapePlacesOnGpu(const VehicleSimulationDefinition &vehicle) {
+    const std::vector<VehicleCollisionShapeEntry> &entries =
+            vehicle.collisionModel.ShapesInArchiveOrder();
+    std::vector<std::uint32_t> places(entries.size());
+    std::uint32_t next = 0u;
+    const auto walk = [&](const auto &self, std::size_t index) -> void {
+        for (std::size_t child = index + 1u; child < entries.size(); ++child) {
+            if (entries[child].parentShapeIndex == index) self(self, child);
+        }
+        places[index] = next++;
+    };
+    for (std::size_t index = 0u; index < entries.size(); ++index) {
+        if (!entries[index].parentShapeIndex.has_value()) walk(walk, index);
+    }
+    return places;
+}
+
+// A car's collision shapes and the sphere around them all, into the fields of
+// CudaSearchEvaluatorConfiguration or CudaSearchOtherCar.
+template <typename Shapes, typename Sources, typename Wheels>
 bool FillDistanceShapes(
-        const PhysicsSandboxSceneView &scene,
-        simulation::CudaSearchEvaluatorConfiguration *configuration,
-        double *bodyBoundRadius, std::string *error) {
+        const VehicleSimulationDefinition &vehicle,
+        std::uint32_t &shapes, Shapes &shapeOf, Sources &sources, Wheels &wheels,
+        double &bodyBoundRadius, std::string *error) {
+    const PhysicsSandboxOtherCar car = SandboxCar(vehicle);
+    const auto &ellipsoids = car.carEllipsoids;
+    const auto &wheelShapes = car.carWheelShapes;
+    const std::vector<std::uint32_t> places = ShapePlacesOnGpu(vehicle);
     double radius = 0.0;
-    std::uint32_t shapes = 0u;
-    for (const PhysicsSandboxEllipsoid &ellipsoid : scene.carEllipsoids) {
+    shapes = 0u;
+    for (const PhysicsSandboxEllipsoid &ellipsoid : ellipsoids) {
         if (!(ellipsoid.radii.x > 0.0f) || !(ellipsoid.radii.y > 0.0f) ||
             !(ellipsoid.radii.z > 0.0f)) {
             continue;
@@ -3396,13 +3512,12 @@ bool FillDistanceShapes(
             *error = "the car has too many collision shapes for the GPU";
             return false;
         }
-        configuration->distanceShapeSources[shapes] =
-                static_cast<std::uint32_t>(&ellipsoid - scene.carEllipsoids.data());
-        const auto shapeIndex = static_cast<std::int32_t>(configuration->distanceShapeSources[shapes]);
-        const auto wheel = std::find(scene.carWheelShapes.begin(), scene.carWheelShapes.end(), shapeIndex);
-        configuration->distanceShapeWheels[shapes] = wheel == scene.carWheelShapes.end()
-                ? -1 : static_cast<std::int32_t>(wheel - scene.carWheelShapes.begin());
-        double *shape = configuration->distanceShapes[shapes++];
+        const auto shapeIndex = static_cast<std::int32_t>(&ellipsoid - ellipsoids.data());
+        sources[shapes] = places[static_cast<std::size_t>(shapeIndex)];
+        const auto wheel = std::find(wheelShapes.begin(), wheelShapes.end(), shapeIndex);
+        wheels[shapes] = wheel == wheelShapes.end()
+                ? -1 : static_cast<std::int32_t>(wheel - wheelShapes.begin());
+        double *shape = shapeOf[shapes++];
         shape[0] = ellipsoid.position.x;
         shape[1] = ellipsoid.position.y;
         shape[2] = ellipsoid.position.z;
@@ -3418,9 +3533,54 @@ bool FillDistanceShapes(
                                     shape[2] * shape[2]) +
                                   std::max({shape[7], shape[8], shape[9]}));
     }
-    configuration->distanceShapeCount = shapes;
-    *bodyBoundRadius = radius;
+    bodyBoundRadius = radius;
     return true;
+}
+
+bool FillDistanceShapes(
+        const VehicleSimulationDefinition &vehicle,
+        simulation::CudaSearchEvaluatorConfiguration *configuration,
+        double *bodyBoundRadius, std::string *error) {
+    return FillDistanceShapes(
+            vehicle, configuration->distanceShapeCount,
+            configuration->distanceShapes, configuration->distanceShapeSources,
+            configuration->distanceShapeWheels, *bodyBoundRadius, error);
+}
+
+// The body sphere around walls: at the centre of the shapes' box, as wide as
+// its smallest half size (ForeverTAS's MakeCarShape).
+void FillBodySphere(const double (*shapes)[10], std::uint32_t count,
+                    double *bodyCenter, double *bodyRadius) {
+    if (count == 0u) return;
+    double low[3] = {1e300, 1e300, 1e300};
+    double high[3] = {-1e300, -1e300, -1e300};
+    for (std::uint32_t s = 0u; s < count; ++s) {
+        const double *shape = shapes[s];
+        const double qx = shape[3], qy = shape[4], qz = shape[5], qw = shape[6];
+        const auto rotate = [&](double vx, double vy, double vz, double *out) {
+            const double tx = 2.0 * (qy * vz - qz * vy);
+            const double ty = 2.0 * (qz * vx - qx * vz);
+            const double tz = 2.0 * (qx * vy - qy * vx);
+            out[0] = vx + qw * tx + (qy * tz - qz * ty);
+            out[1] = vy + qw * ty + (qz * tx - qx * tz);
+            out[2] = vz + qw * tz + (qx * ty - qy * tx);
+        };
+        double ex[3], ey[3], ez[3];
+        rotate(shape[7], 0.0, 0.0, ex);
+        rotate(0.0, shape[8], 0.0, ey);
+        rotate(0.0, 0.0, shape[9], ez);
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double half = std::sqrt(ex[axis] * ex[axis] + ey[axis] * ey[axis] +
+                                          ez[axis] * ez[axis]);
+            low[axis] = std::min(low[axis], shape[axis] - half);
+            high[axis] = std::max(high[axis], shape[axis] + half);
+        }
+    }
+    *bodyRadius = 1e300;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        bodyCenter[axis] = (low[axis] + high[axis]) * 0.5;
+        *bodyRadius = std::min(*bodyRadius, (high[axis] - low[axis]) * 0.5);
+    }
 }
 
 bool DistanceTargetSelects(
@@ -3445,7 +3605,7 @@ bool FillDistanceGeometry(
     std::uint32_t count = 0u;
     for (const ReplayCheckpointTriggerSurface &surface : session.CheckpointTriggerSurfaces()) {
         if (DistanceTargetSelects(surface, *configuration) &&
-            !AppendDistanceTrigger(surface, configuration, triggers, count, error)) return false;
+            !AppendDistanceTrigger(session, surface, configuration, triggers, count, error)) return false;
     }
     if (count == 0u) {
         *error = finish ? "this map has no finish" : "this map has no checkpoint at that map slot";
@@ -3453,44 +3613,39 @@ bool FillDistanceGeometry(
     }
     configuration->distanceTriggerCount = triggers;
     configuration->distanceTriangleCount = count;
-    const PhysicsSandboxSceneView scene = BuildSandboxScene(session, definition);
     double radius = 0.0;
-    if (!FillDistanceShapes(scene, configuration, &radius, error)) return false;
-    // The body sphere around walls: at the centre of the shapes' box, as
-    // wide as its smallest half size (ForeverTAS's MakeCarShape).
-    double low[3] = {1e300, 1e300, 1e300};
-    double high[3] = {-1e300, -1e300, -1e300};
-    for (std::uint32_t s = 0u; s < configuration->distanceShapeCount; ++s) {
-        const double *shape = configuration->distanceShapes[s];
-        const double qx = shape[3], qy = shape[4], qz = shape[5], qw = shape[6];
-        const auto rotate = [&](double vx, double vy, double vz, double *out) {
-            const double tx = 2.0 * (qy * vz - qz * vy);
-            const double ty = 2.0 * (qz * vx - qx * vz);
-            const double tz = 2.0 * (qx * vy - qy * vx);
-            out[0] = vx + qw * tx + (qy * tz - qz * ty);
-            out[1] = vy + qw * ty + (qz * tx - qx * tz);
-            out[2] = vz + qw * tz + (qx * ty - qy * tx);
-        };
-        double ex[3], ey[3], ez[3];
-        rotate(shape[7], 0.0, 0.0, ex);
-        rotate(0.0, shape[8], 0.0, ey);
-        rotate(0.0, 0.0, shape[9], ez);
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            const double half = std::sqrt(ex[axis] * ex[axis] + ey[axis] * ey[axis] +
-                                          ez[axis] * ez[axis]);
-            low[axis] = std::min(low[axis], shape[axis] - half);
-            high[axis] = std::max(high[axis], shape[axis] + half);
-        }
-    }
-    if (configuration->distanceShapeCount != 0u) {
-        configuration->bodyRadius = 1e300;
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            configuration->bodyCenter[axis] = (low[axis] + high[axis]) * 0.5;
-            configuration->bodyRadius = std::min(configuration->bodyRadius,
-                                                 (high[axis] - low[axis]) * 0.5);
-        }
-    }
+    if (!FillDistanceShapes(definition.vehicle, configuration, &radius, error)) return false;
+    FillBodySphere(configuration->distanceShapes, configuration->distanceShapeCount,
+                   configuration->bodyCenter, &configuration->bodyRadius);
     configuration->values[6] = radius;
+    return true;
+}
+
+// What targets and conditions measure from, of the cars that the map can put
+// in place of the race's own.
+bool FillOtherCars(const ReplaySimulationDefinition &definition,
+                   simulation::CudaSearchEvaluatorConfiguration *evaluator,
+                   std::string *error) {
+    if (definition.otherCars.size() > std::size(evaluator->otherCars)) {
+        *error = "the map has too many cars for the GPU";
+        return false;
+    }
+    for (std::size_t index = 0u; index < definition.otherCars.size(); ++index) {
+        const VehicleSimulationDefinition &vehicle = definition.otherCars[index].vehicle;
+        simulation::CudaSearchOtherCar &car = evaluator->otherCars[index];
+        if (!FillDistanceShapes(vehicle, car.shapeCount, car.shapes, car.shapeSources,
+                                car.shapeWheels, car.radius, error)) {
+            return false;
+        }
+        FillBodySphere(car.shapes, car.shapeCount, car.bodyCenter, &car.bodyRadius);
+        const std::array<GmVec3, 4> radii = WheelShapeRadii(vehicle);
+        for (std::size_t wheel = 0u; wheel < radii.size(); ++wheel) {
+            car.wheelRadii[wheel][0] = radii[wheel].x;
+            car.wheelRadii[wheel][1] = radii[wheel].y;
+            car.wheelRadii[wheel][2] = radii[wheel].z;
+        }
+        FillWheelShapeRestPoses(vehicle, car.wheelShapeRestPoses);
+    }
     return true;
 }
 
@@ -3542,16 +3697,15 @@ bool FillCarTriggerExpressions(
         const bool alreadyBound = evaluator->kind == simulation::CudaSearchEvaluatorKind::Distance &&
                 DistanceTargetSelects(surface, *evaluator);
         if (wanted && !alreadyBound &&
-            !AppendDistanceTrigger(surface, evaluator, triggers, count, error)) return false;
+            !AppendDistanceTrigger(session, surface, evaluator, triggers, count, error)) return false;
     }
     if (std::find(found.begin(), found.end(), false) != found.end()) {
         *error = "the map does not have collision geometry for a requested car-to-trigger distance";
         return false;
     }
     if (evaluator->distanceShapeCount == 0u) {
-        const auto scene = BuildSandboxScene(session, definition);
         double unusedRadius = 0.0;
-        if (!FillDistanceShapes(scene, evaluator, &unusedRadius, error)) return false;
+        if (!FillDistanceShapes(definition.vehicle, evaluator, &unusedRadius, error)) return false;
     }
     if (evaluator->distanceShapeCount == 0u) {
         *error = "the car does not have collision shapes for a car-to-trigger distance";
@@ -3909,7 +4063,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 *prepared.Value().decorationAssets,
                 *session);
         MapWorldDifference difference =
-                WorldDifference(*preload, prepared.Value(), mapInput);
+                WorldDifference(*preload, prepared.Value(), replay);
         const bool recordingDecidesMap =
                 !impl_->options.mapWorld.has_value() && !standaloneChallenge &&
                 replay.HasValidationInput();
@@ -3922,10 +4076,12 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 (known.has_value()
                          ? known->playerFile.has_value() ||
                                    known->world != mapInput.World()
-                         : difference.any &&
-                                   !OtherWorlds(replay, prepared.Value(),
+                         : (difference.any ||
+                            HoldsTMUnlimiterContents(replay)) &&
+                                   !OtherWorlds(replay, mapInput.World(),
                                                 difference).empty());
         bool usesPlayerMapFile = false;
+        std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
             !impl_->options.mapWorld.has_value()) {
             RecordedMap recorded{mapInput.World(), std::nullopt};
@@ -3933,12 +4089,15 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                 recorded = MapOfRecording(
                         impl_->validationState, replay, replayFingerprint,
                         route, prepared.Value(), identity);
-            } else if (!recordingDecidesMap && difference.gameRemovesBlocks &&
-                       mapInput.World() == EMapWorld::Game) {
-                recorded.world = EMapWorld::TMUnlimiter;
+            } else if (!recordingDecidesMap) {
+                recorded.world = ExpectedWorld(replay, prepared.Value(),
+                                               difference.blockOutsideMap);
             }
             usesPlayerMapFile = recorded.playerFile.has_value();
-            if (usesPlayerMapFile) difference.any = true;
+            if (usesPlayerMapFile) {
+                playerMapFile = recorded.playerFile->path;
+                difference.any = true;
+            }
             if (usesPlayerMapFile || recorded.world != mapInput.World()) {
                 mapInput = replay.MapInput();
                 mapInput.SetWorld(recorded.world);
@@ -4096,7 +4255,21 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
         rules.missingBlocks = prepared.Value().missingBlocks;
+        rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;
+        rules.playerMapFile = std::move(playerMapFile);
+        PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
+        if (!definition.Value().blockPeriodsMs.empty() &&
+            !standaloneChallenge) {
+            frames.clockAtStartMs =
+                    definition.Value().raceClockMs + prestartDurationMs;
+        }
+        frames.clipStartDelays = definition.Value().raceClips.startDelays;
+        for (const std::uint32_t tickMs :
+             definition.Value().ticksWithoutFrame) {
+            frames.ticksWithoutFrame.push_back(static_cast<std::int32_t>(
+                    tickMs - prestartDurationMs));
+        }
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -4755,6 +4928,41 @@ PhysicsSandbox::ReadRenderScene() const noexcept {
     }
 }
 
+std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
+                               std::int32_t raceTimeMs) noexcept {
+    return scene.blockClockWaitsForStart
+            ? static_cast<std::uint32_t>(std::max(raceTimeMs, 0))
+            : scene.recordedFrames.clockAtStartMs.value_or(0u) +
+                    static_cast<std::uint32_t>(raceTimeMs);
+}
+
+PhysicsSandboxTransform BlockMotionTransform(
+        const PhysicsSandboxBlockMotion &motion,
+        std::uint32_t clockMs) noexcept {
+    std::vector<tmunlimiter_motion::Key> keys;
+    try {
+        keys.reserve(motion.keys.size());
+        for (const PhysicsSandboxBlockMotion::Key &key : motion.keys) {
+            keys.push_back({key.timeMs, ToEngineVector(key.position),
+                            ToEngineVector(key.angles)});
+        }
+    } catch (...) {
+        return {};
+    }
+    const auto engine = [](const PhysicsSandboxTransform &transform) {
+        return GmIso4{{ToEngineVector(transform.basisX),
+                       ToEngineVector(transform.basisY),
+                       ToEngineVector(transform.basisZ)},
+                      ToEngineVector(transform.translation)};
+    };
+    return ToPublicTransform(tmunlimiter_motion::FromRest(
+            engine(motion.restTransform),
+            TMUnlimiterMovedLocation(
+                    {keys.data(), static_cast<std::uint32_t>(keys.size()),
+                     motion.wave},
+                    engine(motion.blockTransform), clockMs)));
+}
+
 PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
         AssetSource source,
         const PhysicsSandboxOptions &options) noexcept {
@@ -4837,7 +5045,9 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         auto impl = std::make_unique<PhysicsSandbox::Impl>(
                 AssetProviders{
                         source.impl_->validationState.provider,
-                        source.impl_->validationState.customBlockProvider},
+                        source.impl_->validationState.customBlockProvider,
+                        source.impl_->validationState.mapFileProvider,
+                        source.impl_->validationState.blockTextureCheck},
                 source.impl_->options);
         impl->requestedPrestartDurationMs =
                 source.impl_->requestedPrestartDurationMs;
@@ -5812,6 +6022,8 @@ PromotePhysicsSandboxCudaSearchSession(
                     distanceError = "the around-walls tables do not match the target's triggers";
                 }
                 for (std::size_t i = 0u; i < tables.size() && distanceError.empty(); ++i) {
+                    // There is no table of the ways to a trigger that moves.
+                    if (internal.evaluator.distanceTriggerMotions[i] != 0u) continue;
                     if (!tables[i]) {
                         distanceError = "an around-walls table is missing";
                         break;
@@ -5904,7 +6116,8 @@ PromotePhysicsSandboxCudaSearchSession(
         }
         {
             std::string geometryError;
-            if (!FillCarTriggerExpressions(*source.session, source.definition, &internal.evaluator,
+            if (!FillOtherCars(source.definition, &internal.evaluator, &geometryError) ||
+                !FillCarTriggerExpressions(*source.session, source.definition, &internal.evaluator,
                                            internal.condition ? &internal.condition->instructions : nullptr,
                                            useVulkan, &geometryError)) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
@@ -6654,7 +6867,8 @@ AssetSource::~AssetSource() = default;
 Result<AssetSource> CreateAssetSource(
         AssetProvider provider,
         CustomBlockProvider customBlocks,
-        MapFileProvider mapFiles) noexcept {
+        MapFileProvider mapFiles,
+        BlockTextureCheck blockTextures) noexcept {
     try {
         if (!provider) {
             return Result<AssetSource>::Failure(MakeError(
@@ -6668,7 +6882,7 @@ Result<AssetSource> CreateAssetSource(
         return Result<AssetSource>::Success(AssetSource(
                 std::make_unique<AssetSource::Impl>(AssetProviders{
                         std::move(provider), std::move(customBlocks),
-                        std::move(mapFiles)})));
+                        std::move(mapFiles), std::move(blockTextures)})));
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AllocationError(
                 ValidationStage::ContextCreation, {},

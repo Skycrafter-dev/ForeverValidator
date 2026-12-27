@@ -203,7 +203,7 @@ if(FOREVERVALIDATOR_BUILD_TWIN_GPU AND TW_GPU_HIP)
     target_compile_definitions(tw_gpu PRIVATE TW_CAR_NO_SSE3V=1)
 elseif(FOREVERVALIDATOR_BUILD_TWIN_GPU)
     add_library(tw_gpu STATIC "${TW_SRC}/gpu/tw_gpu_car.cu" "${TW_SRC}/gpu/tw_gpu_collide.cu" "${TW_SRC}/gpu/tw_gpu_queue.cu"
-        "${TW_SRC}/gpu/tw_gpu_k_forces.cu" "${TW_SRC}/gpu/tw_gpu_k_detect.cu" "${TW_SRC}/gpu/tw_gpu_k_respond.cu"
+        "${TW_SRC}/gpu/tw_gpu_k_forces.cu" "${TW_SRC}/gpu/tw_gpu_k_detect.cu" "${TW_SRC}/gpu/tw_gpu_k_moving.cu" "${TW_SRC}/gpu/tw_gpu_k_respond.cu"
         "${TW_SRC}/gpu/tw_gpu_session.cu" "${TW_SRC}/gpu/tw_gpu_world.cpp")
     # the stages are separate modules (tw_gpu_stages.cuh): device-linked in the library; one CUDA compile at a
     # time (ptxas takes several GB per module)
@@ -473,6 +473,7 @@ set(TW_CORE_SOURCES
     "${TW_SRC}/fv/twin_search_candidates.cpp"
     "${TW_SRC}/fv/twin_search_executor.cpp"
     "${TW_SRC}/fv/compile_world.cpp"
+    "${TW_SRC}/fv/compile_moving_blocks.cpp"
     "${TW_SRC}/fv/compile_car.cpp"
     "${TW_SRC}/fv/compile_car_shapes.cpp"
     "${TW_SRC}/fv/twin_world_build.cpp"
@@ -567,6 +568,16 @@ target_link_libraries(forevervalidator-twin-search-tests PRIVATE forevervalidato
 forevervalidator_configure_target(forevervalidator-twin-search-tests)
 add_test(NAME forevervalidator-twin-search COMMAND forevervalidator-twin-search-tests)
 
+# The GPU engine's lane runner on the processor (coroutines: ucontext), its batches cut into launches.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(forevervalidator-twin-lane-slices-tests "${TW_REPO_ROOT}/tests/twin/twin_lane_slices_tests.cpp")
+    target_include_directories(forevervalidator-twin-lane-slices-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+    forevervalidator_configure_target(forevervalidator-twin-lane-slices-tests)
+    target_compile_options(forevervalidator-twin-lane-slices-tests PRIVATE -Wno-unknown-pragmas)   # (#pragma unroll)
+    add_test(NAME forevervalidator-twin-lane-slices COMMAND forevervalidator-twin-lane-slices-tests)
+    set_tests_properties(forevervalidator-twin-lane-slices PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(forevervalidator-twin-stunt-packet-tests "${TW_REPO_ROOT}/tests/twin_stunt_packet_tests.cpp")
 target_include_directories(forevervalidator-twin-stunt-packet-tests PRIVATE
     "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
@@ -605,6 +616,7 @@ forevervalidator_configure_target(forevervalidator-twin-handoff-tests)
 if(FOREVERVALIDATOR_ENABLE_HIP AND NOT CMAKE_HIP_PLATFORM STREQUAL "nvidia")
     # FV's internal headers it reads include HIP's (as forevervalidator_core's sources do)
     target_compile_definitions(forevervalidator-twin-handoff-tests PRIVATE __HIP_PLATFORM_AMD__=1)
+    target_include_directories(forevervalidator-twin-handoff-tests PRIVATE "${FOREVERVALIDATOR_HIP_INCLUDE_DIR}")
 endif()
 set(FOREVERVALIDATOR_TWIN_TEST_PACKS "" CACHE PATH "Game pack directory for the twin asset tests")
 set(FOREVERVALIDATOR_TWIN_TEST_REPLAYS "" CACHE STRING "Replays (;-list) for the twin asset tests")
@@ -622,7 +634,8 @@ target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
 target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
 set(TW_RACE_CLIP_REPLAYS "")
-foreach(name 11-clip-frames 11-clips 20-trigger-mass)
+foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass 13-magnets 13-speed-magnets 20-moving-block 20-moving-finish
+        20-trigger-curve 20-other-car)
     list(APPEND TW_RACE_CLIP_REPLAYS "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
 endforeach()
 add_test(NAME forevervalidator-twin-race-clips COMMAND forevervalidator-twin-race-clips-tests ${TW_RACE_CLIP_REPLAYS})

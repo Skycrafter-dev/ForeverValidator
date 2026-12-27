@@ -70,6 +70,7 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    const ::tw::model::TwinRaceClips *clips = nullptr;   // set by Submit: the map's on the device, null without
     // Native Stunts: seed and metadata for this submission, one mutable
     // sidecar per job (not per physical lane).
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
@@ -130,7 +131,10 @@ struct SearchResult {
     PoseNear pose[kPoseNear];
 };
 struct SearchStats {
-    double kernelMs = 0.0, wallMs = 0.0;   // the kernel; Submit to Collect's return
+    double kernelMs = 0.0, wallMs = 0.0;   // the lanes' launches; Submit to Collect's return
+    double longestLaunchMs = 0.0;          // the longest of them
+    std::uint32_t launches = 0u;           // those that ran jobs
+    bool open = false;                     // Wait: jobs are left (Continue)
     std::uint64_t ticks = 0u, substeps = 0u;
     unsigned long long clk[8] = {};   // FOREVERVALIDATOR_TWIN_GPU_CLOCKS: SM cycles summed over threads: forces +
                                       // integration, collision, response, tick start, finish snapshots, substeps, the
@@ -215,7 +219,15 @@ public:
     bool SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls, const std::uint32_t *count,
                     std::size_t maxJobs, std::string *error, int after = -1);
     const SearchResult *DeviceResults(int set) const;
-    bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its kernel's stats
+    bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its lanes' stats
+    // A launch of the lanes ends after about 200 ms (AMD on Windows: 100), whatever the jobs' ticks: a batch takes as many
+    // as it needs, one after the other. SubmitJobs queues as many as the last batches took. After Wait with SearchStats::open, more were needed: Continue
+    // queues more, the work after the lanes is queued again (PostStream, MarkPost), and Wait again. That work must do
+    // nothing while *LanesOpen(set) (device memory) is not 0. (Collect does all of it itself.) Until then the batch reads
+    // its start states, targets and condition constants: one SetStarts and one SetTargets may come before that (each has two
+    // buffers), UpdateConditionConstants and targets with tables only after it.
+    bool Continue(int set, std::string *error);
+    const unsigned long long *LanesOpen(int set) const;
     bool Ready(int set) const;                                     // the set's work is done (Wait would not wait)
     bool LanesDone(int set) const;                                 // the set's lane kernel has ended
 

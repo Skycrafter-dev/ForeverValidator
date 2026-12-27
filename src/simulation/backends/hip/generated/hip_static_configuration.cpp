@@ -246,35 +246,33 @@ HipStaticConfigurationBuildResult AddCurves(
 HipStaticConfigurationBuildResult AddTransmissionArray(
         const std::vector<float> &source,
         HipTransmissionArrayId id,
-        HipHostStaticConfiguration &target,
-        const HipStaticConfigurationBuildLimits &limits) {
-    if (source.size() >
-            limits.maximumTransmissionValues -
-                    target.transmissionValues.size()) {
+        HipVehicleTuning &tuning,
+        std::vector<float> &values,
+        std::size_t maximumValues) {
+    if (source.size() > maximumValues - values.size()) {
         return HipStaticConfigurationBuildResult::TransmissionOverflow;
     }
     HipTransmissionArray descriptor;
     descriptor.firstValue =
-            static_cast<std::uint32_t>(target.transmissionValues.size());
+            static_cast<std::uint32_t>(values.size());
     descriptor.valueCount = static_cast<std::uint32_t>(source.size());
-    target.transmissionValues.insert(
-            target.transmissionValues.end(), source.begin(), source.end());
-    target.transmissionArrays[static_cast<std::size_t>(id)] = descriptor;
-    target.tuning.gearedDrive.transmissionArrays[
+    values.insert(values.end(), source.begin(), source.end());
+    tuning.gearedDrive.transmissionArrays[
             static_cast<std::size_t>(id)] = descriptor;
     return HipStaticConfigurationBuildResult::Success;
 }
 
 HipStaticConfigurationBuildResult AddTransmission(
         const ReplayVehicleTransmissionTuning &source,
-        HipHostStaticConfiguration &target,
-        const HipStaticConfigurationBuildLimits &limits) {
+        HipVehicleTuning &tuning,
+        std::vector<float> &values,
+        std::size_t maximumValues) {
 #define ADD_TRANSMISSION(field, id)                                            \
     do {                                                                       \
         const HipStaticConfigurationBuildResult result =                      \
                 AddTransmissionArray(source.field,                             \
                                      HipTransmissionArrayId::id,              \
-                                     target, limits);                          \
+                                     tuning, values, maximumValues);           \
         if (result != HipStaticConfigurationBuildResult::Success) {           \
             return result;                                                     \
         }                                                                      \
@@ -287,6 +285,41 @@ HipStaticConfigurationBuildResult AddTransmission(
     ADD_TRANSMISSION(rpmDelta, RpmDelta);
 #undef ADD_TRANSMISSION
     return HipStaticConfigurationBuildResult::Success;
+}
+
+bool SameTransmission(const ReplayVehicleTransmissionTuning &a,
+                      const ReplayVehicleTransmissionTuning &b) {
+    return a.gearSpeedRatio == b.gearSpeedRatio &&
+           a.upshiftThreshold == b.upshiftThreshold &&
+           a.downshiftThreshold == b.downshiftThreshold &&
+           a.rpmWanted == b.rpmWanted &&
+           a.targetInputBias == b.targetInputBias &&
+           a.rpmDelta == b.rpmDelta;
+}
+
+// ReplayVehicleSimulation::SetWheelScale
+VehicleWheelSetDefinition ScaledWheels(VehicleWheelSetDefinition wheels,
+                                       float scale, bool rollingRadius) {
+    if (scale == 1.0f) return wheels;
+    for (VehicleWheelDefinition &wheel : wheels.wheels) {
+        GmVec3 &point = wheel.restSurfacePose.translation;
+        point = {point.x * scale, point.y * scale, point.z * scale};
+        if (rollingRadius) wheel.rollingRadius *= scale;
+    }
+    return wheels;
+}
+
+// CSceneVehicleCar::UpdateParamsFromTuning
+float WheelLongitudinalSpan(const VehicleWheelSetDefinition &wheels) {
+    float back = wheels.wheels[0].restSurfacePose.translation.z;
+    float front = back;
+    for (const VehicleWheelDefinition &wheel : wheels.wheels) {
+        const float z = wheel.restSurfacePose.translation.z;
+        if (z < back) back = z;
+        if (front < z) front = z;
+    }
+    const float half = (front - back) * 0.5f;
+    return half + half;
 }
 
 // Every setup the clips can bring the car into. `result` has the original one.
@@ -304,19 +337,67 @@ HipStaticConfigurationBuildResult AddRaceClips(
     const std::size_t maximumKeys =
             static_cast<std::size_t>(limits.maximumCurveKeys) *
             source.raceClips.setups.size();
+    const std::size_t maximumGearValues =
+            static_cast<std::size_t>(limits.maximumTransmissionValues) *
+            source.raceClips.setups.size();
+    for (const RaceCarChoice &choice : source.otherCars) {
+        ReplaySimulationDefinition alone;
+        alone.vehicle = choice.vehicle;
+        HipHostStaticConfiguration other;
+        const HipStaticConfigurationBuildResult build =
+                BuildHipHostStaticConfiguration(alone, &other, limits);
+        if (build != HipStaticConfigurationBuildResult::Success) {
+            return build;
+        }
+        result.otherCars.push_back(std::move(other));
+    }
     for (const RaceCarSetup &car : source.raceClips.setups) {
+        if (car.car > result.otherCars.size()) {
+            return HipStaticConfigurationBuildResult::InvalidSource;
+        }
+        HipHostStaticConfiguration &model =
+                car.car == 0u ? result : result.otherCars[car.car - 1u];
         HipCarSetup setup;
-        setup.tuning = result.tuning;
+        setup.car = car.car;
+        setup.tuning = model.tuning;
         setup.linearSpeedCap = car.linearSpeedCap;
+        setup.gravity = car.gravity;
+        setup.magnets = car.magnets;
+        setup.strongMagnets = car.strongMagnets;
+        setup.scale = car.scale;
+        // Only version 2.0, which has the triggers, makes the wheels roll with
+        // another radius, and works the body out with a car of the usual size.
+        const bool triggers = source.raceClips.WaitsForStart();
+        setup.wheels = ScaledWheels(model.wheels, car.scale, triggers);
+        setup.wheelLongitudinalSpan = WheelLongitudinalSpan(
+                triggers ? model.wheels : setup.wheels);
         setup.dynaParameters = VehicleBodyFromTuning(
-                car.tuning.bodyAirResponse, source.vehicle.wheels);
+                car.tuning.bodyAirResponse,
+                triggers ? model.wheels : setup.wheels);
         CopyTuningScalars(car.tuning, setup.tuning);
-        if (!result.carSetups.empty()) {
+        // The first setups are the cars as they are made.
+        if (result.carSetups.size() > result.otherCars.size()) {
             const HipStaticConfigurationBuildResult build = AddCurves(
-                    car.tuning.curves, setup.tuning, result.curveKeys,
+                    car.tuning.curves, setup.tuning, model.curveKeys,
                     maximumKeys);
             if (build != HipStaticConfigurationBuildResult::Success) {
                 return build;
+            }
+            // Another tuning of the car can have a gearbox of its own.
+            const ReplayVehicleTransmissionTuning &gears =
+                    car.tuning.gearedDrive.transmission;
+            const VehicleSimulationDefinition &made =
+                    car.car == 0u ? source.vehicle
+                                  : source.otherCars[car.car - 1u].vehicle;
+            if (!SameTransmission(
+                        gears, made.tuning.gearedDrive.transmission)) {
+                const HipStaticConfigurationBuildResult added =
+                        AddTransmission(gears, setup.tuning,
+                                        model.transmissionValues,
+                                        maximumGearValues);
+                if (added != HipStaticConfigurationBuildResult::Success) {
+                    return added;
+                }
             }
         }
         result.carSetups.push_back(setup);
@@ -330,7 +411,75 @@ HipStaticConfigurationBuildResult AddRaceClips(
     return HipStaticConfigurationBuildResult::Success;
 }
 
+// What a car brings along, `car` alone or with the setups of a race.
+bool ValidCar(const HipHostStaticConfiguration &car) {
+    for (const HipTuningCurve &curve : car.tuning.curves) {
+        if (!SliceValid(curve.firstKey, curve.keyCount,
+                        car.curveKeys.size()) ||
+            curve.interpolation >
+                    static_cast<std::uint32_t>(
+                            ReplayTuningCurveInterpolation::Linear) ||
+            (curve.reserved &
+             ~HipTuningCurvePositionsNondecreasing) != 0u) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0u;
+         index < car.transmissionArrays.size(); ++index) {
+        const HipTransmissionArray &array = car.transmissionArrays[index];
+        const HipTransmissionArray &nested =
+                car.tuning.gearedDrive.transmissionArrays[index];
+        if (!SliceValid(array.firstValue, array.valueCount,
+                        car.transmissionValues.size()) ||
+            array.firstValue != nested.firstValue ||
+            array.valueCount != nested.valueCount) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0u; index < car.collisionShapes.size(); ++index) {
+        const HipVehicleCollisionShape &shape = car.collisionShapes[index];
+        if ((shape.parentShapeIndex != UINT32_MAX &&
+             shape.parentShapeIndex >= index) ||
+            shape.archiveOrder != index ||
+            (shape.wheelIndex != UINT32_MAX &&
+             shape.wheelIndex >=
+                     VehicleWheelSetDefinition::OfficialWheelCount)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+std::vector<HipVehicleCollisionShape> ScaledCollisionShapes(
+        std::vector<HipVehicleCollisionShape> shapes, float scale) {
+    if (scale == 1.0f) return shapes;
+    std::vector<const HipVehicleCollisionShape *> inArchiveOrder(
+            shapes.size());
+    for (const HipVehicleCollisionShape &shape : shapes) {
+        inArchiveOrder[shape.archiveOrder] = &shape;
+    }
+    // A shape comes behind the one it hangs on in the archive's order.
+    for (const HipVehicleCollisionShape *const entry : inArchiveOrder) {
+        HipVehicleCollisionShape &shape = shapes[static_cast<std::size_t>(
+                entry - shapes.data())];
+        GmVec3 &radii = shape.localBounds.halfExtents;
+        radii = {radii.x * scale, radii.y * scale, radii.z * scale};
+        if (shape.wheelIndex == UINT32_MAX) {
+            GmVec3 &position = shape.localPose.translation;
+            position = {position.x * scale, position.y * scale,
+                        position.z * scale};
+        }
+        if (shape.parentShapeIndex == UINT32_MAX) {
+            shape.bodyPose = shape.localPose;
+        } else {
+            shape.bodyPose.SetMult(shape.localPose,
+                                   shapes[shape.parentShapeIndex].bodyPose);
+        }
+    }
+    return shapes;
+}
 
 void HipHostStaticConfiguration::Clear() noexcept {
     *this = {};
@@ -342,7 +491,8 @@ bool HipHostStaticConfiguration::Valid(
     if (schemaVersion != SchemaVersion ||
         raceClips.Active() == carSetups.empty() ||
         curveKeys.size() > limits.maximumCurveKeys * setupCount ||
-        !Fits(transmissionValues, limits.maximumTransmissionValues) ||
+        transmissionValues.size() >
+                limits.maximumTransmissionValues * setupCount ||
         !Fits(materials, limits.maximumMaterials) ||
         !Fits(materialIndexByNaturalId,
               limits.maximumMaterialRemapEntries) ||
@@ -354,39 +504,13 @@ bool HipHostStaticConfiguration::Valid(
         !Fits(waterPlanes, limits.maximumWaterPlanes)) {
         return false;
     }
-    for (const HipTuningCurve &curve : tuning.curves) {
-        if (!SliceValid(curve.firstKey, curve.keyCount,
-                        curveKeys.size()) ||
-            curve.interpolation >
-                    static_cast<std::uint32_t>(
-                            ReplayTuningCurveInterpolation::Linear) ||
-            (curve.reserved &
-             ~HipTuningCurvePositionsNondecreasing) != 0u) {
-            return false;
-        }
-    }
-    for (std::size_t index = 0u;
-         index < transmissionArrays.size(); ++index) {
-        const HipTransmissionArray &array = transmissionArrays[index];
-        const HipTransmissionArray &nested =
-                tuning.gearedDrive.transmissionArrays[index];
-        if (!SliceValid(array.firstValue, array.valueCount,
-                        transmissionValues.size()) ||
-            array.firstValue != nested.firstValue ||
-            array.valueCount != nested.valueCount) {
-            return false;
-        }
-    }
-    for (std::size_t index = 0u; index < collisionShapes.size(); ++index) {
-        const HipVehicleCollisionShape &shape = collisionShapes[index];
-        if ((shape.parentShapeIndex != UINT32_MAX &&
-             shape.parentShapeIndex >= index) ||
-            shape.archiveOrder != index ||
-            (shape.wheelIndex != UINT32_MAX &&
-             shape.wheelIndex >=
-                     VehicleWheelSetDefinition::OfficialWheelCount)) {
-            return false;
-        }
+    if (!ValidCar(*this) ||
+        !std::all_of(otherCars.begin(), otherCars.end(), ValidCar) ||
+        std::any_of(carSetups.begin(), carSetups.end(),
+                    [&](const HipCarSetup &setup) {
+                        return setup.car > otherCars.size();
+                    })) {
+        return false;
     }
     if (water.present) {
         const std::uint64_t cellCount =
@@ -438,10 +562,13 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
         }
         build = AddTransmission(
                 source.vehicle.tuning.gearedDrive.transmission,
-                result, limits);
+                result.tuning, result.transmissionValues,
+                limits.maximumTransmissionValues);
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
         }
+        result.transmissionArrays =
+                result.tuning.gearedDrive.transmissionArrays;
 
         const auto &sourceShapes =
                 source.vehicle.collisionModel.ShapesInArchiveOrder();
@@ -610,6 +737,12 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
         }
 
         result.raceClockMs = source.raceClockMs;
+        if (!source.blockPeriodsMs.empty()) {
+            result.blockClock = source.blocksMoveFromRaceStart
+                    ? HipBlockClock::RaceTime
+                    : HipBlockClock::RaceClock;
+            result.ticksWithoutFrame = source.ticksWithoutFrame;
+        }
         build = AddRaceClips(source, result, limits);
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
@@ -644,19 +777,32 @@ bool AppendRaceClips(const RaceClipPlan &plan,
            AppendSection(plan.boxes, bytes, packed.boxes) &&
            AppendSection(plan.boxGroups, bytes, packed.boxGroups) &&
            AppendSection(plan.groups, bytes, packed.groups) &&
-           AppendSection(plan.startDelays, bytes, packed.startDelays);
+           AppendSection(plan.startDelays, bytes, packed.startDelays) &&
+           AppendSection(plan.carChangesOfAction, bytes,
+                         packed.carChangesOfAction) &&
+           AppendSection(plan.carChanges, bytes, packed.carChanges) &&
+           AppendSection(plan.carPointHeightOfSetup, bytes,
+                         packed.carPointHeightOfSetup);
 }
 
 // The header at place `index`: sections are counted from their own header.
+// `car` has the sections of the setup's car.
 HipPackedStaticConfigurationHeader HeaderOfSetup(
-        const HipPackedStaticConfigurationHeader &first,
+        const HipPackedStaticConfigurationHeader &car,
         const HipCarSetup &setup,
         std::size_t index,
         std::size_t setupCount) {
-    HipPackedStaticConfigurationHeader header = first;
+    HipPackedStaticConfigurationHeader header = car;
+    header.car = setup.car;
+    header.wheelLongitudinalSpan = setup.wheelLongitudinalSpan;
     header.dynaParameters = setup.dynaParameters;
     header.tuning = setup.tuning;
     header.linearSpeedCap = setup.linearSpeedCap;
+    header.wheels = setup.wheels;
+    header.gravity = setup.gravity;
+    header.magnets = setup.magnets ? 1u : 0u;
+    header.strongMagnets = setup.strongMagnets ? 1u : 0u;
+    header.carScale = setup.scale;
     const std::uint64_t before = index * sizeof(header);
     header.totalSize -= before;
     for (HipStaticConfigurationSection *section :
@@ -668,7 +814,10 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
           &header.raceClips.sideEffects, &header.raceClips.nextSetup,
           &header.raceClips.clips, &header.raceClips.clipAtCell,
           &header.raceClips.boxes, &header.raceClips.boxGroups,
-          &header.raceClips.groups, &header.raceClips.startDelays}) {
+          &header.raceClips.groups, &header.raceClips.startDelays,
+          &header.raceClips.carChangesOfAction, &header.raceClips.carChanges,
+          &header.raceClips.carPointHeightOfSetup,
+          &header.ticksWithoutFrame}) {
         section->offset -= before;
     }
     header.forceFields.count /= static_cast<std::uint32_t>(setupCount);
@@ -676,6 +825,45 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
                                  header.forceFields.count *
                                  header.forceFields.stride;
     return header;
+}
+
+// The car's shapes in the order the tree is walked. Collision detection is
+// traversal ordered; this makes its hot lookup direct while the shapes keep
+// their place in the archive for diagnostics.
+std::vector<HipVehicleCollisionShape> ShapesInTraversalOrder(
+        std::vector<HipVehicleCollisionShape> shapes) {
+    std::sort(shapes.begin(), shapes.end(),
+              [](const HipVehicleCollisionShape &left,
+                 const HipVehicleCollisionShape &right) {
+                  return left.traversalOrder < right.traversalOrder;
+              });
+    std::vector<std::uint32_t> packedIndexByArchiveOrder(shapes.size());
+    for (std::uint32_t index = 0u; index < shapes.size(); ++index) {
+        packedIndexByArchiveOrder[shapes[index].archiveOrder] = index;
+    }
+    for (HipVehicleCollisionShape &shape : shapes) {
+        if (shape.parentShapeIndex != UINT32_MAX) {
+            shape.parentShapeIndex =
+                    packedIndexByArchiveOrder[shape.parentShapeIndex];
+        }
+    }
+    return shapes;
+}
+
+// What a car brings along.
+bool AppendCar(const HipHostStaticConfiguration &car,
+               std::vector<std::byte> &bytes,
+               HipPackedStaticConfigurationHeader &packed) {
+    return AppendSection(car.curveKeys, bytes, packed.curveKeys) &&
+           AppendSection(car.transmissionValues, bytes,
+                         packed.transmissionValues) &&
+           AppendSection(ShapesInTraversalOrder(car.collisionShapes), bytes,
+                         packed.collisionShapes) &&
+           AppendSection(car.materials, bytes, packed.materials) &&
+           AppendSection(car.materialIndexByNaturalId, bytes,
+                         packed.materialIndexByNaturalId) &&
+           AppendSection(car.fakeContactTextureRgb, bytes,
+                         packed.fakeContactTextureRgb);
 }
 
 }  // namespace
@@ -699,57 +887,27 @@ bool PackHipStaticConfiguration(
         packed.zoneAngularDampingCoefficient =
                 source.zoneAngularDampingCoefficient;
         packed.water = source.water;
-        // Collision detection is traversal ordered; make its hot lookup
-        // direct while retaining archive identity for diagnostics.
-        std::vector<HipVehicleCollisionShape> packedCollisionShapes =
-                source.collisionShapes;
-        std::sort(
-                packedCollisionShapes.begin(),
-                packedCollisionShapes.end(),
-                [](const HipVehicleCollisionShape &left,
-                   const HipVehicleCollisionShape &right) {
-                    return left.traversalOrder <
-                            right.traversalOrder;
-                });
-        std::vector<std::uint32_t> packedIndexByArchiveOrder(
-                packedCollisionShapes.size());
-        for (std::uint32_t index = 0u;
-             index < packedCollisionShapes.size(); ++index) {
-            packedIndexByArchiveOrder[
-                    packedCollisionShapes[index].archiveOrder] =
-                    index;
-        }
-        for (HipVehicleCollisionShape &shape :
-             packedCollisionShapes) {
-            if (shape.parentShapeIndex != UINT32_MAX) {
-                shape.parentShapeIndex =
-                        packedIndexByArchiveOrder[
-                                shape.parentShapeIndex];
-            }
-        }
         packed.raceClockMs = source.raceClockMs;
+        packed.blockClock = source.blockClock;
         const std::size_t setupCount =
                 std::max<std::size_t>(source.carSetups.size(), 1u);
         packed.raceClips.setupCount =
                 static_cast<std::uint32_t>(source.carSetups.size());
         packed.raceClips.waitsForStart =
                 source.raceClips.WaitsForStart() ? 1u : 0u;
+        packed.raceClips.hasMagnets = source.raceClips.hasMagnets ? 1u : 0u;
+        packed.raceClips.strongMagnetsOf13 =
+                source.raceClips.strongMagnetsOf13 ? 1u : 0u;
         packed.raceClips.cellSize = source.raceClips.cellSize;
         packed.raceClips.firstCell = source.raceClips.firstCell;
         packed.raceClips.cellCount = source.raceClips.cellCount;
         packed.raceClips.carPointHeight = source.raceClips.carPointHeight;
+        packed.raceClips.carCount = source.carSetups.empty()
+                ? 0u
+                : static_cast<std::uint32_t>(source.otherCars.size() + 1u);
         std::vector<std::byte> bytes(sizeof(packed) * setupCount,
                                      std::byte{0});
-        if (!AppendSection(source.curveKeys, bytes, packed.curveKeys) ||
-            !AppendSection(source.transmissionValues, bytes,
-                           packed.transmissionValues) ||
-            !AppendSection(packedCollisionShapes, bytes,
-                           packed.collisionShapes) ||
-            !AppendSection(source.materials, bytes, packed.materials) ||
-            !AppendSection(source.materialIndexByNaturalId, bytes,
-                           packed.materialIndexByNaturalId) ||
-            !AppendSection(source.fakeContactTextureRgb, bytes,
-                           packed.fakeContactTextureRgb) ||
+        if (!AppendCar(source, bytes, packed) ||
             !AppendSection(source.forceFields, bytes,
                            packed.forceFields) ||
             !AppendSection(source.waterOccupancy, bytes,
@@ -757,25 +915,62 @@ bool PackHipStaticConfiguration(
             !AppendSection(source.waterPlaneIndices, bytes,
                            packed.waterPlaneIndices) ||
             !AppendSection(source.waterPlanes, bytes,
-                           packed.waterPlanes)) {
+                           packed.waterPlanes) ||
+            !AppendSection(source.ticksWithoutFrame, bytes,
+                           packed.ticksWithoutFrame)) {
             return false;
         }
         if (!source.carSetups.empty() &&
             !AppendRaceClips(source.raceClips, bytes, packed.raceClips)) {
             return false;
         }
-        packed.totalSize = bytes.size();
-        for (std::size_t setup = 1u; setup < source.carSetups.size();
-             ++setup) {
-            HipPackedStaticConfigurationHeader other = HeaderOfSetup(
-                    packed, source.carSetups[setup], setup, setupCount);
-            ClearPadding(other);
-            std::memcpy(bytes.data() + setup * sizeof(other), &other,
-                        sizeof(other));
+        // A header for each car, with its sections.
+        std::vector<HipPackedStaticConfigurationHeader> cars{packed};
+        for (const HipHostStaticConfiguration &other : source.otherCars) {
+            HipPackedStaticConfigurationHeader car = packed;
+            car.initialParameters = other.initialParameters;
+            if (!AppendCar(other, bytes, car)) {
+                return false;
+            }
+            cars.push_back(car);
         }
-        if (!source.carSetups.empty()) {
-            packed = HeaderOfSetup(packed, source.carSetups[0], 0u,
-                                   setupCount);
+        // Cars of several sizes have shapes for each setup.
+        std::vector<HipStaticConfigurationSection> shapesOfSetup;
+        if (source.raceClips.changesScale) {
+            for (const HipCarSetup &setup : source.carSetups) {
+                const HipHostStaticConfiguration &car =
+                        setup.car == 0u ? source
+                                        : source.otherCars[setup.car - 1u];
+                shapesOfSetup.emplace_back();
+                if (!AppendSection(
+                            ScaledCollisionShapes(
+                                    ShapesInTraversalOrder(
+                                            car.collisionShapes),
+                                    setup.scale),
+                            bytes, shapesOfSetup.back())) {
+                    return false;
+                }
+            }
+        }
+        for (HipPackedStaticConfigurationHeader &car : cars) {
+            car.totalSize = bytes.size();
+        }
+        packed = cars.front();
+        for (std::size_t index = 0u; index < source.carSetups.size();
+             ++index) {
+            const HipCarSetup &setup = source.carSetups[index];
+            HipPackedStaticConfigurationHeader &car = cars[setup.car];
+            if (!shapesOfSetup.empty()) {
+                car.collisionShapes = shapesOfSetup[index];
+            }
+            HipPackedStaticConfigurationHeader own =
+                    HeaderOfSetup(car, setup, index, setupCount);
+            ClearPadding(own);
+            std::memcpy(bytes.data() + index * sizeof(own), &own,
+                        sizeof(own));
+            if (index == 0u) {
+                packed = own;
+            }
         }
         ClearPadding(packed);
         std::memcpy(bytes.data(), &packed, sizeof(packed));

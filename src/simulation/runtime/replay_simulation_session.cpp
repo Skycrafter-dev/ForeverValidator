@@ -232,11 +232,41 @@ void AppendTree(std::vector<ReplayStaticCollisionTriangle> &triangles,
     }
 }
 
+// The model's index among those that move through keys, -1 for the others.
+class BlockMotionIndex {
+public:
+    std::int32_t Next(const StaticSceneModel &model) {
+        const bool moves = model.Mover().has_value() &&
+                !model.Mover()->motion->keys.empty();
+        return moves ? count_++ : -1;
+    }
+
+private:
+    std::int32_t count_ = 0;
+};
+
+bool BuildBlockMotions(const StaticSceneModelCollection &models,
+                       std::vector<ReplayBlockMotion> &motions) {
+    try {
+        BlockMotionIndex motionOf;
+        for (const StaticSceneModel &model : models.Models()) {
+            if (motionOf.Next(model) >= 0) {
+                motions.push_back({*model.Mover(), model.WorldIso()});
+            }
+        }
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    return true;
+}
+
 bool BuildStaticCollisionTriangles(
         const StaticSceneModelCollection &models,
         std::vector<ReplayStaticCollisionTriangle> &triangles) {
     try {
+        BlockMotionIndex motionOf;
         for (const StaticSceneModel &model : models.Models()) {
+            const std::int32_t blockMotion = motionOf.Next(model);
             if (model.Purpose() ==
                     StaticScenePurpose::DedicatedInitialCollision) {
                 continue;
@@ -246,6 +276,7 @@ bool BuildStaticCollisionTriangles(
             if (tree != nullptr) {
                 const std::size_t first = triangles.size();
                 AppendTree(triangles, *tree, model.WorldIso());
+                for (std::size_t index = first; index < triangles.size(); ++index) triangles[index].blockMotion = blockMotion;
                 if (model.Purpose() == StaticScenePurpose::Helper) {
                     for (std::size_t index = first; index < triangles.size(); ++index) triangles[index].helper = true;
                 }
@@ -267,12 +298,15 @@ bool BuildCheckpointTriggerSurfaces(
         std::vector<ReplayCheckpointTriggerSurface> &triggers) {
     try {
         std::uint32_t slot = 0u;
+        BlockMotionIndex motionOf;
         for (const StaticSceneModel &model : models.Models()) {
+            const std::int32_t blockMotion = motionOf.Next(model);
             if (model.Purpose() != StaticScenePurpose::CheckpointTrigger ||
                 !model.CheckpointIdentity().has_value()) {
                 continue;
             }
             ReplayCheckpointTriggerSurface trigger;
+            trigger.blockMotion = blockMotion;
             switch (model.CheckpointIdentity()->raceRole) {
             case BlockRaceRole::Checkpoint:
                 trigger.role =
@@ -989,6 +1023,7 @@ struct ReplaySimulationSession::Impl {
             staticCollisionTriangles;
     std::shared_ptr<const std::vector<ReplayCheckpointTriggerSurface>>
             checkpointTriggerSurfaces;
+    std::shared_ptr<const std::vector<ReplayBlockMotion>> blockMotions;
     sandbox::PhysicsSandboxRenderSceneHandle staticRenderScene;
     forevervalidator::simulation::CudaHostScene cudaHostScene;
     forevervalidator::simulation::CudaDeviceScene cudaDeviceScene;
@@ -1576,6 +1611,7 @@ ReplaySimulationSession::ClonePrepared() const {
                 impl->staticCollisionTriangles;
         clone->impl->checkpointTriggerSurfaces =
                 impl->checkpointTriggerSurfaces;
+        clone->impl->blockMotions = impl->blockMotions;
         clone->impl->staticRenderScene = impl->staticRenderScene;
         clone->impl->incrementalValidationSeed =
                 impl->incrementalValidationSeed;
@@ -1592,6 +1628,7 @@ void ReplaySimulationSession::Reset() {
     impl->meshSidecars.Clear();
     impl->staticCollisionTriangles.reset();
     impl->checkpointTriggerSurfaces.reset();
+    impl->blockMotions.reset();
     impl->staticRenderScene.reset();
     impl->cudaHostScene.Clear();
 #if FOREVERVALIDATOR_HAS_HIP
@@ -1670,9 +1707,11 @@ bool ReplaySimulationSession::InstallStaticScene(
     }
 #endif
     std::vector<ReplayCheckpointTriggerSurface> triggers;
+    std::vector<ReplayBlockMotion> motions;
     if (!renderScene ||
         !BuildStaticCollisionTriangles(models, triangles) ||
         !BuildCheckpointTriggerSurfaces(models, triggers) ||
+        !BuildBlockMotions(models, motions) ||
         impl->mapScene.InstallModels(std::move(models)) !=
                 ReplayMapSceneResult::Ready) {
         return false;
@@ -1686,6 +1725,9 @@ bool ReplaySimulationSession::InstallStaticScene(
                 std::make_shared<const std::vector<
                         ReplayCheckpointTriggerSurface>>(
                         std::move(triggers));
+        impl->blockMotions =
+                std::make_shared<const std::vector<ReplayBlockMotion>>(
+                        std::move(motions));
     } catch (const std::bad_alloc &) {
         return false;
     }
@@ -1743,6 +1785,12 @@ ReplaySimulationSession::CheckpointTriggerSurfaces() const noexcept {
     return impl->checkpointTriggerSurfaces
             ? *impl->checkpointTriggerSurfaces
             : empty;
+}
+
+const std::vector<ReplayBlockMotion> &
+ReplaySimulationSession::BlockMotions() const noexcept {
+    static const std::vector<ReplayBlockMotion> empty;
+    return impl->blockMotions ? *impl->blockMotions : empty;
 }
 
 sandbox::PhysicsSandboxRenderSceneHandle
@@ -2099,6 +2147,7 @@ ReplaySimulationSession::CurrentState() const {
     result.frame = impl->instance.runtime->CurrentFrame();
     result.controls = impl->instance.runtime->CurrentControls();
     result.race = impl->instance.runtime->RaceProgress();
+    result.blockClockMs = impl->instance.runtime->BlockClockMs();
     if (impl->backend != forevervalidator::SimulationBackend::Cuda &&
         impl->backend != forevervalidator::SimulationBackend::Hip &&
         impl->backend != forevervalidator::SimulationBackend::Vulkan) {

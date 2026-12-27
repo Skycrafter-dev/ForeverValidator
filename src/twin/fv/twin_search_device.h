@@ -73,7 +73,8 @@ public:
     const std::uint32_t *Controls(int set) const;
     const std::uint32_t *JobCount(int set) const;
     // After the lane kernel (same stream): every slot's outcome to the host (and, for Pose, the jobs' results).
-    bool Finish(int set, void *stream, const tw::gpu::SearchResult *results, bool pose, std::string *error);
+    // Nothing while *open (device memory, SearchEngine::LanesOpen): the lanes left jobs, and Finish comes again after them.
+    bool Finish(int set, void *stream, const tw::gpu::SearchResult *results, const unsigned long long *open, bool pose, std::string *error);
     // Valid once the set's stream is done (SearchEngine::Wait).
     const DeviceSlot *Slots(int set) const;
     const tw::gpu::SearchResult *Results(int set) const;   // Pose only

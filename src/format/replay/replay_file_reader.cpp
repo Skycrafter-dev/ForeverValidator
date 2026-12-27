@@ -1156,7 +1156,8 @@ void ReadTMUnlimiterChunks(
         }
         if (!good) {
             data->settings.contents |= TMUnlimiterUnknown;
-        } else if (read.settings.version != ETMUnlimiterVersion::None) {
+        } else if (read.settings.version != ETMUnlimiterVersion::None ||
+                   read.settings.savedByVersion20) {
             *data = std::move(read);
         }
         if (chunkId != TMUnlimiter13Chunk) {

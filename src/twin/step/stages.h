@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "forces_io.h"
 #include "policy.h"
@@ -79,6 +80,11 @@ public:
     }
     // Detect with the body's rotation matrix R in place of the quaternion's (TwinState::placedRot).
     virtual void DetectRotated(const model::TwinState &s, const model::M3 &R, CollisionCache *cache, SubstepContacts &out) const = 0;
+    // The moving race triggers that touch the car as the tick begins, one entry a contact, in order (a map with blocks that
+    // move: collide/tw_moving_stage.h). R: the body's rotation matrix.
+    virtual void MeetMovingTriggers(const model::TwinState &, const model::M3 &, std::vector<std::uint32_t> *triggers) const {
+        triggers->clear();
+    }
 };
 
 // Per-tick context the stages share.
@@ -100,6 +106,7 @@ struct TickContext {
     std::uint32_t respawned = 0u;
     bool finished = false;               // race completed this tick
     std::uint32_t finishTickMs = 0u;
+    bool finishedAtStart = false;        // ... before its first substep: a finish that moves came to the car
 };
 
 struct FinishSubstep;  // tick.h

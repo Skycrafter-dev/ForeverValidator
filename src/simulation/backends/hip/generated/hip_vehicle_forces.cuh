@@ -2684,13 +2684,13 @@ __device__ inline ForceStatus ComputeModel6Ground(
         }
         const GmVec3 lever = {
                 wheel.realTime.latestContactPoint.x -
-                        configuration->dynaParameters.
+                        candidate.body.physicalParameters.
                                 localCenterOfMass.x,
                 wheel.realTime.latestContactPoint.y -
-                        configuration->dynaParameters.
+                        candidate.body.physicalParameters.
                                 localCenterOfMass.y,
                 wheel.realTime.latestContactPoint.z -
-                        configuration->dynaParameters.
+                        candidate.body.physicalParameters.
                                 localCenterOfMass.z,
         };
         GmVec3 sideAxis = {

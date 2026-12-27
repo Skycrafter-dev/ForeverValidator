@@ -313,6 +313,8 @@ struct EvaluationView {
     // the wheels' rest poses on the body (CudaSearchEvaluatorConfiguration's): the twin places them from its
     // suspension
     const float (*wheelRestPoses)[12] = nullptr;
+    const CudaSearchOtherCar *otherCars = nullptr;   // CudaSearchEvaluatorConfiguration::otherCars
+    const tw::model::TwinRaceClips *clips = nullptr;   // of a map with clips or blocks that move
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
 };
@@ -454,6 +456,14 @@ public:
         vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
         vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
         vehicle.wheels.count = 4u;
+        const tw::model::TwinRaceClips *const clips = view->clips;
+        const float scale = clips != nullptr && clips->scales != nullptr ? clips->scales[s.raceClips.setup] : 1.0f;
+        state.raceClips.carScale = scale;
+        const std::uint32_t car = clips != nullptr && clips->models != nullptr ? clips->models[s.raceClips.setup] : 0u;
+        state.raceClips.car = static_cast<std::uint16_t>(car);
+        if (clips != nullptr && clips->blocks != nullptr) {
+            state.raceClips.blockClockMs = tw::model::BlockClockOf(*clips->blocks, s.raceClips.blockTicks);
+        }
         for (std::uint32_t i = 0u; i < 4u; ++i) {
             auto &wheel = vehicle.wheels.values[i].realTime;
             wheel.contactPresent = s.contact[i] != 0u;
@@ -461,12 +471,12 @@ public:
             wheel.contactMaterial = static_cast<decltype(wheel.contactMaterial)>(s.surface[i]);
             // the collision shape: at rest, lowered by the damper's absorb (FV's wheel update)
             if (view->wheelRestPoses != nullptr) {
-                const float *rest = view->wheelRestPoses[i];
+                const float *rest = car == 0u ? view->wheelRestPoses[i] : view->otherCars[car - 1u].wheelShapeRestPoses[i];
                 GmIso4 &pose = vehicle.wheels.values[i].currentPose;
                 pose.rotation.basisX = {rest[0], rest[1], rest[2]};
                 pose.rotation.basisY = {rest[3], rest[4], rest[5]};
                 pose.rotation.basisZ = {rest[6], rest[7], rest[8]};
-                pose.translation = {rest[9], rest[10] + -s.absorb[i], rest[11]};
+                pose.translation = {rest[9] * scale, rest[10] * scale + -s.absorb[i], rest[11] * scale};
             }
         }
         vehicle.engine.useLowSpeedGateB = s.reverse != 0u;
@@ -818,7 +828,7 @@ public:
                 SetupStage("world (kept)");
             }
             tw::model::TwinState start;
-            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, source_.validationSeed, &start, &build)) {
+            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, &start, &build)) {
                 return fail("branch state import: " + build);
             }
             twinBranch_ = experimental::twin::internal::FromModel(start);
@@ -855,6 +865,8 @@ public:
         for (std::uint32_t t = 0; t < threads_; ++t) {
             auto worker = std::make_unique<Worker>(program_);
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+            worker->view.otherCars = config_.evaluator.otherCars;
+            worker->view.clips = Clips();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
@@ -1310,6 +1322,8 @@ private:
         std::size_t Count() const { return words == 0u ? 0u : ticks.size() / words; }
     };
     // The words of one attempt's history (0: no program reads the latest ticks).
+    // The map's clips and blocks that move, null when it has none.
+    const tw::model::TwinRaceClips *Clips() const { return twinWorld_ ? twinWorld_->Internal().model.clips : nullptr; }
     std::uint32_t TemporalWords() const {
         const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
         return e.temporalPredicateCount == 0u && e.temporalScalarCount == 0u ? 0u
@@ -2037,6 +2051,8 @@ private:
         histories->ticks.reserve(n * histories->words);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.otherCars = config_.evaluator.otherCars;
+        view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2440,6 +2456,8 @@ private:
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
+        view.otherCars = config_.evaluator.otherCars;
+        view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         tw::gpu::JudgeState initial;
         fresh.Start(*view.state);
@@ -2740,8 +2758,8 @@ private:
         if (results == nullptr && !jobs.empty()) throw std::runtime_error(error);
         const std::uint64_t f1 = Tsc();
         t.kernelMs += st.kernelMs;
-        t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
-        ++t.launches;
+        t.longestKernelMs = std::max(t.longestKernelMs, st.longestLaunchMs);
+        t.launches += st.launches;
         for (int c = 0; c < 8; ++c) t.clk[c] += st.clk[c];
         if (trace_ && results != nullptr) {   // lane use: ticks run / warps x 32 x their longest job
             for (std::size_t w = 0; w < jobs.size(); w += 32u) {
@@ -2833,6 +2851,7 @@ private:
         bool any = false;
         std::unique_lock<std::shared_mutex> lock(aroundWallsMutex_);
         for (std::uint32_t trigger = 0u; trigger < config_.evaluator.distanceTriggerCount; ++trigger) {
+            if (config_.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
             const std::uint64_t offset = config_.evaluator.aroundWallsOffsets[trigger];
             unsigned char *bytes = aroundWalls_ + offset;
             around_walls::Header header;
@@ -3088,13 +3107,29 @@ private:
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
                                static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, &error) ||
             !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after) ||
-            !gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), config_.evaluator.kind == CudaSearchEvaluatorKind::Pose,
-                             &error)) {
+            !DevOutcomes(set, &error)) {
             throw std::runtime_error(error);
         }
-        gpu_->MarkPost(set);
         b.sets[k] = set;
         t.submit += Tsc() - s0;
+    }
+
+    // The work after a set's lanes: its slots' outcomes to the host.
+    bool DevOutcomes(int set, std::string *error) {
+        if (!gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), gpu_->LanesOpen(set),
+                             config_.evaluator.kind == CudaSearchEvaluatorKind::Pose, error)) return false;
+        gpu_->MarkPost(set);
+        return true;
+    }
+
+    // A set's batch and its outcomes waited for (again: at once), with more launches where the batch needs more than the last
+    // ones took. The generation is the one the batch was made with.
+    bool DevWait(int set, tw::gpu::SearchStats *st, std::string *error) {
+        if (!gpu_->Wait(set, st, error)) return false;
+        while (st->open) {
+            if (!gpu_->Continue(set, error) || !DevOutcomes(set, error) || !gpu_->Wait(set, st, error)) return false;
+        }
+        return true;
     }
 
     // Chunk k's outcomes into the batch's slots: a batch's chunk k (slots lo.. of the batch), or the group's batch `part`
@@ -3107,11 +3142,11 @@ private:
         const int set = b.sets[k];
         const bool group = b.batches > 1u;
         if (!group || !b.waited) {
-            if (!gpu_->Wait(set, &st, &error)) throw std::runtime_error(error);
+            if (!DevWait(set, &st, &error)) throw std::runtime_error(error);
             b.waited = true;
             t.kernelMs += st.kernelMs;
-            t.longestKernelMs = std::max(t.longestKernelMs, st.kernelMs);
-            ++t.launches;
+            t.longestKernelMs = std::max(t.longestKernelMs, st.longestLaunchMs);
+            t.launches += st.launches;
             t.ticks += st.ticks;
             t.substeps += st.substeps;
             t.physics += gpuGen_->PhysicsSlots(set);
@@ -3577,13 +3612,14 @@ private:
         if (trace_) {
             std::fprintf(stderr,
                          "twin gpu batch (device): %u slots in %u chunks%s%s (groups of %u next), %llu physics, %llu jobs (%zu again on the CPU), %.3f ms "
-                         "(%.3f before it): submit %.3f, wait %.3f, results %.3f, after %.3f; generation %.3f ms, lanes %.3f ms, jobs to outcomes %.3f ms, "
+                         "(%.3f before it): submit %.3f, wait %.3f, results %.3f, after %.3f; generation %.3f ms, lanes %.3f ms (%u launches, longest %.3f), jobs to outcomes %.3f ms, "
                          "%llu ticks, %.2f substeps/tick\n",
                          count, chunks, tookAhead ? " (run ahead)" : "", runAhead ? " (next run ahead)" : "", devGroupNext_,
                          static_cast<unsigned long long>(times.physics), static_cast<unsigned long long>(times.jobs), rerunCount,
                          double(a2 - a0) / tscPerMs_, run.e0 != 0u && run.e0 <= a0 ? double(a0 - run.e0) / tscPerMs_ : 0.0,
                          double(times.submit) / tscPerMs_, double(times.wait) / tscPerMs_,
-                         double(times.results) / tscPerMs_, double(a2 - a1) / tscPerMs_, times.genMs, times.kernelMs, times.outMs,
+                         double(times.results) / tscPerMs_, double(a2 - a1) / tscPerMs_, times.genMs, times.kernelMs, times.launches,
+                         times.longestKernelMs, times.outMs,
                          static_cast<unsigned long long>(times.ticks), times.ticks ? double(times.substeps) / double(times.ticks) : 0.0);
         }
     }
@@ -4022,6 +4058,7 @@ private:
         namespace around_walls = forevervalidator::experimental::around_walls;
         std::unique_lock<std::shared_mutex> lock(aroundWallsMutex_);
         for (std::uint32_t trigger = 0u; trigger < config_.evaluator.distanceTriggerCount; ++trigger) {
+            if (config_.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
             unsigned char *bytes = aroundWalls_ + config_.evaluator.aroundWallsOffsets[trigger];
             around_walls::Header header;
             std::memcpy(&header, bytes, sizeof header);

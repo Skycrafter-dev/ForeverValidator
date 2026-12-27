@@ -257,10 +257,16 @@ Result<AssetSource> OpenInstalledPackDirectory(
                 },
                 [folders, tracksDirectory](
                         const std::string &mapIdentifier,
-                        const std::function<void(ByteView file)> &add) {
+                        const std::function<void(ByteView file,
+                                                 const std::string &path)>
+                                &add) {
                     native_detail::ReadMapFiles(
                             folders(tracksDirectory, "Tracks"), mapIdentifier,
                             add);
+                },
+                [folders, blocksDirectory](const std::string &name) {
+                    return native_detail::HasBlockTexture(
+                            folders(blocksDirectory, "Blocks"), name);
                 });
     } catch (const std::bad_alloc &) {
         return Result<AssetSource>::Failure(AssetReadError(

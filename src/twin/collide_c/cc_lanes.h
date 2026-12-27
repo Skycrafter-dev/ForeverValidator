@@ -17,6 +17,11 @@ using namespace tw::exact::lanes;
 // ---- noise-level narrow phase (lead decision 2026-11-08: contacts within gate-1 floors, decisions
 // equal to FV's except at near-ties) ---------------------------------------------------------
 
+// (the overloads of 16 lanes below would hide them from one float)
+using tw::exact::lanes::K;
+using tw::exact::lanes::Select;
+using tw::exact::lanes::Sqrt;
+
 // lane-type helpers for UnitContact (scalar float/bool for the GPU engine, F4/B4 here; F16/B16 below on AVX-512)
 TW_EXL_GENERIC float Zero(float) { return 0.0f; }
 TW_EXL_GENERIC bool NoMask(bool) { return false; }
@@ -112,15 +117,34 @@ TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3
 // normal from sqrt(distance)), else the FACE. On FV's unit-space vertices the decisions and the
 // unit-space payload are FV's bits. Masks: face, feat (a contact each); outputs P, N, Sep, K = n in
 // unit space.
-template <class F, class B>
-TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kCollisionDistance, B *face, B *feat, V3<F> *P, V3<F> *N, V3<F> *Sep, V3<F> *Kn) {
+// kSpheres: some shapes are FV's spheres. FV tests those in the mesh's metres with the triangle's stored normal, which its
+// merge compares too (K). The metres show at the end vertex: the endpoint-B form compares a distance with a squared radius
+// and takes its root, so it depends on the unit. N is not a unit vector there, and FV leaves a sphere's like that
+// (WorldPayload).
+template <class F>
+struct SphereTriangle {
+    F radius;            // in metres; 0: the shape is an ellipsoid, and the rest is not read
+    V3<F> n, stored;     // the triangle's stored normal in unit space, and as it is
+};
+template <class F>
+TW_EXL_GENERIC SphereTriangle<F> SphereTriangleOf(const I3<F> &meshToUnit, const F &radius, const V3<F> &stored) {
+    return {radius, Scale(TDir(meshToUnit.r, stored), radius), stored};
+}
+template <class F, class B, bool kSpheres = false>
+TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kCollisionDistance, B *face, B *feat, V3<F> *P, V3<F> *N, V3<F> *Sep, V3<F> *Kn,
+                                const SphereTriangle<F> *sphere = nullptr) {
     const F zero = Zero(F{}), one = K(1.0f, zero), eps = K(kDirEpsSq, zero), cdist = K(kCollisionDistance, zero);
     const B none = NoMask(B{});
     F lenSq;
     const V3<F> nr = UnitNormal(vu, &lenSq);
     B und = eps < lenSq;
     const F invLen = one / Sqrt(lenSq);
-    const V3<F> n = {nr.x * invLen, nr.y * invLen, invLen * nr.z};
+    V3<F> n = {nr.x * invLen, nr.y * invLen, invLen * nr.z};
+    if constexpr (kSpheres) {
+        const B round = zero < sphere->radius;
+        n = {Select(round, sphere->n.x, n.x), Select(round, sphere->n.y, n.y), Select(round, sphere->n.z, n.z)};
+        und = und | round;
+    }
     const V3<F> z3 = {zero, zero, zero};
     const F pd = Dot(Sub(z3, vu[0]), n);
     und = AndNot(AndNot(und, one < pd), pd < zero);
@@ -164,9 +188,14 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     const F dSq = Dot(toC, toC);
     const F d = Sqrt(dSq);
     const B okF = AndNot(AndNot(AndNot(fe, endB), cont & (one < dSq)), AndNot(fe, minD < dSq));
-    const B okB = AndNot(AndNot(endB, one < d), AndNot(endB, minD < d));
+    F unit = one, inUnits = d;   // of the endpoint-B form: the radius it takes for 1, and the distance in it
+    if constexpr (kSpheres) {
+        unit = Select(zero < sphere->radius, sphere->radius, one);
+        inUnits = d / unit;
+    }
+    const B okB = AndNot(AndNot(endB, unit < d), AndNot(endB, minD < d));
     *feat = okF | okB;
-    const F dd = Select(endB, Sqrt(d), d);
+    const F dd = Select(endB, Sqrt(inUnits), d);
     const F inv = one / dd;
     const V3<F> normal = Scale(toC, inv);
     const V3<F> pen = Scale(toC, (dd - one) * inv);
@@ -177,18 +206,28 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     const F sepS = Select(f, pd - one, along);
     *Sep = Scale(n, sepS);
     *Kn = n;
+    if constexpr (kSpheres) {
+        const B round = zero < sphere->radius;
+        *Kn = {Select(round, sphere->stored.x, n.x), Select(round, sphere->stored.y, n.y), Select(round, sphere->stored.z, n.z)};
+    }
 }
 
 // The unit-space contact back to world through FV's maps, FV's bits: c2w = D(rad) back mesh, n2w = D(1 / rad) back mesh
 // (exact::MakeFrameFv; back = the inverse of the rounded meshToEllipsoid), P = c2w P, Sep = c2w.r Sep, N = normalize(n2w.r N).
 // Left out: the diagonal factors' zero terms (they add +-0) and n2w's translation (FV does not use it).
-template <class F, class B>
+// kSpheres: as for UnitContact, *radius: SphereTriangle::radius.
+template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<F> &r, const V3<F> &ir, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
-                                 float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw) {
+                                 float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw, const F *radius = nullptr) {
     const M3<F> c2w = {{TDir(mesh.r, Scale(back.r.c[0], r.x)), TDir(mesh.r, Scale(back.r.c[1], r.y)), TDir(mesh.r, Scale(back.r.c[2], r.z))}};
     const M3<F> n2w = {{TDir(mesh.r, Scale(back.r.c[0], ir.x)), TDir(mesh.r, Scale(back.r.c[1], ir.y)), TDir(mesh.r, Scale(back.r.c[2], ir.z))}};
     *Pw = Add(TDir(c2w, P), TPoint(mesh, back.t));
     *Nw = NormalizeSel<F, B>(TDir(n2w, N), kDirEpsSq);
+    if constexpr (kSpheres) {   // FV's length of an endpoint-B normal; the others are unit vectors but for rounding
+        const F lenSq = Dot(N, N), one = K(1.0f, lenSq);
+        const F off = Max(lenSq - one, one - lenSq);
+        *Nw = Scale(*Nw, Select(Zero(F{}) < *radius & K(1.0e-5f, lenSq) < off, Sqrt(lenSq), one));
+    }
     *Sw = TDir(c2w, Sep);
 }
 

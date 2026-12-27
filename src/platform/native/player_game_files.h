@@ -20,10 +20,17 @@ std::vector<std::filesystem::path> FindPlayerFolders(
 void ReadBlockFiles(const std::vector<std::filesystem::path> &folders,
                     const std::function<void(ByteView file)> &add);
 
+// Whether one of these folders has the texture, as the mod looks for it: in its
+// folder `Textures` and with the name's upper and lower case.
+bool HasBlockTexture(const std::vector<std::filesystem::path> &folders,
+                     const std::string &name);
+
 // Gives the map files of these folders that hold the map with this identifier
-// to `add`. The identifiers of the files read before are remembered.
+// to `add`, with their paths. The identifiers of the files read before are
+// remembered.
 void ReadMapFiles(const std::vector<std::filesystem::path> &folders,
                   const std::string &mapIdentifier,
-                  const std::function<void(ByteView file)> &add);
+                  const std::function<void(ByteView file,
+                                           const std::string &path)> &add);
 
 }  // namespace forevervalidator::native_detail

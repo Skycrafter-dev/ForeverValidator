@@ -35,10 +35,14 @@ ReplaySimulationInstanceClone BuildState() {
     state.runtime.vehicle.car.turbo.startTick = 1000u;
     state.runtime.vehicle.car.controls.currentSteering = 0.25f;
     state.runtime.vehicle.raceClips.setup = 3u;
+    state.runtime.vehicle.missesControls = true;
+    state.runtime.vehicle.parkedSetups = {4u, 65535u, 2u, 0u, 0u, 0u, 0u, 9u};
     state.runtime.vehicle.raceClips.lastClip = 5;
     state.runtime.vehicle.raceClips.started = 0x8000000000000005ull;
     state.runtime.vehicle.raceClips.crossing = 7u;
     state.runtime.vehicle.raceClips.waited = 2u;
+    state.runtime.vehicle.carScale = 0.5f;
+    state.runtime.vehicle.gravity = {1.0f, -2.0f, 3.0f};
     state.runtime.vehicle.raceStartTimeMs = 2600u;
     state.race.checkpointSlotsPassed = {1u, 0u, 1u, 0u};
     state.race.progress.requiredCheckpointCount = 3u;
@@ -89,7 +93,14 @@ int main() {
                 ReplaySimulationInstanceSemanticHash(decoded) ||
         decoded.runtime.vehicle.raceClips !=
                 original.runtime.vehicle.raceClips ||
+        !decoded.runtime.vehicle.missesControls ||
+        decoded.runtime.vehicle.parkedSetups !=
+                original.runtime.vehicle.parkedSetups ||
         decoded.runtime.vehicle.raceStartTimeMs != 2600u ||
+        decoded.runtime.vehicle.carScale != 0.5f ||
+        decoded.runtime.vehicle.gravity.x != 1.0f ||
+        decoded.runtime.vehicle.gravity.y != -2.0f ||
+        decoded.runtime.vehicle.gravity.z != 3.0f ||
         decoded.incrementalRespawnCount != 3u ||
         decoded.runtime.finishTime != original.runtime.finishTime) {
         std::cerr << "state round trip changed future-affecting data\n";

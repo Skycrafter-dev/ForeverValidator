@@ -2137,6 +2137,12 @@ __device__ DeviceConditionValue ConditionAngles(
             atan2(sinRoll, cosRoll), true};
 }
 
+// A length of the car's shapes on a car `scale` times as large
+// (CudaRaceClipState::carScale), as the physics multiplies it.
+__device__ inline double ForCarScale(double length, float scale) {
+    return static_cast<double>(static_cast<float>(length) * scale);
+}
+
 __device__ DeviceConditionValue ConditionSource(
         CudaSearchConditionValue source,
         const CudaCandidatePhysicsState &state,
@@ -2267,6 +2273,85 @@ __device__ void ReadPreviousValues(
     }
 }
 
+// TMUnlimiterMovedLocation
+__device__ __noinline__ GmIso4 MovedBlockLocation(
+        const tmunlimiter_motion::Keys &motion, const GmIso4 &placed,
+        std::uint32_t clockMs) {
+    return tmunlimiter_motion::MovedLocation<cuda::collision::detail::MotionMath>(
+            motion, placed, clockMs);
+}
+
+// A trigger of the evaluator's, where it is now.
+struct TriggerPlace {
+    const double *trigger;            // distanceTriggers'
+    const double (*triangles)[9];     // distanceTriangles
+    ::forevervalidator::experimental::car_trigger_distance::Placement placed;
+
+    // From a point to the trigger's box.
+    __device__ double BoxDistance(double x, double y, double z) const {
+        const auto p = placed.AtRest({x, y, z});
+        const double dx = fmax(fmax(trigger[3] - p.x, 0.0), p.x - trigger[6]);
+        const double dy = fmax(fmax(trigger[4] - p.y, 0.0), p.y - trigger[7]);
+        const double dz = fmax(fmax(trigger[5] - p.z, 0.0), p.z - trigger[8]);
+        return sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    __device__ ::forevervalidator::experimental::car_trigger_distance::Vec Corner(
+            std::uint32_t triangle, int corner) const {
+        const double *at = triangles[triangle] + corner * 3;
+        return placed.Moved({at[0], at[1], at[2]});
+    }
+};
+
+__device__ __noinline__ ::forevervalidator::experimental::car_trigger_distance::Placement TriggerPlacement(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaSearchTriggerMotion &motion, std::uint32_t blockClockMs) {
+    const ::GmIso4 now = tmunlimiter_motion::FromRest(
+            motion.rest,
+            MovedBlockLocation({evaluator.distanceMotionKeys + motion.firstKey,
+                                motion.keyCount, motion.wave},
+                               motion.block, blockClockMs));
+    const ::GmMat3 &axes = now.rotation;
+    return {{axes.basisX.x, axes.basisX.y, axes.basisX.z},
+            {axes.basisY.x, axes.basisY.y, axes.basisY.z},
+            {axes.basisZ.x, axes.basisZ.y, axes.basisZ.z},
+            {now.translation.x, now.translation.y, now.translation.z},
+            true};
+}
+
+__device__ inline TriggerPlace PlaceTrigger(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        std::uint32_t trigger, std::uint32_t blockClockMs) {
+    TriggerPlace place{evaluator.distanceTriggers[trigger], evaluator.distanceTriangles, {}};
+    const std::uint32_t motion = evaluator.distanceTriggerMotions[trigger];
+    if (motion != 0u) {
+        place.placed = TriggerPlacement(evaluator, evaluator.distanceMotions[motion - 1u], blockClockMs);
+    }
+    return place;
+}
+
+// The collision shapes of a car of the race (CudaRaceClipState::car): the
+// evaluator's distanceShape* and body* fields, or another car's.
+struct ShapesOfCar {
+    std::uint32_t count;
+    const double (*shapes)[10];
+    const std::uint32_t *sources;
+    const std::int32_t *wheels;
+    const double *bodyCenter;
+    double bodyRadius;
+    double radius;
+};
+
+__device__ inline ShapesOfCar CarShapes(
+        const CudaSearchEvaluatorConfiguration &evaluator, std::uint32_t car) {
+    if (car == 0u) {
+        return {evaluator.distanceShapeCount, evaluator.distanceShapes, evaluator.distanceShapeSources,
+                evaluator.distanceShapeWheels, evaluator.bodyCenter, evaluator.bodyRadius, evaluator.values[6]};
+    }
+    const CudaSearchOtherCar &other = evaluator.otherCars[car - 1u];
+    return {other.shapeCount, other.shapes, other.shapeSources, other.shapeWheels,
+            other.bodyCenter, other.bodyRadius, other.radius};
+}
+
 // Matches the CPU ConditionProgram's current-state collision distance.
 // Unlike the ordinary Distance target, this uses neither a coarse far-field
 // value nor a route proxy. Moving wheels are the native judge's current poses.
@@ -2279,18 +2364,22 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
     const metric::Vec position = asVec(body.position);
     const auto &q = body.rotationQuat;
     const metric::Quat rotation{q.x, q.y, q.z, q.w};
+    const float carScale = state.raceClips.carScale;
+    const ShapesOfCar car = CarShapes(evaluator, state.raceClips.car);
     double best = DBL_MAX;
     for (std::uint32_t i = 0u; i < evaluator.carTriggerExpressionCount; ++i) {
         const double *trigger = evaluator.distanceTriggers[i];
         // The table tags finish as -1; the script requests it as -2.
         if (selector == -2.0 ? trigger[0] != -1.0
                 : selector == -1.0 ? trigger[0] < 0.0 : trigger[0] != selector) continue;
+        const TriggerPlace place = PlaceTrigger(evaluator, i, state.raceClips.blockClockMs);
         const auto first = static_cast<std::uint32_t>(trigger[1]);
         const auto count = static_cast<std::uint32_t>(trigger[2]);
-        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
-            const double *shape = evaluator.distanceShapes[s];
-            const metric::Vec radii{shape[7], shape[8], shape[9]};
-            const auto wheel = evaluator.distanceShapeWheels[s];
+        for (std::uint32_t s = 0u; s < car.count; ++s) {
+            const double *shape = car.shapes[s];
+            const metric::Vec radii{ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                    ForCarScale(shape[9], carScale)};
+            const auto wheel = car.wheels[s];
             metric::Pose pose{};
             if (wheel >= 0) {
                 if (static_cast<std::uint32_t>(wheel) >= cuda::facts::WheelCount(state.vehicle))
@@ -2300,19 +2389,17 @@ __device__ __noinline__ double CarTriggerDistanceAtState(
                                          asVec(local.rotation.basisX), asVec(local.rotation.basisY),
                                          asVec(local.rotation.basisZ), radii);
             } else {
-                pose = metric::BodyPose(position, rotation, {shape[0], shape[1], shape[2]},
+                pose = metric::BodyPose(position, rotation,
+                                        {ForCarScale(shape[0], carScale), ForCarScale(shape[1], carScale),
+                                         ForCarScale(shape[2], carScale)},
                                         {shape[3], shape[4], shape[5], shape[6]}, radii);
             }
             const auto &c = pose.center;
-            const double dx = fmax(fmax(trigger[3] - c.x, 0.0), c.x - trigger[6]);
-            const double dy = fmax(fmax(trigger[4] - c.y, 0.0), c.y - trigger[7]);
-            const double dz = fmax(fmax(trigger[5] - c.z, 0.0), c.z - trigger[8]);
             const double radius = fmax(fmax(radii.x, radii.y), radii.z);
-            if (sqrt(dx * dx + dy * dy + dz * dz) - radius >= best) continue;
+            if (place.BoxDistance(c.x, c.y, c.z) - radius >= best) continue;
             for (std::uint32_t t = first; t < first + count; ++t) {
-                const double *triangle = evaluator.distanceTriangles[t];
-                const double distance = metric::Measure(pose, {triangle[0], triangle[1], triangle[2]},
-                        {triangle[3], triangle[4], triangle[5]}, {triangle[6], triangle[7], triangle[8]});
+                const double distance = metric::Measure(
+                        pose, place.Corner(t, 0), place.Corner(t, 1), place.Corner(t, 2));
                 // The public expression measures clearance: touching and
                 // penetration both mean zero, not a negative depth.
                 if (isfinite(distance) && distance <= 0.0) return 0.0;
@@ -2481,8 +2568,15 @@ __device__ __noinline__ DeviceExpressionResult EvaluateExpression(
                                       turn.basisZ.x, turn.basisZ.y, turn.basisZ.z,
                                       shift.x, shift.y, shift.z};
             const DeviceConditionValue point = stack[size - 1u];
+            const std::uint32_t car = state.raceClips.car;
+            const float *const other =
+                    car == 0u || geometry == nullptr ? nullptr : geometry->otherCars[car - 1u].wheelRadii[wheel];
             stack[size - 1u] = {forevervalidator::experimental::WheelShapeDistance(
-                    body, onBody, instruction.x, instruction.y, instruction.z, point.x, point.y, point.z)};
+                    body, onBody,
+                    ForCarScale(other == nullptr ? instruction.x : other[0], state.raceClips.carScale),
+                    ForCarScale(other == nullptr ? instruction.y : other[1], state.raceClips.carScale),
+                    ForCarScale(other == nullptr ? instruction.z : other[2], state.raceClips.carScale),
+                    point.x, point.y, point.z)};
             continue;
         }
         if (instruction.opcode == CudaSearchConditionOpcode::Absolute ||
@@ -2783,17 +2877,20 @@ __device__ inline double UnitTriangleDistance(const Vec corners[3], const double
 // unit sphere once the triangles are moved into its frame and scaled by its
 // radii (distance_target_evaluator.cpp in ForeverTAS).
 __device__ inline double TriggerDistance(
-        const CudaSearchEvaluatorConfiguration &evaluator,
-        const double *trigger,
+        const ShapesOfCar &car,
+        const TriggerPlace &place,
         const Vec &p,
-        const GmQuat &rotation) {
+        const GmQuat &rotation,
+        float carScale) {
     double best = 1e300;
-    const std::uint32_t first = static_cast<std::uint32_t>(trigger[1]);
-    const std::uint32_t count = static_cast<std::uint32_t>(trigger[2]);
-    for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
-        const double *shape = evaluator.distanceShapes[s];
+    const std::uint32_t first = static_cast<std::uint32_t>(place.trigger[1]);
+    const std::uint32_t count = static_cast<std::uint32_t>(place.trigger[2]);
+    for (std::uint32_t s = 0u; s < car.count; ++s) {
+        const double *shape = car.shapes[s];
         const Vec center = Add(p, Rotate(rotation.x, rotation.y, rotation.z,
-                                         rotation.w, {shape[0], shape[1], shape[2]}));
+                                         rotation.w, {ForCarScale(shape[0], carScale),
+                                                      ForCarScale(shape[1], carScale),
+                                                      ForCarScale(shape[2], carScale)}));
         // orientation = rotation * shape rotation
         const double ax = rotation.x, ay = rotation.y, az = rotation.z, aw = rotation.w;
         const double bx = shape[3], by = shape[4], bz = shape[5], bw = shape[6];
@@ -2801,18 +2898,19 @@ __device__ inline double TriggerDistance(
         const double oy = aw * by - ax * bz + ay * bw + az * bx;
         const double oz = aw * bz + ax * by - ay * bx + az * bw;
         const double ow = aw * bw - ax * bx - ay * by - az * bz;
-        const Vec inverseRadii{1.0 / shape[7], 1.0 / shape[8], 1.0 / shape[9]};
+        const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                 ForCarScale(shape[9], carScale)};
+        const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
         for (std::uint32_t t = first; t < first + count; ++t) {
-            const double *triangle = evaluator.distanceTriangles[t];
             Vec corners[3];
             for (int c = 0; c < 3; ++c) {
+                const auto corner = place.Corner(t, c);
                 const Vec local = Rotate(-ox, -oy, -oz, ow,
-                        Sub({triangle[c * 3], triangle[c * 3 + 1], triangle[c * 3 + 2]},
-                            center));
+                        Sub({corner.x, corner.y, corner.z}, center));
                 corners[c] = {local.x * inverseRadii.x, local.y * inverseRadii.y,
                               local.z * inverseRadii.z};
             }
-            best = fmin(best, UnitTriangleDistance(corners, shape + 7));
+            best = fmin(best, UnitTriangleDistance(corners, radii));
         }
     }
     return best;
@@ -2826,16 +2924,18 @@ __device__ inline bool SlotPassed(const CudaCheckpointSlots &slots,
 
 // How far the car's shapes reach from its body centre along a unit
 // direction (support function of the ellipsoids; ForeverTAS's Reach).
-__device__ inline double BodyReach(const CudaSearchEvaluatorConfiguration &evaluator,
-                                   const GmQuat &rotation, Vec direction) {
+__device__ inline double BodyReach(const ShapesOfCar &car,
+                                   const GmQuat &rotation, Vec direction, float carScale) {
     const Vec local = Rotate(-rotation.x, -rotation.y, -rotation.z, rotation.w, direction);
     double farthest = 0.0;
-    for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
-        const double *shape = evaluator.distanceShapes[s];
+    for (std::uint32_t s = 0u; s < car.count; ++s) {
+        const double *shape = car.shapes[s];
         const Vec inShape = Rotate(-shape[3], -shape[4], -shape[5], shape[6], local);
-        const Vec scaled{inShape.x * shape[7], inShape.y * shape[8], inShape.z * shape[9]};
-        const Vec offset{shape[0] - evaluator.bodyCenter[0], shape[1] - evaluator.bodyCenter[1],
-                         shape[2] - evaluator.bodyCenter[2]};
+        const Vec scaled{inShape.x * ForCarScale(shape[7], carScale), inShape.y * ForCarScale(shape[8], carScale),
+                         inShape.z * ForCarScale(shape[9], carScale)};
+        const Vec offset{ForCarScale(shape[0], carScale) - car.bodyCenter[0] * carScale,
+                         ForCarScale(shape[1], carScale) - car.bodyCenter[1] * carScale,
+                         ForCarScale(shape[2], carScale) - car.bodyCenter[2] * carScale};
         farthest = fmax(farthest, Dot(offset, local) + sqrt(Dot(scaled, scaled)));
     }
     return farthest;
@@ -2844,11 +2944,12 @@ __device__ inline double BodyReach(const CudaSearchEvaluatorConfiguration &evalu
 // Around walls: the car's way to one trigger, never shorter than straight
 // (ForeverTAS's DistanceSession::Observe).
 __device__ inline double AroundDistance(const CudaSearchEvaluatorConfiguration &evaluator,
+                                        const ShapesOfCar &car,
                                         std::uint32_t trigger, double straight,
-                                        const Vec &p, const GmQuat &rotation) {
+                                        const Vec &p, const GmQuat &rotation, float carScale) {
     const Vec body = Add(p, Rotate(rotation.x, rotation.y, rotation.z, rotation.w,
-                                   {evaluator.bodyCenter[0], evaluator.bodyCenter[1],
-                                    evaluator.bodyCenter[2]}));
+                                   {car.bodyCenter[0] * carScale, car.bodyCenter[1] * carScale,
+                                    car.bodyCenter[2] * carScale}));
     const experimental::around_walls::Path path = experimental::around_walls::PathTo(
             evaluator.aroundWalls + evaluator.aroundWallsOffsets[trigger], body.x, body.y,
             body.z);
@@ -2858,22 +2959,25 @@ __device__ inline double AroundDistance(const CudaSearchEvaluatorConfiguration &
     // where it first bends (or the trigger).
     const Vec toward = Sub({path.via[0], path.via[1], path.via[2]}, body);
     const double span = sqrt(Dot(toward, toward));
-    const double reach = span > 1e-9 ? BodyReach(evaluator, rotation, Mul(toward, 1.0 / span))
-                                     : evaluator.bodyRadius;
-    const double around = path.length - fmin(span, fmax(0.0, reach - evaluator.bodyRadius));
+    const double reach = span > 1e-9 ? BodyReach(car, rotation, Mul(toward, 1.0 / span), carScale)
+                                     : car.bodyRadius;
+    const double around = path.length - fmin(span, fmax(0.0, reach - car.bodyRadius));
     return fmax(straight, around);
 }
 
 // The closest the car is to the target's triggers: the slot's, or with any
 // slot the checkpoints not taken yet this lap (all once every one is), each
 // trigger's straight distance from straightTo; around walls from the body
-// at p.
+// at p, but straight to a trigger that moves: the ways are found once.
 template <typename StraightTo>
 __device__ inline double NearestTrigger(
         const CudaSearchEvaluatorConfiguration &evaluator,
+        const ShapesOfCar &car,
         const CudaCheckpointSlots &passed,
         const Vec &p,
         const GmQuat &rotation,
+        float carScale,
+        std::uint32_t blockClockMs,
         const StraightTo &straightTo) {
     const bool anySlot = evaluator.values[0] == 0.0 && evaluator.values[3] < 0.0;
     bool anyOpen = false;
@@ -2890,7 +2994,7 @@ __device__ inline double NearestTrigger(
             SlotPassed(passed, static_cast<std::uint32_t>(trigger[0]))) {
             continue;
         }
-        straight[i] = straightTo(trigger);
+        straight[i] = straightTo(PlaceTrigger(evaluator, i, blockClockMs));
         best = fmin(best, straight[i]);
     }
     if (evaluator.aroundWalls == nullptr) return best;
@@ -2907,7 +3011,9 @@ __device__ inline double NearestTrigger(
             }
         }
         if (next == evaluator.distanceTriggerCount || straight[next] >= best) break;
-        best = fmin(best, AroundDistance(evaluator, next, straight[next], p, rotation));
+        best = fmin(best, evaluator.distanceTriggerMotions[next] != 0u
+                                  ? straight[next]
+                                  : AroundDistance(evaluator, car, next, straight[next], p, rotation, carScale));
         straight[next] = 1e300;
     }
     return best;
@@ -2919,14 +3025,15 @@ __device__ inline double CarDistance(
         const CudaSearchEvaluatorConfiguration &evaluator,
         const CudaCheckpointSlots &passed,
         const GmVec3 &position,
-        const GmQuat &rotation) {
+        const GmQuat &rotation,
+        std::uint32_t carNumber,
+        float carScale,
+        std::uint32_t blockClockMs) {
     const Vec p{position.x, position.y, position.z};
-    return NearestTrigger(evaluator, passed, p, rotation, [&](const double *trigger) {
-        const double dx = fmax(fmax(trigger[3] - p.x, 0.0), p.x - trigger[6]);
-        const double dy = fmax(fmax(trigger[4] - p.y, 0.0), p.y - trigger[7]);
-        const double dz = fmax(fmax(trigger[5] - p.z, 0.0), p.z - trigger[8]);
-        const double coarse = sqrt(dx * dx + dy * dy + dz * dz) - evaluator.values[6];
-        return coarse > 4.0 ? coarse : TriggerDistance(evaluator, trigger, p, rotation);
+    const ShapesOfCar car = CarShapes(evaluator, carNumber);
+    return NearestTrigger(evaluator, car, passed, p, rotation, carScale, blockClockMs, [&](const TriggerPlace &place) {
+        const double coarse = place.BoxDistance(p.x, p.y, p.z) - car.radius * carScale;
+        return coarse > 4.0 ? coarse : TriggerDistance(car, place, p, rotation, carScale);
     });
 }
 
@@ -3115,7 +3222,8 @@ __device__ DeviceSample EvaluateState(
                 ? *checkDistance
                 : distance_target::CarDistance(
                           evaluator, state.race.checkpointSlotsPassed, position,
-                          state.body.current.rotationQuat);
+                          state.body.current.rotationQuat, state.raceClips.car, state.raceClips.carScale,
+                          state.raceClips.blockClockMs);
         // (no trigger face the car could meet from here: inside one)
         if (distance >= 1e300) return result;
         result.score = 1e12 +
@@ -3294,43 +3402,44 @@ __device__ __noinline__ double DistanceAtCheck(
     const GmIso4 body = cuda::collision::detail::BodyPose(candidate.body);
     const GmVec3 &position = candidate.body.current.position;
     const Vec p{position.x, position.y, position.z};
+    const ShapesOfCar car = CarShapes(evaluator, candidate.raceClips.car);
     const auto placed = [&](std::uint32_t s) {
         return cuda::collision::detail::ShapeWorldPose(
-                evaluator.distanceShapeSources[s], shapes, candidate, body);
+                car.sources[s], shapes, candidate, body);
     };
-    return NearestTrigger(evaluator, passed, p, candidate.body.current.rotationQuat,
-                          [&](const double *trigger) {
+    const float carScale = candidate.raceClips.carScale;
+    return NearestTrigger(evaluator, car, passed, p, candidate.body.current.rotationQuat, carScale,
+                          candidate.raceClips.blockClockMs, [&](const TriggerPlace &place) {
         double coarse = 1e300;
-        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+        for (std::uint32_t s = 0u; s < car.count; ++s) {
             const GmVec3 &c = placed(s).translation;
-            const double dx = fmax(fmax(trigger[3] - c.x, 0.0), c.x - trigger[6]);
-            const double dy = fmax(fmax(trigger[4] - c.y, 0.0), c.y - trigger[7]);
-            const double dz = fmax(fmax(trigger[5] - c.z, 0.0), c.z - trigger[8]);
-            const double *shape = evaluator.distanceShapes[s];
-            coarse = fmin(coarse, sqrt(dx * dx + dy * dy + dz * dz) -
-                                          fmax(fmax(shape[7], shape[8]), shape[9]));
+            const double *shape = car.shapes[s];
+            coarse = fmin(coarse, place.BoxDistance(c.x, c.y, c.z) -
+                                          ForCarScale(fmax(fmax(shape[7], shape[8]), shape[9]), carScale));
         }
         if (coarse > 4.0) return coarse;
         double best = 1e300;
-        const std::uint32_t first = static_cast<std::uint32_t>(trigger[1]);
-        const std::uint32_t count = static_cast<std::uint32_t>(trigger[2]);
-        for (std::uint32_t s = 0u; s < evaluator.distanceShapeCount; ++s) {
+        const std::uint32_t first = static_cast<std::uint32_t>(place.trigger[1]);
+        const std::uint32_t count = static_cast<std::uint32_t>(place.trigger[2]);
+        for (std::uint32_t s = 0u; s < car.count; ++s) {
             const GmIso4 world = placed(s);
-            const double *shape = evaluator.distanceShapes[s];
+            const double *shape = car.shapes[s];
             const Vec axisX{world.rotation.basisX.x, world.rotation.basisX.y, world.rotation.basisX.z};
             const Vec axisY{world.rotation.basisY.x, world.rotation.basisY.y, world.rotation.basisY.z};
             const Vec axisZ{world.rotation.basisZ.x, world.rotation.basisZ.y, world.rotation.basisZ.z};
             const Vec centre{world.translation.x, world.translation.y, world.translation.z};
-            const Vec inverseRadii{1.0 / shape[7], 1.0 / shape[8], 1.0 / shape[9]};
+            const double radii[3] = {ForCarScale(shape[7], carScale), ForCarScale(shape[8], carScale),
+                                     ForCarScale(shape[9], carScale)};
+            const Vec inverseRadii{1.0 / radii[0], 1.0 / radii[1], 1.0 / radii[2]};
             for (std::uint32_t t = first; t < first + count; ++t) {
-                const double *triangle = evaluator.distanceTriangles[t];
                 Vec corners[3];
                 for (int c = 0; c < 3; ++c) {
-                    const Vec d = Sub({triangle[c * 3], triangle[c * 3 + 1], triangle[c * 3 + 2]}, centre);
+                    const auto corner = place.Corner(t, c);
+                    const Vec d = Sub({corner.x, corner.y, corner.z}, centre);
                     corners[c] = {Dot(axisX, d) * inverseRadii.x, Dot(axisY, d) * inverseRadii.y,
                                   Dot(axisZ, d) * inverseRadii.z};
                 }
-                best = fmin(best, UnitTriangleDistance(corners, shape + 7));
+                best = fmin(best, UnitTriangleDistance(corners, radii));
             }
         }
         return best;
@@ -4404,7 +4513,7 @@ __global__ __launch_bounds__(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(
@@ -4419,7 +4528,9 @@ __global__ __launch_bounds__(
         DistanceCheckObserver checkObserver;
         if (configuredEvaluator.kind == CudaSearchEvaluatorKind::Distance) {
             checkObserver = {&configuredEvaluator,
-                             static_cast<const CudaPackedStaticConfigurationHeader *>(configurationData),
+                             cuda::race_clips::CarConfiguration(
+                                     static_cast<const CudaPackedStaticConfigurationHeader *>(configurationData),
+                                     state),
                              &slotsBeforeStep, &checkDistance, &checks};
         }
         const cuda::physics::Status physicsStatus =
@@ -4880,7 +4991,7 @@ __global__ void RefineSearchFinishTimesKernel(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 if constexpr (SimulateStunts) {
                     cuda::stunts::ApplyRespawnPenalty(state.stunts);
@@ -5117,7 +5228,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                         static_cast<const
                                 CudaPackedStaticConfigurationHeader *>(
                                 configurationData),
-                        tick.timeMs)) {
+                        tick)) {
                 ++state.incrementalRespawnCount;
                 cuda::stunts::ApplyRespawnPenalty(
                         state.stunts);
@@ -6090,6 +6201,7 @@ struct CudaSearchExecutor::Impl {
         std::uint64_t total = 0u;
         for (std::uint32_t trigger = 0u;
              trigger < configuration.evaluator.distanceTriggerCount; ++trigger) {
+            if (configuration.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
             const std::uint64_t offset = configuration.evaluator.aroundWallsOffsets[trigger];
             around_walls::Header header;
             std::memcpy(&header, host.data() + offset, sizeof header);
@@ -7023,48 +7135,73 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
             return {};
         }
-        std::vector<CudaVehicleCollisionShape> collisionShapes(
-                packedConfiguration.collisionShapes.count);
-        const cudaError_t shapesCopyError =
-                collisionShapes.empty()
-                ? cudaSuccess
-                : cudaMemcpy(
-                          collisionShapes.data(),
-                          static_cast<const std::byte *>(
-                                  configuration.deviceStaticConfiguration) +
-                                  packedConfiguration.collisionShapes.offset,
-                          collisionShapes.size() *
-                                  sizeof(CudaVehicleCollisionShape),
-                          cudaMemcpyDeviceToHost);
-        if (shapesCopyError != cudaSuccess) {
-            if (diagnostic != nullptr) {
-                *diagnostic = CudaFailure(
-                        "reading CUDA vehicle collision shapes",
-                        shapesCopyError);
-            }
-            return {};
-        }
         // The search kernels trust the shapes to be traversal ordered
-        // spheres and ellipsoids.
-        bool eightOrderedEllipsoids = collisionShapes.size() == 8u;
-        for (std::uint32_t index = 0u;
-             index < collisionShapes.size(); ++index) {
-            const std::uint32_t type = collisionShapes[index].surfaceType;
-            const bool ellipsoid =
-                    type == static_cast<std::uint32_t>(
-                                    GmSurf::EGmSurfType::Ellipsoid);
-            if (collisionShapes[index].traversalOrder != index ||
-                (!ellipsoid &&
-                 type != static_cast<std::uint32_t>(
-                                 GmSurf::EGmSurfType::Sphere))) {
+        // spheres and ellipsoids, of every car that can be in the race.
+        bool eightOrderedEllipsoids = true;
+        bool gearedDrive = true;
+        std::uint32_t collisionShapeCount = 0u;
+        const std::uint32_t carCount =
+                std::max(packedConfiguration.raceClips.carCount, 1u);
+        for (std::uint32_t car = 0u; car < carCount; ++car) {
+            const std::byte *const deviceCar =
+                    static_cast<const std::byte *>(
+                            configuration.deviceStaticConfiguration) +
+                    car * sizeof(CudaPackedStaticConfigurationHeader);
+            CudaPackedStaticConfigurationHeader carConfiguration =
+                    packedConfiguration;
+            cudaError_t shapesCopyError = car == 0u
+                    ? cudaSuccess
+                    : cudaMemcpy(&carConfiguration, deviceCar,
+                                 sizeof(carConfiguration),
+                                 cudaMemcpyDeviceToHost);
+            std::vector<CudaVehicleCollisionShape> collisionShapes(
+                    shapesCopyError == cudaSuccess
+                            ? carConfiguration.collisionShapes.count
+                            : 0u);
+            if (!collisionShapes.empty()) {
+                shapesCopyError = cudaMemcpy(
+                        collisionShapes.data(),
+                        deviceCar + carConfiguration.collisionShapes.offset,
+                        collisionShapes.size() *
+                                sizeof(CudaVehicleCollisionShape),
+                        cudaMemcpyDeviceToHost);
+            }
+            if (shapesCopyError != cudaSuccess) {
                 if (diagnostic != nullptr) {
-                    *diagnostic =
-                            "CUDA search supports cars made of spheres "
-                            "and ellipsoids";
+                    *diagnostic = CudaFailure(
+                            "reading CUDA vehicle collision shapes",
+                            shapesCopyError);
                 }
                 return {};
             }
-            eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            eightOrderedEllipsoids =
+                    eightOrderedEllipsoids && collisionShapes.size() == 8u;
+            for (std::uint32_t index = 0u;
+                 index < collisionShapes.size(); ++index) {
+                const std::uint32_t type = collisionShapes[index].surfaceType;
+                const bool ellipsoid =
+                        type == static_cast<std::uint32_t>(
+                                        GmSurf::EGmSurfType::Ellipsoid);
+                if (collisionShapes[index].traversalOrder != index ||
+                    (!ellipsoid &&
+                     type != static_cast<std::uint32_t>(
+                                     GmSurf::EGmSurfType::Sphere))) {
+                    if (diagnostic != nullptr) {
+                        *diagnostic =
+                                "CUDA search supports cars made of spheres "
+                                "and ellipsoids";
+                    }
+                    return {};
+                }
+                eightOrderedEllipsoids = eightOrderedEllipsoids && ellipsoid;
+            }
+            collisionShapeCount =
+                    std::max(collisionShapeCount,
+                             carConfiguration.collisionShapes.count);
+            gearedDrive = gearedDrive &&
+                    carConfiguration.tuning.handlingModel ==
+                            static_cast<std::uint32_t>(
+                                    CSceneVehicleCarHandlingModel_GearedDrive);
         }
         const std::int64_t mutableFromTimeMs =
                 configuration.branchTimeMs +
@@ -7195,7 +7332,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         const std::uint64_t shapeQueryCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         const std::uint64_t surfaceHitCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
@@ -7238,10 +7375,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         // water is a third faster than the generic kernel on full GPUs; dry,
         // it is within 1% of it.
         impl->handlingSpecialization =
-                packedConfiguration.tuning.handlingModel ==
-                                static_cast<std::uint32_t>(
-                                        CSceneVehicleCarHandlingModel_GearedDrive) &&
-                        packedConfiguration.water.present
+                gearedDrive && packedConfiguration.water.present
                 ? CudaHandlingSpecialization::GearedDriveWater
                 : CudaHandlingSpecialization::Generic;
         impl->eightOrderedEllipsoids = eightOrderedEllipsoids;
@@ -7255,7 +7389,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         impl->evaluationTickCount =
                 static_cast<std::uint32_t>(evaluationTicks);
         impl->collisionShapeCount =
-                packedConfiguration.collisionShapes.count;
+                collisionShapeCount;
         impl->baselineInputsCanonical = CanonicalBaselineInputs(
                 preparedConfiguration.baselineInputs,
                 0);

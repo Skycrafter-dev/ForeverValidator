@@ -315,7 +315,7 @@ struct AloneStages {
     }
     TW_INLINE void TickEnd(model::TwinState &s, step::TickContext &t, const step::FinishSubstep &finish) {
         ls.TickEnd(s, t, finish);
-        if (clips != nullptr) model::RunRaceClips(*clips, s, ls.BodyRot(s));
+        if (clips != nullptr) model::EndClipTick(*clips, s, ls.BodyRot(s));
     }
 };
 
@@ -480,6 +480,7 @@ public:
                     if (policy_.clips != nullptr) {
                         in_.oldScale[l] = ctx_[l].in.oldScale;
                         in_.oldDamping[l] = ctx_[l].in.oldDamping;
+                        for (int a = 0; a < 3; ++a) in_.gravity[a][l] = ctx_[l].in.gravity[a];
                     }
                     wasCompleted_[l] = RaceCompleted(l);
                     tick_.wheelContacts[l] = 0u;
@@ -559,6 +560,7 @@ public:
                         for (int a = 0; a < 4; ++a) v.quat[a] = s_.quat[a][l];
                         for (int w = 0; w < 4; ++w) v.absorb[w] = s_.absorb[w][l];
                         v.placedRot = 0u;   // (a lane of `rows`)
+                        if (policy_.clips != nullptr) v.raceClips = aos_[l].raceClips;   // the car's size
                         pose = &v;
                     }
                     poses_[l] = pose;
@@ -689,6 +691,7 @@ public:
                     if (!InAos(l) && ((tfSync_ >> l) & 1u)) SyncTickOut(l);   // the speculation hooks' writes
                     ToAos(l);
                 }
+                if (ctx_[l].finishedAtStart) ToAos(l);
                 EndTick(l, evaluate, done, ln.track ? &finish_[l] : nullptr);
             }
         }
@@ -725,7 +728,7 @@ private:
         ln.inTick = false;
         const std::uint32_t tickIndex = ln.tick++;
         LaneRead<L> view;
-        view.aos = partial ? nullptr : &aos_[l];
+        view.aos = InAos(l) ? &aos_[l] : nullptr;   // (another car that a clip puts there comes in AoS)
         view.lanes = &s_;
         view.raceClips = &aos_[l].raceClips;
         view.lane = l;
@@ -918,6 +921,13 @@ private:
     }
     // The end of lane l's tick: TwinStages::TickEnd's clips, without a full AoS copy.
     void StepClips(int l) {
+        RunClips(l);
+        const model::TwinState &s = aos_[l];
+        if (policy_.clips->blocks != nullptr)
+            model::MoveBlocks(*policy_.clips, aos_[l].raceClips, InAos(l) ? s.tickMs : s_.tickMs[0][l],
+                              InAos(l) ? s.trbRouletteOriginMs : s_.trbRouletteOriginMs[0][l]);
+    }
+    void RunClips(int l) {
         if (RaceCompleted(l)) return;
         if (InAos(l)) {
             model::RunRaceClips(*policy_.clips, aos_[l], ls_[l].BodyRot(aos_[l]));
@@ -933,10 +943,18 @@ private:
         car.raceStartMs = s_.trbRouletteOriginMs[0][l];
         car.contact = (s_.contact[0][l] | s_.contact[1][l] | s_.contact[2][l] | s_.contact[3][l]) != 0u;
         car.groundedPrev = s_.groundedPrev[0][l];
+        car.magnetPull = s_.magnetPull[0][l];
+        car.freewheel = s_.freewheel[0][l];
         if (!model::RunRaceClips(*policy_.clips, aos_[l].raceClips, car)) return;
         for (int a = 0; a < 3; ++a) s_.vel[a][l] = car.vel[a];
         s_.groundedPrev[0][l] = car.groundedPrev;
+        s_.magnetPull[0][l] = car.magnetPull;
+        s_.freewheel[0][l] = car.freewheel;
         tfSync_ &= ~(1u << l);
+        if (!car.replaced) return;
+        ToAos(l);
+        for (int a = 0; a < 3; ++a) aos_[l].pos[a] = car.pos[a];
+        model::StartOtherCar(*policy_.clips, aos_[l]);
     }
 
     // The narrow paths, out of Run's hot code (few lanes): forces + integration per lane (AoS), rare; the

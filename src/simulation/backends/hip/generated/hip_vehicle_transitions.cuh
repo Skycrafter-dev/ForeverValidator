@@ -158,13 +158,20 @@ __device__ inline void ResetWheelSnapshot(State &state) {
     state.visualRotation = IdentityMatrix();
 }
 
-__device__ inline void ResetVehiclePassthrough(
+__device__ inline void ResetPassthroughFrames(
         HipCandidatePhysicsState &) {}
 
-__device__ inline void ResetVehiclePassthrough(
+__device__ inline void ResetPassthroughFrames(
         HipCandidateState &candidate) {
     ResetFrame(candidate.vehiclePassthrough.asyncCurrent);
     ResetFrame(candidate.vehiclePassthrough.asyncPrevious);
+}
+
+__device__ inline void ResetPassthroughWheels(
+        HipCandidatePhysicsState &) {}
+
+__device__ inline void ResetPassthroughWheels(
+        HipCandidateState &candidate) {
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(candidate.vehicle); ++index) {
         ResetWheelSnapshot(
@@ -204,7 +211,25 @@ __device__ inline void ResetWheel(
 }
 
 template<typename Candidate>
-__device__ inline void VehicleReset(
+__device__ inline void ResetFrames(Candidate &candidate) {
+    HipVehicleState &vehicle = candidate.vehicle;
+    ResetPassthroughFrames(candidate);
+    ResetFrame(vehicle.frameHistory.physicsPrevious);
+    ResetFrame(vehicle.frameHistory.physicsCurrent);
+    vehicle.frameHistory.physicsCurrent.vehicleEvent0Value =
+            vehicle.vehicleEvents[0].value;
+    vehicle.frameHistory.physicsPrevious.vehicleEvent0Value =
+            vehicle.vehicleEvents[0].value;
+    vehicle.frameHistory.physicsCurrent.waterSplashEventCounter =
+            vehicle.vehicleEvents[1].value;
+    vehicle.frameHistory.physicsPrevious.waterSplashEventCounter =
+            vehicle.vehicleEvents[1].value;
+}
+
+// VehicleReset without the frames, which a car that takes another one's place
+// keeps.
+template<typename Candidate>
+__device__ inline void ResetVehicleBetweenFrames(
         Candidate &candidate,
         const HipPackedStaticConfigurationHeader *configuration) {
     HipVehicleState &vehicle = candidate.vehicle;
@@ -217,17 +242,7 @@ __device__ inline void VehicleReset(
     vehicle.controls.forcedLowSpeedFriction = false;
     vehicle.water.splashPending = false;
 
-    ResetVehiclePassthrough(candidate);
-    ResetFrame(vehicle.frameHistory.physicsPrevious);
-    ResetFrame(vehicle.frameHistory.physicsCurrent);
-    vehicle.frameHistory.physicsCurrent.vehicleEvent0Value =
-            vehicle.vehicleEvents[0].value;
-    vehicle.frameHistory.physicsPrevious.vehicleEvent0Value =
-            vehicle.vehicleEvents[0].value;
-    vehicle.frameHistory.physicsCurrent.waterSplashEventCounter =
-            vehicle.vehicleEvents[1].value;
-    vehicle.frameHistory.physicsPrevious.waterSplashEventCounter =
-            vehicle.vehicleEvents[1].value;
+    ResetPassthroughWheels(candidate);
 
     vehicle.turbo.progressRatio = 0.0f;
     vehicle.turbo.type =
@@ -315,6 +330,14 @@ __device__ inline void VehicleReset(
             0.0f;
 }
 
+template<typename Candidate>
+__device__ inline void VehicleReset(
+        Candidate &candidate,
+        const HipPackedStaticConfigurationHeader *configuration) {
+    ResetFrames(candidate);
+    ResetVehicleBetweenFrames(candidate, configuration);
+}
+
 }  // namespace detail
 
 __device__ inline void ApplyControls(
@@ -360,12 +383,26 @@ __device__ inline void PrepareSteadyStep(
     RefreshPhysicalParameters(candidate);
 }
 
+__device__ inline void BeginRaceSimulation(
+        CSceneVehicleCar::SIntegration &integration) {
+    integration.updateWheelVisuals = true;
+    integration.integrateWheels = true;
+    integration.integrateEngine = true;
+    integration.zeroHorizontalSpeed = false;
+    integration.speedBlocked = false;
+    integration.speedBlockedSecondary = false;
+}
+
 template<typename Candidate>
 __device__ inline void PrepareStep(
         Candidate &candidate,
         const HipControlTick &tick,
         const HipPackedStaticConfigurationHeader *configuration) {
-    ApplyControls(candidate, tick.controls);
+    if (candidate.raceClips.missesControls != 0u) {
+        candidate.raceClips.missesControls = 0u;
+    } else {
+        ApplyControls(candidate, tick.controls);
+    }
     if ((tick.actionFlags &
          HipControlActionEstablishRaceSpawn) != 0u) {
         const GmIso4 spawn = {
@@ -384,12 +421,7 @@ __device__ inline void PrepareStep(
     }
     if ((tick.actionFlags &
          HipControlActionEnableRaceSimulation) != 0u) {
-        candidate.vehicle.integration.updateWheelVisuals = true;
-        candidate.vehicle.integration.integrateWheels = true;
-        candidate.vehicle.integration.integrateEngine = true;
-        candidate.vehicle.integration.zeroHorizontalSpeed = false;
-        candidate.vehicle.integration.speedBlocked = false;
-        candidate.vehicle.integration.speedBlockedSecondary = false;
+        BeginRaceSimulation(candidate.vehicle.integration);
     }
     if ((tick.actionFlags &
          HipControlActionResetAtRaceStart) != 0u) {
@@ -401,18 +433,15 @@ __device__ inline void PrepareStep(
     RefreshPhysicalParameters(candidate);
 }
 
+// `controls`: this step's.
 template<typename Candidate>
 __device__ inline bool Respawn(
         Candidate &candidate,
-        const HipPackedStaticConfigurationHeader *configuration) {
+        const HipPackedStaticConfigurationHeader *configuration,
+        const ReplayVehicleControlState &controls) {
     if (!candidate.race.playerSpawnLocation.present) {
         return false;
     }
-    const ReplayVehicleControlState controls = {
-            candidate.vehicle.controls.lowSpeedGateA,
-            candidate.vehicle.controls.lowSpeedGateB,
-            candidate.vehicle.controls.steeringControl,
-    };
     detail::VehicleReset(candidate, configuration);
     detail::ResetDynaState(candidate.body.current);
     detail::ResetDynaState(candidate.body.write);

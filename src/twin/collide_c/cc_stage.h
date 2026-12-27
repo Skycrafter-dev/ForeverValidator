@@ -119,7 +119,9 @@ public:
 
 class CcCollision final : public step::CollisionStage {
 public:
-    bool Init(const world::WorldPackView &view, const collide::CarShapes &car, std::string *error, const StageOptions &opt = {});
+    // sameWorld: a stage over this view whose tables this one shares (another size of the car); null: its own.
+    bool Init(const world::WorldPackView &view, const collide::CarShapes &car, std::string *error, const StageOptions &opt = {},
+              const CcCollision *sameWorld = nullptr);
 
     void Detect(const model::TwinState &s, step::SubstepContacts &out) const override;
     std::unique_ptr<step::CollisionCache> NewCache() const override;
@@ -186,18 +188,29 @@ private:
     };
     LaneConst lc_{};
     alignas(64) float irad_[3][16] = {};   // Narrow16: 1 / radius a of shape k & 7
+    const float *sphere_ = nullptr;   // car_.sphere, null when no shape is one
     unsigned bodyShapes_ = 0;   // bit k: shape k is a body shape (Filter's body test)
 
     const world::WorldPackView *view_ = nullptr;
     collide::CarShapes car_{};
     StageOptions opt_{};
     std::uint64_t id_ = 0;
-    Bvh4 bvh_;
-    FvBvh fvb_;                             // the memo's refill query (FV order, no sort)
-    std::vector<OutRec> outRec_;            // per world triangle
-    std::vector<exact::FastTri> fast_;      // per pack model triangle
-    std::vector<exact::TriVerts> verts_;    // per pack model triangle: mesh-local vertices, FV order
-    std::vector<float> modelAbs_;           // per model: max |vertex coordinate|
+    struct WorldTables {
+        Bvh4 bvh;
+        FvBvh fvb;                            // the memo's refill query (FV order, no sort)
+        std::vector<OutRec> outRec;           // per world triangle
+        std::vector<exact::FastTri> fast;     // per pack model triangle
+        std::vector<exact::TriVerts> verts;   // per pack model triangle: mesh-local vertices, FV order
+        std::vector<float> modelAbs;          // per model: max |vertex coordinate|
+    };
+    static std::shared_ptr<const WorldTables> BuildTables(const world::WorldPackView &view);
+    std::shared_ptr<const WorldTables> tables_;   // and into it:
+    const Bvh4 *bvh_ = nullptr;
+    const FvBvh *fvb_ = nullptr;
+    const OutRec *outRec_ = nullptr;
+    const exact::FastTri *fast_ = nullptr;
+    const exact::TriVerts *verts_ = nullptr;
+    const float *modelAbs_ = nullptr;
 };
 
 // FOREVERVALIDATOR_TWIN_COLLIDE values that select C's stage, and their options: c (noise), c-exact,

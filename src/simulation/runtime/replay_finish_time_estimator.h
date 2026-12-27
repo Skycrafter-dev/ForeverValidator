@@ -20,4 +20,9 @@ std::optional<forevervalidator::FinishTimeEstimate>
 RefineReplayFinishTime(const ReplayFinishSubstep &substep,
                        const ReplayFinishProbe &probe);
 
+// The race was over before the tick's first substep: a finish that moves had
+// come to the car.
+std::optional<forevervalidator::FinishTimeEstimate>
+ReplayFinishTimeAtTickStart(std::uint32_t tickTimeMs);
+
 #endif

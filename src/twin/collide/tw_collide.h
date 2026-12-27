@@ -58,13 +58,19 @@ struct CarShape {
     std::int32_t wheel;      // canonical wheel index (FL, FR, RR, RL) of a wheel shape, -1 for a body shape
 };
 
-// The car's collision shapes in FV tree order (0-3 body, 4 FL, 5 FR, 6 RL, 7 RR).
+// The car's collision shapes in FV tree order (the Stadium car: 0-3 body, 4 FL, 5 FR, 6 RL, 7 RR).
 struct CarShapes {
     static constexpr std::uint32_t kMagic = 0x53435754u;  // "TWCS"
     std::uint32_t magic = kMagic;
     std::uint32_t count = 8u;
     CarShape shape[8];
     Iso wheelRest[4];        // FV wheel restSurfacePose (car frame), canonical wheel order
+    float sphere[8] = {};    // the radius of a shape that is a sphere to FV (cc_lanes.h UnitContact), 0 of an ellipsoid
+    bool HasSpheres() const {
+        for (const float radius : sphere)
+            if (radius > 0.0f) return true;
+        return false;
+    }
 };
 
 // One ellipsoid at its world pose.
@@ -115,6 +121,7 @@ struct PreNarrow {
     const cq::Memo *memo;
     const cq::Lists *lists;
     const world::WorldPackView *view;
+    const float *sphere;              // [8] CarShapes::sphere, null without any
 };
 // A narrow phase: appends the call's merged contacts to out (n = 0 on entry), shape-major, in FV's per-shape
 // merge and order (MergeShapeTo). The default (null) is the stage's bit-exact one.
@@ -176,7 +183,9 @@ public:
 class ExactCollision final : public step::CollisionStage {
 public:
     // The view (and the pack behind it) must outlive the stage.
-    bool Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt = {});
+    // sameWorld: a stage over this view with these options whose tables this one shares (another size of the car).
+    bool Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt = {},
+              const ExactCollision *sameWorld = nullptr);
 
     void Detect(const model::TwinState &s, step::SubstepContacts &out) const override;
     std::unique_ptr<step::CollisionCache> NewCache() const override;
@@ -200,25 +209,29 @@ public:
     const CarShapes &Car() const { return car_; }
     // read-only parts for other stage forms over the same world (the batch lanes stage)
     const world::WorldPackView &View() const { return *view_; }
-    const Bvh4 &Bvh() const { return bvh_; }
-    const exact::FastTri *Fast() const { return fast_.data(); }       // per pack model triangle
-    const float *ModelAbs() const { return modelAbs_.data(); }          // per model
+    const Bvh4 &Bvh() const { return tables_->bvh; }
+    const exact::FastTri *Fast() const { return tables_->fast.data(); }       // per pack model triangle
+    const float *ModelAbs() const { return tables_->modelAbs.data(); }          // per model
     std::uint64_t Id() const { return id_; }                            // ExactCache owner key
     const CollideOptions &Options() const { return opt_; }
     std::uint64_t FrameMismatches() const { return frameMismatches_; }   // CollideOptions::checkFrames
     std::uint64_t SetupMismatches() const { return setupMismatches_; }   // CollideOptions::checkSetup
-    std::size_t Bytes() const { return bvh_.Bytes(); }
+    std::size_t Bytes() const { return tables_->bvh.Bytes(); }
 
 private:
     const world::WorldPackView *view_ = nullptr;
     CarShapes car_{};
-    Bvh4 bvh_;
     CollideOptions opt_{};
     std::uint64_t id_ = 0;                       // memo key (unique per Init)
-    std::vector<exact::FastTri> fast_;           // per pack model triangle (ModelTris index)
-    std::vector<exact::TriVerts> triVerts_;      // per pack model triangle: its mesh-local vertices, FV order
-    patch::Set patches_;                         // CollideOptions::patches
-    std::vector<float> modelAbs_;                // per model: max |vertex coordinate| (prefilter tolerance)
+    struct WorldTables {
+        Bvh4 bvh;
+        std::vector<exact::FastTri> fast;        // per pack model triangle (ModelTris index)
+        std::vector<exact::TriVerts> triVerts;   // per pack model triangle: its mesh-local vertices, FV order
+        patch::Set patches;                      // CollideOptions::patches
+        std::vector<float> modelAbs;             // per model: max |vertex coordinate| (prefilter tolerance)
+    };
+    static std::shared_ptr<const WorldTables> BuildTables(const world::WorldPackView &view, const CollideOptions &opt);
+    std::shared_ptr<const WorldTables> tables_;
     mutable std::atomic<std::uint64_t> frameMismatches_{0};   // checkFrames test mode
     mutable std::atomic<std::uint64_t> setupMismatches_{0};   // checkSetup test mode
     struct LaneConsts {   // the 8 shapes' constants, SoA (lane = shape)

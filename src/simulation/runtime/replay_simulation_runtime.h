@@ -106,9 +106,12 @@ public:
         GmQuat rotation{};
         GmVec3 position{};
         float carScale = 1.0f;
+        std::uint32_t blockClockMs = 0u;
         std::uint32_t car = 0u;
     };
     float CarScale() const;
+    // The clock that the blocks which move are placed by now.
+    std::uint32_t BlockClockMs() const;
     // ReplayVehicleSimulation::CarNumber.
     std::uint32_t CarNumber() const;
     const std::vector<ContactCheckBody> &ContactCheckBodies() const;

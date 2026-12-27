@@ -28,7 +28,7 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
     }
     const long long t0 = clock64();
     DetectCount c{};
-    DetectT<true>(w, pos, R, absorb, out, &c);
+    DetectT<true>(w, w.car, pos, R, absorb, out, &c);
     const unsigned cyc = static_cast<unsigned>(clock64() - t0);
     const unsigned mx = __reduce_max_sync(m, cyc), sum = __reduce_add_sync(m, cyc);
     unsigned v[32];
@@ -69,6 +69,11 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
         atomicAdd(&w.stats[6], static_cast<unsigned long long>(sum));
         for (int i = 7; i < 32; ++i) atomicAdd(&w.stats[i], static_cast<unsigned long long>(v[i]));
     }
+}
+
+__device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                            GpuContacts &out) {
+    DetectT<false, true>(w, car, pos, R, absorb, out, nullptr);
 }
 
 }  // namespace tw::gpu::dev

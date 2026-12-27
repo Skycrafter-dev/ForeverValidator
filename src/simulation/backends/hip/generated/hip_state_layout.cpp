@@ -557,7 +557,9 @@ HipStateConversionResult EncodeHipCandidateState(
     destination->validationSeed = validationSeed;
     destination->randomState = randomState;
     destination->controlCursor = controlCursor;
-    destination->world = source.runtime.world;
+    destination->world = {source.runtime.world.schemePeriodMs,
+                          source.runtime.world.tickTimeMs};
+    destination->raceClips.blockClockMs = source.runtime.world.blockClockMs;
     destination->incrementalRespawnCount =
             source.incrementalRespawnCount;
     if (source.runtime.finishTime.has_value()) {
@@ -567,6 +569,15 @@ HipStateConversionResult EncodeHipCandidateState(
     destination->firstStep = source.runtime.firstStep;
     destination->stuntsEnabled = source.runtime.stuntsEnabled;
     destination->raceClips.SetProgress(source.runtime.vehicle.raceClips);
+    destination->raceClips.carScale = source.runtime.vehicle.carScale;
+    destination->raceClips.gravity = source.runtime.vehicle.gravity;
+    destination->raceClips.missesControls =
+            source.runtime.vehicle.missesControls ? 1u : 0u;
+    destination->raceClips.car =
+            static_cast<std::uint16_t>(source.runtime.vehicle.carNumber);
+    std::copy(source.runtime.vehicle.parkedSetups.begin(),
+              source.runtime.vehicle.parkedSetups.end(),
+              destination->raceClips.parkedSetups);
     if (source.runtime.vehicle.raceStartTimeMs.has_value()) {
         destination->raceClips.raceStarted = 1u;
         destination->raceClips.raceStartTimeMs =
@@ -623,7 +634,9 @@ HipStateConversionResult DecodeHipCandidateState(
     }
     try {
         ReplaySimulationInstanceClone result;
-        result.runtime.world = source.world;
+        result.runtime.world = {source.world.schemePeriodMs,
+                                source.world.tickTimeMs,
+                                source.raceClips.blockClockMs};
         DecodeBody(
                 source.body, source.collisionReplacementOverflow,
                 result.runtime.body);
@@ -644,6 +657,14 @@ HipStateConversionResult DecodeHipCandidateState(
         result.runtime.firstStep = source.firstStep;
         result.runtime.stuntsEnabled = source.stuntsEnabled;
         result.runtime.vehicle.raceClips = source.raceClips.Progress();
+        result.runtime.vehicle.carNumber = source.raceClips.car;
+        result.runtime.vehicle.carScale = source.raceClips.carScale;
+        result.runtime.vehicle.gravity = source.raceClips.gravity;
+        result.runtime.vehicle.missesControls =
+                source.raceClips.missesControls != 0u;
+        std::copy(std::begin(source.raceClips.parkedSetups),
+                  std::end(source.raceClips.parkedSetups),
+                  result.runtime.vehicle.parkedSetups.begin());
         if (source.raceClips.raceStarted != 0u) {
             result.runtime.vehicle.raceStartTimeMs =
                     source.raceClips.raceStartTimeMs;

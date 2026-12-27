@@ -192,7 +192,38 @@ void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, co
     }
 }
 
-bool ExactCollision::Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt) {
+std::shared_ptr<const ExactCollision::WorldTables> ExactCollision::BuildTables(const world::WorldPackView &view, const CollideOptions &opt) {
+    auto built = std::make_shared<WorldTables>();
+    WorldTables &tables = *built;
+    tables.fast.resize(view.modelTris.size());
+    tables.triVerts.resize(view.modelTris.size());
+    tables.modelAbs.assign(view.models.size(), 0.0f);
+    for (std::size_t mi = 0; mi < view.models.size(); ++mi) {
+        const world::Model &m = view.models[mi];
+        float a = 0.0f;
+        for (int k = 0; k < 3; ++k) a = math::max(a, math::max(std::fabs(m.lo[k]), std::fabs(m.hi[k])));
+        tables.modelAbs[mi] = a;
+        for (std::uint32_t t = 0; t < m.triCount; ++t) {
+            const world::ModelTri &mt = view.modelTris[m.firstTri + t];
+            exact::V vv[3];
+            for (int c = 0; c < 3; ++c) { const world::Vec3f &p = view.modelVerts[m.firstVert + mt.v[c]]; vv[c] = exact::V{p.x, p.y, p.z}; }
+            exact::MakeFastTri(vv, &tables.fast[m.firstTri + t]);
+            tables.triVerts[m.firstTri + t] = exact::TriVerts{{vv[0], vv[1], vv[2]}};
+        }
+    }
+    if (opt.patches != kPatchOff || opt.closedWheelFace) patch::Build(view, 1e-4f, 1e-4f, &tables.patches);
+    World w;
+    w.tris.assign(view.tris.begin(), view.tris.end());
+    if (opt.excludeMovingPair)   // an empty box never overlaps a query
+        for (std::size_t i = 0; i < w.tris.size(); ++i)
+            if (view.instances[view.triInfo[i].instance].flags & world::kInstMovingPair)
+                for (int a = 0; a < 3; ++a) { w.tris[i].lo[a] = 1e30f; w.tris[i].hi[a] = -1e30f; }
+    tables.bvh.Build(w);
+    return built;
+}
+
+bool ExactCollision::Init(const world::WorldPackView &view, const CarShapes &car, std::string *error, const CollideOptions &opt,
+                          const ExactCollision *sameWorld) {
     if (car.magic != CarShapes::kMagic || car.count != 8u) {
         if (error) *error = "collide: car shapes missing or not 8";
         return false;
@@ -214,30 +245,7 @@ bool ExactCollision::Init(const world::WorldPackView &view, const CarShapes &car
     }
     static std::atomic<std::uint64_t> nextId{1};
     id_ = nextId.fetch_add(1);
-    fast_.resize(view.modelTris.size());
-    triVerts_.resize(view.modelTris.size());
-    modelAbs_.assign(view.models.size(), 0.0f);
-    for (std::size_t mi = 0; mi < view.models.size(); ++mi) {
-        const world::Model &m = view.models[mi];
-        float a = 0.0f;
-        for (int k = 0; k < 3; ++k) a = math::max(a, math::max(std::fabs(m.lo[k]), std::fabs(m.hi[k])));
-        modelAbs_[mi] = a;
-        for (std::uint32_t t = 0; t < m.triCount; ++t) {
-            const world::ModelTri &mt = view.modelTris[m.firstTri + t];
-            exact::V vv[3];
-            for (int c = 0; c < 3; ++c) { const world::Vec3f &p = view.modelVerts[m.firstVert + mt.v[c]]; vv[c] = exact::V{p.x, p.y, p.z}; }
-            exact::MakeFastTri(vv, &fast_[m.firstTri + t]);
-            triVerts_[m.firstTri + t] = exact::TriVerts{{vv[0], vv[1], vv[2]}};
-        }
-    }
-    if (opt.patches != kPatchOff || opt.closedWheelFace) patch::Build(view, 1e-4f, 1e-4f, &patches_);
-    World w;
-    w.tris.assign(view.tris.begin(), view.tris.end());
-    if (opt.excludeMovingPair)   // an empty box never overlaps a query
-        for (std::size_t i = 0; i < w.tris.size(); ++i)
-            if (view.instances[view.triInfo[i].instance].flags & world::kInstMovingPair)
-                for (int a = 0; a < 3; ++a) { w.tris[i].lo[a] = 1e30f; w.tris[i].hi[a] = -1e30f; }
-    bvh_.Build(w);
+    tables_ = sameWorld != nullptr ? sameWorld->tables_ : BuildTables(view, opt);
     return true;
 }
 
@@ -427,7 +435,7 @@ void ExactCollision::DetectShapesRef(const ShapePose shapes[8], step::SubstepCon
             q.lo[a] = ct[a] - h - eps; q.hi[a] = ct[a] + h + eps;
         }
         sc.order.clear();
-        bvh_.Query(q, [&](std::uint32_t t) { sc.order.push_back({v.triInfo[t].fvOrder, t}); });
+        tables_->bvh.Query(q, [&](std::uint32_t t) { sc.order.push_back({v.triInfo[t].fvOrder, t}); });
         if (stats) {
             stats->candidates += sc.order.size();
             std::size_t mp = 0;
@@ -807,7 +815,7 @@ const cq::Memo &ExactCollision::UpdateMemo(ExactCache &cc, const Box3 &u, Collid
         const Box3 box = Inflate(big, opt_.unionMargin);
         float origin[3];
         for (int a = 0; a < 3; ++a) origin[a] = 0.5f * (box.lo[a] + box.hi[a]);
-        cq::BuildMemo(*view_, bvh_, fast_.data(), modelAbs_.data(), box, origin, &memo.q, patches_.patchOf.empty() ? nullptr : patches_.patchOf.data());
+        cq::BuildMemo(*view_, tables_->bvh, tables_->fast.data(), tables_->modelAbs.data(), box, origin, &memo.q, tables_->patches.patchOf.empty() ? nullptr : tables_->patches.patchOf.data());
     } else {
         ++cc.reuses;
     }
@@ -847,7 +855,7 @@ bool ExactCollision::ClosedWheelFace(const ShapePose &sp, const cq::ShapeFilter 
     const std::uint32_t e0 = list[0];
     const std::uint32_t pid = m.patch[e0];
     if (pid == patch::kNoPatch || m.outf[e0].trigger || !lists.boxUniform[k] || lists.boxKey[k] != m.pkey[e0]) return false;
-    const patch::Patch &pt = patches_.patches[pid];
+    const patch::Patch &pt = tables_->patches.patches[pid];
     // in the instance's mesh-local frame (a function of the pose and the instance only, never of the cache): the
     // ellipsoid x = c + M u with c = R_m^T (t - t_m), M = R_m^T axes diag(r)
     const float *iso = m.inst[m.ref[e0].local].iso;
@@ -933,7 +941,7 @@ void ExactCollision::DetectFiltered(const ShapePose shapes[8], const Box3 &u, co
     if (stats) lap(stats->tFilter);
     if (opt_.profileStop == 1) return;
     if (opt_.narrow != nullptr) {   // another narrow phase over the same pre-narrow output (e.g. C's noise-level one)
-        const PreNarrow pre{shapes, sf, &memo.q, &memo.lists, view_};
+        const PreNarrow pre{shapes, sf, &memo.q, &memo.lists, view_, car_.HasSpheres() ? car_.sphere : nullptr};
         opt_.narrow(pre, out, stats);
         return;
     }
@@ -1005,7 +1013,7 @@ void ExactCollision::DetectFiltered(const ShapePose shapes[8], const Box3 &u, co
         if (sc.aIdx.size() < np + 4) sc.aIdx.resize(2 * np + 4);
         na = 0;
         for (std::uint32_t pi = 0; pi < np; ++pi) {
-            const std::uint32_t pt = patches_.patchOf[memo.q.ref[sc.pe[pi]].modelTri];
+            const std::uint32_t pt = tables_->patches.patchOf[memo.q.ref[sc.pe[pi]].modelTri];
             sc.pp[pi] = pt;
             if (pt == patch::kNoPatch) sc.aIdx[na++] = pi;
             else sc.so[pi].cls = kPatchM;
@@ -1018,7 +1026,7 @@ void ExactCollision::DetectFiltered(const ShapePose shapes[8], const Box3 &u, co
         for (int l = 0; l < 4; ++l) {
             fr[l] = reinterpret_cast<const float *>(&sc.frames[sc.pf[ix[l]]]);
             tv[l] = compact ? reinterpret_cast<const float *>(&memo.q.verts[sc.pe[ix[l]]])
-                            : reinterpret_cast<const float *>(&triVerts_[memo.q.ref[sc.pe[ix[l]]].modelTri]);
+                            : reinterpret_cast<const float *>(&tables_->triVerts[memo.q.ref[sc.pe[ix[l]]].modelTri]);
         }
         const lanes::I3<F4> m2u = GatherIso(fr[0], fr[1], fr[2], fr[3], 0);
         F4 pv[8];
@@ -1098,7 +1106,7 @@ void ExactCollision::DetectFiltered(const ShapePose shapes[8], const Box3 &u, co
                 while (d < nDone && done[d] != key) ++d;
                 if (d < nDone) continue;
                 if (nDone < 16) done[nDone++] = key;
-                PatchCollide(sc.frames[sc.pf[pi]], patches_, sc.pp[pi], triVerts_[patches_.patches[sc.pp[pi]].rep],
+                PatchCollide(sc.frames[sc.pf[pi]], tables_->patches, sc.pp[pi], tables_->triVerts[tables_->patches.patches[sc.pp[pi]].rep],
                              compact ? memo.q.inst[memo.q.ref[sc.pe[pi]].local].iso : v.instances[memo.q.ref[sc.pe[pi]].instance].iso,
                              compact ? sc.pe[pi] : memo.q.tri[sc.pe[pi]], &sc.raw);
                 if (stats) ++stats->patchTests;

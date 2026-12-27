@@ -625,7 +625,10 @@ using RaceAction =
 // Follows every action from every setup it can meet. False with too many.
 bool FollowActions(const std::vector<RaceAction> &actions,
                    const std::vector<RaceCarModel> &cars, RaceClipPlan &plan) {
-    plan.setups.push_back(cars.front().original);
+    for (std::uint32_t car = 0u; car < cars.size(); ++car) {
+        plan.setups.push_back(cars[car].original);
+        plan.setups.back().car = car;
+    }
     plan.sideEffects.resize(actions.size());
     for (std::size_t setup = 0u; setup < plan.setups.size(); ++setup) {
         for (std::size_t action = 0u; action < actions.size(); ++action) {
@@ -663,6 +666,14 @@ bool FollowActions(const std::vector<RaceAction> &actions,
                 plan.setups.push_back(std::move(car));
             }
         }
+    }
+    if (plan.carChanges.empty() && cars.size() != 1u) {
+        // Nothing brings the other cars into the race.
+        plan.setups.clear();
+        plan.sideEffects.clear();
+        plan.nextSetup.clear();
+        plan.carChangesOfAction.clear();
+        return FollowActions(actions, {cars.front()}, plan);
     }
     if (std::none_of(plan.carChangesOfAction.begin(),
                      plan.carChangesOfAction.end(),
@@ -706,7 +717,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                          const std::vector<RaceCarChoice> &otherCars) {
     RaceClipPlan plan;
     if (triggers.triggerGroups.size() > MaximumStartedBits ||
-        otherCars.size() >= std::numeric_limits<std::uint8_t>::max()) {
+        otherCars.size() >= MaximumRaceCars) {
         return {};
     }
     std::vector<RaceCarModel> cars{ModelOf(vehicle, vehicleName)};
@@ -872,19 +883,9 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
     return PlanForAnyCar(clips, version).Active();
 }
 
-bool RaceClipsChangeScale(const TMUnlimiterClips &clips,
-                          ETMUnlimiterVersion version) {
-    return PlanForAnyCar(clips, version).changesScale;
-}
-
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
                          ETMUnlimiterVersion version) {
     return PlanForAnyCar(clips, version).hasMagnets;
-}
-
-bool RaceClipsChangeCar(const TMUnlimiterClips &clips,
-                        ETMUnlimiterVersion version) {
-    return !PlanForAnyCar(clips, version).carChangesOfAction.empty();
 }
 
 bool RaceClipsChangeTuning(const TMUnlimiterClips &clips) {

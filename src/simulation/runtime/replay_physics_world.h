@@ -41,6 +41,7 @@ public:
     // Puts the blocks that move where they are when their clock shows this
     // time.
     void MoveBlocks(std::uint32_t clockMs) noexcept;
+    std::uint32_t BlockClockMs() const noexcept { return blockClockMs_; }
     void Step();
     void StepOptimizedCpu();
     void StepOptimizedCpuNativeBinary32(

@@ -242,14 +242,33 @@ void ReadBlockFiles(const std::vector<fs::path> &folders,
     }
 }
 
+bool HasBlockTexture(const std::vector<fs::path> &folders,
+                     const std::string &name) {
+    for (const fs::path &folder : folders) {
+        for (const fs::path &entry : Entries(folder)) {
+            if (LowerCaseName(entry) != "textures" || !IsFolder(entry)) {
+                continue;
+            }
+            for (const fs::path &file : Entries(entry)) {
+                if (file.filename().u8string() == name && !IsFolder(file)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void ReadMapFiles(const std::vector<fs::path> &folders,
                   const std::string &mapIdentifier,
-                  const std::function<void(ByteView file)> &add) {
+                  const std::function<void(ByteView file,
+                                           const std::string &path)> &add) {
     static MapIdentifiers identifiers;
     if (mapIdentifier.empty()) return;
     for (const fs::path &folder : folders) {
         ForEachFile(folder, ".challenge.gbx", [&](const fs::path &file) {
-            if (identifiers.Of(file) == mapIdentifier) ReadFile(file, add);
+            if (identifiers.Of(file) != mapIdentifier) return;
+            ReadFile(file, [&](ByteView bytes) { add(bytes, file.u8string()); });
         });
     }
 }

@@ -600,7 +600,7 @@ void CcCollision::GridMem() const {
                 if (!found) continue;
                 const uint32_t inst = v.triInfo[t].instance;
                 tmp.clear();
-                BoxList(v, fvb_, blo, bhi, R, &tmp, &tests, [&](const cq::Ref &rf) { return form == 0 || rf.instance == inst; });
+                BoxList(v, *fvb_, blo, bhi, R, &tmp, &tests, [&](const cq::Ref &rf) { return form == 0 || rf.instance == inst; });
                 inv[form] += 1.0 / double(std::max<std::size_t>(1, tmp.size()));
                 ++got;
             }
@@ -627,7 +627,7 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
     using namespace gridstats;
     Local &loc = Loc();
     WorldLocal &wl = loc.worlds[this];
-    wl.key = static_cast<uint32_t>(fvb_.Size());
+    wl.key = static_cast<uint32_t>(fvb_->Size());
     Row &row = wl.row;
     Front16Scratch &fs = Front16Scratch_();
     const PassSurvivors &ps = fs.pass;
@@ -663,7 +663,7 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                 long ix[3];
                 CellOf(p, kCell[s], ix);
                 uint32_t n;
-                const uint32_t *lst = GetList(wl.wheel[s], v, fvb_, ix, kCell[s], Rw, &n);
+                const uint32_t *lst = GetList(wl.wheel[s], v, *fvb_, ix, kCell[s], Rw, &n);
                 row.list[s] += n;
                 ++row.hist[s][std::min<uint32_t>(n, kHist)];
                 for (uint32_t key : rawRank) {
@@ -675,7 +675,7 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                 bool gen = false;
                 uint32_t insts[64];
                 for (uint32_t i = 0; i < n; ++i) {
-                    const cq::Ref &rf = fvb_.ref[lst[i]];
+                    const cq::Ref &rf = fvb_->ref[lst[i]];
                     const world::Instance &in = v.instances[rf.instance];
                     if (rf.instance != prevInst) {
                         bool seen = false;
@@ -740,11 +740,11 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                 tmp.clear();
                 const double lo[3] = {t.x, t.y, t.z}, hi[3] = {t.x, t.y, t.z};
                 uint64_t tests = 0;
-                BoxList(v, fvb_, lo, hi, Rb, &tmp, &tests, [](const cq::Ref &) { return true; });
+                BoxList(v, *fvb_, lo, hi, Rb, &tmp, &tests, [](const cq::Ref &) { return true; });
                 uint32_t left = 0;
                 for (uint32_t r : tmp) {
                     D3 tv[3];
-                    TriVerts(v, fvb_.ref[r].local, tv);
+                    TriVerts(v, fvb_->ref[r].local, tv);
                     left += !PlaneRejects(tv, pr);
                 }
                 row.len[0][k] += tmp.size();
@@ -760,11 +760,11 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                 uint32_t n, slot;
                 Lists &L = wl.body[k];
                 const std::size_t before = L.off.size();
-                const uint32_t *lst = GetList(L, v, fvb_, ix, kBodyCell, Rb, &n, &slot);
+                const uint32_t *lst = GetList(L, v, *fvb_, ix, kBodyCell, Rb, &n, &slot);
                 if (L.off.size() != before) {   // new list: its distinct planes (FV's stored planes, world, bitwise)
                     std::vector<std::array<std::uint32_t, 4>> pl;
                     for (uint32_t i = 0; i < n; ++i) {
-                        const world::TriPlane &tp = v.triPlanes[fvb_.ref[lst[i]].local];
+                        const world::TriPlane &tp = v.triPlanes[fvb_->ref[lst[i]].local];
                         std::array<std::uint32_t, 4> a;
                         std::memcpy(a.data(), &tp, 16);
                         pl.push_back(a);
@@ -775,7 +775,7 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                 uint32_t left = 0;
                 for (uint32_t i = 0; i < n; ++i) {
                     D3 tv[3];
-                    TriVerts(v, fvb_.ref[lst[i]].local, tv);
+                    TriVerts(v, fvb_->ref[lst[i]].local, tv);
                     left += !PlaneRejects(tv, pr);
                 }
                 row.len[1][k] += n;
@@ -797,7 +797,7 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                     const D3 cc{(double(ix[0]) + 0.5) * kBodyCell, (double(ix[1]) + 0.5) * kBodyCell, (double(ix[2]) + 0.5) * kBodyCell};
                     for (uint32_t i = 0; i < n; ++i) {
                         D3 tv[3], cp[12];
-                        TriVerts(v, fvb_.ref[lst[i]].local, tv);
+                        TriVerts(v, fvb_->ref[lst[i]].local, tv);
                         const int nc = ClipBox(tv, 3, lo, hi, cp);
                         for (int j = 0; j < nc; ++j) pts.push_back(cp[j]);
                         const D3 cr = Cross(tv[1] - tv[0], tv[2] - tv[0]);
@@ -863,10 +863,10 @@ void CcCollision::GridCount(std::uint32_t mask, step::CollisionCache *const *cac
                             q.lo[a] = static_cast<float>(cc[a] - rho - kPlaneTol) - 1e-3f;
                             q.hi[a] = static_cast<float>(cc[a] + rho + kPlaneTol) + 1e-3f;
                         }
-                        fvb_.Query(q, [&](std::uint32_t first, const FvBvh::Block &, unsigned mk) {
+                        fvb_->Query(q, [&](std::uint32_t first, const FvBvh::Block &, unsigned mk) {
                             for (; mk && !hit; mk &= mk - 1u) {
                                 D3 tv[3];
-                                TriVerts(v, fvb_.ref[first + static_cast<uint32_t>(__builtin_ctz(mk))].local, tv);
+                                TriVerts(v, fvb_->ref[first + static_cast<uint32_t>(__builtin_ctz(mk))].local, tv);
                                 hit = Len2(c - ClosestPtTri(c, tv[0], tv[1], tv[2])) <= (rho + kPlaneTol) * (rho + kPlaneTol);
                             }
                         });
@@ -890,7 +890,7 @@ void CcCollision::FilterTime(Memo *const *memos, std::uint32_t ready) const {
     if (ready == 0u) return;
     Local &loc = Loc();
     WorldLocal &wl = loc.worlds[this];
-    wl.key = static_cast<uint32_t>(fvb_.Size());
+    wl.key = static_cast<uint32_t>(fvb_->Size());
     Front16Scratch &fs = Front16Scratch_();
     static thread_local ShapeTable st[16];
     static thread_local Box3 u[16];

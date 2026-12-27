@@ -50,7 +50,8 @@ __device__ inline bool ForceFieldValue(
 
 __device__ inline void BeginForcePass(
         HipDynamicBodyState &body,
-        const HipPackedStaticConfigurationHeader *configuration) {
+        const HipPackedStaticConfigurationHeader *configuration,
+        const GmVec3 &magnetGravity) {
     body.write = body.current;
     GmVec3 accumulatedForce{};
     const float fieldScale =
@@ -61,7 +62,10 @@ __device__ inline void BeginForcePass(
     for (std::uint32_t index = 0u;
          index < configuration->forceFields.count; ++index) {
         GmVec3 value;
-        if (ForceFieldValue(
+        if (configuration->raceClips.hasMagnets != 0u &&
+            fields[index].type == HipForceFieldType::Uniform) {
+            AddScaled(accumulatedForce, magnetGravity, fieldScale);
+        } else if (ForceFieldValue(
                     fields[index], body.current.position, value)) {
             AddScaled(accumulatedForce, value, fieldScale);
         }

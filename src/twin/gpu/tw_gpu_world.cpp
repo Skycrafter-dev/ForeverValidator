@@ -201,29 +201,42 @@ void BuildSpatial(const std::vector<SBox> &leafBox, const std::vector<NodeQ> &le
 
 }  // namespace
 
+static CarShapesG ShapesOf(const collide::CarShapes &car) {
+    CarShapesG out{};
+    for (int k = 0; k < 8; ++k) {   // CcCollision::Init's lane constants
+        const collide::CarShape &sh = car.shape[k];
+        const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
+        for (int j = 0; j < 9; ++j) out.lr[k][j] = local.r[j];
+        for (int a = 0; a < 3; ++a) {
+            out.lt[k][a] = local.t[a];
+            out.rad[k][a] = sh.radii[a];
+            out.r2[k][a] = sh.radii[a] * sh.radii[a];
+            out.irad[k][a] = 1.0f / sh.radii[a];
+        }
+        for (int a = 0; a < 3; ++a) {   // the half extent along car axis a: sqrt(sum_i rad_i^2 lr_{i,a}^2) (lr's columns i)
+            double q = 0.0;
+            for (int i = 0; i < 3; ++i) q += double(sh.radii[i]) * sh.radii[i] * (double(local.r[3 * i + a]) * local.r[3 * i + a]);
+            out.hc[k][a] = std::nextafter(static_cast<float>(2.002 * std::sqrt(q)), 1e30f);
+        }
+        out.wheel[k] = sh.wheel;
+        out.sphere[k] = car.sphere[k];
+    }
+    return out;
+}
+
+std::vector<CarShapesG> DeviceShapes(const collide::CarShapes *cars, std::uint32_t count) {
+    std::vector<CarShapesG> shapes;
+    for (std::uint32_t car = 0; car < count; ++car) shapes.push_back(ShapesOf(cars[car]));
+    return shapes;
+}
+
 bool BuildHostWorld(const world::WorldPackView &view, const collide::CarShapes &car, HostWorld *w, std::string *error) {
     if (car.magic != collide::CarShapes::kMagic || car.count != 8u) {
         if (error) *error = "gpu world: car shapes missing or not 8";
         return false;
     }
     *w = HostWorld{};
-    for (int k = 0; k < 8; ++k) {   // CcCollision::Init's lane constants
-        const collide::CarShape &sh = car.shape[k];
-        const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
-        for (int j = 0; j < 9; ++j) w->car.lr[k][j] = local.r[j];
-        for (int a = 0; a < 3; ++a) {
-            w->car.lt[k][a] = local.t[a];
-            w->car.rad[k][a] = sh.radii[a];
-            w->car.r2[k][a] = sh.radii[a] * sh.radii[a];
-            w->car.irad[k][a] = 1.0f / sh.radii[a];
-        }
-        for (int a = 0; a < 3; ++a) {   // the half extent along car axis a: sqrt(sum_i rad_i^2 lr_{i,a}^2) (lr's columns i)
-            double q = 0.0;
-            for (int i = 0; i < 3; ++i) q += double(sh.radii[i]) * sh.radii[i] * (double(local.r[3 * i + a]) * local.r[3 * i + a]);
-            w->car.hc[k][a] = std::nextafter(static_cast<float>(2.002 * std::sqrt(q)), 1e30f);
-        }
-        w->car.wheel[k] = sh.wheel;
-    }
+    w->car = ShapesOf(car);
     w->k.dirEpsSq = exact::kDirEpsSq;
     w->k.collisionDistance = exact::kCollisionDistance;
     w->k.normalAlignment = 0.8660254f;   // cc_stage.cpp kNormalAlignment
