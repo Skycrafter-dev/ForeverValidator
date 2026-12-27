@@ -100,8 +100,7 @@ struct TMUnlimiterMapScripts {
         using forevervalidator::scripts::HostFunction;
         if (!HasProgram()) return false;
         for (const HostFunction function :
-             {HostFunction::PlayerGiveUp, HostFunction::PlayerScaleVehicle,
-              HostFunction::PickerCustomGetCamVal,
+             {HostFunction::PlayerGiveUp, HostFunction::PickerCustomGetCamVal,
               HostFunction::PickerCustomSetCamVal,
               HostFunction::RaceGetPlayerCameraPicker,
               HostFunction::RaceGetCustomCameraPicker}) {
@@ -148,6 +147,14 @@ struct TMUnlimiterMapScripts {
                Call(HostFunction::VehicleInputEventSetAnalog) ||
                Call(HostFunction::RaceGetCursorPos) ||
                Call(HostFunction::NetRaceGetCursorPos);
+    }
+    // What a recording lacks as well, but its positions can often show: random
+    // numbers, and that no server and no other players had a say.
+    bool UseRandomOrServer() const {
+        using forevervalidator::scripts::HostFunction;
+        return Call(HostFunction::MathRandUintUint) ||
+               Call(HostFunction::MathRandFloatFloat) ||
+               Call(HostFunction::RaceGetNetworkRace);
     }
     // Whether scripts can tell which clips the game itself is playing.
     bool SeesClips() const {

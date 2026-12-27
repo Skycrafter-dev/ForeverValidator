@@ -1148,6 +1148,21 @@ CudaPackedRaceScripts DescribeCudaRaceScripts(
                     static_cast<std::uint32_t>(other.materials.size()));
         }
     }
+    // On a map whose scripts change the size no setup has one of its own
+    // (RaceClipsAreSimulated).
+    if (source.raceClips.changesScale &&
+        std::all_of(source.carSetups.begin(), source.carSetups.end(),
+                    [](const CudaCarSetup &setup) {
+                        return setup.scale == 1.0f;
+                    })) {
+        packed.shapeCount =
+                static_cast<std::uint32_t>(source.collisionShapes.size());
+        for (const CudaHostStaticConfiguration &other : source.otherCars) {
+            packed.shapeCount = std::max(
+                    packed.shapeCount, static_cast<std::uint32_t>(
+                                               other.collisionShapes.size()));
+        }
+    }
     for (const std::uint32_t placement : plan.placementOfNumber) {
         if (RaceScriptsChangeBlock(plan, placement)) packed.changesBlocks = 1u;
     }
@@ -1205,9 +1220,12 @@ CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
                                       CudaPackedRaceScripts::MaximumCurveKeys;
     places.materials =
             places.keys + align(keys * sizeof(CudaTuningCurveKey) / 4u);
-    places.words = places.materials +
-                   align(packed.materialCount *
-                         sizeof(VehicleMaterialDefinition) / 4u);
+    places.shapes = places.materials +
+                    align(packed.materialCount *
+                          sizeof(VehicleMaterialDefinition) / 4u);
+    places.words = places.shapes +
+                   align(packed.shapeCount *
+                         sizeof(CudaVehicleCollisionShape) / 4u);
     return places;
 }
 

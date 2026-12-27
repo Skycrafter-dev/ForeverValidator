@@ -145,7 +145,8 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         const void *,
         const void *,
         const std::vector<CudaCandidateTimelineInput> &,
-        bool) noexcept {
+        bool,
+        const CudaPackedRaceScripts *) noexcept {
     CudaTimelineBatchResult result;
     result.status = CudaTimelineStatus::DeviceFailure;
     result.diagnostic =

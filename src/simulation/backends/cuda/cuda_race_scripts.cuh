@@ -51,6 +51,7 @@ struct RaceScriptRun {
     CudaPackedStaticConfigurationHeader *car = nullptr;
     CudaTuningCurveKey *keys = nullptr;
     VehicleMaterialDefinition *materials = nullptr;
+    CudaVehicleCollisionShape *shapes = nullptr;
     std::uint32_t setup = 0xffffffffu;  // that `car` is from
     std::uint32_t written = 0u;         // which numbers scripts wrote in it
     bool materialsWritten = false;
@@ -144,6 +145,8 @@ __device__ inline RaceScriptRun<State> Open(
     run.keys = reinterpret_cast<CudaTuningCurveKey *>(words + places.keys);
     run.materials = reinterpret_cast<VehicleMaterialDefinition *>(
             words + places.materials);
+    run.shapes = reinterpret_cast<CudaVehicleCollisionShape *>(
+            words + places.shapes);
     return run;
 }
 
@@ -166,6 +169,108 @@ __device__ inline std::uint32_t Word(
     return address < scripts::ConstantBase
             ? run.memory[(address - scripts::MemoryBase) / 4u]
             : run.program.constants[(address - scripts::ConstantBase) / 4u];
+}
+
+// Of a race's own words. The host's part is behind the scripts' variables.
+template<typename State>
+__device__ inline std::uint32_t *HostWords(
+        const RaceScriptRun<State> &run,
+        std::uint32_t offset) {
+    return run.memory + (run.packed->facts.hostMemory + offset -
+                         scripts::MemoryBase) /
+                                4u;
+}
+
+// ReplayVehicleSimulation::CarScaleOfAxes
+template<typename State>
+__device__ inline GmVec3 CarScale(
+        const RaceScriptRun<State> &run,
+        std::uint32_t setup,
+        bool *given = nullptr) {
+    const std::uint32_t *words =
+            HostWords(run, scripts::host_memory::CarScale);
+    const GmVec3 scale = {scripts::math::FloatOf(words[0]),
+                          scripts::math::FloatOf(words[1]),
+                          scripts::math::FloatOf(words[2])};
+    const bool own = scale.x != 0.0f || scale.y != 0.0f || scale.z != 0.0f;
+    if (given != nullptr) *given = own;
+    if (own) return scale;
+    const float ofSetup = run.first[setup].carScale;
+    return {ofSetup, ofSetup, ofSetup};
+}
+
+// ReplayVehicleCollisionModel::SetScale and
+// ReplayVehicleSimulation::SetWheelScale in the car's configuration, which has
+// the numbers of its setup.
+template<typename State>
+__device__ __noinline__ void ScaleCar(RaceScriptRun<State> &run) {
+    if (run.packed->shapeCount == 0u) return;
+    const CudaPackedStaticConfigurationHeader *from = run.first + run.setup;
+    CudaPackedStaticConfigurationHeader &car = *run.car;
+    const CudaVehicleCollisionShape *made =
+            tuning::Section<CudaVehicleCollisionShape>(from,
+                                                       from->collisionShapes);
+    car.wheels = from->wheels;
+    car.carScale = from->carScale;
+    bool given = false;
+    const GmVec3 scale = CarScale(run, run.setup, &given);
+    if (!given) {
+        car.collisionShapes.offset =
+                reinterpret_cast<std::uint64_t>(made) -
+                reinterpret_cast<std::uint64_t>(run.car);
+        return;
+    }
+    // A sphere stays one, and so does a wheel's radius.
+    const float largest = fmaxf(fmaxf(scale.x, scale.y), scale.z);
+    car.carScale = largest;
+    const std::uint32_t count = from->collisionShapes.count;
+    // A shape comes behind the one it hangs on in the archive's order.
+    for (std::uint32_t order = 0u; order < count; ++order) {
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            if (made[index].archiveOrder != order) continue;
+            CudaVehicleCollisionShape &shape = run.shapes[index];
+            shape = made[index];
+            const bool sphere =
+                    shape.surfaceType ==
+                    static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
+            GmVec3 &radii = shape.localBounds.halfExtents;
+            radii = sphere ? GmVec3{radii.x * largest, radii.y * largest,
+                                    radii.z * largest}
+                           : GmVec3{radii.x * scale.x, radii.y * scale.y,
+                                    radii.z * scale.z};
+            if (shape.wheelIndex == UINT32_MAX) {
+                GmVec3 &position = shape.localPose.translation;
+                position = {position.x * scale.x, position.y * scale.y,
+                            position.z * scale.z};
+            }
+            shape.bodyPose =
+                    shape.parentShapeIndex == UINT32_MAX
+                            ? shape.localPose
+                            : collision::detail::Compose(
+                                      shape.localPose,
+                                      run.shapes[shape.parentShapeIndex]
+                                              .bodyPose);
+        }
+    }
+    car.collisionShapes.offset =
+            reinterpret_cast<std::uint64_t>(run.shapes) -
+            reinterpret_cast<std::uint64_t>(run.car);
+    for (std::uint32_t index = 0u;
+         index < VehicleWheelSetDefinition::OfficialWheelCount; ++index) {
+        auto &wheel = const_cast<VehicleWheelDefinition &>(
+                facts::Wheel(run.car, index));
+        GmVec3 &point = wheel.restSurfacePose.translation;
+        point = {point.x * scale.x, point.y * scale.y, point.z * scale.z};
+        wheel.rollingRadius *= largest;
+    }
+}
+
+// ReplayVehicleSimulation::InstallScale
+template<typename State>
+__device__ inline void InstallScale(RaceScriptRun<State> &run) {
+    if (run.packed->shapeCount == 0u) return;
+    ScaleCar(run);
+    race_clips::detail::InstallSetup(*run.candidate, run.car);
 }
 
 // The setup's own numbers.
@@ -216,6 +321,7 @@ __device__ __noinline__ void TakeSetup(
     }
     run.setup = setup;
     run.written = 0u;
+    ScaleCar(run);
 }
 
 // ReplayVehicleMaterials::SetNumbers
@@ -510,6 +616,7 @@ public:
             if ((axes & 4u) != 0u) state.gravity.z = setup->gravity.z;
         }
         InstallTuning(run_, state.setup);
+        if (update.setup) InstallScale(run_);
         if (update.body != RaceCarUpdate::NoBody) {
             detail::UpdateBody(run_, update.body, update.bodyAsOnGround);
         }
@@ -535,7 +642,12 @@ public:
     __device__ void SetGravity(const scripts::geometry::Vector &gravity) {
         candidate_.raceClips.gravity = {gravity.x, gravity.y, gravity.z};
     }
-    __device__ scripts::ScriptCarBox CarBox() const { return {}; }
+    __device__ scripts::ScriptCarBox CarBox() const {
+        const GmVec3 scale = CarScale(run_, Setup());
+        scripts::ScriptCarBox box;
+        box.scale = {scale.x, scale.y, scale.z};
+        return box;
+    }
 
     __device__ bool Block(bool blocked) {
         candidate_.vehicle.integration.speedBlocked = blocked;
@@ -604,7 +716,18 @@ public:
         return true;
     }
     __device__ bool GiveUp() { return false; }
-    __device__ bool Scale(const scripts::geometry::Vector &) { return false; }
+    __device__ bool Scale(const scripts::geometry::Vector &scale) {
+        if (scale.x == 0.0f && scale.y == 0.0f && scale.z == 0.0f) {
+            return false;
+        }
+        std::uint32_t *words =
+                HostWords(run_, scripts::host_memory::CarScale);
+        words[0] = scripts::math::BitsOf(scale.x);
+        words[1] = scripts::math::BitsOf(scale.y);
+        words[2] = scripts::math::BitsOf(scale.z);
+        InstallScale(run_);
+        return true;
+    }
     __device__ bool SetSpawnRotation(
             bool respawn,
             const scripts::geometry::Matrix &rotation) {
@@ -634,6 +757,16 @@ private:
         CudaRacePhysicsState &race = candidate_.race;
         if (!respawn) {
             race.player.previousSpawnLocation = location;
+            // ReplayVehicleScripts::KeepSpawn
+            *HostWords(run_, scripts::host_memory::SpawnSet) = 1u;
+            const std::uint32_t *from =
+                    reinterpret_cast<const std::uint32_t *>(&location);
+            std::uint32_t *kept =
+                    HostWords(run_, scripts::host_memory::Spawn);
+            for (std::uint32_t word = 0u;
+                 word < scripts::host_memory::SpawnWords; ++word) {
+                kept[word] = from[word];
+            }
             return;
         }
         race.player.currentSpawnLocation = location;
@@ -727,9 +860,10 @@ __device__ bool Respawn(RaceScriptRun<State> &run) {
     ++run.state->respawnCount;
     Race<State> race(run);
     With(run, race).Respawned();
-    run.memory[(run.packed->facts.hostMemory +
-                scripts::host_memory::TuningChanged - scripts::MemoryBase) /
-               4u] = 0u;
+    *HostWords(run, scripts::host_memory::TuningChanged) = 0u;
+    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+        HostWords(run, scripts::host_memory::CarScale)[axis] = 0u;
+    }
     // Without anything that scripts wrote.
     CudaControlTick tick;
     tick.timeMs = run.timeMs;
@@ -794,6 +928,7 @@ __device__ void RaceScriptRun<State>::TakeKept() {
     state->outOfMemory = outOfMemory;
     ownRespawns = 0u;
     detail::InstallTuning(*this, candidate->raceClips.setup);
+    detail::ScaleCar(*this);
 }
 
 // ReplayVehicleSimulation::OnWaypoint

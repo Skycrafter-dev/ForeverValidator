@@ -1,6 +1,7 @@
 #ifndef TMNF_REPLAY_VEHICLE_SIMULATION_H
 #define TMNF_REPLAY_VEHICLE_SIMULATION_H
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -92,6 +93,8 @@ public:
     bool RespawnByScript(ReplayVehicleBody &body);
     const GmIso4 &SpawnLocation(bool respawn) const;
     void SetSpawnLocation(bool respawn, const GmIso4 &location);
+    // Where scripts put the start in an earlier try, which holds for this one.
+    std::optional<GmIso4> TakeScriptSpawn(const ReplayControlTick &tick);
 
     std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
     void SetGravity(const GmVec3 &gravity) { gravity_ = gravity; }
@@ -115,8 +118,12 @@ public:
     // Of the race, before the car's own factor.
     const GmVec3 &Gravity() const { return gravity_; }
 
+    // By triggers or scripts, along the car's x, y and z.
+    GmVec3 CarScaleOfAxes() const noexcept;
+    void InstallScale() noexcept;
     float CarScale() const {
-        return HasRaceClips() ? CurrentSetup().scale : 1.0f;
+        const GmVec3 scale = CarScaleOfAxes();
+        return std::max({scale.x, scale.y, scale.z});
     }
 
     // The one that is in the race now: triggers can put another in its place.
@@ -186,7 +193,7 @@ private:
     bool TakeContact(CHmsPhysicalContact &contact) override;
     // The height of the centre of mass of the car with the installed setup.
     float CenterHeight() noexcept;
-    void SetWheelScale(float scale) noexcept;
+    void SetWheelScale(const GmVec3 &scale) noexcept;
     // Works the car's body out from a setup.
     void UpdateBody(std::uint32_t setup, bool asOnGround) noexcept;
     // Whether another car took the place of the one in the race.

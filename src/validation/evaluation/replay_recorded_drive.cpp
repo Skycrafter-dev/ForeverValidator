@@ -154,6 +154,8 @@ struct DriveRun {
     // Then also the samples up to which the car has passed as many checkpoints
     // as recorded.
     std::size_t passedSamples = 0u;
+    // RecordedDrive::scriptsStopped.
+    bool scriptsStopped = false;
 
     std::uint32_t FinishMissedByMs() const {
         return finishLateMs.has_value()
@@ -238,6 +240,7 @@ public:
         drive.bodyAsOnGround = definition_.raceClips.bodyAsOnGround;
         drive.scriptDraws = draws_;
         drive.scriptStart = definition_.raceClips.scriptStart;
+        drive.scriptsStopped = best.scriptsStopped;
         drive.repeats = Repeats(best);
         return drive;
     }
@@ -1059,6 +1062,11 @@ private:
             run.finishLateMs = FinishLateMs(tick);
         }
         run.passedSamples = wrongPass.value_or(run.exactSamples);
+        if (scripts_) {
+            const Snapshot now = session_.CaptureRuntimeClone();
+            run.scriptsStopped =
+                    now != nullptr && now->runtime.vehicle.scripts.stopped;
+        }
         driven_ += tick - first;
         return run;
     }
@@ -2511,8 +2519,12 @@ private:
         }
         std::set<std::string> known;
         std::size_t tick = 0u;
+        // A car that starts at another place says nothing about the earlier
+        // try, which can have been of any length.
         const std::size_t last =
-                std::min(best.exactSamples, samples_.size() - 1u);
+                best.exactSamples == 0u
+                        ? samples_.size() - 1u
+                        : std::min(best.exactSamples, samples_.size() - 1u);
         for (std::size_t sample = 0u; sample <= last; ++sample) {
             const std::size_t end = samples_[sample];
             if (end > tick &&
@@ -2542,6 +2554,9 @@ private:
             ScriptState memory;
             DriveRun run;
         } closest;
+        // The best of those that explain more.
+        std::optional<DriveRun> found;
+        ScriptState foundStart;
         const std::size_t count = states.size();
         const std::size_t tried = std::min(count, StartsTried + 1u);
         for (std::size_t index = 1u; index < tried && !DrivenEnough();
@@ -2557,8 +2572,12 @@ private:
             if (!Start()) break;
             DriveRun run = Follow(0u, 0u, {});
             if (Explains(best, run)) {
-                better = {true, {}, std::move(run), {}};
-                return;
+                if (!found.has_value() || IsBetter(run, *found)) {
+                    foundStart = states[at];
+                    found = std::move(run);
+                    if (Repeats(*found)) break;
+                }
+                continue;
             }
             // One with which the race ends at all can need more to be right.
             if (run.exactSamples == best.exactSamples &&
@@ -2568,19 +2587,29 @@ private:
                 closest = {definition_.raceClips.scriptStart, std::move(run)};
             }
         }
+        if (found.has_value()) {
+            definition_.raceClips.scriptStart = std::move(foundStart);
+            better = {true, {}, std::move(*found), {}};
+            return;
+        }
         definition_.raceClips.scriptStart = std::move(closest.memory);
         if (closest.run.exactSamples != 0u) {
             better = {true, {}, std::move(closest.run), {}};
         }
     }
 
-    // Where the race's memory has the last clip.
+    // A place of the race's memory (scripts::host_memory) in that of a state.
+    std::size_t RaceWord(std::uint32_t offset) const {
+        namespace scripts = forevervalidator::scripts;
+        return (definition_.raceClips.scripts->facts.hostMemory + offset -
+                scripts::MemoryBase) /
+               4u;
+    }
+    // Where it has the last clip.
     std::size_t ClipWord() const {
         namespace scripts = forevervalidator::scripts;
-        return (definition_.raceClips.scripts->facts.hostMemory +
-                scripts::host_memory::InGameClipPlayer +
-                scripts::clip_player::Clip - scripts::MemoryBase) /
-               4u;
+        return RaceWord(scripts::host_memory::InGameClipPlayer +
+                        scripts::clip_player::Clip);
     }
 
     // What ReplayVehicleScripts takes from a scriptStart.
@@ -2593,10 +2622,17 @@ private:
         const std::size_t made =
                 scripts::ScriptMemory::HeaderWords + plan.image.globalWords;
         const std::size_t clip = ClipWord();
+        const std::size_t spawn =
+                RaceWord(scripts::host_memory::SpawnSet);
+        const auto taken = [&](std::size_t index) {
+            return index < race || index >= made || index == clip ||
+                   (index >= spawn &&
+                    index <= spawn + scripts::host_memory::SpawnWords);
+        };
         std::string key;
         for (std::size_t index = scripts::ScriptMemory::HeaderWords;
              index < memory.size(); ++index) {
-            if (index >= race && index < made && index != clip) continue;
+            if (!taken(index)) continue;
             char bytes[sizeof(std::uint32_t)];
             std::memcpy(bytes, &memory[index], sizeof(bytes));
             key.append(bytes, sizeof(bytes));

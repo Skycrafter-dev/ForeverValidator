@@ -155,7 +155,10 @@ inline constexpr std::uint32_t TextStart = 8u;
 // For the vertices' places, normals and colors a list, once a script has
 // changed any: for each vertex the frame of the change and the new value.
 inline constexpr std::uint32_t Changed = 12u;
-inline constexpr std::uint32_t Bytes = 24u;
+// Where a script has put the picture, once Placed is not 0.
+inline constexpr std::uint32_t Place = 24u;
+inline constexpr std::uint32_t Placed = 72u;
+inline constexpr std::uint32_t Bytes = 76u;
 }  // namespace clip_block_state
 
 // What the car does on a kind of ground.
@@ -214,6 +217,7 @@ inline constexpr std::uint32_t Bytes = 68u;
 namespace input_record {
 inline constexpr std::uint32_t Name = 0u;  // the address of a text
 inline constexpr std::uint32_t Type = 4u;
+inline constexpr std::uint32_t FirstOfMod = 8u;  // a type: its action keys
 inline constexpr std::uint32_t Enabled = 8u;
 inline constexpr std::uint32_t Analog = 12u;
 inline constexpr std::uint32_t Bytes = 16u;
@@ -264,9 +268,17 @@ inline constexpr std::uint32_t CarPlaceWords = 12u;
 inline constexpr std::uint32_t MaterialsCar =
         CarPlaces + 2u * 4u * CarPlaceWords;
 inline constexpr std::uint32_t MaterialsChanged = MaterialsCar + 4u;
+// Where a script has put the start of the player's races, turn and position,
+// once SpawnSet is not 0. The game keeps it when the player starts again.
+inline constexpr std::uint32_t SpawnSet = MaterialsChanged + 4u;
+inline constexpr std::uint32_t Spawn = SpawnSet + 4u;
+inline constexpr std::uint32_t SpawnWords = 12u;
+// The size that a script has given the car, a factor for each of its axes.
+// All 0: none since the start.
+inline constexpr std::uint32_t CarScale = Spawn + 4u * SpawnWords;
 // Behind it: the values of those tuning numbers, the car's materials, the
 // trigger groups that the car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = MaterialsChanged + 4u;
+inline constexpr std::uint32_t Bytes = CarScale + 12u;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 28u;
 // In ScriptFacts::tuningsOfSets: the set gives the car its own materials back.

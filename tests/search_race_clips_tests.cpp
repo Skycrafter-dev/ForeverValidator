@@ -82,7 +82,7 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-13-clip-script-2.Replay.Gbx"},
         // Maps whose own scripts run each frame; the last ends the race.
         {"tmunlimiter-20-scripts.Replay.Gbx"},
-        {"tmunlimiter-20-script-start.Replay.Gbx"},
+        {"tmunlimiter-20-script-air.Replay.Gbx"},
         {"tmunlimiter-20-script-finish.Replay.Gbx", 92600u},
         // Scaled blocks: their surfaces turn otherwise than their boxes.
         {"tmunlimiter-20-scaled.Replay.Gbx"},

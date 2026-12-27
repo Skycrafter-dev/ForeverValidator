@@ -104,6 +104,10 @@ struct ReplayFileValidationResult {
     ReplayValidationMetadata metadata{};
     ReplayValidationResult validation{};
     ReplayRaceOutcome raceOutcome{};
+    // RecordedDrive::repeats and scriptsStopped, if another drive than the
+    // first one could give the recording.
+    bool repeats = true;
+    bool scriptsStopped = false;
 };
 
 using ReplayFileValidationBuild =

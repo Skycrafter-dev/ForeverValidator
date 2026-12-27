@@ -148,6 +148,7 @@ public:
         const auto uses = [&](HostFunction function) {
             return scripts.Call(function);
         };
+        readsPlaces_ = uses(HostFunction::ClipBlockGetLocation);
         readsTexts_ = uses(HostFunction::ClipBlockTextGetText);
         readsVertices_ =
                 (uses(HostFunction::ClipBlockTrianglesGetVertexCoord) ? 1u
@@ -166,15 +167,17 @@ private:
 
     FactWriter &out_;
     std::uint32_t &words_;
+    bool readsPlaces_ = false;
     bool readsTexts_ = false;
     std::uint32_t readsVertices_ = 0u;
 };
 
 void ClipWriter::WriteState(std::uint32_t at,
                             const TMUnlimiterMediaBlock &block) {
-    const bool triangles = block.type == ClipBlockTriangles;
-    if (!(readsTexts_ && block.type == ClipBlockText) &&
-        !(readsVertices_ != 0u && triangles)) {
+    const bool triangles =
+            readsVertices_ != 0u && block.type == ClipBlockTriangles;
+    if (!readsPlaces_ && !(readsTexts_ && block.type == ClipBlockText) &&
+        !triangles) {
         return;
     }
     out_.Set(at + clip_block_record::State,
