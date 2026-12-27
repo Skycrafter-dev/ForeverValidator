@@ -112,7 +112,10 @@ public:
         scripts_.RespawnedByScript();
         return true;
     }
-    bool GiveUp() { return false; }
+    bool GiveUp() {
+        vehicle_.GiveUp();
+        return true;
+    }
     bool Scale(const scripts::geometry::Vector &scale) {
         // A car of no size at all would count as one without a size of its own.
         if (scale.x == 0.0f && scale.y == 0.0f && scale.z == 0.0f) {
@@ -170,7 +173,7 @@ ReplayVehicleScripts::ReplayVehicleScripts(const RaceClipPlan &plan,
 
 template <class Action>
 void ReplayVehicleScripts::Run(ReplayVehicleBody &body, Action action) {
-    if (stopped_) return;
+    if (stopped_ || vehicle_.HasGivenUp()) return;
     Race race(*this, vehicle_, body);
     RaceScripts<Race> run(program_, plan_.scripts->facts,
                           plan_.scripts->groups.data(), tables_,
