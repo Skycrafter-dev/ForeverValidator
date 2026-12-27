@@ -9,6 +9,8 @@ const char *CudaSearchStatusName(CudaSearchStatus status) noexcept {
     case CudaSearchStatus::UnsupportedConfiguration:
         return "unsupported_configuration";
     case CudaSearchStatus::CapacityExceeded: return "capacity_exceeded";
+    case CudaSearchStatus::ScriptMemoryExceeded:
+        return "script_memory_exceeded";
     case CudaSearchStatus::Cancelled: return "cancelled";
     case CudaSearchStatus::DeviceFailure: return "device_failure";
     case CudaSearchStatus::UnsupportedPhysicsTransition:
