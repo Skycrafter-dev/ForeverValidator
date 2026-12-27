@@ -211,7 +211,8 @@ struct Reader {
         if (written == Real) {
             const std::uint32_t word = Word();
             float value = 0.0f;
-            std::memcpy(&value, &word, sizeof(value));
+            // (not std::memcpy, which cards have no version of on Windows)
+            memcpy(&value, &word, sizeof(value));
             return OfReal(value);
         }
         good = false;
