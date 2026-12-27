@@ -10,6 +10,7 @@
 #include "engine/physics/collision/gm_collision_buffer.h"
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/collision/hms_collision_manager.h"
+#include "engine/physics/collision/static_surface_placement.h"
 #include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/physics/dynamics/hms_item.h"
@@ -210,33 +211,6 @@ void CHmsCollisionManager::SGroup::ClearAllStatic() {
     staticTrees.Reset();
 }
 
-// A tree and those that hold it, up to the body's own.
-struct CHmsCollisionManager::SGroup::StaticTreePath {
-    const CPlugTree *tree;
-    const StaticTreePath *parents;
-
-    // Turns `rotation` as all of them do, in TMUnlimiter's order: not the one
-    // that places the tree.
-    void Turn(GmMat3 &rotation) const {
-        for (const StaticTreePath *step = this; step != nullptr;
-             step = step->parents) {
-            if (step->tree->HasLocalTransform()) {
-                rotation.LeftMult(step->tree->LocalIso().rotation);
-            }
-        }
-    }
-};
-
-namespace {
-
-bool SameSize(const GmBoxAligned &a, const GmBoxAligned &b) {
-    return a.halfExtents.x == b.halfExtents.x &&
-           a.halfExtents.y == b.halfExtents.y &&
-           a.halfExtents.z == b.halfExtents.z;
-}
-
-}  // namespace
-
 void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
         CHmsCorpus *corpus,
         CPlugTree *tree,
@@ -277,25 +251,7 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
     bounds.SetMult(surface->GeomBox(), iso);
     if (const std::optional<ScaledCorpusLocation> &scaled =
                 corpus->ScaledLocation()) {
-        const bool turns = scaled->turnsAll ||
-                           !SameSize(bounds, surface->GeomBox());
-        if (scaled->turnsAll) {
-            iso.rotation = scaled->rotation;
-            path.Turn(iso.rotation);
-        } else if (turns) {
-            GmMat3 trees;
-            trees.SetIdentity();
-            path.Turn(trees);
-            iso.rotation = scaled->rotation;
-            iso.rotation.LeftMult(trees);
-            GmMat3 &axes = iso.rotation;
-            axes.basisX = GmMath::Scale(axes.basisX, scaled->sign.x);
-            axes.basisY = GmMath::Scale(axes.basisY, scaled->sign.y);
-            axes.basisZ = GmMath::Scale(axes.basisZ, scaled->sign.z);
-        }
-        if (turns && scaled->boxesAgain) {
-            bounds.SetMult(surface->GeomBox(), iso);
-        }
+        PlaceScaledSurface(*scaled, path, surface->GeomBox(), iso, bounds);
     }
     staticSurfaceRecords.push_back(SColOctreeCell::Surface(
             bounds, iso, *surface, *tree, *corpus));
