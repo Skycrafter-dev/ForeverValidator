@@ -95,6 +95,8 @@ public:
     std::optional<forevervalidator::FinishTimeEstimate> FinishTime() const;
     std::optional<std::uint32_t> StuntsScore() const;
     ReplayDynaFrameState CurrentFrame() const;
+    // Where the last tick started from, as a recording has it.
+    GmVec3 RecordedPosition() const;
     // At each contact check of the last tick (each substep, once its
     // pre-collision move put the car where its contacts are looked for):
     // the world pose of each of the car's collision shapes (the collision

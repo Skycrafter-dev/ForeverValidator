@@ -34,7 +34,7 @@ bool TwinWorldSourceFromSession(const ReplaySimulationSession &session, const Re
     TwinWorldSource s;
     s.models = &session.StaticModels();
     s.definition = &definition;
-    if (!session.StartSpawnLocation(s.startSpawn)) {
+    if (!session.StartSpawnLocation(definition.startLine, s.startSpawn)) {
         if (diag) *diag = "twin world: the map has no start line spawn";
         return false;
     }
@@ -98,6 +98,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         }
         out->clipPlan = cfg->raceClips;
         out->clipPlan.nextSetup = std::move(cars.next);
+        out->clipPlan.bodySetup = std::move(cars.body);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
         out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;

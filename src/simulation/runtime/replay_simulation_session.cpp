@@ -1596,8 +1596,18 @@ const StaticSceneModelCollection &ReplaySimulationSession::StaticModels() const 
     return impl->mapScene.Models();
 }
 
-bool ReplaySimulationSession::StartSpawnLocation(GmIso4 &location) const {
-    return impl->mapScene.FirstStartLineSpawnLocation(location);
+bool ReplaySimulationSession::StartSpawnLocation(std::uint32_t startLine,
+                                                 GmIso4 &location) const {
+    return impl->mapScene.StartLineSpawnLocation(startLine, location);
+}
+
+void ReplaySimulationSession::DescribeBlocks(
+        TMUnlimiterMapScripts &scripts) const {
+    impl->mapScene.DescribeBlocks(scripts);
+}
+
+std::vector<GmIso4> ReplaySimulationSession::StartLineSpawnLocations() const {
+    return impl->mapScene.StartLineSpawnLocations();
 }
 
 std::unique_ptr<ReplaySimulationSession>
@@ -1842,7 +1852,8 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
         return result;
     }
     GmIso4 startLocation;
-    if (!impl->mapScene.FirstStartLineSpawnLocation(startLocation)) {
+    if (!impl->mapScene.StartLineSpawnLocation(
+                simulationDefinition.startLine, startLocation)) {
         result.result = ReplaySimulationRunResult::MapStartUnavailable;
         return result;
     }
@@ -2003,7 +2014,8 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
         return MapReplaySceneResult(readyResult);
     }
     GmIso4 startLocation;
-    if (!impl->mapScene.FirstStartLineSpawnLocation(startLocation)) {
+    if (!impl->mapScene.StartLineSpawnLocation(
+                simulationDefinition.startLine, startLocation)) {
         return ReplaySimulationRunResult::MapStartUnavailable;
     }
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
@@ -2136,6 +2148,11 @@ std::optional<float> ReplaySimulationSession::IntersectStaticSegment(
 void ReplaySimulationSession::SetRecordContactChecks(bool record) {
     impl->recordContactChecks = record;
     if (impl->instance.runtime) impl->instance.runtime->SetRecordContactChecks(record);
+}
+
+GmVec3 ReplaySimulationSession::RecordedPosition() const {
+    return impl->instance.runtime ? impl->instance.runtime->RecordedPosition()
+                                  : GmVec3{};
 }
 
 std::optional<ReplaySimulationStateView>

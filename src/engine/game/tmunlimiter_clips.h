@@ -2,12 +2,14 @@
 #define TMNF_TMUNLIMITER_CLIPS_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "engine/core/gm_types.h"
 #include "engine/game/replay_vehicle_tuning_definition.h"
 #include "engine/game/tmunlimiter_map.h"
+#include "engine/game/tmunlimiter_scripts.h"
 
 // MediaTracker clips a race starts, and what TMUnlimiter lets them do to the
 // car. The game itself only shows them.
@@ -140,7 +142,9 @@ struct TMUnlimiterParameterChange {
     float value = 0.0f;
     std::uint32_t natural = 0u;  // instead of `value` for a whole number
     std::string text;
+    // A curve, or a list with a number for each gear, in place of the car's own.
     ReplayTuningCurveDefinition curve;
+    std::vector<float> list;
 };
 
 struct TMUnlimiterParameterSet {
@@ -158,6 +162,18 @@ struct TMUnlimiterTriggerGroup {
     std::uint32_t enter = None;
     std::uint32_t inside = None;  // once per drawn frame
     std::uint32_t leave = None;
+
+    std::string name;
+    // Functions of the map's scripts in place of the above.
+    std::uint32_t conditionScript = None;
+    std::uint32_t enterScript = None;
+    std::uint32_t insideScript = None;
+    std::uint32_t leaveScript = None;
+
+    bool RunsScripts() const {
+        return conditionScript != None || enterScript != None ||
+               insideScript != None || leaveScript != None;
+    }
 };
 
 // An invisible box as large as one cell of the map.
@@ -166,6 +182,7 @@ struct TMUnlimiterTriggerBlock {
     std::uint8_t direction = 0u;
     TMUnlimiterBlockChange change;
     std::vector<std::uint32_t> groups;
+    std::uint32_t block = 0u;  // in TMUnlimiterMapScripts::blocks
 };
 
 struct TMUnlimiterClips {
@@ -179,11 +196,15 @@ struct TMUnlimiterClips {
     std::vector<TMUnlimiterParameterSet> parameterSets;
     std::vector<TMUnlimiterTriggerGroup> triggerGroups;
     std::vector<TMUnlimiterTriggerBlock> triggerBlocks;
+    // Null without scripts, or with ones that cannot run.
+    std::shared_ptr<const TMUnlimiterMapScripts> scripts;
     // The names of the cars the triggers may turn the player's car into.
     std::vector<std::string> cars;
 
     // Whether anything here can change a car.
-    bool Any() const { return !clips.empty() || !triggerBlocks.empty(); }
+    bool Any() const {
+        return !clips.empty() || !triggerBlocks.empty() || scripts != nullptr;
+    }
 };
 
 #endif

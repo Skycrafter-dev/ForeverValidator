@@ -361,8 +361,8 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
         const TMUnlimiterBlockShape &shape,
         TMUnlimiterBlockPart part,
         const StaticSolidPrototype &prototype) {
-    // Version 2.0 only scales the triggers, around their own origin, and leaves
-    // the helper as the game has it.
+    // Version 2.0 gives the triggers the origin and the scale of their block,
+    // and leaves the helper as the game has it.
     const bool model = part == TMUnlimiterBlockPart::Model ||
                        change.version != ETMUnlimiterVersion::V20;
     const bool only = OnlyInverted(change);
@@ -372,7 +372,8 @@ StaticSolidPrototype ChangedTMUnlimiterSolid(
     const bool noCollision =
             (change.noCollision && !only) ||
             (change.noTrigger && part == TMUnlimiterBlockPart::Trigger);
-    const bool origin = !only && model &&
+    const bool origin = !only &&
+                        (model || part == TMUnlimiterBlockPart::Trigger) &&
                         (change.origin.x != 0.0f ||
                          change.origin.y != 0.0f || change.origin.z != 0.0f);
     if (!prototype.IsValid() ||

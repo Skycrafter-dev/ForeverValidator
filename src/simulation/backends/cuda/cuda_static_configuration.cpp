@@ -760,6 +760,7 @@ bool AppendRaceClips(const RaceClipPlan &plan,
                      CudaPackedRaceClips &packed) {
     return AppendSection(plan.sideEffects, bytes, packed.sideEffects) &&
            AppendSection(plan.nextSetup, bytes, packed.nextSetup) &&
+           AppendSection(plan.bodySetup, bytes, packed.bodySetup) &&
            AppendSection(plan.clips, bytes, packed.clips) &&
            AppendSection(plan.clipAtCell, bytes, packed.clipAtCell) &&
            AppendSection(plan.boxes, bytes, packed.boxes) &&
@@ -800,6 +801,7 @@ CudaPackedStaticConfigurationHeader HeaderOfSetup(
           &header.forceFields, &header.waterOccupancy,
           &header.waterPlaneIndices, &header.waterPlanes,
           &header.raceClips.sideEffects, &header.raceClips.nextSetup,
+          &header.raceClips.bodySetup,
           &header.raceClips.clips, &header.raceClips.clipAtCell,
           &header.raceClips.boxes, &header.raceClips.boxGroups,
           &header.raceClips.groups, &header.raceClips.startDelays,

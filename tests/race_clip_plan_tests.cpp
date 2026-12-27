@@ -66,7 +66,8 @@ bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
     const GmVec3 before{1.0f, 2.0f, 3.0f};
     speedOfCar = before;
     updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, speedOfCar);
-    return updateOfCar.setup || updateOfCar.body || speedOfCar.x != before.x ||
+    return updateOfCar.setup ||
+           updateOfCar.body != RaceCarUpdate::NoBody || speedOfCar.x != before.x ||
            speedOfCar.y != before.y || speedOfCar.z != before.z;
 }
 
@@ -449,7 +450,7 @@ void Triggers() {
           "staying inside does nothing more");
     Check(Advance(plan, InCell2, 0.0f, 30u, car) && car.setup == 0u,
           "leaving resets the boost");
-    Check(!updateOfCar.body, "a boost leaves the car's body alone");
+    Check(updateOfCar.body == RaceCarUpdate::NoBody, "a boost leaves the car's body alone");
 
     triggers.triggerBlocks[0].change.version = ETMUnlimiterVersion::V20;
     triggers.triggerBlocks[0].change.offset = {0.0f, 100.0f, 0.0f};
@@ -491,7 +492,7 @@ void ParameterSets() {
     Check(plan.setups[car.setup].tuning.bodyAirResponse.solidPhysicalMass ==
                   0.5f,
           "a set runs another one by its name");
-    Check(updateOfCar.body, "another mass changes the car's body");
+    Check(updateOfCar.body == car.setup, "another mass changes the car's body");
     Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
           "the car's numbers are followed");
 
@@ -499,10 +500,11 @@ void ParameterSets() {
     changed.tuning.bodyAirResponse.solidPhysicalMass = 7.0f;
     RaceCarSideEffects effects;
     std::vector<std::uint32_t> carChanges;
-    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}},
-                         {{{}, AnyRaceCar()}}, changed, effects, carChanges) &&
-                  carChanges.empty() &&
-                  effects.updatesBody &&
+    std::optional<RaceCarSetup> body;
+    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  carChanges.empty() && body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
 
@@ -514,8 +516,8 @@ void ParameterSets() {
                                             0u, {}};
     triggers.triggerGroups[0] = {};
     triggers.triggerGroups[0].inside = 0u;
-    Check(!RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
-          "a push in every drawn frame is named");
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a push in every drawn frame is followed");
 }
 
 // Triggers that put another car in place of the race's own.
@@ -552,7 +554,8 @@ void CarChanges() {
     Advance(plan, InCell1, 0.0f, 0u, car);
     const RaceCarSetup &changed = plan.setups[car.setup];
     Check(updateOfCar.carChangeCount == 1u && updateOfCar.carChanges[0] == 1u &&
-                  updateOfCar.setup && updateOfCar.body && changed.car == 1u,
+                  updateOfCar.setup &&
+                  updateOfCar.body != RaceCarUpdate::NoBody && changed.car == 1u,
           "the other car takes the place of the first");
     Check(changed.tuning.bodyAirResponse.solidPhysicalMass == 8.0f &&
                   changed.linearSpeedCap == 100.0f,
@@ -615,10 +618,10 @@ void OtherTunings() {
     RaceClipPlan plan = build();
     RaceClipProgress car;
     Advance(plan, InCell1, 0.0f, 0u, car);
-    Check(mass(plan, car) == 10.0f && updateOfCar.body,
+    Check(mass(plan, car) == 10.0f && updateOfCar.body == car.setup,
           "the tuning of that name; factors start from its own values");
     Advance(plan, Nowhere, 0.0f, 0u, car);
-    Check(car.setup == 0u && updateOfCar.body,
+    Check(car.setup == 0u && updateOfCar.body == 0u,
           "resetting the tuning brings the usual one back");
 
     triggers.parameterSets[0].changes = {

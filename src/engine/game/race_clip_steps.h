@@ -41,6 +41,7 @@ struct RaceTriggerBox {
     // In RaceClipPlan::boxGroups.
     std::uint32_t firstGroup = 0u;
     std::uint32_t groupCount = 0u;
+    std::uint32_t block = 0u;  // in TMUnlimiterMapScripts::blocks
 };
 
 // What happens to a car in the boxes of a group. A group whose condition does
@@ -52,6 +53,16 @@ struct RaceTriggerGroup {
     std::uint32_t enter = NoAction;
     std::uint32_t inside = NoAction;
     std::uint32_t leave = NoAction;
+};
+
+// The scripts that a trigger group runs in place of its condition and its
+// parameter sets: functions of the map's program.
+struct RaceGroupScripts {
+    static constexpr std::uint32_t None = 0xffffffffu;
+    std::uint32_t condition = None;
+    std::uint32_t enter = None;
+    std::uint32_t inside = None;
+    std::uint32_t leave = None;
 };
 
 struct RaceClipProgress {
@@ -78,8 +89,10 @@ struct RaceClipProgress {
 
 // What the caller has to do to a car after AdvanceRaceClips.
 struct RaceCarUpdate {
+    static constexpr std::uint32_t NoBody = 0xffffffffu;
     bool setup = false;  // install the setup with the new number
-    bool body = false;   // work the car's body out again from its tuning
+    // Work the car's body out again, from the setup with this number.
+    std::uint32_t body = NoBody;
     // Before both: put these cars (RaceCarSetup::car) in place of the one there
     // is, one after the other.
     std::uint32_t carChangeCount = 0u;
@@ -100,6 +113,7 @@ struct RaceCarChanges {
 struct RaceClipTables {
     const RaceCarSideEffects *sideEffects = nullptr;
     const std::uint32_t *nextSetup = nullptr;
+    const std::uint32_t *bodySetup = nullptr;
     // For the same entries; both null unless a car can change into another.
     const RaceCarChanges *carChangesOfAction = nullptr;
     const std::uint8_t *carChanges = nullptr;
@@ -109,9 +123,11 @@ struct RaceClipTables {
     const std::uint32_t *boxGroups = nullptr;
     const RaceTriggerGroup *groups = nullptr;
     const std::uint8_t *startDelays = nullptr;
+    const std::uint16_t *scriptDraws = nullptr;
     std::uint32_t sideEffectCount = 0u;
     std::uint32_t boxCount = 0u;
     std::uint32_t startDelayCount = 0u;
+    std::uint32_t scriptDrawCount = 0u;
     GmVec3 cellSize{0.0f, 0.0f, 0.0f};
     GmInt3 firstCell{0, 0, 0};
     GmInt3 cellCount{0, 0, 0};
@@ -213,10 +229,12 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     speed.x += effects.addedSpeed.x;
     speed.y += effects.addedSpeed.y;
     speed.z += effects.addedSpeed.z;
-    update.body = update.body || effects.updatesBody;
     const std::uint32_t before = progress.setup;
     const std::uint32_t entry = before * tables.sideEffectCount + action;
     progress.setup = tables.nextSetup[entry];
+    if (tables.bodySetup[entry] != RaceCarUpdate::NoBody) {
+        update.body = tables.bodySetup[entry];
+    }
     update.setup = update.setup || progress.setup != before;
     if (tables.carChangesOfAction == nullptr) return;
     const RaceCarChanges &changes = tables.carChangesOfAction[entry];
@@ -329,7 +347,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
     }
     const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
                        afterSpeed.z != speed.z;
-    if (!moved && !update.setup && !update.body &&
+    if (!moved && !update.setup && update.body == RaceCarUpdate::NoBody &&
         update.carChangeCount == 0u &&
         after.started == progress.started) {
         if (progress.waited != 0u) EndCrossing(tables, progress);

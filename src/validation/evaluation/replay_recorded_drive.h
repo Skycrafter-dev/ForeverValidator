@@ -2,6 +2,7 @@
 #define TMNF_REPLAY_RECORDED_DRIVE_H
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "validation/evaluation/replay_validation_mode.h"
@@ -22,6 +23,11 @@ struct RecordedDrive {
     std::vector<std::uint8_t> clipStartDelays;
     // ReplaySimulationDefinition::ticksWithoutFrame.
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // ReplaySimulationDefinition::ticksWithMoreFrames.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
+    // RaceClipPlan::scriptDraws and scriptStart.
+    std::vector<std::uint16_t> scriptDraws;
+    std::shared_ptr<const std::vector<std::uint32_t>> scriptStart;
     // Whether the drive gives every recorded position that was looked at.
     bool repeats = false;
 };
@@ -29,8 +35,8 @@ struct RecordedDrive {
 // Returns the drive with which the recorded inputs give the most of the
 // recorded positions exactly: `simulationDefinition`'s clock and no delays when
 // they give all of them. `prepared` is the replay's map, on any backend; it is
-// not changed. Without clips and moving blocks only the part of the race that depends on the clock
-// is looked at, unless `wholeRace`.
+// not changed. Without clips and moving blocks only the part of the race that
+// depends on the clock is looked at, unless `wholeRace`.
 RecordedDrive FindRecordedDrive(
         const ReplayFile &replayFile,
         ReplayValidationMode validationMode,

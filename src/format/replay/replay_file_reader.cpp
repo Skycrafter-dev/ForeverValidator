@@ -15,6 +15,7 @@
 #include "format/archive/mw_id_archive_codec.h"
 #include "format/archive/mw_deprecated.h"
 #include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/replay/media_tracker_reader.h"
 #include "format/replay/tmunlimiter_map_reader.h"
 #include <new>
 
@@ -543,18 +544,29 @@ public:
     }
 
 private:
+    // UTF-8, as every name of the game.
     static bool IsText(Bytes bytes, std::size_t offset, std::size_t length) {
         if (!bytes.Contains(offset, length)) {
             return false;
         }
+        std::size_t following = 0u;
         for (std::size_t index = 0u; index < length; ++index) {
             const Byte character = bytes.data[offset + index];
-            if (character < 0x20u && character != '\n' && character != '\r' &&
-                character != '\t') {
+            if (following != 0u) {
+                if ((character & 0xc0u) != 0x80u) return false;
+                --following;
+            } else if (character >= 0x80u) {
+                following = (character & 0xe0u) == 0xc0u   ? 1u
+                            : (character & 0xf0u) == 0xe0u ? 2u
+                            : (character & 0xf8u) == 0xf0u ? 3u
+                                                           : 0u;
+                if (following == 0u) return false;
+            } else if (character < 0x20u && character != '\n' &&
+                       character != '\r' && character != '\t') {
                 return false;
             }
         }
-        return true;
+        return following == 0u;
     }
 
     Nat32 mode_ = 3u;
@@ -1069,7 +1081,8 @@ std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
 bool ReadChallengePostBlocks(
         Bytes bytes,
         std::size_t offset,
-        TMUnlimiterMapData *tmunlimiter) {
+        TMUnlimiterMapData *tmunlimiter,
+        std::size_t *outClips) {
     while (bytes.Contains(offset, 4u)) {
         Nat32 archivedChunkId = 0u;
         if (!bytes.ReadU32(offset, &archivedChunkId)) {
@@ -1077,6 +1090,7 @@ bool ReadChallengePostBlocks(
         }
         const Nat32 chunkId = WrapChunkId(archivedChunkId);
         if (chunkId == ChallengePostBlocksChunk) {
+            *outClips = offset;
             return true;
         }
         std::size_t next = offset + 4u;
@@ -1224,6 +1238,37 @@ bool ApplyTMUnlimiterData(
     return true;
 }
 
+// What scripts can ask about the map besides its blocks.
+bool TellScriptsAboutMap(
+        Bytes bytes,
+        std::size_t mediaTracker,
+        const ChallengeNodeTable &nodes,
+        const ChallengeBlockHeader &header,
+        TMUnlimiterClips &clips) {
+    MediaTrackerClips media;
+    const bool good = ReadMediaTracker(
+            bytes.data, bytes.size, mediaTracker,
+            [&](Nat32 node) { return nodes.IsExternal(node); }, &media);
+    auto scripts = std::make_shared<TMUnlimiterMapScripts>(*clips.scripts);
+    if (good) {
+        scripts->clips = std::move(media.race);
+        scripts->endClips = std::move(media.endRace);
+        scripts->introClip = std::move(media.intro);
+        scripts->globalClip = std::move(media.global);
+    }
+    scripts->mapName = header.mapName;
+    for (std::size_t index = 0u; index < 3u; ++index) {
+        scripts->identifiers[index] = header.mapIdentifiers[index].name;
+        scripts->identifiers[3u + index] =
+                header.decorationIdentifiers[index].name;
+    }
+    scripts->size[0] = header.size.x;
+    scripts->size[1] = header.size.y;
+    scripts->size[2] = header.size.z;
+    clips.scripts = std::move(scripts);
+    return good;
+}
+
 ReplayFileReadError ParseChallengeBody(
         Bytes challengeBody,
         const GbxBodyReferenceTable &referenceTable,
@@ -1252,9 +1297,11 @@ ReplayFileReadError ParseChallengeBody(
     auto blocks = ReadChallengeBlocks(
             challengeBody, cursor, identifiers, nodes, *header);
     TMUnlimiterMapData tmunlimiter;
+    std::size_t mediaTracker = 0u;
     if (!blocks.has_value() ||
         !ReadChallengePostBlocks(
-                challengeBody, cursor.Offset(), &tmunlimiter)) {
+                challengeBody, cursor.Offset(), &tmunlimiter,
+                &mediaTracker)) {
         return ReplayFileReadError::InvalidMap;
     }
     const std::string &decorationCollection =
@@ -1274,6 +1321,11 @@ ReplayFileReadError ParseChallengeBody(
         tmunlimiter.settings.contents |= TMUnlimiterUnknown;
     }
     TMUnlimiterClips clips = std::move(tmunlimiter.clips);
+    if (clips.scripts != nullptr &&
+        !TellScriptsAboutMap(challengeBody, mediaTracker, nodes, *header,
+                             clips)) {
+        tmunlimiter.settings.contents |= TMUnlimiterUnknown;
+    }
     if (clips.storedInTriggers) {
         tmunlimiter.settings.contents |= TMUnlimiterTriggers;
     }
@@ -1631,6 +1683,7 @@ struct GhostMetadata {
     std::optional<Nat32> raceTime;
     std::optional<Nat32> respawnCount;
     std::optional<Nat32> stuntScore;
+    std::vector<std::int32_t> checkpointTimesMs;
 };
 
 struct GhostSections {
@@ -1711,6 +1764,28 @@ void CaptureGhostMetadata(
     }
 }
 
+// A time and a score for each.
+void CaptureCheckpointTimes(Bytes bytes,
+                            std::size_t offset,
+                            std::size_t end,
+                            GhostMetadata &metadata) {
+    Nat32 count = 0u;
+    if (!bytes.ReadU32(offset + 12u, &count) ||
+        count > (end - offset - 16u) / 8u) {
+        return;
+    }
+    metadata.checkpointTimesMs.clear();
+    for (Nat32 index = 0u; index < count; ++index) {
+        Nat32 timeMs = 0u;
+        if (!bytes.ReadU32(offset + 16u + 8u * std::size_t{index}, &timeMs)) {
+            return;
+        }
+        metadata.checkpointTimesMs.push_back(static_cast<std::int32_t>(
+                std::min<Nat32>(timeMs, std::numeric_limits<
+                                                std::int32_t>::max())));
+    }
+}
+
 std::optional<std::size_t> AdvanceGhostChunk(
         Bytes bytes,
         std::size_t offset,
@@ -1744,6 +1819,8 @@ std::optional<std::size_t> AdvanceGhostChunk(
              chunkId == 0x03092008u ||
              chunkId == 0x0309200au)) {
             CaptureGhostMetadata(bytes, offset, chunkId, sections.metadata);
+        } else if (chunkId == 0x0309200bu) {
+            CaptureCheckpointTimes(bytes, offset, next, sections.metadata);
         }
     } else if (chunkId == 0x0309200cu) {
         next = offset + 8u;
@@ -1952,6 +2029,13 @@ ReplayInputActionKind DecodeInputAction(std::string_view name) {
     if (name == "_FakeIsRaceRunning") return ReplayInputActionKind::RaceRunning;
     if (name == "_FakeFinishLine") return ReplayInputActionKind::FinishLine;
     if (name == "Respawn") return ReplayInputActionKind::Respawn;
+    if (name == "Horn") return ReplayInputActionKind::Horn;
+    if (name == "TMUnlimiter_ActionKey1") {
+        return ReplayInputActionKind::TMUnlimiterKey1;
+    }
+    if (name == "TMUnlimiter_ActionKey2") {
+        return ReplayInputActionKind::TMUnlimiterKey2;
+    }
     return ReplayInputActionKind::Unmapped;
 }
 
@@ -2056,6 +2140,7 @@ ReplayFileReadError DecodeGhostInputMetadata(
         return ReplayFileReadError::InvalidRequest;
     }
     *out = ReplayInputMetadata{};
+    out->checkpointTimesMs = sections.metadata.checkpointTimesMs;
     out->durationMs = durationMs;
     out->validationSeed = validationSeed;
     if (sections.metadata.raceTime.has_value()) {

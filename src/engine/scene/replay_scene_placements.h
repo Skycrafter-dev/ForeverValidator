@@ -188,6 +188,10 @@ public:
     std::optional<GmIso4> FirstSurvivingStartLineSpawn() const;
     std::optional<GmIso4> FirstRetainedLogicalStartLineSpawn() const;
     std::optional<GmIso4> FirstStartLineSpawn() const;
+    // Of the map's own blocks.
+    const ReplaySceneBlockPlacement *Find(u32 blockInstance) const;
+    // Of every start line of the map, in the order of its blocks.
+    std::vector<GmIso4> StartLineSpawns() const;
 
 private:
     void AppendLogicalStart(const CGameCtnBlock &block);

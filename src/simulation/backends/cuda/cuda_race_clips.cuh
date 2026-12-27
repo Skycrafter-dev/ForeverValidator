@@ -28,6 +28,8 @@ __device__ inline RaceClipTables Tables(
             first, packed.sideEffects);
     tables.nextSetup = tuning::Section<std::uint32_t>(
             first, packed.nextSetup);
+    tables.bodySetup = tuning::Section<std::uint32_t>(
+            first, packed.bodySetup);
     tables.clips = tuning::Section<RaceClip>(first, packed.clips);
     tables.clipAtCell = tuning::Section<std::int32_t>(
             first, packed.clipAtCell);
@@ -225,8 +227,8 @@ __device__ inline bool Run(
             state.gravity = configuration->gravity;
         }
     }
-    if (update.body) {
-        detail::UpdateBody(candidate, configuration);
+    if (update.body != RaceCarUpdate::NoBody) {
+        detail::UpdateBody(candidate, first + update.body);
     }
     if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
         candidate.vehicle.controls.forcedLowSpeedFriction =

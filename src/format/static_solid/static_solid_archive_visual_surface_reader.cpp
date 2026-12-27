@@ -184,7 +184,7 @@ int CGameCtnReplayStaticSolidVisualSurfaceParser::Read(
   case ArchiveChunkIdValue(CPlugVisualArchiveChunkId::VisualGeometryProvider):
     return StaticSolidArchiveVisualReader::ParseVisualGeometryProvider(
         byteStream, context_.visualProviderState, context_.materialStore,
-        context_.payload, context_.currentArchiveNode);
+        context_.payload, context_.currentArchiveNode, context_.nodeRefs);
   case TMNF_CLASS_CPlugSurface:
     return ReadVisualSurfaceBase(byteStream);
   case ArchiveChunkIdValue(CPlugVisual3DArchiveChunkId::MaterialRef):
@@ -289,6 +289,12 @@ int CGameCtnReplayStaticSolidArchiveVisualSurfaceReader::
   if (classId == TMNF_CLASS_CPlugIndexBuffer) {
     CGameCtnReplayStaticSolidIndexBufferParser indexBufferParser;
     return indexBufferParser.Read(context.byteStream, chunkId);
+  }
+  if (classId == TMNF_CLASS_CPlugVertexStream &&
+      chunkId == TMNF_CLASS_CPlugVertexStream) {
+    return StaticSolidArchiveVisualReader::ParseVertexStream(
+        context.byteStream, context.visualProviderState,
+        context.currentArchiveNode, context.nodeRefs);
   }
   if (classId == TMNF_CLASS_CPlugDecoratorSolid &&
       chunkId == TMNF_CLASS_CPlugDecoratorSolid) {

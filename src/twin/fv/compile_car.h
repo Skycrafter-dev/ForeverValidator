@@ -46,6 +46,7 @@ struct RaceClipCars {
     std::vector<Car> cars;
     std::vector<tw::model::CarForceConsts> constants;   // of each
     std::vector<std::uint32_t> next;                    // [car * actions + action], as RaceClipPlan::nextSetup
+    std::vector<std::uint32_t> body;                    // the same, as RaceClipPlan::bodySetup
     std::vector<std::uint32_t> afterRespawn;            // of each; empty: always the original car
     // TwinRaceClips::models and centreHeights; empty unless there are other car models.
     std::vector<std::uint8_t> models;

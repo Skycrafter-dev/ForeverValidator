@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,10 +33,9 @@ enum class ERaceCarFreeWheeling : std::uint32_t { Stays, Ends, Starts };
 
 struct RaceCarSideEffects {
     GmVec3 addedSpeed{0.0f, 0.0f, 0.0f};  // in the map's axes
-    // The mod works out the car's body (mass, inertia, centre and such) again.
-    // Changes that do not affect the body leave it as it is.
-    bool updatesBody = false;
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
+    // What scripts have done to the materials of the car ends.
+    bool resetsMaterials = false;
 };
 
 // A car the race can be driven with, by the name the map uses for it. The first
@@ -69,10 +69,29 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b);
 RaceCarSetup AnyRaceCar();
 
 // Applies one change of a version 2.0 parameter set. False: not simulated.
-// Each car it puts in place of the one before is added to `carChanges`.
+// Each car it puts in place of the one before is added to `carChanges`. Right
+// after some changes the mod works out the car's body (mass, inertia, centre
+// and such) again: `body` is then the car as it is at that moment.
 bool ApplyParameter(const TMUnlimiterParameterChange &change,
                     const std::vector<RaceCarModel> &cars, RaceCarSetup &car,
                     RaceCarSideEffects &effects,
-                    std::vector<std::uint32_t> &carChanges);
+                    std::vector<std::uint32_t> &carChanges,
+                    std::optional<RaceCarSetup> &body);
+
+// Whether the body of `a` is that of `b`, of which only what belongs to the
+// body itself is known to be the same: the gravity and the air's friction, that
+// the body also takes, can have changed since.
+bool SameBodyInAir(const RaceCarSetup &a, const RaceCarSetup &b);
+
+// The numbers of a tuning by where the game keeps them in its own, in bytes.
+// False for a place whose number is not simulated or no number.
+bool ReadTuningWord(const ReplayVehicleTuningDefinition &tuning,
+                    std::uint32_t offset, std::uint32_t *word);
+bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
+                     ReplayVehicleTuningDefinition &tuning);
+// The curve that the game's tuning has there, null if there is none that is
+// followed here.
+std::optional<ReplayTuningCurveDefinition> *TuningCurve(
+        std::uint32_t offset, ReplayVehicleTuningDefinition &tuning);
 
 #endif

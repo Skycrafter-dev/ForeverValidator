@@ -279,6 +279,7 @@ struct HipPackedRaceClips {
     std::uint32_t reserved = 0u;
     HipStaticConfigurationSection sideEffects{};
     HipStaticConfigurationSection nextSetup{};
+    HipStaticConfigurationSection bodySetup{};
     HipStaticConfigurationSection clips{};
     HipStaticConfigurationSection clipAtCell{};
     HipStaticConfigurationSection boxes{};

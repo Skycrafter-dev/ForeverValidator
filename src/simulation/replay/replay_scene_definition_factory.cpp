@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "engine/resources/block_info_catalog.h"
@@ -58,6 +59,45 @@ bool PrepareBlockInfo(
     return true;
 }
 
+const std::string &ZoneCollection(
+        const CatalogWaterZoneDefinition &zone,
+        const CatalogCollectionDefinition &own) {
+    return zone.collection ? *zone.collection : own.name;
+}
+
+// The names of zones repeat between environments ("Grass", "Sea").
+void AddZonesOf(const CatalogCollectionDefinition &other,
+                std::vector<CatalogWaterZoneDefinition> *zones) {
+    const std::string prefix = other.name + "\\";
+    for (CatalogWaterZoneDefinition zone : other.water->zones) {
+        zone.collection = other.name;
+        zone.identifier = prefix + zone.identifier;
+        if (zone.frontierParentIdentifier) {
+            zone.frontierParentIdentifier =
+                    prefix + *zone.frontierParentIdentifier;
+        }
+        if (zone.frontierChildIdentifier) {
+            zone.frontierChildIdentifier =
+                    prefix + *zone.frontierChildIdentifier;
+        }
+        zones->push_back(std::move(zone));
+    }
+}
+
+// TMUnlimiter gives the hills Island lost before its release a zone.
+constexpr char IslandHills[] = "IslandHills";
+
+CatalogWaterZoneDefinition IslandHillsZone() {
+    CatalogWaterZoneDefinition zone;
+    zone.identifier = "Hills2";
+    zone.blockInfoIdentifier = IslandHills;
+    zone.frontierParentIdentifier = "Grass";
+    zone.frontierChildIdentifier = "Grass";
+    zone.kind = CatalogConstructionZoneKind::Frontier;
+    zone.height = 2u;
+    return zone;
+}
+
 bool ResolveConstructionZoneDefinitions(
         const CatalogCollectionDefinition &collection,
         const BlockInfoCatalog &catalog,
@@ -99,7 +139,8 @@ bool ResolveConstructionZoneDefinitions(
                             zone.frontierChildIdentifier.has_value()))) {
                 return false;
             }
-            if (collection.defaultBaseIdentifier.has_value() &&
+            if (!zone.collection &&
+                collection.defaultBaseIdentifier.has_value() &&
                 zone.blockInfoIdentifier ==
                         *collection.defaultBaseIdentifier) {
                 if (zone.kind != CatalogConstructionZoneKind::Flat ||
@@ -110,7 +151,8 @@ bool ResolveConstructionZoneDefinitions(
             }
             const BlockInfoCatalogEntry *entry =
                     catalog.FindForIdentifierAndCollection(
-                            zone.blockInfoIdentifier, collection.name);
+                            zone.blockInfoIdentifier,
+                            ZoneCollection(zone, collection));
             CGameCtnBlockInfo *blockInfo = entry != nullptr
                     ? assets.BlockInfo(entry->asset)
                     : nullptr;
@@ -223,7 +265,8 @@ bool ResolveZoneClipDefinitions(
             }
             const BlockInfoCatalogEntry *entry = hasIdentifier
                     ? catalog.FindForIdentifierAndCollection(
-                              *zone.clipIdentifier, collection.name)
+                              *zone.clipIdentifier,
+                              ZoneCollection(zone, collection))
                     : defaultEntry;
             CGameCtnBlockInfo *base = entry != nullptr
                     ? assets.BlockInfo(entry->asset)
@@ -288,7 +331,8 @@ bool ResolveZonePylonDefinitions(
 
             const BlockInfoCatalogEntry *entry =
                     catalog.FindForIdentifierAndCollection(
-                            *zone.pylonIdentifier, collection.name);
+                            *zone.pylonIdentifier,
+                            ZoneCollection(zone, collection));
             CGameCtnBlockInfo *base = entry != nullptr
                     ? assets.BlockInfo(entry->asset)
                     : nullptr;
@@ -325,6 +369,9 @@ public:
 
 private:
     bool LoadCollection();
+    bool AddOtherZones(CatalogCollectionDefinition &own);
+    std::optional<u32> LandZoneHeight(
+            const BlockInfoCatalogEntry &terrain) const;
     bool LoadConstructionZones();
     bool LoadZoneClips();
     bool LoadZonePylons();
@@ -390,9 +437,62 @@ bool ReplaySceneDefinitionFactory::LoadCollection() {
                                    mapInput_, decorationSize->mapSize)) {
         return Fail("decoration-size");
     }
+    if (!AddOtherZones(*collection)) {
+        return Fail("other-zones");
+    }
     scene_.SetCollection(std::move(*collection));
     scene_.SetDecorationSize(*decorationSize);
     return true;
+}
+
+// TMUnlimiter 2.0 gives a map the zones of every environment. Only those the
+// map has terrain of make a difference.
+bool ReplaySceneDefinitionFactory::AddOtherZones(
+        CatalogCollectionDefinition &own) {
+    if (mapInput_.TMUnlimiter().version != ETMUnlimiterVersion::V20 ||
+        !own.water) {
+        return true;
+    }
+    std::set<std::string> others;
+    bool islandHills = false;
+    for (u32 index = 0u; index < mapInput_.BlockCount(); ++index) {
+        const CGameCtnReplayMapInputBlock &block = *mapInput_.BlockAt(index);
+        const BlockInfoCatalogEntry *entry = catalog_->FindForBlock(block);
+        if (entry == nullptr || entry->blockType > EBlockType::Frontier ||
+            (block.Change() && block.Change()->classicTerrain)) {
+            continue;
+        }
+        islandHills = islandHills || entry->identifier == IslandHills;
+        if (entry->collection != own.name) others.insert(entry->collection);
+    }
+    for (const std::string &name : others) {
+        std::optional<CatalogCollectionDefinition> other =
+                mapAssets_.Collection(name);
+        if (!other || !other->water) return false;
+        if (islandHills && name == "Island") {
+            other->water->zones.push_back(IslandHillsZone());
+        }
+        AddZonesOf(*other, &own.water->zones);
+    }
+    if (islandHills && own.name == "Island") {
+        own.water->zones.push_back(IslandHillsZone());
+    }
+    return true;
+}
+
+std::optional<u32> ReplaySceneDefinitionFactory::LandZoneHeight(
+        const BlockInfoCatalogEntry &terrain) const {
+    const auto &own = scene_.Collection();
+    if (terrain.blockType != EBlockType::Frontier || !own || !own->water) {
+        return std::nullopt;
+    }
+    for (const CatalogWaterZoneDefinition &zone : own->water->zones) {
+        if (zone.blockInfoIdentifier == terrain.identifier &&
+            ZoneCollection(zone, *own) == terrain.collection) {
+            return zone.height;
+        }
+    }
+    return std::nullopt;
 }
 
 bool ReplaySceneDefinitionFactory::LoadConstructionZones() {
@@ -506,19 +606,26 @@ bool ReplaySceneDefinitionFactory::LoadAuthoredBlocks() {
                               placement.Placement())) {
             return Fail("block-asset", &placement, catalogEntry);
         }
-        BlockInfoCatalogEntry classicEntry;
+        std::string_view zonesFrom = collectionName_;
+        BlockInfoCatalogEntry changedEntry;
         CMwNodRef<CGameCtnBlockInfo> classicInfo;
         if (customTerrain ||
             (placement.Change() && placement.Change()->classicTerrain)) {
-            classicEntry = *catalogEntry;
-            classicEntry.blockType = EBlockType::Classic;
-            classicEntry.collectionLandZoneHeight.reset();
-            catalogEntry = &classicEntry;
+            changedEntry = *catalogEntry;
+            changedEntry.blockType = EBlockType::Classic;
+            changedEntry.collectionLandZoneHeight.reset();
+            catalogEntry = &changedEntry;
             classicInfo = blockInfo->MakeClassicTerrain(!customTerrain);
             blockInfo = classicInfo.Get();
+        } else if (const std::optional<u32> height =
+                           LandZoneHeight(*catalogEntry)) {
+            changedEntry = *catalogEntry;
+            changedEntry.collectionLandZoneHeight = height;
+            catalogEntry = &changedEntry;
+            zonesFrom = changedEntry.collection;
         }
         auto definition = ReplaySceneBlockDefinition::Authored(
-                placement, *catalogEntry, collectionName_, *blockInfo);
+                placement, *catalogEntry, zonesFrom, *blockInfo);
         if (!definition) {
             return Fail("block-definition", &placement, catalogEntry);
         }

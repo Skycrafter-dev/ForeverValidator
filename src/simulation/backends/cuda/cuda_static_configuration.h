@@ -278,6 +278,7 @@ struct CudaPackedRaceClips {
     std::uint32_t reserved = 0u;
     CudaStaticConfigurationSection sideEffects{};
     CudaStaticConfigurationSection nextSetup{};
+    CudaStaticConfigurationSection bodySetup{};
     CudaStaticConfigurationSection clips{};
     CudaStaticConfigurationSection clipAtCell{};
     CudaStaticConfigurationSection boxes{};

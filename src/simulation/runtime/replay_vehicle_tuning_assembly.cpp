@@ -4,6 +4,14 @@
 
 namespace {
 
+// A TMUnlimiter map can set a number that is no model at all.
+template <typename Model, typename Number>
+Model OrUnknown(Number number) {
+  constexpr std::uint32_t Largest = 255u;
+  const auto value = static_cast<std::uint32_t>(number);
+  return static_cast<Model>(value < Largest ? value : Largest);
+}
+
 template <typename Target, typename Source>
 void CopyVisual(Target &target, const Source &source) {
   target.wheelSpeedBase = source.wheelSpeedBase;
@@ -274,9 +282,9 @@ void ReplayVehicleTuningInstallation::Install(
   tuning.lowSpeedFrictionMagnitude = definition.lowSpeedFrictionMagnitude;
   tuning.lowSpeedLinearDamping = definition.lowSpeedLinearDamping;
   tuning.wheelForceMode =
-      static_cast<CSceneVehicleCarWheelForceMode>(definition.wheelForceMode);
+      OrUnknown<CSceneVehicleCarWheelForceMode>(definition.wheelForceMode);
   tuning.handlingModel =
-      static_cast<CSceneVehicleCarHandlingModel>(definition.handlingModel);
+      OrUnknown<CSceneVehicleCarHandlingModel>(definition.handlingModel);
   CopyVisual(tuning.visual, definition.visual);
   CopySteering(tuning.steering, definition.steering);
   CopySuspension(tuning.suspension, definition.suspension);

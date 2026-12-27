@@ -1,25 +1,31 @@
 #include "simulation/runtime/replay_vehicle_simulation.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
+
+#include <forevervalidator/input_state.h>
 
 #include "engine/physics/geometry/plug_surface_material_library.h"
 #include "simulation/runtime/replay_vehicle_assembly.h"
 #include "simulation/runtime/replay_validation_spawn.h"
 #include "engine/game/replay_vehicle_dyna_definition.h"
 #include "engine/game/trackmania_race.h"
+#include "engine/scene/replay_static_scene_corpuses.h"
 #include "engine/scene/scene_vehicle_math.h"
 ReplayVehicleSimulation::ReplayVehicleSimulation(CTrackManiaRace &race)
     : race_(race) {
   vehicles_.push_back(NewVehicle());
   vehicle_ = vehicles_.front().get();
   race_.BindVehicle(&vehicle_->car);
+  race_.SetWaypointObserver(this);
 }
 
 ReplayVehicleSimulation::~ReplayVehicleSimulation() {
   vehicle_->car.DetachPhysicsItem();
   race_.BindVehicle(nullptr);
+  race_.SetWaypointObserver(nullptr);
 }
 
 ReplayVehicleSimulation::Vehicle::~Vehicle() {
@@ -101,6 +107,10 @@ void ReplayVehicleSimulation::InstallActiveTuning() {
 }
 
 void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
+  scripts_.reset();
+  for (const std::unique_ptr<Vehicle> &vehicle : vehicles_) {
+    vehicle->car.SetContactObserver(nullptr);
+  }
   clipTunings_.clear();
   raceClipProgress_ = {};
   gravity_ = RaceCarSetup{}.gravity;
@@ -123,6 +133,241 @@ void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
                                      clipTuning->unusedStruct);
     clipTunings_.push_back(std::move(clipTuning));
   }
+  if (plan.scripts != nullptr) {
+    scripts_ = std::make_unique<ReplayVehicleScripts>(plan, *this);
+    if (plan.scripts->Handles(
+            forevervalidator::scripts::ScriptEvent::VehicleCollision)) {
+      for (const std::unique_ptr<Vehicle> &vehicle : vehicles_) {
+        vehicle->car.SetContactObserver(this);
+      }
+    }
+  }
+}
+
+namespace {
+
+std::uint32_t BlockNumber(const RaceScriptPlan &plan, std::uint32_t placement) {
+  return placement < plan.numberOfPlacement.size()
+             ? plan.numberOfPlacement[placement]
+             : RaceScriptContact::UnlistedBlock;
+}
+
+} // namespace
+
+void ReplayVehicleSimulation::OnWaypoint(RaceWaypoint waypoint,
+                                         u32 raceBlockId) {
+  using namespace forevervalidator::scripts;
+  if (scripts_ == nullptr) {
+    return;
+  }
+  if (scripts_->Runs()) {
+    // The script's own doing; it raises the event.
+    passed_ = waypoint == RaceWaypoint::Finish ? ScriptWaypoint::Finish
+              : waypoint == RaceWaypoint::Lap  ? ScriptWaypoint::Lap
+                                               : ScriptWaypoint::CheckPoint;
+    return;
+  }
+  const std::uint32_t block =
+      BlockNumber(scripts_->Plan(), raceBlockId - 1u);
+  if (block == RaceScriptContact::UnlistedBlock || scriptBody_ == nullptr) {
+    return;
+  }
+  scripts_->Waypoint(waypoint == RaceWaypoint::Finish ? ScriptEvent::Finish
+                     : waypoint == RaceWaypoint::Lap  ? ScriptEvent::Lap
+                                                      : ScriptEvent::CheckPoint,
+                     block, *scriptBody_,
+                     ScriptPlayer(scriptTimeMs_, *scriptBody_));
+  InstallScriptTuning(raceClipProgress_.setup);
+}
+
+bool ReplayVehicleSimulation::TakeContact(CHmsPhysicalContact &contact) {
+  if (scriptBody_ == nullptr || contact.peer == nullptr) {
+    return false;
+  }
+  RaceScriptContact seen;
+  seen.material = contact.ownMaterial;
+  seen.normal = contact.localImpulseNormal;
+  seen.point = contact.localContactPoint;
+  seen.speed = contact.localRelativeSpeed;
+  seen.replacement = contact.replacement;
+  seen.accepted = contact.accepted ? 1u : 0u;
+  seen.otherMaterial = contact.peerMaterial;
+  const ReplayStaticCorpus *body = race_.FindBody(contact.peer);
+  if (body == nullptr) {
+    seen.block = RaceScriptContact::UnlistedBlock;
+  } else if (body->BlockInstance().has_value()) {
+    seen.block = BlockNumber(scripts_->Plan(), *body->BlockInstance());
+  } else if (body->Purpose() != StaticScenePurpose::Decoration &&
+             body->Purpose() != StaticScenePurpose::Environment) {
+    seen.block = RaceScriptContact::UnlistedBlock;
+  }
+  const u32 wheel = static_cast<u32>(
+      vehicle_->car.GetWheelFromSurfaceTree(contact.ContactTree()));
+  seen.part = wheel == UINT32_MAX ? 0u : wheel + 1u;
+
+  scriptContact_ = &contact;
+  const bool taken = scripts_->Contact(
+      seen, *scriptBody_, ScriptPlayer(scriptTimeMs_, *scriptBody_));
+  scriptContact_ = nullptr;
+  InstallScriptTuning(raceClipProgress_.setup);
+
+  contact.ownMaterial = static_cast<EPlugSurfaceMaterialId>(seen.material);
+  contact.localImpulseNormal = seen.normal;
+  contact.localContactPoint = seen.point;
+  contact.localRelativeSpeed = seen.speed;
+  contact.replacement = seen.replacement;
+  contact.accepted = seen.accepted != 0u;
+  contact.peerMaterial =
+      static_cast<EPlugSurfaceMaterialId>(seen.otherMaterial);
+  return taken;
+}
+
+std::uint32_t
+ReplayVehicleSimulation::ContactTreeLetter(bool car,
+                                           std::uint32_t index) const {
+  const CPlugTree *tree =
+      scriptContact_ == nullptr ? nullptr
+      : car                     ? scriptContact_->ContactTree()
+                                : scriptContact_->PeerCollisionTree();
+  const CMwId *id = tree != nullptr ? tree->MwGetId() : nullptr;
+  const char *name = id != nullptr ? id->GetString() : nullptr;
+  if (name == nullptr || index >= std::strlen(name)) {
+    return 0u;
+  }
+  return static_cast<unsigned char>(name[index]);
+}
+
+forevervalidator::scripts::ScriptWaypoint
+ReplayVehicleSimulation::PassBlock(std::uint32_t block) {
+  passed_ = forevervalidator::scripts::ScriptWaypoint::Nothing;
+  const std::vector<std::uint32_t> &placements =
+      scripts_->Plan().placementOfNumber;
+  if (block < placements.size() &&
+      placements[block] != TMUnlimiterScriptBlock::NoPlacement) {
+    race_.TriggerWaypoint(placements[block] + 1u);
+  }
+  return passed_;
+}
+
+void ReplayVehicleSimulation::PlaceBlock(std::uint32_t block, bool collides,
+                                         const GmIso4 *location) {
+  const std::vector<std::uint32_t> &placements =
+      scripts_->Plan().placementOfNumber;
+  if (block >= placements.size() ||
+      placements[block] == TMUnlimiterScriptBlock::NoPlacement) {
+    return;
+  }
+  if (ReplayStaticCorpus *body = race_.BodyOfBlock(placements[block])) {
+    body->SetCollision(collides);
+    body->SetLocation(location);
+  }
+}
+
+// Without a checkpoint the game starts the race again, which ends the try.
+bool ReplayVehicleSimulation::RespawnByScript(ReplayVehicleBody &body) {
+  if (race_.Progress().checkpointCount == 0u ||
+      !Respawn(scriptTimeMs_, body)) {
+    return false;
+  }
+  // The car already had the keys of the next tick, which are gone.
+  vehicle_->car.ApplyControlInput({});
+  return true;
+}
+
+const GmIso4 &ReplayVehicleSimulation::SpawnLocation(bool respawn) const {
+  return respawn ? race_.RespawnLocation() : race_.PreviousSpawnLocation();
+}
+
+void ReplayVehicleSimulation::SetSpawnLocation(bool respawn,
+                                               const GmIso4 &location) {
+  if (respawn) {
+    race_.SetRespawnLocation(location);
+  } else {
+    race_.SetPreviousSpawnLocation(location);
+  }
+}
+
+// Installs a setup's tuning with what the scripts wrote over it.
+void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
+  vehicle_->materials.SetNumbers(scripts_ == nullptr ? nullptr
+                                                     : scripts_->Materials());
+  const ReplayVehicleTuningDefinition *written =
+      scripts_ == nullptr ? nullptr : scripts_->Tuning(setup);
+  if (written == nullptr) {
+    vehicle_->tuningContainer.SetActiveTuning(TuningOf(setup));
+    return;
+  }
+  auto tuning = std::make_unique<ClipTuning>();
+  tuning->tuning.ResetToDefaults();
+  tuning->unusedStruct.ResetSimulationState();
+  tuning->installation.Install(*written, tuning->tuning, tuning->unusedStruct);
+  vehicle_->tuningContainer.SetActiveTuning(tuning->tuning);
+  scriptTuning_ = std::move(tuning);
+}
+
+bool ReplayVehicleSimulation::RunAction(std::uint32_t action,
+                                        std::uint32_t axes,
+                                        ReplayVehicleBody &body) {
+  const bool hadMagnets = CurrentSetup().magnets;
+  RaceCarUpdate update;
+  race_clips::Run(raceClips_->Tables(), action, raceClipProgress_,
+                  body.Dyna().CurrentState().linearSpeed, update);
+  PutCars(update, body);
+  const RaceCarSetup &setup = CurrentSetup();
+  if (!setup.magnets || !hadMagnets) {
+    if ((axes & 1u) != 0u) gravity_.x = setup.gravity.x;
+    if ((axes & 2u) != 0u) gravity_.y = setup.gravity.y;
+    if ((axes & 4u) != 0u) gravity_.z = setup.gravity.z;
+  }
+  InstallScriptTuning(raceClipProgress_.setup);
+  FinishUpdate(update);
+  return update.carChangeCount != 0u;
+}
+
+// The cars that take each other's place, and what the last one is like then.
+void ReplayVehicleSimulation::PutCars(const RaceCarUpdate &update,
+                                      ReplayVehicleBody &body) {
+  for (std::uint32_t index = 0u; index < update.carChangeCount; ++index) {
+    ChangeCar(update.carChanges[index], body);
+  }
+  if (update.setup) {
+    InstallCurrentSetup();
+  }
+}
+
+void ReplayVehicleSimulation::FinishUpdate(const RaceCarUpdate &update) {
+  if (update.body != RaceCarUpdate::NoBody) {
+    UpdateBody(update.body);
+  }
+  if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
+    vehicle_->car.VehicleFreeWheelingSet(
+        update.freeWheeling == ERaceCarFreeWheeling::Starts ? 1 : 0);
+  }
+}
+
+void ReplayVehicleSimulation::UpdateBodyForScripts() {
+  InstallScriptTuning(raceClipProgress_.setup);
+  UpdateBody(raceClipProgress_.setup);
+}
+
+RaceScriptPlayer
+ReplayVehicleSimulation::ScriptPlayer(std::uint32_t timeMs,
+                                      ReplayVehicleBody &body) const {
+  namespace scripts = forevervalidator::scripts;
+  RaceScriptPlayer player;
+  GmVec3 localSpeed;
+  body.Dyna().GetLocalLinearSpeed(localSpeed);
+  player.speedKmh =
+      localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale;
+  player.raceTimeMs = static_cast<std::int32_t>(RaceTimeMs(timeMs));
+  player.raceState = race_.Progress().raceCompleted ? scripts::RaceFinished
+                     : raceStartTimeMs_.has_value() ? scripts::RaceRunning
+                                                    : scripts::RaceBeforeStart;
+  player.respawnCount = scripts_->RespawnCount();
+  player.lap = race_.Progress().completedLapCount;
+  player.timeMs = timeMs;
+  player.position = body.Dyna().CurrentState().position;
+  return player;
 }
 
 CSceneVehicleCarTuning &
@@ -183,23 +428,43 @@ void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
   }
 }
 
-void ReplayVehicleSimulation::UpdateBody() noexcept {
+void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup) noexcept {
   // Version 2.0 works it out with the wheels of a car of the usual size.
   const bool usualSize =
       raceClips_->changesScale && raceClips_->WaitsForStart();
   if (usualSize) {
     SetWheelScale(1.0f);
   }
+  if (setup != raceClipProgress_.setup) {
+    InstallScriptTuning(setup);
+  }
   vehicle_->car.UpdateBodyFromTuning();
+  if (setup != raceClipProgress_.setup) {
+    InstallScriptTuning(raceClipProgress_.setup);
+  }
   if (usualSize) {
     SetWheelScale(CurrentSetup().scale);
   }
 }
+
 std::uint32_t
 ReplayVehicleSimulation::RaceTimeMs(std::uint32_t timeMs) const noexcept {
   return raceStartTimeMs_.has_value() && timeMs > *raceStartTimeMs_
              ? timeMs - *raceStartTimeMs_
              : 0u;
+}
+
+// The mod turns the gravity once per frame, before it starts clips, by the car
+// as the game draws it: between its last two places. The replay does not tell
+// when that was, so here it is right at every tick.
+void ReplayVehicleSimulation::TurnMagnets(ReplayVehicleBody &body) {
+  const RaceCarSetup &setup = CurrentSetup();
+  if (setup.magnets) {
+    gravity_ = race_clips::MagnetGravity(
+        body.Dyna().WriteState().rotation, setup.strongMagnets,
+        vehicle_->car.PreviousForwardSpeed(), setup.linearSpeedCap,
+        raceClips_->strongMagnetsOf13);
+  }
 }
 
 void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
@@ -211,43 +476,69 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
 
 bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
                                         ReplayVehicleBody &body) {
-  if (raceClips_ == nullptr || race_.Progress().raceCompleted ||
+  if (raceClips_ == nullptr || scripts_ != nullptr ||
+      race_.Progress().raceCompleted ||
       (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
     return false;
   }
   CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
   GmVec3 localSpeed;
   body.Dyna().GetLocalLinearSpeed(localSpeed);
-  const RaceCarSetup &before = CurrentSetup();
-  if (before.magnets) {
-    // The mod turns the gravity once per frame, before it starts clips, by the
-    // car as the game draws it: between its last two places. The replay does
-    // not tell when that was, so here it is right at every tick.
-    gravity_ = race_clips::MagnetGravity(
-        body.Dyna().WriteState().rotation, before.strongMagnets,
-        vehicle_->car.PreviousForwardSpeed(), before.linearSpeedCap,
-        raceClips_->strongMagnetsOf13);
-  }
+  TurnMagnets(body);
+  const bool hadMagnets = CurrentSetup().magnets;
   const RaceCarUpdate update = raceClips_->Advance(
       {state.rotation, state.position},
       localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
       RaceTimeMs(timeMs), raceClipProgress_, state.linearSpeed);
-  for (std::uint32_t index = 0u; index < update.carChangeCount; ++index) {
-    ChangeCar(update.carChanges[index], body);
+  PutCars(update, body);
+  const RaceCarSetup &setup = CurrentSetup();
+  if (update.setup && (!setup.magnets || !hadMagnets)) {
+    gravity_ = setup.gravity;
   }
-  if (update.setup) {
-    InstallCurrentSetup();
-    const RaceCarSetup &setup = CurrentSetup();
-    if (!setup.magnets || !before.magnets) gravity_ = setup.gravity;
-  }
-  if (update.body) {
-    UpdateBody();
-  }
-  if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
-    vehicle_->car.VehicleFreeWheelingSet(
-        update.freeWheeling == ERaceCarFreeWheeling::Starts ? 1 : 0);
-  }
+  FinishUpdate(update);
   return update.carChangeCount != 0u;
+}
+
+bool ReplayVehicleSimulation::HearsInputs() const {
+  return scripts_ != nullptr && !race_.Progress().raceCompleted &&
+         raceStartTimeMs_.has_value();
+}
+
+bool ReplayVehicleSimulation::RunScriptInput(const ReplayScriptInput &input,
+                                             std::uint32_t timeMs,
+                                             ReplayVehicleBody &body) {
+  RaceScriptInput seen;
+  seen.kind = static_cast<std::uint32_t>(input.kind);
+  if (input.kind == ReplayScriptInputKind::Steer ||
+      input.kind == ReplayScriptInputKind::Gas) {
+    seen.analog = -static_cast<float>(input.value) /
+                  static_cast<float>(forevervalidator::kAnalogInputScale);
+  } else {
+    seen.enabled = input.value != 0;
+  }
+  const bool handled =
+      scripts_->Input(seen, body, ScriptPlayer(timeMs, body));
+  InstallScriptTuning(raceClipProgress_.setup);
+  return handled;
+}
+
+void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
+                                              ReplayVehicleBody &body,
+                                              std::uint32_t frames) {
+  if (scripts_ == nullptr || race_.Progress().raceCompleted) {
+    return;
+  }
+  if (!raceStartTimeMs_.has_value()) {
+    if (frames != 0u) {
+      scripts_->FrameBeforeStart(body, ScriptPlayer(timeMs, body));
+    }
+    return;
+  }
+  for (std::uint32_t frame = 0u; frame < frames; ++frame) {
+    TurnMagnets(body);
+    scripts_->Frame(body, ScriptPlayer(timeMs, body));
+    InstallScriptTuning(raceClipProgress_.setup);
+  }
 }
 
 void ReplayVehicleSimulation::ResetRaceClips(ReplayVehicleBody &body) {
@@ -343,6 +634,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
       definition, definition.vehicle, tick, body, staticSceneReady);
   if (definition.otherCars.empty()) {
     PrepareRaceClips(definition.raceClips);
+    StartScripts(tick, body);
     return result;
   }
   const ReplayDynaParameters firstBody = body.CaptureDynaParameters();
@@ -360,7 +652,16 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::Start(
   body.InstallDynaParameters(firstBody);
   body.InstallPhysicalParameters(firstBody);
   PrepareRaceClips(definition.raceClips);
+  StartScripts(tick, body);
   return result;
+}
+
+void ReplayVehicleSimulation::StartScripts(const ReplayControlTick &tick,
+                                           ReplayVehicleBody &body) {
+  BeginScripts(tick.timeMs, body);
+  if (scripts_ != nullptr) {
+    scripts_->Initialise(body, tick.timeMs);
+  }
 }
 
 ReplayVehiclePreparationResult ReplayVehicleSimulation::StartVehicle(
@@ -433,8 +734,15 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::StartVehicle(
   return ReplayVehiclePreparationResult::Ready;
 }
 
+void ReplayVehicleSimulation::BeginScripts(std::uint32_t timeMs,
+                                           ReplayVehicleBody &body) {
+  scriptBody_ = &body;
+  scriptTimeMs_ = timeMs;
+}
+
 void ReplayVehicleSimulation::PrepareStep(
     const ReplayControlTick &tick, ReplayVehicleBody &body) {
+  BeginScripts(tick.timeMs, body);
   ApplyTransitionActions(tick, body);
   body.InstallPhysicalParameters(body.CaptureDynaParameters());
   RunStartTriggers(tick, body);
@@ -444,6 +752,13 @@ void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
                                                ReplayVehicleBody &body) {
   if (tick.actions.resetAtRaceStart && raceClips_ != nullptr &&
       raceClips_->WaitsForStart()) {
+    if (scripts_ != nullptr) {
+      BeginScripts(tick.timeMs, body);
+      RaceScriptPlayer player = ScriptPlayer(tick.timeMs, body);
+      player.raceState = forevervalidator::scripts::RaceBeforeStart;
+      scripts_->Event(forevervalidator::scripts::ScriptEvent::Start, body,
+                      player);
+    }
     DrawFrame(tick.timeMs, body);
   }
 }
@@ -454,11 +769,14 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
     return false;
   }
 
+  if (scripts_ != nullptr) {
+    scripts_->Respawn(body);
+  }
   const bool resetsBefore =
       raceClips_ != nullptr && raceClips_->resetsBeforeRespawn;
   if (resetsBefore) {
     ResetRaceClips(body);
-    UpdateBody();
+    UpdateBody(0u);
   }
   vehicle_->car.VehicleReset();
 
@@ -515,6 +833,9 @@ void ReplayVehicleSimulation::CaptureRuntimeClone(
     clone.raceStartTimeMs = raceStartTimeMs_;
     clone.missesControls = missesControls_;
     clone.parkedSetups = parkedSetups_;
+    if (scripts_ != nullptr) {
+        scripts_->Capture(clone.scripts);
+    }
 }
 
 bool ReplayVehicleSimulation::CanRestoreRuntimeClone(
@@ -541,5 +862,9 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
         parkedSetups_ = clone.parkedSetups;
         raceStartTimeMs_ = clone.raceStartTimeMs;
         InstallCurrentSetup();
+        if (scripts_ != nullptr) {
+            scripts_->Restore(clone.scripts);
+            InstallScriptTuning(raceClipProgress_.setup);
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #include "engine/game/replay_vehicle_simulation_definition.h"
 #include "engine/game/race_car_setup.h"
 #include "engine/game/race_clip_steps.h"
+#include "engine/game/race_script_plan.h"
 #include "engine/game/tmunlimiter_clips.h"
 #include "engine/game/tmunlimiter_map.h"
 
@@ -32,6 +34,10 @@ struct RaceClipPlan {
     std::vector<RaceCarSideEffects> sideEffects;
     // Setup after an action: nextSetup[setup * sideEffects.size() + action].
     std::vector<std::uint32_t> nextSetup;
+    // As nextSetup: the setup from which an action has the car's body worked
+    // out again, RaceCarUpdate::NoBody without. What a map changes behind that
+    // in the same action only reaches the body with the car's next forces.
+    std::vector<std::uint32_t> bodySetup;
     // What that action does to the car on the way there, for each entry of
     // nextSetup: other cars (a range of `carChanges`), free wheeling. Empty
     // when no action does any of it.
@@ -64,10 +70,25 @@ struct RaceClipPlan {
     // tells the frames it was driven with.
     std::vector<std::uint8_t> startDelays;
 
-    bool Active() const { return !clips.empty() || !boxes.empty(); }
+    // Version 2.0: null without scripts. With them a frame runs the scripts
+    // and then the triggers, see RaceScripts.
+    std::shared_ptr<const RaceScriptPlan> scripts;
+    // The random numbers that a recording's scripts got, as far as it tells
+    // them (ScriptMemory::Draws).
+    std::vector<std::uint16_t> scriptDraws;
+    // The memory that the try before left to a recording's scripts: their
+    // variables stay when the player starts the race again. Null when they
+    // have the values from the map's loading.
+    std::shared_ptr<const std::vector<std::uint32_t>> scriptStart;
+
+    bool Active() const {
+        return !clips.empty() || !boxes.empty() || scripts != nullptr;
+    }
     // Clips start during the countdown too. Triggers wait for the start of the
     // race and act right before its first step.
-    bool WaitsForStart() const { return !boxes.empty(); }
+    bool WaitsForStart() const {
+        return !boxes.empty() || scripts != nullptr;
+    }
     // Whether a car gets its own parameters back before the game's reset at a
     // respawn, which takes the gravity of the first tick from them.
     bool resetsBeforeRespawn = false;

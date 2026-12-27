@@ -84,7 +84,13 @@ std::optional<std::string> JoinedAssetRepository::FirstGroundSurface(
 
 std::optional<CatalogCollectionDefinition> JoinedAssetRepository::Collection(
         std::string_view name) {
-    return own_->Collection(name);
+    std::optional<CatalogCollectionDefinition> collection =
+            own_->Collection(name);
+    for (InstalledPackAssetRepository *other : others_) {
+        if (collection.has_value()) break;
+        collection = other->Collection(name);
+    }
+    return collection;
 }
 
 std::optional<CatalogDecorationSizeDefinition>

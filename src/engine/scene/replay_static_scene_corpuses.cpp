@@ -61,6 +61,8 @@ bool ReplayStaticCorpus::Configure(
     body_.Corpus().SetScaledLocation(model.ScaledLocation());
     purpose = model.Purpose();
     installationOrder_ = installationOrder;
+    blockInstance_ = model.Provenance().blockInstanceId;
+    component_ = model.Provenance().componentIndex;
     if (model.ItemProperties().has_value()) {
         body_.Item().SetProperties(*model.ItemProperties());
         if (purpose == StaticScenePurpose::CheckpointTrigger) {
@@ -92,6 +94,52 @@ void ReplayStaticCorpus::MoveTo(u32 clockMs) {
     body_.Corpus().SetLocation(TMUnlimiterMovedLocation(
             motionKeys_, mover_->motion->wave, mover_->blockLocation,
             clockMs));
+}
+
+bool ReplayStaticCorpus::IsMainBody() const {
+    return blockInstance_.has_value() && component_ == 0u &&
+           (purpose == StaticScenePurpose::PlacedBlock ||
+            purpose == StaticScenePurpose::Clip);
+}
+
+namespace {
+
+// Whether there is a surface in the tree; every tree above one follows it.
+bool SetTreeCollision(CPlugTree &tree, bool enabled) {
+    bool any = tree.Surface() != nullptr;
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (CPlugTree *child = tree.GetChild(index)) {
+            any = SetTreeCollision(*child, enabled) || any;
+        }
+    }
+    if (any) tree.SetCollisionEnabled(enabled);
+    return any;
+}
+
+bool AnySurfaceCollides(const CPlugTree &tree) {
+    if (tree.Surface() != nullptr && tree.AllowsSurfaceCollision()) return true;
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        const CPlugTree *child = tree.GetChild(index);
+        if (child != nullptr && AnySurfaceCollides(*child)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void ReplayStaticCorpus::SetCollision(bool enabled) {
+    CPlugTree *tree = body_.CollisionTree();
+    if (tree != nullptr && AnySurfaceCollides(*tree) != enabled) {
+        SetTreeCollision(*tree, enabled);
+    }
+}
+
+void ReplayStaticCorpus::SetLocation(const GmIso4 *location) {
+    if (mover_.has_value()) {
+        body_.Corpus().SetLocation(location != nullptr
+                                           ? *location
+                                           : mover_->blockLocation);
+    }
 }
 
 void ReplayStaticCorpus::DetachFromWorld() {
@@ -151,6 +199,13 @@ u32 ReplayStaticCorpus::RaceBlockIdForCheckpointBlock(
             : 0u;
 }
 
+CGameCtnBlock *ReplayStaticCorpus::CheckpointBlock(u32 raceBlockId) {
+    return IsRaceTriggerMobil() && checkpointIdentity.has_value() &&
+                   checkpointIdentity->raceBlockId == raceBlockId
+            ? checkpointTrigger.BlockOwner()
+            : nullptr;
+}
+
 bool ReplayStaticCorpus::IsCheckpoint() const {
     return checkpointIdentity.has_value() &&
            checkpointIdentity->raceRole == BlockRaceRole::Checkpoint;
@@ -168,6 +223,8 @@ bool ReplayStaticCorpus::OwnsTreeInAncestry(
 
 void ReplayStaticCorpusCollection::Clear() {
     moving_.clear();
+    mainBodies_.clear();
+    byBody_.clear();
     corpuses.clear();
 }
 
@@ -223,6 +280,19 @@ void ReplayStaticCorpusCollection::MoveTo(u32 clockMs) {
     }
 }
 
+ReplayStaticCorpus *ReplayStaticCorpusCollection::MainBody(
+        u32 blockInstance) {
+    if (mainBodies_.empty()) {
+        for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+            if (corpus->IsMainBody()) {
+                mainBodies_.emplace(*corpus->BlockInstance(), corpus.get());
+            }
+        }
+    }
+    const auto found = mainBodies_.find(blockInstance);
+    return found != mainBodies_.end() ? found->second : nullptr;
+}
+
 u32 ReplayStaticCorpusCollection::Count() const {
     return static_cast<u32>(corpuses.size());
 }
@@ -257,6 +327,27 @@ u32 ReplayStaticCorpusCollection::CheckpointCount() const {
         count += corpus->IsCheckpoint() ? 1u : 0u;
     }
     return count;
+}
+
+const ReplayStaticCorpus *ReplayStaticCorpusCollection::Find(
+        const CHmsCorpus *body) const {
+    if (byBody_.empty()) {
+        for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+            byBody_.emplace(&corpus->Corpus(), corpus.get());
+        }
+    }
+    const auto found = byBody_.find(body);
+    return found != byBody_.end() ? found->second : nullptr;
+}
+
+CGameCtnBlock *ReplayStaticCorpusCollection::CheckpointBlock(
+        u32 raceBlockId) {
+    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+        if (CGameCtnBlock *block = corpus->CheckpointBlock(raceBlockId)) {
+            return block;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<u32>
