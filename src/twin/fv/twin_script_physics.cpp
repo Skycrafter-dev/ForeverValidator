@@ -246,7 +246,7 @@ struct ScriptStages : tw::step::TwinStages {
     const sim::CudaControlTick *tick = nullptr;
     const ReplayScriptInputs *inputs = nullptr;
     bool completed = false;                         // before the tick
-    const tw::step::TickContext *now = nullptr;
+    tw::step::TickContext *now = nullptr;
     TwinState start;                                // of the step
     float duration = 0.0f;
     double elapsed = 0.0;                           // seconds of the tick before it
@@ -280,6 +280,7 @@ struct ScriptStages : tw::step::TwinStages {
         if (s.raceCompleted == 0u) std::memcpy(&start, &s, sizeof start);
         if (of.car.changed == 0u) return;
         scripts::MakeCar(of.map, of.run, of.car, of.k);
+        scripts::GiveFeedback(of.car, now->in);
         TakeShapes();
     }
     void Respond(TwinState &s, const tw::step::SubstepPose &pose, const tw::step::SubstepContacts &c, model::RespOut &out) {

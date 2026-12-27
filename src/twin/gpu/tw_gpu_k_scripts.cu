@@ -206,11 +206,14 @@ __device__ void BeginScriptTick(const ScriptRun &run, std::uint32_t lane, std::u
     for (int i = 0; i < hits; ++i) scripts::MeetTrigger(g.map, l.run, l.car, l.Car(), triggers[i], s, ev);
 }
 
-__device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, const model::CarTickIn &in, float h, bool askFinish,
+__device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, model::CarTickIn &in, float h, bool askFinish,
                               model::RespTick &tick, race::TwRaceEvents &ev, GpuContacts &contacts, std::uint32_t *lost) {
     const scripts::ScriptMap &map = run.map->map;
     ScriptLane &l = LaneOf(run, lane);
-    if (l.car.changed != 0u) MakeNumbers(map, l);
+    if (l.car.changed != 0u) {
+        MakeNumbers(map, l);
+        scripts::GiveFeedback(l.car, in);
+    }
     model::M3 Rw, R;
     MoveCar(run, l, s, in, h, Rw, R, contacts, lost);
     bool all = map.configuration->scripts.handlesContacts != 0u && contacts.n > 0, finishes = false;

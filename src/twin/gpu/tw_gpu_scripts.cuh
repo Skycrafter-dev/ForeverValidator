@@ -32,7 +32,7 @@ __device__ void BeginScripts(const ScriptRun &run, std::uint32_t lane, const Dev
 __device__ void BeginScriptTick(const ScriptRun &run, std::uint32_t lane, std::uint32_t tick, std::uint32_t control, std::uint32_t inputs,
                                 model::TwinState &s, model::CarTickIn &in, race::TwRaceEvents &ev, std::uint32_t *lost);
 // One substep. False: the car touches the finish in it, and nothing of its response is done (askFinish: only then).
-__device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, const model::CarTickIn &in, float h, bool askFinish,
+__device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, model::CarTickIn &in, float h, bool askFinish,
                               model::RespTick &tick, race::TwRaceEvents &ev, GpuContacts &contacts, std::uint32_t *lost);
 // Whether the car touches the finish within h of the substep's start `s`; no script hears of it.
 __device__ bool TouchesFinish(const ScriptRun &run, std::uint32_t lane, model::TwinState &s, const model::CarTickIn &in, float h,

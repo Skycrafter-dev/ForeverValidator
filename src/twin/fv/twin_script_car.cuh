@@ -369,6 +369,13 @@ __device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run
         car.failed = 1u;
 }
 
+// The force scale and damping that the body keeps until the car's next forces (GiveState): again each time that the scripts
+// have had the car, also between two steps of a tick, when it may have come to the ground or left it since the tick began.
+__device__ inline void GiveFeedback(const ScriptCar &car, model::CarTickIn &in) {
+    in.oldScale = car.state.body.parameters.forceScale;
+    in.oldDamping = car.state.body.parameters.linearDampingScale;
+}
+
 // A tick's inputs, once the scripts have had them.
 __device__ inline void GiveInputs(const ScriptCar &car, std::uint32_t tickMs, model::CarTickIn &in) {
     const CudaCandidatePhysicsState &c = car.state;
@@ -376,8 +383,7 @@ __device__ inline void GiveInputs(const ScriptCar &car, std::uint32_t tickMs, mo
     in.brake = c.vehicle.controls.lowSpeedGateB;
     in.steer = c.vehicle.controls.steeringControl;
     in.tickMs = tickMs;
-    in.oldScale = c.body.parameters.forceScale;
-    in.oldDamping = c.body.parameters.linearDampingScale;
+    GiveFeedback(car, in);
 }
 
 // What the race's progress did, as Twin's events tell it.
