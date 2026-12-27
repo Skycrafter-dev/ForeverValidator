@@ -4325,12 +4325,12 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         ? challenge.stuntsTimeLimitMs.value_or(
                                   DefaultChallengeStuntsTimeLimitMs)
                         : 0u;
-        rules.lastBlockFirst = CreatesLastBlockFirst(
-                mapInput.World(), mapInput.TMUnlimiter().version);
         // A map both build alike is the game's.
         const MapWorld mapWorld =
                 difference.any || HoldsTMUnlimiterContents(replay) ||
-                                rules.lastBlockFirst
+                                CreatesLastBlockFirst(
+                                        mapInput.World(),
+                                        mapInput.TMUnlimiter().version)
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;
@@ -4968,7 +4968,6 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.lapRace == b.lapRace && a.requiredLaps == b.requiredLaps &&
            a.stuntsTimeLimitMs == b.stuntsTimeLimitMs &&
            a.mapWorld == b.mapWorld &&
-           a.lastBlockFirst == b.lastBlockFirst &&
            a.carChanges == b.carChanges && a.notSimulated == b.notSimulated &&
            a.missingBlocks == b.missingBlocks &&
            a.usesPlayerMapFile == b.usesPlayerMapFile &&
