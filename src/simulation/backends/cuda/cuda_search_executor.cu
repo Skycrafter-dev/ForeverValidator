@@ -40,6 +40,7 @@
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
 #include "simulation/backends/cuda/cuda_race_clips.cuh"
 #include "simulation/backends/cuda/cuda_race_scripts.cuh"
+#include "simulation/backends/cuda/cuda_script_kernels.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
 #include "simulation/backends/cuda/cuda_search_branch_state.cuh"
@@ -5535,6 +5536,48 @@ __global__ void FinalizeSearchBatchKernel(
 
 }  // namespace
 
+#if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
+
+const void *CudaScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
+    constexpr auto Handling = CudaHandlingSpecialization::Generic;
+    if (stunts) {
+        return eightOrderedEllipsoids
+                ? reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
+                                  CudaCandidateState, true, Handling, true,
+                                  true>)
+                : reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
+                                  CudaCandidateState, true, Handling, false,
+                                  true>);
+    }
+    return eightOrderedEllipsoids
+            ? reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
+                              CudaCandidatePhysicsState, false, Handling, true,
+                              true>)
+            : reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
+                              CudaCandidatePhysicsState, false, Handling, false,
+                              true>);
+}
+
+const void *CudaScriptFinishKernel(bool eightOrderedEllipsoids) {
+    return eightOrderedEllipsoids
+            ? reinterpret_cast<const void *>(
+                      RefineSearchFinishTimesKernel<
+                              CudaCandidatePhysicsState, false, true, true>)
+            : reinterpret_cast<const void *>(
+                      RefineSearchFinishTimesKernel<
+                              CudaCandidatePhysicsState, false, false, true>);
+}
+
+const void *CudaScriptWinnerKernel() {
+    return reinterpret_cast<const void *>(CaptureSearchWinnerStateKernel<true>);
+}
+
+#else
+
 struct CudaSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -5962,18 +6005,10 @@ struct CudaSearchExecutor::Impl {
     const void *SimulationKernel() const {
         if constexpr (Handling == CudaHandlingSpecialization::Generic) {
             if (Scripted()) {
-                return SimulationKernel<Handling, EightOrderedEllipsoids,
-                                        true>();
+                return CudaScriptSearchKernel(SimulatesStunts(),
+                                              EightOrderedEllipsoids);
             }
         }
-        return SimulationKernel<Handling, EightOrderedEllipsoids, false>();
-    }
-
-    template <
-            CudaHandlingSpecialization Handling,
-            bool EightOrderedEllipsoids,
-            bool WithScripts>
-    const void *SimulationKernel() const {
         if (SimulatesStunts()) {
             return reinterpret_cast<const void *>(
                     SimulateSearchCandidatesKernel<
@@ -5981,7 +6016,7 @@ struct CudaSearchExecutor::Impl {
                             true,
                             Handling,
                             EightOrderedEllipsoids,
-                            WithScripts>);
+                            false>);
         }
         return reinterpret_cast<const void *>(
                 SimulateSearchCandidatesKernel<
@@ -5989,7 +6024,7 @@ struct CudaSearchExecutor::Impl {
                         false,
                         Handling,
                         EightOrderedEllipsoids,
-                        WithScripts>);
+                        false>);
     }
 
     template <CudaHandlingSpecialization Handling>
@@ -6810,10 +6845,18 @@ struct CudaSearchExecutor::Impl {
                         decltype(simulateStunts)::value;
                 constexpr bool EightOrderedEllipsoids =
                         decltype(eightOrderedEllipsoids)::value;
-                RefineSearchFinishTimesKernel<
-                        State, SimulateStunts, EightOrderedEllipsoids,
-                        decltype(withScripts)::value>
-                        <<<simulationBlocks, SimulationBlockSize>>>(
+                using Kernel = decltype(&RefineSearchFinishTimesKernel<
+                        State, SimulateStunts, EightOrderedEllipsoids, false>);
+                Kernel refine = nullptr;
+                if constexpr (decltype(withScripts)::value) {
+                    refine = CudaScriptKernelAs<Kernel>(
+                            CudaScriptFinishKernel(EightOrderedEllipsoids));
+                } else {
+                    refine = &RefineSearchFinishTimesKernel<
+                            State, SimulateStunts, EightOrderedEllipsoids,
+                            false>;
+                }
+                refine<<<simulationBlocks, SimulationBlockSize>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
                         branchState.Get(),
@@ -6913,9 +6956,12 @@ struct CudaSearchExecutor::Impl {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
                                            std::uint32_t *running) {
+                const auto unscripted = &CaptureSearchWinnerStateKernel<false>;
                 const auto capture = Scripted()
-                        ? &CaptureSearchWinnerStateKernel<true>
-                        : &CaptureSearchWinnerStateKernel<false>;
+                        ? CudaScriptKernelAs<
+                                  std::remove_const_t<decltype(unscripted)>>(
+                                  CudaScriptWinnerKernel())
+                        : unscripted;
                 capture<<<1u, 1u>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
@@ -8353,5 +8399,7 @@ bool CudaSearchExecutor::UpdateConditionTimes(
 std::uint32_t CudaSearchExecutor::BatchCapacity() const noexcept {
     return impl_ ? impl_->configuration.maximumBatchSize : 0u;
 }
+
+#endif
 
 }  // namespace forevervalidator::simulation

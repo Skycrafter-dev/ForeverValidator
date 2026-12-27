@@ -6,6 +6,7 @@
 #include <chrono>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
 #include "simulation/backends/cuda/cuda_race_clips.cuh"
 #include "simulation/backends/cuda/cuda_race_scripts.cuh"
+#include "simulation/backends/cuda/cuda_script_kernels.h"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
@@ -426,6 +428,18 @@ std::string CudaFailure(const char *operation, cudaError_t error) {
 
 }  // namespace
 
+#if defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
+
+const void *CudaScriptTimelineKernel() {
+    return reinterpret_cast<const void *>(ExecuteTimelineKernel<true>);
+}
+
+const void *CudaScriptTimelineFinishKernel() {
+    return reinterpret_cast<const void *>(RefineFinishTimesKernel<true>);
+}
+
+#else
+
 CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
@@ -629,9 +643,11 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 (static_cast<std::uint32_t>(candidates.size()) +
                  Threads - 1u) /
                 Threads;
+        const auto unscripted = &ExecuteTimelineKernel<false>;
         const auto execute = scripts != nullptr
-                ? &ExecuteTimelineKernel<true>
-                : &ExecuteTimelineKernel<false>;
+                ? CudaScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
+                          CudaScriptTimelineKernel())
+                : unscripted;
         execute<<<blocks, Threads>>>(
                 deviceScene, deviceStaticConfiguration,
                 deviceStates.Get(), deviceDescriptors.Get(),
@@ -796,9 +812,12 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 return result;
             }
             cudaEventRecord(refinementStart.Get());
+            const auto unscripted = &RefineFinishTimesKernel<false>;
             const auto refine = scripts != nullptr
-                    ? &RefineFinishTimesKernel<true>
-                    : &RefineFinishTimesKernel<false>;
+                    ? CudaScriptKernelAs<
+                              std::remove_const_t<decltype(unscripted)>>(
+                              CudaScriptTimelineFinishKernel())
+                    : unscripted;
             refine<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,
                     deviceStates.Get(), deviceDescriptors.Get(),
@@ -924,5 +943,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         return result;
     }
 }
+
+#endif
 
 }  // namespace forevervalidator::simulation

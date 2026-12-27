@@ -8,6 +8,7 @@
 #include <chrono>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
 #include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_race_scripts.cuh"
+#include "simulation/backends/hip/generated/hip_script_kernels.h"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
@@ -428,6 +430,18 @@ std::string HipFailure(const char *operation, hipError_t error) {
 
 }  // namespace
 
+#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
+
+const void *HipScriptTimelineKernel() {
+    return reinterpret_cast<const void *>(ExecuteTimelineKernel<true>);
+}
+
+const void *HipScriptTimelineFinishKernel() {
+    return reinterpret_cast<const void *>(RefineFinishTimesKernel<true>);
+}
+
+#else
+
 HipTimelineBatchResult ExecuteHipTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
@@ -631,9 +645,11 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 (static_cast<std::uint32_t>(candidates.size()) +
                  Threads - 1u) /
                 Threads;
+        const auto unscripted = &ExecuteTimelineKernel<false>;
         const auto execute = scripts != nullptr
-                ? &ExecuteTimelineKernel<true>
-                : &ExecuteTimelineKernel<false>;
+                ? HipScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
+                          HipScriptTimelineKernel())
+                : unscripted;
         execute<<<blocks, Threads>>>(
                 deviceScene, deviceStaticConfiguration,
                 deviceStates.Get(), deviceDescriptors.Get(),
@@ -798,9 +814,12 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 return result;
             }
             hipEventRecord(refinementStart.Get());
+            const auto unscripted = &RefineFinishTimesKernel<false>;
             const auto refine = scripts != nullptr
-                    ? &RefineFinishTimesKernel<true>
-                    : &RefineFinishTimesKernel<false>;
+                    ? HipScriptKernelAs<
+                              std::remove_const_t<decltype(unscripted)>>(
+                              HipScriptTimelineFinishKernel())
+                    : unscripted;
             refine<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,
                     deviceStates.Get(), deviceDescriptors.Get(),
@@ -926,5 +945,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         return result;
     }
 }
+
+#endif
 
 }  // namespace forevervalidator::simulation

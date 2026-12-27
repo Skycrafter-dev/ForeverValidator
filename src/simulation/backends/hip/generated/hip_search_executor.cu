@@ -43,6 +43,7 @@
 #include "simulation/backends/hip/generated/hip_physics_step.cuh"
 #include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_race_scripts.cuh"
+#include "simulation/backends/hip/generated/hip_script_kernels.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_scene_layout.h"
 #include "simulation/backends/hip/generated/hip_search_branch_state.cuh"
@@ -5538,6 +5539,48 @@ __global__ void FinalizeSearchBatchKernel(
 
 }  // namespace
 
+#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
+
+const void *HipScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
+    constexpr auto Handling = HipHandlingSpecialization::Generic;
+    if (stunts) {
+        return eightOrderedEllipsoids
+                ? reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
+                                  HipCandidateState, true, Handling, true,
+                                  true>)
+                : reinterpret_cast<const void *>(
+                          SimulateSearchCandidatesKernel<
+                                  HipCandidateState, true, Handling, false,
+                                  true>);
+    }
+    return eightOrderedEllipsoids
+            ? reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
+                              HipCandidatePhysicsState, false, Handling, true,
+                              true>)
+            : reinterpret_cast<const void *>(
+                      SimulateSearchCandidatesKernel<
+                              HipCandidatePhysicsState, false, Handling, false,
+                              true>);
+}
+
+const void *HipScriptFinishKernel(bool eightOrderedEllipsoids) {
+    return eightOrderedEllipsoids
+            ? reinterpret_cast<const void *>(
+                      RefineSearchFinishTimesKernel<
+                              HipCandidatePhysicsState, false, true, true>)
+            : reinterpret_cast<const void *>(
+                      RefineSearchFinishTimesKernel<
+                              HipCandidatePhysicsState, false, false, true>);
+}
+
+const void *HipScriptWinnerKernel() {
+    return reinterpret_cast<const void *>(CaptureSearchWinnerStateKernel<true>);
+}
+
+#else
+
 struct HipSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -5965,18 +6008,10 @@ struct HipSearchExecutor::Impl {
     const void *SimulationKernel() const {
         if constexpr (Handling == HipHandlingSpecialization::Generic) {
             if (Scripted()) {
-                return SimulationKernel<Handling, EightOrderedEllipsoids,
-                                        true>();
+                return HipScriptSearchKernel(SimulatesStunts(),
+                                              EightOrderedEllipsoids);
             }
         }
-        return SimulationKernel<Handling, EightOrderedEllipsoids, false>();
-    }
-
-    template <
-            HipHandlingSpecialization Handling,
-            bool EightOrderedEllipsoids,
-            bool WithScripts>
-    const void *SimulationKernel() const {
         if (SimulatesStunts()) {
             return reinterpret_cast<const void *>(
                     SimulateSearchCandidatesKernel<
@@ -5984,7 +6019,7 @@ struct HipSearchExecutor::Impl {
                             true,
                             Handling,
                             EightOrderedEllipsoids,
-                            WithScripts>);
+                            false>);
         }
         return reinterpret_cast<const void *>(
                 SimulateSearchCandidatesKernel<
@@ -5992,7 +6027,7 @@ struct HipSearchExecutor::Impl {
                         false,
                         Handling,
                         EightOrderedEllipsoids,
-                        WithScripts>);
+                        false>);
     }
 
     template <HipHandlingSpecialization Handling>
@@ -6813,10 +6848,18 @@ struct HipSearchExecutor::Impl {
                         decltype(simulateStunts)::value;
                 constexpr bool EightOrderedEllipsoids =
                         decltype(eightOrderedEllipsoids)::value;
-                RefineSearchFinishTimesKernel<
-                        State, SimulateStunts, EightOrderedEllipsoids,
-                        decltype(withScripts)::value>
-                        <<<simulationBlocks, SimulationBlockSize>>>(
+                using Kernel = decltype(&RefineSearchFinishTimesKernel<
+                        State, SimulateStunts, EightOrderedEllipsoids, false>);
+                Kernel refine = nullptr;
+                if constexpr (decltype(withScripts)::value) {
+                    refine = HipScriptKernelAs<Kernel>(
+                            HipScriptFinishKernel(EightOrderedEllipsoids));
+                } else {
+                    refine = &RefineSearchFinishTimesKernel<
+                            State, SimulateStunts, EightOrderedEllipsoids,
+                            false>;
+                }
+                refine<<<simulationBlocks, SimulationBlockSize>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
                         branchState.Get(),
@@ -6916,9 +6959,12 @@ struct HipSearchExecutor::Impl {
             const auto launchCapture = [&](bool resumed,
                                            const SliceLimits &limits,
                                            std::uint32_t *running) {
+                const auto unscripted = &CaptureSearchWinnerStateKernel<false>;
                 const auto capture = Scripted()
-                        ? &CaptureSearchWinnerStateKernel<true>
-                        : &CaptureSearchWinnerStateKernel<false>;
+                        ? HipScriptKernelAs<
+                                  std::remove_const_t<decltype(unscripted)>>(
+                                  HipScriptWinnerKernel())
+                        : unscripted;
                 capture<<<1u, 1u>>>(
                         configuration.deviceScene,
                         configuration.deviceStaticConfiguration,
@@ -8356,5 +8402,7 @@ bool HipSearchExecutor::UpdateConditionTimes(
 std::uint32_t HipSearchExecutor::BatchCapacity() const noexcept {
     return impl_ ? impl_->configuration.maximumBatchSize : 0u;
 }
+
+#endif
 
 }  // namespace forevervalidator::simulation

@@ -25,6 +25,19 @@ struct ScriptBlockPlace {
     GmIso4 location{};
 };
 
+// Which waypoint a script made the car pass. The script itself raises the
+// event, so this calls none: the compiler has to see that scripts do not run
+// inside of each other, or it does not know how much stack a kernel needs.
+struct PassedWaypoint {
+    static constexpr bool Runs = true;
+
+    ScriptWaypoint waypoint = ScriptWaypoint::Nothing;
+
+    __device__ void PassWaypoint(ScriptWaypoint passed, std::uint32_t) {
+        waypoint = passed;
+    }
+};
+
 // A candidate's scripts. Lives as long as a launch follows the candidate.
 template<typename State>
 struct RaceScriptRun {
@@ -62,8 +75,6 @@ struct RaceScriptRun {
     // Of the step.
     std::uint32_t timeMs = 0u;
     ReplayVehicleControlState controls{};
-    bool runs = false;  // a script is at work
-    ScriptWaypoint passed = ScriptWaypoint::Nothing;
     std::uint32_t ownRespawns = 0u;
     // The shape of the contact that a script handles.
     std::uint32_t contactSurface = UINT32_MAX;
@@ -656,13 +667,13 @@ public:
 
     // ReplayVehicleSimulation::PassBlock
     __device__ ScriptWaypoint TriggerWaypoint(std::uint32_t block) {
-        run_.passed = ScriptWaypoint::Nothing;
+        PassedWaypoint passed;
         const CudaStaticConfigurationSection &placements =
                 run_.packed->placementOfNumber;
-        if (block >= placements.count) return run_.passed;
+        if (block >= placements.count) return passed.waypoint;
         const std::uint32_t placement = tuning::Section<std::uint32_t>(
                 run_.first, placements)[block];
-        if (placement == RaceScriptContact::NoBlock) return run_.passed;
+        if (placement == RaceScriptContact::NoBlock) return passed.waypoint;
         const CudaSceneActor *actors =
                 collision::detail::SceneSection<CudaSceneActor>(
                         run_.scene, run_.scene->actors);
@@ -674,11 +685,11 @@ public:
                 actors[index].hasCheckpoint &&
                 actors[index].raceBlockId == placement + 1u) {
                 ::forevervalidator::simulation::cuda::race::OnTriggerContact(
-                        candidate_, actors[index], run_);
+                        candidate_, actors[index], passed);
                 break;
             }
         }
-        return run_.passed;
+        return passed.waypoint;
     }
 
     // ReplayVehicleSimulation::ContactTreeLetter; the car's shapes have no
@@ -824,7 +835,6 @@ __device__ __noinline__ bool Run(
     RaceScripts<Race<State>> called = With(run, race);
     bool handled = false;
     bool good = true;
-    run.runs = true;
     switch (arguments.call) {
     case Call::Event:
         good = called.Event(arguments.event, arguments.player);
@@ -848,7 +858,6 @@ __device__ __noinline__ bool Run(
         good = called.Contact(*arguments.contact, arguments.player, &handled);
         break;
     }
-    run.runs = false;
     if (!good) {
         run.state->stopped = 1u;
         if (called.TookTooLong()) run.unsupported = true;
@@ -943,11 +952,6 @@ template<typename State>
 __device__ void RaceScriptRun<State>::PassWaypoint(
         ScriptWaypoint waypoint,
         std::uint32_t raceBlockId) {
-    if (runs) {
-        // The script's own doing; it raises the event.
-        passed = waypoint;
-        return;
-    }
     const CudaStaticConfigurationSection &numbers = packed->numberOfPlacement;
     if (raceBlockId - 1u >= numbers.count) return;
     const std::uint32_t block =

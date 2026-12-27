@@ -431,6 +431,45 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
                 CUDA_ARCHITECTURES "75-real;80-real;86")
         endif()
     endif()
+    # The kernels for maps with scripts (cuda_script_kernels.h). With separable
+    # compilation they share the code that scripts can call; otherwise ptxas
+    # copies it for each kernel, which takes it more than 6 GB. The shared code
+    # may not use more registers than the launch bounds leave a search kernel:
+    # 96 on sm_120. A library for each, device-linked by itself: both have the
+    # same functions.
+    foreach(kernels search timeline)
+        set(library forevervalidator_cuda_${kernels}_scripts)
+        add_library(${library} STATIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_${kernels}_scripts.cu")
+        target_include_directories(${library} PRIVATE
+            "$<TARGET_PROPERTY:forevervalidator_core,INCLUDE_DIRECTORIES>")
+        target_compile_definitions(${library} PRIVATE
+            "$<TARGET_PROPERTY:forevervalidator_core,COMPILE_DEFINITIONS>")
+        target_compile_options(${library} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-div=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--prec-sqrt=true>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:-maxrregcount=96>")
+        set_target_properties(${library} PROPERTIES
+            CUDA_STANDARD 17
+            CUDA_STANDARD_REQUIRED ON
+            CUDA_EXTENSIONS OFF
+            CUDA_SEPARABLE_COMPILATION ON
+            CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            POSITION_INDEPENDENT_CODE
+                "$<BOOL:$<TARGET_PROPERTY:forevervalidator_core,POSITION_INDEPENDENT_CODE>>")
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            get_target_property(architectures forevervalidator_core
+                CUDA_ARCHITECTURES)
+            set_property(TARGET ${library} PROPERTY
+                CUDA_ARCHITECTURES "${architectures}")
+        endif()
+        target_link_libraries(${library} PUBLIC CUDA::cudart)
+        target_link_libraries(forevervalidator_core PUBLIC ${library})
+    endforeach()
     message(STATUS "ForeverValidator CUDA backend enabled")
 else()
     message(STATUS
