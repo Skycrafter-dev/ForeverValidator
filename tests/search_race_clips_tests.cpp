@@ -73,7 +73,9 @@ constexpr Replay Replays[] = {
         // Scaled blocks: their surfaces turn otherwise than their boxes.
         {"tmunlimiter-20-scaled.Replay.Gbx"},
         {"tmunlimiter-13-scaled-turned.Replay.Gbx"},
-        // (a map without any: the same checks on an ordinary car)
+        // (maps without any: a Coast car, whose own shapes have spheres, and
+        // an ordinary car)
+        {"tmunlimiter-04-blocks.Replay.Gbx"},
         {"recorded-countdown.Replay.Gbx"},
 };
 
@@ -83,6 +85,7 @@ bool InTwinTest(const Replay &replay) {
            std::strstr(replay.name, "car-size") != nullptr ||
            std::strstr(replay.name, "moving-block") != nullptr ||
            std::strstr(replay.name, "scaled") != nullptr ||
+           std::strstr(replay.name, "04-blocks") != nullptr ||
            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
            replay.untilMs != 0u;
 }

@@ -91,8 +91,8 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         ForcesIntegrate(K, P.water, *P.race, s, in, h, f);
     }
     const long long t1 = clock64();
-    if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for its measurements (stats, repeat)
-        if (P.w.stats == nullptr && P.w.repeat == 1)
+    if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
+        if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1)
             Detect(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
         else
             DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);

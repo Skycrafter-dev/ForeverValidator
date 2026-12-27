@@ -58,7 +58,7 @@ struct DevWorld {
     const RankE *rankE;          // per rank: the plane prefilter's edge planes
     const float *iso;
     const OutRecG *outRec;
-    const float *normals;        // 3 per model triangle, the stored ones: only of a map that has a car with spheres
+    const float *normals;        // 3 per model triangle, the stored ones: only when a car has spheres (else null)
     std::uint32_t root;
     unsigned long long *stats;   // TW_GPU_DETECT_STATS: per-warp counters of the tick's calls (DetectAt), null otherwise
     int repeat;                  // TW_GPU_DETECT_REPEAT (measurement): each tick's detection runs this many times (1)

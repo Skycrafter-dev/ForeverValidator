@@ -94,7 +94,7 @@ struct CarShapesG {
     float hc[8][3];     // 2.002 x the ellipsoid's half extents along the car's axes, sqrt(sum_i rad_i^2 lr_{i,a}^2), rounded up:
                         // phase 2's front test (BoxPlaneMask)
     std::int32_t wheel[8];   // canonical wheel of a wheel shape (absorb index), -1 for a body shape
-    float sphere[8];         // collide::CarShapes::sphere: only another car's shapes (DetectSized) can have any
+    float sphere[8];         // collide::CarShapes::sphere: read by DetectSized only
 };
 
 struct CollisionConsts {
