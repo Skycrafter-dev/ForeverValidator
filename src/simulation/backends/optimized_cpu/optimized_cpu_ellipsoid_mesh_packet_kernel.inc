@@ -233,23 +233,25 @@ FV_PACKET_INLINE Iso3x8 BroadcastIso(const GmIso4 &transform) {
     };
 }
 
+FV_PACKET_INLINE Mat3x8 ComposeRotation(const Mat3x8 &first,
+                                      const Mat3x8 &second) {
+    const Vec3x8 basisX =
+            TransformDirection(second, {first.xx, first.yx, first.zx});
+    const Vec3x8 basisY =
+            TransformDirection(second, {first.xy, first.yy, first.zy});
+    const Vec3x8 basisZ =
+            TransformDirection(second, {first.xz, first.yz, first.zz});
+    return {
+        basisX.x, basisY.x, basisZ.x,
+        basisX.y, basisY.y, basisZ.y,
+        basisX.z, basisY.z, basisZ.z,
+    };
+}
+
 FV_PACKET_INLINE Iso3x8 Compose(const Iso3x8 &first,
                               const Iso3x8 &second) {
-    const Vec3x8 basisX = TransformDirection(
-            second.rotation,
-            {first.rotation.xx, first.rotation.yx, first.rotation.zx});
-    const Vec3x8 basisY = TransformDirection(
-            second.rotation,
-            {first.rotation.xy, first.rotation.yy, first.rotation.zy});
-    const Vec3x8 basisZ = TransformDirection(
-            second.rotation,
-            {first.rotation.xz, first.rotation.yz, first.rotation.zz});
     return {
-        {
-            basisX.x, basisY.x, basisZ.x,
-            basisX.y, basisY.y, basisZ.y,
-            basisX.z, basisY.z, basisZ.z,
-        },
+        ComposeRotation(first.rotation, second.rotation),
         TransformPoint(second, first.translation),
     };
 }
@@ -498,13 +500,31 @@ struct PacketExecution {
     Iso3x8 meshToEllipsoid;
     Vec3x8 radii;
     Vec3x8 inverseRadii;
-    const GmIso4 *meshWorldSource = nullptr;
+    const GmIso4 *meshWorldSource;
     Boxx8 meshBounds;
     V8F packetMask;
-    Iso3x8 contactToWorld{};
-    Iso3x8 normalToWorld{};
+    // Set with the first contact.
+    Iso3x8 contactToWorld;
+    Mat3x8 normalToWorld;
     bool outputTransformsReady = false;
     std::uint32_t hitMask = 0u;
+
+    FV_PACKET_INLINE PacketExecution(
+            const OptimizedCpuPreparedEllipsoidMeshPacket &preparedSetup,
+            const Iso3x8 &meshToEllipsoids,
+            const Vec3x8 &ellipsoidRadii,
+            const Vec3x8 &ellipsoidInverseRadii,
+            const GmIso4 &meshIso,
+            const Boxx8 &bounds,
+            std::uint32_t activeMask) :
+        setup(preparedSetup),
+        meshToUnit(ScaleRows(meshToEllipsoids, ellipsoidInverseRadii)),
+        meshToEllipsoid(meshToEllipsoids),
+        radii(ellipsoidRadii),
+        inverseRadii(ellipsoidInverseRadii),
+        meshWorldSource(&meshIso),
+        meshBounds(bounds),
+        packetMask(MaskForBits(activeMask)) {}
 
     FV_PACKET_INLINE void EnsureOutputTransforms(void) {
         if (outputTransformsReady) {
@@ -515,9 +535,11 @@ struct PacketExecution {
         contactToWorld = Compose(
                 Compose(DiagonalTransform(radii), ellipsoidToMesh),
                 meshWorld);
-        normalToWorld = Compose(
-                Compose(DiagonalTransform(inverseRadii), ellipsoidToMesh),
-                meshWorld);
+        normalToWorld = ComposeRotation(
+                ComposeRotation(
+                        DiagonalTransform(inverseRadii).rotation,
+                        ellipsoidToMesh.rotation),
+                meshWorld.rotation);
         outputTransformsReady = true;
     }
 
@@ -538,7 +560,7 @@ struct PacketExecution {
         const Vec3x8 contactWorld =
                 TransformPoint(contactToWorld, contactUnit);
         Vec3x8 normalWorld =
-                TransformDirection(normalToWorld.rotation, normalUnit);
+                TransformDirection(normalToWorld, normalUnit);
         normalWorld = Normalize(normalWorld, mask);
         const Vec3x8 separationWorld =
                 TransformDirection(contactToWorld.rotation, separationUnit);
@@ -890,20 +912,9 @@ FV_PACKET_TARGET bool RunPacket(
     const std::uint16_t packetGroupOrdinalMask = usePacketGroups
             ? std::numeric_limits<std::uint16_t>::max()
             : 0u;
-    PacketExecution execution{
-        setup,
-        ScaleRows(meshToEllipsoid, inverseRadii),
-        meshToEllipsoid,
-        radii,
-        inverseRadii,
-        &meshIso,
-        meshBounds,
-        MaskForBits(activeMask),
-        {},
-        {},
-        false,
-        0u,
-    };
+    PacketExecution execution(
+            setup, meshToEllipsoid, radii, inverseRadii, meshIso, meshBounds,
+            activeMask);
 
     struct alignas(32) TraversalMask {
         V8F value;
@@ -1259,7 +1270,7 @@ FV_PACKET_TARGET void CollidePairs(
     const Vec3x8 contactWorld = TransformPoint(contactToWorld, contactPoint);
     const Vec3x8 normalWorld = Normalize(
             TransformDirection(
-                    Pick(execution.normalToWorld.rotation, lanes), normalUnit),
+                    Pick(execution.normalToWorld, lanes), normalUnit),
             hits);
     const Vec3x8 separationWorld =
             TransformDirection(contactToWorld.rotation, separationUnit);
@@ -1320,20 +1331,9 @@ FV_PACKET_TARGET bool RunPacketTriangles(
     const Boxx8 meshBounds =
             TransformEllipsoidBox(ellipsoidToMesh, radii);
     const Iso3x8 meshToEllipsoid = Inverse(ellipsoidToMesh);
-    PacketExecution execution{
-        setup,
-        ScaleRows(meshToEllipsoid, inverseRadii),
-        meshToEllipsoid,
-        radii,
-        inverseRadii,
-        &mesh.meshIso,
-        meshBounds,
-        MaskForBits(activeMask),
-        {},
-        {},
-        false,
-        0u,
-    };
+    PacketExecution execution(
+            setup, meshToEllipsoid, radii, inverseRadii, mesh.meshIso,
+            meshBounds, activeMask);
 
     const V8F parentMargin = V8_set1_ps(hierarchy.parentMargin);
     PacketPairs pairs;
