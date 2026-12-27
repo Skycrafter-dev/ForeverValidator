@@ -175,6 +175,10 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-script-car-size.Replay.Gbx",
          "scripts that give the car a size, a factor for each axis",
          MapWorld::Game},
+        {"tmunlimiter-20-script-respawn.Replay.Gbx",
+         "scripts beside an empty main module, whose trigger groups the car "
+         "enters again after a respawn",
+         MapWorld::Game},
         {"tmunlimiter-07-other-terrain.Replay.Gbx",
          "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
