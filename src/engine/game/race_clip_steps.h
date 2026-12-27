@@ -87,6 +87,16 @@ struct RaceClipProgress {
     }
 };
 
+// An entry of RaceClipPlan::startDelays.
+struct RaceClipStartDelay {
+    static constexpr std::uint8_t Ticks = 0x7fu;
+    // Until its first forces are worked out, a car that is put in place of
+    // another falls as it did when it was last driven: as on the ground, or
+    // with this as in the air. Before its first time in the race that was in an
+    // earlier one.
+    static constexpr std::uint8_t CarsWereInAir = 0x80u;
+};
+
 // What the caller has to do to a car after AdvanceRaceClips.
 struct RaceCarUpdate {
     static constexpr std::uint32_t NoBody = 0xffffffffu;
@@ -97,6 +107,8 @@ struct RaceCarUpdate {
     // is, one after the other.
     std::uint32_t carChangeCount = 0u;
     std::uint8_t carChanges[MaximumCarChanges] = {};
+    // How a car comes that was not in the race before (RaceClipStartDelay).
+    bool carsWereInAir = false;
     // After both.
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
 };
@@ -211,11 +223,15 @@ FV_RACE_CLIP_HD inline void EndCrossing(const RaceClipTables &tables,
 
 // Whether what is due for the car has to wait for the next frame.
 FV_RACE_CLIP_HD inline bool WaitForFrame(const RaceClipTables &tables,
-                                         RaceClipProgress &progress) {
-    if (progress.crossing < tables.startDelayCount &&
-        progress.waited < tables.startDelays[progress.crossing]) {
-        ++progress.waited;
-        return true;
+                                         RaceClipProgress &progress,
+                                         bool &carsWereInAir) {
+    if (progress.crossing < tables.startDelayCount) {
+        const std::uint8_t delay = tables.startDelays[progress.crossing];
+        if (progress.waited < (delay & RaceClipStartDelay::Ticks)) {
+            ++progress.waited;
+            return true;
+        }
+        carsWereInAir = (delay & RaceClipStartDelay::CarsWereInAir) != 0u;
     }
     EndCrossing(tables, progress);
     return false;
@@ -265,7 +281,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return update;
     }
-    if (WaitForFrame(tables, progress)) return update;
+    if (WaitForFrame(tables, progress, update.carsWereInAir)) return update;
     const RaceClip &started = tables.clips[clip];
     progress.lastClip = clip;
     if (started.startedBit != NoRaceClipBit) {
@@ -353,7 +369,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return {};
     }
-    if (WaitForFrame(tables, progress)) return {};
+    if (WaitForFrame(tables, progress, update.carsWereInAir)) return {};
     after.crossing = progress.crossing;
     after.waited = progress.waited;
     progress = after;

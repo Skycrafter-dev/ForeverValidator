@@ -67,7 +67,7 @@ struct RaceClipPlan {
     // to a frame after the car could start it. One entry for each time
     // something is due for a car: the ticks until the frame. Later ones, or all
     // without entries, happen at once, as at 100 fps and more. Only a recording
-    // tells the frames it was driven with.
+    // tells the frames it was driven with. See RaceClipStartDelay.
     std::vector<std::uint8_t> startDelays;
 
     // Version 2.0: null without scripts. With them a frame runs the scripts
