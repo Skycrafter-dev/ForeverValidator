@@ -482,6 +482,8 @@ enum class TMUnlimiterFeature : std::uint8_t {
     // Their pull depends on when the game drew each frame, which no replay
     // tells. Simulated as if one was drawn right at every tick.
     Magnets,
+    // Players on the same server can push each other. A replay holds one car.
+    CarCollisions,
     Unknown,      // mod data of a version this library does not know
 };
 

@@ -153,6 +153,8 @@ struct TMUnlimiterMapSettings {
     // The blocks come behind something that cannot be read (compiled scripts,
     // block models): the map's own list is a placeholder.
     bool blocksMissing = false;
+    // Players on the same server can push each other.
+    bool carsCollide = false;
 };
 
 #endif

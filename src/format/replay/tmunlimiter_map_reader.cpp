@@ -1102,6 +1102,7 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     settings.decoration = static_cast<ETMUnlimiterDecoration>(flags & 3u);
     settings.noPylons = (flags & 0x10u) != 0u;
     settings.emptyTrackBase = (flags & 0x20u) != 0u;
+    settings.carsCollide = (flags & 0x40u) != 0u;
     if ((flags & 0x80u) != 0u) settings.contents |= TMUnlimiterRandomStart;
     settings.motionFromRaceStart = (flags & 0x200u) != 0u;
     if (settings.decoration != ETMUnlimiterDecoration::Nothing) {

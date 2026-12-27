@@ -187,6 +187,8 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", {}},
         {"tmunlimiter-20-other-car.Replay.Gbx", {}},
+        {"tmunlimiter-20-early-other-car.Replay.Gbx",
+         {TMUnlimiterFeature::CarCollisions}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 

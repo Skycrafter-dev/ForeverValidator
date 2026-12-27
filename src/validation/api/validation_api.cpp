@@ -538,6 +538,9 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
         }
     }
     if (magnets) features.push_back(TMUnlimiterFeature::Magnets);
+    if (settings.carsCollide) {
+        features.push_back(TMUnlimiterFeature::CarCollisions);
+    }
     return features;
 }
 
