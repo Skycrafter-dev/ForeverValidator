@@ -227,6 +227,12 @@ float FromDouble(double value) {
     if (std::isnan(value)) {
         return std::copysign(QuietNaN(), value);
     }
+#if TMNF_BINARY32_HAS_NATIVE_SQRT
+    // The scope's callers round to nearest even, as the steps below do.
+    if (nativeSqrtEnabled) {
+        return static_cast<float>(value);
+    }
+#endif
     if (std::isinf(value)) {
         return std::copysign(std::numeric_limits<float>::infinity(), value);
     }
