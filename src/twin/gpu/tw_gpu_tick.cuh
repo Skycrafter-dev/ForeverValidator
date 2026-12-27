@@ -91,24 +91,25 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         ForcesIntegrate(K, P.water, *P.race, s, in, h, f);
     }
     const long long t1 = clock64();
+    // the body's rotation after the integration, made once for the collision and the response (neither turns the car)
+    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
     if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
         if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1)
-            Detect(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+            Detect(P.w, s.pos, Rpost, s.absorb, contacts);
         else
-            DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+            DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
     } else if (kClips && P.clips != nullptr && P.clips->blocks != nullptr &&
-               DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, race::TwBodyRot(*P.race, s), contacts)) {
+               DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, Rpost, contacts)) {
         // (with the blocks that move)
     } else if (kClips && P.shapes != nullptr) {
-        DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+        DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
     } else {
-        DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+        DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
     }
     const long long t2 = clock64();
     *lost += contacts.rawLost;
     model::M3 Rw;   // the substep-start pose (CarForceOut::poseRot)
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
-    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
     model::RespOut resp;
     if constexpr (kInline)
         model::RespondR(K, s, Rpost, Rw, contacts.c, contacts.n, respTick, resp);

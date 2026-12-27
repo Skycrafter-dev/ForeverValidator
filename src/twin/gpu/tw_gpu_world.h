@@ -56,6 +56,9 @@ struct RankRef {
     std::uint32_t instance, modelTri, tri;   // Instances index, pack model triangle, world triangle
 };
 
+// RankN::modelTri: the instance's rotation only swaps and turns round the axes (every entry 0 or +-1).
+constexpr std::uint32_t kRankAxes = 0x80000000u;
+
 // A rank's narrow-phase record, 64 bytes (half a line; the device's copy of HostWorld::plane, ::rank and the pack model
 // triangle's ::verts): the plane prefilter's plane, the instance, the world triangle and the mesh-local vertices, so a
 // candidate pair needs one load (four 16-byte ones issued together) instead of a chain plane -> RankRef -> vertices.
@@ -63,7 +66,7 @@ struct alignas(64) RankN {
     float plane[4];
     std::uint32_t instance, tri;
     float v[9];
-    std::uint32_t modelTri;  // of its stored normal (DevWorld::normals), else not read
+    std::uint32_t modelTri;  // bits 0..30: of its stored normal (DevWorld::normals), else not read; kRankAxes
 };
 static_assert(sizeof(RankN) == 64, "RankN: half a line");
 

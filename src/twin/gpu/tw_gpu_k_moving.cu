@@ -56,7 +56,7 @@ struct Still {
     __device__ void Get(std::uint32_t, std::uint32_t rank, moving::Corners &corners) const {
         const RankN &r = w.rankN[rank];
         for (int i = 0; i < 9; ++i) corners.v[i] = r.v[i];
-        for (int i = 0; i < 3; ++i) corners.n[i] = w.normals != nullptr ? w.normals[3u * r.modelTri + i] : 0.0f;
+        for (int i = 0; i < 3; ++i) corners.n[i] = w.normals != nullptr ? w.normals[3u * (r.modelTri & ~kRankAxes) + i] : 0.0f;
     }
     __device__ moving::Record RecordOf(std::uint32_t, std::uint32_t rank) const {
         const OutRecG &r = w.outRec[w.rankN[rank].tri];

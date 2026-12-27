@@ -217,11 +217,9 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
 // Left out: the diagonal factors' zero terms (they add +-0) and n2w's translation (FV does not use it).
 // kSpheres: as for UnitContact, *radius: SphereTriangle::radius.
 template <class F, class B, bool kSpheres = false>
-TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<F> &r, const V3<F> &ir, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
-                                 float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw, const F *radius = nullptr) {
-    const M3<F> c2w = {{TDir(mesh.r, Scale(back.r.c[0], r.x)), TDir(mesh.r, Scale(back.r.c[1], r.y)), TDir(mesh.r, Scale(back.r.c[2], r.z))}};
-    const M3<F> n2w = {{TDir(mesh.r, Scale(back.r.c[0], ir.x)), TDir(mesh.r, Scale(back.r.c[1], ir.y)), TDir(mesh.r, Scale(back.r.c[2], ir.z))}};
-    *Pw = Add(TDir(c2w, P), TPoint(mesh, back.t));
+TW_EXL_GENERIC void WorldPayloadWith(const M3<F> &c2w, const M3<F> &n2w, const I3<F> &mesh, const V3<F> &backT, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
+                                     float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw, const F *radius = nullptr) {
+    *Pw = Add(TDir(c2w, P), TPoint(mesh, backT));
     *Nw = NormalizeSel<F, B>(TDir(n2w, N), kDirEpsSq);
     if constexpr (kSpheres) {   // FV's length of an endpoint-B normal; the others are unit vectors but for rounding
         const F lenSq = Dot(N, N), one = K(1.0f, lenSq);
@@ -229,6 +227,13 @@ TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<
         *Nw = Scale(*Nw, Select(Zero(F{}) < *radius & K(1.0e-5f, lenSq) < off, Sqrt(lenSq), one));
     }
     *Sw = TDir(c2w, Sep);
+}
+template <class F, class B, bool kSpheres = false>
+TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<F> &r, const V3<F> &ir, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
+                                 float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw, const F *radius = nullptr) {
+    const M3<F> c2w = {{TDir(mesh.r, Scale(back.r.c[0], r.x)), TDir(mesh.r, Scale(back.r.c[1], r.y)), TDir(mesh.r, Scale(back.r.c[2], r.z))}};
+    const M3<F> n2w = {{TDir(mesh.r, Scale(back.r.c[0], ir.x)), TDir(mesh.r, Scale(back.r.c[1], ir.y)), TDir(mesh.r, Scale(back.r.c[2], ir.z))}};
+    WorldPayloadWith<F, B, kSpheres>(c2w, n2w, mesh, back.t, P, N, Sep, kDirEpsSq, Pw, Nw, Sw, radius);
 }
 
 
