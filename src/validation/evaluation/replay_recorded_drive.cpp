@@ -40,9 +40,6 @@ constexpr std::size_t CrossingsBack = 3u;
 // is below the car's air control time. It shows this many positions later at
 // most.
 constexpr std::size_t ClockSamples = 20u;
-// The race's clock when it has been running for longer than any air control
-// time.
-constexpr std::uint32_t LongRunningClockMs = 0x40000000u;
 constexpr std::uint32_t TickMs = 10u;
 constexpr std::uint32_t SampleMs = 100u;
 

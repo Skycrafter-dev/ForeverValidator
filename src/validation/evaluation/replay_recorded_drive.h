@@ -13,6 +13,10 @@ class ReplayFile;
 class ReplaySimulationSession;
 struct ReplayValidationResult;
 
+// About the race's clock when all that shows is that it has been running for
+// longer than any air control time.
+constexpr std::uint32_t LongRunningClockMs = 0x40000000u;
+
 // What changes a drive, a replay does not store and only its recorded
 // positions show.
 struct RecordedDrive {

@@ -1586,6 +1586,7 @@ struct InputArchiveLayout {
     Nat32 eventCount = 0u;
     Nat32 capacityOrLimit = 0u;
     Nat32 validationSeed = 0u;
+    std::string gameVersion;
     std::vector<std::string> actionNames;
 };
 
@@ -1662,7 +1663,7 @@ bool ParseInputArchiveLayout(
     offset += static_cast<std::size_t>(out->eventCount) *
             GhostInputEventBytes;
 
-    if (!ReadStringEnd(ghostBytes, offset, &offset) ||
+    if (!ReadStringEnd(ghostBytes, offset, &offset, &out->gameVersion) ||
         !ghostBytes.Contains(offset, 12u)) {
         return false;
     }
@@ -2146,6 +2147,7 @@ ReplayFileReadError DecodeGhostInputMetadata(
     out->checkpointTimesMs = sections.metadata.checkpointTimesMs;
     out->durationMs = durationMs;
     out->validationSeed = validationSeed;
+    out->gameVersion = sections.input.gameVersion;
     if (sections.metadata.raceTime.has_value()) {
         const Nat32 encoded = *sections.metadata.raceTime;
         if (encoded == std::numeric_limits<Nat32>::max()) {

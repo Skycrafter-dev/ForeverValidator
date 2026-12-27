@@ -5,6 +5,7 @@
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it only the naming is
 // tested (77).
 #include <forevervalidator/experimental/physics_sandbox.h>
+#include <forevervalidator/json.h>
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
 
@@ -174,6 +175,45 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter, true},
 };
 
+// The replays that TmForever 2.11.26 validates by itself (/validatepath). It
+// finds all others invalid, so what they need has to be said.
+constexpr const char *AcceptedByGame[] = {
+        "tmunlimiter-04-other-environments.Replay.Gbx",
+        "tmunlimiter-13-terrain.Replay.Gbx",
+};
+
+struct ExpectedVerdict {
+    const char *file;
+    const char *json;
+};
+
+constexpr ExpectedVerdict Caveats[] = {
+        {"recorded-countdown.Replay.Gbx",
+         R"([{"kind":"countdown_length","recorded_ms":2510,"stock_ms":2600}])"},
+        // The car drives as in the game, but 2.0 saved the map.
+        {"tmunlimiter-04-blocks.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"0.4"}])"},
+        {"tmunlimiter-07-inverted.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"0.7"},)"
+         R"({"kind":"map_file"}])"},
+        {"tmunlimiter-13-moved.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"1.3"}])"},
+        {"tmunlimiter-20-moving-block.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"2.0"},)"
+         R"({"kind":"race_clock","recorded_ms":340,"stock_ms":0}])"},
+        {"tmunlimiter-20-script-start.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"2.0"},)"
+         R"({"kind":"script_state"}])"},
+};
+
+// Replays that no engine repeats, and the reason that the file shows.
+constexpr ExpectedVerdict Invalid[] = {
+        {"reloaded-state.Replay.Gbx",
+         R"({"kind":"state_reloaded","at_ms":11800})"},
+        {"unreleased-game.Replay.Gbx",
+         R"({"kind":"other_game_version","version":"2.11.4"})"},
+};
+
 struct NamedContent {
     const char *file;
     std::vector<TMUnlimiterFeature> features;
@@ -211,6 +251,34 @@ bool Fail(const RecordedReplay &replay, const std::string &problem) {
     return false;
 }
 
+bool IsInvalid(const std::string &packs, const std::string &folder,
+               const ExpectedVerdict &replay) {
+    const AssetBytes bytes = ReadBytes(folder + "/" + replay.file);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return false;
+    auto context = CreateValidationContext(std::move(source).Value());
+    if (!context) return false;
+    ReplayIdentity identity;
+    identity.name = replay.file;
+    ValidationOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    const auto report = ValidateReplay(
+            context.Value(), {bytes.data(), bytes.size()}, identity, options);
+    if (!report) return false;
+    const auto json = SerializeValidationReport(report.Value());
+    const bool right =
+            json && json.Value().find("\"status\":\"invalid\",\"caveats\":[],"
+                                      "\"reason\":" +
+                                      std::string(replay.json)) !=
+                            std::string::npos;
+    if (!right) {
+        std::cerr << replay.file << ": another reason: "
+                  << (json ? json.Value().substr(0, 200) : std::string())
+                  << '\n';
+    }
+    return right;
+}
+
 bool Validates(const std::string &packs,
                const std::string &tracks,
                const RecordedReplay &replay,
@@ -237,6 +305,24 @@ bool Validates(const std::string &packs,
     }
     if (report.Value().mapWorld != replay.world) {
         return Fail(replay, "wrong world");
+    }
+    const std::string file = replay.file;
+    const bool accepted =
+            std::find(std::begin(AcceptedByGame), std::end(AcceptedByGame),
+                      file) != std::end(AcceptedByGame);
+    if (report.Value().caveats.empty() != accepted) {
+        return Fail(replay, accepted ? "has caveats, but the game accepts it"
+                                     : "valid without what it needs");
+    }
+    const auto json = SerializeValidationReport(report.Value());
+    if (!json) return Fail(replay, json.Error().diagnostic);
+    for (const ExpectedVerdict &expected : Caveats) {
+        if (file == expected.file &&
+            json.Value().find("\"status\":\"valid\",\"caveats\":" +
+                              std::string(expected.json)) ==
+                    std::string::npos) {
+            return Fail(replay, "other caveats: " + json.Value().substr(0, 300));
+        }
     }
     if (report.Value().usesPlayerMapFile != replay.playerMapFile) {
         return Fail(replay, replay.playerMapFile
@@ -590,6 +676,11 @@ int main(int argc, char **argv) {
         }
         if (runs("sandbox")) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
+        }
+    }
+    if (only.empty() || only == "invalid") {
+        for (const ExpectedVerdict &replay : Invalid) {
+            passed = IsInvalid(packs, argv[1], replay) && passed;
         }
     }
     if (passed) std::cout << "recorded replays repeat exactly\n";

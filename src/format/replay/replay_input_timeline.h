@@ -6,6 +6,7 @@
 
 #include <limits>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -93,6 +94,8 @@ struct ReplayInputEvent {
 struct ReplayInputMetadata {
     uint32_t durationMs = 0u;
     uint32_t validationSeed = 0u;
+    // Of the program that recorded it, like "TmForever.2.11.26".
+    std::string gameVersion;
     std::optional<int32_t> raceTimeMs;
     std::optional<uint32_t> respawnCount;
     std::optional<uint32_t> stuntScore;
