@@ -60,6 +60,10 @@ TW_EXACT_TYPE(PackedStaticConfigurationHeader);
 TW_EXACT_TYPE(RaceScriptPlaces);
 TW_EXACT_TYPE(SceneActor);
 TW_EXACT_TYPE(SceneSurface);
+TW_EXACT_TYPE(SceneOctreeCell);
+TW_EXACT_TYPE(SceneTriangle);
+TW_EXACT_TYPE(SceneMover);
+TW_EXACT_TYPE(SceneSurfaceMotion);
 TW_EXACT_TYPE(TuningCurveKey);
 TW_EXACT_TYPE(VehicleCollisionShape);
 TW_EXACT_TYPE(VehicleTuning);
@@ -466,7 +470,9 @@ __device__ __noinline__ inline void MeetTrigger(const ScriptMap &map, Run &run, 
 // On a map whose scripts have a handler for contacts the exact engines' response works through Twin's contacts.
 struct ContactList {   // a scratch of cuda_collision_response.cuh
     static constexpr std::uint32_t kEnd = static_cast<std::uint32_t>(model::kRespMaxContacts);
+    static constexpr float kFar = 0.05f;   // metres from which a part is not the one that the car touches
     const ScriptMap *map;
+    const Run *run;
     const CudaVehicleCollisionShape *shapes;
     std::uint32_t wheelMaterial;   // that the car's tuning gives its wheels, if any
     const model::RespContact *contacts;
@@ -493,18 +499,73 @@ struct ContactList {   // a scratch of cuda_collision_response.cuh
     }
 
 private:
-    // Which part of a block is there: the one whose box is the nearest.
+    // How far a point in the part's own measure is from its triangles. 0 for a part without any.
+    __device__ float Away(const CudaSceneSurface &surface, const GmVec3 &at) const {
+        if (surface.triangleCount == 0u) return 0.0f;
+        const auto *cells = exact::collision::detail::SceneSection<CudaSceneOctreeCell>(map->scene, map->scene->octreeCells) + surface.firstOctreeCell;
+        const auto *triangles = exact::collision::detail::SceneSection<CudaSceneTriangle>(map->scene, map->scene->triangles) + surface.firstTriangle;
+        const auto *vertices = exact::collision::detail::SceneSection<GmVec3>(map->scene, map->scene->vertices) + surface.firstVertex;
+        float least = kFar;
+        for (std::uint32_t cell = 0u; cell < surface.octreeCellCount;) {
+            const GmBoxAligned &box = cells[cell].bounds;
+            if (fabsf(at.x - box.center.x) > box.halfExtents.x + kFar || fabsf(at.y - box.center.y) > box.halfExtents.y + kFar ||
+                fabsf(at.z - box.center.z) > box.halfExtents.z + kFar) {
+                cell += cells[cell].subtreeEntryCount;
+                continue;
+            }
+            if (cells[cell].containsTriangle != 0u) {
+                const CudaSceneTriangle &triangle = triangles[cells[cell].triangleIndex];
+                const model::V3 n = Vector(triangle.normal), p = Vector(at);
+                const model::V3 corners[3] = {Vector(vertices[triangle.vertexIndices[0]]), Vector(vertices[triangle.vertexIndices[1]]),
+                                              Vector(vertices[triangle.vertexIndices[2]])};
+                float away = fabsf(model::dot(n, p - corners[0]));
+                float outside[2] = {0.0f, 0.0f};   // of the triangle, by either order of its corners
+                for (int i = 0; i < 3; ++i) {
+                    const model::V3 side = model::cross(n, corners[(i + 1) % 3] - corners[i]);
+                    const float length = sqrtf(model::dot(side, side));
+                    const float inside = length > 0.0f ? model::dot(side, p - corners[i]) / length : 0.0f;
+                    outside[0] = fmaxf(outside[0], -inside);
+                    outside[1] = fmaxf(outside[1], inside);
+                }
+                away = fmaxf(away, fminf(outside[0], outside[1]));
+                least = fminf(least, away);
+            }
+            ++cell;
+        }
+        return least;
+    }
+    __device__ static model::V3 Vector(const GmVec3 &v) { return model::V3{v.x, v.y, v.z}; }
+
+    // From the world to a part: of a block that moves, where it is now.
+    __device__ GmIso4 ToPart(const CudaSceneSurface &surface, std::uint32_t index) const {
+        namespace collision = exact::collision::detail;
+        const CudaPackedSceneHeader *scene = map->scene;
+        if (!collision::Moves(scene, index)) return surface.worldToLocal;
+        const CudaSceneSurfaceMotion motion = collision::SceneSection<CudaSceneSurfaceMotion>(scene, scene->surfaceMotions)[index];
+        Run::BlockPlace place;
+        GmIso4 location = run->FindBlock(surface.actorIndex, place) && place.moved
+                                  ? place.location
+                                  : collision::MoverLocation(scene, collision::SceneSection<CudaSceneMover>(scene, scene->movers)[motion.mover],
+                                                             run->candidate->raceClips.blockClockMs);
+        const GmIso4 *links = collision::SceneSection<GmIso4>(scene, scene->motionLinks) + motion.firstLink;
+        for (std::uint32_t link = 0u; link < motion.linkCount; ++link) location = collision::Compose(links[link], location);
+        return collision::Inverse(location);
+    }
+
+    // Which part of a block is there: the nearest one. A script can ask for its name.
     __device__ std::uint32_t Surface(std::uint32_t actor, const GmVec3 &point) const {
         const std::uint32_t begin = map->firstSurface[actor], end = map->firstSurface[actor + 1u];
-        std::uint32_t nearest = begin;
-        if (end - begin < 2u) return nearest;
+        if (end - begin < 2u) return begin;
         const auto *surfaces = exact::collision::detail::SceneSection<CudaSceneSurface>(map->scene, map->scene->surfaces);
+        std::uint32_t nearest = begin;
         float least = 3.0e38f;
         for (std::uint32_t i = begin; i < end; ++i) {
-            const GmBoxAligned &box = surfaces[i].worldBounds;
-            const float x = fmaxf(fabsf(point.x - box.center.x) - box.halfExtents.x, 0.0f), y = fmaxf(fabsf(point.y - box.center.y) - box.halfExtents.y, 0.0f),
-                        z = fmaxf(fabsf(point.z - box.center.z) - box.halfExtents.z, 0.0f);
-            const float away = x * x + y * y + z * z;
+            const GmBoxAligned &box = surfaces[i].localBounds;
+            const GmVec3 at = exact::collision::detail::TransformPoint(ToPart(surfaces[i], i), point);
+            const float x = fmaxf(fabsf(at.x - box.center.x) - box.halfExtents.x, 0.0f), y = fmaxf(fabsf(at.y - box.center.y) - box.halfExtents.y, 0.0f),
+                        z = fmaxf(fabsf(at.z - box.center.z) - box.halfExtents.z, 0.0f);
+            float away = sqrtf(x * x + y * y + z * z);
+            if (away < kFar) away = fmaxf(away, Away(surfaces[i], at));   // (the boxes of parts overlap)
             if (away < least) {
                 least = away;
                 nearest = i;
@@ -539,6 +600,7 @@ __device__ __noinline__ inline void RespondToAll(const ScriptMap &map, Run &run,
     counts.bodyContactNormalSum = {};
     ContactList list;
     list.map = &map;
+    list.run = &run;
     list.shapes = exact::tuning::Section<CudaVehicleCollisionShape>(run.car, run.car->collisionShapes);
     list.wheelMaterial = static_cast<std::uint32_t>(run.car->tuning.contactResponse.singleMaterial);
     list.contacts = contacts;

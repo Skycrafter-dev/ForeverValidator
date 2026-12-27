@@ -124,15 +124,17 @@ void TestReplay(const char *packs, const std::string &path) {
     if (!take(&before)) return Check(false, name + ": no state " + why);
     std::vector<double> errors;
     std::uint32_t raceDiffers = 0u, bodyDiffers = 0u, memoryDiffers = 0u, finishes = 0u, memoryWords = 0u, changes = 0u, undecided = 0u;
+    bool shifted = false;
     std::string first;
     const std::int64_t end = loaded.Value().durationMs;
     ReplayControlTick tick;
     while (Access::NextTick(sandbox, &tick)) {
         auto advanced = sandbox.AdvanceTicks(1);
         if (!advanced || !take(&game)) return Check(false, name + ": the exact engine stopped");
-        if (errors.size() == 100u) TestShift(*physics, before, tick, name);
         if (!physics->Begin(before) || !physics->Step(tick)) return Check(false, name + ": Twin stopped at " + std::to_string(tick.timeMs) + " ms");
         const CudaCandidatePhysicsState &a = game.car, &b = physics->Car();
+        // (in the air: a car that touches something is held back)
+        const bool flies = physics->Events().wheelContacts + physics->Events().bodyContacts == 0u;
         // (of a car at 1400 m/s, which takes 90 steps a tick, two last digits a step are more than a millimetre a second)
         const GmVec3 &fast = a.body.current.linearSpeed;
         const float most = std::max({std::fabs(fast.x), std::fabs(fast.y), std::fabs(fast.z)});
@@ -202,6 +204,10 @@ void TestReplay(const char *packs, const std::string &path) {
             say("memory");
         }
         memoryWords = static_cast<std::uint32_t>(words.size());
+        if (flies && !shifted && errors.size() > 100u && a.race.progress.checkpointCount == before.car.race.progress.checkpointCount) {
+            TestShift(*physics, before, tick, name);
+            shifted = true;
+        }
         std::swap(before, game);
         if (before.car.race.progress.raceGivenUp || before.car.race.progress.raceCompleted) {
             ++finishes;
