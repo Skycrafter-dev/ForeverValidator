@@ -31,8 +31,9 @@ enum class ScriptResult : std::uint32_t {
 template <class Host>
 class ScriptMachine {
 public:
-    // So many instructions may one event take.
-    static constexpr std::uint32_t Budget = 4000000u;
+    // So many instructions may one event take. The mod has no limit; a map
+    // that builds its road in the start event needs more than 4 million.
+    static constexpr std::uint32_t Budget = 50000000u;
 
     FV_SCRIPT_HD ScriptMachine(const ScriptProgram &program,
                                ScriptMemory memory, std::uint32_t *stack,

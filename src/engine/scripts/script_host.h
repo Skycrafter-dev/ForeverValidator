@@ -512,6 +512,28 @@ private:
         }
     }
 
+    // Where a picture is changes nothing in the race. A script that asks
+    // before it has put it anywhere gets the middle.
+    template <class Machine>
+    FV_SCRIPT_HD static void PicturePlace(Machine &m, bool reads,
+                                          std::uint32_t block) {
+        const std::uint32_t state = m.Load(block + clip_block_record::State);
+        const std::uint32_t place = state + clip_block_state::Place;
+        const std::uint32_t given = m.Argument(1u);
+        if (!reads) {
+            if (state == 0u) return;  // no script ever asks
+            m.Copy(place, given, 48u);
+            m.Store(state + clip_block_state::Placed, 4u, 1u);
+        } else if (m.Load(state + clip_block_state::Placed) != 0u) {
+            m.Copy(given, place, 48u);
+        } else {
+            StoreVector(m, given, {1.0f, 0.0f, 0.0f});
+            StoreVector(m, given + 12u, {0.0f, 1.0f, 0.0f});
+            StoreVector(m, given + 24u, {0.0f, 0.0f, 1.0f});
+            StoreVector(m, given + 36u, {0.0f, 0.0f, 0.0f});
+        }
+    }
+
     // Every frame the game gives the vertices what the keys have at the clip's
     // time; what a script changes holds until then.
     template <class Machine>
@@ -647,9 +669,12 @@ private:
         switch (function) {
         // Only seen.
         case F::ClipBlockReset:
-        case F::ClipBlockSetLocation:
         case F::ClipBlockImageSetImage:
         case F::ClipBlockTransitionFadeSetColor: break;
+        case F::ClipBlockGetLocation:
+        case F::ClipBlockSetLocation:
+            PicturePlace(m, function == F::ClipBlockGetLocation, object);
+            break;
         case F::ClipBlockTextGetText:
         case F::ClipBlockTextSetText:
             PictureText(m, function, object, player);
@@ -1156,6 +1181,9 @@ private:
             m.Store(facts_.hostMemory + host_memory::CursorVisible, 4u,
                     m.Argument(1u) & 0xffu);
             break;
+        case F::RaceSetCursorPos:
+        case F::RaceSetCursorPosX:
+        case F::RaceSetCursorPosY: break;
         // No recording tells where the mouse was. Most scripts that ask do
         // nothing with it.
         case F::RaceGetCursorPos:
@@ -1182,9 +1210,17 @@ private:
             ReturnText(m, m.Load(object + input_record::Name));
             break;
         case F::BindInputEventIsAnalogType: m.Return(0u); break;
+        // The horn and the respawn, not the mod's own keys.
+        case F::BindInputEventIsCancelable:
+            m.Return(m.Load(object + input_record::Type) <
+                                     input_record::FirstOfMod
+                             ? 1u
+                             : 0u);
+            break;
         case F::BindInputEventGetEnabled:
             m.Return(m.Load(object + input_record::Enabled));
             break;
+        case F::BindInputEventGetAnalog: m.Raise(); break;
         case F::VehicleInputEventGetInputType:
             m.Return(m.Load(object + input_record::Type));
             break;
@@ -1244,7 +1280,7 @@ private:
             }
             break;
         }
-        // Moving the mouse, the camera's ray.
+        // The camera's ray.
         default: m.Refuse(); break;
         }
     }

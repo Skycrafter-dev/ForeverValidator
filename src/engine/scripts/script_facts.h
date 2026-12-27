@@ -155,7 +155,10 @@ inline constexpr std::uint32_t TextStart = 8u;
 // For the vertices' places, normals and colors a list, once a script has
 // changed any: for each vertex the frame of the change and the new value.
 inline constexpr std::uint32_t Changed = 12u;
-inline constexpr std::uint32_t Bytes = 24u;
+// Where a script has put the picture, once Placed is not 0.
+inline constexpr std::uint32_t Place = 24u;
+inline constexpr std::uint32_t Placed = 72u;
+inline constexpr std::uint32_t Bytes = 76u;
 }  // namespace clip_block_state
 
 // What the car does on a kind of ground.
@@ -214,6 +217,7 @@ inline constexpr std::uint32_t Bytes = 68u;
 namespace input_record {
 inline constexpr std::uint32_t Name = 0u;  // the address of a text
 inline constexpr std::uint32_t Type = 4u;
+inline constexpr std::uint32_t FirstOfMod = 8u;  // a type: its action keys
 inline constexpr std::uint32_t Enabled = 8u;
 inline constexpr std::uint32_t Analog = 12u;
 inline constexpr std::uint32_t Bytes = 16u;
