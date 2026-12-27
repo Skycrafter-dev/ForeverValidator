@@ -98,14 +98,17 @@ public:
     FV_SCRIPT_HD void Stepped(const GmMat3 &rotation, const GmVec3 &position) {
         namespace host = forevervalidator::scripts::host_memory;
         constexpr std::uint32_t Words = host::CarPlaceWords;
-        const float *turn = reinterpret_cast<const float *>(&rotation);
-        const float *place = reinterpret_cast<const float *>(&position);
+        // Line by line, as the game has it.
+        const float place[Words] = {
+                rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x,
+                rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y,
+                rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z,
+                position.x,        position.y,        position.z};
         for (std::uint32_t word = 0u; word < Words; ++word) {
             std::uint32_t &last =
                     Host(host::CarPlaces + 4u * (Words + word));
             Host(host::CarPlaces + 4u * word) = last;
-            last = forevervalidator::scripts::math::BitsOf(
-                    word < 9u ? turn[word] : place[word - 9u]);
+            last = forevervalidator::scripts::math::BitsOf(place[word]);
         }
     }
 

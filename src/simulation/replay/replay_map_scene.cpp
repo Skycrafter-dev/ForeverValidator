@@ -231,7 +231,8 @@ void ReplayMapScene::DescribeBlocks(TMUnlimiterMapScripts &scripts) const {
         if (info == nullptr) continue;
         block.blockType = ScriptBlockType(info->Type());
         block.waypointType = static_cast<std::uint32_t>(info->RaceRole());
-        const GmIso4 &location = placement->WorldIso();
+        GmIso4 location = placement->WorldIso();
+        location.rotation.Transpose();
         static_assert(sizeof(block.location) == sizeof(location));
         std::memcpy(block.location, &location, sizeof(location));
     }

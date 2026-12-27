@@ -111,9 +111,10 @@ public:
                           const scripts::geometry::Matrix &rotation) {
         GmIso4 location = vehicle_.SpawnLocation(respawn);
         const float *m = rotation.m;
-        location.rotation = {{m[0], m[1], m[2]},
-                             {m[3], m[4], m[5]},
-                             {m[6], m[7], m[8]}};
+        // Scripts have the lines of a rotation, the simulation its axes.
+        location.rotation = {{m[0], m[3], m[6]},
+                             {m[1], m[4], m[7]},
+                             {m[2], m[5], m[8]}};
         vehicle_.SetSpawnLocation(respawn, location);
         return true;
     }
@@ -289,9 +290,9 @@ void ReplayVehicleScripts::PlaceBlock(std::uint32_t record) {
                     Word(state + scripts::block_state::Location + index * 4u);
             std::memcpy(&values[index], &word, sizeof(word));
         }
-        location = GmIso4{{{values[0], values[1], values[2]},
-                           {values[3], values[4], values[5]},
-                           {values[6], values[7], values[8]}},
+        location = GmIso4{{{values[0], values[3], values[6]},
+                           {values[1], values[4], values[7]},
+                           {values[2], values[5], values[8]}},
                           {values[9], values[10], values[11]}};
     }
     const bool collides =

@@ -38,7 +38,7 @@ struct TMUnlimiterScriptBlock {
     // What the game knows about the block's type, 3 without a waypoint.
     std::uint32_t blockType = 0u;
     std::uint32_t waypointType = 3u;
-    // Where its picture is: three axes and a position.
+    // Where its picture is: the three lines of its rotation and a position.
     float location[12] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
                           0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
 };
