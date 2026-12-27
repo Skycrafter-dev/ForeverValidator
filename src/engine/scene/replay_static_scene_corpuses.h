@@ -55,7 +55,7 @@ public:
     u32 RaceBlockIdForCheckpointBlock(const CGameCtnBlock *block) const;
     bool IsCheckpoint() const;
     CGameCtnBlock *CheckpointBlock(u32 raceBlockId);
-    bool OwnsCheckpointBlock(const CGameCtnBlock *block) const;
+    const CGameCtnBlock *TriggerBlock() const;
     bool OwnsTreeInAncestry(const CPlugTree *tree) const;
     bool IsRaceTriggerMobil() const;
     u32 InstallationOrder() const;
@@ -143,6 +143,14 @@ private:
             byBody_;
     // Those that move.
     std::vector<ReplayStaticCorpus *> moving_;
+    // What a race asks about a trigger's block, on every contact with it.
+    // Filled as the triggers get their blocks.
+    struct TriggerBlock {
+        u32 raceBlockId = 0u;
+        std::optional<u32> checkpointSlot;
+        const GmIso4 *spawnIso = nullptr;
+    };
+    std::unordered_map<const CGameCtnBlock *, TriggerBlock> triggerBlocks_;
 };
 
 class ReplayDedicatedCollisionCorpusCollection {
