@@ -168,6 +168,32 @@ struct VehicleVector {
     }
 };
 
+// Turns directions of the world into the car's own axes.
+class VehicleLocalAxes {
+public:
+    explicit FV_E019_ALWAYS_INLINE VehicleLocalAxes(
+            const GmMat3 &rotation) noexcept
+        : worldX_(VehicleVector::Of(rotation.basisX.x, rotation.basisY.x,
+                                    rotation.basisZ.x)),
+          worldY_(VehicleVector::Of(rotation.basisX.y, rotation.basisY.y,
+                                    rotation.basisZ.y)),
+          worldZ_(VehicleVector::Of(rotation.basisX.z, rotation.basisY.z,
+                                    rotation.basisZ.z)) {}
+
+    FV_E019_ALWAYS_INLINE GmVec3 ToLocal(const GmVec3 &world) const noexcept {
+        const VehicleVector direction = VehicleVector::Of(world);
+        GmVec3 local;
+        (worldX_ * direction.X() + worldY_ * direction.Y() +
+         worldZ_ * direction.Z()).Store(local);
+        return local;
+    }
+
+private:
+    VehicleVector worldX_;
+    VehicleVector worldY_;
+    VehicleVector worldZ_;
+};
+
 // The forces of one step in the car's own axes, added to the body's state and
 // to the car's feedback. The sums stay out of memory until Store; whatever else
 // adds a force in between needs a Store before and a Load after it.
@@ -417,6 +443,34 @@ struct OptimizedCpuVehicleForceAccess {
             Car &car, const Wheel &wheel) {
         return car.MaterialContainer()->MaterialAt(
                 car.MaterialRemapAt(wheel.realTimeState.contactMaterial));
+    }
+
+    // What the wheels touch, which stays the same during one step's forces.
+    struct WheelGround {
+        // One bit for each material; the last bit stands for all later ones.
+        static constexpr u32 LastBit = 63u;
+        static constexpr std::uint64_t Bit(u32 material) noexcept {
+            return std::uint64_t{1} << (material < LastBit ? material
+                                                           : LastBit);
+        }
+
+        std::uint64_t materials = 0u;
+        u32 wheelCount = 0u;
+        bool killsSideSpeed = false;
+    };
+
+    static FV_E019_ALWAYS_INLINE WheelGround ScanWheelGround(
+            const Car &car) noexcept {
+        WheelGround ground;
+        for (const Wheel &wheel : car.wheels) {
+            if (wheel.realTimeState.contactPresent) {
+                ++ground.wheelCount;
+                ground.materials |=
+                        WheelGround::Bit(wheel.realTimeState.contactMaterial);
+                ground.killsSideSpeed |= wheel.killsLateralSpeedOnContact;
+            }
+        }
+        return ground;
     }
 
     // The first wheel on the ground decides whether any contact is made up.
@@ -897,18 +951,12 @@ struct OptimizedCpuVehicleForceAccess {
     // The values of the first wheel's ground, once for each wheel on any.
     static FV_E019_ALWAYS_INLINE void ComputeGroundMaterial(
             Car &car,
-            CSceneVehicleMaterial::SBlendableVals &out,
-            int &hasMaterial) {
+            u32 contactCount,
+            CSceneVehicleMaterial::SBlendableVals &out) {
         out = {};
-        hasMaterial = 0;
-        u32 contactCount = 0u;
-        for (const Wheel &wheel : car.wheels) {
-            contactCount += wheel.realTimeState.contactPresent ? 1u : 0u;
-        }
         if (contactCount == 0u) {
             return;
         }
-        hasMaterial = 1;
         const CSceneVehicleMaterial::SBlendableVals ground =
                 Material(car, car.wheels.front())->blendableVals;
         for (u32 index = 0u; index < contactCount; ++index) {
@@ -985,7 +1033,22 @@ struct OptimizedCpuVehicleForceAccess {
 
     static FV_E019_ALWAYS_INLINE int ApplyWaterForces(
             Car &car, const GmVec3 &currentForce, VehicleForceSum &sum) {
-        if (car.HmsItem()->GetZone(0ul)->WaterZone() == nullptr) {
+        const CSceneVehicleWaterZone *const water =
+                car.HmsItem()->GetZone(0ul)->WaterZone();
+        if (water == nullptr) {
+            return 0;
+        }
+        // Most cars are nowhere near the water, however deep it is.
+        const GmIso4 &location = *car.HmsItem()->CorpusAt(0u)->GetLocation();
+        const GmBoxAligned &box = car.WaterState().boxLocal;
+        const GmVec3 up{location.rotation.basisX.y, location.rotation.basisY.y,
+                        location.rotation.basisZ.y};
+        const float centerY =
+                GmMath::Dot(up, box.center) + location.translation.y;
+        const float halfY = GmMath::Dot(
+                {std::fabs(up.x), std::fabs(up.y), std::fabs(up.z)},
+                box.halfExtents);
+        if (!(water->SurfaceHeight() - (centerY - std::fabs(halfY)) > 0.5f)) {
             return 0;
         }
         sum.Store();
@@ -1358,6 +1421,7 @@ struct OptimizedCpuVehicleForceAccess {
             const Request &request,
             const CSceneVehicleCarTuning &tuning,
             const OptimizedCpuCompiledVehicleTuning &compiled,
+            const WheelGround &ground,
             u32 tick) {
         VehicleForceSum sum(dyna, car.forceAccumulators.force);
         car.gearedDrive.frameIso.Set(
@@ -1367,12 +1431,9 @@ struct OptimizedCpuVehicleForceAccess {
         state.frameY = car.gearedDrive.frameIso.rotation.basisY.y;
         state.waterActive = ApplyWaterForces(car, request.currentForce, sum);
         car.controls.noGroundFrictionGuard = state.waterActive != 0;
-        state.dirtSlideSurface = true;
-        for (const Wheel &wheel : car.wheels) {
-            state.dirtSlideSurface = state.dirtSlideSurface &&
-                    wheel.realTimeState.contactPresent &&
-                    wheel.realTimeState.contactMaterial == DirtSlideMaterial;
-        }
+        static_assert(DirtSlideMaterial < WheelGround::LastBit);
+        state.dirtSlideSurface = ground.wheelCount == car.wheels.size() &&
+                ground.materials == WheelGround::Bit(DirtSlideMaterial);
         if (car.gearedDrive.burnoutPhase ==
             CSceneVehicleCarBurnoutPhase_CircularDrift) {
             sum.Store();
@@ -1423,18 +1484,41 @@ struct OptimizedCpuVehicleForceAccess {
     }
 
     static FV_E019_ALWAYS_INLINE void ProcessTurboContacts(
-            Car &car, CSceneVehicleCarTuning &tuning, u32 tick) {
-        for (const Wheel &wheel : car.wheels) {
-            const u32 material = wheel.realTimeState.contactMaterial;
-            if (wheel.realTimeState.contactPresent &&
-                (material == TurboDurationAContactId ||
-                 material == TurboDurationBContactId ||
-                 material == TurboRouletteContactId ||
-                 material == ForcedLowSpeedFrictionContactId)) {
-                car.ProcessTurboContacts(&tuning, tick);
+            Car &car,
+            CSceneVehicleCarTuning &tuning,
+            const WheelGround &ground,
+            u32 tick) {
+        constexpr std::uint64_t TurboMaterials =
+                WheelGround::Bit(TurboDurationAContactId) |
+                WheelGround::Bit(TurboDurationBContactId) |
+                WheelGround::Bit(TurboRouletteContactId) |
+                WheelGround::Bit(ForcedLowSpeedFrictionContactId);
+        if ((ground.materials & TurboMaterials) != 0u) {
+            car.ProcessTurboContacts(&tuning, tick);
+        }
+    }
+
+    // On the ground the car mostly only remembers how it turns.
+    static FV_E019_ALWAYS_INLINE void ComputeAirControl(
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            const GmVec3 &angularSpeed,
+            u32 tick,
+            bool isGroundContact,
+            bool resetMemory) {
+        if (isGroundContact && !resetMemory &&
+            tuning.handlingModel ==
+                    CSceneVehicleCarHandlingModel_GearedDrive) {
+            if (car.controls.noGroundFrictionGuard) {
+                return;
+            }
+            if (car.airControl.refreshMemory) {
+                car.airControl.memoryAngular = angularSpeed;
                 return;
             }
         }
+        car.ComputeAirControl(
+                angularSpeed, tick, isGroundContact, resetMemory);
     }
 
     static FV_E019_ALWAYS_INLINE void UpdateFeedbackTail(
@@ -1445,9 +1529,9 @@ struct OptimizedCpuVehicleForceAccess {
             const GmVec3 &linearSpeed,
             const GmVec3 &savedForce,
             const GmVec3 &savedImpulse,
-            float surfaceFeedback) {
-        GmVec3 force;
-        car.HmsItem()->GetForce(force);
+            float surfaceFeedback,
+            const GmVec3 &force,
+            const WheelGround &ground) {
         car.gearedDrive.scaledCurrentForce =
                 VehicleScale(force, 1.0f / tuning.feedback.forceDivisor);
 
@@ -1470,7 +1554,7 @@ struct OptimizedCpuVehicleForceAccess {
                 1);
 
         const float direction =
-                car.IsAllWheelGroundContactId(FeedbackRampContactId) != 0
+                ground.materials == WheelGround::Bit(FeedbackRampContactId)
                 ? 1.0f
                 : -1.0f;
         const float curveInput = std::fabs(
@@ -1506,8 +1590,10 @@ struct OptimizedCpuVehicleForceAccess {
         }
 
         CreateFakeContacts(car);
-        GmVec3 linearSpeed;
-        dyna.GetLocalLinearSpeed(linearSpeed);
+        const WheelGround ground = ScanWheelGround(car);
+        const CHmsDyna::CHmsStateDyna &body = dyna.CurrentState();
+        const VehicleLocalAxes axes(body.rotation);
+        GmVec3 linearSpeed = axes.ToLocal(body.linearSpeed);
         IntegrateVehicle(
                 car,
                 tuning,
@@ -1517,7 +1603,7 @@ struct OptimizedCpuVehicleForceAccess {
                 collisionBoundsPlan);
 
         const u32 tick = CMwCmdBufferCore::Current()->Timer().GetTickTime();
-        const int isGroundContact = car.IsGroundContact();
+        const int isGroundContact = ground.wheelCount != 0u ? 1 : 0;
         car.UpdateDynaParamsForGroundContact(&tuning, isGroundContact);
 
         if (!car.integration.integrateWheels) {
@@ -1527,7 +1613,7 @@ struct OptimizedCpuVehicleForceAccess {
         // authoritative pre-integration read only when the bound observer also
         // certifies that its wheel-update callback preserves dynamics.
         if (!reuseIntegratedLinearSpeed) {
-            dyna.GetLocalLinearSpeed(linearSpeed);
+            linearSpeed = axes.ToLocal(body.linearSpeed);
         }
 
         float surfaceFeedback = 0.0f;
@@ -1536,18 +1622,16 @@ struct OptimizedCpuVehicleForceAccess {
             linearSpeed.z = 0.0f;
             car.HmsItem()->SetLinearSpeed(linearSpeed);
         } else {
-            GmVec3 angularSpeed;
-            GmVec3 currentForce;
-            dyna.GetLocalAngularSpeed(angularSpeed);
-            dyna.GetLocalForce(currentForce);
+            const GmVec3 angularSpeed = axes.ToLocal(body.angularSpeed);
+            const GmVec3 currentForce = axes.ToLocal(body.force);
 
             car.engine.lowSpeedFeedbackForce = 0.0f;
             ApplyFrictionForces(car, tuning, tick, linearSpeed);
             car.ClampLinearSpeed(linearSpeed);
 
             CSceneVehicleMaterial::SBlendableVals materialVals;
-            int hasGroundMaterial = 0;
-            ComputeGroundMaterial(car, materialVals, hasGroundMaterial);
+            const int hasGroundMaterial = isGroundContact;
+            ComputeGroundMaterial(car, ground.wheelCount, materialVals);
             float slopeAdherenceA = 1.0f;
             float slopeAdherenceB = 1.0f;
             GetSlopeAdherence(
@@ -1572,7 +1656,8 @@ struct OptimizedCpuVehicleForceAccess {
                         slipFlag,
                         surfaceFeedback,
                 };
-                ComputeModel6(car, dyna, request, tuning, compiled, tick);
+                ComputeModel6(car, dyna, request, tuning, compiled, ground,
+                              tick);
             } else {
                 car.ComputeSelectedHandlingForces(
                         &tuning,
@@ -1589,23 +1674,23 @@ struct OptimizedCpuVehicleForceAccess {
                         surfaceFeedback);
             }
 
-            int hasSideSpeedKillContact = 0;
-            const int hasAnyContact = car.ScanWheelSideSpeedKillContacts(
-                    hasSideSpeedKillContact);
-            car.UpdateLowSpeedFeedback(&tuning, hasAnyContact);
+            const int hasSideSpeedKillContact = ground.killsSideSpeed ? 1 : 0;
+            car.UpdateLowSpeedFeedback(&tuning, isGroundContact);
             car.KillSideSpeedForTaggedContact(
                     &tuning, hasSideSpeedKillContact, linearSpeed);
 
-            car.ComputeAirControl(
+            ComputeAirControl(
+                    car,
+                    tuning,
                     angularSpeed,
                     tick,
-                    isGroundContact,
-                    hasSideSpeedKillContact);
+                    isGroundContact != 0,
+                    ground.killsSideSpeed);
             car.ApplySpecialContactResponse(
                     &tuning, currentForce, tick, isGroundContact);
             car.UpdateImpactStates(&tuning);
             car.lastComputeForcesTick = tick;
-            ProcessTurboContacts(car, tuning, tick);
+            ProcessTurboContacts(car, tuning, ground, tick);
             car.UpdateTurbo(tick);
         }
 
@@ -1617,7 +1702,9 @@ struct OptimizedCpuVehicleForceAccess {
                 linearSpeed,
                 savedForce,
                 savedImpulse,
-                surfaceFeedback);
+                surfaceFeedback,
+                axes.ToLocal(body.force),
+                ground);
         car.ClearWheelContactScratch();
         car.ResetPerTickContactFeedback();
     }
