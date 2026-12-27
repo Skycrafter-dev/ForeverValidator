@@ -67,6 +67,9 @@ struct RaceClipPlan {
     // Clips start during the countdown too. Triggers wait for the start of the
     // race and act right before its first step.
     bool WaitsForStart() const { return !boxes.empty(); }
+    // Whether a car gets its own parameters back before the game's reset at a
+    // respawn, which takes the gravity of the first tick from them.
+    bool resetsBeforeRespawn = false;
     RaceClipTables Tables() const;
     std::int32_t ClipAt(const GmVec3 &position) const;
 
@@ -93,6 +96,10 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
 // Whether version 1.3.0.2 (EMapWorld::TMUnlimiter1302) does something else to
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
+
+// Whether version 2.0 (EMapWorld::TMUnlimiter20) does something else to the car
+// in these clips of a map of an older version.
+bool TMUnlimiter20RunsClipsDifferently(const TMUnlimiterClips &clips);
 
 // Whether they can put another car in place of the race's.
 bool RaceClipsChangeCar(const TMUnlimiterClips &clips,

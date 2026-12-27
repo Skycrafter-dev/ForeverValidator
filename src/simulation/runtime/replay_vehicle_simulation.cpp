@@ -433,8 +433,9 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
     return false;
   }
 
-  const bool triggers = raceClips_ != nullptr && raceClips_->WaitsForStart();
-  if (triggers) {
+  const bool resetsBefore =
+      raceClips_ != nullptr && raceClips_->resetsBeforeRespawn;
+  if (resetsBefore) {
     ResetRaceClips(body);
     UpdateBody();
   }
@@ -454,7 +455,7 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
   dyna.SetLocation(race_.RespawnLocation());
   // The game hands them over after a respawn.
   vehicle_->car.ApplyControlInput(controls_);
-  if (raceClips_ != nullptr && !triggers) {
+  if (raceClips_ != nullptr && !resetsBefore) {
     ResetRaceClips(body);
   }
   DrawFrame(timeMs, body);

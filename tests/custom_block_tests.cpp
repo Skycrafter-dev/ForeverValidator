@@ -256,7 +256,7 @@ void Boosts() {
     change.scale = {1.0f, 1.0f, -5.0f};
     GmIso4 location;
     location.SetIdentity();
-    ApplyTMUnlimiterChange(change, ECardinalDir::North, location);
+    ApplyTMUnlimiterChange(change, location);
     StaticSceneModel model({}, location, StaticScenePurpose::PlacedBlock);
     Check(model.BoostAxis().z == -1.0f, "a block's own boost");
     model.SetForwardLength(TMUnlimiterForwardLength(change));
@@ -268,27 +268,39 @@ void Boosts() {
           "2.0 leaves the scale in as well");
 }
 
-// 1.3 turns a scaled block by a rounded quarter turn, after the game has made
-// the boxes around its shapes with the exact one.
-void Bounds() {
+// 1.3 leaves the scale in a block's location while the game places its shapes,
+// and then turns them again without it, by a rounded quarter turn.
+void ScaledLocations() {
     TMUnlimiterBlockChange change;
     change.version = ETMUnlimiterVersion::V13;
-    change.scale = {2.0f, 1.0f, 1.0f};
-    GmIso4 game;
-    game.SetIdentity();
-    game.rotation.basisX = {0.0f, 0.0f, 1.0f};
-    game.rotation.basisZ = {-1.0f, 0.0f, 0.0f};
-    GmIso4 location = game;
-    ApplyTMUnlimiterChange(change, ECardinalDir::West, location);
-    Check(location.rotation.basisX.x != 0.0f, "the turn is rounded");
-    const auto bounds = TMUnlimiterBoundsRotation(change, game);
-    Check(bounds.has_value() && bounds->basisX.x == 0.0f &&
-                  bounds->basisX.z == 1.0f && bounds->basisZ.x == -1.0f &&
-                  bounds->basisZ.z == 0.0f,
-          "the boxes keep the exact turn");
+    change.scale = {-2.0f, 1.0f, 4.0f};
+    GmIso4 location;
+    location.SetIdentity();
+    location.rotation.basisX = {0.0f, 0.0f, 1.0f};
+    location.rotation.basisZ = {-1.0f, 0.0f, 0.0f};
+    ApplyTMUnlimiterChange(change, location);
+    Check(location.rotation.basisX.x == 0.0f &&
+                  location.rotation.basisX.z == -1.0f,
+          "the block's location has the exact turn and no scale");
+    const auto scaled =
+            TMUnlimiterScaledLocation(change, ECardinalDir::West, location);
+    Check(scaled.has_value() && scaled->location.rotation.basisX.z == -2.0f &&
+                  scaled->location.rotation.basisZ.x == -4.0f,
+          "the shapes are placed with the scale");
+    Check(scaled.has_value() && scaled->rotation.basisX.x != 0.0f &&
+                  scaled->sign.x == -1.0f && scaled->sign.z == 1.0f,
+          "and turn by the rounded one");
+    change.version = ETMUnlimiterVersion::V20;
+    const auto later =
+            TMUnlimiterScaledLocation(change, ECardinalDir::West, location);
+    Check(later.has_value() && later->placesAllAgain &&
+                  later->rotation.basisX.x == 0.0f &&
+                  later->rotation.basisX.z == -1.0f,
+          "2.0 turns them by the exact one");
+    change.version = ETMUnlimiterVersion::V13;
     change.scale = {1.0f, 1.0f, 1.0f};
-    Check(!TMUnlimiterBoundsRotation(change, game).has_value(),
-          "a block of its own size has one rotation");
+    Check(!TMUnlimiterScaledLocation(change, ECardinalDir::West, location),
+          "a block of its own size has one location");
 }
 
 void Folders() {
@@ -364,7 +376,7 @@ int main() {
     Files();
     BlockTypes();
     Boosts();
-    Bounds();
+    ScaledLocations();
     Folders();
     return failures == 0 ? 0 : 1;
 }

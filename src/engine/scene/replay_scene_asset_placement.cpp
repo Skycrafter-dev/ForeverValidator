@@ -140,7 +140,7 @@ ReplaySceneBlockPlacement::ReplaySceneBlockPlacement(
         ReplaySceneInstallationOrdinal installationOrdinal)
         : block_(&block),
           worldIso_(worldIso),
-          boundsRotation_(block.BoundsRotation()),
+          scaledLocation_(block.ScaledLocation()),
           installationOrdinal_(installationOrdinal),
           mainMobil_(block.MainMobil()),
           helperMobil_(block.HelperMobil()),
@@ -206,9 +206,9 @@ const GmIso4 &ReplaySceneBlockPlacement::WorldIso() const {
     return worldIso_;
 }
 
-const std::optional<GmMat3> &
-ReplaySceneBlockPlacement::BoundsRotation() const {
-    return boundsRotation_;
+const std::optional<ScaledCorpusLocation> &
+ReplaySceneBlockPlacement::ScaledLocation() const {
+    return scaledLocation_;
 }
 
 GmIso4 ReplaySceneBlockPlacement::HelperWorldIso() const {
@@ -479,6 +479,23 @@ ReplaySceneBlockPlacement::CheckpointTriggerWorldIso() const {
         }
     }
     return worldIso_;
+}
+
+std::optional<ScaledCorpusLocation>
+ReplaySceneBlockPlacement::CheckpointTriggerScaledLocation() const {
+    CSceneMobil *main = mainMobil_.Get();
+    CSceneMobil *trigger = triggerMobil_.Get();
+    std::optional<ScaledCorpusLocation> scaled = scaledLocation_;
+    if (!scaled || main == nullptr || trigger == nullptr) return scaled;
+    for (const CMwNodRef<CSceneObjectLink> &link : main->Links()) {
+        if (link != nullptr && link->Object() == trigger) {
+            GmIso4 location = link->RelativeLocation();
+            location.Mult(scaled->location);
+            scaled->location = location;
+            break;
+        }
+    }
+    return scaled;
 }
 
 ReplaySceneInstallation::ReplaySceneInstallation(

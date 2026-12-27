@@ -402,6 +402,7 @@ MapWorld ToPublicMapWorld(EMapWorld world) noexcept {
     case EMapWorld::TMUnlimiter: return MapWorld::TMUnlimiter;
     case EMapWorld::TMUnlimiter1302: return MapWorld::TMUnlimiter1302;
     case EMapWorld::TMUnlimiter13: return MapWorld::TMUnlimiter13;
+    case EMapWorld::TMUnlimiter20: return MapWorld::TMUnlimiter20;
     case EMapWorld::Game: break;
     }
     return MapWorld::Game;
@@ -412,6 +413,7 @@ EMapWorld FromPublicMapWorld(MapWorld world) noexcept {
     case MapWorld::TMUnlimiter: return EMapWorld::TMUnlimiter;
     case MapWorld::TMUnlimiter1302: return EMapWorld::TMUnlimiter1302;
     case MapWorld::TMUnlimiter13: return EMapWorld::TMUnlimiter13;
+    case MapWorld::TMUnlimiter20: return EMapWorld::TMUnlimiter20;
     case MapWorld::Game: break;
     }
     return EMapWorld::Game;
@@ -1809,6 +1811,21 @@ bool TMUnlimiter1302Differs(const ReplayFile &replay) {
             });
 }
 
+// Whether version 2.0 makes another race of a map of an older version.
+bool TMUnlimiter20Differs(const ReplayFile &replay) {
+    if (TMUnlimiter20RunsClipsDifferently(replay.MapInput().Clips())) {
+        return true;
+    }
+    const std::vector<CGameCtnReplayMapInputBlock> &blocks =
+            replay.MapInput().Blocks();
+    return std::any_of(
+            blocks.begin(), blocks.end(),
+            [](const CGameCtnReplayMapInputBlock &block) {
+                return block.Change() &&
+                       TMUnlimiter20PlacesDifferently(*block.Change());
+            });
+}
+
 // The worlds, other than the expected one, that a file can have been recorded
 // in, the likelier first. A map says at most which version saved it, not which
 // one was running when it was driven.
@@ -1820,13 +1837,16 @@ std::vector<EMapWorld> OtherWorlds(const ReplayFile &replay,
     // 2.0 stores everything it does, and builds the rest like the game.
     if (version == ETMUnlimiterVersion::V20) return {};
     if (HoldsTMUnlimiterContents(replay)) {
+        std::vector<EMapWorld> worlds;
         if (version != ETMUnlimiterVersion::V13) {
-            return {EMapWorld::TMUnlimiter13};
+            worlds.push_back(EMapWorld::TMUnlimiter13);
+        } else if (TMUnlimiter1302Differs(replay)) {
+            worlds.push_back(EMapWorld::TMUnlimiter1302);
         }
-        if (TMUnlimiter1302Differs(replay)) {
-            return {EMapWorld::TMUnlimiter1302};
+        if (TMUnlimiter20Differs(replay)) {
+            worlds.push_back(EMapWorld::TMUnlimiter20);
         }
-        return {};
+        return worlds;
     }
     std::vector<EMapWorld> worlds;
     if (difference.any) {
@@ -4063,7 +4083,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         // A map both build alike is the game's.
         const MapWorld mapWorld =
                 difference.any || HoldsTMUnlimiterContents(replay) ||
-                                CreatesLastBlockFirst(mapInput.World())
+                                CreatesLastBlockFirst(mapInput.World(),
+                                                      mapInput.TMUnlimiter()
+                                                              .version)
                 ? ToPublicMapWorld(mapInput.World())
                 : MapWorld::Game;
         rules.mapWorld = mapWorld;

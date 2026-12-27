@@ -232,6 +232,11 @@ struct GmSurfMesh : GmSurf {
     void TransformByNOMat(const GmIso4 &transform);
     std::unique_ptr<GmSurfMesh> CloneScaled(
             const GmVec3 &factor) const;
+    // The same, scaled along the axes `toScaled` turns to: each point is turned
+    // there, scaled and turned back.
+    std::unique_ptr<GmSurfMesh> CloneScaledThrough(
+            const GmMat3 &toScaled,
+            const GmVec3 &scale) const;
     u32 VertexCount(void) const;
     u32 TriangleCount(void) const;
     u32 OctreeCellCount(void) const;
@@ -254,6 +259,7 @@ private:
     GmSurfMeshTriangle &MutableTriangle(u32 index);
     void RecomputeAllPlanes(void);
     void RefreshDerivedGeometry(void);
+    void RefreshScaledNormals();
     void SetOctree(std::vector<GmMeshOctreeCell> cells) {
         octreeCells = std::move(cells);
     }

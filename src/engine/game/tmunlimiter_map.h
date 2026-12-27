@@ -84,6 +84,9 @@ struct TMUnlimiterBlockChange {
     ETMUnlimiterVersion version = ETMUnlimiterVersion::V13;
     // As version 1.3.0.2 does (EMapWorld::TMUnlimiter1302).
     bool roundsAnglesOnce = false;
+    // Version 2.0 places a block of an older one (EMapWorld::TMUnlimiter20): as
+    // that version did, but for the last digits of a scaled block's shapes.
+    bool placedByV20 = false;
     GmVec3 offset{0.0f, 0.0f, 0.0f};    // metres
     GmVec3 rotation{0.0f, 0.0f, 0.0f};  // degrees
     GmVec3 scale{1.0f, 1.0f, 1.0f};

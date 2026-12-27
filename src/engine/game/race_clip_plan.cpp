@@ -745,7 +745,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                 box.location,
                 {block.coordinate[0], block.coordinate[1], block.coordinate[2]},
                 direction, oneCell, cellSize.x, cellSize.y);
-        ApplyTMUnlimiterChange(block.change, direction, box.location);
+        ApplyTMUnlimiterChange(block.change, box.location);
         const GmVec3 half{cellSize.x * 0.5f, cellSize.y * 0.5f,
                           cellSize.x * 0.5f};
         const GmVec3 &scale = block.change.scale;
@@ -767,6 +767,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
             plan.carPointHeightOfSetup.push_back(heights[setup.car]);
         }
     }
+    plan.resetsBeforeRespawn = true;
     return plan;
 }
 
@@ -927,6 +928,24 @@ bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips) {
     return false;
 }
 
+bool TMUnlimiter20RunsClipsDifferently(const TMUnlimiterClips &clips) {
+    for (const TMUnlimiterClip &clip : clips.clips) {
+        for (const TMUnlimiterClipEffect &effect : clip.effects) {
+            switch (effect.effect) {
+            case ETMUnlimiterEffect::SetAirGravity:
+            case ETMUnlimiterEffect::SetGravity:
+            case ETMUnlimiterEffect::InvertGravity:
+            case ETMUnlimiterEffect::ScaleGravity:
+            case ETMUnlimiterEffect::MagnetsFollowSpeed:
+                return true;
+            default:
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
                                ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
@@ -972,6 +991,7 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
     }
     if (!FollowActions(actions, cars, plan)) return {};
     plan.strongMagnetsOf13 = IsTMUnlimiter13World(world);
+    plan.resetsBeforeRespawn = world == EMapWorld::TMUnlimiter20;
     return plan;
 }
 
