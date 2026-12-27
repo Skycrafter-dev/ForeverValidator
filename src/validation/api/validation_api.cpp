@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -4354,8 +4355,11 @@ simulation::CudaSearchInputEvent CudaInput(
     if (source.value.kind == PhysicsSandboxInputValueKind::Analog) {
         result.value = source.value.analog;
     } else {
+        // A key that is down in some other way than most recordings have it
+        // drives the car the same; the search engines know one way only.
         result.value =
-                static_cast<std::int32_t>(source.value.switchState);
+                source.value.switchState == PhysicsSandboxSwitchState::Released
+                ? 0 : 1;
     }
     return result;
 }
@@ -6197,8 +6201,18 @@ PromotePhysicsSandboxCudaSearchSession(
         const auto lateBegin = search_limits::SearchInputBaselineEnd(
                 allSourceInputs, source.simulationHorizonMs,
                 configuration.mutationSegments, tickDurationMs);
-        const std::vector<PhysicsSandboxInputEvent> sourceInputs(
-                allSourceInputs.begin(), lateBegin);
+        // Without a recording's finish markers that are active and yet no press:
+        // they do nothing in a race, and CudaInput makes a press of any key's.
+        std::vector<PhysicsSandboxInputEvent> sourceInputs;
+        sourceInputs.reserve(
+                static_cast<std::size_t>(lateBegin - allSourceInputs.begin()));
+        std::copy_if(allSourceInputs.begin(), lateBegin,
+                std::back_inserter(sourceInputs),
+                [](const PhysicsSandboxInputEvent &event) {
+                    return event.action != PhysicsSandboxInputAction::FinishLine ||
+                           event.value.switchState !=
+                                   PhysicsSandboxSwitchState::NonCanonicalActive;
+                });
         std::size_t maximumEventCount = 0u;
         if (!search_limits::MaximumEventCapacity(
                     sourceInputs.size(),

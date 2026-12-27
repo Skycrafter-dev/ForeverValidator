@@ -185,11 +185,6 @@ std::vector<PhysicsSandboxInputEvent> RecordedInputs(
         }
         // (A key held in the countdown is down when the race starts.)
         input.timeMs = std::max(input.timeMs, 0);
-        // (A search takes keys that are up or down only.)
-        if (input.value.switchState ==
-            PhysicsSandboxSwitchState::NonCanonicalActive) {
-            input.value.switchState = PhysicsSandboxSwitchState::Pressed;
-        }
         start.push_back(input);
     }
     return start;
