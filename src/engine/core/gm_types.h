@@ -333,3 +333,5 @@ struct GmRectAligned {
     float maxY;
     unsigned long IsInside(const GmVec2 &point) const;
 };
+
+#include "engine/core/gm_inline.h"

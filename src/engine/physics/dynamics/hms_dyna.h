@@ -196,3 +196,5 @@ private:
     bool isDynamicActive = false;
     EDynamicType dynamicType = EDynamicType_LinearOnly;
 };
+
+#include "engine/physics/dynamics/hms_dyna_inline.h"
