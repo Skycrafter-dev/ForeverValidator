@@ -676,10 +676,10 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
     foreach(engine cuda hip)
-        foreach(part RANGE 1 22)   # one search each: the CPU's repeat of it takes most of the time
+        foreach(part RANGE 1 23)   # one search each: the CPU's repeat of it takes most of the time
             add_test(NAME forevervalidator-search-race-clips-${engine}-${part}
                      COMMAND forevervalidator-search-race-clips-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/22)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/23)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()

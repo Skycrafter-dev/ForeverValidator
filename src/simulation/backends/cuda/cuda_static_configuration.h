@@ -275,7 +275,7 @@ struct CudaPackedRaceClips {
     std::uint32_t hasMagnets = 0u;  // the gravity is CudaRaceClipState's
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
-    std::uint32_t reserved = 0u;
+    std::uint32_t bodyAsOnGround = 0u;
     CudaStaticConfigurationSection sideEffects{};
     CudaStaticConfigurationSection nextSetup{};
     CudaStaticConfigurationSection bodySetup{};

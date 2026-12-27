@@ -890,6 +890,8 @@ bool PackHipStaticConfiguration(
         packed.raceClips.hasMagnets = source.raceClips.hasMagnets ? 1u : 0u;
         packed.raceClips.strongMagnetsOf13 =
                 source.raceClips.strongMagnetsOf13 ? 1u : 0u;
+        packed.raceClips.bodyAsOnGround =
+                source.raceClips.bodyAsOnGround ? 1u : 0u;
         packed.raceClips.resetsBeforeRespawn =
                 source.raceClips.resetsBeforeRespawn ? 1u : 0u;
         packed.raceClips.cellSize = source.raceClips.cellSize;
