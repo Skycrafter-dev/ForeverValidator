@@ -90,6 +90,8 @@ public:
         Host(host::LastClip) = 0u;
         Host(host::StartedClips) = 0u;
         Host(host::StartedClips + 4u) = 0u;
+        // The car enters the trigger groups at its new place again.
+        if (tables_.boxCount != 0u) memory_.At(facts_.groupsInside)[0] = 0u;
         host_.ForgetMaterials();
         TakeFromPlace();
     }

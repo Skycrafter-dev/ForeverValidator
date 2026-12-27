@@ -664,9 +664,8 @@ public:
         const bool main = (flags & 2u) != 0u;
         std::string name = main ? std::string{} : cursor.Text();
         if (!cursor.Good()) return true;
-        std::unique_ptr<scripts::ScriptModule> code;
-        if ((flags & 1u) == 0u) {  // else the map only names it
-            code = std::make_unique<scripts::ScriptModule>();
+        auto code = std::make_unique<scripts::ScriptModule>();
+        if ((flags & 1u) == 0u) {  // else there is no code: often in the main one
             std::size_t offset = cursor.Offset();
             if (!scripts::ReadScriptModule(body, cursor.End(), &offset,
                                            code.get())) {
@@ -689,9 +688,7 @@ public:
     std::shared_ptr<TMUnlimiterMapScripts> Link() {
         std::vector<scripts::LinkedModule> linked;
         for (std::size_t index = 0u; index < modules_.size(); ++index) {
-            Module &module = modules_[index];
-            if (module.code == nullptr) return nullptr;
-            linked.push_back({module.code.get(), index == main_});
+            linked.push_back({modules_[index].code.get(), index == main_});
         }
         scripts::LinkedScripts program;
         std::string problem;
