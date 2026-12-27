@@ -147,6 +147,9 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::Game},
         {"tmunlimiter-20-trigger-curve.Replay.Gbx",
          "a trigger that gives the car a whole new curve", MapWorld::Game},
+        {"tmunlimiter-20-script-start.Replay.Gbx",
+         "a restart from where scripts put the start in the try before",
+         MapWorld::Game},
         {"tmunlimiter-07-other-terrain.Replay.Gbx",
          "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
@@ -190,6 +193,7 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-early-other-car.Replay.Gbx",
          {TMUnlimiterFeature::CarCollisions}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {}},
+        {"tmunlimiter-20-script-start.Replay.Gbx", {}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {

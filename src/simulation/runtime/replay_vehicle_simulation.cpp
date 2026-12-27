@@ -679,6 +679,17 @@ void ReplayVehicleSimulation::StartScripts(const ReplayControlTick &tick,
   }
 }
 
+std::optional<GmIso4> ReplayVehicleSimulation::TakeScriptSpawn(
+    const ReplayControlTick &tick) {
+  if (scripts_ == nullptr) return std::nullopt;
+  const std::optional<GmIso4> spawn = scripts_->KeptSpawn();
+  if (spawn.has_value() && tick.actions.establishRaceSpawn) {
+    vehicle_->car.EstablishRaceSpawnFrame(*spawn);
+    race_.SetInitialSpawnLocation(*spawn);
+  }
+  return spawn;
+}
+
 ReplayVehiclePreparationResult ReplayVehicleSimulation::StartVehicle(
     const ReplaySimulationDefinition &definition,
     const VehicleSimulationDefinition &vehicleDefinition,

@@ -58,6 +58,9 @@ public:
     const std::uint32_t *CarPlaces() const {
         return Host(forevervalidator::scripts::host_memory::CarPlaces);
     }
+    // Where the scripts have put the start, nothing if they have not.
+    void KeepSpawn(const GmIso4 &location);
+    std::optional<GmIso4> KeptSpawn() const;
     std::uint32_t RespawnCount() const { return respawnCount_; }
     void RespawnedByScript() { ++ownRespawns_; }
     std::uint32_t TakeOwnRespawns() {
@@ -83,6 +86,9 @@ private:
     template <class Action>
     void Run(ReplayVehicleBody &body, Action action);
     const std::uint32_t *Host(std::uint32_t offset) const;
+    std::uint32_t *HostToChange(std::uint32_t offset) {
+        return const_cast<std::uint32_t *>(Host(offset));
+    }
     std::uint32_t Word(std::uint32_t address) const;
     std::optional<ReplayTuningCurveDefinition> Curve(
             std::uint32_t object) const;
