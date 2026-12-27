@@ -767,15 +767,21 @@ CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept {
 
 ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         const ReplayControlTick &tick) {
-    State &state = *state_;
-    ReplaySimulationStepExecution execution;
-    if (state.backend == forevervalidator::SimulationBackend::Cuda ||
-        state.backend == forevervalidator::SimulationBackend::Hip ||
-        state.backend == forevervalidator::SimulationBackend::Vulkan) {
+    if (state_->backend == forevervalidator::SimulationBackend::Cuda ||
+        state_->backend == forevervalidator::SimulationBackend::Hip ||
+        state_->backend == forevervalidator::SimulationBackend::Vulkan) {
+        ReplaySimulationStepExecution execution;
         execution.result =
                 ReplaySimulationRunResult::CudaExecutionFailed;
         return execution;
     }
+    return StepOnProcessor(tick);
+}
+
+ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
+        const ReplayControlTick &tick) {
+    State &state = *state_;
+    ReplaySimulationStepExecution execution;
     if (state.definition == nullptr || state.phase != Phase::Idle) {
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return execution;

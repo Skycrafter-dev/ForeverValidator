@@ -240,6 +240,7 @@ public:
     FV_SCRIPT_HD std::uint32_t Returned() const {
         return machine_.Returned();
     }
+    FV_SCRIPT_HD bool TookTooLong() const { return machine_.TookTooLong(); }
 
 private:
     // The function of the module without a name for an event.

@@ -80,6 +80,9 @@ public:
             std::uint32_t validationSeed);
     ReplaySimulationStepExecution Step(
             const ReplayControlTick &tick);
+    // Step for a race that a graphics card runs otherwise.
+    ReplaySimulationStepExecution StepOnProcessor(
+            const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpu(
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(

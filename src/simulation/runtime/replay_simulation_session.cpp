@@ -1296,6 +1296,27 @@ struct ReplaySimulationSession::Impl {
         return true;
     }
 
+    // The first `count` ticks.
+    bool StepReferenceTicks(const std::vector<ReplayControlTick> &controlTicks,
+                            std::size_t count,
+                            ReplaySimulationTimelineResult &result) {
+        for (std::size_t index = 0u; index < count; ++index) {
+            const ReplayControlTick &tick = controlTicks[index];
+            const ReplaySimulationStepExecution execution =
+                    instance.runtime->StepOnProcessor(tick);
+            if (execution.result != ReplaySimulationRunResult::Success) {
+                result.result = execution.result;
+                return false;
+            }
+            result.executedRespawnCount += execution.respawnExecutedCount;
+            if (tick.observe) {
+                result.observations.push_back(
+                        ObserveReplayTrajectory(execution, tick));
+            }
+        }
+        return true;
+    }
+
     // SimulationBackend::Twin (design.md §8.2): FV optimized_cpu runs the
     // prestart, every tick up to and including T = twinHandoffMs (the 260
     // ticks T = 10 ... 2600, race-start tick included: the same state a
@@ -1400,10 +1421,36 @@ struct ReplaySimulationSession::Impl {
     }
 
     ReplaySimulationTimelineResult ExecuteCudaTimeline(
-            const std::vector<ReplayControlTick> &controlTicks,
+            const std::vector<ReplayControlTick> &allTicks,
             std::uint32_t validationSeed,
-            std::uint64_t controlCursor) {
+            std::uint64_t firstCursor) {
         ReplaySimulationTimelineResult result;
+        const bool scripted = sceneScripts != nullptr;
+        // Scripts may take seconds at the race's start, to build the road for
+        // example. The processor runs the ticks up to it.
+        std::size_t before = 0u;
+        if (scripted && instance.runtime) {
+            for (std::size_t index = 0u; index < allTicks.size(); ++index) {
+                if (allTicks[index].actions.resetAtRaceStart) {
+                    before = index + 1u;
+                }
+            }
+        }
+        if (before != 0u) {
+            if (!StepReferenceTicks(allTicks, before, result)) {
+                cudaInitializationDiagnostic =
+                        "the start of the race failed on the processor";
+                return result;
+            }
+            instance.incrementalRespawnCount += result.executedRespawnCount;
+        }
+        const std::vector<ReplayControlTick> controlTicks(
+                allTicks.begin() + static_cast<std::ptrdiff_t>(before),
+                allTicks.end());
+        const std::uint64_t controlCursor = firstCursor + before;
+        if (before != 0u && controlTicks.empty()) {
+            return Finished(std::move(result));
+        }
         const bool useVulkan =
                 backend == forevervalidator::SimulationBackend::Vulkan;
 #if FOREVERVALIDATOR_HAS_HIP
@@ -1447,7 +1494,6 @@ struct ReplaySimulationSession::Impl {
                 instance.incrementalRespawnCount;
 
         forevervalidator::simulation::CudaCandidateTimelineInput input;
-        const bool scripted = sceneScripts != nullptr;
         if (scripted) {
             const auto &scripts = clone.runtime.vehicle.scripts;
             input.scripts = {scripts.memory, scripts.respawnCount,
@@ -1606,6 +1652,7 @@ struct ReplaySimulationSession::Impl {
                 executed.candidates[0].finalState.randomState);
         try {
             result.observations.reserve(
+                    result.observations.size() +
                     executed.candidates[0].observations.size());
             for (const auto &observation :
                  executed.candidates[0].observations) {
@@ -1618,8 +1665,14 @@ struct ReplaySimulationSession::Impl {
                             ObservationAllocationFailed;
             return result;
         }
-        result.executedRespawnCount =
+        result.executedRespawnCount +=
                 executed.candidates[0].executedRespawnCount;
+        return Finished(std::move(result));
+    }
+
+    // With what the race has come to.
+    ReplaySimulationTimelineResult Finished(
+            ReplaySimulationTimelineResult result) const {
         result.finishTimeMs = instance.runtime->FinishTimeMs();
         result.finishTime = instance.runtime->FinishTime();
         result.stuntsScore = instance.runtime->StuntsScore();

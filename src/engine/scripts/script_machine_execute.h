@@ -9,7 +9,7 @@ namespace forevervalidator::scripts {
 // processors. The frame's place n is fp - n; the stack grows down.
 template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
-    std::uint32_t left = Budget;
+    std::uint32_t left = program_.longestEvent;
     while (state_ == ScriptResult::Running) {
         if (left-- == 0u) {
             Stop(ScriptResult::TooLong);

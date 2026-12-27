@@ -31,9 +31,6 @@ enum class ScriptResult : std::uint32_t {
 template <class Host>
 class ScriptMachine {
 public:
-    // So many instructions may one event take.
-    static constexpr std::uint32_t Budget = 4000000u;
-
     FV_SCRIPT_HD ScriptMachine(const ScriptProgram &program,
                                ScriptMemory memory, std::uint32_t *stack,
                                Host &host)
@@ -87,6 +84,11 @@ public:
     // Whether the last event came to its end without an exception.
     FV_SCRIPT_HD bool Ended() const {
         return state_ == ScriptResult::Finished;
+    }
+
+    // Whether the last event took too many instructions.
+    FV_SCRIPT_HD bool TookTooLong() const {
+        return state_ == ScriptResult::TooLong;
     }
 
     FV_SCRIPT_HD std::uint32_t Returned() const {

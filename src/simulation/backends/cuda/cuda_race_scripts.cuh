@@ -54,7 +54,8 @@ struct RaceScriptRun {
     std::uint32_t setup = 0xffffffffu;  // that `car` is from
     std::uint32_t written = 0u;         // which numbers scripts wrote in it
     bool materialsWritten = false;
-    // Curves that have more keys than there is room for.
+    // A curve that has more keys than there is room for, or an event that takes
+    // too long.
     bool unsupported = false;
 
     // Of the step.
@@ -129,6 +130,7 @@ __device__ inline RaceScriptRun<State> Open(
     program.globalWords = packed.globalWords;
     program.memoryWords = places.memoryWords;
     program.stackWords = packed.stackWords;
+    program.longestEvent = CudaPackedRaceScripts::LongestEvent;
     run.tables = race_clips::Tables(first);
     run.tables.scriptDraws = Section<std::uint16_t>(first, packed.draws);
     run.tables.scriptDrawCount = packed.draws.count;
@@ -707,7 +709,10 @@ __device__ __noinline__ bool Run(
         break;
     }
     run.runs = false;
-    if (!good) run.state->stopped = 1u;
+    if (!good) {
+        run.state->stopped = 1u;
+        if (called.TookTooLong()) run.unsupported = true;
+    }
     if (run.memory[ScriptMemory::Full] != 0u &&
         run.program.memoryWords < run.packed->memoryWords) {
         run.state->outOfMemory = 1u;

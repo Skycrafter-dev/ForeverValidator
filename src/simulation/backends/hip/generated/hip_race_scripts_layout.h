@@ -36,6 +36,10 @@ struct HipScriptTuning {
 struct HipPackedRaceScripts {
     // A curve that a script has written may have so many keys.
     static constexpr std::uint32_t MaximumCurveKeys = 256u;
+    // So many instructions may an event take (ScriptProgram::longestEvent):
+    // one that takes more would hold the card, and the screen it draws, for
+    // seconds. The start of the race may be longer, the processor runs it.
+    static constexpr std::uint32_t LongestEvent = 4000000u;
 
     std::uint32_t present = 0u;
     std::uint32_t handlesContacts = 0u;  // ScriptEvent::VehicleCollision
