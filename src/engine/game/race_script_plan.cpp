@@ -299,8 +299,10 @@ void WriteBlock(FactWriter &out, const TMUnlimiterScriptBlock &block,
     out.Set(record + block_record::Number, number);
 }
 
-// The offsets of the tuning's numbers among what the scripts use.
-std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
+// The offsets of the tuning's numbers among what the scripts use, and from
+// `firstCurve` on those of its curves.
+std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts,
+                                         std::uint32_t &firstCurve) {
     struct Property {
         const char *type;
         const char *name;
@@ -313,6 +315,7 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
     };
     // The host refuses those that are not simulated.
     std::vector<std::uint32_t> offsets;
+    std::vector<std::uint32_t> curves;
     const auto use = [&offsets](std::uint32_t offset) {
         if (std::find(offsets.begin(), offsets.end(), offset) ==
             offsets.end()) {
@@ -336,12 +339,68 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
         const std::string name = type + "." + property.name;
         std::uint32_t word = 0u;
         if (std::find(scripts.properties.begin(), scripts.properties.end(),
-                      name) != scripts.properties.end() &&
-            ReadTuningWord({}, property.offset, &word)) {
-            use(property.offset);
+                      name) == scripts.properties.end()) {
+            continue;
+        }
+        if (ReadTuningWord({}, property.offset, &word)) use(property.offset);
+        ReplayVehicleTuningDefinition any;
+        if (TuningCurve(property.offset, any) != nullptr) {
+            curves.push_back(property.offset);
         }
     }
+    firstCurve = static_cast<std::uint32_t>(offsets.size());
+    offsets.insert(offsets.end(), curves.begin(), curves.end());
     return offsets;
+}
+
+// The address of a curve among the constants, 0 for none.
+std::uint32_t WriteCurve(FactWriter &out, std::uint32_t curveClass,
+                         const std::optional<ReplayTuningCurveDefinition> &from) {
+    if (!from) return 0u;
+    const std::uint32_t object = out.Reserve(curve_object::Bytes);
+    const std::uint32_t pairs = out.Reserve(12u);
+    const auto count = static_cast<std::uint32_t>(from->keys.size());
+    const std::uint32_t values = out.Reserve(count * 8u);
+    out.Set(object, curveClass + 1u);
+    out.Set(object + curve_object::Pairs, pairs);
+    out.Set(object + curve_object::Interpolation,
+            from->interpolation == ReplayTuningCurveInterpolation::Constant
+                    ? 1u
+                    : 0u);
+    out.Set(pairs, count);
+    out.Set(pairs + 4u, values);
+    out.Set(pairs + 8u, count);
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        out.Set(values + index * 8u, Bits(from->keys[index].position));
+        out.Set(values + index * 8u + 4u, Bits(from->keys[index].value));
+    }
+    return object;
+}
+
+// Whether what a set gives a curve or number does not depend on what the car
+// had there.
+bool SetGives(std::size_t set, std::uint32_t offset,
+              const std::function<void(std::size_t set, RaceCarSetup &car)>
+                      &runSet) {
+    RaceCarSetup cars[2];
+    if (TuningCurve(offset, cars[0].tuning) != nullptr) {
+        std::optional<ReplayTuningCurveDefinition> *curves[2];
+        for (std::uint32_t index = 0u; index < 2u; ++index) {
+            curves[index] = TuningCurve(offset, cars[index].tuning);
+            curves[index]->emplace().keys.resize(1u + index);
+            runSet(set, cars[index]);
+        }
+        return curves[0]->has_value() == curves[1]->has_value() &&
+               (!*curves[0] ||
+                (*curves[0])->keys.size() == (*curves[1])->keys.size());
+    }
+    std::uint32_t words[2] = {0u, 1u};
+    for (std::uint32_t index = 0u; index < 2u; ++index) {
+        WriteTuningWord(offset, words[index], cars[index].tuning);
+        runSet(set, cars[index]);
+        ReadTuningWord(cars[index].tuning, offset, &words[index]);
+    }
+    return words[0] == words[1];
 }
 
 }  // namespace
@@ -368,9 +427,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     FactWriter out(plan.image);
     ScriptFacts &facts = plan.facts;
 
-    const std::vector<std::uint32_t> offsets = TuningOffsets(scripts);
+    const std::vector<std::uint32_t> offsets =
+            TuningOffsets(scripts, facts.firstCurve);
     if (offsets.size() > host_memory::MaximumTunings) return nullptr;
     facts.tuningCount = static_cast<std::uint32_t>(offsets.size());
+    facts.curveClass = scripts.curveClass;
     facts.tuningOffsets = out.Reserve(facts.tuningCount * 4u);
     facts.tuningValues = out.Reserve(
             facts.tuningCount * static_cast<std::uint32_t>(setups.size()) * 4u);
@@ -378,7 +439,12 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         out.Set(facts.tuningOffsets + index * 4u, offsets[index]);
         for (std::size_t setup = 0u; setup < setups.size(); ++setup) {
             std::uint32_t word = 0u;
-            if (!ReadTuningWord(setups[setup].tuning, offsets[index], &word)) {
+            if (index >= facts.firstCurve) {
+                ReplayVehicleTuningDefinition tuning = setups[setup].tuning;
+                word = WriteCurve(out, facts.curveClass,
+                                  *TuningCurve(offsets[index], tuning));
+            } else if (!ReadTuningWord(setups[setup].tuning, offsets[index],
+                                       &word)) {
                 return nullptr;
             }
             out.Set(facts.tuningValues +
@@ -399,6 +465,8 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     };
     facts.hostMemory = reserveMemory(host_memory::Bytes / 4u);
     facts.tunings = reserveMemory(facts.tuningCount);
+    facts.curves = reserveMemory((facts.tuningCount - facts.firstCurve) *
+                                 (car_curve::Bytes / 4u));
     facts.triggerGroupCount =
             static_cast<std::uint32_t>(clips.triggerGroups.size());
     facts.groupsInside = reserveMemory(1u + 2u * facts.triggerGroupCount);
@@ -506,14 +574,7 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     for (std::size_t set = 0u; set < setCount + facts.carCount; ++set) {
         std::uint32_t mask = 0u;
         for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
-            std::uint32_t words[2] = {0u, 1u};
-            for (std::uint32_t &word : words) {
-                RaceCarSetup car;
-                WriteTuningWord(offsets[index], word, car.tuning);
-                runSet(set, car);
-                ReadTuningWord(car.tuning, offsets[index], &word);
-            }
-            if (words[0] == words[1]) mask |= 1u << index;
+            if (SetGives(set, offsets[index], runSet)) mask |= 1u << index;
         }
         RaceCarSetup cars[2];
         cars[1].gravity = {1.0f, 1.0f, 1.0f};

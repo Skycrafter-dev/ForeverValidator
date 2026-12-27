@@ -91,9 +91,15 @@ public:
             *static_cast<bool *>(field.place) = (word & 0xffu) != 0u;
             return true;
         }
-        if (field.writable && field.kind == ScriptField::Kind::Word &&
-            bytes == 4u) {
-            *static_cast<std::uint32_t *>(field.place) = word;
+        if (field.writable && field.kind == ScriptField::Kind::Word) {
+            std::uint32_t &place = *static_cast<std::uint32_t *>(field.place);
+            if (bytes == 4u) {
+                place = word;
+            } else {
+                const std::uint32_t shift = (address & 3u) * 8u;
+                const std::uint32_t mask = ((1u << (bytes * 8u)) - 1u) << shift;
+                place = (place & ~mask) | (word << shift & mask);
+            }
             if (HostObjectOf(address) == HostObject::Tuning) {
                 KeepTuning(HostOffsetOf(address));
             }
@@ -191,6 +197,7 @@ private:
     FV_SCRIPT_HD ScriptField Tuning(std::uint32_t offset, bool ofCar) {
         const std::uint32_t number = TuningNumber(offset);
         if (number == facts_.tuningCount) return {};
+        if (ofCar && number >= facts_.firstCurve) SyncCurve(number);
         const std::uint32_t *host = memory_.At(facts_.hostMemory);
         const bool changed =
                 (host[host_memory::TuningChanged / 4u] >> number & 1u) != 0u;
@@ -204,10 +211,11 @@ private:
         }
         const std::uint32_t setup =
                 ofCar ? host[host_memory::Setup / 4u] : 0u;
-        const std::uint32_t value =
-                Constant(facts_.tuningValues +
-                         (setup * facts_.tuningCount + number) * 4u);
+        std::uint32_t value = TuningValue(setup, number);
         if (!ofCar) return fields::Value(value);
+        if (value != 0u && number >= facts_.firstCurve) {
+            value = CarCurve(number) + car_curve::Object;
+        }
         *kept = value;
         field.place = kept;
         return field;
@@ -217,10 +225,138 @@ private:
                 1u << TuningNumber(offset);
     }
 
+    FV_SCRIPT_HD std::uint32_t TuningValue(std::uint32_t setup,
+                                           std::uint32_t number) const {
+        return Constant(facts_.tuningValues +
+                        (setup * facts_.tuningCount + number) * 4u);
+    }
+
+    // ---- Curves ----------------------------------------------------------
+
+    FV_SCRIPT_HD std::uint32_t CarCurve(std::uint32_t number) const {
+        return facts_.curves + (number - facts_.firstCurve) * car_curve::Bytes;
+    }
+
+    // Gives a curve of the car that no script has changed the content that it
+    // has in the car's setup.
+    FV_SCRIPT_HD void SyncCurve(std::uint32_t number) {
+        const std::uint32_t *host = memory_.At(facts_.hostMemory);
+        if ((host[host_memory::TuningChanged / 4u] >> number & 1u) != 0u) {
+            return;
+        }
+        const std::uint32_t setup = host[host_memory::Setup / 4u];
+        const std::uint32_t at = CarCurve(number);
+        std::uint32_t &from = *memory_.At(at + car_curve::Setup);
+        if (from == setup + 1u) return;
+        from = setup + 1u;
+        std::uint32_t *object = memory_.At(at + car_curve::Object);
+        std::uint32_t *pairs = memory_.At(at + car_curve::Pairs);
+        memory_.Free(pairs[1]);
+        object[0] = facts_.curveClass + 1u;
+        object[1] = 1u << 30u;  // The car keeps it.
+        object[curve_object::Pairs / 4u] = at + car_curve::Pairs;
+        pairs[0] = pairs[1] = pairs[2] = 0u;
+        const std::uint32_t source = TuningValue(setup, number);
+        if (source == 0u) return;
+        object[curve_object::Interpolation / 4u] =
+                Constant(source + curve_object::Interpolation);
+        const std::uint32_t list = Constant(source + curve_object::Pairs);
+        const std::uint32_t count = Constant(list);
+        const std::uint32_t values =
+                count == 0u ? 0u : memory_.Allocate(count * 8u);
+        if (values == 0u) return;
+        pairs[0] = pairs[2] = count;
+        pairs[1] = values;
+        const std::uint32_t words = Constant(list + 4u);
+        for (std::uint32_t index = 0u; index < count * 2u; ++index) {
+            memory_.At(values)[index] = Constant(words + index * 4u);
+        }
+    }
+
+    FV_SCRIPT_HD void CurveChanged(std::uint32_t curve) {
+        for (std::uint32_t number = facts_.firstCurve;
+             number < facts_.tuningCount; ++number) {
+            const std::uint32_t own = CarCurve(number);
+            if (own + car_curve::Object == curve) {
+                *memory_.At(own + car_curve::Setup) = 0u;
+            }
+            if (memory_.At(facts_.tunings)[number] == curve) {
+                *memory_.At(facts_.hostMemory + host_memory::TuningChanged) |=
+                        1u << number;
+            }
+        }
+    }
+
+    template <class Machine>
+    FV_SCRIPT_CALL void Curve(Machine &m, HostFunction function) {
+        if (function == F::FuncKeysRealNew) {
+            m.ReturnObject(m.NewWholeObject(facts_.curveClass));
+            return;
+        }
+        const std::uint32_t curve = m.Argument(0u);
+        if (curve == 0u) {
+            m.Raise();
+            return;
+        }
+        for (std::uint32_t number = facts_.firstCurve;
+             number < facts_.tuningCount; ++number) {
+            SyncCurve(number);
+        }
+        const std::uint32_t list = m.Load(curve + curve_object::Pairs);
+        const std::uint32_t count = m.Load(list);
+        const std::uint32_t pair =
+                program_.types[program_.members[program_.classes[
+                        facts_.curveClass].firstMember].type].element;
+        const std::uint32_t number =
+                m.Argument(function == F::FuncKeysRealGetPair ? 2u : 1u);
+        switch (function) {
+        case F::FuncKeysRealGetPairCount: m.Return(count); return;
+        case F::FuncKeysRealGetPair:
+            if (number >= count) {
+                m.Raise();
+            } else {
+                m.Copy(m.Argument(1u), m.Load(list + 4u) + number * 8u, 8u);
+            }
+            return;
+        case F::FuncKeysRealAddPair: {
+            const std::uint32_t added = m.OpenList(pair, list, count);
+            m.Store(added, 4u, 0u);
+            m.Store(added + 4u, 4u, 0u);
+            m.Return(count + 1u);
+            break;
+        }
+        case F::FuncKeysRealSetPair:
+            if (number >= count) {
+                m.Raise();
+                return;
+            }
+            m.Copy(m.Load(list + 4u) + number * 8u, m.Argument(2u), 8u);
+            break;
+        case F::FuncKeysRealRemovePair:
+            if (number >= count) {
+                m.Raise();
+                return;
+            }
+            m.CloseList(pair, list, number, 1u);
+            break;
+        case F::FuncKeysRealAssign:
+            m.AssignObject(facts_.curveClass, curve, m.Argument(1u));
+            m.Return(curve);
+            break;
+        default: m.Refuse(); return;
+        }
+        CurveChanged(curve);
+    }
+
     static constexpr std::uint32_t LightTrailsOffset = 116u;
 
     template <class Machine>
     FV_SCRIPT_CALL void CallRace(Machine &m, HostFunction function) {
+        if (function >= F::FuncKeysRealNew &&
+            function <= F::FuncKeysRealAssign) {
+            Curve(m, function);
+            return;
+        }
         const std::uint32_t object = m.Argument(0u);
         if (object == 0u) {
             m.Raise();

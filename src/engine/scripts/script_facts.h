@@ -150,6 +150,23 @@ inline constexpr std::uint32_t Changed = 12u;
 inline constexpr std::uint32_t Bytes = 24u;
 }  // namespace clip_block_state
 
+// The game's curve (CFuncKeysReal), as an object of a script's class.
+namespace curve_object {
+inline constexpr std::uint32_t Pairs = 20u;  // the address of an array<Vec2>
+inline constexpr std::uint32_t Interpolation = 40u;
+inline constexpr std::uint32_t Bytes = 44u;
+}  // namespace curve_object
+
+// A curve of the car's own tuning. The mod never makes another object for it,
+// only its content changes.
+namespace car_curve {
+inline constexpr std::uint32_t Object = 0u;
+inline constexpr std::uint32_t Pairs = Object + curve_object::Bytes;
+// The race's setup that the content is from, counted from 1. 0: none.
+inline constexpr std::uint32_t Setup = Pairs + 12u;
+inline constexpr std::uint32_t Bytes = Setup + 4u;
+}  // namespace car_curve
+
 namespace clip_player {
 inline constexpr std::uint32_t Clip = 0u;
 inline constexpr std::uint32_t Time = 4u;
@@ -255,9 +272,13 @@ struct ScriptFacts {
     std::uint32_t tuningValues = 0u;
     std::uint32_t tuningsOfSets = 0u;
     std::uint32_t tuningCount = 0u;
+    // From this one on they are curves: objects among the constants, or 0.
+    std::uint32_t firstCurve = 0u;
+    std::uint32_t curveClass = 0u;
     // Addresses in the race's memory.
     std::uint32_t hostMemory = 0u;  // host_memory
     std::uint32_t tunings = 0u;
+    std::uint32_t curves = 0u;  // car_curve, one after another
     // How many trigger groups the car is in, and for each in the order in which
     // it got into them the number and how many boxes it is in this frame.
     std::uint32_t groupsInside = 0u;

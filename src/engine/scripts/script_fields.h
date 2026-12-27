@@ -202,6 +202,7 @@ FV_SCRIPT_HD inline ScriptField OfCar(const Car &car,
     FV_SCRIPT_FLAG(1496u, car.contacts.bodyContactPresent, false)
     FV_SCRIPT_FLAG(1500u, car.contacts.lateralSlowDownContactActive, false)
     FV_SCRIPT_MEMBER(1504u, car.contacts.lateralSlowDownLastTick, false)
+    FV_SCRIPT_FLAG(1508u, car.controls.noGroundFrictionGuard, false)
     FV_SCRIPT_MEMBER(1512u, car.radiusSteering.steerAngle, false)
     FV_SCRIPT_MEMBER(1524u, car.turbo.impulseScale, false)
     FV_SCRIPT_MEMBER(1528u, car.turbo.startTick, false)
@@ -255,6 +256,10 @@ FV_SCRIPT_HD inline ScriptField OfWheel(const RealTimeState &now,
     }
     if (offset >= 464u && offset < 564u) {
         return OfWheelState(current, offset - 464u);
+    }
+    // As the game draws it, like the car.
+    if (offset >= 664u && offset < 764u) {
+        return OfWheelState(current, offset - 664u);
     }
     return {};
 }

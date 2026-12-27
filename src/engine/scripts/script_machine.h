@@ -478,14 +478,20 @@ public:
         return object;
     }
 
+    // Objects among the constants are not counted.
+    FV_SCRIPT_HD static bool Counts(std::uint32_t object) {
+        return object != 0u &&
+               (object < ConstantBase || object >= StackBase);
+    }
+
     FV_SCRIPT_HD void Keep(std::uint32_t object) {
-        if (object != 0u) Store(object + 4u, 4u, Load(object + 4u) + 1u);
+        if (Counts(object)) Store(object + 4u, 4u, Load(object + 4u) + 1u);
     }
 
     // One reference less. An object without any waits for FreeDropped(), in a
     // list that its count of references links.
     FV_SCRIPT_HD void Drop(std::uint32_t object) {
-        if (object == 0u) return;
+        if (!Counts(object)) return;
         const std::uint32_t references = Load(object + 4u) - 1u;
         Store(object + 4u, 4u, references == 0u ? dropped_ : references);
         if (references == 0u && Runs()) dropped_ = object;
@@ -599,9 +605,11 @@ private:
     }
 
     FV_SCRIPT_HD void DestroyOne(std::uint32_t type, std::uint32_t at) {
-        if (Type(type).kind == ScriptTypeKind::Text) {
+        const ScriptTypeKind kind = Type(type).kind;
+        if (kind == ScriptTypeKind::Text) {
             FreeText(at);
-        } else {
+        } else if (kind == ScriptTypeKind::Object ||
+                   kind == ScriptTypeKind::Handle) {
             Drop(Load(at));
             Store(at, 4u, 0u);
         }

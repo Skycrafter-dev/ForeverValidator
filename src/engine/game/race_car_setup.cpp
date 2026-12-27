@@ -724,3 +724,11 @@ bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
     }
     return false;
 }
+
+std::optional<ReplayTuningCurveDefinition> *TuningCurve(
+        std::uint32_t offset, ReplayVehicleTuningDefinition &tuning) {
+    for (const auto &entry : Curves) {
+        if (entry.offset == offset) return &entry.of(tuning);
+    }
+    return nullptr;
+}

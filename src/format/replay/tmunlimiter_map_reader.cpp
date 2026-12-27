@@ -700,6 +700,7 @@ public:
         result->image = std::move(program.image);
         result->functions = std::move(program.functions);
         result->properties = std::move(program.properties);
+        result->curveClass = program.curveClass;
         for (const Module &module : modules_) {
             result->moduleNames.push_back(module.name);
         }

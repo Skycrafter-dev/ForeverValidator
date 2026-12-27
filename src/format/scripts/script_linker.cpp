@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "engine/scripts/script_facts.h"
 #include "engine/scripts/script_host_address.h"
 #include "engine/scripts/script_memory.h"
 
@@ -152,6 +153,9 @@ public:
             number_ = index;
             Module(modules_[index].main);
         }
+        if (out_.curveClass != ScriptClassInfo::None) {
+            image_.classes.push_back(curve_);
+        }
         if (image_.code.size() > MaximumWords ||
             image_.constants.size() > MaximumWords ||
             image_.globalWords > MaximumWords) {
@@ -208,6 +212,24 @@ private:
         }
         image_.types.push_back({kind, bytes, element, number, text});
         return static_cast<std::uint32_t>(image_.types.size() - 1u);
+    }
+
+    // The game's curve is an object like those of the scripts' classes. Its
+    // class comes behind all of theirs.
+    std::uint32_t Curve() {
+        if (out_.curveClass == ScriptClassInfo::None) {
+            out_.curveClass = classes_;
+            const std::uint32_t pair = Intern(ScriptTypeKind::Plain, 8u, 0u,
+                                              ScriptNumber::Real);
+            curve_.bytes = curve_object::Bytes;
+            curve_.firstMember =
+                    static_cast<std::uint32_t>(image_.members.size());
+            curve_.memberCount = 1u;
+            image_.members.push_back(
+                    {curve_object::Pairs,
+                     Intern(ScriptTypeKind::List, 12u, pair), true});
+        }
+        return Intern(ScriptTypeKind::Object, 4u, out_.curveClass);
     }
 
     std::uint32_t NameText(const std::string &name) {
@@ -323,6 +345,7 @@ private:
             Fail("type " + name.name);
             return 0u;
         }
+        if (host->kind == ScriptTypeKind::Object) return Curve();
         return Intern(host->kind, host->bytes, 0u,
                       HoldsOnlyFloats(name.name) ? ScriptNumber::Real
                                                  : ScriptNumber::Whole);
@@ -484,6 +507,9 @@ private:
         std::string owner = signature.nameSpace;
         if (signature.object >= 0) {
             owner = module_->types[signature.object].name;
+        } else if (signature.name == "$beh3" && signature.returns.type >= 0) {
+            // What makes an object is only known by the object.
+            owner = module_->types[signature.returns.type].name;
         }
         std::string declaration = owner + "." + signature.name;
         if (signature.object >= 0 && owner == "array") {
@@ -665,7 +691,9 @@ private:
     }
 
     int Depth(std::uint32_t scriptClass, int above) const {
-        if (above > MaximumScriptDepth) return above;
+        if (above > MaximumScriptDepth || scriptClass == out_.curveClass) {
+            return above;
+        }
         const ScriptClassInfo &info = image_.classes[scriptClass];
         int deepest = above;
         for (std::uint32_t index = 0u; index < info.memberCount; ++index) {
@@ -1471,6 +1499,7 @@ private:
     std::vector<Begin> begins_;
     std::uint32_t functions_ = 0u;
     std::uint32_t classes_ = 0u;
+    ScriptClassInfo curve_;
     // Of the module that is being linked.
     const ScriptModule *module_ = nullptr;
     std::uint32_t number_ = 0u;

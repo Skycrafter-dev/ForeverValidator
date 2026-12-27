@@ -217,14 +217,14 @@
     X(WritableStreamReset, "WritableStream.reset()") \
     X(GameCamValCreate, "GameCamVal.$beh0()") \
     X(GameCamValEnd, "GameCamVal.$beh2()") \
-    X(FuncKeysRealNew, "FuncKeysReal.$fact()") \
+    X(FuncKeysRealNew, "FuncKeysReal.$beh3()") \
     X(FuncKeysRealAddPair, "FuncKeysReal.addPair()") \
     X(FuncKeysRealGetPair, "FuncKeysReal.getPair(uint)") \
     X(FuncKeysRealSetPair, "FuncKeysReal.setPair(uint,Vec2)") \
     X(FuncKeysRealRemovePair, "FuncKeysReal.removePair(uint)") \
     X(FuncKeysRealGetPairCount, "FuncKeysReal.getPairCount()") \
     X(FuncKeysRealAssign, "FuncKeysReal.opAssign(FuncKeysReal)") \
-    X(PlugBitmapNew, "PlugBitmap.$fact(uint,uint)") \
+    X(PlugBitmapNew, "PlugBitmap.$beh3(uint,uint)") \
     X(PlugBitmapGetTexFilter, "PlugBitmap.get_texFilter()") \
     X(PlugBitmapSetTexFilter, "PlugBitmap.set_texFilter(TexFilter)") \
     X(PlugBitmapGetWidth, "PlugBitmap.getWidth()") \
@@ -918,7 +918,7 @@
     X("array", List, 12u, false) \
     X("GameCamVal", Plain, 96u, false) \
     X("Interpolation", Plain, 4u, true) \
-    X("FuncKeysReal", Host, 4u, true) \
+    X("FuncKeysReal", Object, 4u, false) \
     X("TexFilter", Plain, 4u, true) \
     X("PlugBitmap", Host, 4u, true) \
     X("Type", Plain, 4u, true) \

@@ -24,6 +24,8 @@ struct LinkedScripts {
     std::vector<std::string> properties;
     // The number of each module's first function.
     std::vector<std::uint32_t> firstFunctions;
+    // The class of the game's curves, None if the scripts use none.
+    std::uint32_t curveClass = ScriptClassInfo::None;
 };
 
 // Makes one program of a map's scripts, in which nothing points outside. The

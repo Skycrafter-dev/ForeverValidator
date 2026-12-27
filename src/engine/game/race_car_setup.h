@@ -87,5 +87,9 @@ bool ReadTuningWord(const ReplayVehicleTuningDefinition &tuning,
                     std::uint32_t offset, std::uint32_t *word);
 bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
                      ReplayVehicleTuningDefinition &tuning);
+// The curve that the game's tuning has there, null if there is none that is
+// followed here.
+std::optional<ReplayTuningCurveDefinition> *TuningCurve(
+        std::uint32_t offset, ReplayVehicleTuningDefinition &tuning);
 
 #endif

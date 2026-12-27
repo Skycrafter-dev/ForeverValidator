@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -81,6 +82,8 @@ private:
     void Run(ReplayVehicleBody &body, Action action);
     const std::uint32_t *Host(std::uint32_t offset) const;
     std::uint32_t Word(std::uint32_t address) const;
+    std::optional<ReplayTuningCurveDefinition> Curve(
+            std::uint32_t object) const;
     void PlaceBlocks();
 
     const RaceClipPlan &plan_;

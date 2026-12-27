@@ -75,6 +75,8 @@ struct TMUnlimiterMapScripts {
     // its objects as "type.name".
     std::vector<forevervalidator::scripts::HostFunction> functions;
     std::vector<std::string> properties;
+    // The class of the game's curves, None if the scripts use none.
+    std::uint32_t curveClass = None;
     // In the order of the program's modules; the main one has no name.
     std::vector<std::string> moduleNames;
 

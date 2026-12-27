@@ -312,6 +312,25 @@ const std::uint32_t *ReplayVehicleScripts::Host(std::uint32_t offset) const {
                                     4u;
 }
 
+std::optional<ReplayTuningCurveDefinition> ReplayVehicleScripts::Curve(
+        std::uint32_t object) const {
+    if (object == 0u) return std::nullopt;
+    ReplayTuningCurveDefinition curve;
+    curve.interpolation =
+            Word(object + scripts::curve_object::Interpolation) == 1u
+                    ? ReplayTuningCurveInterpolation::Constant
+                    : ReplayTuningCurveInterpolation::Linear;
+    const std::uint32_t pairs = Word(object + scripts::curve_object::Pairs);
+    curve.keys.resize(Word(pairs));
+    for (std::uint32_t index = 0u; index < curve.keys.size(); ++index) {
+        const std::uint32_t at = Word(pairs + 4u) + index * 8u;
+        const std::uint32_t words[2] = {Word(at), Word(at + 4u)};
+        std::memcpy(&curve.keys[index].position, &words[0], sizeof(float));
+        std::memcpy(&curve.keys[index].value, &words[1], sizeof(float));
+    }
+    return curve;
+}
+
 const ReplayVehicleTuningDefinition *
 ReplayVehicleScripts::Tuning(std::uint32_t setup) {
     const std::uint32_t changed = *Host(scripts::host_memory::TuningChanged);
@@ -321,7 +340,17 @@ ReplayVehicleScripts::Tuning(std::uint32_t setup) {
             Host(facts.tunings - facts.hostMemory);
     std::vector<std::uint32_t> of{setup, changed};
     for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
-        of.push_back((changed >> index & 1u) != 0u ? values[index] : 0u);
+        const bool own = (changed >> index & 1u) != 0u;
+        of.push_back(own ? values[index] : 0u);
+        if (!own || index < facts.firstCurve || values[index] == 0u) continue;
+        const std::uint32_t pairs =
+                Word(values[index] + scripts::curve_object::Pairs);
+        const std::uint32_t count = Word(pairs);
+        of.push_back(Word(values[index] + scripts::curve_object::Interpolation));
+        of.push_back(count);
+        for (std::uint32_t word = 0u; word < count * 2u; ++word) {
+            of.push_back(Word(Word(pairs + 4u) + word * 4u));
+        }
     }
     if (of == tuningOf_) return &tuning_;
     tuning_ = plan_.setups[setup].tuning;
@@ -329,8 +358,11 @@ ReplayVehicleScripts::Tuning(std::uint32_t setup) {
             program_.constants +
             (facts.tuningOffsets - scripts::ConstantBase) / 4u;
     for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
-        if ((changed >> index & 1u) != 0u) {
+        if ((changed >> index & 1u) == 0u) continue;
+        if (index < facts.firstCurve) {
             WriteTuningWord(offsets[index], values[index], tuning_);
+        } else {
+            *TuningCurve(offsets[index], tuning_) = Curve(values[index]);
         }
     }
     tuningOf_ = std::move(of);
