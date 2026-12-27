@@ -66,6 +66,8 @@ public:
                             const ScriptFacts &facts, ScriptMemory memory,
                             Race &race)
         : program_(program), facts_(facts), memory_(memory), race_(race) {}
+    ScriptHost(const ScriptHost &) = delete;
+    ScriptHost &operator=(const ScriptHost &) = delete;
 
     FV_SCRIPT_HD bool Load(std::uint32_t address, std::uint32_t *word) {
         const ScriptField field = Find(address);

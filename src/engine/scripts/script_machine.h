@@ -35,6 +35,8 @@ public:
                                ScriptMemory memory, std::uint32_t *stack,
                                Host &host)
         : program_(program), memory_(memory), stack_(stack), host_(host) {}
+    ScriptMachine(const ScriptMachine &) = delete;
+    ScriptMachine &operator=(const ScriptMachine &) = delete;
 
     // Variables of all modules get the values the scripts give them.
     FV_SCRIPT_HD ScriptResult Initialise() {

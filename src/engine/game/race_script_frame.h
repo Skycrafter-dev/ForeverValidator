@@ -67,6 +67,11 @@ public:
           host_(program, facts, memory_, race),
           machine_(program, memory_, stack, host_) {}
 
+    // The machine works on the host in here, which a copy's would not. A
+    // compiler may copy what a function returns if it can be copied at all.
+    RaceScripts(const RaceScripts &) = delete;
+    RaceScripts &operator=(const RaceScripts &) = delete;
+
     // Before the first event of a race, and when it starts again.
     FV_SCRIPT_HD bool Initialise(std::uint32_t timeMs) {
         namespace host = forevervalidator::scripts::host_memory;
