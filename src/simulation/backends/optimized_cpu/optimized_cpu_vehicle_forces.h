@@ -6,7 +6,6 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_collision_bounds_plan.h"
 
-class CFuncKeysReal;
 struct CPlugTree;
 class CSceneVehicleCar;
 class CSceneVehicleCarTuning;
@@ -15,7 +14,7 @@ struct CHmsCorpus;
 
 namespace forevervalidator::simulation {
 
-struct OptimizedCpuCompiledModel6Tuning;
+struct OptimizedCpuCompiledVehicleTuning;
 
 // Per-runtime routing state for exact native vehicle-force specializations.
 // It never replaces the item's callback: a mismatch therefore falls through to
@@ -42,27 +41,21 @@ public:
     bool TryComputeOwnerForces(CHmsCorpus *corpus, float dt);
 
 private:
+    bool CompileTuning(CSceneVehicleCar &car,
+                       const CSceneVehicleCarTuning &tuning) noexcept;
+
     CSceneVehicleCar *car_ = nullptr;
     CHmsItem *item_ = nullptr;
     CSceneVehicleCarTuning *tuning_ = nullptr;
     CPlugTree *collisionTree_ = nullptr;
     CSceneVehicleCarWheelSurfaceObserver *wheelSurfaceObserver_ = nullptr;
     CHmsItem::CCallback *canonicalCallback_ = nullptr;
-    std::unique_ptr<OptimizedCpuCompiledModel6Tuning> compiledModel6_;
+    std::unique_ptr<OptimizedCpuCompiledVehicleTuning> compiledTuning_;
     OptimizedCpuVehicleCollisionBoundsPlan collisionBoundsPlan_;
     bool collisionBoundsPlanAttempted_ = false;
     bool wheelSurfaceObserverPreservesDynamics_ = true;
     bool stableEligible_ = false;
     bool tickEligible_ = false;
 };
-
-// Focused differential entry point for the exact native vehicle-curve
-// evaluator used by the specialized force paths.
-float OptimizedCpuEvaluateVehicleCurveForDifferential(
-        CFuncKeysReal &curve,
-        float input,
-        bool convertSpeedToKmh,
-        bool forceConstantInterpolation,
-        OptimizedCpuBinary32MathPath mathPath) noexcept;
 
 }  // namespace forevervalidator::simulation

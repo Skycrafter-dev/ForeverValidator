@@ -2,10 +2,9 @@
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <new>
-#include <type_traits>
 #include <typeinfo>
+#include <utility>
 
 #include "engine/core/binary32_math.h"
 #include "engine/core/func_keys_real.h"
@@ -16,6 +15,7 @@
 #include "engine/physics/world/hms_zone.h"
 #include "engine/scene/scene_vehicle_car_internal.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_compiled_tuning_curve.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_math.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define FV_E019_ALWAYS_INLINE inline __attribute__((always_inline))
@@ -25,197 +25,21 @@
 #define FV_E019_HOT_NOINLINE
 #endif
 
-using forevervalidator::simulation::OptimizedCpuBinary32FromDoubleX86Sse2;
 using forevervalidator::simulation::OptimizedCpuBinary32MathPath;
-using forevervalidator::simulation::OptimizedCpuBinary32SqrtX86Sse2;
 using forevervalidator::simulation::OptimizedCpuCompiledTuningCurve;
+using forevervalidator::simulation::OptimizedCpuVehicleMath;
 using namespace SceneVehicleCarDynamics;
 
 namespace {
 
-constexpr float VehicleCurveKeyEpsilon = 1.0e-5f;
-
-template<bool NativeBinary32>
 FV_E019_ALWAYS_INLINE float VehicleFromDouble(double value) noexcept {
-    if constexpr (NativeBinary32) {
-        return OptimizedCpuBinary32FromDoubleX86Sse2(value);
-    }
-    return Binary32::FromDouble(value);
+    return forevervalidator::simulation::
+            OptimizedCpuBinary32FromDoubleX86Sse2(value);
 }
 
-template<bool NativeBinary32>
 FV_E019_ALWAYS_INLINE float VehicleSqrt(float value) noexcept {
-    if constexpr (NativeBinary32) {
-        return OptimizedCpuBinary32SqrtX86Sse2(value);
-    }
-    return CIsqrt(value);
-}
-
-struct VehicleReducedAngle {
-    double value;
-    unsigned quadrant;
-};
-
-FV_E019_ALWAYS_INLINE VehicleReducedAngle VehicleReduceSmallAngle(
-        float input) noexcept {
-    constexpr double TwoOverPi =
-            0.636619772367581343075535053490057448;
-    constexpr double HalfPiHigh = 1.570796326734125614166;
-    constexpr double HalfPiLow = 6.07710050650619224932e-11;
-    const double value = static_cast<double>(input);
-    const double scaled = value * TwoOverPi;
-    const std::int64_t nearest = scaled >= 0.0
-            ? static_cast<std::int64_t>(scaled + 0.5)
-            : static_cast<std::int64_t>(scaled - 0.5);
-    const double count = static_cast<double>(nearest);
-    return {
-            (value - count * HalfPiHigh) - count * HalfPiLow,
-            static_cast<unsigned>(nearest) & 3u,
-    };
-}
-
-FV_E019_ALWAYS_INLINE double VehicleSinPolynomial(double value) noexcept {
-    const double square = value * value;
-    double coefficient = -1.0 / 121645100408832000.0;
-    coefficient = 1.0 / 355687428096000.0 + square * coefficient;
-    coefficient = -1.0 / 1307674368000.0 + square * coefficient;
-    coefficient = 1.0 / 6227020800.0 + square * coefficient;
-    coefficient = -1.0 / 39916800.0 + square * coefficient;
-    coefficient = 1.0 / 362880.0 + square * coefficient;
-    coefficient = -1.0 / 5040.0 + square * coefficient;
-    coefficient = 1.0 / 120.0 + square * coefficient;
-    coefficient = -1.0 / 6.0 + square * coefficient;
-    return value + value * square * coefficient;
-}
-
-FV_E019_ALWAYS_INLINE double VehicleCosPolynomial(double value) noexcept {
-    const double square = value * value;
-    double coefficient = -1.0 / 6402373705728000.0;
-    coefficient = 1.0 / 20922789888000.0 + square * coefficient;
-    coefficient = -1.0 / 87178291200.0 + square * coefficient;
-    coefficient = 1.0 / 479001600.0 + square * coefficient;
-    coefficient = -1.0 / 3628800.0 + square * coefficient;
-    coefficient = 1.0 / 40320.0 + square * coefficient;
-    coefficient = -1.0 / 720.0 + square * coefficient;
-    coefficient = 1.0 / 24.0 + square * coefficient;
-    coefficient = -0.5 + square * coefficient;
-    return 1.0 + square * coefficient;
-}
-
-template<bool NativeBinary32>
-FV_E019_ALWAYS_INLINE float VehicleSin(float input) noexcept {
-    if constexpr (!NativeBinary32) {
-        return CIsin(input);
-    }
-    if (!std::isfinite(input) || std::fabs(input) > 1000000.0f) {
-        return CIsin(input);
-    }
-    const VehicleReducedAngle reduced = VehicleReduceSmallAngle(input);
-    double result;
-    switch (reduced.quadrant) {
-    case 0u:
-        result = VehicleSinPolynomial(reduced.value);
-        break;
-    case 1u:
-        result = VehicleCosPolynomial(reduced.value);
-        break;
-    case 2u:
-        result = -VehicleSinPolynomial(reduced.value);
-        break;
-    default:
-        result = -VehicleCosPolynomial(reduced.value);
-        break;
-    }
-    return VehicleFromDouble<true>(result);
-}
-
-template<bool NativeBinary32>
-FV_E019_ALWAYS_INLINE float VehicleCos(float input) noexcept {
-    if constexpr (!NativeBinary32) {
-        return CIcos(input);
-    }
-    if (!std::isfinite(input) || std::fabs(input) > 1000000.0f) {
-        return CIcos(input);
-    }
-    const VehicleReducedAngle reduced = VehicleReduceSmallAngle(input);
-    double result;
-    switch (reduced.quadrant) {
-    case 0u:
-        result = VehicleCosPolynomial(reduced.value);
-        break;
-    case 1u:
-        result = -VehicleSinPolynomial(reduced.value);
-        break;
-    case 2u:
-        result = -VehicleCosPolynomial(reduced.value);
-        break;
-    default:
-        result = VehicleSinPolynomial(reduced.value);
-        break;
-    }
-    return VehicleFromDouble<true>(result);
-}
-
-FV_E019_ALWAYS_INLINE double VehicleAtanUnit(double value) noexcept {
-    constexpr double QuarterPi =
-            0.785398163397448309615660845819875721;
-    const bool aroundOne = value > 0.4142135623730950488;
-    const double reduced = aroundOne
-            ? (value - 1.0) / (value + 1.0)
-            : value;
-    const double square = reduced * reduced;
-    double power = reduced;
-    double result = reduced;
-    for (unsigned termIndex = 1u; termIndex <= 24u; ++termIndex) {
-        power *= -square;
-        result += power / static_cast<double>(termIndex * 2u + 1u);
-    }
-    return aroundOne ? QuarterPi + result : result;
-}
-
-FV_E019_ALWAYS_INLINE double VehicleAtan2(double y, double x) noexcept {
-    constexpr double Pi =
-            3.14159265358979323846264338327950288;
-    constexpr double HalfPi =
-            1.57079632679489661923132169163975144;
-    const bool yNegative = std::signbit(y);
-    const bool xNegative = std::signbit(x);
-    const double absY = std::fabs(y);
-    const double absX = std::fabs(x);
-    if (absY == 0.0) {
-        if (xNegative) {
-            return yNegative ? -Pi : Pi;
-        }
-        return y;
-    }
-    if (absX == 0.0) {
-        return yNegative ? -HalfPi : HalfPi;
-    }
-    double angle = absY <= absX
-            ? VehicleAtanUnit(absY / absX)
-            : HalfPi - VehicleAtanUnit(absX / absY);
-    if (xNegative) {
-        angle = Pi - angle;
-    }
-    return yNegative ? -angle : angle;
-}
-
-template<bool NativeBinary32>
-FV_E019_ALWAYS_INLINE float VehicleAsin(float value) noexcept {
-    if constexpr (!NativeBinary32) {
-        return CIasin(value);
-    }
-    if (std::isnan(value) || value < -1.0f || value > 1.0f) {
-        return CIasin(value);
-    }
-    const float positiveFactor = 1.0f + value;
-    const float negativeFactor = 1.0f - value;
-    const float radical = VehicleSqrt<true>(
-            positiveFactor * negativeFactor);
-    return VehicleFromDouble<true>(
-            VehicleAtan2(
-                    static_cast<double>(value),
-                    static_cast<double>(radical)));
+    return forevervalidator::simulation::OptimizedCpuBinary32SqrtX86Sse2(
+            value);
 }
 
 FV_E019_ALWAYS_INLINE float VehicleLengthSquared(const GmVec3 &value) noexcept {
@@ -223,7 +47,25 @@ FV_E019_ALWAYS_INLINE float VehicleLengthSquared(const GmVec3 &value) noexcept {
     return xy + value.z * value.z;
 }
 
-template<bool NativeBinary32>
+FV_E019_ALWAYS_INLINE GmVec3 VehicleScale(const GmVec3 &value,
+                                          float scale) noexcept {
+    return {value.x * scale, value.y * scale, value.z * scale};
+}
+
+FV_E019_ALWAYS_INLINE float VehicleDot(const GmVec3 &left,
+                                       const GmVec3 &right) noexcept {
+    return left.x * right.x + left.y * right.y + left.z * right.z;
+}
+
+FV_E019_ALWAYS_INLINE GmVec3 VehicleCross(const GmVec3 &left,
+                                          const GmVec3 &right) noexcept {
+    return {
+            left.y * right.z - left.z * right.y,
+            left.z * right.x - left.x * right.z,
+            left.x * right.y - left.y * right.x,
+    };
+}
+
 FV_E019_ALWAYS_INLINE GmVec3 VehicleNormalizeOr(
         const GmVec3 &value,
         const GmVec3 &shortVectorResult,
@@ -232,129 +74,288 @@ FV_E019_ALWAYS_INLINE GmVec3 VehicleNormalizeOr(
     if (!(lengthSquared > minimumLengthSquared)) {
         return shortVectorResult;
     }
-    const float scale = 1.0f / VehicleSqrt<NativeBinary32>(lengthSquared);
-    return {
-            value.x * scale,
-            value.y * scale,
-            value.z * scale,
-    };
+    return VehicleScale(value, 1.0f / VehicleSqrt(lengthSquared));
 }
+
+// Three floats that are calculated together, each as it would be alone.
+struct VehicleVector {
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    __m128 lanes;
+
+    static FV_E019_ALWAYS_INLINE VehicleVector Of(
+            float x, float y, float z) noexcept {
+        return {_mm_setr_ps(x, y, z, 0.0f)};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector X(void) const noexcept {
+        return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 0, 0, 0))};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector Y(void) const noexcept {
+        return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 1, 1, 1))};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector Z(void) const noexcept {
+        return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 2, 2, 2))};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector YZX(void) const noexcept {
+        return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 0, 2, 1))};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector ZXY(void) const noexcept {
+        return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 1, 0, 2))};
+    }
+    FV_E019_ALWAYS_INLINE void Store(GmVec3 &value) const noexcept {
+        _mm_store_ss(&value.x, lanes);
+        _mm_store_ss(&value.y, Y().lanes);
+        _mm_store_ss(&value.z, _mm_movehl_ps(lanes, lanes));
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator+(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {_mm_add_ps(left.lanes, right.lanes)};
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator-(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {_mm_sub_ps(left.lanes, right.lanes)};
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator*(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {_mm_mul_ps(left.lanes, right.lanes)};
+    }
+#else
+    float x;
+    float y;
+    float z;
+
+    static FV_E019_ALWAYS_INLINE VehicleVector Of(
+            float x, float y, float z) noexcept {
+        return {x, y, z};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector X(void) const noexcept {
+        return {x, x, x};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector Y(void) const noexcept {
+        return {y, y, y};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector Z(void) const noexcept {
+        return {z, z, z};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector YZX(void) const noexcept {
+        return {y, z, x};
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector ZXY(void) const noexcept {
+        return {z, x, y};
+    }
+    FV_E019_ALWAYS_INLINE void Store(GmVec3 &value) const noexcept {
+        value = {x, y, z};
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator+(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {left.x + right.x, left.y + right.y, left.z + right.z};
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator-(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {left.x - right.x, left.y - right.y, left.z - right.z};
+    }
+    friend FV_E019_ALWAYS_INLINE VehicleVector operator*(
+            VehicleVector left, VehicleVector right) noexcept {
+        return {left.x * right.x, left.y * right.y, left.z * right.z};
+    }
+#endif
+    static FV_E019_ALWAYS_INLINE VehicleVector Of(
+            const GmVec3 &value) noexcept {
+        return Of(value.x, value.y, value.z);
+    }
+};
+
+// The forces of one step in the car's own axes, added to the body's state and
+// to the car's feedback. The sums stay out of memory until Store; whatever else
+// adds a force in between needs a Store before and a Load after it.
+class VehicleForceSum {
+public:
+    FV_E019_ALWAYS_INLINE VehicleForceSum(CHmsDyna &dyna,
+                                          GmVec3 &feedbackForce) noexcept
+        : state_(dyna.CurrentState()),
+          feedbackForce_(feedbackForce),
+          basisX_(VehicleVector::Of(state_.rotation.basisX)),
+          basisY_(VehicleVector::Of(state_.rotation.basisY)),
+          basisZ_(VehicleVector::Of(state_.rotation.basisZ)),
+          position_(VehicleVector::Of(state_.position)),
+          center_(PointToWorld(VehicleVector::Of(
+                  dyna.Parameters().localCenterOfMass))) {
+        Load();
+    }
+
+    FV_E019_ALWAYS_INLINE void Load(void) noexcept {
+        force_ = VehicleVector::Of(state_.force);
+        torque_ = VehicleVector::Of(state_.torque);
+        feedback_ = VehicleVector::Of(feedbackForce_);
+    }
+    FV_E019_ALWAYS_INLINE void Store(void) const noexcept {
+        force_.Store(state_.force);
+        torque_.Store(state_.torque);
+        feedback_.Store(feedbackForce_);
+    }
+
+    FV_E019_ALWAYS_INLINE void AddForce(const GmVec3 &localForce) noexcept {
+        const VehicleVector local = VehicleVector::Of(localForce);
+        force_ = force_ + DirectionToWorld(local);
+        feedback_ = feedback_ + local;
+    }
+    FV_E019_ALWAYS_INLINE void AddForceAt(const GmVec3 &localForce,
+                                          const GmVec3 &localPoint) noexcept {
+        const VehicleVector local = VehicleVector::Of(localForce);
+        const VehicleVector force = DirectionToWorld(local);
+        const VehicleVector lever =
+                PointToWorld(VehicleVector::Of(localPoint)) - center_;
+        force_ = force_ + force;
+        torque_ = torque_ +
+                  (lever.YZX() * force.ZXY() - lever.ZXY() * force.YZX());
+        feedback_ = feedback_ + local;
+    }
+    FV_E019_ALWAYS_INLINE void AddTorque(const GmVec3 &localTorque) noexcept {
+        torque_ = torque_ + DirectionToWorld(VehicleVector::Of(localTorque));
+    }
+
+private:
+    FV_E019_ALWAYS_INLINE VehicleVector DirectionToWorld(
+            VehicleVector local) const noexcept {
+        return basisX_ * local.X() + basisY_ * local.Y() +
+               basisZ_ * local.Z();
+    }
+    FV_E019_ALWAYS_INLINE VehicleVector PointToWorld(
+            VehicleVector local) const noexcept {
+        return DirectionToWorld(local) + position_;
+    }
+
+    CHmsDyna::CHmsStateDyna &state_;
+    GmVec3 &feedbackForce_;
+    VehicleVector basisX_;
+    VehicleVector basisY_;
+    VehicleVector basisZ_;
+    VehicleVector position_;
+    VehicleVector center_;
+    VehicleVector force_;
+    VehicleVector torque_;
+    VehicleVector feedback_;
+};
 
 }  // namespace
 
 namespace forevervalidator::simulation {
 
-struct OptimizedCpuCompiledModel6Tuning {
+// The curves of a tuning that the native kernels read. A curve the tuning does
+// not have stays empty.
+struct OptimizedCpuCompiledVehicleTuning {
     const CSceneVehicleCarTuning *source = nullptr;
     OptimizedCpuCompiledTuningCurve maxSideFriction;
     OptimizedCpuCompiledTuningCurve damperModulation;
     OptimizedCpuCompiledTuningCurve steerDriveTorque;
-    OptimizedCpuCompiledTuningCurve rolloverLateralFromSpeedRatio;
-    OptimizedCpuCompiledTuningCurve slippingAcceleration;
-    OptimizedCpuCompiledTuningCurve acceleration;
-    OptimizedCpuCompiledTuningCurve rearGearAcceleration;
     OptimizedCpuCompiledTuningCurve steerSlowdown;
+    OptimizedCpuCompiledTuningCurve acceleration;
+    OptimizedCpuCompiledTuningCurve slippingAcceleration;
+    OptimizedCpuCompiledTuningCurve rearGearAcceleration;
+    OptimizedCpuCompiledTuningCurve rolloverLateralFromSpeedRatio;
     OptimizedCpuCompiledTuningCurve burnoutRollover;
+    OptimizedCpuCompiledTuningCurve wheelSteerAngle;
+    OptimizedCpuCompiledTuningCurve feedbackSurface;
+    OptimizedCpuCompiledTuningCurve feedbackRamp0;
+    OptimizedCpuCompiledTuningCurve feedbackRamp1;
 
-    bool TryBuild(const CSceneVehicleCarTuning &tuning) noexcept {
-        if (!tuning.maxSideFrictionFromSpeedCurve.IsBound() ||
-            !tuning.suspension.damperAbsorbModulationCurve.IsBound() ||
-            !tuning.steering.driveTorqueFromSpeedCurve.IsBound() ||
-            !tuning.gearedDrive.burnout.
-                    rolloverLateralFromSpeedRatioCurve.IsBound() ||
-            !tuning.slipResponse.slippingAccelFromSpeedCurve.IsBound() ||
-            !tuning.slipResponse.accelFromSpeedCurve.IsBound() ||
-            !tuning.gearedDrive.transmission.
-                    rearGearAccelFromSpeedCurve.IsBound() ||
-            !tuning.steering.slowDownFromSpeedCurve.IsBound() ||
-            !tuning.gearedDrive.burnout.rolloverFromSpeedCurve.IsBound()) {
+    template<class Compiled, class Visitor>
+    static bool ForEachCurve(Compiled &compiled,
+                             const CSceneVehicleCarTuning &tuning,
+                             Visitor visit) noexcept {
+        const CSceneVehicleCarBurnoutTuning &burnout =
+                tuning.gearedDrive.burnout;
+        return visit(compiled.maxSideFriction,
+                     tuning.maxSideFrictionFromSpeedCurve) &&
+               visit(compiled.damperModulation,
+                     tuning.suspension.damperAbsorbModulationCurve) &&
+               visit(compiled.steerDriveTorque,
+                     tuning.steering.driveTorqueFromSpeedCurve) &&
+               visit(compiled.steerSlowdown,
+                     tuning.steering.slowDownFromSpeedCurve) &&
+               visit(compiled.acceleration,
+                     tuning.slipResponse.accelFromSpeedCurve) &&
+               visit(compiled.slippingAcceleration,
+                     tuning.slipResponse.slippingAccelFromSpeedCurve) &&
+               visit(compiled.rearGearAcceleration,
+                     tuning.gearedDrive.transmission.
+                             rearGearAccelFromSpeedCurve) &&
+               visit(compiled.rolloverLateralFromSpeedRatio,
+                     burnout.rolloverLateralFromSpeedRatioCurve) &&
+               visit(compiled.burnoutRollover,
+                     burnout.rolloverFromSpeedCurve) &&
+               visit(compiled.wheelSteerAngle,
+                     tuning.visual.wheelSteerAngleFromSpeedCurve) &&
+               visit(compiled.feedbackSurface,
+                     tuning.feedback.surfaceCurve);
+    }
+
+    bool TryBuild(const CSceneVehicleCarTuning &tuning,
+                  const CFuncKeysReal &ramp0,
+                  const CFuncKeysReal &ramp1) noexcept {
+        source = nullptr;
+        if (!ForEachCurve(
+                    *this, tuning,
+                    [](OptimizedCpuCompiledTuningCurve &compiled,
+                       const CSceneVehicleTuningCurve &curve) noexcept {
+                        if (!curve.IsBound()) {
+                            compiled.Clear();
+                            return true;
+                        }
+                        return compiled.TryBuild(curve.Value());
+                    }) ||
+            !feedbackRamp0.TryBuild(ramp0) ||
+            !feedbackRamp1.TryBuild(ramp1)) {
             return false;
         }
-        OptimizedCpuCompiledModel6Tuning rebuilt;
-        rebuilt.source = &tuning;
-        if (!rebuilt.maxSideFriction.TryBuild(
-                    tuning.maxSideFrictionFromSpeedCurve.Value()) ||
-            !rebuilt.damperModulation.TryBuild(
-                    tuning.suspension.damperAbsorbModulationCurve.Value()) ||
-            !rebuilt.steerDriveTorque.TryBuild(
-                    tuning.steering.driveTorqueFromSpeedCurve.Value()) ||
-            !rebuilt.rolloverLateralFromSpeedRatio.TryBuild(
-                    tuning.gearedDrive.burnout.
-                            rolloverLateralFromSpeedRatioCurve.Value()) ||
-            !rebuilt.slippingAcceleration.TryBuild(
-                    tuning.slipResponse.slippingAccelFromSpeedCurve.Value()) ||
-            !rebuilt.acceleration.TryBuild(
-                    tuning.slipResponse.accelFromSpeedCurve.Value()) ||
-            !rebuilt.rearGearAcceleration.TryBuild(
-                    tuning.gearedDrive.transmission.
-                            rearGearAccelFromSpeedCurve.Value()) ||
-            !rebuilt.steerSlowdown.TryBuild(
-                    tuning.steering.slowDownFromSpeedCurve.Value()) ||
-            !rebuilt.burnoutRollover.TryBuild(
-                    tuning.gearedDrive.burnout.rolloverFromSpeedCurve.Value())) {
-            return false;
-        }
-        *this = std::move(rebuilt);
+        source = &tuning;
         return true;
     }
 
-    bool IsFor(const CSceneVehicleCarTuning &tuning) const noexcept {
+    bool IsFor(const CSceneVehicleCarTuning &tuning,
+               const CFuncKeysReal &ramp0,
+               const CFuncKeysReal &ramp1) const noexcept {
         return source == &tuning &&
-               maxSideFriction.IsFor(
-                       tuning.maxSideFrictionFromSpeedCurve.Value()) &&
-               damperModulation.IsFor(
-                       tuning.suspension.damperAbsorbModulationCurve.Value()) &&
-               steerDriveTorque.IsFor(
-                       tuning.steering.driveTorqueFromSpeedCurve.Value()) &&
-               rolloverLateralFromSpeedRatio.IsFor(
-                       tuning.gearedDrive.burnout.
-                               rolloverLateralFromSpeedRatioCurve.Value()) &&
-               slippingAcceleration.IsFor(
-                       tuning.slipResponse.slippingAccelFromSpeedCurve.Value()) &&
-               acceleration.IsFor(
-                       tuning.slipResponse.accelFromSpeedCurve.Value()) &&
-               rearGearAcceleration.IsFor(
-                       tuning.gearedDrive.transmission.
-                               rearGearAccelFromSpeedCurve.Value()) &&
-               steerSlowdown.IsFor(
-                       tuning.steering.slowDownFromSpeedCurve.Value()) &&
-               burnoutRollover.IsFor(
-                       tuning.gearedDrive.burnout.rolloverFromSpeedCurve.Value());
+               ForEachCurve(
+                       *this, tuning,
+                       [](const OptimizedCpuCompiledTuningCurve &compiled,
+                          const CSceneVehicleTuningCurve &curve) noexcept {
+                           return curve.IsBound()
+                                   ? compiled.IsFor(curve.Value())
+                                   : compiled.IsEmpty();
+                       }) &&
+               feedbackRamp0.IsFor(ramp0) && feedbackRamp1.IsFor(ramp1);
     }
 };
 
 }  // namespace forevervalidator::simulation
 
-using forevervalidator::simulation::OptimizedCpuCompiledModel6Tuning;
+using forevervalidator::simulation::OptimizedCpuCompiledVehicleTuning;
 
 struct OptimizedCpuVehicleForceAccess {
-    static CSceneVehicleCarTuning *ActiveTuning(
-            CSceneVehicleCar &car) noexcept {
+    using Car = CSceneVehicleCar;
+    using Wheel = CSceneVehicleCar::SSimulationWheel;
+    using Request = CSceneVehicleCar::LegacyForceRequest;
+
+    static CSceneVehicleCarTuning *ActiveTuning(Car &car) noexcept {
         return car.ActiveTuningOrNull();
     }
 
     static CSceneVehicleCarWheelSurfaceObserver *WheelSurfaceObserver(
-            CSceneVehicleCar &car) noexcept {
+            Car &car) noexcept {
         return car.wheelSurfaceObserver;
     }
 
-    static bool HasRequiredModel3Configuration(
+    static bool HasRequiredConfiguration(
+            const Car &car,
             const CSceneVehicleCarTuning &tuning) noexcept {
-        return tuning.handlingModel == CSceneVehicleCarHandlingModel_Lateral &&
-               tuning.maxSideFrictionFromSpeedCurve.IsBound() &&
-               tuning.rolloverLateralFromSpeedCurve.IsBound() &&
-               tuning.rolloverLateralCoefFromAngleCurve.IsBound() &&
-               tuning.slipResponse.accelFromSpeedCurve.IsBound() &&
-               tuning.steering.driveTorqueFromSpeedCurve.IsBound() &&
-               tuning.steering.slowDownFromSpeedCurve.IsBound();
-    }
-
-    static bool HasRequiredModel6Configuration(
-            const CSceneVehicleCar &car,
-            const CSceneVehicleCarTuning &tuning) noexcept {
-        return tuning.handlingModel ==
-                       CSceneVehicleCarHandlingModel_GearedDrive &&
-               car.wheels.size() == 4u &&
+        if (!car.vehicleStruct.has_value() ||
+            !tuning.feedback.surfaceCurve.IsBound()) {
+            return false;
+        }
+        if (tuning.handlingModel != CSceneVehicleCarHandlingModel_GearedDrive) {
+            return true;
+        }
+        return car.wheels.size() == 4u &&
                tuning.maxSideFrictionFromSpeedCurve.IsBound() &&
                tuning.suspension.damperAbsorbModulationCurve.IsBound() &&
                tuning.steering.driveTorqueFromSpeedCurve.IsBound() &&
@@ -369,490 +370,228 @@ struct OptimizedCpuVehicleForceAccess {
     }
 
     static bool HasStableEligibility(
-            CSceneVehicleCar &car,
+            Car &car,
             CHmsItem *item,
             CSceneVehicleCarTuning *tuning,
             OptimizedCpuBinary32MathPath mathPath) noexcept {
-        if (mathPath != OptimizedCpuBinary32MathPath::X86Sse2 || item == nullptr ||
-            tuning == nullptr || typeid(car) != typeid(CSceneVehicleCar) ||
-            typeid(*tuning) != typeid(CSceneVehicleCarTuning) ||
-            car.HmsItem() != item) {
-            return false;
-        }
-        return HasRequiredModel3Configuration(*tuning) ||
-               HasRequiredModel6Configuration(car, *tuning);
+        return mathPath == OptimizedCpuBinary32MathPath::X86Sse2 &&
+               item != nullptr && tuning != nullptr &&
+               typeid(car) == typeid(CSceneVehicleCar) &&
+               typeid(*tuning) == typeid(CSceneVehicleCarTuning) &&
+               car.HmsItem() == item &&
+               HasRequiredConfiguration(car, *tuning);
     }
 
-    static bool CanUseModel6CommonPath(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna) noexcept {
-        if (car.gearedDrive.burnoutPhase ==
-            CSceneVehicleCarBurnoutPhase_CircularDrift) {
-            return false;
-        }
-        if (car.controls.lowSpeedGateA > LowSpeedGateThreshold &&
-            car.controls.lowSpeedGateB > LowSpeedGateThreshold) {
-            return false;
-        }
-        for (const CSceneVehicleCar::SSimulationWheel &wheel : car.wheels) {
-            if (wheel.realTimeState.contactMaterial == DirtSlideMaterial) {
-                return false;
-            }
-        }
-        GmVec3 linearSpeed;
-        dyna.GetLinearSpeed(linearSpeed);
-        return std::isfinite(linearSpeed.x) &&
-               std::isfinite(linearSpeed.y) &&
-               std::isfinite(linearSpeed.z);
+    static bool TryCompile(Car &car,
+                           const CSceneVehicleCarTuning &tuning,
+                           OptimizedCpuCompiledVehicleTuning &compiled)
+            noexcept {
+        return compiled.TryBuild(
+                tuning, car.FeedbackRamp0Curve(), car.FeedbackRamp1Curve());
     }
 
-    static FV_E019_ALWAYS_INLINE GmVec3 LocalDirectionToWorld(
-            const CHmsDyna &dyna,
-            const GmVec3 &local) noexcept {
-        const GmMat3 &rotation = dyna.CurrentState().rotation;
-        return {
-                rotation.Element(GmAxis::X, GmAxis::Y) * local.y +
-                        rotation.Element(GmAxis::X, GmAxis::X) * local.x +
-                        rotation.Element(GmAxis::X, GmAxis::Z) * local.z,
-                rotation.Element(GmAxis::Y, GmAxis::X) * local.x +
-                        rotation.Element(GmAxis::Y, GmAxis::Y) * local.y +
-                        rotation.Element(GmAxis::Y, GmAxis::Z) * local.z,
-                rotation.Element(GmAxis::Z, GmAxis::X) * local.x +
-                        rotation.Element(GmAxis::Z, GmAxis::Y) * local.y +
-                        rotation.Element(GmAxis::Z, GmAxis::Z) * local.z,
-        };
+    static bool IsCompiled(Car &car,
+                           const CSceneVehicleCarTuning &tuning,
+                           const OptimizedCpuCompiledVehicleTuning &compiled)
+            noexcept {
+        return compiled.IsFor(
+                tuning, car.FeedbackRamp0Curve(), car.FeedbackRamp1Curve());
     }
 
-    static FV_E019_ALWAYS_INLINE void AddVehicleCentralForce(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const GmVec3 &localForce) noexcept {
-        const GmVec3 force = LocalDirectionToWorld(dyna, localForce);
-        CHmsDyna::CHmsStateDyna &state = dyna.CurrentState();
-        state.force.x = state.force.x + force.x;
-        state.force.y = force.y + state.force.y;
-        state.force.z = force.z + state.force.z;
-        car.forceAccumulators.force.x =
-                car.forceAccumulators.force.x + localForce.x;
-        car.forceAccumulators.force.y =
-                localForce.y + car.forceAccumulators.force.y;
-        car.forceAccumulators.force.z =
-                localForce.z + car.forceAccumulators.force.z;
+    static FV_E019_ALWAYS_INLINE CSceneVehicleMaterial *Material(
+            Car &car, const Wheel &wheel) {
+        return car.MaterialContainer()->MaterialAt(
+                car.MaterialRemapAt(wheel.realTimeState.contactMaterial));
     }
 
-    static FV_E019_ALWAYS_INLINE void AddVehicleTorque(
-            CHmsDyna &dyna,
-            const GmVec3 &localTorque) noexcept {
-        const GmVec3 torque = LocalDirectionToWorld(dyna, localTorque);
-        CHmsDyna::CHmsStateDyna &state = dyna.CurrentState();
-        state.torque.x = state.torque.x + torque.x;
-        state.torque.y = torque.y + state.torque.y;
-        state.torque.z = torque.z + state.torque.z;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float LowerKeyBound(float key) noexcept {
-        return VehicleFromDouble<NativeBinary32>(
-                static_cast<double>(key) -
-                static_cast<double>(VehicleCurveKeyEpsilon));
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float UpperKeyBound(float key) noexcept {
-        return VehicleFromDouble<NativeBinary32>(
-                static_cast<double>(key) +
-                static_cast<double>(VehicleCurveKeyEpsilon));
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE bool IsWithinKeyBounds(
-            float x,
-            float lower,
-            float upper) noexcept {
-        const float lowerBound = LowerKeyBound<NativeBinary32>(lower);
-        const float upperBound = UpperKeyBound<NativeBinary32>(upper);
-        return !std::isnan(x) && !std::isnan(lowerBound) &&
-               !std::isnan(upperBound) && x >= lowerBound && x <= upperBound;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void GetBoundingIndices(
-            const CFuncKeysReal &curve,
-            float x,
-            unsigned long &keyIndex,
-            unsigned long &nextKeyIndex) noexcept {
-        const unsigned long count =
-                static_cast<unsigned long>(curve.keyPositions.size());
-        if (count == 0u) {
-            keyIndex = InvalidEngineIndex;
-            nextKeyIndex = InvalidEngineIndex;
-            return;
-        }
-        if (count == 1u ||
-            x < LowerKeyBound<NativeBinary32>(curve.keyPositions.front())) {
-            keyIndex = 0u;
-            nextKeyIndex = 0u;
-            return;
-        }
-        if (x > UpperKeyBound<NativeBinary32>(curve.keyPositions.back())) {
-            keyIndex = count - 1u;
-            nextKeyIndex = count - 1u;
-            return;
-        }
-
-        unsigned long current = keyIndex < count ? keyIndex : 0ul;
-        for (unsigned long scanned = 0ul; scanned <= count; ++scanned) {
-            const unsigned long next =
-                    current + 1ul < count ? current + 1ul : 0ul;
-            if (IsWithinKeyBounds<NativeBinary32>(
-                        x,
-                        curve.keyPositions[current],
-                        curve.keyPositions[next])) {
-                keyIndex = current;
-                nextKeyIndex = next;
+    // The first wheel on the ground decides whether any contact is made up.
+    static FV_E019_ALWAYS_INLINE void CreateFakeContacts(Car &car) {
+        for (const Wheel &wheel : car.wheels) {
+            if (wheel.realTimeState.contactPresent) {
+                if (Material(car, wheel)->fakeContactBitmap != nullptr) {
+                    car.CreateFakeContacts();
+                }
                 return;
             }
-            current = next;
         }
-        keyIndex = current;
-        nextKeyIndex = current + 1u < count ? current + 1u : 0u;
     }
 
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE bool ComputeBlendCoefficient(
-            const CFuncKeysReal &curve,
-            float x,
-            unsigned long &keyIndex,
-            unsigned long &nextKeyIndex,
-            float &blendCoefficient) noexcept {
-        GetBoundingIndices<NativeBinary32>(
-                curve, x, keyIndex, nextKeyIndex);
-        if (keyIndex == InvalidEngineIndex) {
-            return false;
-        }
-        if (keyIndex == nextKeyIndex) {
-            blendCoefficient = 0.0f;
-            return true;
-        }
-
-        const float x0 = curve.keyPositions[keyIndex];
-        const float span = curve.keyPositions[nextKeyIndex] - x0;
-        blendCoefficient = std::fabs(span) >= VehicleCurveKeyEpsilon
-                ? (x - x0) / span
-                : 0.0f;
-        return true;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float EvaluateCurve(
-            const CFuncKeysReal &curve,
-            float x) noexcept {
-        unsigned long keyIndex = 0ul;
-        unsigned long nextKeyIndex = keyIndex + 1ul;
-        float blendCoefficient = 0.0f;
-        if (!ComputeBlendCoefficient<NativeBinary32>(
-                    curve,
-                    x,
-                    keyIndex,
-                    nextKeyIndex,
-                    blendCoefficient)) {
-            return 0.0f;
-        }
-
-        if (curve.interpolationMode == CFuncKeysReal::Constant) {
-            return curve.values[keyIndex];
-        }
-        const float value0 = curve.values[keyIndex];
-        const float value1 = curve.values[nextKeyIndex];
-        return (1.0f - blendCoefficient) * value0 +
-               blendCoefficient * value1;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float EvaluateSpeedCurve(
-            const CSceneVehicleTuningCurve &curve,
-            float speed) noexcept {
-        const float kilometersPerHour = VehicleFromDouble<NativeBinary32>(
-                static_cast<double>(speed) * static_cast<double>(3.6f));
-        return EvaluateCurve<NativeBinary32>(curve.Value(), kilometersPerHour);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float EvaluateLinearSpeedCurve(
-            const CSceneVehicleTuningCurve &curve,
-            float speed) noexcept {
-        CFuncKeysReal &values = curve.Value();
-        values.interpolationMode = CFuncKeysReal::Constant;
-        return EvaluateSpeedCurve<NativeBinary32>(curve, speed);
-    }
-
-    template<bool NativeBinary32>
     static FV_E019_ALWAYS_INLINE void IntegrateWheelState(
-            CSceneVehicleCar::SSimulationWheel::SRealTimeState &wheel,
-            float dt) {
-        if constexpr (!NativeBinary32) {
-            wheel.Integrate(dt);
-            return;
-        }
-
-        const float spinInput =
+            Wheel::SRealTimeState &wheel, float dt) {
+        const float spin =
                 wheel.wheelAngularSpeed * dt + wheel.wheelSpinAngle;
-        wheel.wheelSpinAngle = GmFunc::Mod(
-                spinInput,
-                0.0f,
-                SceneVehicleMath::WheelSpinAnglePeriod);
+        wheel.wheelSpinAngle =
+                0.0f < spin && spin < SceneVehicleMath::WheelSpinAnglePeriod
+                ? spin
+                : GmFunc::Mod(
+                          spin, 0.0f, SceneVehicleMath::WheelSpinAnglePeriod);
 
-        const float normalLenSq =
-                (wheel.accumulatedContactNormal.y *
-                         wheel.accumulatedContactNormal.y +
-                 wheel.accumulatedContactNormal.x *
-                         wheel.accumulatedContactNormal.x) +
-                wheel.accumulatedContactNormal.z *
-                        wheel.accumulatedContactNormal.z;
-        if (normalLenSq > VectorEpsilonSquared) {
-            const float len = VehicleSqrt<true>(normalLenSq);
-            const float invLen = 1.0f / len;
-            wheel.accumulatedContactNormal.x =
-                    wheel.accumulatedContactNormal.x * invLen;
-            wheel.accumulatedContactNormal.y =
-                    wheel.accumulatedContactNormal.y * invLen;
-            wheel.accumulatedContactNormal.z =
-                    invLen * wheel.accumulatedContactNormal.z;
-
-            const GmVec3 directionOfView = {
-                    0.0f,
-                    -wheel.accumulatedContactNormal.z,
-                    wheel.accumulatedContactNormal.y,
-            };
-            const GmVec3 sideSeed = GmMath::Cross(
-                    wheel.accumulatedContactNormal,
-                    directionOfView);
-            const GmVec3 side = VehicleNormalizeOr<true>(
+        GmVec3 normal = wheel.accumulatedContactNormal;
+        const float lengthSquared =
+                (normal.y * normal.y + normal.x * normal.x) +
+                normal.z * normal.z;
+        if (lengthSquared > VectorEpsilonSquared) {
+            normal = VehicleScale(normal, 1.0f / VehicleSqrt(lengthSquared));
+            wheel.accumulatedContactNormal = normal;
+            const GmVec3 sideSeed = VehicleCross(
+                    normal, GmVec3{0.0f, -normal.z, normal.y});
+            const GmVec3 side = VehicleNormalizeOr(
                     sideSeed,
                     sideSeed,
                     PhysicsTolerance::SurfaceDirectionLengthSquared);
-            const GmVec3 normalizedUp = VehicleNormalizeOr<true>(
-                    wheel.accumulatedContactNormal,
-                    wheel.accumulatedContactNormal,
+            const GmVec3 up = VehicleNormalizeOr(
+                    normal,
+                    normal,
                     PhysicsTolerance::SurfaceDirectionLengthSquared);
             wheel.contactFrame.basisX = side;
-            wheel.contactFrame.basisY = normalizedUp;
-            wheel.contactFrame.basisZ = GmMath::Cross(side, normalizedUp);
+            wheel.contactFrame.basisY = up;
+            wheel.contactFrame.basisZ = VehicleCross(side, up);
         }
 
         const float current = wheel.currentVisualSteerAngle;
         const float target = wheel.targetVisualSteerAngle;
         if (target > current) {
             const float next = current + dt;
-            wheel.currentVisualSteerAngle = next;
-            if (next > target) {
-                wheel.currentVisualSteerAngle = target;
-            }
+            wheel.currentVisualSteerAngle = next > target ? target : next;
         } else {
             const float next = current - dt;
-            wheel.currentVisualSteerAngle = next;
-            if (target > next) {
-                wheel.currentVisualSteerAngle = target;
-            }
+            wheel.currentVisualSteerAngle = target > next ? target : next;
         }
     }
 
-    template<bool NativeBinary32>
     static FV_E019_ALWAYS_INLINE void UpdateWheelSpeed(
-            CSceneVehicleCar &car,
-            CSceneVehicleCar::SSimulationWheel &wheel,
-            float vehicleForwardSpeed,
+            Car &car,
+            Wheel &wheel,
+            const CSceneVehicleCarTuning &tuning,
+            float forwardSpeed,
             float dt) {
-        if constexpr (!NativeBinary32) {
-            car.WheelUpdateSpeedFromVehicleSpeed(
-                    wheel, vehicleForwardSpeed, dt);
+        if (!wheel.realTimeState.contactPresent) {
+            car.WheelUpdateSpeedFromVehicleSpeed(wheel, forwardSpeed, dt);
             return;
         }
-
-        if (wheel.realTimeState.contactPresent) {
-            if (car.gearedDrive.wheelSpeedOverrideActive != 0 &&
-                car.gearedDrive.wheelDriveSpeedInhibited == 0) {
-                CSceneVehicleCarTuning *tuning =
-                        car.Tunings()->ActiveTuning();
-                wheel.realTimeState.wheelAngularSpeed =
-                        tuning->gearedDrive.burnout.
-                                wheelAngularSpeedOverride;
-                return;
-            }
-            wheel.realTimeState.wheelAngularSpeed =
-                    vehicleForwardSpeed / wheel.rollingRadius;
-            return;
-        }
-
-        float targetAngularSpeed = 0.0f;
-        float angularAcceleration = 0.0f;
-        if (car.controls.lowSpeedGateB > ScalarEpsilon) {
-            targetAngularSpeed = 1.0f - car.controls.lowSpeedGateB;
-            if (targetAngularSpeed <= 0.0f) {
-                targetAngularSpeed = 0.0f;
-            } else if (targetAngularSpeed >= 1.0f) {
-                targetAngularSpeed = 1.0f;
-            }
-            angularAcceleration = WheelAngularAccelNegative;
-        } else if (car.controls.lowSpeedGateA > ScalarEpsilon &&
-                   car.gearedDrive.wheelDriveSpeedInhibited == 0 &&
-                   car.controls.forcedLowSpeedFriction == 0) {
-            targetAngularSpeed = VehicleFromDouble<true>(
-                    static_cast<double>(car.controls.lowSpeedGateA) *
-                    WheelLowSpeedGateASpeedScale);
-            angularAcceleration = WheelAngularAccelPositive;
-        } else {
-            wheel.realTimeState.wheelAngularSpeed =
-                    VehicleFromDouble<true>(
-                            static_cast<double>(
-                                    wheel.realTimeState.wheelAngularSpeed) *
-                            WheelNoContactDamping);
-        }
-
-        const float absAngularAcceleration =
-                std::fabs(angularAcceleration);
-        if (!(absAngularAcceleration < ScalarEpsilon)) {
-            const float nextAngularSpeed =
-                    angularAcceleration * dt +
-                    wheel.realTimeState.wheelAngularSpeed;
-            wheel.realTimeState.wheelAngularSpeed = nextAngularSpeed;
-            if (angularAcceleration > 0.0f &&
-                nextAngularSpeed > targetAngularSpeed) {
-                wheel.realTimeState.wheelAngularSpeed = targetAngularSpeed;
-            } else if (angularAcceleration < 0.0f &&
-                       nextAngularSpeed < targetAngularSpeed) {
-                wheel.realTimeState.wheelAngularSpeed = targetAngularSpeed;
-            }
-        }
+        wheel.realTimeState.wheelAngularSpeed =
+                car.gearedDrive.wheelSpeedOverrideActive &&
+                                !car.gearedDrive.wheelDriveSpeedInhibited
+                ? tuning.gearedDrive.burnout.wheelAngularSpeedOverride
+                : forwardSpeed / wheel.rollingRadius;
     }
 
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void UpdateWheelVisualState(
-            CSceneVehicleCar &car,
-            CSceneVehicleCar::SSimulationWheel &wheel,
-            CSceneVehicleCarTuning *tuning,
-            float vehicleForwardSpeed,
-            float dt,
-            float visualSpeedDenominator) {
-        if constexpr (!NativeBinary32) {
-            car.UpdateWheelVisualState(
-                    wheel,
-                    tuning,
-                    vehicleForwardSpeed,
-                    dt,
-                    visualSpeedDenominator);
-            return;
+    // Every front wheel turns by the same angle.
+    static FV_E019_ALWAYS_INLINE void UpdateWheelVisuals(
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
+            float forwardSpeed,
+            float dt) {
+        const float steering = car.controls.currentSteering;
+        const float denominator =
+                std::fabs(forwardSpeed) * tuning.visual.wheelSpeedScale +
+                tuning.visual.wheelSpeedBase;
+        const OptimizedCpuVehicleMath::SineCosine yaw =
+                OptimizedCpuVehicleMath::SineAndCosine(
+                        denominator < 1.0e-5f ? 0.0f
+                                              : -steering / denominator);
+        float maxSteerDegrees = WheelVisualDefaultMaxSteerDegrees;
+        if (tuning.visual.wheelSteerAngleFromSpeedCurve.IsBound()) {
+            maxSteerDegrees = compiled.wheelSteerAngle.Evaluate(
+                    std::fabs(forwardSpeed) *
+                    SceneVehicleMath::SpeedKilometersPerHourScale);
         }
+        const float maxSteerRadians =
+                (maxSteerDegrees * SceneVehicleMath::Pi) /
+                DegreesToRadiansDivisor;
+        const float steerAngle = -steering * maxSteerRadians;
 
-        wheel.realTimeState.visualRotation.Set(
-                wheel.surfaceHandler.RestRotation());
-        float wheelVisualSteerAngle = 0.0f;
-        if (IsFrontVehicleWheel(wheel.axle)) {
-            float yaw = 0.0f;
-            if (!(visualSpeedDenominator < 1.0e-5f)) {
-                yaw = -car.controls.currentSteering /
-                      visualSpeedDenominator;
-            }
-            if constexpr (NativeBinary32) {
-                const float sine = VehicleSin<true>(yaw);
-                const float cosine = VehicleCos<true>(yaw);
-                const GmVec3 oldX =
-                        wheel.realTimeState.visualRotation.Row(GmAxis::X);
-                const GmVec3 oldZ =
-                        wheel.realTimeState.visualRotation.Row(GmAxis::Z);
-                wheel.realTimeState.visualRotation.SetRow(
-                        GmAxis::X,
-                        GmMath::Add(
-                                GmMath::Scale(oldX, cosine),
-                                GmMath::Scale(oldZ, sine)));
-                wheel.realTimeState.visualRotation.SetRow(
-                        GmAxis::Z,
-                        GmMath::Add(
-                                GmMath::Scale(oldX, -sine),
-                                GmMath::Scale(oldZ, cosine)));
+        for (Wheel &wheel : car.wheels) {
+            const GmMat3 rest = wheel.surfaceHandler.RestRotation();
+            GmMat3 &rotation = wheel.realTimeState.visualRotation;
+            if (IsFrontVehicleWheel(wheel.axle)) {
+                const auto turn = [&yaw](const GmVec3 &basis) noexcept {
+                    return GmVec3{
+                            basis.x * yaw.cosine + basis.z * yaw.sine,
+                            basis.y,
+                            basis.x * -yaw.sine + basis.z * yaw.cosine,
+                    };
+                };
+                rotation.basisX = turn(rest.basisX);
+                rotation.basisY = turn(rest.basisY);
+                rotation.basisZ = turn(rest.basisZ);
+                wheel.realTimeState.targetVisualSteerAngle = steerAngle;
             } else {
-                wheel.realTimeState.visualRotation.RotateY(yaw);
+                rotation = rest;
+                wheel.realTimeState.targetVisualSteerAngle = 0.0f;
             }
-
-            float maxSteerDegrees = WheelVisualDefaultMaxSteerDegrees;
-            if (tuning->visual.wheelSteerAngleFromSpeedCurve.IsBound()) {
-                const float curveInput =
-                        std::fabs(vehicleForwardSpeed) *
-                        SceneVehicleMath::SpeedKilometersPerHourScale;
-                maxSteerDegrees = EvaluateCurve<true>(
-                        tuning->visual.wheelSteerAngleFromSpeedCurve.Value(),
-                        curveInput);
-            }
-            const float maxSteerRadians =
-                    (maxSteerDegrees * SceneVehicleMath::Pi) /
-                    DegreesToRadiansDivisor;
-            wheelVisualSteerAngle =
-                    -car.controls.currentSteering * maxSteerRadians;
+            UpdateWheelSpeed(car, wheel, tuning, forwardSpeed, dt);
+            IntegrateWheelState(wheel.realTimeState, dt);
         }
-
-        wheel.realTimeState.targetVisualSteerAngle =
-                wheelVisualSteerAngle;
-        UpdateWheelSpeed<true>(car, wheel, vehicleForwardSpeed, dt);
-        IntegrateWheelState<true>(wheel.realTimeState, dt);
     }
 
-    template<bool NativeBinary32>
+    static FV_E019_ALWAYS_INLINE void IntegrateWheels(
+            Car &car, const CSceneVehicleCarTuning &tuning, float dt) {
+        if (tuning.wheelForceMode !=
+                    CSceneVehicleCarWheelForceMode_FollowAbsorb &&
+            tuning.wheelForceMode !=
+                    CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse) {
+            for (Wheel &wheel : car.wheels) {
+                car.WheelIntegrate(wheel, dt);
+            }
+            return;
+        }
+        for (Wheel &wheel : car.wheels) {
+            Wheel::SRealTimeState &state = wheel.realTimeState;
+            const float baseAbsorb =
+                    state.damperAbsorb - state.maxReplacementY;
+            const float displacement =
+                    tuning.suspension.wheelRestDamperAbsorb - baseAbsorb;
+            const float targetAbsorb =
+                    displacement * dt *
+                            tuning.suspension.wheelAbsorbFollowCoef +
+                    baseAbsorb;
+            state.damperVelocity = (targetAbsorb - state.damperAbsorb) / dt;
+            state.damperAbsorb = targetAbsorb;
+            state.maxReplacementY = 0.0f;
+
+            CSceneVehicle::SSurfaceHandler &surface = wheel.surfaceHandler;
+            surface.ResetCurrentPose();
+            surface.OffsetCurrentY(-targetAbsorb);
+            if (CPlugTree *tree = surface.Tree()) {
+                tree->SetLocation(surface.RestPose());
+                tree->SetTranslation(surface.CurrentPoint());
+            }
+            if (car.wheelSurfaceObserver != nullptr) {
+                car.wheelSurfaceObserver->OnWheelSurfaceUpdated(car, wheel);
+            }
+        }
+    }
+
     static FV_E019_ALWAYS_INLINE void IntegrateVehicle(
-            CSceneVehicleCar &car,
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
             float dt,
-            GmVec3 &linearSpeed,
-            forevervalidator::simulation::
+            float forwardSpeed,
+            const forevervalidator::simulation::
                     OptimizedCpuVehicleCollisionBoundsPlan
                             *collisionBoundsPlan) {
-        if constexpr (!NativeBinary32) {
-            car.IntegrateVehicle(dt);
-            car.HmsItem()->GetLinearSpeed(linearSpeed);
-            return;
-        }
-
-        car.HmsItem()->GetLinearSpeed(linearSpeed);
-        const float vehicleForwardSpeed = linearSpeed.z;
-        CSceneVehicleCarTuning *tuning =
-                car.Tunings()->ActiveTuning();
-
         if (car.integration.updateWheelVisuals) {
-            const float visualSpeedDenominator =
-                    std::fabs(vehicleForwardSpeed) *
-                            tuning->visual.wheelSpeedScale +
-                    tuning->visual.wheelSpeedBase;
-            const u32 wheelCount = car.WheelGetCount();
-            for (u32 wheelIndex = 0; wheelIndex < wheelCount; ++wheelIndex) {
-                CSceneVehicleCar::SSimulationWheel &wheel =
-                        car.WheelAt(wheelIndex);
-                UpdateWheelVisualState<true>(
-                        car,
-                        wheel,
-                        tuning,
-                        vehicleForwardSpeed,
-                        dt,
-                        visualSpeedDenominator);
-            }
+            UpdateWheelVisuals(car, tuning, compiled, forwardSpeed, dt);
         }
-
         if (car.integration.integrateWheels) {
-            const u32 wheelCount = car.WheelGetCount();
-            for (u32 wheelIndex = 0; wheelIndex < wheelCount; ++wheelIndex) {
-                car.WheelIntegrate(car.WheelAt(wheelIndex), dt);
-            }
+            IntegrateWheels(car, tuning, dt);
         }
-
         if (car.integration.integrateEngine) {
-            if (car.controls.forcedLowSpeedFriction == 0) {
-                const float input = !car.engine.useLowSpeedGateB
-                        ? car.controls.lowSpeedGateA
-                        : car.controls.lowSpeedGateB;
-                car.EngineIntegrate(input, dt);
+            if (!car.controls.forcedLowSpeedFriction) {
+                car.EngineIntegrate(
+                        !car.engine.useLowSpeedGateB
+                                ? car.controls.lowSpeedGateA
+                                : car.controls.lowSpeedGateB,
+                        dt);
             } else {
                 car.engine.engineInputMemory = 0.0f;
             }
         }
-
-        car.UpdateCurrentSteering(tuning, dt);
+        car.UpdateCurrentSteering(
+                const_cast<CSceneVehicleCarTuning *>(&tuning), dt);
         if (collisionBoundsPlan == nullptr) {
             car.RefreshCollisionTree();
         } else {
@@ -860,122 +599,590 @@ struct OptimizedCpuVehicleForceAccess {
         }
     }
 
-    template<bool NativeBinary32>
+    // Most steps have neither a car that coasts nor one that has just touched a
+    // wall.
+    static FV_E019_ALWAYS_INLINE void ApplyFrictionForces(
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            u32 tick,
+            const GmVec3 &speed) {
+        const float gate = !car.engine.useLowSpeedGateB
+                ? car.controls.lowSpeedGateA
+                : car.controls.lowSpeedGateB;
+        const u32 lastContact = car.contacts.lateralSlowDownLastTick;
+        const bool slowsDown = car.contacts.lateralSlowDownContactActive ||
+                (tuning.handlingModel >=
+                         CSceneVehicleCarHandlingModel_SlipResponse &&
+                 lastContact <= tick &&
+                 tick - lastContact <
+                         tuning.slipResponse.lateralSlowDownTickWindow);
+        if (gate < 1.0e-5f || car.controls.forcedLowSpeedFriction ||
+            slowsDown) {
+            car.ApplyFrictionForces(speed);
+        }
+    }
+
+    // The values of the first wheel's ground, once for each wheel on any.
+    static FV_E019_ALWAYS_INLINE void ComputeGroundMaterial(
+            Car &car,
+            CSceneVehicleMaterial::SBlendableVals &out,
+            int &hasMaterial) {
+        out = {};
+        hasMaterial = 0;
+        u32 contactCount = 0u;
+        for (const Wheel &wheel : car.wheels) {
+            contactCount += wheel.realTimeState.contactPresent ? 1u : 0u;
+        }
+        if (contactCount == 0u) {
+            return;
+        }
+        hasMaterial = 1;
+        const CSceneVehicleMaterial::SBlendableVals ground =
+                Material(car, car.wheels.front())->blendableVals;
+        for (u32 index = 0u; index < contactCount; ++index) {
+            out.x += ground.x;
+            out.y += ground.y;
+            out.z += ground.z;
+            out.w += ground.w;
+        }
+        const float share = 1.0f / static_cast<float>(contactCount);
+        out.x *= share;
+        out.y *= share;
+        out.z *= share;
+        out.w *= share;
+    }
+
+    static FV_E019_ALWAYS_INLINE float SlopeAdherenceBlend(
+            float slope, float minimum, float maximum) noexcept {
+        if (!(minimum <= slope)) {
+            return 0.0f;
+        }
+        if (!(maximum >= slope)) {
+            return 1.0f;
+        }
+        const float angle =
+                ((slope - minimum) / (maximum - minimum)) *
+                SlopeAdherenceCosineRampPi * SlopeAdherenceCosineRampHalf;
+        return 1.0f - OptimizedCpuVehicleMath::Cosine(angle);
+    }
+
     static FV_E019_ALWAYS_INLINE void GetSlopeAdherence(
-            CSceneVehicleCar &car,
+            const CSceneVehicleCarTuning &tuning,
             const GmVec3 &normal,
             float &outFirst,
-            float &outSecond) {
-        if constexpr (!NativeBinary32) {
-            car.GetSlopeAdherence(normal, outFirst, outSecond);
-            return;
-        }
-
-        const float lenSq =
+            float &outSecond) noexcept {
+        const float lengthSquared =
                 (normal.y * normal.y + normal.x * normal.x) +
                 normal.z * normal.z;
-        if (!(1.0e-10f < lenSq)) {
+        if (!(1.0e-10f < lengthSquared)) {
             return;
         }
-        CSceneVehicleCarTuning *tuning =
-                car.Tunings()->ActiveTuning();
-        const float len = VehicleSqrt<true>(lenSq);
-        float slope = VehicleFromDouble<true>(
+        const float slope = std::fabs(VehicleFromDouble(
                 static_cast<double>(normal.y) /
-                static_cast<double>(len));
-        slope = std::fabs(slope);
-
-        outFirst = slope;
-        const auto slopeAdherenceBlend = [](float value,
-                                            float minimum,
-                                            float maximum) {
-            if (!(minimum <= value)) {
-                return 0.0f;
-            }
-            if (!(maximum >= value)) {
-                return 1.0f;
-            }
-            const float angle =
-                    ((value - minimum) / (maximum - minimum)) *
-                    static_cast<double>(SceneVehicleMath::Pi) * 0.5;
-            return 1.0f - VehicleCos<true>(angle);
-        };
-        outFirst = slopeAdherenceBlend(
+                static_cast<double>(VehicleSqrt(lengthSquared))));
+        outFirst = SlopeAdherenceBlend(
                 slope,
-                tuning->bodyAirResponse.slopeAdherence1Min,
-                tuning->bodyAirResponse.slopeAdherence1Max);
-        outSecond = slope;
-        outSecond = slopeAdherenceBlend(
+                tuning.bodyAirResponse.slopeAdherence1Min,
+                tuning.bodyAirResponse.slopeAdherence1Max);
+        outSecond = SlopeAdherenceBlend(
                 slope,
-                tuning->bodyAirResponse.slopeAdherence2Min,
-                tuning->bodyAirResponse.slopeAdherence2Max);
+                tuning.bodyAirResponse.slopeAdherence2Min,
+                tuning.bodyAirResponse.slopeAdherence2Max);
     }
 
-    template<bool NativeBinary32>
     static FV_E019_ALWAYS_INLINE float ComputeVisualSteerYaw(
-            CSceneVehicleCar &car,
-            CSceneVehicleCarTuning *tuning,
+            const Car &car,
+            const CSceneVehicleCarTuning &tuning,
             const GmVec3 &linearSpeed) {
-        if constexpr (!NativeBinary32) {
-            return car.ComputeVisualSteerYaw(tuning, linearSpeed);
-        }
-        const float absSpeedZ = std::fabs(linearSpeed.z);
+        constexpr float SafeTrigInteriorLimit = 1.0f - 1.0e-6f;
+        const float steering = car.controls.currentSteering;
         const float denominator =
-                absSpeedZ * tuning->visual.wheelSpeedScale +
-                tuning->visual.wheelSpeedBase;
-        float asinValue = 0.0f;
-        if (!(denominator < ScalarEpsilon)) {
-            constexpr float SafeTrigInteriorLimit = 1.0f - 1.0e-6f;
-            const float asinInput = 1.0f / denominator;
-            if (asinInput < -SafeTrigInteriorLimit ||
-                SafeTrigInteriorLimit < asinInput) {
-                asinValue = GmFunc::AsinSafe(asinInput);
-            } else {
-                asinValue = VehicleAsin<true>(asinInput);
-            }
+                std::fabs(linearSpeed.z) * tuning.visual.wheelSpeedScale +
+                tuning.visual.wheelSpeedBase;
+        float angle = 0.0f;
+        // Without steering any angle gives the same zero.
+        if (!(denominator < ScalarEpsilon) &&
+            (steering != 0.0f || !std::isfinite(denominator))) {
+            const float input = 1.0f / denominator;
+            angle = SafeTrigInteriorLimit < input
+                    ? GmFunc::AsinSafe(input)
+                    : OptimizedCpuVehicleMath::Arcsine(input);
         }
-        return -car.controls.currentSteering * asinValue;
+        return -steering * angle;
     }
 
-    template<bool NativeBinary32>
+    static FV_E019_ALWAYS_INLINE int ApplyWaterForces(
+            Car &car, const GmVec3 &currentForce, VehicleForceSum &sum) {
+        if (car.HmsItem()->GetZone(0ul)->WaterZone() == nullptr) {
+            return 0;
+        }
+        sum.Store();
+        const int active = car.ApplyWaterForces(currentForce);
+        sum.Load();
+        return active;
+    }
+
+    // The force of a wheel's suspension on the car.
+    static FV_E019_ALWAYS_INLINE void AddSuspensionForce(
+            const Wheel &wheel,
+            const CSceneVehicleCarTuning &tuning,
+            VehicleForceSum &sum) noexcept {
+        const CSceneVehicleCarTuningSuspension &suspension =
+                tuning.suspension;
+        const float displacement =
+                suspension.wheelRestDamperAbsorb -
+                wheel.realTimeState.damperAbsorb;
+        float force;
+        switch (tuning.wheelForceMode) {
+        case CSceneVehicleCarWheelForceMode_DirectSpring:
+            force = displacement * (suspension.wheelSpringCoef *
+                                    suspension.wheelStaticSpringScale);
+            break;
+        case CSceneVehicleCarWheelForceMode_FollowAbsorb:
+        case CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse:
+            force = displacement * suspension.wheelSpringCoef -
+                    suspension.wheelDamperCoef *
+                            wheel.realTimeState.damperVelocity;
+            break;
+        default:
+            return;
+        }
+        sum.AddForceAt({0.0f, force, 0.0f}, wheel.forceApplicationPoint);
+    }
+
+    static FV_E019_ALWAYS_INLINE void ApplyModel6ContactForces(
+            Car &car,
+            const Request &request,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
+            float speedKilometersPerHour,
+            float maxSideFriction,
+            CSceneVehicleCar::Model6ForceState &state,
+            VehicleForceSum &sum) {
+        const CSceneVehicleCarGearedDriveTuning &drive = tuning.gearedDrive;
+        const CSceneVehicleCarTuningSuspension &suspension =
+                tuning.suspension;
+        const GmVec3 bodyCenter = car.HmsItem()
+                ->Solid()->Physical().Parameters().localCenterOfMass;
+        const bool spins = car.gearedDrive.burnoutPhase ==
+                CSceneVehicleCarBurnoutPhase_TimedSpin;
+        const float burnoutRollover = spins
+                ? compiled.burnoutRollover.Evaluate(speedKilometersPerHour)
+                : 0.0f;
+        const float burnoutSideScale = spins
+                ? car.BurnoutSideForceFade(&tuning, state.tick)
+                : 1.0f;
+        const OptimizedCpuVehicleMath::SineCosine steer =
+                OptimizedCpuVehicleMath::SineAndCosine(
+                        request.visualSteerYaw);
+
+        GmVec3 feedbackForce = VehicleScale(
+                car.gearedDrive.scaledCurrentForce,
+                -tuning.feedback.forceDivisor);
+        if (VehicleSqrt(VehicleLengthSquared(feedbackForce)) <
+            drive.currentForceTorqueMin) {
+            feedbackForce = {};
+        }
+
+        for (Wheel &wheel : car.wheels) {
+            if (!wheel.realTimeState.contactPresent) {
+                continue;
+            }
+            AddSuspensionForce(wheel, tuning, sum);
+            if (!(drive.lateralForceScale >= 0.0f)) {
+                continue;
+            }
+
+            GmVec3 sideAxis = VehicleNormalizeOr(
+                    {wheel.realTimeState.accumulatedContactNormal.y,
+                     -wheel.realTimeState.accumulatedContactNormal.x,
+                     0.0f},
+                    GmVec3{1.0f, 0.0f, 0.0f},
+                    VectorEpsilonSquared);
+            if (IsFrontVehicleWheel(wheel.axle)) {
+                sideAxis = {
+                        steer.cosine * sideAxis.x,
+                        steer.cosine * sideAxis.y,
+                        -steer.sine + steer.cosine * sideAxis.z,
+                };
+            }
+
+            const GmVec3 &contactPoint =
+                    wheel.realTimeState.latestContactPoint;
+            const GmVec3 feedbackTorque = VehicleCross(
+                    {contactPoint.x - bodyCenter.x,
+                     contactPoint.y - bodyCenter.y,
+                     contactPoint.z - bodyCenter.z},
+                    feedbackForce);
+            sum.AddTorque({
+                    feedbackTorque.x * -1.0f * drive.currentTorqueXScale,
+                    0.0f,
+                    feedbackTorque.z * -1.0f * drive.currentTorqueZScale,
+            });
+            if (spins) {
+                sum.AddTorque({burnoutRollover, 0.0f, 0.0f});
+            }
+
+            float damper = 0.0f;
+            if (suspension.damperModulationMinAbsorb !=
+                suspension.damperModulationMaxAbsorb) {
+                damper = (wheel.realTimeState.damperAbsorb -
+                          suspension.damperModulationMinAbsorb) /
+                         (suspension.damperModulationMaxAbsorb -
+                          suspension.damperModulationMinAbsorb);
+            }
+            const bool slipping = wheel.realTimeState.slipping;
+            const float slippingGrip =
+                    slipping ? drive.slippingSideFrictionScale : 1.0f;
+            const float brakingGrip =
+                    slipping && car.controls.lowSpeedGateB >
+                                        LowSpeedGateThreshold
+                    ? drive.lowSpeedBSlippingGripScale
+                    : 1.0f;
+            const float maxForce =
+                    Material(car, wheel)->blendableVals.w *
+                    request.slopeAdherenceA * maxSideFriction *
+                    slippingGrip * brakingGrip *
+                    compiled.damperModulation.Evaluate(damper);
+            float sideForce = -drive.lateralForceScale * 0.5f *
+                    VehicleDot(request.linearSpeed, sideAxis) *
+                    burnoutSideScale;
+            wheel.realTimeState.slipping = maxForce < std::fabs(sideForce);
+            if (wheel.realTimeState.slipping) {
+                const float cap = SignOfSideForce(sideForce) * maxForce;
+                sideForce = (1.0f - drive.sideFrictionSlipBlend) * cap +
+                            drive.sideFrictionSlipBlend * sideForce;
+                request.outSlipFlag = 1;
+            }
+
+            if (state.dirtSlideSurface) {
+                sum.Store();
+                car.ApplyModel6DirtSlide(request, tuning, state);
+                sum.Load();
+            }
+            sum.AddForce(VehicleScale(sideAxis, sideForce));
+        }
+    }
+
+    static FV_E019_ALWAYS_INLINE float Model6SteerAssistRamp(
+            const CSceneVehicleCarTuning &tuning,
+            const GmVec3 &linearSpeed) noexcept {
+        const float speed = VehicleSqrt(VehicleLengthSquared(linearSpeed));
+        if (speed < 0.7f) {
+            return 0.0f;
+        }
+        if (speed > tuning.steering.assistFullSpeed) {
+            return 1.0f;
+        }
+        return OptimizedCpuVehicleMath::Sine(
+                (speed / tuning.steering.assistFullSpeed) *
+                SceneVehicleMath::HalfPi);
+    }
+
+    static FV_E019_ALWAYS_INLINE float Model6DriveForce(
+            Car &car,
+            const Request &request,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
+            float speedKilometersPerHour,
+            u32 tick,
+            int waterActive,
+            float slipAccelMix) {
+        const bool reverse = car.engine.useLowSpeedGateB;
+        const float gearAcceleration = reverse
+                ? compiled.rearGearAcceleration.Evaluate(
+                          speedKilometersPerHour)
+                : compiled.acceleration.Evaluate(speedKilometersPerHour);
+        const float turboForce =
+                car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
+                ? gearAcceleration * car.turbo.impulseScale
+                : 0.0f;
+        if (car.controls.forcedLowSpeedFriction) {
+            return turboForce;
+        }
+
+        float acceleration = 0.0f;
+        if (car.gearedDrive.engineState !=
+            CSceneVehicleCarEngineControlState_GearShift) {
+            const float slippingAcceleration =
+                    tuning.slipResponse.slippingAccelScale *
+                    compiled.slippingAcceleration.Evaluate(
+                            speedKilometersPerHour);
+            acceleration = (1.0f - slipAccelMix) * slippingAcceleration +
+                           gearAcceleration * slipAccelMix;
+        }
+        const float steeringSlowdown =
+                tuning.steering.slowDownScale *
+                std::fabs(car.controls.currentSteering) *
+                compiled.steerSlowdown.Evaluate(speedKilometersPerHour) *
+                (reverse ? -1.0f : 1.0f);
+        const bool burns = car.gearedDrive.burnoutPhase !=
+                CSceneVehicleCarBurnoutPhase_Inactive;
+        const float exitAcceleration =
+                burns ? car.BurnoutExitAcceleration(&tuning, tick) : 0.0f;
+        const float driveFade =
+                burns ? car.BurnoutDriveFade(&tuning, tick) : 1.0f;
+        const float driveForce =
+                exitAcceleration +
+                driveFade *
+                        (turboForce +
+                         (car.controls.lowSpeedGateA *
+                                  request.materialVals.y +
+                          (reverse ? -1.0f : 0.0f) *
+                                  request.materialVals.y *
+                                  car.controls.lowSpeedGateB) *
+                                 acceleration) -
+                steeringSlowdown;
+        return waterActive != 0 ? driveForce * 0.5f : driveForce;
+    }
+
+    static FV_E019_ALWAYS_INLINE void ApplyModel6GroundForces(
+            Car &car,
+            const Request &request,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
+            float speedKilometersPerHour,
+            float maxSideFriction,
+            CSceneVehicleCar::Model6ForceState &state,
+            VehicleForceSum &sum) {
+        const CSceneVehicleCarGearedDriveTuning &drive = tuning.gearedDrive;
+        const GmVec3 linearSpeed = request.linearSpeed;
+        if (!car.controls.forcedLowSpeedFriction &&
+            car.controls.lowSpeedGateB > LowSpeedGateThreshold) {
+            if (car.controls.lowSpeedGateA < LowSpeedGateThreshold &&
+                car.gearedDrive.burnoutPhase ==
+                        CSceneVehicleCarBurnoutPhase_TimedSpin) {
+                car.gearedDrive.burnoutExitStartTick = state.tick;
+                car.gearedDrive.burnoutPhase =
+                        CSceneVehicleCarBurnoutPhase_ExitFade;
+            }
+            car.TryEnterForwardBurnout(
+                    &tuning,
+                    linearSpeed,
+                    request.visualSteerYaw,
+                    state.frameY,
+                    state.tick,
+                    request.hasGroundMaterial);
+        }
+        car.UpdateGearDirection(linearSpeed);
+
+        const float rolloverInput =
+                (linearSpeed.x * linearSpeed.x) /
+                (std::fabs(linearSpeed.z) + 1.0f);
+        sum.AddTorque({
+                0.0f,
+                0.0f,
+                -SignNonNegative(linearSpeed.x) *
+                        compiled.rolloverLateralFromSpeedRatio.EvaluateSpeed(
+                                rolloverInput),
+        });
+
+        // The two wheels of an axle only differ in whether they slip.
+        const float maxForce = maxSideFriction * request.materialVals.w;
+        const float steerAssist =
+                Model6SteerAssistRamp(tuning, linearSpeed) *
+                car.controls.currentSteering *
+                compiled.steerDriveTorque.Evaluate(speedKilometersPerHour);
+        const float turningSteerAssist =
+                car.engine.useLowSpeedGateB ? -steerAssist : steerAssist;
+        struct Axle {
+            float halfTrack;
+            float torque;
+            float limit;
+            float requested;
+            bool slipped;
+        };
+        const auto axleForce = [&](float halfTrack) noexcept {
+            Axle axle{halfTrack, 0.0f, 0.0f, 0.0f, false};
+            float force = -drive.lateralForceScale * 0.5f *
+                    (linearSpeed.x + request.angularSpeed.y * halfTrack);
+            if (std::fabs(force) > maxForce) {
+                axle.limit = maxForce;
+                axle.requested = std::fabs(force);
+                axle.slipped = true;
+                force = SignOfDriveSideForce(force) *
+                        ((1.0f - drive.driveSideFrictionSlipBlend) *
+                                 maxForce +
+                         drive.driveSideFrictionSlipBlend *
+                                 std::fabs(force));
+            }
+            axle.torque = drive.sideForceToDriveTorqueScale * force;
+            return axle;
+        };
+        const Axle front =
+                axleForce(car.gearedDrive.wheelLongitudinalSpan * 0.5f);
+        const Axle rear =
+                axleForce(-car.gearedDrive.wheelLongitudinalSpan * 0.5f);
+        for (const Wheel &wheel : car.wheels) {
+            const bool isFront = IsFrontVehicleWheel(wheel.axle);
+            const Axle &axle = isFront ? front : rear;
+            float torque = axle.torque;
+            if (isFront) {
+                torque -= wheel.realTimeState.slipping
+                        ? turningSteerAssist * drive.slippingSteerTorqueScale
+                        : turningSteerAssist;
+            }
+            sum.AddTorque({0.0f, torque * axle.halfTrack, 0.0f});
+            state.sideForceLimitTotal += axle.limit;
+            state.requestedSideForceTotal += axle.requested;
+            state.slipSeen |= axle.slipped;
+        }
+
+        car.UpdateSlipMemory(state.tick, state.slipSeen);
+        const float slipAccelMix = car.ComputeSlipAccelerationBlend(
+                &tuning,
+                state.tick,
+                state.sideForceLimitTotal,
+                state.requestedSideForceTotal);
+        const float driveForce = Model6DriveForce(
+                car,
+                request,
+                tuning,
+                compiled,
+                speedKilometersPerHour,
+                state.tick,
+                state.waterActive,
+                slipAccelMix);
+        const CSceneVehicleCar::OpposingLongitudinalResult opposing =
+                car.ComputeOpposingLongitudinalForce(
+                        &tuning,
+                        request.materialVals,
+                        linearSpeed,
+                        driveForce,
+                        state.frameY,
+                        state.tick,
+                        request.outSlipFlag);
+        state.slipSeen |= opposing.slipped;
+        request.outSurfaceFeedback = opposing.force;
+
+        float netForce =
+                driveForce - SignNonNegative(linearSpeed.z) * opposing.force;
+        if (linearSpeed.z > tuning.engineSpeedNorm * request.materialVals.x) {
+            netForce = !(netForce < 0.0f)
+                    ? -drive.speedLimitForce
+                    : netForce - drive.speedLimitForce;
+        }
+        if (linearSpeed.z < -drive.transmission.reverseSpeedNorm *
+                                    request.materialVals.x) {
+            netForce = !(netForce > 0.0f)
+                    ? drive.speedLimitForce
+                    : netForce + drive.speedLimitForce;
+        }
+        sum.AddForce({0.0f, 0.0f, netForce * request.slopeAdherenceB});
+        sum.AddForce({
+                0.0f,
+                0.0f,
+                (-drive.forceZScale * request.currentForce.z) /
+                        tuning.bodyAirResponse.groundedSolidFeedback1,
+        });
+        car.slipMemory.active = state.slipSeen != 0;
+        car.gearedDrive.localSpeed = linearSpeed;
+    }
+
+    static FV_E019_ALWAYS_INLINE void ComputeModel6(
+            Car &car,
+            CHmsDyna &dyna,
+            const Request &request,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
+            u32 tick) {
+        VehicleForceSum sum(dyna, car.forceAccumulators.force);
+        car.gearedDrive.frameIso.Set(
+                dyna.WriteState().rotation, dyna.WriteState().position);
+
+        CSceneVehicleCar::Model6ForceState state;
+        state.frameY = car.gearedDrive.frameIso.rotation.basisY.y;
+        state.waterActive = ApplyWaterForces(car, request.currentForce, sum);
+        car.controls.noGroundFrictionGuard = state.waterActive != 0;
+        state.dirtSlideSurface = true;
+        for (const Wheel &wheel : car.wheels) {
+            state.dirtSlideSurface = state.dirtSlideSurface &&
+                    wheel.realTimeState.contactPresent &&
+                    wheel.realTimeState.contactMaterial == DirtSlideMaterial;
+        }
+        if (car.gearedDrive.burnoutPhase ==
+            CSceneVehicleCarBurnoutPhase_CircularDrift) {
+            sum.Store();
+            car.HandleModel6CircularBurnout(request, tuning, state);
+            return;
+        }
+
+        state.tick = tick;
+        if (car.gearedDrive.burnoutPhase !=
+            CSceneVehicleCarBurnoutPhase_Inactive) {
+            state.slipSeen = car.AdvanceBurnoutPhases(&tuning, state.tick);
+        }
+        const float speedKilometersPerHour =
+                OptimizedCpuCompiledTuningCurve::ConvertSpeedToKmh(
+                        request.linearSpeed.z);
+        const float maxSideFriction =
+                compiled.maxSideFriction.Evaluate(speedKilometersPerHour);
+        ApplyModel6ContactForces(
+                car,
+                request,
+                tuning,
+                compiled,
+                speedKilometersPerHour,
+                maxSideFriction,
+                state,
+                sum);
+        if (request.hasGroundMaterial) {
+            ApplyModel6GroundForces(
+                    car,
+                    request,
+                    tuning,
+                    compiled,
+                    speedKilometersPerHour,
+                    maxSideFriction,
+                    state,
+                    sum);
+        } else {
+            if (car.gearedDrive.burnoutPhase ==
+                CSceneVehicleCarBurnoutPhase_TimedSpin) {
+                car.gearedDrive.burnoutExitStartTick = state.tick;
+                car.gearedDrive.burnoutPhase =
+                        CSceneVehicleCarBurnoutPhase_ExitFade;
+            }
+            car.slipMemory.active = state.slipSeen != 0;
+            car.gearedDrive.localSpeed = request.linearSpeed;
+        }
+        sum.Store();
+    }
+
+    static FV_E019_ALWAYS_INLINE void ProcessTurboContacts(
+            Car &car, CSceneVehicleCarTuning &tuning, u32 tick) {
+        for (const Wheel &wheel : car.wheels) {
+            const u32 material = wheel.realTimeState.contactMaterial;
+            if (wheel.realTimeState.contactPresent &&
+                (material == TurboDurationAContactId ||
+                 material == TurboDurationBContactId ||
+                 material == TurboRouletteContactId ||
+                 material == ForcedLowSpeedFrictionContactId)) {
+                car.ProcessTurboContacts(&tuning, tick);
+                return;
+            }
+        }
+    }
+
     static FV_E019_ALWAYS_INLINE void UpdateFeedbackTail(
-            CSceneVehicleCar &car,
-            CSceneVehicleCarTuning *tuning,
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
             float dt,
             const GmVec3 &linearSpeed,
             const GmVec3 &savedForce,
             const GmVec3 &savedImpulse,
             float surfaceFeedback) {
-        if constexpr (!NativeBinary32) {
-            car.UpdateFeedbackTail(
-                    tuning,
-                    dt,
-                    linearSpeed,
-                    savedForce,
-                    savedImpulse,
-                    surfaceFeedback);
-            return;
-        }
+        GmVec3 force;
+        car.HmsItem()->GetForce(force);
+        car.gearedDrive.scaledCurrentForce =
+                VehicleScale(force, 1.0f / tuning.feedback.forceDivisor);
 
-        car.HmsItem()->GetForce(car.gearedDrive.scaledCurrentForce);
-        const float forceScale = 1.0f / tuning->feedback.forceDivisor;
-        car.gearedDrive.scaledCurrentForce.x =
-                forceScale * car.gearedDrive.scaledCurrentForce.x;
-        car.gearedDrive.scaledCurrentForce.y =
-                forceScale * car.gearedDrive.scaledCurrentForce.y;
-        car.gearedDrive.scaledCurrentForce.z =
-                forceScale * car.gearedDrive.scaledCurrentForce.z;
-
-        const float surfaceCurveValue = EvaluateCurve<true>(
-                tuning->feedback.surfaceCurve.Value(), surfaceFeedback);
         const float feedbackRate =
-                surfaceCurveValue + tuning->feedback.surfaceBaseRate;
-        const float unclampedSurfaceFeedback =
-                feedbackRate * dt + car.feedback.surfaceAccumulator;
-        car.feedback.surfaceAccumulator = unclampedSurfaceFeedback;
-        car.feedback.surfaceAccumulator =
-                ClampZeroOne(unclampedSurfaceFeedback);
-
+                compiled.feedbackSurface.Evaluate(surfaceFeedback) +
+                tuning.feedback.surfaceBaseRate;
+        car.feedback.surfaceAccumulator = ClampZeroOne(
+                feedbackRate * dt + car.feedback.surfaceAccumulator);
         car.UpdateFeedbackSpringAxis(
                 car.feedback.sideSpring,
                 dt,
@@ -989,862 +1196,29 @@ struct OptimizedCpuVehicleForceAccess {
                 savedImpulse.z,
                 1);
 
-        const float contactRampDirection =
+        const float direction =
                 car.IsAllWheelGroundContactId(FeedbackRampContactId) != 0
                 ? 1.0f
                 : -1.0f;
         const float curveInput = std::fabs(
                 linearSpeed.z *
                 SceneVehicleMath::SpeedKilometersPerHourScale);
-        const float ramp0 = EvaluateCurve<true>(
-                car.FeedbackRamp0Curve(), curveInput);
         car.feedback.ramp0 = ClampZeroOne(
                 car.feedback.ramp0 +
-                ramp0 * dt * contactRampDirection);
-        const float ramp1 = EvaluateCurve<true>(
-                car.FeedbackRamp1Curve(), curveInput);
+                compiled.feedbackRamp0.Evaluate(curveInput) * dt * direction);
         car.feedback.ramp1 = ClampZeroOne(
                 car.feedback.ramp1 +
-                ramp1 * dt * contactRampDirection);
+                compiled.feedbackRamp1.Evaluate(curveInput) * dt * direction);
     }
 
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float MaxSideFrictionFromSpeed(
-            const CSceneVehicleCarTuning &tuning,
-            float speed) noexcept {
-        return EvaluateSpeedCurve<NativeBinary32>(
-                tuning.maxSideFrictionFromSpeedCurve, speed);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float AccelFromSpeed(
-            const CSceneVehicleCarTuning &tuning,
-            float speed) noexcept {
-        return EvaluateLinearSpeedCurve<NativeBinary32>(
-                tuning.slipResponse.accelFromSpeedCurve, speed);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float RolloverLateralFromSpeed(
-            const CSceneVehicleCarTuning &tuning,
-            float speed) noexcept {
-        return EvaluateSpeedCurve<NativeBinary32>(
-                tuning.rolloverLateralFromSpeedCurve, speed);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float RolloverLateralCoefficientFromAngle(
-            const CSceneVehicleCarTuning &tuning,
-            float angle) noexcept {
-        return EvaluateCurve<NativeBinary32>(
-                tuning.rolloverLateralCoefFromAngleCurve.Value(), angle);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float SteerDriveTorqueFromSpeed(
-            const CSceneVehicleCarTuning &tuning,
-            float speed) noexcept {
-        return EvaluateSpeedCurve<NativeBinary32>(
-                tuning.steering.driveTorqueFromSpeedCurve, speed);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float SteerSlowDownFromSpeed(
-            const CSceneVehicleCarTuning &tuning,
-            float speed) noexcept {
-        return EvaluateLinearSpeedCurve<NativeBinary32>(
-                tuning.steering.slowDownFromSpeedCurve, speed);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ApplyContactForces(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning) {
-        const u32 wheelCount = static_cast<u32>(car.wheels.size());
-        for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-            CSceneVehicleCar::SSimulationWheel *wheel =
-                    &car.wheels[wheelIndex];
-            car.WheelAddForceToVehicle(*wheel, request.currentForce);
-
-            CSceneVehicleMaterial *material = car.GetWheelMaterial(*wheel);
-            if (!wheel->realTimeState.contactPresent ||
-                !(tuning.gearedDrive.lateralForceScale > 0.0f) ||
-                tuning.handlingModel != CSceneVehicleCarHandlingModel_Lateral) {
-                continue;
-            }
-
-            float slipGrip = wheel->realTimeState.slipping
-                    ? tuning.gearedDrive.slippingSideFrictionScale
-                    : 1.0f;
-            float maxSide = material->blendableVals.w *
-                            request.slopeAdherenceA *
-                            MaxSideFrictionFromSpeed<NativeBinary32>(
-                                    tuning, request.linearSpeed.z) *
-                            slipGrip;
-            GmVec3 lateral = {
-                    wheel->realTimeState.accumulatedContactNormal.y,
-                    -wheel->realTimeState.accumulatedContactNormal.x,
-                    0.0f,
-            };
-            lateral = VehicleNormalizeOr<NativeBinary32>(
-                    lateral,
-                    GmVec3{1.0f, 0.0f, 0.0f},
-                    VectorEpsilonSquared);
-            if (IsFrontVehicleWheel(wheel->axle)) {
-                float visualSteerYawCos =
-                        VehicleCos<NativeBinary32>(request.visualSteerYaw);
-                float negVisualSteerYawSin =
-                        -VehicleSin<NativeBinary32>(request.visualSteerYaw);
-                lateral = GmVec3{
-                        visualSteerYawCos * lateral.x,
-                        visualSteerYawCos * lateral.y,
-                        negVisualSteerYawSin +
-                                visualSteerYawCos * lateral.z,
-                };
-            }
-
-            float sideForce = -tuning.gearedDrive.lateralForceScale * 0.5f *
-                              SceneVehicleMath::Dot(
-                                      request.linearSpeed, lateral);
-            float sideForceAbs = std::fabs(sideForce);
-            if (!(maxSide < sideForceAbs)) {
-                wheel->realTimeState.slipping = false;
-            } else {
-                float capped = SignOfSideForce(sideForce) * maxSide;
-                sideForce =
-                        (1.0f -
-                         tuning.gearedDrive.sideFrictionSlipBlend) *
-                                capped +
-                        tuning.gearedDrive.sideFrictionSlipBlend * sideForce;
-                wheel->realTimeState.slipping = true;
-            }
-            if (wheel->realTimeState.slipping) {
-                request.outSlipFlag = 1;
-            }
-
-            GmVec3 lateralForce =
-                    SceneVehicleMath::Scale(lateral, sideForce);
-            AddVehicleCentralForce(car, dyna, lateralForce);
-
-            float rollover =
-                    -RolloverLateralFromSpeed<NativeBinary32>(
-                            tuning, request.linearSpeed.z) *
-                    request.slopeAdherenceA *
-                    RolloverLateralCoefficientFromAngle<NativeBinary32>(
-                            tuning, std::fabs(lateral.y));
-            GmVec3 rolloverTorque = {
-                    lateralForce.z * rollover,
-                    0.0f,
-                    -rollover * lateralForce.x,
-            };
-            AddVehicleTorque(dyna, rolloverTorque);
-        }
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ApplySteeringTorques(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning,
-            float speedMagnitude) {
-        const u32 wheelCount = static_cast<u32>(car.wheels.size());
-        for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-            CSceneVehicleCar::SSimulationWheel *wheel =
-                    &car.wheels[wheelIndex];
-            float halfTrack =
-                    (IsFrontVehicleWheel(wheel->axle)
-                                     ? car.gearedDrive.wheelLongitudinalSpan
-                                     : -car.gearedDrive.wheelLongitudinalSpan) *
-                    0.5f;
-            float steerRamp = 1.0f;
-            if (!(tuning.steering.assistFullSpeed < speedMagnitude)) {
-                steerRamp = VehicleSin<NativeBinary32>(static_cast<float>(
-                        (speedMagnitude /
-                         tuning.steering.assistFullSpeed) *
-                        SceneVehicleMath::HalfPi));
-            }
-            float maxSide =
-                    MaxSideFrictionFromSpeed<NativeBinary32>(
-                            tuning, request.linearSpeed.z) *
-                    request.materialVals.w;
-            float wheelSideSpeed = request.linearSpeed.x +
-                                   request.angularSpeed.y * halfTrack;
-            float sideForce = -tuning.gearedDrive.lateralForceScale * 0.5f *
-                              wheelSideSpeed;
-            if (maxSide < std::fabs(sideForce)) {
-                float blended =
-                        (1.0f -
-                         tuning.gearedDrive.driveSideFrictionSlipBlend) *
-                                maxSide +
-                        tuning.gearedDrive.driveSideFrictionSlipBlend *
-                                std::fabs(sideForce);
-                sideForce = SignOfDriveSideForce(sideForce) * blended;
-            }
-
-            float sideTorque =
-                    tuning.gearedDrive.sideForceToDriveTorqueScale * sideForce;
-            if (IsFrontVehicleWheel(wheel->axle)) {
-                float reverseSign =
-                        !car.engine.useLowSpeedGateB ? 1.0f : -1.0f;
-                float slipScale = wheel->realTimeState.slipping
-                        ? tuning.gearedDrive.slippingSteerTorqueScale
-                        : 1.0f;
-                float steerTorque =
-                        SteerDriveTorqueFromSpeed<NativeBinary32>(
-                                tuning, request.linearSpeed.z);
-                const float steerAssist =
-                        reverseSign * steerRamp *
-                        car.controls.currentSteering * steerTorque * slipScale;
-                sideTorque = sideTorque - steerAssist;
-            }
-            AddVehicleTorque(
-                    dyna, {0.0f, sideTorque * halfTrack, 0.0f});
-        }
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ApplyDriveForces(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning) {
-        float accelBase =
-                AccelFromSpeed<NativeBinary32>(tuning, request.linearSpeed.z);
-        float sideLimit =
-                MaxSideFrictionFromSpeed<NativeBinary32>(
-                        tuning, request.linearSpeed.z) *
-                request.materialVals.w;
-        float sideSlowdownInput = std::fabs(
-                tuning.gearedDrive.lateralForceScale * 0.5f *
-                request.linearSpeed.x);
-        if (sideLimit < sideSlowdownInput) {
-            sideSlowdownInput = sideLimit;
-        }
-        float driveScale =
-                request.materialVals.y * car.controls.lowSpeedGateA +
-                (car.engine.useLowSpeedGateB ? -1.0f : 0.0f) *
-                        request.materialVals.y * car.controls.lowSpeedGateB +
-                (car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
-                         ? car.turbo.impulseScale
-                         : 0.0f);
-        float driveForce =
-                (accelBase -
-                 tuning.steering.slowDownScale * sideSlowdownInput *
-                         std::fabs(car.controls.currentSteering) *
-                         SteerSlowDownFromSpeed<NativeBinary32>(
-                                 tuning, request.linearSpeed.z)) *
-                driveScale;
-        if (car.controls.forcedLowSpeedFriction != 0) {
-            driveForce =
-                    car.turbo.type == CSceneVehicleCar::ETurboType_Inactive
-                            ? 0.0f
-                            : accelBase * car.turbo.impulseScale;
-        }
-
-        float opposingLongitudinalForce = 0.0f;
-        if (request.linearSpeed.z > 0.0f) {
-            opposingLongitudinalForce =
-                    (tuning.gearedDrive.forwardAccelBase +
-                     tuning.gearedDrive.forwardAccelSpeedCoef *
-                             request.linearSpeed.z) *
-                    car.controls.lowSpeedGateB;
-            float cap =
-                    request.materialVals.z *
-                    (request.outSlipFlag == 0
-                             ? tuning.gearedDrive.forwardAccelCap
-                             : tuning.gearedDrive
-                                       .forwardAccelCapWhenSlipping);
-            if (cap < opposingLongitudinalForce) {
-                opposingLongitudinalForce = cap;
-                car.MarkAllWheelsSlipping();
-            }
-        }
-        if (request.linearSpeed.z < 0.0f &&
-            car.controls.forcedLowSpeedFriction != 0) {
-            opposingLongitudinalForce =
-                    (tuning.gearedDrive.forwardAccelBase -
-                     tuning.gearedDrive.forwardAccelSpeedCoef *
-                             request.linearSpeed.z) *
-                    car.controls.lowSpeedGateA;
-            float cap =
-                    request.materialVals.z *
-                    (request.outSlipFlag == 0
-                             ? tuning.gearedDrive.forwardAccelCap
-                             : tuning.gearedDrive
-                                       .forwardAccelCapWhenSlipping);
-            if (cap < opposingLongitudinalForce) {
-                opposingLongitudinalForce = cap;
-                car.MarkAllWheelsSlipping();
-            }
-            opposingLongitudinalForce = -opposingLongitudinalForce;
-        }
-        if (car.controls.forcedLowSpeedFriction != 0 &&
-            std::fabs(request.linearSpeed.z) < 1.0f) {
-            opposingLongitudinalForce *= std::fabs(request.linearSpeed.z);
-        }
-
-        request.outSurfaceFeedback = opposingLongitudinalForce;
-        float netLongitudinal = driveForce - opposingLongitudinalForce;
-        if (tuning.engineSpeedNorm * request.materialVals.x <
-            request.linearSpeed.z) {
-            netLongitudinal = -tuning.gearedDrive.speedLimitForce;
-        }
-        if (request.linearSpeed.z <
-            -(tuning.gearedDrive.transmission.reverseSpeedNorm *
-              request.materialVals.x)) {
-            netLongitudinal = tuning.gearedDrive.speedLimitForce;
-        }
-
-        float longitudinalForceZ =
-                netLongitudinal * request.slopeAdherenceB;
-        AddVehicleCentralForce(
-                car, dyna, {0.0f, 0.0f, longitudinalForceZ});
-        AddVehicleTorque(dyna, {
-                -longitudinalForceZ *
-                        tuning.slipResponse.longitudinalTorqueScale,
-                0.0f,
-                0.0f,
-        });
-        AddVehicleCentralForce(car, dyna, {
-                0.0f,
-                0.0f,
-                (-tuning.gearedDrive.forceZScale * request.currentForce.z) /
-                        tuning.bodyAirResponse.groundedSolidFeedback1,
-        });
-    }
-
-    static FV_E019_ALWAYS_INLINE float Model6DamperModulation(
-            const CSceneVehicleCarTuning &tuning,
-            const OptimizedCpuCompiledModel6Tuning &compiled,
-            float damperAbsorb) noexcept {
-        float normalized = 0.0f;
-        if (tuning.suspension.damperModulationMinAbsorb !=
-            tuning.suspension.damperModulationMaxAbsorb) {
-            normalized =
-                    (damperAbsorb -
-                     tuning.suspension.damperModulationMinAbsorb) /
-                    (tuning.suspension.damperModulationMaxAbsorb -
-                     tuning.suspension.damperModulationMinAbsorb);
-        }
-        return compiled.damperModulation.Evaluate(normalized);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ApplyModel6ContactForcesCompiled(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning,
-            const OptimizedCpuCompiledModel6Tuning &compiled,
-            float maxStaticSideForceCurve,
-            float burnoutRollover,
-            CSceneVehicleCar::Model6ForceState &state) {
-        const GmVec3 bodyCenter = car.HmsItem()
-                ->Solid()->Physical().Parameters().localCenterOfMass;
-        state.wheelCount = static_cast<u32>(car.wheels.size());
-
-        const float visualSteerYawCos =
-                VehicleCos<NativeBinary32>(request.visualSteerYaw);
-        const float negVisualSteerYawSin =
-                -VehicleSin<NativeBinary32>(request.visualSteerYaw);
-        GmVec3 feedbackTorqueForce = SceneVehicleMath::Scale(
-                car.gearedDrive.scaledCurrentForce,
-                -tuning.feedback.forceDivisor);
-        const float feedbackTorqueForceLen = VehicleSqrt<NativeBinary32>(
-                SceneVehicleMath::LengthSquared(feedbackTorqueForce));
-        if (feedbackTorqueForceLen <
-            tuning.gearedDrive.currentForceTorqueMin) {
-            feedbackTorqueForce = SceneVehicleMath::Zero();
-        }
-        const float burnoutSideScale =
-                car.BurnoutSideForceFade(&tuning, state.tick);
-
-        for (u32 wheelIndex = 0u;
-             wheelIndex < state.wheelCount;
-             ++wheelIndex) {
-            CSceneVehicleCar::SSimulationWheel &wheel =
-                    car.wheels[wheelIndex];
-            car.WheelAddForceToVehicle(wheel, request.currentForce);
-            if (!wheel.realTimeState.contactPresent ||
-                !(tuning.gearedDrive.lateralForceScale >= 0.0f)) {
-                continue;
-            }
-
-            CSceneVehicleMaterial *material = car.GetWheelMaterial(wheel);
-            const GmVec3 contactLever = SceneVehicleMath::Subtract(
-                    wheel.realTimeState.latestContactPoint, bodyCenter);
-            GmVec3 contactSideAxis = {
-                    wheel.realTimeState.accumulatedContactNormal.y,
-                    -wheel.realTimeState.accumulatedContactNormal.x,
-                    0.0f,
-            };
-            contactSideAxis = VehicleNormalizeOr<NativeBinary32>(
-                    contactSideAxis,
-                    GmVec3{1.0f, 0.0f, 0.0f},
-                    VectorEpsilonSquared);
-            if (IsFrontVehicleWheel(wheel.axle)) {
-                contactSideAxis = {
-                        visualSteerYawCos * contactSideAxis.x,
-                        visualSteerYawCos * contactSideAxis.y,
-                        negVisualSteerYawSin +
-                                visualSteerYawCos * contactSideAxis.z,
-                };
-            }
-
-            GmVec3 feedbackTorque = SceneVehicleMath::Cross(
-                    contactLever, feedbackTorqueForce);
-            feedbackTorque = SceneVehicleMath::Scale(
-                    feedbackTorque, -1.0f);
-            feedbackTorque.x *= tuning.gearedDrive.currentTorqueXScale;
-            feedbackTorque.y = 0.0f;
-            feedbackTorque.z *= tuning.gearedDrive.currentTorqueZScale;
-            AddVehicleTorque(dyna, feedbackTorque);
-
-            if (car.gearedDrive.burnoutPhase ==
-                CSceneVehicleCarBurnoutPhase_TimedSpin) {
-                AddVehicleTorque(
-                        dyna, {burnoutRollover, 0.0f, 0.0f});
-            }
-
-            const float damperMod = Model6DamperModulation(
-                    tuning,
-                    compiled,
-                    wheel.realTimeState.damperAbsorb);
-            const bool slipBefore = wheel.realTimeState.slipping;
-            const float slippingSideGrip = slipBefore
-                    ? tuning.gearedDrive.slippingSideFrictionScale
-                    : 1.0f;
-            const float lowSpeedBSlippingGrip =
-                    (wheel.realTimeState.slipping &&
-                     car.controls.lowSpeedGateB > LowSpeedGateThreshold)
-                    ? tuning.gearedDrive.lowSpeedBSlippingGripScale
-                    : 1.0f;
-            const float maxStaticSideForce =
-                    material->blendableVals.w * request.slopeAdherenceA *
-                    maxStaticSideForceCurve * slippingSideGrip *
-                    lowSpeedBSlippingGrip * damperMod;
-            const float contactSideSpeed = SceneVehicleMath::Dot(
-                    request.linearSpeed, contactSideAxis);
-            float requestedSideForce =
-                    -tuning.gearedDrive.lateralForceScale * 0.5f *
-                    contactSideSpeed * burnoutSideScale;
-            const float requestedSideForceAbs =
-                    std::fabs(requestedSideForce);
-            if (!(maxStaticSideForce < requestedSideForceAbs)) {
-                wheel.realTimeState.slipping = false;
-            } else {
-                const float staticSideForceCap =
-                        SignOfSideForce(requestedSideForce) *
-                        maxStaticSideForce;
-                requestedSideForce =
-                        (1.0f -
-                         tuning.gearedDrive.sideFrictionSlipBlend) *
-                                staticSideForceCap +
-                        tuning.gearedDrive.sideFrictionSlipBlend *
-                                requestedSideForce;
-                wheel.realTimeState.slipping = true;
-                request.outSlipFlag = 1;
-            }
-
-            const GmVec3 contactSideForce = SceneVehicleMath::Scale(
-                    contactSideAxis, requestedSideForce);
-            AddVehicleCentralForce(car, dyna, contactSideForce);
-        }
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE float Model6SteerAssistRamp(
-            const CSceneVehicleCarTuning &tuning,
-            const GmVec3 &linearSpeed) noexcept {
-        const float speed = VehicleSqrt<NativeBinary32>(
-                linearSpeed.x * linearSpeed.x +
-                linearSpeed.y * linearSpeed.y +
-                linearSpeed.z * linearSpeed.z);
-        if (speed < 0.7f) {
-            return 0.0f;
-        }
-        if (speed > tuning.steering.assistFullSpeed) {
-            return 1.0f;
-        }
-        const float angle =
-                (speed / tuning.steering.assistFullSpeed) *
-                SceneVehicleMath::HalfPi;
-        return VehicleSin<NativeBinary32>(angle);
-    }
-
-    static FV_E019_ALWAYS_INLINE float Model6DriveForceCompiled(
-            CSceneVehicleCar &car,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning,
-            const OptimizedCpuCompiledModel6Tuning &compiled,
-            float speedKilometersPerHour,
-            u32 tick,
-            int waterActive,
-            float slipAccelMix) {
-        const float slippingAccelCurve =
-                tuning.slipResponse.slippingAccelScale *
-                compiled.slippingAcceleration.Evaluate(
-                        speedKilometersPerHour);
-        const float gearAccelCurve = car.engine.useLowSpeedGateB
-                ? compiled.rearGearAcceleration.Evaluate(
-                          speedKilometersPerHour)
-                : compiled.acceleration.Evaluate(
-                          speedKilometersPerHour);
-        const float blendedAccelCurve =
-                car.gearedDrive.engineState ==
-                        CSceneVehicleCarEngineControlState_GearShift
-                ? 0.0f
-                : (1.0f - slipAccelMix) * slippingAccelCurve +
-                          gearAccelCurve * slipAccelMix;
-        const float turboDriveOverride =
-                car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
-                ? gearAccelCurve * car.turbo.impulseScale
-                : 0.0f;
-        const float rearGearMaterialSign =
-                car.engine.useLowSpeedGateB ? -1.0f : 0.0f;
-        const float steeringSlowdownForce =
-                tuning.steering.slowDownScale *
-                std::fabs(car.controls.currentSteering) *
-                compiled.steerSlowdown.Evaluate(
-                        speedKilometersPerHour) *
-                (car.engine.useLowSpeedGateB ? -1.0f : 1.0f);
-        float driveForce =
-                car.BurnoutExitAcceleration(&tuning, tick) +
-                car.BurnoutDriveFade(&tuning, tick) *
-                        (turboDriveOverride +
-                         (car.controls.lowSpeedGateA *
-                                  request.materialVals.y +
-                          rearGearMaterialSign * request.materialVals.y *
-                                  car.controls.lowSpeedGateB) *
-                                 blendedAccelCurve) -
-                steeringSlowdownForce;
-        if (waterActive != 0) {
-            driveForce *= 0.5f;
-        }
-        if (car.controls.forcedLowSpeedFriction != 0) {
-            driveForce =
-                    car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
-                    ? gearAccelCurve * car.turbo.impulseScale
-                    : 0.0f;
-        }
-        return driveForce;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ApplyModel6GroundForcesCompiled(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            const CSceneVehicleCar::LegacyForceRequest &request,
-            const CSceneVehicleCarTuning &tuning,
-            const OptimizedCpuCompiledModel6Tuning &compiled,
-            float speedKilometersPerHour,
-            float maxStaticSideForceCurve,
-            CSceneVehicleCar::Model6ForceState &state) {
-        if (car.controls.forcedLowSpeedFriction == 0 &&
-            car.controls.lowSpeedGateB > LowSpeedGateThreshold &&
-            car.controls.lowSpeedGateA < LowSpeedGateThreshold &&
-            car.gearedDrive.burnoutPhase ==
-                    CSceneVehicleCarBurnoutPhase_TimedSpin) {
-            car.gearedDrive.burnoutExitStartTick = state.tick;
-            car.gearedDrive.burnoutPhase =
-                    CSceneVehicleCarBurnoutPhase_ExitFade;
-        }
-
-        car.TryEnterForwardBurnout(
-                &tuning,
-                request.linearSpeed,
-                request.visualSteerYaw,
-                state.frameY,
-                state.tick,
-                request.hasGroundMaterial);
-        car.UpdateGearDirection(request.linearSpeed);
-
-        const float rolloverInput =
-                (request.linearSpeed.x * request.linearSpeed.x) /
-                (std::fabs(request.linearSpeed.z) + 1.0f);
-        AddVehicleTorque(dyna, {
-                0.0f,
-                0.0f,
-                -SignNonNegative(request.linearSpeed.x) *
-                        compiled.rolloverLateralFromSpeedRatio.Evaluate(
-                                OptimizedCpuCompiledTuningCurve::
-                                        ConvertSpeedToKmh(rolloverInput)),
-        });
-
-        const float steerAssistRamp = Model6SteerAssistRamp<NativeBinary32>(
-                tuning, request.linearSpeed);
-        const float maxStaticSideForce =
-                maxStaticSideForceCurve *
-                request.materialVals.w;
-        const float steerTorque =
-                compiled.steerDriveTorque.Evaluate(
-                        speedKilometersPerHour);
-        for (u32 wheelIndex = 0u;
-             wheelIndex < state.wheelCount;
-             ++wheelIndex) {
-            CSceneVehicleCar::SSimulationWheel &wheel =
-                    car.wheels[wheelIndex];
-            const bool front = IsFrontVehicleWheel(wheel.axle);
-            const float signedHalfTrack =
-                    (front ? car.gearedDrive.wheelLongitudinalSpan
-                           : -car.gearedDrive.wheelLongitudinalSpan) *
-                    0.5f;
-            const float wheelSideSpeed = request.linearSpeed.x +
-                    request.angularSpeed.y * signedHalfTrack;
-            float requestedSideForce =
-                    -tuning.gearedDrive.lateralForceScale * 0.5f *
-                    wheelSideSpeed;
-            CSceneVehicleCar::GearedWheelSideForceResult wheelForce;
-            if (std::fabs(requestedSideForce) > maxStaticSideForce) {
-                const float clippedSideForceMagnitude =
-                        (1.0f -
-                         tuning.gearedDrive.driveSideFrictionSlipBlend) *
-                                maxStaticSideForce +
-                        tuning.gearedDrive.driveSideFrictionSlipBlend *
-                                std::fabs(requestedSideForce);
-                wheelForce.sideLimit = maxStaticSideForce;
-                wheelForce.sideRequested =
-                        std::fabs(requestedSideForce);
-                requestedSideForce =
-                        SignOfDriveSideForce(requestedSideForce) *
-                        clippedSideForceMagnitude;
-                wheelForce.slipped = true;
-            }
-
-            float driveSideTorque =
-                    tuning.gearedDrive.sideForceToDriveTorqueScale *
-                    requestedSideForce;
-            float steerAssistTorque = 0.0f;
-            if (front) {
-                steerAssistTorque =
-                        steerAssistRamp * car.controls.currentSteering *
-                        steerTorque;
-                if (car.engine.useLowSpeedGateB) {
-                    steerAssistTorque = -steerAssistTorque;
-                }
-                if (wheel.realTimeState.slipping) {
-                    steerAssistTorque *=
-                            tuning.gearedDrive.slippingSteerTorqueScale;
-                }
-                driveSideTorque -= steerAssistTorque;
-            }
-            AddVehicleTorque(
-                    dyna,
-                    {0.0f,
-                     driveSideTorque * signedHalfTrack,
-                     0.0f});
-            wheelForce.force = requestedSideForce;
-            state.sideForceLimitTotal += wheelForce.sideLimit;
-            state.requestedSideForceTotal += wheelForce.sideRequested;
-            state.slipSeen |= wheelForce.slipped;
-        }
-
-        car.UpdateSlipMemory(state.tick, state.slipSeen);
-        const float slipAccelMix = car.ComputeSlipAccelerationBlend(
-                &tuning,
-                state.tick,
-                state.sideForceLimitTotal,
-                state.requestedSideForceTotal);
-        const float driveForce = Model6DriveForceCompiled(
-                car,
-                request,
-                tuning,
-                compiled,
-                speedKilometersPerHour,
-                state.tick,
-                state.waterActive,
-                slipAccelMix);
-        const CSceneVehicleCar::OpposingLongitudinalResult opposing =
-                car.ComputeOpposingLongitudinalForce(
-                        &tuning,
-                        request.materialVals,
-                        request.linearSpeed,
-                        driveForce,
-                        state.frameY,
-                        state.tick,
-                        request.outSlipFlag);
-        const float opposingLongitudinalForce = opposing.force;
-        state.slipSeen |= opposing.slipped;
-        request.outSurfaceFeedback = opposingLongitudinalForce;
-
-        float netLongitudinal =
-                driveForce - SignNonNegative(request.linearSpeed.z) *
-                                     opposingLongitudinalForce;
-        if (request.linearSpeed.z >
-            tuning.engineSpeedNorm * request.materialVals.x) {
-            netLongitudinal = !(netLongitudinal < 0.0f)
-                    ? -tuning.gearedDrive.speedLimitForce
-                    : netLongitudinal -
-                              tuning.gearedDrive.speedLimitForce;
-        }
-        if (request.linearSpeed.z <
-            -tuning.gearedDrive.transmission.reverseSpeedNorm *
-                    request.materialVals.x) {
-            netLongitudinal = !(netLongitudinal > 0.0f)
-                    ? tuning.gearedDrive.speedLimitForce
-                    : netLongitudinal +
-                              tuning.gearedDrive.speedLimitForce;
-        }
-
-        AddVehicleCentralForce(
-                car,
-                dyna,
-                {0.0f,
-                 0.0f,
-                 netLongitudinal * request.slopeAdherenceB});
-        AddVehicleCentralForce(car, dyna, {
-                0.0f,
-                0.0f,
-                (-tuning.gearedDrive.forceZScale *
-                 request.currentForce.z) /
-                        tuning.bodyAirResponse.groundedSolidFeedback1,
-        });
-        car.slipMemory.active = state.slipSeen != 0;
-        car.gearedDrive.localSpeed = request.linearSpeed;
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_HOT_NOINLINE void ComputeModel6Compiled(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            float dt,
-            const GmVec3 &currentForce,
-            float slopeAdherenceA,
-            float slopeAdherenceB,
-            const GmVec3 &linearSpeed,
-            const GmVec3 &angularSpeed,
-            float visualSteerYaw,
-            int hasGroundMaterial,
-            CSceneVehicleMaterial::SBlendableVals &materialVals,
-            int &outSlipFlag,
-            float &outSurfaceFeedback,
-            const CSceneVehicleCarTuning &tuning,
-            const OptimizedCpuCompiledModel6Tuning &compiled) {
-        CSceneVehicleCar::LegacyForceRequest request{
-                dt,
-                currentForce,
-                slopeAdherenceA,
-                slopeAdherenceB,
-                linearSpeed,
-                angularSpeed,
-                visualSteerYaw,
-                hasGroundMaterial != 0,
-                materialVals,
-                outSlipFlag,
-                outSurfaceFeedback,
-        };
-        car.CaptureBurnoutReferenceFrame();
-
-        CSceneVehicleCar::Model6ForceState state;
-        state.frameY = car.gearedDrive.frameIso.rotation.basisY.y;
-        state.waterActive = car.ApplyWaterForces(currentForce);
-        car.controls.noGroundFrictionGuard = state.waterActive != 0;
-        state.dirtSlideSurface = false;
-        state.tick = CMwCmdBufferCore::Current()->Timer().GetTickTime();
-        state.slipSeen = car.AdvanceBurnoutPhases(&tuning, state.tick);
-        const float speedKilometersPerHour =
-                OptimizedCpuCompiledTuningCurve::ConvertSpeedToKmh(
-                        request.linearSpeed.z);
-        const float maxStaticSideForceCurve =
-                compiled.maxSideFriction.Evaluate(speedKilometersPerHour);
-        const float burnoutRollover =
-                compiled.burnoutRollover.Evaluate(speedKilometersPerHour);
-        ApplyModel6ContactForcesCompiled<NativeBinary32>(
-                car,
-                dyna,
-                request,
-                tuning,
-                compiled,
-                maxStaticSideForceCurve,
-                burnoutRollover,
-                state);
-        if (!request.hasGroundMaterial) {
-            if (car.gearedDrive.burnoutPhase ==
-                CSceneVehicleCarBurnoutPhase_TimedSpin) {
-                car.gearedDrive.burnoutExitStartTick = state.tick;
-                car.gearedDrive.burnoutPhase =
-                        CSceneVehicleCarBurnoutPhase_ExitFade;
-            }
-            car.slipMemory.active = state.slipSeen != 0;
-            car.gearedDrive.localSpeed = linearSpeed;
-            return;
-        }
-        ApplyModel6GroundForcesCompiled<NativeBinary32>(
-                car,
-                dyna,
-                request,
-                tuning,
-                compiled,
-                speedKilometersPerHour,
-                maxStaticSideForceCurve,
-                state);
-    }
-
-    template<bool NativeBinary32>
-    static FV_E019_ALWAYS_INLINE void ComputeModel3(
-            CSceneVehicleCar &car,
-            CHmsDyna &dyna,
-            float dt,
-            const GmVec3 &currentForce,
-            float slopeAdherenceA,
-            float slopeAdherenceB,
-            const GmVec3 &linearSpeed,
-            const GmVec3 &angularSpeed,
-            float visualSteerYaw,
-            int hasGroundMaterial,
-            CSceneVehicleMaterial::SBlendableVals &materialVals,
-            int &outSlipFlag,
-            float &outSurfaceFeedback,
-            const CSceneVehicleCarTuning &tuning) {
-        CSceneVehicleCar::LegacyForceRequest request{
-                dt,
-                currentForce,
-                slopeAdherenceA,
-                slopeAdherenceB,
-                linearSpeed,
-                angularSpeed,
-                visualSteerYaw,
-                hasGroundMaterial != 0,
-                materialVals,
-                outSlipFlag,
-                outSurfaceFeedback,
-        };
-        ApplyContactForces<NativeBinary32>(car, dyna, request, tuning);
-        if (!request.hasGroundMaterial ||
-            tuning.handlingModel != CSceneVehicleCarHandlingModel_Lateral) {
-            return;
-        }
-
-        float speedMagnitude =
-                VehicleSqrt<NativeBinary32>(VehicleLengthSquared(linearSpeed));
-        if (car.controls.forcedLowSpeedFriction == 0) {
-            if (!(speedMagnitude < car.reverseGearSpeedThreshold)) {
-                if (car.controls.lowSpeedGateA > LowSpeedGateThreshold) {
-                    car.engine.useLowSpeedGateB = false;
-                }
-            } else if (!(LowSpeedGateThreshold <
-                         car.controls.lowSpeedGateB)) {
-                car.engine.useLowSpeedGateB = false;
-            } else {
-                car.engine.useLowSpeedGateB = true;
-            }
-        }
-        ApplySteeringTorques<NativeBinary32>(
-                car, dyna, request, tuning, speedMagnitude);
-        ApplyDriveForces<NativeBinary32>(car, dyna, request, tuning);
-    }
-
-    template<bool NativeBinary32>
     static FV_E019_HOT_NOINLINE void ComputeForces(
-            CSceneVehicleCar &car,
+            Car &car,
             CHmsDyna &dyna,
             float dt,
-            const OptimizedCpuCompiledModel6Tuning *compiledModel6,
+            CSceneVehicleCarTuning &tuning,
+            const OptimizedCpuCompiledVehicleTuning &compiled,
             bool reuseIntegratedLinearSpeed,
-            forevervalidator::simulation::
+            const forevervalidator::simulation::
                     OptimizedCpuVehicleCollisionBoundsPlan
                             *collisionBoundsPlan) {
         GmVec3 savedForce;
@@ -1858,36 +1232,29 @@ struct OptimizedCpuVehicleForceAccess {
             return;
         }
 
-        car.CreateFakeContacts();
+        CreateFakeContacts(car);
         GmVec3 linearSpeed;
-        IntegrateVehicle<NativeBinary32>(
-                car, dt, linearSpeed, collisionBoundsPlan);
+        dyna.GetLocalLinearSpeed(linearSpeed);
+        IntegrateVehicle(
+                car,
+                tuning,
+                compiled,
+                dt,
+                linearSpeed.z,
+                collisionBoundsPlan);
 
-        u32 tick = CMwCmdBufferCore::Current()->Timer().GetTickTime();
-        int isGroundContact = car.IsGroundContact();
-        CSceneVehicleCarTuning *tuning = car.Tunings()->ActiveTuning();
-        car.UpdateDynaParamsForGroundContact(tuning, isGroundContact);
+        const u32 tick = CMwCmdBufferCore::Current()->Timer().GetTickTime();
+        const int isGroundContact = car.IsGroundContact();
+        car.UpdateDynaParamsForGroundContact(&tuning, isGroundContact);
 
         if (!car.integration.integrateWheels) {
             return;
         }
-
-        GmVec3 angularSpeed;
-        GmVec3 currentForce;
-        CSceneVehicleMaterial::SBlendableVals materialVals = {
-                1.0f, 1.0f, 1.0f, 1.0f};
-        int hasGroundMaterial = 0;
-        float slopeAdherenceA = 1.0f;
-        float slopeAdherenceB = 1.0f;
-        float visualSteerYaw = 0.0f;
-        int modelSlipFlag = 0;
-        int hasSideSpeedKillContact = 0;
-        int hasAnyContact = 0;
         // Wheel integration itself does not change item speed. Reuse its
         // authoritative pre-integration read only when the bound observer also
         // certifies that its wheel-update callback preserves dynamics.
         if (!reuseIntegratedLinearSpeed) {
-            car.HmsItem()->GetLinearSpeed(linearSpeed);
+            dyna.GetLocalLinearSpeed(linearSpeed);
         }
 
         float surfaceFeedback = 0.0f;
@@ -1896,31 +1263,30 @@ struct OptimizedCpuVehicleForceAccess {
             linearSpeed.z = 0.0f;
             car.HmsItem()->SetLinearSpeed(linearSpeed);
         } else {
-            car.HmsItem()->GetAngularSpeed(angularSpeed);
-            car.HmsItem()->GetForce(currentForce);
+            GmVec3 angularSpeed;
+            GmVec3 currentForce;
+            dyna.GetLocalAngularSpeed(angularSpeed);
+            dyna.GetLocalForce(currentForce);
 
             car.engine.lowSpeedFeedbackForce = 0.0f;
-            car.ApplyFrictionForces(linearSpeed);
+            ApplyFrictionForces(car, tuning, tick, linearSpeed);
             car.ClampLinearSpeed(linearSpeed);
 
-            car.ComputeVehicleGroundMaterialVals(
-                    materialVals, hasGroundMaterial);
-            GetSlopeAdherence<NativeBinary32>(
-                    car,
-                    currentForce,
-                    slopeAdherenceA,
-                    slopeAdherenceB);
-
-            visualSteerYaw = ComputeVisualSteerYaw<NativeBinary32>(
-                    car, tuning, linearSpeed);
+            CSceneVehicleMaterial::SBlendableVals materialVals;
+            int hasGroundMaterial = 0;
+            ComputeGroundMaterial(car, materialVals, hasGroundMaterial);
+            float slopeAdherenceA = 1.0f;
+            float slopeAdherenceB = 1.0f;
+            GetSlopeAdherence(
+                    tuning, currentForce, slopeAdherenceA, slopeAdherenceB);
+            const float visualSteerYaw =
+                    ComputeVisualSteerYaw(car, tuning, linearSpeed);
             car.gearedDrive.localSpeed = linearSpeed;
 
-            if (tuning->handlingModel ==
-                        CSceneVehicleCarHandlingModel_GearedDrive &&
-                compiledModel6 != nullptr) {
-                ComputeModel6Compiled<NativeBinary32>(
-                        car,
-                        dyna,
+            int slipFlag = 0;
+            if (tuning.handlingModel ==
+                CSceneVehicleCarHandlingModel_GearedDrive) {
+                const Request request{
                         dt,
                         currentForce,
                         slopeAdherenceA,
@@ -1928,16 +1294,15 @@ struct OptimizedCpuVehicleForceAccess {
                         linearSpeed,
                         angularSpeed,
                         visualSteerYaw,
-                        hasGroundMaterial,
+                        hasGroundMaterial != 0,
                         materialVals,
-                        modelSlipFlag,
+                        slipFlag,
                         surfaceFeedback,
-                        *tuning,
-                        *compiledModel6);
+                };
+                ComputeModel6(car, dyna, request, tuning, compiled, tick);
             } else {
-                ComputeModel3<NativeBinary32>(
-                        car,
-                        dyna,
+                car.ComputeSelectedHandlingForces(
+                        &tuning,
                         dt,
                         currentForce,
                         slopeAdherenceA,
@@ -1947,16 +1312,16 @@ struct OptimizedCpuVehicleForceAccess {
                         visualSteerYaw,
                         hasGroundMaterial,
                         materialVals,
-                        modelSlipFlag,
-                        surfaceFeedback,
-                        *tuning);
+                        slipFlag,
+                        surfaceFeedback);
             }
 
-            hasAnyContact = car.ScanWheelSideSpeedKillContacts(
+            int hasSideSpeedKillContact = 0;
+            const int hasAnyContact = car.ScanWheelSideSpeedKillContacts(
                     hasSideSpeedKillContact);
-            car.UpdateLowSpeedFeedback(tuning, hasAnyContact);
+            car.UpdateLowSpeedFeedback(&tuning, hasAnyContact);
             car.KillSideSpeedForTaggedContact(
-                    tuning, hasSideSpeedKillContact, linearSpeed);
+                    &tuning, hasSideSpeedKillContact, linearSpeed);
 
             car.ComputeAirControl(
                     angularSpeed,
@@ -1964,18 +1329,17 @@ struct OptimizedCpuVehicleForceAccess {
                     isGroundContact,
                     hasSideSpeedKillContact);
             car.ApplySpecialContactResponse(
-                    tuning, currentForce, tick, isGroundContact);
-            car.UpdateImpactStates(tuning);
+                    &tuning, currentForce, tick, isGroundContact);
+            car.UpdateImpactStates(&tuning);
             car.lastComputeForcesTick = tick;
-            car.ProcessTurboContacts(tuning, tick);
+            ProcessTurboContacts(car, tuning, tick);
             car.UpdateTurbo(tick);
-
-            car.OtherVehicleForces();
         }
 
-        UpdateFeedbackTail<NativeBinary32>(
+        UpdateFeedbackTail(
                 car,
                 tuning,
+                compiled,
                 dt,
                 linearSpeed,
                 savedForce,
@@ -2031,7 +1395,7 @@ void OptimizedCpuVehicleForceContext::BeginTick(
         wheelSurfaceObserverPreservesDynamics_ =
                 car.WheelSurfaceObserverPreservesDynamics();
         canonicalCallback_ = enabledComputeForcesCallback;
-        compiledModel6_.reset();
+        compiledTuning_.reset();
         collisionBoundsPlan_.Clear();
         collisionBoundsPlanAttempted_ = false;
         stableEligible_ = false;
@@ -2054,38 +1418,33 @@ void OptimizedCpuVehicleForceContext::BeginTick(
             (void)collisionBoundsPlan_.TryBuild(*collisionTree_);
         }
     }
-    if (stableEligible_ && tuning->handlingModel ==
-            CSceneVehicleCarHandlingModel_GearedDrive) {
-        if (!OptimizedCpuVehicleForceAccess::
-                    HasRequiredModel6Configuration(car, *tuning)) {
-            compiledModel6_.reset();
-            stableEligible_ = false;
-            return;
-        }
-        if (compiledModel6_ != nullptr &&
-            !compiledModel6_->IsFor(*tuning)) {
-            compiledModel6_.reset();
-        }
-        if (compiledModel6_ == nullptr) {
-            std::unique_ptr<OptimizedCpuCompiledModel6Tuning> compiled;
-            try {
-                compiled =
-                        std::make_unique<OptimizedCpuCompiledModel6Tuning>();
-            } catch (const std::bad_alloc &) {
-                return;
-            }
-            if (!compiled->TryBuild(*tuning)) {
-                return;
-            }
-            compiledModel6_ = std::move(compiled);
-        }
-    }
     tickEligible_ = stableEligible_ && item->SceneMobilOwner() == &car &&
-            (OptimizedCpuVehicleForceAccess::
-                     HasRequiredModel3Configuration(*tuning) ||
-             (OptimizedCpuVehicleForceAccess::
-                      HasRequiredModel6Configuration(car, *tuning) &&
-              compiledModel6_ != nullptr));
+            OptimizedCpuVehicleForceAccess::
+                    HasRequiredConfiguration(car, *tuning) &&
+            CompileTuning(car, *tuning);
+}
+
+bool OptimizedCpuVehicleForceContext::CompileTuning(
+        CSceneVehicleCar &car,
+        const CSceneVehicleCarTuning &tuning) noexcept {
+    if (compiledTuning_ != nullptr &&
+        OptimizedCpuVehicleForceAccess::IsCompiled(
+                car, tuning, *compiledTuning_)) {
+        return true;
+    }
+    try {
+        compiledTuning_ =
+                std::make_unique<OptimizedCpuCompiledVehicleTuning>();
+    } catch (const std::bad_alloc &) {
+        compiledTuning_.reset();
+        return false;
+    }
+    if (!OptimizedCpuVehicleForceAccess::TryCompile(
+                car, tuning, *compiledTuning_)) {
+        compiledTuning_.reset();
+        return false;
+    }
+    return true;
 }
 
 void OptimizedCpuVehicleForceContext::Reset(void) noexcept {
@@ -2095,7 +1454,7 @@ void OptimizedCpuVehicleForceContext::Reset(void) noexcept {
     collisionTree_ = nullptr;
     wheelSurfaceObserver_ = nullptr;
     canonicalCallback_ = nullptr;
-    compiledModel6_.reset();
+    compiledTuning_.reset();
     collisionBoundsPlan_.Clear();
     collisionBoundsPlanAttempted_ = false;
     wheelSurfaceObserverPreservesDynamics_ = true;
@@ -2113,10 +1472,7 @@ bool OptimizedCpuVehicleForceContext::WouldUseSpecializationFor(
            car_->ArePhysicsUpdatesEnabled() != 0 &&
            OptimizedCpuVehicleForceAccess::ActiveTuning(*car_) ==
                    tuning_ &&
-           (tuning_->handlingModel == CSceneVehicleCarHandlingModel_Lateral ||
-            (tuning_->handlingModel ==
-                     CSceneVehicleCarHandlingModel_GearedDrive &&
-             compiledModel6_ != nullptr && compiledModel6_->IsFor(*tuning_))) &&
+           compiledTuning_ != nullptr &&
            item_->CallbackGet(CHmsItem::ECallback_ComputeForces) ==
                    canonicalCallback_;
 }
@@ -2131,57 +1487,23 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
         corpus->Dynamics() == nullptr) {
         return false;
     }
-    if (tuning_->handlingModel ==
-                CSceneVehicleCarHandlingModel_GearedDrive &&
-        !OptimizedCpuVehicleForceAccess::CanUseModel6CommonPath(
-                *car_, *corpus->Dynamics())) {
+    // The kernels' shortcuts hold for every speed a race reaches.
+    const GmVec3 &speed = corpus->Dynamics()->CurrentState().linearSpeed;
+    if (!std::isfinite(speed.x) || !std::isfinite(speed.y) ||
+        !std::isfinite(speed.z)) {
         return false;
     }
-    OptimizedCpuVehicleForceAccess::ComputeForces<true>(
+    OptimizedCpuVehicleForceAccess::ComputeForces(
             *car_,
             *corpus->Dynamics(),
             dt,
-            tuning_->handlingModel ==
-                    CSceneVehicleCarHandlingModel_GearedDrive
-                    ? compiledModel6_.get()
-                    : nullptr,
+            *tuning_,
+            *compiledTuning_,
             wheelSurfaceObserverPreservesDynamics_,
             collisionBoundsPlan_.IsFor(collisionTree_)
                     ? &collisionBoundsPlan_
                     : nullptr);
     return true;
-}
-
-float OptimizedCpuEvaluateVehicleCurveForDifferential(
-        CFuncKeysReal &curve,
-        float input,
-        bool convertSpeedToKmh,
-        bool forceConstantInterpolation,
-        OptimizedCpuBinary32MathPath mathPath) noexcept {
-    const auto evaluate = [&curve, input](auto nativeTag) noexcept {
-        constexpr bool NativeBinary32 = decltype(nativeTag)::value;
-        return OptimizedCpuVehicleForceAccess::
-                EvaluateCurve<NativeBinary32>(curve, input);
-    };
-    const auto evaluateSpeed = [&curve, input](auto nativeTag) noexcept {
-        constexpr bool NativeBinary32 = decltype(nativeTag)::value;
-        const float converted = VehicleFromDouble<NativeBinary32>(
-                static_cast<double>(input) * static_cast<double>(3.6f));
-        return OptimizedCpuVehicleForceAccess::
-                EvaluateCurve<NativeBinary32>(curve, converted);
-    };
-
-    if (forceConstantInterpolation) {
-        curve.SetInterpolation(CFuncKeysReal::Constant);
-    }
-    if (mathPath == OptimizedCpuBinary32MathPath::X86Sse2) {
-        return convertSpeedToKmh
-                ? evaluateSpeed(std::true_type{})
-                : evaluate(std::true_type{});
-    }
-    return convertSpeedToKmh
-            ? evaluateSpeed(std::false_type{})
-            : evaluate(std::false_type{});
 }
 
 }  // namespace forevervalidator::simulation
