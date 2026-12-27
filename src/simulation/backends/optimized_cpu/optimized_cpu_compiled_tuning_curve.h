@@ -17,12 +17,9 @@ public:
     void Clear(void) noexcept;
 
     bool IsFor(const CFuncKeysReal &curve) const noexcept;
-    bool IsStorageFor(const CFuncKeysReal &curve) const noexcept;
     static float ConvertSpeedToKmh(float speed) noexcept;
     float Evaluate(float input) const noexcept;
     float EvaluateSpeed(float speed) const noexcept;
-    float EvaluateConstant(float input) const noexcept;
-    float EvaluateSpeedConstant(float speed) const noexcept;
 
 private:
     struct Lookup {

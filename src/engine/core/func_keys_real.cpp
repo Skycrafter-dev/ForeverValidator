@@ -1,5 +1,6 @@
 #include "engine/core/func_keys_real.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -200,8 +201,11 @@ std::uint64_t CFuncKeys::StorageRevision() const noexcept {
     return storageRevision_;
 }
 
+// No two contents have the same number, not even those of a curve that took the
+// place of a deleted one in memory.
 void CFuncKeys::MarkStorageChanged() noexcept {
-    ++storageRevision_;
+    static std::atomic<std::uint64_t> last{0u};
+    storageRevision_ = last.fetch_add(1u, std::memory_order_relaxed) + 1u;
 }
 
 CFuncKeysReal::CFuncKeysReal() = default;

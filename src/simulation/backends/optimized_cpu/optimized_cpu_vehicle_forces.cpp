@@ -311,7 +311,7 @@ struct OptimizedCpuCompiledModel6Tuning {
                                rolloverLateralFromSpeedRatioCurve.Value()) &&
                slippingAcceleration.IsFor(
                        tuning.slipResponse.slippingAccelFromSpeedCurve.Value()) &&
-               acceleration.IsStorageFor(
+               acceleration.IsFor(
                        tuning.slipResponse.accelFromSpeedCurve.Value()) &&
                rearGearAcceleration.IsFor(
                        tuning.gearedDrive.transmission.
@@ -1488,12 +1488,10 @@ struct OptimizedCpuVehicleForceAccess {
                 tuning.slipResponse.slippingAccelScale *
                 compiled.slippingAcceleration.Evaluate(
                         speedKilometersPerHour);
-        tuning.slipResponse.accelFromSpeedCurve.Value().SetInterpolation(
-                CFuncKeysReal::Constant);
         const float gearAccelCurve = car.engine.useLowSpeedGateB
                 ? compiled.rearGearAcceleration.Evaluate(
                           speedKilometersPerHour)
-                : compiled.acceleration.EvaluateConstant(
+                : compiled.acceleration.Evaluate(
                           speedKilometersPerHour);
         const float blendedAccelCurve =
                 car.gearedDrive.engineState ==
