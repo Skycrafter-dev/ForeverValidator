@@ -641,6 +641,15 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-clip-plan
              COMMAND forevervalidator-race-clip-plan-tests)
 
+    add_executable(forevervalidator-thin-triangle-contact-tests
+        tests/thin_triangle_contact_tests.cpp)
+    target_link_libraries(forevervalidator-thin-triangle-contact-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-thin-triangle-contact-tests)
+    target_include_directories(forevervalidator-thin-triangle-contact-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-thin-triangle-contact
+             COMMAND forevervalidator-thin-triangle-contact-tests)
+
     add_executable(forevervalidator-tmunlimiter-motion-tests
         tests/tmunlimiter_motion_tests.cpp)
     target_link_libraries(forevervalidator-tmunlimiter-motion-tests PRIVATE
