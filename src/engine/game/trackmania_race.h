@@ -35,7 +35,12 @@ struct ReplayRaceProgress {
     u32 requiredLapCount = 1u;
     u32 requiredCheckpointCount = 0u;
     bool raceCompleted = false;
+    // A script gave up: the attempt is over without a finish. The game starts
+    // the race again then, so what the car does afterwards counts for nothing.
+    bool raceGivenUp = false;
 };
+// The graphics card engines hold it as it is.
+static_assert(sizeof(ReplayRaceProgress) == 60u);
 
 struct ReplayAcceptedCheckpointEvent {
     u32 checkpointSlot = 0u;
@@ -156,6 +161,10 @@ public:
     bool HasRespawnLocation() const;
     const GmIso4 &RespawnLocation() const;
     const ReplayRaceProgress &Progress() const { return progress_; }
+    bool IsOver() const {
+        return progress_.raceCompleted || progress_.raceGivenUp;
+    }
+    void GiveUp();
     void ClearAcceptedCheckpointEvents() { acceptedCheckpointEvents_.clear(); }
     // This lap's passed checkpoint slots as bits (slot n: bit n % 32 of
     // words[n / 32]); slots beyond the words are left out.

@@ -518,6 +518,10 @@ struct PhysicsSandboxStateView {
     std::uint32_t completedLaps = 0u;
     std::uint32_t totalLaps = 1u;
     bool raceCompleted = false;
+    // A script of the map gave up: the attempt is over without a finish, and
+    // this state and all later ones count for nothing. The game starts the
+    // race again there.
+    bool raceGivenUp = false;
     std::optional<std::uint32_t> finishTimeMs;
     std::optional<FinishTimeEstimate> finishTime;
     std::uint32_t respawnCount = 0u;

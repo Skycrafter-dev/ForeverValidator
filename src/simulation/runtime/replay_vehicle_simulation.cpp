@@ -529,7 +529,7 @@ bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
 }
 
 bool ReplayVehicleSimulation::HearsInputs() const {
-  return scripts_ != nullptr && !race_.Progress().raceCompleted &&
+  return scripts_ != nullptr && !race_.IsOver() &&
          raceStartTimeMs_.has_value();
 }
 
@@ -554,7 +554,7 @@ bool ReplayVehicleSimulation::RunScriptInput(const ReplayScriptInput &input,
 void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
                                               ReplayVehicleBody &body,
                                               std::uint32_t frames) {
-  if (scripts_ == nullptr || race_.Progress().raceCompleted) {
+  if (scripts_ == nullptr || race_.IsOver()) {
     return;
   }
   if (!raceStartTimeMs_.has_value()) {

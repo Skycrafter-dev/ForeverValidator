@@ -244,6 +244,9 @@ void AddRaceProgress(ProjectionHash &hash,
     hash.Add(progress.requiredLapCount);
     hash.Add(progress.requiredCheckpointCount);
     hash.Add(progress.raceCompleted);
+    if (progress.raceGivenUp) {
+        hash.Add(progress.raceGivenUp);
+    }
 }
 
 void AddStuntState(ProjectionHash &hash,
