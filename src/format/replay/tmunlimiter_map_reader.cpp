@@ -11,6 +11,7 @@
 #include <string_view>
 #include <utility>
 
+#include "engine/game/race_clip_script.h"
 #include "format/scripts/script_linker.h"
 #include "format/scripts/script_module.h"
 
@@ -174,6 +175,14 @@ public:
         return good_ ? count : 0u;
     }
     void SkipText() { Skip(U32()); }
+    std::vector<std::uint8_t> Bytes() {
+        const std::size_t length = U32();
+        const std::size_t begin = offset_;
+        Skip(length);
+        return good_ ? std::vector<std::uint8_t>(data_ + begin,
+                                                 data_ + begin + length)
+                     : std::vector<std::uint8_t>{};
+    }
     std::string Text() { return TextOf(U32()); }
     std::string ShortText() { return TextOf(U8()); }
 
@@ -262,8 +271,21 @@ void AddClip(std::uint32_t clip, EffectSet effects, TMUnlimiterMapData &data) {
         data.settings.contents |= ContentOf(effect.effect);
     }
     if (!effects.empty()) {
-        data.clips.clips.push_back({clip, std::move(effects)});
+        data.clips.clips.push_back({clip, std::move(effects), {}});
     }
+}
+
+void AddClipScript(std::uint32_t clip, std::vector<std::uint8_t> script,
+                   TMUnlimiterMapData &data) {
+    if (CheckClipScript(script) == ClipScriptSupport::NotSimulated) {
+        data.settings.contents |= TMUnlimiterScripts;
+        return;
+    }
+    data.settings.contents |= TMUnlimiterTriggers;
+    TMUnlimiterClip entry;
+    entry.clip = clip;
+    entry.script = std::move(script);
+    data.clips.clips.push_back(std::move(entry));
 }
 
 EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
@@ -368,13 +390,17 @@ bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
 
 // Which clips of the map run an effect set (kind 0) or a script (1).
 void ReadClipResources(Cursor &cursor, const std::vector<EffectSet> &sets,
+                       const std::vector<std::vector<std::uint8_t>> &scripts,
                        TMUnlimiterMapData &data) {
     const std::uint32_t count = cursor.Count(MaximumEntries, 9u);
     for (std::uint32_t index = 0u; index < count && cursor.Good(); ++index) {
         const std::uint32_t clip = cursor.U32();
         const std::uint8_t kind = cursor.U8();
         const std::uint32_t resource = cursor.U32();
-        if (kind != 0u) {
+        if (kind != 0u && resource < scripts.size() &&
+            data.settings.version == ETMUnlimiterVersion::V13) {
+            AddClipScript(clip, scripts[resource], data);
+        } else if (kind != 0u) {
             data.settings.contents |= TMUnlimiterScripts;
         } else if (resource < sets.size()) {
             AddClip(clip, sets[resource], data);
@@ -517,6 +543,7 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     const ETMUnlimiterVersion version = settings.version;
     data.replacesBlocks = true;
     settings.terrainStoredInPlace = true;
+    std::vector<std::vector<std::uint8_t>> scripts;
     if (version == ETMUnlimiterVersion::V06 ||
         version == ETMUnlimiterVersion::V07) {
         if (stadium && (cursor.U8() & 1u) != 0u) {
@@ -545,17 +572,16 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
                 settings.decoration = ETMUnlimiterDecoration::SkyOnly;
             }
         }
-        const std::uint32_t scripts = cursor.Count(MaximumEntries, 8u);
-        for (std::uint32_t index = 0u; index < scripts && cursor.Good();
-             ++index) {
+        scripts.resize(cursor.Count(MaximumEntries, 8u));
+        for (std::vector<std::uint8_t> &script : scripts) {
             cursor.SkipText();  // name
-            cursor.SkipText();  // byte code
+            script = cursor.Bytes();
         }
     }
     if (version >= ETMUnlimiterVersion::V07) {
         std::vector<EffectSet> sets(cursor.Count(MaximumEntries, 8u));
         for (EffectSet &set : sets) set = ReadEffectSet(cursor, version);
-        ReadClipResources(cursor, sets, data);
+        ReadClipResources(cursor, sets, scripts, data);
         if (version == ETMUnlimiterVersion::V13) {
             const std::uint32_t groups = cursor.Count(MaximumEntries, 4u);
             for (std::uint32_t index = 0u; index < groups && cursor.Good();
@@ -1488,7 +1514,19 @@ bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
             cursor.Skip(size);
             if (!cursor.Good()) return false;
             if (chunk == ClipScriptChunk) {
-                out->settings.contents |= TMUnlimiterScripts;
+                const std::vector<std::uint8_t> saved =
+                        Unscramble(body + start, size);
+                Cursor script(saved.data(), 0u, saved.size());
+                // Such a clip does not count as started; no map is known to
+                // have one.
+                const bool countsAsNone = script.U8() != 0u;
+                std::vector<std::uint8_t> code = script.Bytes();
+                if (countsAsNone || !script.Good() ||
+                    out->settings.version != ETMUnlimiterVersion::V13) {
+                    out->settings.contents |= TMUnlimiterScripts;
+                } else {
+                    AddClipScript(clip, std::move(code), *out);
+                }
             } else {
                 EffectSet effects;
                 if (!ReadRunningActions(Unscramble(body + start, size),

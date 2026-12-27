@@ -373,6 +373,9 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.started);
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
+        if (vehicle.raceClips.distance != 0.0f) {
+            hash.Add(vehicle.raceClips.distance);
+        }
         if (vehicle.missesControls) hash.Add(true);
         for (const std::uint16_t setup : vehicle.parkedSetups) {
             hash.Add(setup);

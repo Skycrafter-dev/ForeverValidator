@@ -52,6 +52,10 @@ struct RaceClipPlan {
     bool bodyAsOnGround = false;
 
     std::vector<RaceClip> clips;
+    // Version 1.3: the scripts of the clips, empty when none has one.
+    std::vector<RaceClipScriptRange> clipScripts;
+    std::vector<std::uint8_t> scriptBytes;
+    bool countsDistance = false;  // RaceClipProgress::distance
 
     // The clip of every cell in the box around the triggers, None without one.
     GmVec3 cellSize{0.0f, 0.0f, 0.0f};
@@ -99,17 +103,23 @@ struct RaceClipPlan {
     RaceClipTables Tables() const;
     std::int32_t ClipAt(const GmVec3 &position) const;
 
-    // The end of a race tick. Changes the car's speed; the caller does what
+    // The end of a race tick. Changes the car's body; the caller does what
     // else has to be done to the car.
     RaceCarUpdate Advance(const GmIso4 &car, float speedKmh,
                           std::uint32_t raceTimeMs,
-                          RaceClipProgress &progress, GmVec3 &speed) const;
+                          RaceClipProgress &progress, RaceClipBody &body) const;
     void Reset(RaceClipProgress &progress) const;
 };
 
 // Whether a plan covers everything these clips or triggers do.
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
+
+// Whether any of them runs a script of version 1.3.
+bool RaceClipsHaveScripts(const TMUnlimiterClips &clips);
+// Whether any of these uses the mouse, or a distance that depends on the
+// frames the player's PC drew.
+bool RaceClipScriptsDependOnPlayer(const TMUnlimiterClips &clips);
 
 // Whether that takes more than RaceClipPlan::Tables: each frame by itself, or
 // blocks that are switched (RaceClipPlan::scripts).

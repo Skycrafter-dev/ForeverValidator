@@ -189,7 +189,7 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-other-car.Replay.Gbx", {}},
         {"tmunlimiter-20-early-other-car.Replay.Gbx",
          {TMUnlimiterFeature::CarCollisions}},
-        {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
+        {"tmunlimiter-20-scripts.Replay.Gbx", {}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {

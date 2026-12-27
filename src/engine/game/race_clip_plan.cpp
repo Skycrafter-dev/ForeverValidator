@@ -578,6 +578,11 @@ RaceClipTables RaceClipPlan::Tables() const {
     tables.sideEffectCount = static_cast<std::uint32_t>(sideEffects.size());
     tables.boxCount = static_cast<std::uint32_t>(boxes.size());
     tables.startDelayCount = static_cast<std::uint32_t>(startDelays.size());
+    if (!clipScripts.empty()) {
+        tables.clipScripts = clipScripts.data();
+        tables.scriptBytes = scriptBytes.data();
+        tables.countsDistance = countsDistance;
+    }
     tables.scriptDraws = scriptDraws.data();
     tables.scriptDrawCount = static_cast<std::uint32_t>(scriptDraws.size());
     tables.cellSize = cellSize;
@@ -595,9 +600,9 @@ std::int32_t RaceClipPlan::ClipAt(const GmVec3 &position) const {
 RaceCarUpdate RaceClipPlan::Advance(const GmIso4 &car, float speedKmh,
                                     std::uint32_t raceTimeMs,
                                     RaceClipProgress &progress,
-                                    GmVec3 &speed) const {
+                                    RaceClipBody &body) const {
     return AdvanceRaceClips(Tables(), car, speedKmh, raceTimeMs, progress,
-                            speed);
+                            body);
 }
 
 void RaceClipPlan::Reset(RaceClipProgress &progress) const {
@@ -775,20 +780,10 @@ RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
     return model;
 }
 
-// Half the height of the box around the car's collision shapes where they are
-// on the car: the mod tests a point this far above the car's origin.
+// The mod tests a point this far above the car's origin: half the height of
+// the box around the whole car as its solid was made, its look included.
 float CarPointHeight(const VehicleCollisionModelDefinition &model) {
-    std::optional<GmBoxAligned> all;
-    for (const VehicleCollisionShapeEntry &entry : model.ShapesInArchiveOrder()) {
-        GmBoxAligned box;
-        box.SetMult(entry.shape.localBounds, entry.shape.localPose);
-        if (all.has_value()) {
-            all->AddValidPlugTreeBox(box);
-        } else {
-            all = box;
-        }
-    }
-    return all.has_value() ? all->halfExtents.y : 0.0f;
+    return model.SolidBox().halfExtents.y;
 }
 
 // The parameter sets that something of the map can run.
@@ -1054,6 +1049,7 @@ bool AddEffects(const TMUnlimiterClips &clips, const TMUnlimiterClip &clip,
                 clips.clips.begin(), clips.clips.end(),
                 [&](const auto &other) { return other.clip == number; });
         if (started == clips.clips.end()) continue;
+        simulated &= started->script.empty();
         if (clips.triggers[number].condition != EMediaClipCondition::None) {
             simulated = false;
         } else {
@@ -1102,6 +1098,20 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
                          ETMUnlimiterVersion version) {
     return PlanForAnyCar(clips, version).hasMagnets;
+}
+
+bool RaceClipsHaveScripts(const TMUnlimiterClips &clips) {
+    return std::any_of(clips.clips.begin(), clips.clips.end(),
+                       [](const auto &clip) { return !clip.script.empty(); });
+}
+
+bool RaceClipScriptsDependOnPlayer(const TMUnlimiterClips &clips) {
+    return std::any_of(clips.clips.begin(), clips.clips.end(),
+                       [](const auto &clip) {
+                           return !clip.script.empty() &&
+                                  CheckClipScript(clip.script) ==
+                                          ClipScriptSupport::DependsOnPlayer;
+                       });
 }
 
 bool RaceClipsNeedEveryFrame(const TMUnlimiterClips &clips) {
@@ -1220,6 +1230,16 @@ RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
         };
     }
     if (!FollowActions(actions, cars, plan)) return {};
+    for (const TMUnlimiterClip &clip : clips.clips) {
+        if (clip.script.empty() || clip.clip >= plan.clips.size()) continue;
+        plan.clipScripts.resize(plan.clips.size());
+        plan.clipScripts[clip.clip] = {
+                static_cast<std::uint32_t>(plan.scriptBytes.size()),
+                static_cast<std::uint32_t>(clip.script.size())};
+        plan.scriptBytes.insert(plan.scriptBytes.end(), clip.script.begin(),
+                                clip.script.end());
+        plan.countsDistance |= ClipScriptAsksForDistance(clip.script);
+    }
     plan.strongMagnetsOf13 = IsTMUnlimiter13World(world);
     plan.resetsBeforeRespawn = world == EMapWorld::TMUnlimiter20;
     return plan;
@@ -1269,6 +1289,9 @@ std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips) {
             real(effect.value);
             text(effect.blocks);
         }
+        // Nothing for maps without scripts, whose numbers stay as they were.
+        if (!clip.script.empty()) number(clip.script.size());
+        for (const std::uint8_t byte : clip.script) number(byte);
     }
     number(clips.parameterSets.size());
     for (const TMUnlimiterParameterSet &set : clips.parameterSets) {

@@ -136,6 +136,11 @@ bool AddTreeDefinition(
     GmIso4 rootPose;
     assembled->GetThisToRootTransfo(rootPose, 1, nullptr);
 
+    if (assembled->Surface() != nullptr &&
+        assembled->Surface()->GeometryNode() != nullptr) {
+        assembled->Surface()->GeometryNode()->SetBounds(geom->BoundingBox());
+    }
+
     VehicleCollisionShapeDefinition shape{
             geom->SurfType(),
             collisionPose,
@@ -217,6 +222,9 @@ bool ExtractWheelDefinitions(
                 })) {
         return false;
     }
+    // The shapes have their boxes now, so the box of the whole car is right.
+    collisionRoot->UpdateBoundingBox(0);
+    definitions.collisionModel.SetSolidBox(collisionRoot->Box());
     return definitions.IsComplete();
 }
 

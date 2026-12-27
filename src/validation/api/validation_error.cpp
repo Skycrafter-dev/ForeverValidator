@@ -218,6 +218,7 @@ const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept {
     case TMUnlimiterFeature::RandomStart: return "random-start";
     case TMUnlimiterFeature::Magnets: return "magnets";
     case TMUnlimiterFeature::CarCollisions: return "car-collisions";
+    case TMUnlimiterFeature::UnstoredInput: return "unstored-input";
     case TMUnlimiterFeature::Unknown: return "unknown";
     }
     return "unknown";

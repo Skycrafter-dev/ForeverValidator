@@ -484,6 +484,9 @@ enum class TMUnlimiterFeature : std::uint8_t {
     Magnets,
     // Players on the same server can push each other. A replay holds one car.
     CarCollisions,
+    // Scripts that use what no replay stores: keys they switch off, the mouse,
+    // or how many frames the player's PC drew. Simulated.
+    UnstoredInput,
     Unknown,      // mod data of a version this library does not know
 };
 

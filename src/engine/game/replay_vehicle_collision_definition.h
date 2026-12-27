@@ -127,6 +127,11 @@ public:
         return shapes;
     }
 
+    // The box around everything of the car as the solid was made, its look
+    // included. Collisions do not use it; TMUnlimiter does.
+    void SetSolidBox(const GmBoxAligned &box) { solidBox = box; }
+    const GmBoxAligned &SolidBox() const { return solidBox; }
+
     bool IsComplete() const {
         bool hasBody = false;
         for (std::size_t index = 0u; index < shapes.size(); index++) {
@@ -152,6 +157,7 @@ public:
 
 private:
     std::vector<VehicleCollisionShapeEntry> shapes;
+    GmBoxAligned solidBox{};
 };
 
 #endif

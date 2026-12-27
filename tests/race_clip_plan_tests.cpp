@@ -43,7 +43,7 @@ void Add(TMUnlimiterClips &clips, GmNat3 cell,
     if (!effects.empty()) {
         clips.clips.push_back(
                 {static_cast<std::uint32_t>(clips.triggers.size()),
-                 std::move(effects)});
+                 std::move(effects), {}});
     }
     clips.triggers.push_back({{cell}, condition, value});
 }
@@ -56,6 +56,7 @@ RaceClipPlan Plan(const TMUnlimiterClips &clips,
 }
 
 GmVec3 speedOfCar;
+GmVec3 positionOfCar;
 RaceCarUpdate updateOfCar;
 
 bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
@@ -64,8 +65,12 @@ bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
     car.SetIdentity();
     car.translation = position;
     const GmVec3 before{1.0f, 2.0f, 3.0f};
-    speedOfCar = before;
-    updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, speedOfCar);
+    RaceClipBody body;
+    body.position = position;
+    body.speed = before;
+    updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, body);
+    speedOfCar = body.speed;
+    positionOfCar = body.position;
     return updateOfCar.setup ||
            updateOfCar.body != RaceCarUpdate::NoBody || speedOfCar.x != before.x ||
            speedOfCar.y != before.y || speedOfCar.z != before.z;
@@ -291,6 +296,86 @@ void Followed() {
     }
     Check(RaceClipsAreSimulated(many, ETMUnlimiterVersion::V13),
           "the same change in many clips stays two cars");
+}
+
+// The scripts of version 1.3, one of them from a map.
+void ClipScripts() {
+    const auto run = [](std::vector<std::uint8_t> script, float speedKmh,
+                        RaceClipProgress progress = {}) {
+        TMUnlimiterClips clips;
+        Add(clips, {1u, 1u, 1u}, {});
+        Add(clips, {2u, 1u, 1u},
+            {{Effect::AddSpeedX, 10.0f, {}}});
+        clips.clips.push_back({0u, {}, std::move(script)});
+        const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13);
+        Check(plan.Active() && RaceClipsHaveScripts(clips),
+          "a clip with a script makes a plan");
+        static_cast<void>(Advance(plan, InCell1, speedKmh, 0u, progress));
+        Check(progress.lastClip == RaceClipProgress::None,
+          "a clip with a script can start again");
+        return progress;
+    };
+    const auto isSpeed = [](float x, float y, float z) {
+        return speedOfCar.x == x && speedOfCar.y == y && speedOfCar.z == z;
+    };
+
+    // The car goes to x = 900.
+    const std::vector<std::uint8_t> teleport{0x12, 68, 1, 0, 0, 3, 0x84};
+    Check(CheckClipScript(teleport) == ClipScriptSupport::Simulated,
+          "the script of 9204678 is simulated");
+    run(teleport, 100.0f);
+    Check(positionOfCar.x == 900.0f && positionOfCar.y == InCell1.y &&
+            positionOfCar.z == InCell1.z && isSpeed(1.0f, 2.0f, 3.0f),
+          "a script moves the car");
+
+    // Four variables, two of them for a mouse it never looks at. The upward
+    // speed becomes a tenth of the distance the game shows.
+    const std::vector<std::uint8_t> distance{
+            0x11, 1, 21, 0x11, 1, 22, 0x11, 1, 13, 0x11, 1, 59,
+            0x14, 4, 4, 0, 2, 0, 10, 0x14, 1, 4, 0, 3, 4, 0, 2,
+            0x12, 57, 4, 0, 2};
+    Check(CheckClipScript(distance) == ClipScriptSupport::DependsOnPlayer,
+          "a script that shows a distance is a guess");
+    RaceClipProgress driven;
+    driven.distance = 3600000.0f;
+    Check(run(distance, 100.9f, driven).distance == 3601000.0f,
+          "the distance is counted: 100 km/h for 10 ms");
+    Check(isSpeed(1.0f, 100.0f, 3.0f),
+          "a script sets the speed from the distance");
+
+    // int a = 7; a /= 2; if (a > 3) setSpeedX(5); setSpeedZ(a + 0.5f)
+    const std::vector<std::uint8_t> branch{
+            0x10, 0, 0, 7, 0x14, 4, 4, 0, 0, 0, 2,
+            0x13, 2, 4, 0, 0, 0, 3, 0x12, 56, 0, 5, 0x15, 0,
+            0x10, 1, 2, 0x3f, 0, 0, 0, 0x14, 1, 4, 0, 1, 4, 0, 0,
+            0x12, 58, 4, 0, 1};
+    Check(CheckClipScript(branch) == ClipScriptSupport::Simulated,
+          "a script with a condition is simulated");
+    run(branch, 100.0f);
+    Check(isSpeed(1.0f, 2.0f, 3.5f),
+          "integers divide as integers, and a block is left out");
+
+    // if (getSpeedY() == 2) { round(-1.5f) ...; runs the effects of clip 1 }
+    const std::vector<std::uint8_t> calls{
+            0x18, 0, 1, 60, 0, 0, 2, 0x11, 0, 45, 2, 0xbf, 0xc0, 0, 0,
+            0x12, 57, 4, 0, 0, 0x12, 11, 0, 1, 0x15, 1};
+    Check(CheckClipScript(calls) == ClipScriptSupport::Simulated,
+          "a script with calls in a condition is simulated");
+    run(calls, 100.0f);
+    Check(isSpeed(11.0f, -1.0f, 3.0f),
+          "calls, rounding and the effects of another clip");
+
+    // Not simulated: a function of a block, a text, a variable that is not
+    // there, a script that ends in the middle.
+    for (const std::vector<std::uint8_t> &script :
+         {std::vector<std::uint8_t>{0x12, 104, 0, 1},
+          std::vector<std::uint8_t>{0x10, 2, 3, 0, 1, 65},
+          std::vector<std::uint8_t>{0x12, 57, 4, 0, 0},
+          std::vector<std::uint8_t>{0x12, 68, 1, 0, 0},
+          std::vector<std::uint8_t>{}}) {
+        Check(CheckClipScript(script) == ClipScriptSupport::NotSimulated,
+          "a script that asks for something else is not simulated");
+    }
 }
 
 void Magnets() {
@@ -536,6 +621,12 @@ void ParameterSets() {
                   carChanges.empty() && body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
+    constexpr std::uint16_t SpeedClamp = 2u;
+    Check(ApplyParameter({SpeedClamp, Operation::Set, 80.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  changed.linearSpeedCap == 0x1.638e3ap+4f,
+          "80 km/h as the mod's own division gives it");
 
     constexpr std::uint16_t MaterialOfTyres = 243u;
     const auto followsTyres = [&](std::uint32_t material) {
@@ -783,6 +874,7 @@ int main() {
     Version1302();
     Multiplied();
     Followed();
+    ClipScripts();
     Magnets();
     DrawnCars();
     Sizes();
