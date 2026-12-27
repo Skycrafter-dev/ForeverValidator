@@ -342,7 +342,7 @@ std::uint32_t Multiply(std::uint32_t original, float factor) {
 }
 
 float MetresPerSecond(float kilometresPerHour) {
-    return static_cast<float>(static_cast<double>(kilometresPerHour) / 3.6);
+    return kilometresPerHour / 3.6f;
 }
 
 // What `change` does to a parameter that is one number.

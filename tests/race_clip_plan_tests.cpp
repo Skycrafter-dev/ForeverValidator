@@ -621,6 +621,12 @@ void ParameterSets() {
                   carChanges.empty() && body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
+    constexpr std::uint16_t SpeedClamp = 2u;
+    Check(ApplyParameter({SpeedClamp, Operation::Set, 80.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  changed.linearSpeedCap == 0x1.638e3ap+4f,
+          "80 km/h as the mod's own division gives it");
 
     constexpr std::uint16_t MaterialOfTyres = 243u;
     const auto followsTyres = [&](std::uint32_t material) {
