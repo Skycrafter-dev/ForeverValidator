@@ -40,10 +40,15 @@ sim::CudaSearchExecutorConfiguration MakeConfiguration() {
     }
     c.baselineInputs.push_back({2000, 3u, 1u, 1});
     c.baselineInputs.push_back({2100, 3u, 1u, 0});
-    std::stable_sort(c.baselineInputs.begin(), c.baselineInputs.end(),
-                     [](const sim::CudaSearchInputEvent &a, const sim::CudaSearchInputEvent &b) {
-                         return a.timeMs < b.timeMs;
-                     });
+    // (MSVC's stable_sort takes no type aligned beyond 8 bytes)
+    auto &events = c.baselineInputs;
+    for (auto event = events.begin(); event != events.end(); ++event) {
+        std::rotate(std::upper_bound(events.begin(), event, *event,
+                                     [](const sim::CudaSearchInputEvent &a, const sim::CudaSearchInputEvent &b) {
+                                         return a.timeMs < b.timeMs;
+                                     }),
+                    event, event + 1);
+    }
     c.maximumEventCount = c.baselineInputs.size() + 256u;
     sim::CudaSearchModifierConfiguration random;
     random.kind = sim::CudaSearchModifierKind::RandomSteering;
