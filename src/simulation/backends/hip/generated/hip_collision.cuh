@@ -448,6 +448,7 @@ __device__ inline void AddMain(
     destination.sphereMergePrimary = value.sphereMergePrimary;
     destination.extraNegated = value.extraNegated;
     destination.movingShapeIndex = value.movingShapeIndex;
+    destination.staticSurfaceIndex = value.staticSurfaceIndex;
     destination.staticActorIndex = value.staticActorIndex;
 }
 
