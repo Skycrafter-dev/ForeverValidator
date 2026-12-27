@@ -93,6 +93,14 @@ inline constexpr std::uint32_t VisibilityBit = 2u;
 inline constexpr std::uint32_t CollisionBit = 4u;
 }  // namespace block_state
 
+// What a parameter set does to a block that can change.
+namespace block_switch {
+inline constexpr std::uint32_t Block = 0u;  // a block record
+inline constexpr std::uint32_t Bit = 4u;    // VisibilityBit or CollisionBit
+inline constexpr std::uint32_t On = 8u;
+inline constexpr std::uint32_t Bytes = 12u;
+}  // namespace block_switch
+
 namespace clip_group_record {
 inline constexpr std::uint32_t Clips = 0u;
 inline constexpr std::uint32_t Bytes = 12u;
@@ -288,6 +296,9 @@ struct ScriptFacts {
     std::uint32_t tuningOffsets = 0u;
     std::uint32_t tuningValues = 0u;
     std::uint32_t tuningsOfSets = 0u;
+    // For each parameter set how many blocks it switches and the address of
+    // their block_switch records, one after another.
+    std::uint32_t blocksOfSets = 0u;
     std::uint32_t tuningCount = 0u;
     // From this one on they are curves: objects among the constants, or 0.
     std::uint32_t firstCurve = 0u;

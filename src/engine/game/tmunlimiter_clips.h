@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -152,6 +153,23 @@ struct TMUnlimiterParameterSet {
     std::vector<TMUnlimiterParameterChange> changes;
 };
 
+// A parameter that switches the picture or the collision of the blocks in the
+// group that its text names.
+struct TMUnlimiterBlockSwitch {
+    bool collision = false;  // else the picture
+    bool on = false;
+};
+inline std::optional<TMUnlimiterBlockSwitch> BlockSwitchOf(
+        const TMUnlimiterParameterChange &change) {
+    constexpr std::uint16_t First = 59u;
+    if (change.operation != ETMUnlimiterParameterOperation::None ||
+        change.parameter < First || change.parameter >= First + 4u) {
+        return std::nullopt;
+    }
+    const std::uint32_t number = change.parameter - First;
+    return TMUnlimiterBlockSwitch{number >= 2u, number % 2u == 0u};
+}
+
 // What happens while a car is in any trigger block of the group.
 struct TMUnlimiterTriggerGroup {
     static constexpr std::uint32_t None = 0xffffffffu;
@@ -196,7 +214,8 @@ struct TMUnlimiterClips {
     std::vector<TMUnlimiterParameterSet> parameterSets;
     std::vector<TMUnlimiterTriggerGroup> triggerGroups;
     std::vector<TMUnlimiterTriggerBlock> triggerBlocks;
-    // Null without scripts, or with ones that cannot run.
+    // Null without scripts, or with ones that cannot run. Without a program
+    // when only parameter sets need to know the map's blocks.
     std::shared_ptr<const TMUnlimiterMapScripts> scripts;
     // The names of the cars the triggers may turn the player's car into.
     std::vector<std::string> cars;

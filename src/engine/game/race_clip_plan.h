@@ -107,6 +107,10 @@ struct RaceClipPlan {
 bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
                            ETMUnlimiterVersion version);
 
+// Whether that takes more than RaceClipPlan::Tables: each frame by itself, or
+// blocks that are switched (RaceClipPlan::scripts).
+bool RaceClipsNeedEveryFrame(const TMUnlimiterClips &clips);
+
 // Whether they can pull a car towards its own floor.
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
                          ETMUnlimiterVersion version);

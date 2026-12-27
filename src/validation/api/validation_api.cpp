@@ -482,6 +482,12 @@ constexpr bool FollowsMapChanges(SimulationBackend backend) {
            backend == SimulationBackend::Twin;
 }
 
+// Whether an engine runs RaceClipPlan::scripts.
+constexpr bool FollowsEveryFrame(SimulationBackend backend) {
+    return backend == SimulationBackend::Reference ||
+           backend == SimulationBackend::OptimizedCpu;
+}
+
 // Whether all cars the triggers ask for are cars of the game.
 bool KnowsCarsOf(const TMUnlimiterClips &clips) {
     const std::vector<std::string> names = CarsOfRaceClips(clips);
@@ -515,6 +521,7 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     const bool magnets = clips.Any() && RaceClipsUseMagnets(clips, version);
     if (clips.Any() && FollowsMapChanges(backend) &&
         RaceClipsAreSimulated(clips, version) &&
+        (FollowsEveryFrame(backend) || !RaceClipsNeedEveryFrame(clips)) &&
         KnowsCarsOf(clips)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterTriggers);
     }

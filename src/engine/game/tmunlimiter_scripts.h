@@ -89,6 +89,7 @@ struct TMUnlimiterMapScripts {
     std::vector<TMUnlimiterMediaClip> introClip;   // one or none
     std::vector<TMUnlimiterMediaClip> globalClip;  // one or none
 
+    bool HasProgram() const { return !image.modules.empty(); }
     bool Call(forevervalidator::scripts::HostFunction function) const {
         return std::find(functions.begin(), functions.end(), function) !=
                functions.end();

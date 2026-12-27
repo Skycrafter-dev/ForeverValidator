@@ -646,6 +646,15 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
     return set;
 }
 
+bool SwitchesBlocks(const std::vector<TMUnlimiterParameterSet> &sets) {
+    return std::any_of(sets.begin(), sets.end(), [](const auto &set) {
+        return std::any_of(set.changes.begin(), set.changes.end(),
+                           [](const TMUnlimiterParameterChange &change) {
+                               return BlockSwitchOf(change).has_value();
+                           });
+    });
+}
+
 // A function of the map's scripts as a trigger group names it: the module, 0
 // for the one without a name or that of the named ones + 1, and which of the
 // module's functions outside classes. Without a script the module is -1.
@@ -664,9 +673,9 @@ public:
         const bool main = (flags & 2u) != 0u;
         std::string name = main ? std::string{} : cursor.Text();
         if (!cursor.Good()) return true;
-        std::unique_ptr<scripts::ScriptModule> code;
-        if ((flags & 1u) == 0u) {  // else the map only names it
-            code = std::make_unique<scripts::ScriptModule>();
+        auto code = std::make_unique<scripts::ScriptModule>();
+        if ((flags & 1u) == 0u) {  // else it is empty, as in every map without
+            any_ = true;           // scripts
             std::size_t offset = cursor.Offset();
             if (!scripts::ReadScriptModule(body, cursor.End(), &offset,
                                            code.get())) {
@@ -683,14 +692,13 @@ public:
         return true;
     }
 
-    bool Any() const { return !modules_.empty(); }
+    bool Any() const { return any_; }
 
     // Null when they need something that is not known here.
     std::shared_ptr<TMUnlimiterMapScripts> Link() {
         std::vector<scripts::LinkedModule> linked;
         for (std::size_t index = 0u; index < modules_.size(); ++index) {
             Module &module = modules_[index];
-            if (module.code == nullptr) return nullptr;
             linked.push_back({module.code.get(), index == main_});
         }
         scripts::LinkedScripts program;
@@ -729,6 +737,7 @@ private:
         std::unique_ptr<scripts::ScriptModule> code;
     };
     std::vector<Module> modules_;
+    bool any_ = false;
     std::size_t main_ = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> named_;
     std::vector<std::uint32_t> firstFunctions_;
@@ -1118,6 +1127,9 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
         data.clips.parameterSets.push_back(
                 ReadParameterSet20(cursor, archive));
+    }
+    if (!modules.Any() && SwitchesBlocks(data.clips.parameterSets)) {
+        mapScripts = std::make_shared<TMUnlimiterMapScripts>();
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));

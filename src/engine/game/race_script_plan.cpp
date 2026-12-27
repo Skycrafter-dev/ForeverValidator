@@ -443,6 +443,7 @@ bool RaceScriptPlan::Handles(
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::vector<std::string> &carNames,
+        const std::vector<std::vector<TMUnlimiterParameterChange>> &switches,
         const std::vector<const VehicleMaterialSetDefinition *> &materials,
         const std::function<RaceCarSideEffects(std::size_t set,
                                                RaceCarSetup &car)> &runSet) {
@@ -530,7 +531,10 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     facts.blockCount = static_cast<std::uint32_t>(scripts.blocks.size());
     facts.blocks = out.Reserve(facts.blockCount * block_record::Bytes);
     std::vector<std::uint32_t> blocks;
-    const bool switches = scripts.Call(HostFunction::BlockStateSetFlags);
+    const bool canSwitch =
+            scripts.Call(HostFunction::BlockStateSetFlags) ||
+            std::any_of(switches.begin(), switches.end(),
+                        [](const auto &of) { return !of.empty(); });
     for (std::uint32_t index = 0u; index < facts.blockCount; ++index) {
         const TMUnlimiterScriptBlock &block = scripts.blocks[index];
         const std::uint32_t record =
@@ -547,8 +551,8 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         if (block.dynamic) {
             plan.switchesStaticBlocks =
                     plan.switchesStaticBlocks ||
-                    (switches && (block.change.motion == nullptr ||
-                                  block.change.HasScale()));
+                    (canSwitch && (block.change.motion == nullptr ||
+                                   block.change.HasScale()));
             out.Set(record + block_record::State,
                     reserveMemory(block_state::Bytes / 4u));
         }
@@ -639,6 +643,39 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         if (a.z == b.z) mask |= host_memory::SetsGravityX << 2u;
         out.Set(facts.tuningsOfSets + static_cast<std::uint32_t>(set) * 4u,
                 mask);
+    }
+
+    facts.blocksOfSets = out.Reserve((setCount + facts.carCount) * 8u);
+    for (std::uint32_t set = 0u; set < switches.size(); ++set) {
+        std::vector<std::uint32_t> words;
+        for (const TMUnlimiterParameterChange &change : switches[set]) {
+            const auto what = BlockSwitchOf(change);
+            const auto group = std::find(scripts.blockGroups.begin(),
+                                         scripts.blockGroups.end(),
+                                         change.text);
+            const auto number = static_cast<std::uint32_t>(
+                    group - scripts.blockGroups.begin());
+            for (std::uint32_t index = 0u; index < facts.blockCount; ++index) {
+                const TMUnlimiterScriptBlock &block = scripts.blocks[index];
+                if (!block.dynamic ||
+                    std::find(block.groups.begin(), block.groups.end(),
+                              number) == block.groups.end()) {
+                    continue;
+                }
+                words.insert(words.end(),
+                             {blocks[index],
+                              what->collision ? block_state::CollisionBit
+                                              : block_state::VisibilityBit,
+                              what->on ? 1u : 0u});
+            }
+        }
+        const auto count = static_cast<std::uint32_t>(words.size());
+        const std::uint32_t at = out.Reserve(count * 4u);
+        for (std::uint32_t word = 0u; word < count; ++word) {
+            out.Set(at + word * 4u, words[word]);
+        }
+        out.Set(facts.blocksOfSets + set * 8u, count / 3u);
+        out.Set(facts.blocksOfSets + set * 8u + 4u, at);
     }
 
     for (const TMUnlimiterTriggerGroup &group : clips.triggerGroups) {

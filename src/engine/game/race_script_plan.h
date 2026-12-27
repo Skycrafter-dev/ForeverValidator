@@ -27,18 +27,20 @@ struct RaceScriptPlan {
     // box.
     std::vector<std::uint32_t> numberOfPlacement;
     std::vector<std::uint32_t> placementOfNumber;
-    // Scripts can take the collision from blocks that stay in place.
+    // Blocks that stay in place can lose their collision.
     bool switchesStaticBlocks = false;
 
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };
 
-// `setups` are the race's and `materials` those of its cars; `runSet` changes a car as a parameter set does, or as
+// `switches` are the changes that switch blocks, for each set in the order in
+// which it makes them. `setups` are the race's and `materials` those of its cars; `runSet` changes a car as a parameter set does, or as
 // the change to the car with a name does, counted on behind the sets. Null
 // when the scripts use a number of the car that is not simulated.
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
         const std::vector<std::string> &carNames,
+        const std::vector<std::vector<TMUnlimiterParameterChange>> &switches,
         const std::vector<const VehicleMaterialSetDefinition *> &materials,
         const std::function<RaceCarSideEffects(std::size_t set,
                                                RaceCarSetup &car)> &runSet);

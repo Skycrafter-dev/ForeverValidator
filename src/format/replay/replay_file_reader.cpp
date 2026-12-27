@@ -1321,7 +1321,7 @@ ReplayFileReadError ParseChallengeBody(
         tmunlimiter.settings.contents |= TMUnlimiterUnknown;
     }
     TMUnlimiterClips clips = std::move(tmunlimiter.clips);
-    if (clips.scripts != nullptr &&
+    if (clips.scripts != nullptr && clips.scripts->HasProgram() &&
         !TellScriptsAboutMap(challengeBody, mediaTracker, nodes, *header,
                              clips)) {
         tmunlimiter.settings.contents |= TMUnlimiterUnknown;

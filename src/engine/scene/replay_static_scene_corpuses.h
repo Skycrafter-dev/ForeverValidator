@@ -65,12 +65,14 @@ public:
     bool IsMainBody() const;
     // Lets every surface of the body collide, or none.
     void SetCollision(bool enabled);
+    bool CollisionCanReturn() const { return collisionCanReturn_; }
     // Only of a block whose map lets scripts move it; null puts it back.
     void SetLocation(const GmIso4 *location);
 
 private:
     ReplayStaticCorpusBody body_;
     std::optional<TMUnlimiterMover> mover_;
+    bool collisionCanReturn_ = false;
     std::vector<tmunlimiter_motion::Key> motionKeys_;
     CGameCtnReplayCheckpointTrigger checkpointTrigger;
     StaticScenePurpose purpose = StaticScenePurpose::PlacedBlock;
@@ -114,6 +116,10 @@ public:
     ReplayStaticCorpus *CorpusAt(u32 index);
     const ReplayStaticCorpus *CorpusAt(u32 index) const;
     void MoveTo(u32 clockMs);
+    // Gives the bodies that have no collision but can get it back theirs, or
+    // takes it again. The zone only knows the surfaces that collide while it
+    // takes them in.
+    void LetCollide(bool all);
     // Null without one. The number is the block's among those of the map.
     ReplayStaticCorpus *MainBody(u32 blockInstance);
 
@@ -136,6 +142,7 @@ public:
     ReplayStaticCorpus *CorpusAt(u32 index);
     const ReplayStaticCorpus *CorpusAt(u32 index) const;
     void MoveTo(u32 clockMs) { corpuses_.MoveTo(clockMs); }
+    void LetCollide(bool all);
 
 private:
     ReplayStaticCorpusCollection corpuses_;

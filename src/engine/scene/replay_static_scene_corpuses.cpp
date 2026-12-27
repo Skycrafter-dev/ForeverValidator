@@ -71,6 +71,7 @@ bool ReplayStaticCorpus::Configure(
     } else {
         body_.Item().ApplyBlockMobilDefaults();
     }
+    collisionCanReturn_ = model.CollisionCanReturn();
     mover_ = model.Mover();
     if (mover_.has_value()) {
         motionKeys_ = TMUnlimiterMotionKeys(*mover_->motion);
@@ -270,8 +271,16 @@ bool ReplayStaticCorpusCollection::
          corpuses) {
         corpus->InstallIntoZone(zone);
     }
+    LetCollide(true);
     zone.UpdateStaticCollisionTrees();
+    LetCollide(false);
     return true;
+}
+
+void ReplayStaticCorpusCollection::LetCollide(bool all) {
+    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+        if (corpus->CollisionCanReturn()) corpus->SetCollision(all);
+    }
 }
 
 void ReplayStaticCorpusCollection::MoveTo(u32 clockMs) {
@@ -401,6 +410,10 @@ u32 ReplayDedicatedCollisionCorpusCollection::Count() const {
     return corpuses_.Count();
 }
 
+void ReplayDedicatedCollisionCorpusCollection::LetCollide(bool all) {
+    corpuses_.LetCollide(all);
+}
+
 ReplayStaticCorpus *ReplayDedicatedCollisionCorpusCollection::CorpusAt(
         u32 index) {
     return corpuses_.CorpusAt(index);
@@ -434,6 +447,10 @@ bool InstallReplaySceneCollisionCorpuses(
             ++dedicatedIndex;
         }
     }
+    staticCorpuses.LetCollide(true);
+    dedicatedCorpuses.LetCollide(true);
     zone.UpdateStaticCollisionTrees();
+    staticCorpuses.LetCollide(false);
+    dedicatedCorpuses.LetCollide(false);
     return true;
 }

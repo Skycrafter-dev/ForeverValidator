@@ -146,6 +146,7 @@ public:
             ForgetMaterials();
         }
         host[host_memory::Setup / 4u] = race_.Setup();
+        SwitchBlocks(set);
         return other;
     }
 
@@ -157,6 +158,31 @@ public:
 
 private:
     using F = HostFunction;
+
+    FV_SCRIPT_HD void SwitchBlocks(std::uint32_t set) {
+        const std::uint32_t list = facts_.blocksOfSets + set * 8u;
+        const std::uint32_t count = Constant(list);
+        std::uint32_t at = Constant(list + 4u);
+        for (std::uint32_t index = 0u; index < count;
+             ++index, at += block_switch::Bytes) {
+            const std::uint32_t block = Constant(at + block_switch::Block);
+            const std::uint32_t bit = Constant(at + block_switch::Bit);
+            const std::uint32_t off = bit == block_state::CollisionBit
+                                              ? BlockHasNoCollision
+                                              : BlockIsInvisible;
+            const bool isOn =
+                    (Constant(block + block_record::Applied) & off) == 0u;
+            std::uint32_t *changed =
+                    memory_.At(Constant(block + block_record::State));
+            const std::uint32_t before = *changed;
+            *changed = (Constant(at + block_switch::On) != 0u) != isOn
+                               ? before | bit
+                               : before & ~bit;
+            if (*changed != before && bit == block_state::CollisionBit) {
+                race_.ChangeBlock(block);
+            }
+        }
+    }
 
     FV_SCRIPT_HD ScriptField Memory(std::uint32_t offset, bool writable) {
         ScriptField field;

@@ -604,6 +604,7 @@ bool ApplyParameterSet(const std::vector<TMUnlimiterParameterSet> &sets,
     if (nesting == MaximumNesting) return false;
     bool simulated = true;
     for (const TMUnlimiterParameterChange &change : set.changes) {
+        if (BlockSwitchOf(change).has_value()) continue;
         if (change.parameter != RunParameterSet) {
             simulated &= ApplyParameter(change, cars, car, effects,
                                         carChanges, body);
@@ -619,6 +620,26 @@ bool ApplyParameterSet(const std::vector<TMUnlimiterParameterSet> &sets,
         }
     }
     return simulated;
+}
+
+// The changes that switch blocks, of a set and of those it runs by name.
+void AddBlockSwitches(const std::vector<TMUnlimiterParameterSet> &sets,
+                      const TMUnlimiterParameterSet &set, int nesting,
+                      std::vector<TMUnlimiterParameterChange> &out) {
+    if (nesting == MaximumNesting) return;
+    for (const TMUnlimiterParameterChange &change : set.changes) {
+        if (BlockSwitchOf(change).has_value()) {
+            out.push_back(change);
+        } else if (change.parameter == RunParameterSet &&
+                   change.operation == ETMUnlimiterParameterOperation::None) {
+            const auto named = std::find_if(
+                    sets.begin(), sets.end(),
+                    [&](const auto &other) { return other.name == change.text; });
+            if (named != sets.end()) {
+                AddBlockSwitches(sets, *named, nesting + 1, out);
+            }
+        }
+    }
 }
 
 // An action of a plan: what it does to a car, and ApplyParameter's car changes
@@ -783,7 +804,8 @@ std::vector<bool> UsedParameterSets(const TMUnlimiterClips &triggers) {
 
 // Whether a map's changes depend on how many frames the game draws, so that
 // each frame has to be followed by itself: with scripts, and with a push in
-// every frame that the car is in a trigger.
+// every frame that the car is in a trigger. Blocks that are switched are part
+// of the scripts' state too.
 bool NeedsFrames(const TMUnlimiterClips &triggers) {
     if (triggers.scripts != nullptr ||
         triggers.triggerGroups.size() > MaximumStartedBits) {
@@ -910,8 +932,15 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
     }
     plan.resetsBeforeRespawn = true;
     if (frames) {
+        std::vector<std::vector<TMUnlimiterParameterChange>> switches(
+                triggers.parameterSets.size());
+        for (std::size_t set = 0u; set < switches.size(); ++set) {
+            if (!used[set]) continue;
+            AddBlockSwitches(triggers.parameterSets,
+                             triggers.parameterSets[set], 0, switches[set]);
+        }
         plan.scripts = BuildRaceScriptPlan(
-                triggers, plan.setups, carNames, materials,
+                triggers, plan.setups, carNames, switches, materials,
                 [&](std::size_t set, RaceCarSetup &car) {
                     RaceCarSideEffects effects;
                     std::vector<std::uint32_t> carChanges;
@@ -1039,6 +1068,10 @@ bool RaceClipsAreSimulated(const TMUnlimiterClips &clips,
 bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
                          ETMUnlimiterVersion version) {
     return PlanForAnyCar(clips, version).hasMagnets;
+}
+
+bool RaceClipsNeedEveryFrame(const TMUnlimiterClips &clips) {
+    return NeedsFrames(clips);
 }
 
 bool RaceClipsChangeTuning(const TMUnlimiterClips &clips) {
