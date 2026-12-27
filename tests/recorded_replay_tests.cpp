@@ -179,6 +179,9 @@ constexpr RecordedReplay Replays[] = {
          "scripts beside an empty main module, whose trigger groups the car "
          "enters again after a respawn",
          MapWorld::Game},
+        {"tmunlimiter-20-script-clock.Replay.Gbx",
+         "moving blocks that several clocks put in the same places for a while",
+         MapWorld::Game},
         {"tmunlimiter-07-other-terrain.Replay.Gbx",
          "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
@@ -201,6 +204,21 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-07-inverted-marked-clip.Replay.Gbx",
          "a joint between blocks that only the map's own file has upside down",
          MapWorld::TMUnlimiter, true},
+};
+
+// Replays that cannot be valid, because they do not hold all that the race
+// used, but whose first positions show how the game does something.
+struct FollowedStart {
+    RecordedReplay replay;
+    std::size_t samples;
+};
+
+constexpr FollowedStart FollowedStarts[] = {
+        // Its car then stands on a block that is not in the map's file.
+        {{"tmunlimiter-20-script-start-line.Replay.Gbx",
+          "the first start line in the map's own list of blocks",
+          MapWorld::Game},
+         21u},
 };
 
 // The replays that TmForever 2.11.26 validates by itself (/validatepath). It
@@ -365,7 +383,8 @@ bool Validates(const std::string &packs,
 bool SandboxFollows(const std::string &packs,
                     const std::string &tracks,
                     const RecordedReplay &replay,
-                    const AssetBytes &bytes) {
+                    const AssetBytes &bytes,
+                    std::size_t mostSamples = 100u) {
     ReplayFile recorded;
     if (ReadReplayBytes(
                 reinterpret_cast<const std::uint8_t *>(bytes.data()),
@@ -406,7 +425,7 @@ bool SandboxFollows(const std::string &packs,
     }
     // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
-            {trajectory.SampleCount(), 100u,
+            {trajectory.SampleCount(), mostSamples,
              loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
     // Driven once, and once more from a state saved on the way.
@@ -774,6 +793,47 @@ bool Recognizes(const std::string &packs, const std::string &maps,
            fail("recognised for another world");
 }
 
+// TMX 6950978: scripts that keep lists of lists hold the car in the air. The
+// place is the one that a recording of the map has for its first seconds; the
+// recording itself takes minutes to load, for its random numbers.
+bool HoldsCarWithNestedLists(const std::string &packs,
+                             const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "scripts with lists of lists: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    if (bytes.empty()) return fail("file missing");
+    for (const SimulationBackend backend :
+         {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
+        auto source = OpenInstalledPackDirectory(packs);
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = backend;
+        options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+        options.simulationHorizonMs = 10000u;
+        auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        ReplayIdentity identity;
+        identity.name = "nested lists";
+        const auto loaded =
+                sandbox.LoadScenario({bytes.data(), bytes.size()}, identity);
+        if (!loaded) return fail(loaded.Error().diagnostic);
+        for (std::uint32_t second = 1u; second <= 5u; ++second) {
+            const auto state = sandbox.AdvanceTicks(100u);
+            if (!state) return fail(state.Error().diagnostic);
+            const Vector3 &place = state.Value().body.translation;
+            if (place.x != 415.0f || place.y != 10.209999f ||
+                place.z != 478.799988f) {
+                return fail("the car is not held after " +
+                            std::to_string(second) + " s");
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -833,6 +893,21 @@ int main(int argc, char **argv) {
                          std::string(argv[1]) +
                                  "/tmunlimiter-07-inverted.Replay.Gbx") &&
                  passed;
+    }
+    if (only.empty() || only == "maps") {
+        passed = HoldsCarWithNestedLists(
+                         packs, std::string(argv[1]) +
+                                        "/../maps/tmunlimiter-20-script-"
+                                        "nested-lists.Challenge.Gbx") &&
+                 passed;
+        for (const FollowedStart &start : FollowedStarts) {
+            const AssetBytes bytes = ReadBytes(std::string(argv[1]) + "/" +
+                                               start.replay.file);
+            passed = (!bytes.empty() || Fail(start.replay, "file missing")) &&
+                     SandboxFollows(packs, tracks, start.replay, bytes,
+                                    start.samples) &&
+                     passed;
+        }
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "engine/core/cmw_nod.h"
+#include "engine/game/game_ctn_block.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_item.h"
@@ -21,6 +22,7 @@
 #include "engine/rendering/plug_tree.h"
 #include "engine/resources/static_solid_asset.h"
 #include "engine/scene/plug_solid.h"
+#include "engine/scene/replay_static_scene_corpuses.h"
 #include "engine/scene/static_scene_model.h"
 #include "engine/scene/tmunlimiter_motion.h"
 #include "simulation/backends/cuda/cuda_scene_layout.h"
@@ -175,6 +177,35 @@ void Movers() {
 
 bool Same(const GmVec3 &a, const GmVec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
+bool Same(const GmIso4 &a, const GmIso4 &b) {
+    return Same(a.rotation.basisX, b.rotation.basisX) && Same(a.rotation.basisY, b.rotation.basisY) &&
+           Same(a.rotation.basisZ, b.rotation.basisZ) && Same(a.translation, b.translation);
+}
+
+// A script puts a block somewhere else and lets it go: one that moves by itself is back where its clock has it, not
+// where the map placed it. Restoring a race does this.
+void ScriptLetsMoverGo() {
+    auto motion = std::make_shared<TMUnlimiterMotion>();
+    motion->keys = {{0u, {}, {}}, {1000u, {50.0f, 0.0f, -20.0f}, {0.0f, 170.0f, 0.0f}}};
+    GmIso4 placed;
+    placed.SetIdentity();
+    placed.translation = {320.0f, 48.0f, 96.0f};
+    GmIso4 elsewhere = placed;
+    elsewhere.translation = {10.0f, 20.0f, 30.0f};
+    const std::vector<Box> box = {{{0.0f, 0.0f, 0.0f}, {16.0f, 4.0f, 16.0f}}};
+    StaticSceneModel model(Solid(box), placed, StaticScenePurpose::PlacedBlock);
+    model.SetMover({motion, placed});
+    ReplayStaticCorpus mover;
+    Check(mover.Configure(model) && mover.Moves(), "a block that moves");
+    mover.MoveTo(400u);
+    const GmIso4 moved = TMUnlimiterMovedLocation(*motion, placed, 400u);
+    Check(!Same(moved, placed) && Same(mover.Corpus().LocalLocation(), moved), "the block where its clock has it");
+    mover.SetLocation(&elsewhere);
+    Check(Same(mover.Corpus().LocalLocation(), elsewhere), "the block where a script puts it");
+    mover.SetLocation(nullptr);
+    Check(Same(mover.Corpus().LocalLocation(), moved), "a block that a script lets go is back where its clock has it");
+}
+
 // Blocks with a scale (TMUnlimiter): their surfaces lie where the CPU's static tree has them, to the last digit.
 void ScaledBlocks() {
     const auto leaf = [](const Box &box) {
@@ -304,6 +335,7 @@ int main() {
           "a group with nothing static still has its other corpora");
 
     Movers();
+    ScriptLetsMoverGo();
     ScaledBlocks();
 
     std::printf("%s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
