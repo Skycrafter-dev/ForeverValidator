@@ -635,13 +635,12 @@ target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
     "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
 target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
-set(TW_RACE_CLIP_REPLAYS "")
 foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass 13-magnets 13-speed-magnets 20-moving-block 20-moving-finish
         20-trigger-curve 20-other-car 20-older-respawn)
-    list(APPEND TW_RACE_CLIP_REPLAYS "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
+    add_test(NAME forevervalidator-twin-race-clips-${name} COMMAND forevervalidator-twin-race-clips-tests
+        "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
+    set_tests_properties(forevervalidator-twin-race-clips-${name} PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
 endforeach()
-add_test(NAME forevervalidator-twin-race-clips COMMAND forevervalidator-twin-race-clips-tests ${TW_RACE_CLIP_REPLAYS})
-set_tests_properties(forevervalidator-twin-race-clips PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # The per-candidate collision cache is result-invariant: replays tick by tick
 # without a cache, with one, flushed at every call, and shared stale (assets).
