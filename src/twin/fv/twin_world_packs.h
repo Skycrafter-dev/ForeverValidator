@@ -36,6 +36,8 @@
 
 namespace tw::fv {
 
+struct ScriptWorld;   // twin_script_physics.h
+
 struct TwinWorldPacks {
     TwinWorldPacks() = default;
     TwinWorldPacks(const TwinWorldPacks &) = delete;
@@ -80,6 +82,8 @@ struct TwinWorldPacks {
         if (collisionAtlas) return collisionAtlas.get();
         return useC ? static_cast<const tw::step::CollisionStage *>(&collisionC) : static_cast<const tw::step::CollisionStage *>(&collision);
     }
+    // A map of version 2.0 with scripts: a car there is more than its TwinState, and only ScriptPhysics moves it.
+    std::shared_ptr<const ScriptWorld> scripts;
     // compile cost (informative)
     double sceneMs = 0.0, worldMs = 0.0, carMs = 0.0;
 

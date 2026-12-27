@@ -106,6 +106,7 @@ bool InTwinTest(const Replay &replay) {
            std::strstr(replay.name, "moving-block") != nullptr ||
            std::strstr(replay.name, "scaled") != nullptr ||
            std::strstr(replay.name, "clip-script") != nullptr ||
+           std::strstr(replay.name, "20-script") != nullptr ||
            std::strstr(replay.name, "04-blocks") != nullptr ||
            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
            replay.untilMs != 0u;

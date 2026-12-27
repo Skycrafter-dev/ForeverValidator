@@ -202,11 +202,19 @@ TW_HD inline Box BoxNow(const model::MovingSurface &f, const I3 &mesh) {
     return box;
 }
 
+// Where the map's scripts have a block now (version 2.0; fv/twin_script_physics.h).
+enum class BlockNow : std::uint32_t { AsMade, Placed, Gone };
+// Nothing changes the blocks: FindNear's Places for every other map.
+struct AsMade {
+    static constexpr bool kChanges = false;
+};
+
 // The surfaces whose box meets `car` now, in FV's order; onlyTriggers: those that are race triggers, else the triggers only
 // when the car looks for them in this tick. locate(blocks, mover, clockMs): a mover's place. More than `room`: *lost counts.
-template <class Locate>
+// places(surface, &location): BlockNow of the surface's block, with its place when scripts gave it one.
+template <class Locate, class Places = AsMade>
 TW_HD inline int FindNear(const model::MovingBlocks &blocks, const model::RaceClipState &state, bool onlyTriggers, const Box &car,
-                          const Locate &locate, Near *near, int room, std::uint32_t *lost) {
+                          const Locate &locate, Near *near, int room, std::uint32_t *lost, const Places &places = Places{}) {
     int count = 0;
     std::uint32_t located = 0xFFFFFFFFu;
     GmIso4 location;
@@ -218,6 +226,12 @@ TW_HD inline int FindNear(const model::MovingBlocks &blocks, const model::RaceCl
               car.lo[2] <= f.hi[2]))
             continue;
         const model::BlockMover &mover = blocks.movers[f.mover];
+        if constexpr (Places::kChanges) {
+            const BlockNow now = places(f, &location);
+            if (now == BlockNow::Gone) continue;
+            if (now == BlockNow::Placed) located = f.mover;
+            else located = 0xFFFFFFFFu;
+        }
         if (located != f.mover) {
             located = f.mover;
             location = locate(blocks, f.mover, model::BlockClockOf(blocks, state.blockTicks));

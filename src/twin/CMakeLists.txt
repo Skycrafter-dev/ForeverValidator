@@ -476,6 +476,7 @@ set(TW_CORE_SOURCES
     "${TW_SRC}/fv/compile_moving_blocks.cpp"
     "${TW_SRC}/fv/compile_car.cpp"
     "${TW_SRC}/fv/compile_car_shapes.cpp"
+    "${TW_SRC}/fv/twin_script_physics.cpp"
     "${TW_SRC}/fv/twin_world_build.cpp"
     "${TW_SRC}/fv/import.cpp"
     # FV runtime clone <-> state words (A's import recipe). twin_harness also
