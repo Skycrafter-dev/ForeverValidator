@@ -2348,6 +2348,53 @@ PhysicsSandboxSceneView BuildSandboxScene(
     return scene;
 }
 
+// No calculated position goes in: its last digit is the compiler's. The blocks
+// are as the replay or the player's own file has them.
+std::uint64_t MapFingerprint(const PhysicsSandboxSceneView &scene,
+                             const CGameCtnReplayMapInput &map) {
+    std::uint64_t hash = 0xcbf29ce484222325u;  // FNV-1a
+    const auto number = [&hash](std::uint64_t value) {
+        for (int byte = 0; byte < 8; ++byte) {
+            hash = (hash ^ ((value >> (8 * byte)) & 0xffu)) * 0x100000001b3u;
+        }
+    };
+    const auto text = [&hash, &number](const std::string &value) {
+        number(value.size());
+        for (const char letter : value) {
+            hash = (hash ^ static_cast<std::uint8_t>(letter)) *
+                   0x100000001b3u;
+        }
+    };
+    number(static_cast<std::uint64_t>(scene.raceRules.mapWorld));
+    number(map.BlockCount());
+    for (const CGameCtnReplayMapInputBlock &block : map.Blocks()) {
+        text(block.Identifier().Name());
+        text(block.CustomAuthor().value_or(std::string()));
+        number(static_cast<std::uint64_t>(block.Coordinate().x) << 32u |
+               block.Coordinate().y);
+        number(static_cast<std::uint64_t>(block.Coordinate().z) << 32u |
+               static_cast<std::uint32_t>(block.Direction()) << 1u |
+               (block.Change().has_value() && block.Change()->inverted
+                        ? 1u
+                        : 0u));
+    }
+    number(scene.collisionTriangles.size());
+    for (const PhysicsSandboxCollisionTriangle &triangle :
+         scene.collisionTriangles) {
+        number(static_cast<std::uint64_t>(triangle.material) << 33u |
+               static_cast<std::uint64_t>(triangle.helper) << 32u |
+               static_cast<std::uint32_t>(triangle.blockMotion));
+    }
+    number(scene.blockMotions.size());
+    number(scene.checkpointTriggers.size());
+    for (const PhysicsSandboxCheckpointTrigger &trigger :
+         scene.checkpointTriggers) {
+        number(static_cast<std::uint64_t>(trigger.role) << 32u |
+               static_cast<std::uint32_t>(trigger.triangles.size()));
+    }
+    return hash;
+}
+
 ReplayInputActionValue FromSandboxValue(
         const PhysicsSandboxInputValue &value) {
     switch (value.kind) {
@@ -4263,6 +4310,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;
         rules.playerMapFile = std::move(playerMapFile);
+        rules.mapFingerprint = MapFingerprint(scene, mapInput);
         PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
         if (!definition.Value().blockPeriodsMs.empty() &&
             !standaloneChallenge) {
@@ -4889,7 +4937,8 @@ bool operator==(const PhysicsSandboxRaceRules &a,
            a.lastBlockFirst == b.lastBlockFirst &&
            a.carChanges == b.carChanges && a.notSimulated == b.notSimulated &&
            a.missingBlocks == b.missingBlocks &&
-           a.usesPlayerMapFile == b.usesPlayerMapFile;
+           a.usesPlayerMapFile == b.usesPlayerMapFile &&
+           a.mapFingerprint == b.mapFingerprint;
 }
 
 PhysicsSandboxResult<PhysicsSandboxSceneView> PhysicsSandbox::ReadScene()

@@ -306,6 +306,43 @@ bool SandboxFollows(const std::string &packs,
     return true;
 }
 
+// A PC without the player's file of a map builds another one, and its number
+// says so; the same files give the same number.
+bool FingerprintTellsMaps(const std::string &packs, const std::string &tracks,
+                          const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a map's fingerprint: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    std::uint64_t fingerprints[3] = {};
+    for (std::size_t load = 0u; load < 3u; ++load) {
+        auto source = OpenInstalledPackDirectory(packs, {}, tracks);
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = SimulationBackend::OptimizedCpu;
+        // With its world given, a map is built from the replay alone.
+        if (load == 2u) options.mapWorld = MapWorld::TMUnlimiter;
+        auto created =
+                CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        const auto loaded = sandbox.LoadReplay({bytes.data(), bytes.size()},
+                                               ReplayIdentity{path});
+        if (!loaded) return fail(loaded.Error().diagnostic);
+        const auto scene = sandbox.ReadScene();
+        if (!scene) return fail(scene.Error().diagnostic);
+        fingerprints[load] = scene.Value().raceRules.mapFingerprint;
+    }
+    if (fingerprints[0] == 0u || fingerprints[0] != fingerprints[1]) {
+        return fail("is not the same for the same files");
+    }
+    if (fingerprints[0] == fingerprints[2]) {
+        return fail("is the same without the player's file");
+    }
+    return true;
+}
+
 // The finish line comes to the car: as the race ends, the car is at the
 // finish where the scene's block motions have it, and not where the map places
 // it.
@@ -489,6 +526,13 @@ int main(int argc, char **argv) {
         passed = FollowsServerReplay(
                          packs, std::string(argv[1]) +
                                         "/server-sample-times.Replay.Gbx") &&
+                 passed;
+    }
+    if (only.empty() || only == "maps") {
+        passed = FingerprintTellsMaps(
+                         packs, tracks,
+                         std::string(argv[1]) +
+                                 "/tmunlimiter-07-inverted.Replay.Gbx") &&
                  passed;
     }
     std::size_t next = 0u;

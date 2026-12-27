@@ -397,6 +397,9 @@ struct PhysicsSandboxRaceRules {
     bool usesPlayerMapFile = false;
     // Its path (UTF-8) then. A viewer of the map has to read this file.
     std::string playerMapFile;
+    // The map as it was built: a number that differs when a block is missing
+    // or another one stands there, and is the same on every system.
+    std::uint64_t mapFingerprint = 0u;
 };
 
 bool operator==(const PhysicsSandboxRaceRules &a,
