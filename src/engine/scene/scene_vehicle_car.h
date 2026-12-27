@@ -22,7 +22,7 @@ void OrderWindowedValues(float &first, float &second, float period);
 
 class CSceneVehicleCarWheelSurfaceObserver;
 struct OptimizedCpuVehicleForceAccess;
-struct OptimizedCpuCarContactAccess;
+struct OptimizedCpuCarStep;
 struct CudaVehicleCpuReferenceAccess;
 struct RaceScriptCarAccess;
 
@@ -268,7 +268,7 @@ private:
   friend struct CSceneVehicleCarLegacyEngineTestPeer;
   friend struct CSceneVehicleCarGearedEngineTestPeer;
   friend struct OptimizedCpuVehicleForceAccess;
-  friend struct OptimizedCpuCarContactAccess;
+  friend struct OptimizedCpuCarStep;
   friend struct CudaVehicleCpuReferenceAccess;
   friend struct RaceScriptCarAccess;
 

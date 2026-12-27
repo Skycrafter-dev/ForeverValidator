@@ -7,8 +7,13 @@
 #include <cstdint>
 #include <cstring>
 
+#include "engine/core/binary32_math.h"
 #include "engine/core/gm_types.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+#include <emmintrin.h>
+#endif
 
 namespace forevervalidator::simulation {
 
@@ -35,6 +40,11 @@ struct OptimizedCpuVector3 {
     GM_INLINE void Store(GmVec3 &value) const noexcept {
         _mm_storel_pi(reinterpret_cast<__m64 *>(&value.x), lanes);
         _mm_store_ss(&value.z, _mm_movehl_ps(lanes, lanes));
+    }
+    GM_INLINE bool IsSame(OptimizedCpuVector3 other) const noexcept {
+        const __m128i equal = _mm_cmpeq_epi32(_mm_castps_si128(lanes),
+                                              _mm_castps_si128(other.lanes));
+        return (_mm_movemask_ps(_mm_castsi128_ps(equal)) & 7) == 7;
     }
     GM_INLINE float X(void) const noexcept { return _mm_cvtss_f32(lanes); }
     GM_INLINE float Y(void) const noexcept {
@@ -93,6 +103,11 @@ struct OptimizedCpuVector3 {
         return {value, value, value};
     }
     GM_INLINE void Store(GmVec3 &value) const noexcept { value = {x, y, z}; }
+    GM_INLINE bool IsSame(OptimizedCpuVector3 other) const noexcept {
+        return Binary32::HaveSameEncoding(x, other.x) &&
+               Binary32::HaveSameEncoding(y, other.y) &&
+               Binary32::HaveSameEncoding(z, other.z);
+    }
     GM_INLINE float X(void) const noexcept { return x; }
     GM_INLINE float Y(void) const noexcept { return y; }
     GM_INLINE float Z(void) const noexcept { return z; }

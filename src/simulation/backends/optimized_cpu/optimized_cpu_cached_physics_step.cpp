@@ -6,6 +6,7 @@
 #include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/physics/world/hms_zone.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 
 namespace {
@@ -117,6 +118,31 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                 substeps = CachedPhysicsStepMaxSubsteps;
             }
 
+            OptimizedCpuCarStep car;
+            car.Begin(*corpus);
+            const auto runSubstep = [&](float substepDt) {
+                NotifyBeforeCollisionSubstep(*corpus, substepDt);
+                if (car.Direct()) {
+                    car.TurnEarly(substepDt);
+                    computeForces(corpus, substepDt);
+                    car.Integrate(substepDt);
+                } else {
+                    computeForces(corpus, substepDt);
+                    dyna->DoPreCollisionDynamicOptimizedCpu(substepDt);
+                }
+                collisionBuffer_.Clear();
+                detectCollisions(
+                        *collisionManagerZone, collisionBuffer_, corpus);
+                if (car.Direct()) {
+                    car.Respond(collisionBuffer_);
+                    car.Settle();
+                } else {
+                    ComputeCollisionResponseOptimizedCpu();
+                    dyna->DoPostCollisionDynamic();
+                }
+                NotifyAfterCollisionSubstep(*corpus, substepDt);
+            };
+
             float remainingDt = dt;
             if (substeps > 1) {
                 float splitDt =
@@ -124,28 +150,12 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                 for (u32 remainingSplitCount = substeps - 1;
                      remainingSplitCount != 0;
                      remainingSplitCount--) {
-                    NotifyBeforeCollisionSubstep(*corpus, splitDt);
-                    computeForces(corpus, splitDt);
-                    dyna->DoPreCollisionDynamicOptimizedCpu(splitDt);
-                    collisionBuffer_.Clear();
-                    detectCollisions(
-                            *collisionManagerZone, collisionBuffer_, corpus);
-                    ComputeCollisionResponseOptimizedCpu();
-                    dyna->DoPostCollisionDynamic();
-                    NotifyAfterCollisionSubstep(*corpus, splitDt);
+                    runSubstep(splitDt);
                     remainingDt = ((remainingDt) - (splitDt));
                 }
             }
 
-            NotifyBeforeCollisionSubstep(*corpus, remainingDt);
-            computeForces(corpus, remainingDt);
-            dyna->DoPreCollisionDynamicOptimizedCpu(remainingDt);
-            collisionBuffer_.Clear();
-            detectCollisions(
-                    *collisionManagerZone, collisionBuffer_, corpus);
-            ComputeCollisionResponseOptimizedCpu();
-            dyna->DoPostCollisionDynamic();
-            NotifyAfterCollisionSubstep(*corpus, remainingDt);
+            runSubstep(remainingDt);
             dyna->CopyTempToState();
         }
     }
