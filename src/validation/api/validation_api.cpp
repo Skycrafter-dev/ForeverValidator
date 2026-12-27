@@ -2656,7 +2656,10 @@ PhysicsSandboxOtherCar SandboxCar(const VehicleSimulationDefinition &vehicle) {
                 ToPublicVector(center),
                 {std::fabs(halfExtents.x),
                  std::fabs(halfExtents.y),
-                 std::fabs(halfExtents.z)}});
+                 std::fabs(halfExtents.z)},
+                entry.shape.surfaceType ==
+                        static_cast<std::uint32_t>(
+                                GmSurf::EGmSurfType::Sphere)});
     }
     // the wheels' (FillWheelShapes' order)
     const auto &wheels = vehicle.wheels.wheels;
@@ -3371,7 +3374,7 @@ struct PhysicsSandbox::Impl {
                                         ToPublicVector(shape.pose.translation)},
                                        ToPublicVector(shape.radii)};
         }
-        view.carScale = state->carScale;
+        view.carScale = ToPublicVector(state->carScale);
         view.blockClockMs = state->blockClockMs;
         view.carNumber = state->car;
         const std::size_t shapeCount = state->contactCheckShapeCount;
@@ -3384,7 +3387,7 @@ struct PhysicsSandbox::Impl {
             out.rotationY = placed.rotation.y;
             out.rotationZ = placed.rotation.z;
             out.rotationW = placed.rotation.w;
-            out.carScale = placed.carScale;
+            out.carScale = ToPublicVector(placed.carScale);
             out.blockClockMs = placed.blockClockMs;
             out.carNumber = placed.car;
             out.shapes.reserve(shapeCount);

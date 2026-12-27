@@ -110,11 +110,11 @@ public:
     struct ContactCheckBody {
         GmQuat rotation{};
         GmVec3 position{};
-        float carScale = 1.0f;
+        GmVec3 carScale{1.0f, 1.0f, 1.0f};
         std::uint32_t blockClockMs = 0u;
         std::uint32_t car = 0u;
     };
-    float CarScale() const;
+    GmVec3 CarScale() const;
     // The clock that the blocks which move are placed by now.
     std::uint32_t BlockClockMs() const;
     // ReplayVehicleSimulation::CarNumber.

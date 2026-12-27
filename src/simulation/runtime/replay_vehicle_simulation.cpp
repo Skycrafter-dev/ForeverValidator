@@ -400,7 +400,7 @@ void ReplayVehicleSimulation::InstallSetup(std::size_t number) noexcept {
   InstallScale();
 }
 
-GmVec3 ReplayVehicleSimulation::CarScaleOfAxes() const noexcept {
+GmVec3 ReplayVehicleSimulation::CarScale() const noexcept {
   if (!HasRaceClips()) {
     return {1.0f, 1.0f, 1.0f};
   }
@@ -415,7 +415,7 @@ GmVec3 ReplayVehicleSimulation::CarScaleOfAxes() const noexcept {
 
 void ReplayVehicleSimulation::InstallScale() noexcept {
   if (raceClips_->changesScale) {
-    const GmVec3 scale = CarScaleOfAxes();
+    const GmVec3 scale = CarScale();
     SetWheelScale(scale);
     vehicle_->collisionModel.SetScale(scale);
   }
@@ -468,7 +468,7 @@ void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup,
     InstallScriptTuning(raceClipProgress_.setup);
   }
   if (usualSize) {
-    SetWheelScale(CarScaleOfAxes());
+    SetWheelScale(CarScale());
   }
 }
 
