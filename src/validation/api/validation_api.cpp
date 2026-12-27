@@ -1269,6 +1269,8 @@ std::vector<std::string> UnknownBlocks(
         const BlockInfoCatalog &catalog,
         const CGameCtnReplayMapInput &mapInput) {
     std::vector<std::string> unknown;
+    // The list holds TMUnlimiter's placeholder instead of the blocks.
+    if (mapInput.TMUnlimiter().blocksMissing) return unknown;
     for (const CGameCtnReplayMapInputBlock &block : mapInput.Blocks()) {
         bool ambiguous = false;
         if (block.Identifier().HasName() &&
