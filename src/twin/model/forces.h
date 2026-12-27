@@ -96,6 +96,7 @@ template <class F> struct TickInT {
     // A value a lane; read if CarForceConsts::changes. Null: a car no clip changes.
     const float *oldScale = nullptr, *oldDamping = nullptr;
     const float *gravity = nullptr;   // x of every lane, y, z
+    bool otherCars = true;            // false: no car here handles as FV's model Lateral
 };
 template <class F> struct ForceOutT {
     V3L<F> force, torque, posePos;   // force world, torque car frame
@@ -484,7 +485,7 @@ template <class F, class S> TW_INLINE void SteerSlew(const CarForceConsts &k, S 
 // The car handles as FV's model Lateral. Only a car that triggers put in place of the Stadium car does, so only a map with
 // clips asks (in.oldScale; on a graphics card the others know so when compiled).
 template <class F> TW_INLINE bool IsLateral(const CarForceConsts &k, const TickInT<F> &in) {
-    return in.oldScale != nullptr && k.lateral != 0u;
+    return in.oldScale != nullptr && in.otherCars && k.lateral != 0u;
 }
 
 // --- C6 coasting friction and lateral slowdown (feedback.cpp:264-353) ---------
@@ -1769,7 +1770,7 @@ TW_INLINE V3 ToV3(V3L<f32x1> a) { return V3{a.x.v, a.y.v, a.z.v}; }
 TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinState &s, const CarTickIn &in, float h,
                           CarForceOut &out, const M3 &R
 #if defined(__CUDACC__) || defined(__HIPCC__)
-                          , const std::uint8_t *fakeTex = nullptr, bool changes = true
+                          , const std::uint8_t *fakeTex = nullptr, bool changes = true, bool onlySetups = false
 #endif
 ) {
     TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs))};
@@ -1781,6 +1782,12 @@ TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinS
         inl.oldDamping = &in.oldDamping;
         inl.gravity = in.gravity;
     }
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    if (onlySetups) {   // (a map whose clips change nothing but the car's setup and size: race_clip_cars.h OnlySetups)
+        inl.gravity = nullptr;
+        inl.otherCars = false;
+    }
+#endif
     ForceOutT<f32x1> o;
 #if defined(__CUDACC__) || defined(__HIPCC__)
     CarForcesT<f32x1>(k, water, s, inl, f32x1(h), o, detail::ToLane(R), MaskTrue<f32x1>(), fakeTex);

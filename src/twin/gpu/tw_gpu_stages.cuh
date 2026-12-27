@@ -32,6 +32,9 @@ struct DevWorld;
 // CarForces, then CarIntegrateR with the force stage's pose rotation (TwinStages::Forces + Integrate, fv policy).
 __device__ void ForcesIntegrate(const model::CarForceConsts &k, const model::WaterZone *water, const race::TwRaceMap &race, model::TwinState &s,
                                 const model::CarTickIn &in, float h, model::CarForceOut &f);
+// ... on a map whose clips change nothing but the car's setup and size (model::OnlySetups)
+__device__ void ForcesIntegrateSetups(const model::CarForceConsts &k, const model::WaterZone *water, const race::TwRaceMap &race, model::TwinState &s,
+                                      const model::CarTickIn &in, float h, model::CarForceOut &f);
 // RespondR (TwinStages::Respond).
 __device__ void Respond(const model::CarForceConsts &k, model::TwinState &s, const model::M3 &R, const model::M3 &Rw, const model::RespContact *c,
                         int n, model::RespTick &tick, model::RespOut &out);
@@ -40,6 +43,9 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
 // ... for the shapes of a car of another size (DevPacks::shapes)
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out);
+// ... none of which is a sphere
+__device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                             GpuContacts &out);
 // ... of a map with blocks that move, with them (tw_gpu_k_moving.cu). False: none is near, `out` not written.
 __device__ bool DetectMoving(const DevWorld &w, const model::MovingBlocks &blocks, const CarShapesG &car, const model::TwinState &s, const model::M3 &R,
                              GpuContacts &out);

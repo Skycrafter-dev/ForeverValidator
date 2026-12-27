@@ -527,14 +527,20 @@ struct alignas(16) LaneSaved {
     std::uint32_t finished;
 };
 
+// The lanes' kernels, by what a map's clips change (DevPacks::clips): nothing, the car's setup and size only, or anything (another
+// car, magnets, round shapes, blocks that move). The last one's code costs every tick, also of a map that uses none of it:
+// on a Radeon RX 9070 XT the lanes of a map of the second kind ran 39% slower in it.
+constexpr int kMapPlain = 0, kMapSetups = 1, kMapAll = 2;
+
 // The jobs on the lockstep lane runner (tw_gpu_lockstep.cuh RunLanes, FOREVERVALIDATOR_TWIN_GPU_SCHEDULE=lanes, the
 // default): persistent lanes, one substep a pass, a lane takes the pool's next job when its own is over; the judge
 // is the runner's per-tick hook. The pool is the jobs in the host's order (first change, then controls), so warp
 // batches take neighbouring jobs.
-// kClipMap: a map whose clips change the car (DevPacks::clips).
-template <bool kClipMap>
+// kMap: what the map's clips change (LanesMap).
+template <int kMap>
 struct LaneJobs {
-    static constexpr bool kClips = kClipMap;
+    static constexpr bool kClips = kMap != kMapPlain;
+    static constexpr bool kOnlySetups = kMap == kMapSetups;
     static constexpr bool kSlices = true;
     std::uint32_t count;
     const SearchJob *jobs;
@@ -654,8 +660,7 @@ struct LaneJobs {
 // some sizes are up to 3 times slower with the very same code, or hold the card until the driver resets the display
 // (ScratchSizeSafe). Any edit of the judge moves the size, and it differs from one AMD target to the next: so there are two
 // entries (RunLanes, all of the code, is one function they share), and LanesKernel takes a safe one or none.
-// kClips: the map has clips that change the car (LaneJobs<true>); maps without them run the plain lanes.
-template <bool kClips, std::size_t kShift>
+template <int kMap, std::size_t kShift>
 __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const TW_GRID_CONSTANT JudgeConfig c, const SearchJob *jobs, std::uint32_t n,
                                   const model::TwinState *starts, const std::uint32_t *controls, SearchResult *results,
                                   KernelStats *stats, LaneRows rows, unsigned *next, std::uint32_t chunk, const std::uint32_t *count,
@@ -664,7 +669,7 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     [[maybe_unused]] char shift[kShift != 0u ? kShift : 1u];   // (for the whole kernel: in a block of its own it shares its place)
     if constexpr (kShift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
 #endif
-    LaneJobs<kClips> J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
+    LaneJobs<kMap> J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
     J.substeps = 0u;
     J.ticks = 0u;
     J.tailJob = tail.job;
@@ -672,19 +677,19 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     const std::uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u && tail.warp[2u * warp] == 0u) tail.warp[2u * warp] = GlobalTimer();
     if (tail.count != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) *tail.count = J.count;
-    RunLanes<LaneJobs<kClips>, false, false, OnePack>(OnePack{&packs}, J, rows, next, chunk, nullptr);
+    RunLanes<LaneJobs<kMap>, false, false, OnePack>(OnePack{&packs}, J, rows, next, chunk, nullptr);
     if (tail.warp != nullptr && (threadIdx.x & 31u) == 0u) tail.warp[2u * warp + 1u] = GlobalTimer();
     atomicAdd(&stats->substeps, J.substeps);
     atomicAdd(&stats->ticks, J.ticks);
 }
 
-using LanesEntry = decltype(&SearchLanesKernel<false, 0u>);
+using LanesEntry = decltype(&SearchLanesKernel<kMapPlain, 0u>);
 // The lanes' entry for the current device (SearchLanesKernel); an error when neither has a safe size.
-template <bool kClips>
+template <int kMap>
 bool LanesKernel(LanesEntry *entry, std::string *error) {
-    *entry = &SearchLanesKernel<kClips, 0u>;
+    *entry = &SearchLanesKernel<kMap, 0u>;
 #if defined(__HIPCC__)
-    const LanesEntry entries[] = {&SearchLanesKernel<kClips, 0u>, &SearchLanesKernel<kClips, kScratchShift>};
+    const LanesEntry entries[] = {&SearchLanesKernel<kMap, 0u>, &SearchLanesKernel<kMap, kScratchShift>};
     std::size_t bytes[2] = {};
     for (int k = 0; k < 2; ++k) {
         cudaFuncAttributes a{};
@@ -693,7 +698,7 @@ bool LanesKernel(LanesEntry *entry, std::string *error) {
     }
     const int safe = SafeScratchEntry(bytes[0], bytes[1]);
     if (safe < 0) {
-        *error = std::string(kClips ? "lanes kernel (map with clips)" : "lanes kernel") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
+        *error = std::string(kMap == kMapPlain ? "lanes kernel" : kMap == kMapSetups ? "lanes kernel (clips change the setup)" : "lanes kernel (map with clips)") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
                  std::to_string(bytes[1]) + " bytes a thread)";
         return false;
     }
@@ -860,7 +865,9 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
     bool spheres = false;
     for (std::uint32_t i = 0; clips != nullptr && clips->shapes != nullptr && i < clips->carCount; ++i) spheres |= clips->shapes[i].HasSpheres();
     if (!d->car.Upload(car, water, race, error, clips) ||
-        !(d->car.dev()->c != nullptr ? LanesKernel<true>(&d->lanes, error) : LanesKernel<false>(&d->lanes, error)) ||
+        !(d->car.dev()->c == nullptr ? LanesKernel<kMapPlain>(&d->lanes, error)
+          : model::OnlySetups(*clips) && !spheres ? LanesKernel<kMapSetups>(&d->lanes, error)
+                                                  : LanesKernel<kMapAll>(&d->lanes, error)) ||
         !d->collision.Upload(view, shapes, error, world, spheres) ||
         !d->starts[0].Put(starts, sizeof(model::TwinState) * startCount, error))
         return false;
@@ -1088,8 +1095,8 @@ double LaunchMs() {
 
 bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *error) {
     return js.space.Prepare(lanes, BlockThreads(), jobs, 0u, error) &&
-           js.space.PreparePark(jobs, LaneJobs<false>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error) &&
-           js.space.PrepareSlices(LaneJobs<false>::kSaveQuads, static_cast<unsigned long long>(LaunchMs() * timerPerMs), error);
+           js.space.PreparePark(jobs, LaneJobs<kMapPlain>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error) &&
+           js.space.PrepareSlices(LaneJobs<kMapPlain>::kSaveQuads, static_cast<unsigned long long>(LaunchMs() * timerPerMs), error);
 }
 
 // `launches` more launches of the set's batch, one after the other: one that finds no work left ends at once.

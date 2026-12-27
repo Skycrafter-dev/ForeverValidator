@@ -18,6 +18,7 @@
 //       the car's constants for a world's packs (*P.k, or the same bytes in constant memory)
 //   static constexpr bool kClips;                                          every world has clips that change the car
 //       (DevPacks::clips): a lane's car is CarOf(P, s), Car is not used
+//   static constexpr bool kOnlySetups;                                     ... and nothing but its setup and size (tw_gpu_tick.cuh)
 // and, for parking (LaneRows::quantum != 0, chunk 0: a group of jobs set aside between ticks so that a waiting group with
 // more ticks left runs, docs/twin/gpu.md "round 8, E"):
 //   static constexpr int kSaveQuads;                                       the hook's per-lane state, 16-byte words
@@ -260,7 +261,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         std::memset(&rt, 0, sizeof rt);
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)
-            BeginClipTick(P, x, L.control, L.in, ev, &lost);
+            BeginClipTick<Jobs::kOnlySetups>(P, x, L.control, L.in, ev, &lost);
         else
             race::TwRaceTickBegin(*P.race, x, L.control, race::TwCtlRespawnField(L.control), x.tickMs + 10u, jobs.Car(P).restAbsorb, ev);
         const race::TwTickInputs ti = race::TwCtlPhysicsInputs(L.control);
@@ -268,7 +269,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         L.in.brake = ti.brake;
         L.in.steer = ti.steer;
         L.in.tickMs = x.tickMs;
-        if constexpr (Jobs::kClips) model::MissControls(x, L.in);
+        if constexpr (Jobs::kClips && !Jobs::kOnlySetups) model::MissControls(x, L.in);
     };
     auto storeTickStart = [&]() {
         const uint4 *w = reinterpret_cast<const uint4 *>(&s);
@@ -321,7 +322,10 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     auto endTick = [&]() {   // the tick is over (TickEnd but for the clips done): the hook, then the next tick or job
         if constexpr (Jobs::kClips) {
             const DevPacks &P = PacksAt(packs, L.world);
-            model::EndClipTick(*P.clips, s, race::TwBodyRot(*P.race, s));
+            if constexpr (Jobs::kOnlySetups)
+                model::RunRaceClips<true>(*P.clips, s, race::TwBodyRot(*P.race, s));
+            else
+                model::EndClipTick(*P.clips, s, race::TwBodyRot(*P.race, s));
         }
         const bool go = jobs.Tick(L.job, L.t, s, raceEv, respTick);
         ++L.t;
@@ -573,7 +577,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
         const std::uint32_t lost0 = lost;
         const DevPacks &P = PacksAt(packs, L.world);
         if constexpr (Jobs::kClips)   // the lanes' cars differ: their constants from global memory, the stages' modules
-            RunSubstepK<false, true>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
+            RunSubstepK<false, true, Jobs::kOnlySetups>(P, CarOf(P, s), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts, &lost,
                                main ? clk : nullptr);
         else
             RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts,
@@ -601,7 +605,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                 float rem = step::kTickDt;
                 for (std::uint32_t k = 0; k < L.n; ++k) {
                     const float hk = k + 1u < L.n ? L.split : rem;
-                    RunSubstep<false, Jobs::kClips>(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
+                    RunSubstep<false, Jobs::kClips, Jobs::kOnlySetups>(PacksAt(packs, L.world), s, L.in, hk, scratchTick, scratchEv, contacts, &lost, nullptr);
                     if (k + 1u < L.n) rem = rem - L.split;
                 }
                 L.in = in;
@@ -615,7 +619,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
             if (L.i == L.n) {
                 if (raceEv.raceCompleted == 0u || !L.found) {
                     const long long e0 = clock64();
-                    if constexpr (Jobs::kClips)
+                    if constexpr (Jobs::kClips && !Jobs::kOnlySetups)
                         if (raceEv.raceCompleted != 0u) FinishAtTickStart(s);
                     endTick();
                     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - e0);
