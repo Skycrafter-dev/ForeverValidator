@@ -64,6 +64,14 @@ constexpr std::size_t DrawsBack = 48u;
 constexpr std::uint32_t DrawValues = 32u;
 constexpr std::uint32_t RandomNumbers = 32768u;
 constexpr std::size_t MostDrawnDrives = 256u;
+// Two numbers drawn together are tried on so fine a grid, and so many of the
+// closest pairs are followed.
+constexpr std::uint32_t PairValues = 24u;
+constexpr std::size_t PairsFollowed = 6u;
+// So many pairs with which the car is right and then at once so far off
+// (squared metres) leave another reason for that.
+constexpr std::uint32_t PairsAlike = 3u;
+constexpr float PairMissedBy = 1e-6f;
 // A race that ends a little too early is tried so many times with some frames
 // less, at most so many.
 constexpr std::uint32_t FewerFramesTried = 8u;
@@ -970,6 +978,7 @@ private:
         } else {
             const std::vector<Drawn> drawn = DrawnBy(best);
             if (!drawn.empty()) TryDraws(best, drawn, better);
+            if (!better.found) TryPairs(best, drawn, better);
             if (!better.found) TryRates(best, false, better);
             if (!better.found) TryStarts(best, StartStates(best), better);
         }
@@ -1375,6 +1384,168 @@ private:
         if (onlyFinish_ && best.passedSamples < samples_.size()) {
             TryTwoDraws(best, choices, better);
         }
+    }
+
+    // Two numbers one after the other, such as a random direction: only both
+    // together lead the car right.
+    void TryPairs(const DriveRun &best, const std::vector<Drawn> &drawn,
+                  Improvement &better) {
+        std::size_t left = DrawsBack;
+        for (std::size_t later = drawn.size();
+             later-- > 1u && left != 0u && !DrivenEnough() && !better.found;
+             --left) {
+            const Drawn &first = drawn[later - 1u];
+            if (first.start.sample == drawn[later].start.sample &&
+                first.until == drawn[later].until) {
+                TryPair(best, first, better);
+            }
+        }
+    }
+
+    void TryPair(const DriveRun &best, const Drawn &first,
+                 Improvement &better) {
+        struct Pair {
+            std::int32_t one = 0;
+            std::int32_t other = 0;
+            DriveRun run;
+        };
+        const std::vector<std::uint16_t> known = draws_;
+        std::set<std::string> seen;
+        const auto tryPair = [&](std::int32_t one, std::int32_t other)
+                -> std::optional<Pair> {
+            constexpr auto Last = static_cast<std::int32_t>(RandomNumbers) - 1;
+            if (one < 0 || other < 0 || one > Last || other > Last) {
+                return std::nullopt;
+            }
+            SetDraws(known);
+            SetDraws(WithDraw(first.number, static_cast<std::uint32_t>(one)));
+            SetDraws(WithDraw(first.number + 1u,
+                              static_cast<std::uint32_t>(other)));
+            std::optional<DriveRun> run = WithNumber(first, best, seen);
+            if (!run.has_value()) return std::nullopt;
+            return Pair{one, other, std::move(*run)};
+        };
+        const auto closer = [](const Pair &left, const Pair &right) {
+            return IsBetter(left.run, right.run);
+        };
+        const auto found = [&](const Pair &pair) {
+            SetDraws(known);
+            SetDraws(WithDraw(first.number,
+                              static_cast<std::uint32_t>(pair.one)));
+            SetDraws(WithDraw(first.number + 1u,
+                              static_cast<std::uint32_t>(pair.other)));
+            better = {true, {}, pair.run, {}};
+        };
+        constexpr auto Apart =
+                static_cast<std::int32_t>(RandomNumbers / PairValues);
+        std::vector<Pair> pairs;
+        for (std::uint32_t index = 0u; index < PairValues * PairValues;
+             ++index) {
+            const auto at = [](std::uint32_t place) {
+                return static_cast<std::int32_t>(place) * Apart + Apart / 2;
+            };
+            std::optional<Pair> pair =
+                    tryPair(at(index / PairValues), at(index % PairValues));
+            if (pair.has_value()) pairs.push_back(std::move(*pair));
+        }
+        std::stable_sort(pairs.begin(), pairs.end(), closer);
+        pairs.resize(std::min(pairs.size(), PairsFollowed));
+        for (Pair &pair : pairs) {
+            for (std::int32_t apart = Apart / 2;
+                 apart != 0 && !Explains(best, pair.run) && !DrivenEnough();) {
+                std::optional<Pair> closest;
+                for (std::int32_t side = 0; side < 9; ++side) {
+                    if (side == 4) continue;
+                    std::optional<Pair> next =
+                            tryPair(pair.one + (side / 3 - 1) * apart,
+                                    pair.other + (side % 3 - 1) * apart);
+                    if (next.has_value() &&
+                        closer(*next, closest ? *closest : pair)) {
+                        closest = std::move(next);
+                    }
+                }
+                if (closest.has_value()) {
+                    pair = std::move(*closest);
+                } else {
+                    apart /= 2;
+                }
+            }
+            if (Explains(best, pair.run)) return found(pair);
+        }
+        // Many pairs come to nearly the same, those of one direction for
+        // example. They lie on a line, and one of them is the right one.
+        pairs.erase(std::remove_if(pairs.begin(), pairs.end(),
+                                   [&](const Pair &pair) {
+                                       return pair.run.exactSamples <=
+                                              first.until;
+                                   }),
+                    pairs.end());
+        if (pairs.size() < 2u) return SetDraws(known);
+        const auto ends = [&](std::int32_t Pair::*along) {
+            const auto found = std::minmax_element(
+                    pairs.begin(), pairs.end(),
+                    [along](const Pair &left, const Pair &right) {
+                        return left.*along < right.*along;
+                    });
+            return std::make_pair(*found.first, *found.second);
+        };
+        const auto byOne = ends(&Pair::one);
+        const auto byOther = ends(&Pair::other);
+        const bool one = byOne.second.one - byOne.first.one >=
+                         byOther.second.other - byOther.first.other;
+        const auto &[from, to] = one ? byOne : byOther;
+        const auto along = one ? &Pair::one : &Pair::other;
+        const auto across = one ? &Pair::other : &Pair::one;
+        const std::int64_t length = to.*along - from.*along;
+        const std::int64_t rise = to.*across - from.*across;
+        if (length == 0) return SetDraws(known);
+        // Without one that explains enough the best one is kept: what the car
+        // does next can have another reason.
+        std::optional<Pair> closest;
+        std::uint32_t alike = 0u;
+        for (const std::int32_t step : {1, -1}) {
+            const Pair &start = step > 0 ? from : to;
+            // The line is known better with every pair on it.
+            std::int64_t aside = 0;
+            for (std::int32_t at = start.*along;
+                 at >= 0 && at < static_cast<std::int32_t>(RandomNumbers) &&
+                 !DrivenEnough();
+                 at += step) {
+                const std::int64_t line =
+                        start.*across +
+                        rise * (at - start.*along) / length + aside;
+                for (std::int64_t beside = -1; beside <= 1; ++beside) {
+                    const auto next = static_cast<std::int32_t>(line + beside);
+                    const std::optional<Pair> pair =
+                            one ? tryPair(at, next) : tryPair(next, at);
+                    if (!pair.has_value()) continue;
+                    if (Explains(best, pair->run)) return found(*pair);
+                    if (pair->run.exactSamples > best.exactSamples) {
+                        if (!closest.has_value() || closer(*pair, *closest)) {
+                            if (!closest.has_value() ||
+                                pair->run.exactSamples >
+                                        closest->run.exactSamples) {
+                                alike = 0u;
+                            }
+                            closest = pair;
+                        }
+                        // Exact, and then far off at once.
+                        if (pair->run.exactSamples ==
+                                    closest->run.exactSamples &&
+                            pair->run.missedBy > PairMissedBy &&
+                            ++alike == PairsAlike) {
+                            return found(*closest);
+                        }
+                    }
+                    if (pair->run.exactSamples > first.until + 1u) {
+                        aside += beside;
+                        break;
+                    }
+                }
+            }
+        }
+        if (closest.has_value()) return found(*closest);
+        SetDraws(known);
     }
 
     // A number and the values of it that make a difference.

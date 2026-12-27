@@ -230,8 +230,11 @@ EMapWorld CGameCtnReplayMapInput::World() const {
 
 void CGameCtnReplayMapInput::PlaceClassicTerrain(
         const BlockInfoCatalog &catalog) {
-    const std::string own =
-            BuiltByTMUnlimiter() ? DefaultCollectionName() : std::string();
+    // Version 2.0 knows the zones of every environment: its terrain is terrain.
+    const std::string own = IsTMUnlimiterWorld(world) &&
+                    tmunlimiter.version != ETMUnlimiterVersion::V20
+            ? DefaultCollectionName()
+            : std::string();
     for (CGameCtnReplayMapInputBlock &block : blocks) {
         TMUnlimiterBlockChange change =
                 block.Change() ? *block.Change() : TMUnlimiterBlockChange{};

@@ -26,9 +26,9 @@ constexpr std::uint32_t Facade = 0xfacade01u;
 // What each of 2.0's parameters is stored as, by its number: f a real, c a
 // curve, l a list of reals, n a natural, b a flag, s a text, . nothing.
 constexpr char ParameterKinds[] =
-        "fffffffffcffcfffcfffcffffffff...........................ssfssssf"
-        "ffffffffcncfffffffffcffffffffffffffffffffffffffnfffffbfcffffcfff"
-        "ffcfcfffccfffnnnnfcfccfnffffffffffnfcffcfcffffffffcfflffffffflff"
+        "fffffffnncffcfffcfffcffffffff...........................ssfssssf"
+        "ffffffffcncfffffffffcfffffffffffffnffffffffffffnfffffbfcffffffff"
+        "ffcfcffffcfffnnnnfcfccfnffffffffffnfcffcfcffffffffcfflffffffflff"
         "lfcllfffflfffffffffncbffccfnffffffffffnffffnffcfnnfnffcfffccffcf"
         "fff............................................................."
         "................................................................"

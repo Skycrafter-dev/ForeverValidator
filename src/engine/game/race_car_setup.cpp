@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -58,6 +59,7 @@ constexpr TuningValue<float> Reals[] = {
         TUNING_VALUE(85, 0x144, bodyAirResponse.solidCenterZHalfExtentScale),
         TUNING_VALUE(86, 0x148, bodyAirResponse.solidCenterYOffset),
         TUNING_VALUE(87, 0x128, suspension.wheelStaticSpringScale),
+        TUNING_VALUE(90, 0x1d8, radiusSteering.steerAngleLimit),
         TUNING_VALUE(92, 0x28, contactResponse.bodyImpactFeedbackHighThreshold),
         TUNING_VALUE(93, 0x33c, gearedDrive.dirtSlideSideForceScale),
         TUNING_VALUE(94, 0x340, gearedDrive.dirtSlideGateScale),
@@ -85,6 +87,7 @@ constexpr TuningValue<float> Reals[] = {
         TUNING_VALUE(131, 0x1c0, radiusSteering.slippingFrictionScale),
         TUNING_VALUE(134, 0x1cc, radiusSteering.capturedAngleRate),
         TUNING_VALUE(135, 0x1dc, radiusSteering.steerAngleFromInputScale),
+        TUNING_VALUE(136, 0x1d0, radiusSteering.capturedAngleRadiusScale),
         TUNING_VALUE(138, 0x1b8, radiusSteering.inputSteerRadiusScale),
         TUNING_VALUE(139, 0x19c, radiusSteering.steerTorqueSpeedScale),
         TUNING_VALUE(140, 0x200, gearedDrive.slipRatioScale),
@@ -140,7 +143,6 @@ constexpr TuningValue<float> Reals[] = {
         TUNING_VALUE(210, 0xb0, gearedDrive.slippingSideFrictionScale),
         TUNING_VALUE(215, 0xc0, slipResponse.longitudinalTorqueScale),
         TUNING_VALUE(220, 0xa4, gearedDrive.lateralForceScale),
-        TUNING_VALUE(229, 0xc4, radiusSteering.steerAngleLimit),
         TUNING_VALUE(231, 0x98, gearedDrive.sideForceToDriveTorqueScale),
         TUNING_VALUE(232, 0x9c, gearedDrive.slippingSteerTorqueScale),
         TUNING_VALUE(233, 0x74, steering.assistFullSpeed),
@@ -167,6 +169,18 @@ constexpr TuningValue<std::uint32_t> Naturals[] = {
         TUNING_VALUE(144, 0x1e8, slipResponse.lateralSlowDownTickWindow),
         TUNING_VALUE(151, 0x2a8, gearedDrive.burnout.exitDurationTicks),
         TUNING_VALUE(162, 0x298, gearedDrive.burnout.durationTicks),
+};
+
+constexpr TuningValue<ReplayVehicleHandlingModel> Models[] = {
+        TUNING_VALUE(235, 0x354, handlingModel),
+};
+
+constexpr TuningValue<ReplayVehicleWheelForceMode> WheelModels[] = {
+        TUNING_VALUE(219, 0x350, wheelForceMode),
+};
+
+constexpr TuningValue<bool> Switches[] = {
+        TUNING_VALUE(213, 0x80, slipResponse.slipSlowdownEnabled),
 };
 
 constexpr TuningValue<Curve> Curves[] = {
@@ -207,6 +221,12 @@ constexpr TuningValue<std::vector<float>> Lists[] = {
 };
 
 #undef TUNING_VALUE
+
+// Numbers of the tuning that nothing in the game's car reads.
+constexpr std::uint16_t Unused[] = {
+        88,  89,  91,  97,  98,  99,  100, 102, 106, 107, 108, 109, 110,
+        111, 117, 124, 132, 133, 142, 148, 149, 211, 214, 218, 221, 222,
+        223, 224, 229, 230, 240, 241, 244, 245, 255, 256};
 
 // The parameters that are not numbers of the car's tuning.
 enum Parameter : std::uint16_t {
@@ -345,6 +365,12 @@ void Reset(std::uint16_t number, const RaceCarSetup &original,
         real->of(car.tuning) = real->of(from);
     } else if (const auto *natural = Find(Naturals, number)) {
         natural->of(car.tuning) = natural->of(from);
+    } else if (const auto *model = Find(Models, number)) {
+        model->of(car.tuning) = model->of(from);
+    } else if (const auto *model = Find(WheelModels, number)) {
+        model->of(car.tuning) = model->of(from);
+    } else if (const auto *isOn = Find(Switches, number)) {
+        isOn->of(car.tuning) = isOn->of(from);
     } else if (const auto *curve = Find(Curves, number)) {
         curve->of(car.tuning) = curve->of(from);
     } else if (const auto *list = Find(Lists, number)) {
@@ -371,6 +397,9 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
                                   Bits(entry.of(right.tuning));
                        }) &&
            std::all_of(std::begin(Naturals), std::end(Naturals), same) &&
+           std::all_of(std::begin(Models), std::end(Models), same) &&
+           std::all_of(std::begin(WheelModels), std::end(WheelModels), same) &&
+           std::all_of(std::begin(Switches), std::end(Switches), same) &&
            std::all_of(std::begin(Curves), std::end(Curves),
                        [&](const auto &entry) {
                            return Same(entry.of(left.tuning),
@@ -388,6 +417,7 @@ RaceCarSetup AnyRaceCar() {
     car.linearSpeedCap = 1.0f;
     for (const auto &entry : Reals) entry.of(car.tuning) = 1.0f;
     for (const auto &entry : Naturals) entry.of(car.tuning) = 1u;
+    for (const auto &entry : Switches) entry.of(car.tuning) = true;
     ReplayTuningCurveDefinition curve;
     curve.keys.push_back({0.0f, 1.0f});
     for (const auto &entry : Curves) entry.of(car.tuning) = curve;
@@ -454,6 +484,28 @@ bool Apply(const TMUnlimiterParameterChange &change,
         if (change.operation == Operation::Set) value = change.natural;
         if (change.operation == Operation::Multiply) {
             value = Multiply(natural->of(from), change.value);
+        }
+        return true;
+    }
+    const auto choose = [&](const auto &choices) {
+        const auto *choice = Find(choices, number);
+        if (choice == nullptr) return false;
+        auto &value = choice->of(car.tuning);
+        using Choice = std::remove_reference_t<decltype(value)>;
+        if (change.operation == Operation::Set) {
+            value = static_cast<Choice>(change.natural);
+        }
+        if (change.operation == Operation::Multiply) {
+            value = static_cast<Choice>(
+                    Multiply(static_cast<std::uint32_t>(choice->of(from)),
+                             change.value));
+        }
+        return true;
+    };
+    if (choose(Models) || choose(WheelModels)) return true;
+    if (const auto *isOn = Find(Switches, number)) {
+        if (change.operation == Operation::Set) {
+            isOn->of(car.tuning) = change.natural != 0u;
         }
         return true;
     }
@@ -588,7 +640,9 @@ bool Apply(const TMUnlimiterParameterChange &change,
         return true;
     default:
         return (number >= FirstSoundVolume && number <= LastSoundVolume) ||
-               (number >= FirstDayTime && number <= LastDayTime);
+               (number >= FirstDayTime && number <= LastDayTime) ||
+               std::find(std::begin(Unused), std::end(Unused), number) !=
+                       std::end(Unused);
     }
 }
 
@@ -630,6 +684,17 @@ bool ReadTuningWord(const ReplayVehicleTuningDefinition &tuning,
         *word = entry.of(from);
         return true;
     }
+    const auto read = [&](const auto &choice) {
+        if (choice.offset != offset) return false;
+        *word = static_cast<std::uint32_t>(choice.of(from));
+        return true;
+    };
+    if (read(Models[0]) || read(WheelModels[0])) return true;
+    for (const auto &entry : Switches) {
+        if (entry.offset != offset) continue;
+        *word = entry.of(from) ? 1u : 0u;
+        return true;
+    }
     return false;
 }
 
@@ -643,6 +708,18 @@ bool WriteTuningWord(std::uint32_t offset, std::uint32_t word,
     for (const auto &entry : Naturals) {
         if (entry.offset != offset) continue;
         entry.of(tuning) = word;
+        return true;
+    }
+    const auto write = [&](const auto &choice) {
+        if (choice.offset != offset) return false;
+        auto &value = choice.of(tuning);
+        value = static_cast<std::remove_reference_t<decltype(value)>>(word);
+        return true;
+    };
+    if (write(Models[0]) || write(WheelModels[0])) return true;
+    for (const auto &entry : Switches) {
+        if (entry.offset != offset) continue;
+        entry.of(tuning) = word != 0u;
         return true;
     }
     return false;

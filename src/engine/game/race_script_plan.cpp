@@ -311,6 +311,7 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
             FOREVERVALIDATOR_SCRIPT_PROPERTIES(FV_SCRIPT_PROPERTY)
 #undef FV_SCRIPT_PROPERTY
     };
+    // The host refuses those that are not simulated.
     std::vector<std::uint32_t> offsets;
     const auto use = [&offsets](std::uint32_t offset) {
         if (std::find(offsets.begin(), offsets.end(), offset) ==
@@ -321,7 +322,6 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
     for (const HostFunction function : scripts.functions) {
         const TuningFunction numbers = TuningFunctionOf(function);
         std::uint32_t word = 0u;
-        // The host refuses those that are not simulated.
         if (numbers.offset == TuningFunction::None ||
             !ReadTuningWord({}, numbers.offset, &word)) {
             continue;
@@ -334,8 +334,10 @@ std::vector<std::uint32_t> TuningOffsets(const TMUnlimiterMapScripts &scripts) {
         const std::string type = property.type;
         if (type != "VehicleCarTuning") continue;
         const std::string name = type + "." + property.name;
+        std::uint32_t word = 0u;
         if (std::find(scripts.properties.begin(), scripts.properties.end(),
-                      name) != scripts.properties.end()) {
+                      name) != scripts.properties.end() &&
+            ReadTuningWord({}, property.offset, &word)) {
             use(property.offset);
         }
     }
