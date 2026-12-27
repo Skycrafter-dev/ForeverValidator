@@ -93,11 +93,22 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
             Detect(P.w, s.pos, Rpost, s.absorb, contacts);
         else
             DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
+#if !defined(__HIPCC__)
+    } else if (kOnlySetups && P.w.stats == nullptr && P.w.repeat == 1) {
+        // Not DetectAt: with the code for spheres and the measurements in it, such a map's search ran 21% slower on an RTX 5060.
+        // (AMD keeps its call: its scratch sizes and speed were measured with it.)
+        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+#endif
     } else if (kOnlySetups && P.shapes != nullptr) {
         DetectScaled(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
     } else if (kClips && !kOnlySetups && P.clips != nullptr && P.clips->blocks != nullptr &&
                DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, Rpost, contacts)) {
         // (with the blocks that move)
+#if !defined(__HIPCC__)
+    } else if (kClips && !kOnlySetups && P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1) {
+        // No car has spheres: the collision without them, as above (17% faster on a map with a moving block, RTX 5060).
+        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+#endif
     } else if (kClips && !kOnlySetups && P.shapes != nullptr) {
         DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
     } else {

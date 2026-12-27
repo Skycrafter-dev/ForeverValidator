@@ -247,6 +247,10 @@ FV_RACE_CLIP_HD inline bool WaitForFrame(const RaceClipTables &tables,
     return false;
 }
 
+// CarsChange: whether an action of the map can put another car in place of the
+// one there is. False only leaves out work that such a map does not have, for
+// graphics cards: a list written at a changing index costs them memory.
+template <bool CarsChange = true>
 FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
                                 std::uint32_t action,
                                 RaceClipProgress &progress, GmVec3 &speed,
@@ -268,13 +272,15 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     update.setup = update.setup || progress.setup != before;
     if (tables.carChangesOfAction == nullptr) return;
     const RaceCarChanges &changes = tables.carChangesOfAction[entry];
-    for (std::uint32_t index = 0u; index < changes.count; ++index) {
-        // The car at the end is what counts if there are too many.
-        const std::uint32_t slot =
-                update.carChangeCount < MaximumCarChanges
-                        ? update.carChangeCount++
-                        : MaximumCarChanges - 1u;
-        update.carChanges[slot] = tables.carChanges[changes.first + index];
+    if constexpr (CarsChange) {
+        for (std::uint32_t index = 0u; index < changes.count; ++index) {
+            // The car at the end is what counts if there are too many.
+            const std::uint32_t slot =
+                    update.carChangeCount < MaximumCarChanges
+                            ? update.carChangeCount++
+                            : MaximumCarChanges - 1u;
+            update.carChanges[slot] = tables.carChanges[changes.first + index];
+        }
     }
     // Another car comes without it.
     if (changes.count != 0u ||
@@ -347,8 +353,8 @@ struct ScriptHost {
 };
 
 // Without Scripts: for a map whose clips have none, whose code then has nothing
-// of them either.
-template<bool Scripts = true>
+// of them either. CarsChange: as for Run.
+template<bool Scripts = true, bool CarsChange = true>
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
         const RaceClipTables &tables, const GmVec3 &position, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress,
@@ -383,8 +389,8 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
             return update;
         }
     }
-    Run(tables, static_cast<std::uint32_t>(clip), progress, body.speed,
-        update);
+    Run<CarsChange>(tables, static_cast<std::uint32_t>(clip), progress,
+                    body.speed, update);
     return update;
 }
 
@@ -419,6 +425,7 @@ FV_RACE_CLIP_HD inline GmVec3 CarPoint(const RaceClipTables &tables,
                     car.translation.z};
 }
 
+template <bool CarsChange = true>
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
         const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
@@ -443,7 +450,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
                                                  ? group.inside
                                                  : group.enter;
             if (action != RaceTriggerGroup::NoAction) {
-                Run(tables, action, after, afterSpeed, update);
+                Run<CarsChange>(tables, action, after, afterSpeed, update);
             }
             after.started |= bit;
         }
@@ -455,7 +462,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
         const RaceTriggerGroup &group = tables.groups[number];
         if (group.leave != RaceTriggerGroup::NoAction &&
             ConditionHolds(group.condition, speedKmh, raceTimeMs, 0u)) {
-            Run(tables, group.leave, after, afterSpeed, update);
+            Run<CarsChange>(tables, group.leave, after, afterSpeed, update);
         }
     }
     const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
@@ -489,17 +496,18 @@ FV_RACE_CLIP_HD inline void ResetRaceClips(const RaceClipTables &tables,
 
 // The end of a race tick, or a respawn: the car is at the checkpoint for the
 // frames before its next physics step. Changes the car's body; the caller does
-// what else has to be done to the car. Scripts: as for AdvanceClips.
-template<bool Scripts = true>
+// what else has to be done to the car. Scripts, CarsChange: as for
+// AdvanceClips.
+template<bool Scripts = true, bool CarsChange = true>
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceRaceClips(
         const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress,
         RaceClipBody &body) {
     if (tables.boxCount != 0u) {
-        return race_clips::AdvanceTriggers(tables, car, speedKmh, raceTimeMs,
-                                           progress, body.speed);
+        return race_clips::AdvanceTriggers<CarsChange>(
+                tables, car, speedKmh, raceTimeMs, progress, body.speed);
     }
-    const RaceCarUpdate update = race_clips::AdvanceClips<Scripts>(
+    const RaceCarUpdate update = race_clips::AdvanceClips<Scripts, CarsChange>(
             tables, car.translation, speedKmh, raceTimeMs, progress, body);
     // A frame counts the time since the one before with the speed that the one
     // before showed.

@@ -192,7 +192,12 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     const float speedKmh = race_clips::Dot(pose.rotation.basisZ, body.speed) * 3.6f;
     const std::uint16_t before = state.setup;
     RaceClipProgress progress = ProgressOf(clips, state);
-    const RaceCarUpdate update = AdvanceRaceClips<!kOnlySetups>(clips.tables, pose, speedKmh, raceTimeMs, progress, body);
+#if defined(__HIPCC__)
+    constexpr bool kCarsChange = true;   // AMD keeps the form its speed was measured with
+#else
+    constexpr bool kCarsChange = !kOnlySetups;
+#endif
+    const RaceCarUpdate update = AdvanceRaceClips<!kOnlySetups, kCarsChange>(clips.tables, pose, speedKmh, raceTimeMs, progress, body);
     SetProgress(clips, state, progress);
     car.replaced = false;
     car.placed = !kOnlySetups && (body.position.x != car.pos[0] || body.position.y != car.pos[1] || body.position.z != car.pos[2]);
