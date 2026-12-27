@@ -30,6 +30,8 @@ struct RecordedDrive {
     // RaceClipPlan::scriptDraws and scriptStart.
     std::vector<std::uint16_t> scriptDraws;
     std::shared_ptr<const std::vector<std::uint32_t>> scriptStart;
+    // Whether the map's scripts did something in it that is not simulated.
+    bool scriptsStopped = false;
     // Whether the drive gives every recorded position that was looked at.
     bool repeats = false;
 };

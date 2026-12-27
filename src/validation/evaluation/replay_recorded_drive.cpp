@@ -154,6 +154,8 @@ struct DriveRun {
     // Then also the samples up to which the car has passed as many checkpoints
     // as recorded.
     std::size_t passedSamples = 0u;
+    // RecordedDrive::scriptsStopped.
+    bool scriptsStopped = false;
 
     std::uint32_t FinishMissedByMs() const {
         return finishLateMs.has_value()
@@ -238,6 +240,7 @@ public:
         drive.bodyAsOnGround = definition_.raceClips.bodyAsOnGround;
         drive.scriptDraws = draws_;
         drive.scriptStart = definition_.raceClips.scriptStart;
+        drive.scriptsStopped = best.scriptsStopped;
         drive.repeats = Repeats(best);
         return drive;
     }
@@ -2596,7 +2599,7 @@ private:
         std::string key;
         for (std::size_t index = scripts::ScriptMemory::HeaderWords;
              index < memory.size(); ++index) {
-            if (index >= race && index < made && index != clip) continue;
+            if (!taken(index)) continue;
             char bytes[sizeof(std::uint32_t)];
             std::memcpy(bytes, &memory[index], sizeof(bytes));
             key.append(bytes, sizeof(bytes));

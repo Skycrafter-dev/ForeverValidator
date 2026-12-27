@@ -92,6 +92,8 @@ public:
     bool RespawnByScript(ReplayVehicleBody &body);
     const GmIso4 &SpawnLocation(bool respawn) const;
     void SetSpawnLocation(bool respawn, const GmIso4 &location);
+    // Where scripts put the start in an earlier try, which holds for this one.
+    std::optional<GmIso4> TakeScriptSpawn(const ReplayControlTick &tick);
 
     std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
     void SetGravity(const GmVec3 &gravity) { gravity_ = gravity; }
