@@ -195,6 +195,8 @@ public:
             std::size_t begin,
             std::size_t count);
     std::optional<ReplaySimulationStateView> CurrentState() const;
+    // Where the last tick started from, as a recording has it.
+    GmVec3 RecordedPosition() const;
     // Each tick's contact check poses in CurrentState (CPU backends).
     void SetRecordContactChecks(bool record);
     std::optional<float> IntersectStaticSegment(

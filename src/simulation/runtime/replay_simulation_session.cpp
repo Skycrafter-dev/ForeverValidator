@@ -2150,6 +2150,11 @@ void ReplaySimulationSession::SetRecordContactChecks(bool record) {
     if (impl->instance.runtime) impl->instance.runtime->SetRecordContactChecks(record);
 }
 
+GmVec3 ReplaySimulationSession::RecordedPosition() const {
+    return impl->instance.runtime ? impl->instance.runtime->RecordedPosition()
+                                  : GmVec3{};
+}
+
 std::optional<ReplaySimulationStateView>
 ReplaySimulationSession::CurrentState() const {
     if (!impl->instance.runtime) {

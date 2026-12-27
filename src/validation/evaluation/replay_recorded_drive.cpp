@@ -759,18 +759,33 @@ private:
         }
     }
 
+    // Whether the car is where the recording has it when a tick starts.
+    bool IsAsRecorded(const ReplaySimulationInstanceClone &state,
+                      std::size_t tick) {
+        const GmVec3 &recorded = *plan_.ticks[tick].comparisonTarget;
+        const auto same = [&](const GmVec3 &position) {
+            return position.x == recorded.x && position.y == recorded.y &&
+                   position.z == recorded.z;
+        };
+        if (same(state.runtime.body.currentState.position)) return true;
+        // Scripts can move the car in the frame before the tick.
+        if (definition_.raceClips.scripts == nullptr ||
+            !session_.PrepareRuntimeCloneRestore(state)) {
+            return false;
+        }
+        session_.RestoreRuntimeClone(state);
+        return session_.AdvanceIncremental(plan_.ticks, tick, 1u).result ==
+                       ReplaySimulationRunResult::Success &&
+               same(session_.RecordedPosition());
+    }
+
     void DropInexact(std::vector<MotionDrive> &drives, std::size_t sample) {
-        const GmVec3 &recorded = *plan_.ticks[samples_[sample]].comparisonTarget;
         drives.erase(
                 std::remove_if(
                         drives.begin(), drives.end(),
                         [&](const MotionDrive &drive) {
-                            const GmVec3 &position =
-                                    drive.state->runtime.body.currentState
-                                            .position;
-                            return position.x != recorded.x ||
-                                   position.y != recorded.y ||
-                                   position.z != recorded.z;
+                            return !IsAsRecorded(*drive.state,
+                                                 samples_[sample]);
                         }),
                 drives.end());
         // First those with the fewest ticks that shared a frame.
@@ -851,8 +866,18 @@ private:
                 run.crossings.push_back(before);
             }
             // A respawn comes before the recorded position.
+            const bool scripted = definition_.raceClips.scripts != nullptr;
+            // Scripts can move the car in the frame before the tick starts.
+            if (scripted) {
+                if (session_.AdvanceIncremental(plan_.ticks, end, 1u).result !=
+                    ReplaySimulationRunResult::Success) {
+                    break;
+                }
+                ++tick;
+            }
             const GmVec3 position =
-                    plan_.ticks[end].actions.respawnAtCheckpointCount != 0u &&
+                    scripted ? session_.RecordedPosition()
+                    : plan_.ticks[end].actions.respawnAtCheckpointCount != 0u &&
                                     now->race.playerSpawnLocation.has_value()
                             ? now->race.player.Info()
                                       .CurrentSpawnLocation()
@@ -869,8 +894,7 @@ private:
                 // The car's way is known not to change with the scripts then.
                 if (onlyFinish_) break;
             }
-            if (!definition_.blockPeriodsMs.empty() ||
-                definition_.raceClips.scripts != nullptr) {
+            if (!definition_.blockPeriodsMs.empty() || scripted) {
                 run.recent.push_back({run.exactSamples, now});
                 if (run.recent.size() > MotionSamplesBack) {
                     run.recent.erase(run.recent.begin());
@@ -1612,12 +1636,8 @@ private:
             tick = samples_[sample];
             drives.clear();
             if (after.size() > MostDrawnDrives) break;
-            const GmVec3 &recorded = *plan_.ticks[tick].comparisonTarget;
             for (auto &[key, drive] : after) {
-                const GmVec3 &position =
-                        drive.state->runtime.body.currentState.position;
-                if (position.x == recorded.x && position.y == recorded.y &&
-                    position.z == recorded.z &&
+                if (IsAsRecorded(*drive.state, tick) &&
                     (!drive.state->race.progress.raceCompleted ||
                      sample + 1u == samples_.size())) {
                     drives.push_back(std::move(drive));

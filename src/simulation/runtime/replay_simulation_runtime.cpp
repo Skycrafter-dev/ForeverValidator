@@ -1182,6 +1182,10 @@ ReplayDynaFrameState ReplaySimulationRuntime::CurrentFrame() const {
     return state_->body.CaptureCurrentFrame();
 }
 
+GmVec3 ReplaySimulationRuntime::RecordedPosition() const {
+    return state_->body.CaptureWriteState().position;
+}
+
 ReplayVehicleControlState ReplaySimulationRuntime::CurrentControls() const {
     const CSceneVehicleCar::SControlInput input =
             state_->vehicle.Car().ControlInput();
