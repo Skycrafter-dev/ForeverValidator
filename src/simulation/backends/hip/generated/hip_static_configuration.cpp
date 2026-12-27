@@ -1,6 +1,7 @@
 // Generated from src/simulation/backends/cuda/cuda_static_configuration.cpp by tools/hipify_backend.py. Do not edit.
 #include "hip/hip_runtime.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
+#include "simulation/backends/hip/generated/hip_clear_padding.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,17 +24,6 @@ constexpr std::uint64_t FnvPrime = 1099511628211ull;
 std::size_t Align(std::size_t value) {
     return (value + ConfigurationAlignment - 1u) &
            ~(ConfigurationAlignment - 1u);
-}
-
-template<typename T>
-void ClearPadding(T &value) {
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_clear_padding)
-    __builtin_clear_padding(&value);
-#endif
-#elif defined(__GNUC__) && __GNUC__ >= 12
-    __builtin_clear_padding(&value);
-#endif
 }
 
 template<typename T>
