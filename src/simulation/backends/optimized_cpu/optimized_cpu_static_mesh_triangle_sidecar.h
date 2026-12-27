@@ -17,9 +17,26 @@ struct OptimizedCpuStaticMeshTriangleData {
     std::array<GmVec3, 3> edgeDirections{};
     std::array<GmVec3, 3> edgeNormals{};
     GmVec3 normal{};
-    GmVec3 geometricNormal{};
     GmLocalMaterialIndex material;
 };
+
+// A triangle's plane in the mesh's space, to tell cheaply that something is
+// out of its reach.
+struct OptimizedCpuStaticMeshTrianglePlane {
+    // Of unit length; zero for a triangle without an area.
+    GmVec3 normal{};
+    // How much farther off than its points the plane can be within reach of
+    // the triangle: narrow triangles tilt with the rounding of their points.
+    float slack = 0.0f;
+};
+
+// How far a rotation's columns may be from unit length and right angles.
+inline constexpr float OptimizedCpuRotationTolerance = 2.0e-4f;
+
+// How far off the exact collision's points can be from those of a mesh at this
+// place, for queries up to this far from the origin; 0 if the place is no
+// rigid motion. A triangle's plane needs its slack times as much.
+float OptimizedCpuMeshPointMargin(const GmIso4 &meshIso, float extent) noexcept;
 
 struct OptimizedCpuStaticMeshDirectTrianglePosting {
     GmBoxAligned bounds{};
@@ -97,6 +114,11 @@ public:
         return triangles_[triangleIndex];
     }
 
+    const OptimizedCpuStaticMeshTrianglePlane &PlaneAt(
+            u32 triangleIndex) const noexcept {
+        return planes_[triangleIndex];
+    }
+
     bool DirectCandidateTriangleSpan(
             const GmBoxAligned &query,
             OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
@@ -154,6 +176,7 @@ private:
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
     std::vector<OptimizedCpuStaticMeshTriangleData> triangles_;
+    std::vector<OptimizedCpuStaticMeshTrianglePlane> planes_;
     std::vector<OptimizedCpuStaticMeshDirectTrianglePosting>
             directTrianglePostings_;
     OptimizedCpuStaticUniformGrid triangleGrid_;

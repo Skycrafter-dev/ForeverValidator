@@ -332,88 +332,39 @@ FV_E012_ALWAYS_INLINE bool BoundsIntersect(
              std::fabs(candidate.center.x - query.center.x));
 }
 
-FV_E012_ALWAYS_INLINE bool CanUseEllipsoidPlaneCertificate(
-        const GmIso4 &ellipsoidToMesh,
-        const GmVec3 &radii) {
-    const double determinant =
-            static_cast<double>(ellipsoidToMesh.rotation.basisX.x) *
-                    (static_cast<double>(ellipsoidToMesh.rotation.basisY.y) *
-                             ellipsoidToMesh.rotation.basisZ.z -
-                     static_cast<double>(ellipsoidToMesh.rotation.basisY.z) *
-                             ellipsoidToMesh.rotation.basisZ.y) -
-            static_cast<double>(ellipsoidToMesh.rotation.basisY.x) *
-                    (static_cast<double>(ellipsoidToMesh.rotation.basisX.y) *
-                             ellipsoidToMesh.rotation.basisZ.z -
-                     static_cast<double>(ellipsoidToMesh.rotation.basisX.z) *
-                             ellipsoidToMesh.rotation.basisZ.y) +
-            static_cast<double>(ellipsoidToMesh.rotation.basisZ.x) *
-                    (static_cast<double>(ellipsoidToMesh.rotation.basisX.y) *
-                             ellipsoidToMesh.rotation.basisY.z -
-                     static_cast<double>(ellipsoidToMesh.rotation.basisX.z) *
-                             ellipsoidToMesh.rotation.basisY.y);
-    return 0.0 < determinant &&
-           0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z;
-}
-
-FV_E012_ALWAYS_INLINE int EllipsoidTrianglePlaneRejection(
+// Whether the triangle's plane tells that the ellipsoid cannot touch it: it is
+// behind the triangle, or too far in front of it. The margin leaves room for
+// the rounding of the exact test (OptimizedCpuMeshPointMargin).
+FV_E012_ALWAYS_INLINE bool EllipsoidMissesTrianglePlane(
         const GmIso4 &ellipsoidToMesh,
         const GmVec3 &radii,
-        const OptimizedCpuStaticMeshTriangleData &triangle) {
-    const GmVec3 &normal = triangle.geometricNormal;
-    const GmVec3 &vertex = triangle.vertices[0];
-    const double relativeX =
-            static_cast<double>(ellipsoidToMesh.translation.x) - vertex.x;
-    const double relativeY =
-            static_cast<double>(ellipsoidToMesh.translation.y) - vertex.y;
-    const double relativeZ =
-            static_cast<double>(ellipsoidToMesh.translation.z) - vertex.z;
-    const double distance =
-            (relativeX * normal.x + relativeY * normal.y) +
-            relativeZ * normal.z;
-    const double localNormalX =
-            (static_cast<double>(ellipsoidToMesh.rotation.basisX.x) * normal.x +
-             static_cast<double>(ellipsoidToMesh.rotation.basisX.y) * normal.y) +
-            static_cast<double>(ellipsoidToMesh.rotation.basisX.z) * normal.z;
-    const double localNormalY =
-            (static_cast<double>(ellipsoidToMesh.rotation.basisY.x) * normal.x +
-             static_cast<double>(ellipsoidToMesh.rotation.basisY.y) * normal.y) +
-            static_cast<double>(ellipsoidToMesh.rotation.basisY.z) * normal.z;
-    const double localNormalZ =
-            (static_cast<double>(ellipsoidToMesh.rotation.basisZ.x) * normal.x +
-             static_cast<double>(ellipsoidToMesh.rotation.basisZ.y) * normal.y) +
-            static_cast<double>(ellipsoidToMesh.rotation.basisZ.z) * normal.z;
-    const double scaledX = static_cast<double>(radii.x) * localNormalX;
-    const double scaledY = static_cast<double>(radii.y) * localNormalY;
-    const double scaledZ = static_cast<double>(radii.z) * localNormalZ;
-    const double supportSquared =
-            (scaledX * scaledX + scaledY * scaledY) + scaledZ * scaledZ;
-    if (!std::isfinite(distance) || !std::isfinite(supportSquared) ||
-        supportSquared < 0.0) {
-        return 0;
+        const GmVec3 &vertex,
+        const OptimizedCpuStaticMeshTrianglePlane &plane,
+        float margin) {
+    const auto alongNormal = [&](double x, double y, double z) {
+        return (x * plane.normal.x + y * plane.normal.y) + z * plane.normal.z;
+    };
+    const GmVec3 &center = ellipsoidToMesh.translation;
+    const double height = alongNormal(
+            static_cast<double>(center.x) - vertex.x,
+            static_cast<double>(center.y) - vertex.y,
+            static_cast<double>(center.z) - vertex.z);
+    const double slack = static_cast<double>(margin) * plane.slack;
+    if (height < -slack) {
+        return true;
     }
-
-    constexpr double guardScale =
-            256.0 * std::numeric_limits<float>::epsilon();
-    if (0.0 < distance) {
-        const double guardedDistance =
-                distance * (1.0 - guardScale) - guardScale;
-        const double guardedSupportSquared =
-                supportSquared *
-                ((1.0 + guardScale) * (1.0 + guardScale));
-        if (0.0 < guardedDistance &&
-            guardedSupportSquared < guardedDistance * guardedDistance) {
-            return 1;
-        }
-        return 0;
+    const double gap = height - slack;
+    if (!(0.0 < gap)) {
+        return false;
     }
-    const double magnitude = -distance;
-    const double guardedMagnitude =
-            magnitude * (1.0 - guardScale) - guardScale;
-    return 0.0 < guardedMagnitude &&
-                   guardScale * guardScale * supportSquared <
-                           guardedMagnitude * guardedMagnitude
-            ? -1
-            : 0;
+    const GmMat3 &axes = ellipsoidToMesh.rotation;
+    const double reachX = radii.x *
+            alongNormal(axes.basisX.x, axes.basisX.y, axes.basisX.z);
+    const double reachY = radii.y *
+            alongNormal(axes.basisY.x, axes.basisY.y, axes.basisY.z);
+    const double reachZ = radii.z *
+            alongNormal(axes.basisZ.x, axes.basisZ.y, axes.basisZ.z);
+    return (reachX * reachX + reachY * reachY) + reachZ * reachZ < gap * gap;
 }
 
 struct SInlineSphereMeshCollide {
@@ -833,8 +784,8 @@ int RunInlineEllipsoidMeshQuery(
     const GmVec3 zero = {0.0f, 0.0f, 0.0f};
     const GmBoxAligned ellipsoidBox = TransformBox(
             {zero, radii}, ellipsoidToMesh);
-    const bool canUsePlaneCertificate =
-            CanUseEllipsoidPlaneCertificate(ellipsoidToMesh, radii);
+    const float planeMargin =
+            OptimizedCpuMeshPointMargin(ellipsoidToMesh, 0.0f);
 
     const GmIso4 meshToEllipsoid = Inverse(ellipsoidToMesh);
     GmIso4 meshToUnitSphereTransform = meshToEllipsoid;
@@ -901,13 +852,14 @@ int RunInlineEllipsoidMeshQuery(
                     staticTriangles == nullptr
                     ? nullptr
                     : &staticTriangles->TriangleAt(triangleIndex);
-            if (staticTriangle != nullptr && canUsePlaneCertificate) {
-                const int planeRejection =
-                        EllipsoidTrianglePlaneRejection(
-                                ellipsoidToMesh, radii, *staticTriangle);
-                if (planeRejection != 0) {
-                    continue;
-                }
+            if (staticTriangle != nullptr && planeMargin != 0.0f &&
+                EllipsoidMissesTrianglePlane(
+                        ellipsoidToMesh,
+                        radii,
+                        staticTriangle->vertices[0],
+                        staticTriangles->PlaneAt(triangleIndex),
+                        planeMargin)) {
+                continue;
             }
             const GmVec3 verticesUnit[3] = {
                 TransformPoint(meshToUnitSphereTransform,
