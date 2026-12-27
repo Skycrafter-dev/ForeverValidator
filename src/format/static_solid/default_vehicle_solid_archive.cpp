@@ -177,6 +177,20 @@ bool AddTreeDefinition(
     return true;
 }
 
+// The box that TMUnlimiter keeps of a car: around the boxes of its parts that
+// can be touched, each one as it is stored, without the places of the parts it
+// belongs to. The part they all belong to holds what is drawn as well.
+void AddPartBoxes(const CPlugTree &tree, GmBoxAligned &box) {
+    if (!tree.State().collisionEnabled) return;
+    if ((tree.UsesLocation() || tree.Surface() != nullptr) &&
+        tree.Box().halfExtents.x >= 0.0f) {
+        box.AddValidPlugTreeBox(tree.Box());
+    }
+    for (unsigned long index = 0u; index < tree.GetChildCount(); ++index) {
+        AddPartBoxes(*tree.GetChild(index), box);
+    }
+}
+
 bool ExtractWheelDefinitions(
         const StaticSolidArchiveLoadSession &archive,
         CPlugTree *collisionRoot,
@@ -222,9 +236,12 @@ bool ExtractWheelDefinitions(
                 })) {
         return false;
     }
-    // The shapes have their boxes now, so the box of the whole car is right.
+    // The shapes have their boxes now, so those of the parts are right.
     collisionRoot->UpdateBoundingBox(0);
-    definitions.collisionModel.SetSolidBox(collisionRoot->Box());
+    GmBoxAligned box;
+    box.halfExtents.x = -1.0f;
+    AddPartBoxes(*collisionRoot, box);
+    definitions.collisionModel.SetSolidBox(box);
     return definitions.IsComplete();
 }
 
