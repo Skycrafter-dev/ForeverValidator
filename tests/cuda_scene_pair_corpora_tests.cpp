@@ -12,7 +12,10 @@
 #include <vector>
 
 #include "engine/core/cmw_nod.h"
+#include "engine/physics/collision/hms_collision_manager.h"
+#include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_item.h"
+#include "engine/physics/dynamics/scaled_corpus_location.h"
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/physics/geometry/plug_surface.h"
 #include "engine/rendering/plug_tree.h"
@@ -170,6 +173,99 @@ void Movers() {
           "a map without movers holds nothing of them");
 }
 
+bool Same(const GmVec3 &a, const GmVec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+// Blocks with a scale (TMUnlimiter): their surfaces lie where the CPU's static tree has them, to the last digit.
+void ScaledBlocks() {
+    const auto leaf = [](const Box &box) {
+        auto shape = std::make_unique<GmSurfBox>();
+        shape->center = box.center;
+        shape->halfExtents = box.halfExtents;
+        CMwNodRef<CPlugSurfaceGeom> geometry = MakeMwNod<CPlugSurfaceGeom>();
+        geometry->SetGmSurf(std::move(shape));
+        geometry->ComputeBoundingBox();
+        CMwNodRef<CPlugSurface> surface = MakeMwNod<CPlugSurface>();
+        surface->SetGeometry(geometry.Get());
+        auto tree = std::make_unique<CPlugTree>();
+        tree->SetCollisionEnabled(true);
+        tree->SetSurface(surface.Get());
+        return tree;
+    };
+    // One part turned twice, one turned a little and one as it is.
+    GmIso4 turned;
+    turned.SetIdentity();
+    turned.RotateY(0.6f);
+    turned.translation = {3.0f, 1.0f, -7.0f};
+    auto inner = leaf({{1.0f, 2.0f, 3.0f}, {4.0f, 1.0f, 2.0f}});
+    inner->SetLocation(turned);
+    auto outer = leaf({{0.0f, 1.0f, 0.0f}, {3.0f, 0.5f, 6.0f}});
+    outer->SetLocation(turned);
+    outer->AddOwnedChild(std::move(inner));
+    auto root = std::make_unique<CPlugTree>();
+    root->SetCollisionEnabled(true);
+    root->AddOwnedChild(std::move(outer));
+    root->AddOwnedChild(leaf({{16.0f, 4.0f, 16.0f}, {16.0f, 4.0f, 16.0f}}));
+    CMwNodRef<CPlugSolid> solid = MakeMwNod<CPlugSolid>();
+    solid->SetOwnedTree(std::move(root), 1);
+    solid->CollisionTree()->UpdateBoundingBox(1u);
+
+    GmIso4 placed;
+    placed.SetIdentity();
+    placed.translation = {320.0f, 48.0f, 96.0f};
+    ScaledCorpusLocation scaled;
+    scaled.location = placed;
+    scaled.sign = {1.0f, 1.0f, -1.0f};
+    GmIso4 aside;
+    aside.SetIdentity();
+    aside.RotateY(1.1f);
+    scaled.rotation = aside.rotation;
+
+    for (const bool scales : {false, true}) {
+        scaled.location.rotation = placed.rotation;
+        if (scales) {
+            scaled.location.rotation.basisX.x = 1.5f;
+            scaled.location.rotation.basisY.y = 0.3f;
+            scaled.location.rotation.basisZ.z = 2.2f;
+        }
+        for (const bool turnsAll : {false, true}) {
+            for (const bool boxesAgain : {false, true}) {
+                scaled.turnsAll = turnsAll;
+                scaled.boxesAgain = boxesAgain;
+                StaticSceneModel model(StaticSolidPrototype(solid.Get()), placed, StaticScenePurpose::Environment);
+                CHmsItem::Properties properties;
+                properties.collisionGroup = CHmsItem::ECollisionGroup_Static;
+                properties.collisionStatic = true;
+                model.SetItemProperties(properties);
+                model.SetScaledLocation(scaled);
+                CMwNodRef<CPlugSolid> instance = model.Prototype().CreateInstance();
+                CHmsCorpus corpus;
+                corpus.SetScaledLocation(scaled);
+                std::vector<CHmsCollisionManager::SColOctreeCell> cells;
+                CHmsCollisionManager::SGroup group;
+                group.AddStaticSurfacesFromTree(&corpus, instance->CollisionTree(), scaled.location, nullptr, cells);
+                StaticSceneModelCollection models;
+                Check(models.Add(std::move(model)), "store the scaled model");
+                CudaHostScene scene;
+                Check(BuildCudaHostScene(models, &scene) == CudaSceneBuildResult::Success && scene.Valid(),
+                      "a scene with a scaled block");
+                Check(cells.size() == 3u && scene.surfaces.size() == cells.size(), "every part of the scaled block");
+                bool same = scene.surfaces.size() == cells.size();
+                for (std::size_t index = 0u; same && index < cells.size(); ++index) {
+                    const GmIso4 &ours = scene.surfaces[index].localToWorld;
+                    const GmIso4 &game = cells[index].SurfaceData().location;
+                    same = Same(ours.rotation.basisX, game.rotation.basisX) &&
+                           Same(ours.rotation.basisY, game.rotation.basisY) &&
+                           Same(ours.rotation.basisZ, game.rotation.basisZ) &&
+                           Same(ours.translation, game.translation) &&
+                           Same(scene.surfaces[index].worldBounds.center, cells[index].Bounds().center) &&
+                           Same(scene.surfaces[index].worldBounds.halfExtents, cells[index].Bounds().halfExtents);
+                }
+                Check(same, "a scaled block lies where the CPU has it");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +304,7 @@ int main() {
           "a group with nothing static still has its other corpora");
 
     Movers();
+    ScaledBlocks();
 
     std::printf("%s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

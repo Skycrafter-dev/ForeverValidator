@@ -13,6 +13,7 @@
 #include "engine/physics/collision/hms_collision_types.h"
 #include "engine/scene/scene_vehicle_water_zone.h"
 struct CHmsCorpus;
+struct StaticTreePath;
 struct CHmsZoneDynamic;
 struct CPlugSurface;
 struct CPlugTree;
@@ -51,8 +52,6 @@ struct CHmsCollisionManager {
     };
 
     struct SGroup {
-        struct StaticTreePath;
-
         struct SAgainstGroup {
             SGroup *targetGroup = nullptr;
             const CHmsItem::SHmsCollisionGroupPair *collisionGroupPair = nullptr;

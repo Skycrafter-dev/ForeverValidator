@@ -88,24 +88,32 @@ int main() {
     const CudaStateConversionResult decode =
             forevervalidator::simulation::DecodeCudaCandidateState(
                     encoded, &decoded);
-    if (decode != CudaStateConversionResult::Success ||
-        ReplaySimulationInstanceSemanticHash(original) !=
-                ReplaySimulationInstanceSemanticHash(decoded) ||
-        decoded.runtime.vehicle.raceClips !=
-                original.runtime.vehicle.raceClips ||
-        !decoded.runtime.vehicle.missesControls ||
-        decoded.runtime.vehicle.parkedSetups !=
-                original.runtime.vehicle.parkedSetups ||
-        decoded.runtime.vehicle.raceStartTimeMs != 2600u ||
-        decoded.runtime.vehicle.carScale != 0.5f ||
-        decoded.runtime.vehicle.gravity.x != 1.0f ||
-        decoded.runtime.vehicle.gravity.y != -2.0f ||
-        decoded.runtime.vehicle.gravity.z != 3.0f ||
-        decoded.incrementalRespawnCount != 3u ||
-        decoded.runtime.finishTime != original.runtime.finishTime) {
-        std::cerr << "state round trip changed future-affecting data\n";
+    if (decode != CudaStateConversionResult::Success) {
+        std::cerr << "state decode failed\n";
         return 1;
     }
+    const auto &was = original.runtime;
+    const auto &is = decoded.runtime;
+    const auto kept = [](const char *what, bool same) {
+        if (!same) std::cerr << "state round trip changed " << what << '\n';
+        return same;
+    };
+    bool same = kept("future-affecting data",
+                     ReplaySimulationInstanceSemanticHash(original) ==
+                             ReplaySimulationInstanceSemanticHash(decoded));
+    same &= kept("the race clips",
+                 is.vehicle.raceClips == was.vehicle.raceClips);
+    same &= kept("the car of the race",
+                 is.vehicle.missesControls &&
+                         is.vehicle.parkedSetups == was.vehicle.parkedSetups);
+    same &= kept("the race's start", is.vehicle.raceStartTimeMs == 2600u);
+    same &= kept("the car's size", is.vehicle.carScale == 0.5f);
+    same &= kept("the gravity", is.vehicle.gravity.x == 1.0f &&
+                                        is.vehicle.gravity.y == -2.0f &&
+                                        is.vehicle.gravity.z == 3.0f);
+    same &= kept("the respawns", decoded.incrementalRespawnCount == 3u);
+    same &= kept("the finish time", is.finishTime == was.finishTime);
+    if (!same) return 1;
     ReplaySimulationInstanceClone checkpointBoundary = BuildState();
     checkpointBoundary.race.checkpointSlotsPassed.resize(
             forevervalidator::simulation::CudaCheckpointSlotCapacity);

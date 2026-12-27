@@ -238,9 +238,17 @@ int main() {
                         {27, 1, 1, 0},
                         {40, 4, 2, -3000},
                         {50, 3, 1, 1}};
-                std::stable_sort(
-                        baseline.begin(), baseline.end(),
-                        [](auto a, auto b) { return a.timeMs < b.timeMs; });
+                // (MSVC's stable_sort takes no type aligned beyond 8 bytes)
+                for (auto event = baseline.begin(); event != baseline.end();
+                     ++event) {
+                    std::rotate(
+                            std::upper_bound(
+                                    baseline.begin(), event, *event,
+                                    [](const auto &a, const auto &b) {
+                                        return a.timeMs < b.timeMs;
+                                    }),
+                            event, event + 1);
+                }
                 std::vector<CudaSearchInputEvent> candidate(32), scratch(32);
                 std::copy(baseline.begin(), baseline.end(), candidate.begin());
                 std::uint32_t size =

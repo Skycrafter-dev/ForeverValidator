@@ -1,25 +1,19 @@
 #include "simulation/backends/cuda/cuda_scene_layout.h"
+#include "simulation/backends/cuda/cuda_clear_padding.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 
+#include "engine/physics/collision/static_surface_placement.h"
 #include "engine/scene/plug_solid.h"
 
 namespace forevervalidator::simulation {
 namespace {
-
-template<typename T>
-void ClearPadding(T &value) {
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
-    __builtin_clear_padding(&value);
-#else
-    static_cast<void>(value);
-#endif
-}
 
 class Hash {
 public:
@@ -551,7 +545,9 @@ struct Builder {
     CudaSceneBuildResult AddSurface(
             std::uint32_t actorIndex,
             const CPlugTree &tree,
-            const GmIso4 &pose,
+            GmIso4 pose,
+            const StaticTreePath &path,
+            const std::optional<ScaledCorpusLocation> &scaled,
             bool collisionPathEnabled) {
         if (output.surfaces.size() >= limits.maximumSurfaces) {
             return CudaSceneBuildResult::SurfaceOverflow;
@@ -564,10 +560,19 @@ struct Builder {
         }
         CudaSceneSurface record;
         record.actorIndex = actorIndex;
+        geometry->GetBoundingBox(record.localBounds);
+        // The game tests the box the surface keeps, which TMUnlimiter leaves as
+        // it was on some scaled shapes.
+        if (surface->AllowsStaticCollisionRecordAppend()) {
+            record.localBounds = surface->GeomBox();
+        }
+        record.worldBounds.SetMult(record.localBounds, pose);
+        if (scaled.has_value()) {
+            PlaceScaledSurface(*scaled, path, record.localBounds, pose,
+                               record.worldBounds);
+        }
         record.localToWorld = pose;
         record.worldToLocal.SetInverse(pose);
-        geometry->GetBoundingBox(record.localBounds);
-        record.worldBounds.SetMult(record.localBounds, pose);
         record.primitiveMaterial = geometry->material;
         record.usesSphereContactBuffer =
                 geometry->UsesSphereContactBuffer() != 0;
@@ -627,7 +632,10 @@ struct Builder {
             std::uint32_t actorIndex,
             const CPlugTree &tree,
             const GmIso4 &parentPose,
+            const StaticTreePath *parents,
+            const std::optional<ScaledCorpusLocation> &scaled,
             bool parentCollisionPathEnabled) {
+        const StaticTreePath path{&tree, parents};
         GmIso4 pose;
         tree.ComposeCollisionIso(parentPose, pose);
         const bool collisionPathEnabled =
@@ -643,7 +651,7 @@ struct Builder {
             return !tree.AllowsSurfaceCollision() || surface == nullptr ||
                                    surface->Geometry() == nullptr
                     ? CudaSceneBuildResult::Success
-                    : AddSurface(actorIndex, tree, pose,
+                    : AddSurface(actorIndex, tree, pose, path, scaled,
                                  collisionPathEnabled);
         };
         // The zone tests a static body's surfaces from the leaves on, and a
@@ -664,7 +672,7 @@ struct Builder {
                 continue;
             }
             const CudaSceneBuildResult result =
-                    AddTree(actorIndex, *child, pose,
+                    AddTree(actorIndex, *child, pose, &path, scaled,
                             collisionPathEnabled);
             if (result != CudaSceneBuildResult::Success) {
                 return result;
@@ -740,7 +748,15 @@ struct Builder {
             tree->SetCollisionEnabled(true);
         }
         AddMover(model);
-        return AddTree(actorIndex, *tree, model.WorldIso(), true);
+        // Only a static body's surfaces go elsewhere than its location.
+        const std::optional<ScaledCorpusLocation> scaled =
+                actor.itemProperties.collisionStatic
+                        ? model.ScaledLocation()
+                        : std::nullopt;
+        return AddTree(actorIndex, *tree,
+                       scaled.has_value() ? scaled->location
+                                          : model.WorldIso(),
+                       nullptr, scaled, true);
     }
 };
 

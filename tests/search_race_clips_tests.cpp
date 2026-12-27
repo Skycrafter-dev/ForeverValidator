@@ -70,6 +70,9 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-moving-finish.Replay.Gbx", 0u, 15150u},
         // The other car's own shapes, closest to the finish.
         {"tmunlimiter-20-other-car.Replay.Gbx", 0u, 30520u},
+        // Scaled blocks: their surfaces turn otherwise than their boxes.
+        {"tmunlimiter-20-scaled.Replay.Gbx"},
+        {"tmunlimiter-13-scaled-turned.Replay.Gbx"},
         // (a map without any: the same checks on an ordinary car)
         {"recorded-countdown.Replay.Gbx"},
 };
@@ -79,6 +82,7 @@ bool InTwinTest(const Replay &replay) {
            std::strstr(replay.name, "other-car") != nullptr ||
            std::strstr(replay.name, "car-size") != nullptr ||
            std::strstr(replay.name, "moving-block") != nullptr ||
+           std::strstr(replay.name, "scaled") != nullptr ||
            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
            replay.untilMs != 0u;
 }

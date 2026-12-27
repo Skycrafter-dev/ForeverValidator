@@ -25,6 +25,7 @@ int main() {
     check(!GpuAllocationFitsBudget(7 * gib, 8 * gib, 8 * gib), "GPU headroom consumed");
     check(!GpuAllocationFitsBudget(UINT64_MAX, UINT64_MAX, UINT64_MAX), "GPU byte arithmetic overflowed");
     check(!GpuAllocationFitsBudget(1, 0, 8 * gib), "missing GPU budget accepted");
+#if !defined(_WIN32)   // (Linux only: Windows has no such files, and refuses their names)
     {
         // the card's own count (amdgpu's sysfs files, by PCI bus id)
         using forevervalidator::simulation::CardFreeMemoryBytes;
@@ -44,6 +45,7 @@ int main() {
               "a card without the driver's count had one");
         std::filesystem::remove_all(devices);
     }
+#endif
     const std::vector<PhysicsSandboxCudaModifier> noGrowth{
         PhysicsSandboxCudaRandomSteeringModifier{}, PhysicsSandboxCudaInputDeletionModifier{}};
     for (const auto baseline : {limit - 1, limit, limit + 1, std::numeric_limits<std::size_t>::max()}) {
