@@ -395,6 +395,57 @@ bool BuildPacketGroups(
     return true;
 }
 
+// How far a cell's box sticks out of its parents' at most, and room for the
+// rounding of the tests with them.
+float ParentMarginOf(
+        const std::vector<GmMeshOctreeCell> &cells,
+        const std::vector<std::uint8_t> &depths,
+        std::size_t maximumDepth) {
+    struct Reach {
+        double minimum[3u];
+        double maximum[3u];
+        double outside;
+    };
+    std::vector<Reach> path(maximumDepth + 1u);
+    double farthest = 0.0;
+    double outside = 0.0;
+    for (std::size_t cellIndex = 0u; cellIndex < cells.size(); ++cellIndex) {
+        const GmBoxAligned &bounds = cells[cellIndex].Bounds();
+        const double center[3u] = {
+            bounds.center.x, bounds.center.y, bounds.center.z};
+        const double half[3u] = {
+            bounds.halfExtents.x, bounds.halfExtents.y, bounds.halfExtents.z};
+        const std::size_t depth = depths[cellIndex];
+        Reach &reach = path[depth];
+        reach.outside = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            reach.minimum[axis] = center[axis] - half[axis];
+            reach.maximum[axis] = center[axis] + half[axis];
+            farthest = std::max(
+                    farthest, std::fabs(center[axis]) + half[axis]);
+            if (!std::isfinite(center[axis]) || !std::isfinite(half[axis])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            if (depth != 0u) {
+                const Reach &parent = path[depth - 1u];
+                reach.outside = std::max(
+                        {reach.outside,
+                         parent.minimum[axis] - reach.minimum[axis],
+                         reach.maximum[axis] - parent.maximum[axis]});
+            }
+        }
+        if (depth != 0u) {
+            reach.outside += path[depth - 1u].outside;
+        }
+        outside = std::max(outside, reach.outside);
+    }
+    constexpr double Roundings = 32.0;
+    constexpr double QueryReach = 16.0;
+    return static_cast<float>(
+            outside + (farthest + QueryReach) * Roundings *
+                    std::numeric_limits<float>::epsilon());
+}
+
 OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         const OptimizedCpuStaticMeshTriangleData &triangle) noexcept {
     struct Edge {
@@ -529,6 +580,8 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         rebuilt.sourceTriangleCount_ = triangles.size();
         rebuilt.sourceCellCount_ = cells.size();
         rebuilt.maximumTraversalDepth_ = maximumTraversalDepth;
+        rebuilt.parentMargin_ = ParentMarginOf(
+                cells, traversalDepths, maximumTraversalDepth);
         rebuilt.packetCells_.resize(cells.size());
         rebuilt.parentCells_.resize(cells.size());
         std::vector<u32> path(maximumTraversalDepth + 1u);
@@ -654,6 +707,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     sourceTriangleCount_ = 0u;
     sourceCellCount_ = 0u;
     maximumTraversalDepth_ = 0u;
+    parentMargin_ = 0.0f;
     traversalDepths_.clear();
     parentCells_.clear();
     packetCells_.clear();

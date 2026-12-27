@@ -997,6 +997,37 @@ FV_PACKET_INLINE Vec3x8 Select(
     };
 }
 
+// BoundsMask, and the lanes that meet the box by more than the margin.
+FV_PACKET_INLINE V8F BoundsMask(
+        const Boxx8 &queries,
+        const GmBoxAligned &candidate,
+        V8F margin,
+        V8F *sureMask) {
+    const V8F reachX = V8_add_ps(
+            V8_set1_ps(candidate.halfExtents.x), queries.halfExtents.x);
+    const V8F reachY = V8_add_ps(
+            V8_set1_ps(candidate.halfExtents.y), queries.halfExtents.y);
+    const V8F reachZ = V8_add_ps(
+            V8_set1_ps(candidate.halfExtents.z), queries.halfExtents.z);
+    const V8F distanceX = Abs(V8_sub_ps(
+            V8_set1_ps(candidate.center.x), queries.center.x));
+    const V8F distanceY = Abs(V8_sub_ps(
+            V8_set1_ps(candidate.center.y), queries.center.y));
+    const V8F distanceZ = Abs(V8_sub_ps(
+            V8_set1_ps(candidate.center.z), queries.center.z));
+    *sureMask = V8_cmp_ps(
+            margin,
+            V8_min_ps(
+                    V8_min_ps(V8_sub_ps(reachX, distanceX),
+                                  V8_sub_ps(reachY, distanceY)),
+                    V8_sub_ps(reachZ, distanceZ)),
+            _CMP_LT_OQ);
+    return And(
+            And(V8_cmp_ps(reachX, distanceX, _CMP_NLT_UQ),
+                V8_cmp_ps(reachY, distanceY, _CMP_NLT_UQ)),
+            V8_cmp_ps(reachZ, distanceZ, _CMP_NLT_UQ));
+}
+
 // Lanes of ellipsoids with a triangle each.
 struct PacketPairs {
     std::array<u32, PacketWidth> lanes;
@@ -1135,11 +1166,10 @@ FV_PACKET_TARGET void CollidePairs(
         const V8F edgeDistance = Dot(fromStart, edgeNormal);
         remaining = AndNot(
                 V8_cmp_ps(edgeReach, edgeDistance, _CMP_LT_OQ), remaining);
+        // Whether a lane is outside of an edge is hard to foresee, so there is
+        // no jump.
         const V8F outside = And(
                 remaining, V8_cmp_ps(zero, edgeDistance, _CMP_LT_OQ));
-        if (Bits(outside) == 0u) {
-            continue;
-        }
         remaining = AndNot(outside, remaining);
 
         const V8F beforeStart = And(
@@ -1243,10 +1273,9 @@ FV_PACKET_TARGET void CollidePairs(
     Store(contactWorld, &cx, &cy, &cz);
     Store(triangleNormal, &ex, &ey, &ez);
     const std::uint32_t faceBits = Bits(face);
-    for (std::size_t pair = 0u; pair < pairs.count; ++pair) {
-        if ((hitBits & (1u << pair)) == 0u) {
-            continue;
-        }
+    for (std::uint32_t left = hitBits; left != 0u; left &= left - 1u) {
+        const std::size_t pair =
+                static_cast<std::size_t>(__builtin_ctz(left));
         const u32 lane = pairs.lanes[pair];
         GmCollision &collision =
                 execution.setup.buffers[lane]->AddCollision();
@@ -1306,60 +1335,30 @@ FV_PACKET_TARGET bool RunPacketTriangles(
         0u,
     };
 
-    struct alignas(32) ParentMask {
-        V8F value;
-    };
-    // The lanes that meet the last cell looked at on each level, and all of
-    // that cell's parents.
-    std::array<ParentMask, PacketTraversalCapacity> parentMasks;
-    std::array<u32, PacketTraversalCapacity> parentCells;
-    for (std::size_t depth = 0u; depth < hierarchy.maximumTraversalDepth;
-         ++depth) {
-        parentCells[depth] = std::numeric_limits<u32>::max();
-    }
-    std::array<u32, PacketTraversalCapacity> open;
+    const V8F parentMargin = V8_set1_ps(hierarchy.parentMargin);
     PacketPairs pairs;
-
     for (std::size_t index = 0u; index < candidateCount; ++index) {
         const u32 cellIndex = candidates[index].cellIndex;
         const OptimizedCpuStaticMeshPacketCell &cell =
                 hierarchy.packetCells[cellIndex];
+        V8F sureMask;
         V8F laneMask = BoundsMask(
-                execution.meshBounds,
-                cell.bounds,
-                And(execution.packetMask,
-                    MaskForBits(candidates[index].laneMask)));
-        if (Bits(laneMask) == 0u) {
-            continue;
-        }
-        V8F parentMask = execution.packetMask;
-        std::size_t openCount = 0u;
-        u32 parent = hierarchy.parents[cellIndex];
-        for (;;) {
-            const std::size_t depth = hierarchy.packetCells[parent].depth;
-            if (parentCells[depth] == parent) {
-                parentMask = parentMasks[depth].value;
-                break;
+                execution.meshBounds, cell.bounds, parentMargin, &sureMask);
+        const std::uint32_t wanted = activeMask & candidates[index].laneMask;
+        if ((Bits(AndNot(sureMask, laneMask)) & wanted) != 0u) {
+            // A lane only just meets the box: ask the parents' themselves.
+            for (u32 child = cellIndex, parent = hierarchy.parents[child];
+                 parent != child;
+                 child = parent, parent = hierarchy.parents[child]) {
+                laneMask = BoundsMask(
+                        execution.meshBounds,
+                        hierarchy.packetCells[parent].bounds,
+                        laneMask);
             }
-            open[openCount++] = parent;
-            if (depth == 0u) {
-                break;
-            }
-            parent = hierarchy.parents[parent];
-        }
-        while (openCount != 0u) {
-            parent = open[--openCount];
-            const OptimizedCpuStaticMeshPacketCell &parentCell =
-                    hierarchy.packetCells[parent];
-            parentMask = BoundsMask(
-                    execution.meshBounds, parentCell.bounds, parentMask);
-            parentMasks[parentCell.depth].value = parentMask;
-            parentCells[parentCell.depth] = parent;
         }
         const OptimizedCpuStaticMeshTriangleData *const triangle =
                 &mesh.triangles->TriangleAt(cell.triangleIndex);
-        for (std::uint32_t lanes = Bits(And(laneMask, parentMask));
-             lanes != 0u;
+        for (std::uint32_t lanes = Bits(laneMask) & wanted; lanes != 0u;
              lanes &= lanes - 1u) {
             pairs.lanes[pairs.count] =
                     static_cast<u32>(__builtin_ctz(lanes));

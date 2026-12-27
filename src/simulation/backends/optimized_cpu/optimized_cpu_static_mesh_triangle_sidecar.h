@@ -89,6 +89,9 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     std::size_t count = 0u;
     std::size_t packetGroupCount = 0u;
     std::size_t maximumTraversalDepth = 0u;
+    // A box that meets a cell's by more than this meets those of all its
+    // parents, too.
+    float parentMargin = 0.0f;
 };
 
 bool MeasureOptimizedCpuStaticMeshTraversalDepth(
@@ -155,6 +158,7 @@ public:
         result->count = sourceCellCount_;
         result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
+        result->parentMargin = parentMargin_;
         return true;
     }
 
@@ -182,6 +186,7 @@ private:
     std::size_t sourceTriangleCount_ = 0u;
     std::size_t sourceCellCount_ = 0u;
     std::size_t maximumTraversalDepth_ = 0u;
+    float parentMargin_ = 0.0f;
     std::vector<std::uint8_t> traversalDepths_;
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
