@@ -211,7 +211,7 @@ inline void PopulateCertifiedPacketLane(
 namespace direct_lane_avx2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2"), optimize("no-inline-functions,no-unroll-loops")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2")))
 #else
 #define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2")))
 #endif
@@ -225,7 +225,7 @@ namespace direct_lane_avx2 {
 namespace direct_lane_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx"), optimize("no-inline-functions,no-unroll-loops")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx")))
 #else
 #define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx")))
 #endif
@@ -241,7 +241,7 @@ namespace direct_lane_avx {
 namespace direct_lane_sse2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("sse2"), optimize("no-inline-functions,no-unroll-loops")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("sse2")))
 #else
 #define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("sse2")))
 #endif

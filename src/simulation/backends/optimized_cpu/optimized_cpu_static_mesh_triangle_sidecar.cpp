@@ -395,7 +395,78 @@ bool BuildPacketGroups(
     return true;
 }
 
+OptimizedCpuStaticMeshTrianglePlane PlaneOf(
+        const OptimizedCpuStaticMeshTriangleData &triangle) noexcept {
+    struct Edge {
+        double x, y, z;
+        double SquaredLength(void) const noexcept {
+            return x * x + y * y + z * z;
+        }
+    };
+    const auto edge = [&](std::size_t from, std::size_t to) {
+        const GmVec3 &start = triangle.vertices[from];
+        const GmVec3 &end = triangle.vertices[to];
+        return Edge{static_cast<double>(end.x) - start.x,
+                    static_cast<double>(end.y) - start.y,
+                    static_cast<double>(end.z) - start.z};
+    };
+    const Edge first = edge(0u, 1u);
+    const Edge second = edge(0u, 2u);
+    const Edge cross = {
+        first.y * second.z - first.z * second.y,
+        first.z * second.x - first.x * second.z,
+        first.x * second.y - first.y * second.x,
+    };
+    const double area = std::sqrt(cross.SquaredLength());
+    const double longest = std::sqrt(std::max(
+            {first.SquaredLength(), second.SquaredLength(),
+             edge(1u, 2u).SquaredLength()}));
+    // No car reaches farther from a triangle that it touches.
+    constexpr double Reach = 8.0;
+    constexpr double Unlimited = 1.0e8;
+    OptimizedCpuStaticMeshTrianglePlane plane;
+    plane.slack = static_cast<float>(Unlimited);
+    if (0.0 < area) {
+        plane.normal = {static_cast<float>(cross.x / area),
+                        static_cast<float>(cross.y / area),
+                        static_cast<float>(cross.z / area)};
+        plane.slack = static_cast<float>(std::min(
+                Unlimited, 1.0 + (longest + Reach) * longest / area));
+    }
+    return plane;
+}
+
 }  // namespace
+
+float OptimizedCpuMeshPointMargin(
+        const GmIso4 &meshIso, float extent) noexcept {
+    const GmVec3 &x = meshIso.rotation.basisX;
+    const GmVec3 &y = meshIso.rotation.basisY;
+    const GmVec3 &z = meshIso.rotation.basisZ;
+    float skew = std::fabs(x.Dot(x) - 1.0f);
+    skew = std::max(skew, std::fabs(y.Dot(y) - 1.0f));
+    skew = std::max(skew, std::fabs(z.Dot(z) - 1.0f));
+    skew = std::max(skew, std::fabs(x.Dot(y)));
+    skew = std::max(skew, std::fabs(x.Dot(z)));
+    skew = std::max(skew, std::fabs(y.Dot(z)));
+    // A mirrored mesh would turn its triangles' fronts around.
+    if (!(skew < OptimizedCpuRotationTolerance) ||
+        !(x.Cross(y).Dot(z) > 0.0f)) {
+        return 0.0f;
+    }
+    // The collision's points in the mesh's and the ellipsoid's space are off
+    // by a few roundings of the coordinates, stretched by the ellipsoid's
+    // shape at worst.
+    const float farthest = extent +
+            std::max({std::fabs(meshIso.translation.x),
+                      std::fabs(meshIso.translation.y),
+                      std::fabs(meshIso.translation.z)});
+    constexpr float Roundings = 128.0f;
+    const float margin = 0.004f +
+            farthest * (Roundings * std::numeric_limits<float>::epsilon() +
+                      8.0f * skew);
+    return margin < 0.5f ? margin : 0.0f;
+}
 
 bool MeasureOptimizedCpuStaticMeshTraversalDepth(
         const GmMeshOctreeCell *cells,
@@ -478,6 +549,7 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             return false;
         }
         rebuilt.triangles_.resize(triangles.size());
+        rebuilt.planes_.resize(triangles.size());
 
         std::vector<OptimizedCpuStaticUniformGrid::Entry> gridEntries;
         gridEntries.reserve(triangles.size());
@@ -530,17 +602,7 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             };
             cached.normal = source.normal;
             cached.material = source.material;
-            const GmVec3 edge01 =
-                    cached.vertices[1].SubtractForCollision(
-                            cached.vertices[0]);
-            const GmVec3 edge02 =
-                    cached.vertices[2].SubtractForCollision(
-                            cached.vertices[0]);
-            cached.geometricNormal = {
-                edge02.z * edge01.y - edge02.y * edge01.z,
-                edge01.z * edge02.x - edge02.z * edge01.x,
-                edge01.x * edge02.y - edge02.x * edge01.y,
-            };
+            rebuilt.planes_[triangleIndex] = PlaneOf(cached);
             for (u32 edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
                 const u32 nextIndex = edgeIndex == 2u
                         ? 0u
@@ -582,6 +644,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     packetCells_.clear();
     packetGroups_.clear();
     triangles_.clear();
+    planes_.clear();
     directTrianglePostings_.clear();
     triangleGrid_.Clear();
     triangleBvh_.Clear();
