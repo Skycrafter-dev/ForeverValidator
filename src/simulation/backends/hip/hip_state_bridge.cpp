@@ -95,6 +95,7 @@ HipSearchExecutorConfiguration ToHipConfiguration(
             source.useLegacyMutationPipelineForTesting;
     result.captureBestState = source.captureBestState;
     result.orderedAdmission = source.orderedAdmission;
+    result.candidatesPerBaseline = source.candidatesPerBaseline;
     result.scoringReadFields.reserve(source.scoringReadFields.size());
     for (const auto field : source.scoringReadFields)
         result.scoringReadFields.push_back(static_cast<HipSearchConditionValue>(field));

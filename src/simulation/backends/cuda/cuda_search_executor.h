@@ -403,6 +403,9 @@ struct CudaSearchExecutorConfiguration {
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
     bool orderedAdmission = false;
+    // Approximate physics: 0, or a new baseline comes only before a candidate
+    // whose ID is a multiple of this.
+    std::uint64_t candidatesPerBaseline = 0u;
     std::vector<CudaSearchConditionValue> scoringReadFields;
 };
 

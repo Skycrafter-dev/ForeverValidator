@@ -1035,6 +1035,10 @@ struct PhysicsSandboxCudaSearchConfiguration {
     // Accept the first improving candidate in ID order. Any remaining IDs
     // are speculative and must be submitted again after updating the judge.
     bool orderedAdmission = false;
+    // 0, or the caller may promote a baseline only before a candidate whose
+    // ID is a multiple of this. Approximate physics then computes no batch
+    // past such an ID before it is asked for, and none from an old baseline.
+    std::uint64_t candidatesPerBaseline = 0u;
     // Current car fields only (no clocks, previous-tick values or geometry).
     // Empty disables capture. The result uses the same order as this request.
     std::vector<PhysicsSandboxCudaConditionValue> scoringReadFields;
