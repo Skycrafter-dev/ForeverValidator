@@ -326,15 +326,15 @@ TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) 
     s.raceClips.oldSetup = before;
     s.groundedPrev = static_cast<std::uint8_t>(s.groundedPrev | kOldFeedback);
 }
-// RaceMap: race::TwRaceMap.
-template <class RaceMap>
+// RaceMap: race::TwRaceMap. kOnlySetups: as for RunRaceClips (without it a graphics card's kernel gets the code for scripts too).
+template <class RaceMap, bool kOnlySetups = false>
 struct RaceClipsAtRespawn {
     const TwinRaceClips &clips;
     const RaceMap &map;
     TwinState &car;
     TW_HD void operator()() const {
         ResetClipsAtRespawn(clips, car);
-        RunRaceClips(clips, car, TwBodyRot(map, car));
+        RunRaceClips<kOnlySetups>(clips, car, TwBodyRot(map, car));
     }
 };
 
