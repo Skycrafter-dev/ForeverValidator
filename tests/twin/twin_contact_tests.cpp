@@ -4,19 +4,23 @@
 //   payload  the noise narrow phase's way back to world (noise::WorldPayload) gives the bits of FV's composed maps;
 //   spheres  a round shape and a triangle, anywhere around it, touch where GmCollision_Sphere_Mesh says: one of more than a
 //            metre takes corners beyond its surface, of the triangles whose box meets its own;
-//   levers   a contact's impulse turns the car with the game's lever (world positions rounded at map coordinates).
+//   levers   a contact's impulse turns the car with the game's lever (world positions rounded at map coordinates);
+//   turning  a body that a map gave another tuning during the race turns as fast as the first one allows, and an impulse on it
+//            is held to the new one's limit.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "cc_lanes.h"
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/physics/geometry/gmsurf_collision.h"
+#include "forces.h"
 #include "impulse.h"
 #include "response.h"
 #include "tw_exact_fast.h"
@@ -265,6 +269,35 @@ void TestLevers() {
     Check(clean > 1.0e-5, "the rounding of the world positions matters here", 0);
 }
 
+void TestTurning() {
+    using namespace tw::model;
+    static CarForceConsts k;
+    std::memset(static_cast<void *>(&k), 0, sizeof k);
+    k.invMass = k.angularImpulseScale = k.angularImpulseYScale = 1.0f;
+    k.inertiaInvBody[0] = k.inertiaInvBody[1] = k.inertiaInvBody[2] = 1.0f;
+    k.growthLimitSq = 1.0e6f;
+    const auto turned = [](float body, float impulse) {   // how fast after a step, and after an impulse on it
+        k.bodyMaxAngularSpeed = body;
+        k.maxAngularSpeed = impulse;
+        TwinState s;
+        std::memset(static_cast<void *>(&s), 0, sizeof s);
+        s.quat[3] = 1.0f;
+        s.angVel[1] = 4.0f;
+        CarForceOut none;
+        std::memset(static_cast<void *>(&none), 0, sizeof none);
+        CarIntegrate(k, s, none, 0.01f);
+        V3 v = v3(s.vel), w = v3(s.angVel);
+        ApplyPointImpulseLocal(k, rot_from_quat(s.quat), v3(s.pos), V3{0.0f, 0.0f, 0.5f}, V3{-1.0f, 0.0f, 0.0f}, v, w);
+        return std::pair<float, float>(s.angVel[1], std::sqrt(len2(w)));
+    };
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1.0e-5f; };
+    Check(near(turned(100.0f, 2.5f).first, 4.0f), "the step leaves the turn that the body's limit allows", 0);
+    Check(near(turned(100.0f, 2.5f).second, 2.5f), "an impulse takes it down to the tuning's limit", 1);
+    Check(near(turned(3.0f, 100.0f).first, 3.0f), "the step holds the body to its own limit", 2);
+    Check(near(turned(3.0f, 100.0f).second, 3.5f), "an impulse may turn it faster", 3);
+    Check(near(turned(0.0f, 100.0f).first, 4.0f), "no limit", 4);
+}
+
 }  // namespace
 
 int main() {
@@ -272,10 +305,11 @@ int main() {
     TestPayload();
     TestSpheres();
     TestLevers();
+    TestTurning();
     if (failures != 0) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;
     }
-    std::puts("twin contacts: order, world payload, spheres and levers are the game's");
+    std::puts("twin contacts: order, world payload, spheres, levers and turning are the game's");
     return 0;
 }

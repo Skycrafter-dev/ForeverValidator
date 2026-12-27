@@ -344,6 +344,7 @@ __device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run
     k.com[1] = body.localCenterOfMass.y;
     k.com[2] = body.localCenterOfMass.z;
     k.angularDampingScale = body.angularDampingScale;
+    k.bodyMaxAngularSpeed = c.body.maxAngularSpeed.present ? fv::AngularSpeedLimit(c.body.maxAngularSpeed.value) : 0.0f;
     k.linearSpeedCap = c.vehicle.linearSpeedCap;
     k.engine.rpmMax = c.vehicle.engine.engineInputMax;
     if (run.first->raceClips.gravityVaries != 0u) {

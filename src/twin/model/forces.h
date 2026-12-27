@@ -1810,7 +1810,7 @@ TW_INLINE void CarIntegrateT(const CarForceConsts &k, S &s, const ForceOutT<F> &
         R2.c1 = Sel3(qm, Rn.c1, R.c1);
         R2.c2 = Sel3(qm, Rn.c2, R.c2);
     }
-    w = detail::ClampAngularL(w + alpha * h, k.maxAngularSpeed);
+    w = detail::ClampAngularL(w + alpha * h, k.bodyMaxAngularSpeed);
     St3M<F>(s.pos, active, pos);
     St3M<F>(s.vel, active, v);
     St3M<F>(s.angVel, active, w);
@@ -2096,11 +2096,11 @@ TW_INLINE void CarIntegrateSse(const CarForceConsts &k, TwinState &s, const CarF
         _mm_storeu_ps(s.quat, nq);
     }
     __m128 wn = _mm_add_ps(w, _mm_mul_ps(alpha, H));                                           // w + alpha * h
-    if (k.maxAngularSpeed > 0.0f) {                                                              // ClampAngularL
+    if (k.bodyMaxAngularSpeed > 0.0f) {                                                          // ClampAngularL
         const __m128 sq = _mm_mul_ps(wn, wn);
         const float l2 = (L0(sq) + L1(sq)) + L2(sq);
-        if (l2 > k.maxAngularSpeed * k.maxAngularSpeed)
-            wn = _mm_mul_ps(wn, _mm_set1_ps(k.maxAngularSpeed / tw::math::sqrt(f32x1(l2)).v));
+        if (l2 > k.bodyMaxAngularSpeed * k.bodyMaxAngularSpeed)
+            wn = _mm_mul_ps(wn, _mm_set1_ps(k.bodyMaxAngularSpeed / tw::math::sqrt(f32x1(l2)).v));
     }
     S3(s.pos, pos);
     S3(s.vel, v);

@@ -379,7 +379,7 @@ inline void AirTick(const CarForceConsts &k, const AirTables &t, TwinState &s, c
     const float quad = k.airTorqueQuad, lin = k.airTorqueLin;
     const float D0 = k.inertiaInvBody[0], D1 = k.inertiaInvBody[1], D2 = k.inertiaInvBody[2];
     const float angDamp = -k.zoneAngDamp * k.angularDampingScale;
-    const float wMax = k.maxAngularSpeed, wMax2 = wMax * wMax;
+    const float wMax = k.bodyMaxAngularSpeed, wMax2 = wMax * wMax;
     // C_airZ(|w.z|): the constant 1 for StadiumCar (one key); else its region is hoisted per tick
     const CompiledCurve &cz = k.curve[kCurveAirZScale];
     const bool zUnit = t.airZUnit;

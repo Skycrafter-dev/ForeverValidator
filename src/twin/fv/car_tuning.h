@@ -79,6 +79,9 @@ TW_HD inline bool TakeCurve(const CudaTuningCurve &d, const CudaTuningCurveKey *
     return true;
 }
 
+// How fast a body turns at most: a tuning's `limit` as the game takes it. 0: no limit.
+TW_HD inline float AngularSpeedLimit(float limit) { return limit > 1.0e-5f ? limit : 0.0f; }
+
 // All of CarForceConsts that the tuning's own numbers say.
 TW_HD inline void TakeTuning(const CudaVehicleTuning &t, CarForceConsts &k) {
     const auto &gd = t.gearedDrive;
@@ -100,8 +103,7 @@ TW_HD inline void TakeTuning(const CudaVehicleTuning &t, CarForceConsts &k) {
                 rs.lateralFrictionLinear, rs.lateralFrictionQuadratic, rs.captureExitSideSpeedMax,
                 rs.inputSteerRadiusScale, rs.slippingFrictionScale, rs.capturedAngleRate,
                 rs.capturedAngleRadiusScale, rs.steerAngleLimit, rs.steerAngleFromInputScale};
-    const float maxW = t.contactResponse.pointImpulseAngularSpeedMax;
-    k.maxAngularSpeed = maxW > 1.0e-5f ? maxW : 0.0f;
+    k.maxAngularSpeed = AngularSpeedLimit(t.contactResponse.pointImpulseAngularSpeedMax);
     const auto &air = t.bodyAirResponse;
     k.fsGrounded = air.groundedSolidFeedback1;
     k.fsAirborne = air.airborneSolidFeedback1;

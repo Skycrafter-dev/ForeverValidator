@@ -45,6 +45,8 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         return false;
     }
     TakeTuning(t, k);
+    // (the game gives the body its limit once, as the car comes to the race: OnEnterScene)
+    k.bodyMaxAngularSpeed = AngularSpeedLimit((original ? t : cfg.carSetups[0].tuning).contactResponse.pointImpulseAngularSpeedMax);
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
     k.changes = original ? 0u : tw::model::kCarOfClips;

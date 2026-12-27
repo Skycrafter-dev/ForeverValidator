@@ -153,7 +153,7 @@ struct RadiusConsts {
 
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
-    static constexpr std::uint32_t kVersion = 8u;
+    static constexpr std::uint32_t kVersion = 9u;
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     std::uint32_t size = sizeof(CarForceConsts);
@@ -162,7 +162,9 @@ struct CarForceConsts {
     float mass, invMass;
     float inertiaInvBody[3];      // diagonal of I^-1 (body frame)
     float com[3];
-    float maxAngularSpeed;        // <= 0: no limit
+    float maxAngularSpeed;        // of an impulse on the car, from its tuning; <= 0: no limit
+    float bodyMaxAngularSpeed;    // of the body as it turns: that of the tuning with which the car came to the race, which
+                                  // neither clips nor scripts change with the tuning; <= 0: no limit
     float gravity[3];             // sum of uniform force fields (world)
     std::uint32_t gravityYOnly;   // gravity = (0, gy, 0) (derived)
     float halfSpanFront, halfSpanRear;   // +span/2, -span/2 (derived from the wheels)
