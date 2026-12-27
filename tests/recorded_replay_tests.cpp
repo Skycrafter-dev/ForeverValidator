@@ -39,6 +39,10 @@ constexpr RecordedReplay Replays[] = {
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
          MapWorld::Game},
+        {"stunts-late-finish.Replay.Gbx",
+         "a stunt race over its time limit, with a respawn after the limit "
+         "and more inputs after the finish",
+         MapWorld::TMUnlimiter},
         {"tmunlimiter-04-blocks.Replay.Gbx",
          "the blocks of a TMUnlimiter 0.4 map as its version 2.0 stores them",
          MapWorld::TMUnlimiter},
@@ -283,8 +287,8 @@ bool SandboxFollows(const std::string &packs,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [reference-N|optimized-cpu-N|sandbox-N], N from 1 to 3:
-    // a third of the replays, so that none takes long.
+    // <replays folder> [reference-N|optimized-cpu-N|sandbox-N], N from 1 to 4:
+    // a part of the replays, so that none takes long.
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -307,7 +311,7 @@ int main(int argc, char **argv) {
     const std::string tracks = std::string(argv[1]) + "/Tracks";
     int number = 0;
     for (const RecordedReplay &replay : Replays) {
-        const std::string third = "-" + std::to_string(number++ % 3 + 1);
+        const std::string part = "-" + std::to_string(number++ % 4 + 1);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -315,7 +319,7 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *engine) {
-            return only.empty() || only == engine + third;
+            return only.empty() || only == engine + part;
         };
         if (runs("reference")) {
             passed = Validates(packs, tracks, replay, bytes,
