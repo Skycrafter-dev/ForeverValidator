@@ -1112,7 +1112,7 @@ struct OptimizedCpuVehicleForceAccess {
             if (!(maxSide < sideForceAbs)) {
                 wheel->realTimeState.slipping = false;
             } else {
-                float capped = SignNonNegative(sideForce) * maxSide;
+                float capped = SignOfSideForce(sideForce) * maxSide;
                 sideForce =
                         (1.0f -
                          tuning.gearedDrive.sideFrictionSlipBlend) *
@@ -1181,7 +1181,7 @@ struct OptimizedCpuVehicleForceAccess {
                                 maxSide +
                         tuning.gearedDrive.driveSideFrictionSlipBlend *
                                 std::fabs(sideForce);
-                sideForce = SignNonNegative(sideForce) * blended;
+                sideForce = SignOfDriveSideForce(sideForce) * blended;
             }
 
             float sideTorque =
@@ -1437,7 +1437,7 @@ struct OptimizedCpuVehicleForceAccess {
                 wheel.realTimeState.slipping = false;
             } else {
                 const float staticSideForceCap =
-                        SignNonNegative(requestedSideForce) *
+                        SignOfSideForce(requestedSideForce) *
                         maxStaticSideForce;
                 requestedSideForce =
                         (1.0f -
@@ -1611,7 +1611,7 @@ struct OptimizedCpuVehicleForceAccess {
                 wheelForce.sideRequested =
                         std::fabs(requestedSideForce);
                 requestedSideForce =
-                        SignNonNegative(requestedSideForce) *
+                        SignOfDriveSideForce(requestedSideForce) *
                         clippedSideForceMagnitude;
                 wheelForce.slipped = true;
             }

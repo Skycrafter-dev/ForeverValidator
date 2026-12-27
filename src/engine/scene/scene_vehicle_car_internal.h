@@ -151,4 +151,15 @@ inline float SignNonNegative(float value) {
   return value < 0.0f ? -1.0f : 1.0f;
 }
 
+// The game's two other signs, for the side force of a wheel. They only matter
+// under a limit below zero, which TMUnlimiter can set: then even a car that
+// does not slide at all is over it.
+inline float SignOfSideForce(float value) {
+  return value > 0.0f ? 1.0f : -1.0f;
+}
+
+inline float SignOfDriveSideForce(float value) {
+  return std::signbit(value) ? -1.0f : 1.0f;
+}
+
 } // namespace SceneVehicleCarDynamics

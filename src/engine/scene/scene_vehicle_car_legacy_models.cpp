@@ -46,7 +46,7 @@ void CSceneVehicleCar::ApplyModel3ContactForces(
     if (!(maxSide < sideForceAbs)) {
       wheel->realTimeState.slipping = false;
     } else {
-      float capped = SignNonNegative(sideForce) * maxSide;
+      float capped = SignOfSideForce(sideForce) * maxSide;
       sideForce = (1.0f - tuning.gearedDrive.sideFrictionSlipBlend) * capped +
                   tuning.gearedDrive.sideFrictionSlipBlend * sideForce;
       wheel->realTimeState.slipping = true;
@@ -97,7 +97,7 @@ void CSceneVehicleCar::ApplyModel3SteeringTorques(
       float blended =
           (1.0f - tuning.gearedDrive.driveSideFrictionSlipBlend) * maxSide +
           tuning.gearedDrive.driveSideFrictionSlipBlend * std::fabs(sideForce);
-      sideForce = SignNonNegative(sideForce) * blended;
+      sideForce = SignOfDriveSideForce(sideForce) * blended;
     }
 
     float sideTorque = tuning.gearedDrive.sideForceToDriveTorqueScale * sideForce;
@@ -574,7 +574,7 @@ void CSceneVehicleCar::ApplyModel5ContactForces(
     if (!(maxSide < sideForceAbs)) {
       wheel->realTimeState.slipping = false;
     } else {
-      float capped = SignNonNegative(sideForce) * maxSide;
+      float capped = SignOfSideForce(sideForce) * maxSide;
       sideForce = (1.0f - tuning.gearedDrive.sideFrictionSlipBlend) * capped +
                   tuning.gearedDrive.sideFrictionSlipBlend * sideForce;
       wheel->realTimeState.slipping = true;
@@ -638,7 +638,7 @@ void CSceneVehicleCar::ApplyModel5SideTorques(
       float blended =
           (1.0f - tuning.gearedDrive.driveSideFrictionSlipBlend) * maxSide +
           tuning.gearedDrive.driveSideFrictionSlipBlend * std::fabs(sideForce);
-      sideForce = SignNonNegative(sideForce) * blended;
+      sideForce = SignOfDriveSideForce(sideForce) * blended;
       state.slipSeen = 1;
     }
 
@@ -962,7 +962,7 @@ void CSceneVehicleCar::ApplyModel6ContactWheel(
     wheel.realTimeState.slipping = false;
   } else {
     float staticSideForceCap =
-        SignNonNegative(requestedSideForce) * maxStaticSideForce;
+        SignOfSideForce(requestedSideForce) * maxStaticSideForce;
     requestedSideForce =
         (1.0f - tuning.gearedDrive.sideFrictionSlipBlend) * staticSideForceCap +
         tuning.gearedDrive.sideFrictionSlipBlend * requestedSideForce;
