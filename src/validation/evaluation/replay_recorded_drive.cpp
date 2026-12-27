@@ -113,12 +113,27 @@ constexpr std::uint32_t FewerFramesTried = 8u;
 constexpr std::int32_t MostFewerFrames = 100;
 // How many states of the scripts are tried as those an earlier try left.
 constexpr std::size_t StartsTried = 32u;
-// So many times the length of the race is driven for what the scripts did.
-constexpr std::uint64_t ScriptRacesDriven = 80u;
+// So many times the length of the race is driven for the next thing the scripts
+// did, and for all they did. (The most that a found one took is 87 and 223
+// times, and 1.6 million ticks.)
+constexpr std::uint64_t ScriptRacesDriven = 120u;
+constexpr std::uint64_t AllScriptRacesDriven = 300u;
+constexpr std::uint64_t AllScriptTicksDriven = 2500000u;
 // For so long the car is left where it was at the end, to see how much too
 // late a script ends the race.
 constexpr std::int32_t LateFinishMs = 60000;
-constexpr std::size_t MostScriptDrives = 4096u;
+// Each holds all of the scripts' memory. (No found way took so many.)
+constexpr std::size_t MostScriptDrives = 1024u;
+// So many ticks are driven at once to find how the frames were drawn. (The most
+// that a found way took is 2204.) When a script does something else in every
+// frame, all ways differ, and this would go on for minutes.
+constexpr std::uint64_t MostFrameTicks = 20000u;
+// For all rates of a script's frames together. (The most that was needed is
+// about 60000.)
+constexpr std::uint64_t MostScriptFrameTicks = 120000u;
+// The game's top speed, in metres a second. The faster a car, the more steps a
+// tick has: one above this speed counts as several.
+constexpr float TopSpeed = 1000.0f / 3.6f;
 // The blocks of a map have few periods; their clocks together can have more
 // values than can be told apart.
 constexpr std::uint64_t MostBlockClocks = 100000u;
@@ -183,6 +198,7 @@ public:
           plan_(std::move(plan)),
           seed_(RecordedValidationSeed(replayFile)) {
         scripts_ = definition_.raceClips.scripts != nullptr;
+        racedTicks_ = plan_.ticks.size();
         // After the finish the game drives the car on its own.
         const std::optional<std::int32_t> raceTimeMs =
                 replayFile.InputTimeline().Metadata().raceTimeMs;
@@ -497,6 +513,14 @@ private:
     // the last one that was right first.
     void TryScriptFrames(const DriveRun &best, Improvement &better) {
         const std::uint32_t before = framesInTick_;
+        allFramesLimit_ = framesDriven_ + MostScriptFrameTicks;
+        TryFrameRates(best, before, better);
+        allFramesLimit_ = std::numeric_limits<std::uint64_t>::max();
+        if (!better.found) framesInTick_ = before;
+    }
+
+    void TryFrameRates(const DriveRun &best, std::uint32_t before,
+                       Improvement &better) {
         for (const bool variables : {false, true}) {
             keyHasVariables_ = variables;
             for (std::uint32_t index = 0u; index < MostFramesInTick; ++index) {
@@ -509,7 +533,7 @@ private:
                 frameChoices_ = {{usual, 0u},
                                  {framesInTick_ == 0u ? 0u : usual + 1u, 0u}};
                 TryFrames(best, better);
-                if (better.found) return;
+                if (better.found || framesDriven_ > allFramesLimit_) return;
                 // One that came late is missing in a tick and too many in the
                 // next one.
                 if (framesInTick_ == 0u) continue;
@@ -517,10 +541,9 @@ private:
                                  {usual - 1u, 1u},
                                  {usual + 1u, 1u}};
                 TryFrames(best, better);
-                if (better.found) return;
+                if (better.found || framesDriven_ > allFramesLimit_) return;
             }
         }
-        framesInTick_ = before;
     }
 
     struct ClockRun {
@@ -678,6 +701,20 @@ private:
                                                     MotionSamplesGained);
     }
 
+    // Of so many ticks that have just been driven.
+    std::uint64_t WorkOf(std::uint64_t ticks) const {
+        const auto state = session_.CurrentState();
+        if (!state.has_value()) return ticks;
+        const auto length = [](const GmVec3 &of) {
+            return std::hypot(of.x, of.y, of.z);
+        };
+        const float times = (length(state->frame.linearSpeed) +
+                             length(state->frame.angularSpeed)) /
+                            TopSpeed;
+        if (!(times > 1.0f)) return ticks;
+        return ticks * static_cast<std::uint64_t>(std::min(times, 1000.0f));
+    }
+
     // The car a little before the first position that is not given, with the
     // race's clock at another time.
     CrossingStart MotionStart(const DriveRun &best, std::uint32_t clockMs) {
@@ -701,6 +738,8 @@ private:
         if (start.snapshot == nullptr) return;
         const bool scripts = definition_.raceClips.scripts != nullptr;
         const Frames known = KnownFrames();
+        framesLimit_ = std::min(framesDriven_ + MostFrameTicks,
+                                allFramesLimit_);
         std::vector<MotionDrive> drives{{start.snapshot, {}, 0u}};
         std::size_t sample = start.sample;
         std::size_t tick = samples_[sample];
@@ -777,6 +816,7 @@ private:
         std::map<std::string, MotionDrive> after;
         for (const Next &one : all) {
             if (after.size() == MostScriptDrives) break;
+            if (framesDriven_ > framesLimit_) return {};
             const std::uint32_t frames = one.choice.frames;
             Frames now;
             if (frames == 0u) now.without = {timeMs};
@@ -786,10 +826,11 @@ private:
                 continue;
             }
             session_.RestoreRuntimeClone(*one.drive->state);
-            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
-                ReplaySimulationRunResult::Success) {
-                continue;
-            }
+            const bool drove =
+                    session_.AdvanceIncremental(plan_.ticks, tick, 1u)
+                            .result == ReplaySimulationRunResult::Success;
+            framesDriven_ += WorkOf(1u);
+            if (!drove) continue;
             Snapshot state = session_.CaptureRuntimeClone();
             if (state == nullptr) continue;
             MotionDrive next{state, one.drive->frames, one.Exceptions()};
@@ -821,12 +862,14 @@ private:
                                        std::size_t tick) {
         std::map<std::string, MotionDrive> after;
         for (const MotionDrive &drive : drives) {
+            if (framesDriven_ > framesLimit_) return {};
             if (!session_.PrepareRuntimeCloneRestore(*drive.state)) continue;
             session_.RestoreRuntimeClone(*drive.state);
-            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
-                ReplaySimulationRunResult::Success) {
-                continue;
-            }
+            const bool drove =
+                    session_.AdvanceIncremental(plan_.ticks, tick, 1u)
+                            .result == ReplaySimulationRunResult::Success;
+            framesDriven_ += WorkOf(1u);
+            if (!drove) continue;
             Snapshot drawn = session_.CaptureRuntimeClone();
             if (drawn == nullptr) continue;
             after.try_emplace(StateKey(*drawn),
@@ -872,6 +915,24 @@ private:
         return key;
     }
 
+    // Thousands of keys with all of the scripts' memory would take gigabytes.
+    using Digest = std::array<std::uint64_t, 2>;
+    using SeenStates = std::set<Digest>;
+
+    static Digest DigestOf(const std::string &key) {
+        Digest digest{0xcbf29ce484222325u, 0x9e3779b97f4a7c15u};
+        for (std::size_t at = 0u; at < key.size(); at += sizeof(std::uint64_t)) {
+            std::uint64_t word = 0u;
+            std::memcpy(&word, key.data() + at,
+                        std::min(sizeof(word), key.size() - at));
+            digest[0] = (digest[0] ^ word) * 0x00000100000001b3u;
+            digest[0] ^= digest[0] >> 32u;
+            digest[1] = (digest[1] + word) * 0xff51afd7ed558ccdu;
+            digest[1] ^= digest[1] >> 29u;
+        }
+        return digest;
+    }
+
     // Without the time and the speed, which every event is given anew.
     void AddScripts(const std::vector<std::uint32_t> &memory,
                     std::string &key) const {
@@ -886,15 +947,20 @@ private:
                 keyHasVariables_ ? memory.size()
                                  : scripts::ScriptMemory::HeaderWords +
                                            plan.image.globalWords);
-        for (std::size_t index = begin; index < end; ++index) {
-            if (index == word(scripts::host_memory::RaceTime) ||
-                index == word(scripts::host_memory::DisplaySpeed)) {
-                continue;
-            }
-            char bytes[sizeof(std::uint32_t)];
-            std::memcpy(bytes, &memory[index], sizeof(bytes));
-            key.append(bytes, sizeof(bytes));
-        }
+        const std::size_t time = word(scripts::host_memory::RaceTime);
+        const std::size_t speed = word(scripts::host_memory::DisplaySpeed);
+        const auto add = [&](std::size_t from, std::size_t to) {
+            from = std::max(from, begin);
+            to = std::min(to, end);
+            if (from >= to) return;
+            const std::size_t size = key.size();
+            const std::size_t bytes = (to - from) * sizeof(std::uint32_t);
+            key.resize(size + bytes);
+            std::memcpy(key.data() + size, memory.data() + from, bytes);
+        };
+        add(begin, std::min(time, speed));
+        add(std::min(time, speed) + 1u, std::max(time, speed));
+        add(std::max(time, speed) + 1u, end);
     }
 
     // Whether the car is where the recording has it when a tick starts.
@@ -1064,7 +1130,7 @@ private:
             run.scriptsStopped =
                     now != nullptr && now->runtime.vehicle.scripts.stopped;
         }
-        driven_ += tick - first;
+        driven_ += WorkOf(tick - first);
         return run;
     }
 
@@ -1153,7 +1219,9 @@ private:
                     const std::vector<std::uint8_t> &delays,
                     Improvement &better) {
         SetDelays(delays);
-        drivenLimit_ = driven_ + ScriptRacesDriven * plan_.ticks.size();
+        drivenLimit_ = std::min(
+                {driven_ + ScriptRacesDriven * racedTicks_,
+                 AllScriptRacesDriven * racedTicks_, AllScriptTicksDriven});
         if (best.exactSamples == samples_.size()) {
             TryToFinish(best, better);
         } else {
@@ -1486,10 +1554,12 @@ private:
         std::size_t tick = 0u;
         if (!GoTo(draw.start, tick)) return false;
         const std::size_t end = samples_[draw.until];
-        driven_ += end - tick;
-        return end == tick ||
-               session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
-                               .result == ReplaySimulationRunResult::Success;
+        const bool drove =
+                end == tick ||
+                session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                                .result == ReplaySimulationRunResult::Success;
+        driven_ += WorkOf(end - tick);
+        return drove;
     }
     // How many numbers the scripts have drawn by then.
     std::uint32_t DrawsUntil(const Drawn &draw) {
@@ -1501,12 +1571,14 @@ private:
     // A drive from where a number was drawn, null when the scripts came to the
     // same as with a number before.
     std::optional<DriveRun> WithNumber(const Drawn &draw, const DriveRun &best,
-                                       std::set<std::string> &seen) {
+                                       SeenStates &seen) {
         if (!DrivePast(draw)) return std::nullopt;
         const Snapshot after = session_.CaptureRuntimeClone();
         if (after == nullptr) return std::nullopt;
         keyHasVariables_ = true;
-        if (!seen.insert(StateKey(*after)).second) return std::nullopt;
+        if (!seen.insert(DigestOf(StateKey(*after))).second) {
+            return std::nullopt;
+        }
         return ContinueFrom({draw.until, after}, best.crossings);
     }
 
@@ -1530,7 +1602,7 @@ private:
                 DriveRun run;
             };
             std::optional<Value> closest;
-            std::set<std::string> seen;
+            SeenStates seen;
             Choice choice{&*draw, {}};
             bool matters = false;
             // With which the race ends too early and too late.
@@ -1670,11 +1742,11 @@ private:
         std::size_t tick = 0u;
         if (!GoTo(draw.start, tick)) return std::nullopt;
         for (; tick < samples_[draw.until]; ++tick) {
-            ++driven_;
-            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
-                ReplaySimulationRunResult::Success) {
-                break;
-            }
+            const bool drove =
+                    session_.AdvanceIncremental(plan_.ticks, tick, 1u)
+                            .result == ReplaySimulationRunResult::Success;
+            driven_ += WorkOf(1u);
+            if (!drove) break;
             const Snapshot now = session_.CaptureRuntimeClone();
             if (now == nullptr) break;
             // The frame comes after the tick before.
@@ -1914,11 +1986,11 @@ private:
                RaceMs(end) <= static_cast<std::int32_t>(*finishMs_)) {
             ++end;
         }
-        driven_ += end - tick;
-        if (session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
-                    .result != ReplaySimulationRunResult::Success) {
-            return nullptr;
-        }
+        const bool drove =
+                session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                        .result == ReplaySimulationRunResult::Success;
+        driven_ += WorkOf(end - tick);
+        if (!drove) return nullptr;
         return session_.CaptureRuntimeClone();
     }
     bool FinishedInTime(const ReplaySimulationInstanceClone &end) const {
@@ -2046,7 +2118,7 @@ private:
                  Improvement &better, std::vector<NumberedDrive> *all,
                  std::uint32_t values = PairValues) {
         const std::vector<std::uint16_t> known = draws_;
-        std::set<std::string> seen;
+        SeenStates seen;
         const auto tryPair = [&](std::int32_t one, std::int32_t other)
                 -> std::optional<Pair> {
             constexpr auto Last = static_cast<std::int32_t>(RandomNumbers) - 1;
@@ -2644,7 +2716,11 @@ private:
     bool scripts_ = false;
     bool ratesTried_ = false;
     // The ticks driven, and how many may be.
+    std::uint64_t racedTicks_ = 0u;  // without the waiting at the end
     std::uint64_t driven_ = 0u;
+    std::uint64_t framesDriven_ = 0u;  // to try how frames were drawn
+    std::uint64_t framesLimit_ = 0u;
+    std::uint64_t allFramesLimit_ = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t drivenLimit_ = std::numeric_limits<std::uint64_t>::max();
     // Looks for a drive that ends at the right time only.
     bool onlyFinish_ = false;
