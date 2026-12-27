@@ -50,6 +50,11 @@ struct CHmsCorpus {
     CHmsCollisionManagerSGroup *RegisteredCollisionManagerGroup(void) const;
     void Reset(void);
     virtual const GmIso4 *GetLocation(void) const;
+    // The rotation of GetLocation, without a copy.
+    const GmMat3 &LocationRotation(void) const {
+        return dyna != nullptr ? dyna->WriteState().rotation
+                               : localIso.rotation;
+    }
     void RefreshFromSolid(void);
     void SetLocation(
             const GmIso4 &location);

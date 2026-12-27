@@ -78,25 +78,33 @@ GM_INLINE const GmVec3 &TranslationOf(const CHmsCorpus &corpus) {
                            : dyna->CurrentState().position;
 }
 
-GM_INLINE void InitContact(CHmsPhysicalContact &contact,
-                           const SHmsPhysicalCollision &collision,
-                           bool sideA) {
+GM_INLINE CHmsPhysicalContact ContactOf(
+        const SHmsPhysicalCollision &collision, bool sideA) {
     CHmsCorpus *const self = sideA ? collision.CorpusA() : collision.CorpusB();
-    contact.self = self;
-    contact.contactTree = sideA ? collision.TreeA() : collision.TreeB();
-    contact.ownMaterial = sideA ? collision.materialA : collision.materialB;
+    GmVec3 normal = {0.0f, 0.0f, 0.0f};
+    GmVec3 point = {0.0f, 0.0f, 0.0f};
     if (self->Item()->RequestsLocalContactPayloadForCollisionResponse()) {
         const GmMat3 &rotation = RotationOf(*self);
-        const GmVec3 &translation = TranslationOf(*self);
-        contact.localImpulseNormal = GmMath::TransformDirectionTranspose(
+        normal = GmMath::TransformDirectionTranspose(
                 rotation, collision.impulseNormal);
-        contact.localContactPoint = GmMath::TransformDirectionTranspose(
+        point = GmMath::TransformDirectionTranspose(
                 rotation,
-                GmMath::Subtract(collision.contactPoint, translation));
+                GmMath::Subtract(collision.contactPoint,
+                                 TranslationOf(*self)));
     }
-    contact.peer = sideA ? collision.CorpusB() : collision.CorpusA();
-    contact.peerCollisionTree = sideA ? collision.TreeB() : collision.TreeA();
-    contact.peerMaterial = sideA ? collision.materialB : collision.materialA;
+    return CHmsPhysicalContact{
+            self,
+            sideA ? collision.TreeA() : collision.TreeB(),
+            sideA ? collision.materialA : collision.materialB,
+            normal,
+            point,
+            {0.0f, 0.0f, 0.0f},
+            {0.0f, 0.0f, 0.0f},
+            false,
+            sideA ? collision.CorpusB() : collision.CorpusA(),
+            sideA ? collision.TreeB() : collision.TreeA(),
+            sideA ? collision.materialB : collision.materialA,
+    };
 }
 
 GM_INLINE GmVec3 SpeedAt(const CHmsCorpus &corpus, const GmVec3 &point) {
@@ -113,12 +121,15 @@ GM_INLINE void RunContactHandler(CHmsCorpus &corpus,
                                  GmVec3 &worldReplacement,
                                  GmVec3 &relativeSpeed,
                                  bool sideA) {
-    const GmMat3 rotation = RotationOf(corpus);
+    // The handler gets values of the body's own state: its copy is only read
+    // after the handler, when the stores are done.
+    const GmMat3 &before = RotationOf(corpus);
+    const GmMat3 rotation = before;
     contact.accepted = true;
     contact.replacement = GmMath::TransformDirectionTranspose(
-            rotation, worldReplacement);
+            before, worldReplacement);
     contact.localRelativeSpeed = GmMath::TransformDirectionTranspose(
-            rotation, sideA ? relativeSpeed.Negated() : relativeSpeed);
+            before, sideA ? relativeSpeed.Negated() : relativeSpeed);
 
     corpus.RunAbsorbContactForCollisionResponse(&contact);
 
@@ -194,6 +205,50 @@ GM_INLINE void SolveImpulseOnce(const SHmsPhysicalCollision &collision,
             dynaB, &state, speedB, restitution, frictionProduct, 1);
 }
 
+GM_INLINE void Respond(const SHmsPhysicalCollision &collision,
+                       CHmsPhysicalContact *contactA,
+                       CHmsPhysicalContact *contactB) {
+    CHmsCorpus *const a = collision.CorpusA();
+    CHmsCorpus *const b = collision.CorpusB();
+    if (collision.CollisionGroupPair().solveImpulse) {
+        SolveImpulseOnce(collision, contactA, contactB);
+        return;
+    }
+    if (contactA == nullptr && contactB == nullptr) {
+        return;
+    }
+
+    const GmVec3 relativeSpeed =
+            GmMath::Subtract(SpeedAt(*b, collision.contactPoint),
+                             SpeedAt(*a, collision.contactPoint));
+    if (contactA != nullptr) {
+        if (a->Item()->RequestsLocalContactPayloadForCollisionResponse()) {
+            contactA->localRelativeSpeed = GmMath::TransformDirectionTranspose(
+                    RotationOf(*a), relativeSpeed.Negated());
+        }
+        a->RunAbsorbContactForCollisionResponse(contactA);
+    }
+    if (contactB != nullptr) {
+        if (b->Item()->RequestsLocalContactPayloadForCollisionResponse()) {
+            contactB->localRelativeSpeed = GmMath::TransformDirectionTranspose(
+                    RotationOf(*b), relativeSpeed);
+        }
+        b->RunAbsorbContactForCollisionResponse(contactB);
+    }
+}
+
+void RespondWithHandlerB(const SHmsPhysicalCollision &collision,
+                         bool handlesA) {
+    if (handlesA) {
+        CHmsPhysicalContact contactA = ContactOf(collision, true);
+        CHmsPhysicalContact contactB = ContactOf(collision, false);
+        Respond(collision, &contactA, &contactB);
+        return;
+    }
+    CHmsPhysicalContact contactB = ContactOf(collision, false);
+    Respond(collision, nullptr, &contactB);
+}
+
 GM_INLINE void RespondToCollision(const SHmsPhysicalCollision &collision) {
     CHmsCorpus *const a = collision.CorpusA();
     CHmsCorpus *const b = collision.CorpusB();
@@ -207,46 +262,17 @@ GM_INLINE void RespondToCollision(const SHmsPhysicalCollision &collision) {
     const bool handlesA =
             a->WantsAbsorbContactForCollisionResponse() != 0 &&
             pair.ContactHandlerEnabledForResponse(side);
-    const bool handlesB =
-            b->WantsAbsorbContactForCollisionResponse() != 0 &&
-            pair.ContactHandlerEnabledForResponse(otherSide);
-
-    CHmsPhysicalContact contactA;
-    CHmsPhysicalContact contactB;
-    if (handlesA) {
-        InitContact(contactA, collision, true);
-    }
-    if (handlesB) {
-        InitContact(contactB, collision, false);
-    }
-
-    if (pair.solveImpulse) {
-        SolveImpulseOnce(collision,
-                         handlesA ? &contactA : nullptr,
-                         handlesB ? &contactB : nullptr);
+    if (b->WantsAbsorbContactForCollisionResponse() != 0 &&
+        pair.ContactHandlerEnabledForResponse(otherSide)) {
+        RespondWithHandlerB(collision, handlesA);
         return;
     }
-    if (!handlesA && !handlesB) {
+    if (handlesA) {
+        CHmsPhysicalContact contactA = ContactOf(collision, true);
+        Respond(collision, &contactA, nullptr);
         return;
     }
-
-    const GmVec3 relativeSpeed =
-            GmMath::Subtract(SpeedAt(*b, collision.contactPoint),
-                             SpeedAt(*a, collision.contactPoint));
-    if (handlesA) {
-        if (a->Item()->RequestsLocalContactPayloadForCollisionResponse()) {
-            contactA.localRelativeSpeed = GmMath::TransformDirectionTranspose(
-                    RotationOf(*a), relativeSpeed.Negated());
-        }
-        a->RunAbsorbContactForCollisionResponse(&contactA);
-    }
-    if (handlesB) {
-        if (b->Item()->RequestsLocalContactPayloadForCollisionResponse()) {
-            contactB.localRelativeSpeed = GmMath::TransformDirectionTranspose(
-                    RotationOf(*b), relativeSpeed);
-        }
-        b->RunAbsorbContactForCollisionResponse(&contactB);
-    }
+    Respond(collision, nullptr, nullptr);
 }
 
 }  // namespace

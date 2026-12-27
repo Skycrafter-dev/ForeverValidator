@@ -492,9 +492,8 @@ void CSceneVehicleCar::WheelAbsorbContact(
     wheel.realTimeState.peerCorpusId = contact.peer->Id();
 
     CHmsCorpus *selfCorpus = HmsItem()->CorpusAt(0u);
-    const GmIso4 *selfIso = selfCorpus->GetLocation();
     wheel.realTimeState.peerZAxisInCarLocal.MultTranspose(
-        selfIso->RotationMatrix());
+        selfCorpus->LocationRotation());
   }
 
   wheel.realTimeState.latestContactPoint = contact.localContactPoint;

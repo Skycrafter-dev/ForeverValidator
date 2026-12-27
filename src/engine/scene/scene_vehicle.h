@@ -75,9 +75,9 @@ class CSceneVehicle : public CSceneMobil {
         void Init(const CPlugSolid &solid, const SSurfaceId &surfaceId);
         void Reset(void);
         void UpdateSurface(void);
-        GmMat3 RestRotation(void) const { return restIso.RotationMatrix(); }
-        GmVec3 RestPoint(void) const { return restIso.Translation(); }
-        GmMat3 CurrentRotation(void) const { return currentIso.RotationMatrix(); }
+        const GmMat3 &RestRotation(void) const { return restIso.RotationMatrix(); }
+        const GmVec3 &RestPoint(void) const { return restIso.Translation(); }
+        const GmMat3 &CurrentRotation(void) const { return currentIso.RotationMatrix(); }
         GmVec3 CurrentPoint(void) const { return currentIso.Translation(); }
         CPlugTree *Tree(void) const { return tree; }
         void BindTree(CPlugTree *newTree) { tree = newTree; }
@@ -169,6 +169,7 @@ class CSceneVehicle : public CSceneMobil {
         float asyncPeriodSeconds = 0.0f;
     };
     RuntimeClone CaptureRuntimeClone(void) const noexcept;
+    void CaptureRuntimeClone(RuntimeClone &clone) const noexcept;
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:

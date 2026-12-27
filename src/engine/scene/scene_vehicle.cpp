@@ -97,6 +97,11 @@ CSceneVehicle::~CSceneVehicle(void) = default;
 CSceneVehicle::RuntimeClone
 CSceneVehicle::CaptureRuntimeClone(void) const noexcept {
     RuntimeClone clone;
+    CaptureRuntimeClone(clone);
+    return clone;
+}
+
+void CSceneVehicle::CaptureRuntimeClone(RuntimeClone &clone) const noexcept {
     clone.mobil = CSceneMobil::CaptureRuntimeClone();
     clone.vehicleEvents = vehicleEvents;
     clone.water = water;
@@ -105,7 +110,6 @@ CSceneVehicle::CaptureRuntimeClone(void) const noexcept {
     clone.predictionDelayTicks = predictionDelayTicks;
     clone.stateSampleWindow = stateSampleWindow;
     clone.asyncPeriodSeconds = asyncPeriodSeconds;
-    return clone;
 }
 
 void CSceneVehicle::RestoreRuntimeClone(

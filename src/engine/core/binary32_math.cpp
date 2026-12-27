@@ -273,6 +273,9 @@ float FromDouble(double value) {
 float FromUnsignedInteger(uint32_t value) { return FromDouble(static_cast<double>(value)); }
 
 uint32_t TruncateToUint32Modulo(float value) {
+    if (value > -2147483648.0f && value < 2147483648.0f) {
+        return static_cast<uint32_t>(static_cast<int32_t>(value));
+    }
     if (!std::isfinite(value) || std::fabs(value) >= 18446744073709551616.0) {
         return 0u;
     }

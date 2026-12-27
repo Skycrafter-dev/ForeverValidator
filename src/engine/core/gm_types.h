@@ -275,10 +275,10 @@ struct GmIso4 {
     void RotateX(float angle);
     void RotateY(float angle);
     void RotateZ(float angle);
-    GmMat3 RotationMatrix() const {
+    const GmMat3 &RotationMatrix() const {
         return rotation;
     }
-    GmVec3 Translation() const {
+    const GmVec3 &Translation() const {
         return translation;
     }
     void Set(const GmMat3 &rotation, const GmVec3 &translation);

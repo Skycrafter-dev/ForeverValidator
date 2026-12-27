@@ -147,12 +147,6 @@ void CSceneVehicleCar::UpdateMaterialFeedback() {
 void CSceneVehicleCar::AfterContacts() {
   frameHistory.physicsPrevious.Set(frameHistory.physicsCurrent);
 
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    wheel->previousPhysicsState = wheel->currentPhysicsState;
-  }
-
   GmVec3 linearSpeed;
   HmsItem()->GetLinearSpeed(linearSpeed);
 
@@ -169,7 +163,8 @@ void CSceneVehicleCar::AfterContacts() {
       VehicleEventValue(CSceneVehicle::EVehicleEvent_None);
   frame->waterSplashEventCounter =
       VehicleEventValue(CSceneVehicle::EVehicleEvent_WaterSplash);
-  frame->localLinearSpeed = TransformDirection(frame->corpusIso, linearSpeed);
+  frame->localLinearSpeed =
+      TransformDirection(corpus->LocalLocation(), linearSpeed);
 
   frame->wheelSpeedOverrideActive = gearedDrive.wheelSpeedOverrideActive;
   frame->airControlRefreshMemory = airControl.refreshMemory;
@@ -189,7 +184,7 @@ void CSceneVehicleCar::AfterContacts() {
   frame->noGroundFrictionGuard = controls.noGroundFrictionGuard;
   ResetContactAccumulators();
 
-  wheelCount = WheelGetCount();
+  const u32 wheelCount = WheelGetCount();
   for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
     CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
     UpdateWheelSnapshot(*wheel);
@@ -486,6 +481,12 @@ void CSceneVehicleCar::ApplyWaterSplashImpulse(const CSceneVehicleCarTuning &tun
 }
 
 int CSceneVehicleCar::ApplyWaterForces(const GmVec3 &forceToSubtract) {
+  const CHmsZone *zone = HmsItem()->GetZone(0ul);
+  const CSceneVehicleWaterZone *waterZone = zone->WaterZone();
+  if (waterZone == nullptr || !waterZone->IsEnabled()) {
+    return 0;
+  }
+
   CHmsCorpus *corpus = HmsItem()->CorpusAt(0u);
   const GmIso4 *iso = corpus->GetLocation();
 
@@ -496,10 +497,7 @@ int CSceneVehicleCar::ApplyWaterForces(const GmVec3 &forceToSubtract) {
   float lowerY = worldBox.center.y - halfY;
   float upperY = worldBox.center.y + halfY;
 
-  const CHmsZone *zone = HmsItem()->GetZone(0ul);
-  const CSceneVehicleWaterZone *waterZone = zone->WaterZone();
-  if (waterZone == nullptr ||
-      !waterZone->AcceptsRegion(sample, lowerY, upperY)) {
+  if (!waterZone->AcceptsRegion(sample, lowerY, upperY)) {
     return 0;
   }
 

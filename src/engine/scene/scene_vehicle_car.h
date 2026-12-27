@@ -767,7 +767,7 @@ struct CSceneVehicleCar::SSimulationWheel {
   SState asyncState;
 
   SSimulationWheel(void);
-  ~SSimulationWheel(void);
+  ~SSimulationWheel(void) = default;
   void ResetSimulationState(void);
   void ClearContactCarryStamp();
   int GetSurfaceTreeRollingRadius(float &outRadius) const;
