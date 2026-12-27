@@ -1165,8 +1165,11 @@ void ReadTMUnlimiterChunks(
                     ReadTMUnlimiterChunk(
                             bytes.data, payload, end - payload, chunkId,
                             stadium, archive, &read);
+        // 2.0 also takes environments that players made. Their blocks are
+        // missing like any other that is not the game's.
         for (const TMUnlimiterMapBlock &block : read.blocks) {
-            good = good && IsEnvironmentName(block.collection);
+            good = good && (read.settings.version == ETMUnlimiterVersion::V20 ||
+                            IsEnvironmentName(block.collection));
         }
         if (!good) {
             data->settings.contents |= TMUnlimiterUnknown;

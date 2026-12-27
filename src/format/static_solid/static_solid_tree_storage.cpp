@@ -103,7 +103,6 @@ int StaticSolidTreeStorage::AllocateChildren(
 StaticSolidTreeConnection StaticSolidTreeStorage::ConnectChild(
         u32 parentTreeIndex,
         u32 childTreeIndex) {
-    constexpr u32 MaximumTreeDepth = 128u;
     if (parentTreeIndex >= childSlots.size() ||
         childTreeIndex >= trees.size() ||
         !childSlots[parentTreeIndex].CanConnectChild()) {
@@ -120,7 +119,7 @@ StaticSolidTreeConnection StaticSolidTreeStorage::ConnectChild(
     for (const TreeRecord *ancestor = &trees[parentTreeIndex];
          ancestor != nullptr;
          ancestor = ancestor->parent) {
-        if (ancestor == &childRecord || levels >= MaximumTreeDepth) {
+        if (ancestor == &childRecord || levels >= StaticSolidMaximumTreeDepth) {
             return StaticSolidTreeConnection::Invalid;
         }
         ++levels;

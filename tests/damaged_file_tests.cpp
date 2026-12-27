@@ -456,7 +456,7 @@ bool TreeLinks() {
         if (trees.ConnectChild(index - 1u, index) != Connection::Connected) break;
         ++connected;
     }
-    okay &= Check(connected >= 64u && connected < 200u, "the depth of a tree is not limited");
+    okay &= Check(connected >= 200u && connected < StaticSolidMaximumTreeDepth, "the depth of a tree is not limited");
     return okay;
 }
 
