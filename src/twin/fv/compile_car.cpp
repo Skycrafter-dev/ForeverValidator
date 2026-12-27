@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 
@@ -485,11 +486,11 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         car.left[modelOf(car.setup)] = out->leftAs[car.setup];
         car.left[modelOf(now)] = 0u;   // (it is not left)
     };
+    std::map<RaceClipCars::Car, std::uint32_t> numbers;
     const auto carNumber = [&](const RaceClipCars::Car &car) {
-        const std::size_t number = static_cast<std::size_t>(
-                std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
-        if (number == out->cars.size()) out->cars.push_back(car);
-        return static_cast<std::uint32_t>(number);
+        const auto [known, added] = numbers.emplace(car, static_cast<std::uint32_t>(out->cars.size()));
+        if (added) out->cars.push_back(car);
+        return known->second;
     };
     RaceClipCars::Car first{0u, bodyOf[0], engineOf[0], {}};
     for (std::uint32_t model = 0u; model <= cfg.otherCars.size(); ++model) first.left[model] = model;   // (as made)

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "car_force_consts.h"
@@ -39,8 +40,8 @@ struct RaceClipCars {
         // The setup (leftAs) that each other car model (RaceCarSetup::car) was left in, when triggers put one in place
         // of another; 0 for its own.
         std::array<std::uint32_t, MaximumRaceCars> left;
-        bool operator==(const Car &o) const {
-            return setup == o.setup && body == o.body && engine == o.engine && left == o.left;
+        bool operator<(const Car &o) const {
+            return std::tie(setup, body, engine, left) < std::tie(o.setup, o.body, o.engine, o.left);
         }
     };
     std::vector<Car> cars;
