@@ -554,6 +554,31 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     return features;
 }
 
+// For a recording that is not repeated: `scriptsStopped` when the scripts
+// turned out to do what is not simulated.
+void AddWhyNotRepeated(std::vector<TMUnlimiterFeature> &features,
+                       const TMUnlimiterClips &clips, bool scriptsStopped) {
+    const auto has = [&](TMUnlimiterFeature feature) {
+        return std::find(features.begin(), features.end(), feature) !=
+               features.end();
+    };
+    if (scriptsStopped) {
+        // It says more than that they use what the replay does not store.
+        features.erase(std::remove(features.begin(), features.end(),
+                                   TMUnlimiterFeature::UnstoredInput),
+                       features.end());
+        if (!has(TMUnlimiterFeature::Scripts)) {
+            features.push_back(TMUnlimiterFeature::Scripts);
+        }
+    } else if (clips.scripts != nullptr &&
+               clips.scripts->UseRandomOrServer() &&
+               !has(TMUnlimiterFeature::Scripts) &&
+               !has(TMUnlimiterFeature::UnstoredInput)) {
+        // The recorded positions did not show what the replay lacks.
+        features.push_back(TMUnlimiterFeature::UnstoredInput);
+    }
+}
+
 ReplayProvenance ToPublicReplayProvenance(
         ReplayInputProvenance provenance) noexcept {
     switch (provenance) {
@@ -1814,11 +1839,12 @@ Result<ReplayFileValidationResult> ValidateInWorld(
     }
     if (validation && CouldBeAnotherDrive(validation.Value().validation,
                                           definition.Value())) {
-        SetRecordedDrive(
-                FindRecordedDrive(replayFile, route.validationMode,
-                                  simulationSession, definition.Value(),
-                                  configuration),
-                definition.Value());
+        RecordedDrive drive = FindRecordedDrive(
+                replayFile, route.validationMode, simulationSession,
+                definition.Value(), configuration);
+        const bool repeats = drive.repeats;
+        const bool scriptsStopped = drive.scriptsStopped;
+        SetRecordedDrive(std::move(drive), definition.Value());
         if (definition.Value().raceClockMs != 0u ||
             !definition.Value().raceClips.startDelays.empty() ||
             definition.Value().raceClips.bodyAsOnGround ||
@@ -1828,6 +1854,10 @@ Result<ReplayFileValidationResult> ValidateInWorld(
             definition.Value().raceClips.scriptStart != nullptr) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
+        }
+        if (validation) {
+            validation.Value().repeats = repeats;
+            validation.Value().scriptsStopped = scriptsStopped;
         }
     }
     if (!validation) {
@@ -2211,6 +2241,10 @@ Result<ValidationReport> RunReplayValidation(
     report.mapWorld = ToPublicMapWorld(recorded.world);
     report.usesPlayerMapFile = recorded.playerFile.has_value();
     report.notSimulated = NotSimulated(replayFile, options.backend);
+    if (!validation.Value().repeats) {
+        AddWhyNotRepeated(report.notSimulated, replayFile.MapInput().Clips(),
+                          validation.Value().scriptsStopped);
+    }
     report.missingBlocks = prepared.missingBlocks;
     return Result<ValidationReport>::Success(std::move(report));
 }
@@ -4272,6 +4306,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                                    !OtherWorlds(replay, mapInput.World(),
                                                 difference).empty());
         bool usesPlayerMapFile = false;
+        bool repeats = true;
+        bool scriptsStopped = false;
         std::string playerMapFile;
         if (preloadResult == ReplayChallengePreloadResult::Success &&
             !impl_->options.mapWorld.has_value()) {
@@ -4385,6 +4421,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                                             acceptStandaloneChallenge);
                 }
             }
+            repeats = drive.repeats;
+            scriptsStopped = drive.scriptsStopped;
             SetRecordedDrive(std::move(drive), definition.Value());
         }
 
@@ -4457,6 +4495,10 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                         : 0u;
         rules.notSimulated =
                 NotSimulated(replay, impl_->options.backend);
+        if (!repeats || scriptsStopped) {
+            AddWhyNotRepeated(rules.notSimulated, replay.MapInput().Clips(),
+                              scriptsStopped);
+        }
         rules.missingBlocks = prepared.Value().missingBlocks;
         rules.missingTextures = prepared.Value().missingTextures;
         rules.usesPlayerMapFile = usesPlayerMapFile;

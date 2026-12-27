@@ -154,6 +154,8 @@ struct DriveRun {
     // Then also the samples up to which the car has passed as many checkpoints
     // as recorded.
     std::size_t passedSamples = 0u;
+    // RecordedDrive::scriptsStopped.
+    bool scriptsStopped = false;
 
     std::uint32_t FinishMissedByMs() const {
         return finishLateMs.has_value()
@@ -238,6 +240,7 @@ public:
         drive.bodyAsOnGround = definition_.raceClips.bodyAsOnGround;
         drive.scriptDraws = draws_;
         drive.scriptStart = definition_.raceClips.scriptStart;
+        drive.scriptsStopped = best.scriptsStopped;
         drive.repeats = Repeats(best);
         return drive;
     }
@@ -1059,6 +1062,11 @@ private:
             run.finishLateMs = FinishLateMs(tick);
         }
         run.passedSamples = wrongPass.value_or(run.exactSamples);
+        if (scripts_) {
+            const Snapshot now = session_.CaptureRuntimeClone();
+            run.scriptsStopped =
+                    now != nullptr && now->runtime.vehicle.scripts.stopped;
+        }
         driven_ += tick - first;
         return run;
     }
