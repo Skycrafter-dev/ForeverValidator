@@ -16,7 +16,6 @@
 #include "car_tuning.h"
 #include "forces_io.h"
 #include "response.h"
-#include "stages.h"
 #include "tw_collide.h"
 #include "tw_race.h"
 #include "tw_state.h"
@@ -28,27 +27,46 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-copy"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #endif
+#if defined(__HIPCC__)
+#include "simulation/backends/hip/generated/hip_collision_response.cuh"
+#include "simulation/backends/hip/generated/hip_race_scripts.cuh"
+#include "simulation/backends/hip/generated/hip_vehicle_after_contacts.cuh"
+#else
 #include "simulation/backends/cuda/cuda_collision_response.cuh"
 #include "simulation/backends/cuda/cuda_race_scripts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_after_contacts.cuh"
+#endif
 #if defined(__GNUC__) && !defined(__CUDACC__) && !defined(__HIPCC__)
 #pragma GCC diagnostic pop
 #endif
 
 namespace tw::scripts {
 
-using forevervalidator::simulation::CudaCandidatePhysicsState;
-using forevervalidator::simulation::CudaControlTick;
-using forevervalidator::simulation::CudaPackedSceneHeader;
-using forevervalidator::simulation::CudaPackedStaticConfigurationHeader;
-using forevervalidator::simulation::CudaRaceScriptPlaces;
-using forevervalidator::simulation::CudaSceneActor;
-using forevervalidator::simulation::CudaTuningCurveKey;
-using forevervalidator::simulation::CudaVehicleCollisionShape;
-using forevervalidator::simulation::CudaVehicleTuning;
+// The exact engine of the same cards: the generated one has Hip where CUDA's has Cuda, and is the same otherwise.
+#if defined(__HIPCC__)
+namespace exact = forevervalidator::simulation::hip;
+using CudaCollision = exact::collision::HipCollision;
+#define TW_EXACT_TYPE(name) using Cuda##name = forevervalidator::simulation::Hip##name
+#else
+namespace exact = forevervalidator::simulation::cuda;
+using CudaCollision = exact::collision::CudaCollision;
+#define TW_EXACT_TYPE(name) using Cuda##name = forevervalidator::simulation::Cuda##name
+#endif
+TW_EXACT_TYPE(BlockClock);
+TW_EXACT_TYPE(CandidatePhysicsState);
+TW_EXACT_TYPE(ControlTick);
+TW_EXACT_TYPE(PackedSceneHeader);
+TW_EXACT_TYPE(PackedStaticConfigurationHeader);
+TW_EXACT_TYPE(RaceScriptPlaces);
+TW_EXACT_TYPE(SceneActor);
+TW_EXACT_TYPE(SceneSurface);
+TW_EXACT_TYPE(TuningCurveKey);
+TW_EXACT_TYPE(VehicleCollisionShape);
+TW_EXACT_TYPE(VehicleTuning);
+TW_EXACT_TYPE(PackedRaceScripts);
+#undef TW_EXACT_TYPE
 using model::CarForceConsts;
 using model::TwinState;
-namespace exact = forevervalidator::simulation::cuda;
 using Run = exact::race_scripts::RaceScriptRun<CudaCandidatePhysicsState>;
 
 // What every car on a map with scripts reads.
@@ -300,7 +318,7 @@ __device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run
         fv::TakeTuning(now.tuning, k);
         const CudaTuningCurveKey *const keys = exact::tuning::Section<CudaTuningCurveKey>(run.car, now.curveKeys);
         const std::uint32_t keyCount = packed.writtenCurves != 0u
-                ? packed.keysOfSetup + packed.writtenCurves * forevervalidator::simulation::CudaPackedRaceScripts::MaximumCurveKeys
+                ? packed.keysOfSetup + packed.writtenCurves * CudaPackedRaceScripts::MaximumCurveKeys
                 : now.curveKeys.count;
         if (fv::TakeCurves(now.tuning, keys, keyCount, k) >= 0) car.failed = 1u;
         model::FinalizeTuning(&k);
@@ -444,9 +462,9 @@ struct ContactList {   // a scratch of cuda_collision_response.cuh
     float replacementSumX, replacementSumY, replacementSumZ;
     exact::collision::OverflowReason overflowReason;
 
-    __device__ exact::collision::CudaCollision Ordered(std::uint32_t index) const {
+    __device__ CudaCollision Ordered(std::uint32_t index) const {
         const model::RespContact &from = contacts[order[index]];
-        exact::collision::CudaCollision to;
+        CudaCollision to;
         to.separation = {from.Sep[0], from.Sep[1], from.Sep[2]};
         to.impulseNormal = {from.N[0], from.N[1], from.N[2]};
         to.contactPoint = {from.P[0], from.P[1], from.P[2]};
@@ -464,7 +482,7 @@ private:
         const std::uint32_t begin = map->firstSurface[actor], end = map->firstSurface[actor + 1u];
         std::uint32_t nearest = begin;
         if (end - begin < 2u) return nearest;
-        const auto *surfaces = exact::collision::detail::SceneSection<forevervalidator::simulation::CudaSceneSurface>(map->scene, map->scene->surfaces);
+        const auto *surfaces = exact::collision::detail::SceneSection<CudaSceneSurface>(map->scene, map->scene->surfaces);
         float least = 3.0e38f;
         for (std::uint32_t i = begin; i < end; ++i) {
             const GmBoxAligned &box = surfaces[i].worldBounds;
@@ -482,12 +500,12 @@ private:
 
 // model::RespondR and race::TwRaceOnTriggerHits. `out`: no triggers, they are done.
 __device__ __noinline__ inline void RespondToAll(const ScriptMap &map, Run &run, ScriptCar &car, const CarForceConsts &k, const model::M3 &before,
-                                                 const step::SubstepContacts &contacts, TwinState &s, race::TwRaceEvents &events, model::RespTick &tick,
+                                                 const model::RespContact *contacts, int count, TwinState &s, race::TwRaceEvents &events, model::RespTick &tick,
                                                  model::RespOut &out) {
     out.triggerCount = 0u;
     out.arms = 0u;
     out.replacement[0] = out.replacement[1] = out.replacement[2] = 0.0f;
-    if (contacts.n <= 0) return;
+    if (count <= 0) return;
     TakeState(s, k, car);
     CudaCandidatePhysicsState &c = car.state;
     c.body.write.rotation = detail::MatrixOf(before);
@@ -506,13 +524,13 @@ __device__ __noinline__ inline void RespondToAll(const ScriptMap &map, Run &run,
     ContactList list;
     list.map = &map;
     list.shapes = exact::tuning::Section<CudaVehicleCollisionShape>(run.car, run.car->collisionShapes);
-    list.contacts = contacts.c;
-    list.collisionCount = static_cast<std::uint32_t>(contacts.n);
+    list.contacts = contacts;
+    list.collisionCount = static_cast<std::uint32_t>(count);
     list.replacementOverflowCount = 0u;
     list.replacementSumX = list.replacementSumY = list.replacementSumZ = 0.0f;
     for (std::uint8_t &shape : list.shapeOf) shape = 0u;
     for (std::uint32_t i = 0u; i < run.car->collisionShapes.count; ++i) list.shapeOf[list.shapes[i].traversalOrder & 7u] = static_cast<std::uint8_t>(i);
-    model::RespSortOrder(contacts.c, contacts.n, list.order);
+    model::RespSortOrder(contacts, count, list.order);
     const ReplayRaceProgress progress = c.race.progress;
     if (exact::collision::Respond<false, true, true>(map.scene, run.car, c, list, run) != exact::collision::Status::Success) car.failed = 1u;
     exact::dynamics::PostCollision<true>(c.body, list);

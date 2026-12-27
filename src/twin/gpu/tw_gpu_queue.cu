@@ -73,6 +73,7 @@ struct QueueJobs {
     const std::uint32_t *order;   // the pool's order (job p is candidate order[p]); null: the queue's
     std::uint32_t differ;         // the thread's current job's
     static constexpr bool kClips = false;   // (such a map runs on QueueKernel only)
+    static constexpr bool kScripts = false;
     static constexpr bool kOnlySetups = false;
 
     __device__ std::uint32_t Cand(std::uint32_t p) const { return order != nullptr ? order[p] : p; }

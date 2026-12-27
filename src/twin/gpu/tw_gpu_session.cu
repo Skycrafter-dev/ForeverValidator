@@ -425,6 +425,17 @@ __device__ __forceinline__ void BeginHistory(const JudgeConfig &c, std::uint32_t
     for (std::uint32_t w = 0u; w < c.temporalWords; ++w) to[w] = from[w];
 }
 
+// A tick's stunt points. False: it cannot be told.
+__device__ inline bool AdvanceStunts(stunt_judge::CandidateSidecar &sidecar, const stunt_input::TickInputs &inputs, const model::TwinState &s,
+                                     const model::RespTick &contacts, std::uint32_t respawned, bool *recordedFinish) {
+    if (s.tickMs != inputs.tickTimeMs) return false;
+    const stunt_input::TickContacts hit{contacts.wheelContacts, contacts.bodyContacts,
+            {contacts.bodyNormalSum[0], contacts.bodyNormalSum[1], contacts.bodyNormalSum[2]}, respawned};
+    const auto sample = stunt_input::MakeSample<StuntMath>(s, hit, inputs);
+    *recordedFinish = sample.finishRace;
+    return stunt_judge::Advance<StuntMath>(sidecar, sample, hit.executedRespawns) == stunt_judge::Status::Success;
+}
+
 __device__ __noinline__ std::uint8_t OnStuntTick(const JudgeConfig &c, std::uint32_t job,
         std::uint32_t t, std::uint32_t controlIndex, const model::TwinState &s,
         const model::RespTick &contacts, const race::TwRaceEvents &ev,
@@ -432,15 +443,11 @@ __device__ __noinline__ std::uint8_t OnStuntTick(const JudgeConfig &c, std::uint
         std::uint64_t iteration, JudgeState &judge) {
     auto &sidecar = c.stuntJobs[job];
     const auto &inputs = c.stuntControls[controlIndex];
-    if (s.tickMs != inputs.tickTimeMs) return kJudgeUnsupported;
-    const stunt_input::TickContacts hit{contacts.wheelContacts, contacts.bodyContacts,
-            {contacts.bodyNormalSum[0], contacts.bodyNormalSum[1], contacts.bodyNormalSum[2]}, ev.respawned};
-    const auto sample = stunt_input::MakeSample<StuntMath>(s, hit, inputs);
-    if (stunt_judge::Advance<StuntMath>(sidecar, sample, hit.executedRespawns) != stunt_judge::Status::Success)
-        return kJudgeUnsupported;
+    bool recordedFinish = false;
+    if (!AdvanceStunts(sidecar, inputs, s, contacts, ev.respawned, &recordedFinish)) return kJudgeUnsupported;
     return fvjudge::OnTickTargets(c, t, s, control, previous, ev.cpLastSlot, finished, finishLowerNs,
             iteration, judge, c.scripted != nullptr ? c.scripted + kScriptedDoubles * job : nullptr, JobHistory(c, job),
-            sidecar.score.stuntsScore, sample.finishRace);
+            sidecar.score.stuntsScore, recordedFinish);
 }
 
 __global__ void SearchKernel(DevPacks P, JudgeConfig c, const SearchJob *jobs, std::uint32_t n, const model::TwinState *starts,
@@ -530,7 +537,8 @@ struct alignas(16) LaneSaved {
 // The lanes' kernels, by what a map's clips change (DevPacks::clips): nothing, the car's setup and size only, or anything (another
 // car, magnets, round shapes, blocks that move). The last one's code costs every tick, also of a map that uses none of it:
 // on a Radeon RX 9070 XT the lanes of a map of the second kind ran 39% slower in it.
-constexpr int kMapPlain = 0, kMapSetups = 1, kMapAll = 2;
+// A map with scripts (tw_gpu_scripts.cuh) has its own too.
+constexpr int kMapPlain = 0, kMapSetups = 1, kMapAll = 2, kMapScripts = 3;
 
 // The jobs on the lockstep lane runner (tw_gpu_lockstep.cuh RunLanes, FOREVERVALIDATOR_TWIN_GPU_SCHEDULE=lanes, the
 // default): persistent lanes, one substep a pass, a lane takes the pool's next job when its own is over; the judge
@@ -539,7 +547,8 @@ constexpr int kMapPlain = 0, kMapSetups = 1, kMapAll = 2;
 // kMap: what the map's clips change (LanesMap).
 template <int kMap>
 struct LaneJobs {
-    static constexpr bool kClips = kMap != kMapPlain;
+    static constexpr bool kScripts = kMap == kMapScripts;
+    static constexpr bool kClips = kMap == kMapSetups || kMap == kMapAll;
     static constexpr bool kOnlySetups = kMap == kMapSetups;
     static constexpr bool kSlices = true;
     std::uint32_t count;
@@ -548,6 +557,7 @@ struct LaneJobs {
     const std::uint32_t *controls;
     SearchResult *results;
     const JudgeConfig *c;
+    std::uint32_t lane;
     // the lane's current job's judge
     SearchResult r;
     PoseTrack pt;
@@ -564,6 +574,10 @@ struct LaneJobs {
         if constexpr (TW_GPU_CONST_CAR != 0) return *reinterpret_cast<const model::CarForceConsts *>(gCarK);
         return *P.k;
     }
+    // kScripts
+    __device__ const ScriptRun &Scripts() const { return c->scripts; }
+    __device__ std::uint32_t TickOf(std::uint32_t j, std::uint32_t t) const { return jobs[j].firstTick + t; }
+    __device__ std::uint32_t InputsOf(std::uint32_t j, std::uint32_t t) const { return c->scripts.inputsAt[jobs[j].controls + t]; }
     __device__ JobRef Ref(std::uint32_t j) const {
         const SearchJob &job = jobs[j];
         return JobRef{0u, starts + job.start, controls + job.controls, job.ticks};
@@ -597,7 +611,8 @@ struct LaneJobs {
         firstTick = jobs[j].firstTick;
         verdict = kJudgeContinue;
     }
-    __device__ void Begin(std::uint32_t j) {
+    __device__ void Begin(std::uint32_t j) { Begin(j, starts[jobs[j].start]); }
+    __device__ void Begin(std::uint32_t j, const model::TwinState &start) {
         const SearchJob &job = jobs[j];
         r.judge = job.judge;
         r.poseCount = 0u;
@@ -606,8 +621,13 @@ struct LaneJobs {
         if (c->stuntJobs != nullptr) c->stuntJobs[j] = *c->stuntSeed;
         BeginHistory(*c, j, job.firstTick);
         if (c->targets != 0u) {
-            Remember(starts[job.start], previous);
-            fvjudge::RememberValues(*c, starts[job.start], previous);
+            Remember(start, previous);
+            if constexpr (kScripts) {
+                const ScriptedCar car = CarOfScripts(c->scripts, lane);
+                fvjudge::RememberValues<true>(*c, start, previous, &car);
+            } else {
+                fvjudge::RememberValues(*c, start, previous);
+            }
         }
         firstTick = job.firstTick;
         verdict = kJudgeContinue;
@@ -616,6 +636,7 @@ struct LaneJobs {
     }
     __device__ bool Tick(std::uint32_t j, std::uint32_t t, model::TwinState &s,
                          const race::TwRaceEvents &ev, const model::RespTick &contacts) {
+        if constexpr (kScripts) return ScriptTick(j, t, s, ev, contacts);
         if (t == 0u) Begin(j);
         if (!finished && ev.raceCompleted != 0u) {   // TickContext::finished = the tick's raceEv.raceCompleted
             finished = true;
@@ -636,6 +657,36 @@ struct LaneJobs {
             const View v{s.pos, s.vel, s.quat, s.raceCompleted != 0u, s.tickMs, finished, finishLowerNs};
             verdict = OnTick(*c, firstTick + t, v, r.judge, pt, r);
         }
+        for (int a = 0; a < 3; ++a) r.judge.previous[a] = s.pos[a];
+        return verdict == kJudgeContinue;
+    }
+    __device__ bool ScriptTick(std::uint32_t j, std::uint32_t t, model::TwinState &s, const race::TwRaceEvents &ev, const model::RespTick &contacts) {
+        const ScriptedCar car = CarOfScripts(c->scripts, lane);
+        if (car.failed || c->targets == 0u) {
+            verdict = kJudgeUnsupported;
+            return false;
+        }
+        if (!finished && ev.raceCompleted != 0u) {
+            finished = true;
+            finishLowerNs = s.finishPresent != 0u ? (static_cast<std::uint64_t>(s.finishLowerNs[1]) << 32) | s.finishLowerNs[0] : 0u;
+        }
+        const auto index = jobs[j].controls + t;
+        std::int64_t stuntPoints = -1;
+        bool recordedFinish = false;
+        if (c->stuntJobs != nullptr) {
+            auto &sidecar = c->stuntJobs[j];
+            if (!AdvanceStunts(sidecar, c->stuntControls[index], *car.afterStep, contacts, ev.respawned, &recordedFinish)) {
+                verdict = kJudgeUnsupported;
+                return false;
+            }
+            stunt_judge::ApplyRespawnPenalty(sidecar.score, car.respawnsAfterStep);
+            stuntPoints = static_cast<std::int64_t>(sidecar.score.stuntsScore);
+        }
+        verdict = fvjudge::OnTickTargets<true>(*c, firstTick + t, s, controls[index], previous, ev.cpLastSlot, finished, finishLowerNs, jobs[j].iteration, r.judge,
+                                               c->scripted != nullptr ? c->scripted + kScriptedDoubles * j : nullptr, JobHistory(*c, j), stuntPoints,
+                                               recordedFinish, &car);
+        Remember(s, previous);
+        fvjudge::RememberValues<true>(*c, s, previous, &car);
         for (int a = 0; a < 3; ++a) r.judge.previous[a] = s.pos[a];
         return verdict == kJudgeContinue;
     }
@@ -670,6 +721,7 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
     if constexpr (kShift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
 #endif
     LaneJobs<kMap> J{count != nullptr ? *count : n, jobs, starts, controls, results, &c};
+    J.lane = blockIdx.x * blockDim.x + threadIdx.x;
     J.substeps = 0u;
     J.ticks = 0u;
     J.tailJob = tail.job;
@@ -698,7 +750,8 @@ bool LanesKernel(LanesEntry *entry, std::string *error) {
     }
     const int safe = SafeScratchEntry(bytes[0], bytes[1]);
     if (safe < 0) {
-        *error = std::string(kMap == kMapPlain ? "lanes kernel" : kMap == kMapSetups ? "lanes kernel (clips change the setup)" : "lanes kernel (map with clips)") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
+        *error = std::string(kMap == kMapPlain ? "lanes kernel" : kMap == kMapSetups ? "lanes kernel (clips change the setup)"
+                             : kMap == kMapScripts ? "lanes kernel (map with scripts)" : "lanes kernel (map with clips)") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
                  std::to_string(bytes[1]) + " bytes a thread)";
         return false;
     }
@@ -765,6 +818,10 @@ struct JobSet {
     std::size_t temporalSeeds = 0u;
     bool temporalOwnSeeds = false;
     bool temporalStaged = false;
+    DevBuffer scriptLanes;   // ScriptRun::lanes
+    Pinned hScriptAt, hScriptInputs;   // SetScriptInputs: the next Submit's
+    Grow dScriptAt, dScriptInputs;
+    std::size_t scriptAt = 0u, scriptInputs = 0u;
     DevBuffer stats;
     Pinned hStats;   // KernelStats (pinned: a copy to pageable memory would make Submit wait for the kernel)
     LaneSpace space; // the lane runner's lanes, rows and pool counter
@@ -797,6 +854,7 @@ struct JobSet {
 struct SearchEngine::Dev {
     ConstCarHold carHold;   // first: released last, after the sets' streams (TW_GPU_CONST_CAR)
     CarPacks car;
+    std::unique_ptr<ScriptPacks> scripts;   // null: the map has none
     CollisionPacks collision;
     DevBuffer starts[2];   // the start states: Init's and every SetStarts' alternately (Starts: the last ones)
     int startsAt = 0;
@@ -851,8 +909,13 @@ bool SearchEngine::SetStarts(const model::TwinState *starts, std::size_t startCo
 bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
                         const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
                         std::size_t startCount, std::string *error, const HostWorld *world,
-                        const model::TwinRaceClips *clips) {
+                        const model::TwinRaceClips *clips, const HostScripts *scripts) {
     auto d = std::make_unique<Dev>();
+    if (scripts != nullptr) {
+        if (clips == nullptr) return *error = "SearchEngine: a map with scripts has no clips", false;
+        d->scripts = std::make_unique<ScriptPacks>();
+        if (!d->scripts->Upload(*scripts, error)) return false;
+    }
 #if defined(__HIPCC__)
     {   // (wall_clock64's rate, kHz)
         int device = 0, rate = 0;
@@ -866,6 +929,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
     for (std::uint32_t i = 0; clips != nullptr && clips->shapes != nullptr && i < clips->carCount; ++i) spheres |= clips->shapes[i].HasSpheres();
     if (!d->car.Upload(car, water, race, error, clips) ||
         !(d->car.dev()->c == nullptr ? LanesKernel<kMapPlain>(&d->lanes, error)
+          : scripts != nullptr ? LanesKernel<kMapScripts>(&d->lanes, error)
           : model::OnlySetups(*clips) && !spheres ? LanesKernel<kMapSetups>(&d->lanes, error)
                                                   : LanesKernel<kMapAll>(&d->lanes, error)) ||
         !d->collision.Upload(view, shapes, error, world, spheres) ||
@@ -1094,8 +1158,18 @@ double LaunchMs() {
 }  // namespace
 
 bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *error) {
-    return js.space.Prepare(lanes, BlockThreads(), jobs, 0u, error) &&
-           js.space.PreparePark(jobs, LaneJobs<kMapPlain>::kSaveQuads, ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error) &&
+    std::size_t most = 0u;   // lanes
+    if (scripts != nullptr) {   // as many cars as fit: a third of what is free for each set
+        std::size_t free = 0u, total = 0u;
+        if (!Check(cudaMemGetInfo(&free, &total), "cudaMemGetInfo", error)) return false;
+        most = std::max<std::size_t>((free + js.scriptLanes.bytes) / 3u / scripts->LaneBytes() / BlockThreads() * BlockThreads(), BlockThreads());
+    }
+    if (!js.space.Prepare(lanes, BlockThreads(), jobs, most, error)) return false;
+    if (scripts != nullptr) {
+        const std::size_t bytes = scripts->LaneBytes() * js.space.lanes;
+        if (bytes > js.scriptLanes.bytes && !js.scriptLanes.Alloc(bytes, error)) return false;
+    }
+    return js.space.PreparePark(jobs, LaneJobs<kMapPlain>::kSaveQuads, scripts != nullptr ? 0u : ParkQuantum(), ParkMargin(), ParkShift(), ParkRounds(), ParkMaxRounds(), error) &&
            js.space.PrepareSlices(LaneJobs<kMapPlain>::kSaveQuads, static_cast<unsigned long long>(LaunchMs() * timerPerMs), error);
 }
 
@@ -1254,6 +1328,24 @@ stunt_input::TickInputs *SearchEngine::StuntControls(int set, std::size_t count,
     return static_cast<stunt_input::TickInputs *>(js.hStuntControls.p);
 }
 
+bool SearchEngine::SetScriptStart(const HostScripts &scripts, std::string *error) {
+    if (!dev_ || dev_->scripts == nullptr) return *error = "SearchEngine: the map has no scripts", false;
+    return dev_->scripts->SetStart(scripts, error);
+}
+
+bool SearchEngine::SetScriptInputs(int set, const std::vector<std::uint32_t> &at, const std::vector<ScriptInput> &inputs, std::string *error) {
+    JobSet &js = dev_->sets[set];
+    if (inputs.size() >= (std::size_t{1u} << 28u)) return *error = "SearchEngine: too many inputs for the scripts", false;
+    if (!js.hScriptAt.Fit(sizeof at[0] * std::max<std::size_t>(at.size(), 1u), error) ||
+        !js.hScriptInputs.Fit(sizeof(ScriptInput) * std::max<std::size_t>(inputs.size(), 1u), error))
+        return false;
+    std::copy(at.begin(), at.end(), static_cast<std::uint32_t *>(js.hScriptAt.p));
+    std::copy(inputs.begin(), inputs.end(), static_cast<ScriptInput *>(js.hScriptInputs.p));
+    js.scriptAt = at.size();
+    js.scriptInputs = inputs.size();
+    return true;
+}
+
 bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std::size_t controlCount, std::string *error, int after) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
@@ -1277,6 +1369,20 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
         return false;
     JudgeConfig config = given;
     config.clips = car->c;
+    if (d.scripts != nullptr) {
+        if (!LaneSchedule()) return *error = "SearchEngine: a map with scripts needs the lane schedule", false;
+        if (js.scriptAt != controlCount) return *error = "SearchEngine: the scripts' inputs are not the controls'", false;
+        const std::size_t at = sizeof(std::uint32_t) * controlCount, inputs = sizeof(ScriptInput) * js.scriptInputs;
+        if (!js.dScriptAt.Fit(std::max<std::size_t>(at, 4u), error) || !js.dScriptInputs.Fit(std::max<std::size_t>(inputs, sizeof(ScriptInput)), error) ||
+            (at != 0u && !Check(cudaMemcpyAsync(js.dScriptAt.b.ptr, js.hScriptAt.p, at, cudaMemcpyHostToDevice, js.stream), "script inputs H2D", error)) ||
+            (inputs != 0u &&
+             !Check(cudaMemcpyAsync(js.dScriptInputs.b.ptr, js.hScriptInputs.p, inputs, cudaMemcpyHostToDevice, js.stream), "script inputs H2D", error)))
+            return false;
+        js.scriptAt = js.scriptInputs = 0u;
+        config.scripts.map = d.scripts->Now();
+        config.scripts.inputsAt = static_cast<const std::uint32_t *>(js.dScriptAt.b.ptr);
+        config.scripts.inputs = static_cast<const ScriptInput *>(js.dScriptInputs.b.ptr);
+    }
     if (d.stuntSeed.bytes != 0u && config.scoringCount == 0u) {
         if (config.targets == 0u || n > js.stuntJobs.bytes / sizeof(stunt_judge::CandidateSidecar) ||
             controlCount != js.stuntControlCount ||
@@ -1325,6 +1431,10 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     if (after >= 0 && after != set && !Check(cudaStreamWaitEvent(js.stream, d.sets[after].e1, 0), "cudaStreamWaitEvent", error)) return false;
     if (LaneSchedule()) {
         if (js.space.lanes == 0u && !d.PrepareLanes(js, n, error)) return false;
+        if (d.scripts != nullptr) {
+            config.scripts.lanes = static_cast<unsigned char *>(js.scriptLanes.ptr);
+            config.scripts.laneBytes = d.scripts->LaneBytes();
+        }
         if (!js.space.ResetPool(js.stream, error)) return false;
         js.launch = LanesLaunch{js.space.blocks, packs, config, static_cast<const SearchJob *>(js.dJobs.b.ptr), static_cast<std::uint32_t>(n),
                                 d.Starts(), static_cast<const std::uint32_t *>(js.dControls.b.ptr), nullptr,

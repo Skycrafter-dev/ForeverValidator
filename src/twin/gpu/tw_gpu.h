@@ -33,6 +33,9 @@ struct WorldPackView;
 namespace tw::collide {
 struct CarShapes;
 }
+namespace tw::scripts {
+struct ScriptMap;
+}
 
 namespace tw::gpu {
 
@@ -55,6 +58,38 @@ public:
 
     struct Dev;
     const Dev *dev() const { return dev_.get(); }
+
+private:
+    std::unique_ptr<Dev> dev_;
+};
+
+// Device copies of a map's scripts and of where every candidate of a search starts (tw_gpu_k_scripts.cu).
+struct ScriptsG;
+struct HostScripts {   // fv/twin_script_physics.h
+    const void *configuration = nullptr, *scene = nullptr;   // the exact engines' packs
+    std::size_t configurationBytes = 0u, sceneBytes = 0u;
+    const scripts::ScriptMap *map = nullptr;                 // over these
+    std::uint32_t carCount = 0u, actorCount = 0u;
+    const void *car = nullptr;                               // the start: the exact engines' CandidatePhysicsState
+    const collide::CarShapes *shapes = nullptr;              // the car's before any script
+    const std::uint32_t *words = nullptr;
+    std::uint32_t wordCount = 0u;
+    const void *ticks = nullptr;                             // the timeline from there: their ControlTicks
+    std::uint32_t tickCount = 0u;
+};
+class ScriptPacks {
+public:
+    ScriptPacks();
+    ~ScriptPacks();
+    ScriptPacks(const ScriptPacks &) = delete;
+    ScriptPacks &operator=(const ScriptPacks &) = delete;
+    bool Upload(const HostScripts &host, std::string *error);
+    // Another start for the later launches; those in flight keep theirs.
+    bool SetStart(const HostScripts &host, std::string *error);
+    const ScriptsG *Now() const;
+    std::size_t LaneBytes() const;   // of ScriptRun::lanes for each lane
+
+    struct Dev;
 
 private:
     std::unique_ptr<Dev> dev_;

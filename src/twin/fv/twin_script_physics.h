@@ -13,10 +13,15 @@
 #include "tw_state.h"
 #include "tw_step.h"
 
+namespace tw::gpu {
+struct HostScripts;
+struct ScriptInput;
+}  // namespace tw::gpu
 struct ReplayControlTick;
 struct ReplayScriptInputs;
 struct ReplaySimulationInstanceClone;
 namespace forevervalidator::simulation {
+struct CudaControlTick;
 struct CudaHostScene;
 struct CudaHostStaticConfiguration;
 }  // namespace forevervalidator::simulation
@@ -41,6 +46,13 @@ bool ImportScriptStart(const ReplaySimulationInstanceClone &clone, ScriptStart *
 
 // A search's input among those that a tick's scripts hear (`action`: a PhysicsSandboxInputAction).
 void AddScriptInput(std::uint32_t action, bool active, std::int32_t analog, ReplayScriptInputs *inputs);
+
+// The map's scripts and where candidates start, for the graphics cards; `timeline`: from there on, kept in `ticks`. All
+// of it outlives *out.
+void ShareScripts(const TwinWorldPacks &packs, const ScriptStart &start, const ReplayControlTick *timeline, std::size_t count,
+                  std::vector<forevervalidator::simulation::CudaControlTick> *ticks, tw::gpu::HostScripts *out);
+// What a tick's scripts hear, after those of the ticks before it (tw::gpu::ScriptRun::inputsAt and inputs).
+void ShareScriptInputs(const ReplayScriptInputs &heard, std::vector<std::uint32_t> *at, std::vector<tw::gpu::ScriptInput> *inputs);
 
 class ScriptPhysics {
 public:

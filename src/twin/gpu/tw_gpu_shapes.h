@@ -1,0 +1,45 @@
+// Twin GPU engine: a car's shapes as the device reads them, made on the host or on the device (a car whose size scripts
+// change).
+#ifndef TW_GPU_SHAPES_H
+#define TW_GPU_SHAPES_H
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "tw_collide.h"
+#include "tw_gpu_world.h"
+#include "tw_math_config.h"
+
+namespace tw::gpu {
+
+TW_HD inline void ShapesOf(const collide::CarShapes &car, CarShapesG &out) {
+    for (int k = 0; k < 8; ++k) {   // CcCollision::Init's lane constants
+        const collide::CarShape &sh = car.shape[k];
+        const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
+        const float touch = car.sphere[k] > 1.0f ? car.sphere[k] : 1.0f;   // CarShapes::Touch
+        for (int j = 0; j < 9; ++j) out.lr[k][j] = local.r[j];
+        for (int a = 0; a < 3; ++a) {
+            out.lt[k][a] = local.t[a];
+            out.rad[k][a] = sh.radii[a];
+            const float reach = sh.radii[a] * touch;
+            out.r2[k][a] = reach * reach;
+            out.irad[k][a] = 1.0f / sh.radii[a];
+        }
+        for (int a = 0; a < 3; ++a) {   // the half extent along car axis a: sqrt(sum_i rad_i^2 lr_{i,a}^2) (lr's columns i)
+            double q = 0.0;
+            for (int i = 0; i < 3; ++i) q += double(sh.radii[i]) * sh.radii[i] * (double(local.r[3 * i + a]) * local.r[3 * i + a]);
+            const float half = static_cast<float>(2.002 * sqrt(q));   // and the next float
+            std::uint32_t bits;
+            std::memcpy(&bits, &half, sizeof bits);
+            ++bits;
+            std::memcpy(&out.hc[k][a], &bits, sizeof bits);
+        }
+        out.wheel[k] = sh.wheel;
+        out.sphere[k] = car.sphere[k];
+    }
+}
+
+}  // namespace tw::gpu
+
+#endif

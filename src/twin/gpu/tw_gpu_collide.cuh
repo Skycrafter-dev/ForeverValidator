@@ -64,6 +64,16 @@ struct DevWorld {
     int repeat;                  // TW_GPU_DETECT_REPEAT (measurement): each tick's detection runs this many times (1)
 };
 
+// One world's packs on the device.
+struct DevPacks {
+    const model::CarForceConsts *k;
+    const model::WaterZone *water;   // null: no water
+    const race::TwRaceMap *race;
+    DevWorld w;
+    const model::TwinRaceClips *clips = nullptr;   // null: k for the whole race
+    const CarShapesG *shapes = nullptr;            // one a setup when the clips change the car's size, else null (w.car)
+};
+
 struct Box {
     float lo[3], hi[3];
 };

@@ -11,6 +11,8 @@
 #include "simulation/backends/cuda/cuda_timeline_executor.h"
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_simulation_session.h"
+#include "../gpu/tw_gpu.h"
+#include "../gpu/tw_gpu_session.h"
 #include "tw_collision_choice.h"
 #include "tw_fpenv.h"
 #include "tw_sized_collision.h"
@@ -93,6 +95,33 @@ bool ImportScriptStart(const ReplaySimulationInstanceClone &clone, ScriptStart *
 
 void AddScriptInput(std::uint32_t action, bool active, std::int32_t analog, ReplayScriptInputs *inputs) {
     sim::cuda::race_scripts::AddInput(*inputs, action, active, analog);
+}
+
+void ShareScripts(const TwinWorldPacks &packs, const ScriptStart &start, const ReplayControlTick *timeline, std::size_t count,
+                  std::vector<sim::CudaControlTick> *ticks, tw::gpu::HostScripts *out) {
+    const ScriptWorld &world = *packs.scripts;
+    ticks->resize(count);
+    for (std::size_t t = 0; t < count; ++t) (*ticks)[t] = sim::FlattenCudaControlTick(timeline[t]);
+    out->configuration = world.configuration.data();
+    out->configurationBytes = world.configuration.size();
+    out->scene = world.scene.data();
+    out->sceneBytes = world.scene.size();
+    out->map = &world.map;
+    out->carCount = static_cast<std::uint32_t>(world.cars.size());
+    out->actorCount = static_cast<std::uint32_t>(world.firstSurface.size() - 1u);
+    out->car = &start.car;
+    out->shapes = &packs.shapes;
+    out->words = start.words.data();
+    out->wordCount = static_cast<std::uint32_t>(start.words.size());
+    out->ticks = ticks->data();
+    out->tickCount = static_cast<std::uint32_t>(count);
+}
+
+void ShareScriptInputs(const ReplayScriptInputs &heard, std::vector<std::uint32_t> *at, std::vector<tw::gpu::ScriptInput> *inputs) {
+    static_assert(ReplayScriptInputs::Capacity < 16u, "ScriptRun::inputsAt");
+    at->push_back(static_cast<std::uint32_t>(inputs->size()) * 16u + heard.count);
+    for (std::uint32_t i = 0u; i < heard.count; ++i)
+        inputs->push_back({static_cast<std::uint32_t>(heard.inputs[i].kind), heard.inputs[i].value});
 }
 
 struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
@@ -267,7 +296,7 @@ struct ScriptStages : tw::step::TwinStages {
         if (finishes && s.raceCompleted == 0u) RefineFinish(s.tickMs);
         model::M3 before;
         std::memcpy(&before, pose.rot, sizeof before);
-        scripts::RespondToAll(of.map, of.run, of.car, of.k, before, c, s, raceEv, respTick, out);
+        scripts::RespondToAll(of.map, of.run, of.car, of.k, before, c.c, c.n, s, raceEv, respTick, out);
     }
     void TickEnd(TwinState &s, tw::step::TickContext &t, const tw::step::FinishSubstep &finish) {
         const bool byStep = finish.found;

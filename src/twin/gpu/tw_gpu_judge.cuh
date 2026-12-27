@@ -20,6 +20,7 @@
 
 #include "race_clip_cars.h"
 #include "tw_gpu_session.h"
+#include "tw_gpu_scripts.cuh"
 #include "tw_race.h"
 #include "tw_search_angle.h"
 
@@ -197,8 +198,30 @@ __device__ inline void SetBody(CHmsDyna::CHmsStateDyna &b, const float pos[3], c
     b.rotation.basisZ = {__fadd_rn(xz2, yw2), __fsub_rn(yz2, xw2), __fsub_rn(__fsub_rn(1.0f, xx2), yy2)};
 }
 
+// What scripts have made of the car (TwinScriptPhysics::Read).
+__device__ inline void ReadScripts(const model::TwinState &s, const dev::ScriptedCar &scripts, CudaCandidatePhysicsState &state) {
+    state.raceClips.carScale = scripts.scale;
+    state.raceClips.car = static_cast<std::uint16_t>(scripts.car);
+    CHmsDyna::CHmsStateDyna &b = state.body.current;
+    static_assert(sizeof b.rotation == 9u * sizeof(float));
+    memcpy(&b.rotation, scripts.rotation, sizeof b.rotation);
+    const auto dot = [](const GmVec3 &a, const GmVec3 &v) {
+        return __fadd_rn(__fadd_rn(__fmul_rn(a.x, v.x), __fmul_rn(a.y, v.y)), __fmul_rn(a.z, v.z));
+    };
+    state.vehicle.frameHistory.physicsCurrent.localLinearSpeed = {
+            dot(b.linearSpeed, b.rotation.basisX), dot(b.linearSpeed, b.rotation.basisY), dot(b.linearSpeed, b.rotation.basisZ)};
+    for (int i = 0; i < 4; ++i) {
+        GmIso4 &pose = state.vehicle.wheels.values[i].currentPose;
+        static_assert(sizeof pose == 12u * sizeof(float));
+        memcpy(&pose, scripts.wheelRest[i], sizeof pose);
+        pose.translation.y = __fsub_rn(pose.translation.y, s.absorb[i]);
+    }
+}
+
+// scripts: the car on a map with scripts, else null (never looked at without kScripts).
+template <bool kScripts = false>
 __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &previous, std::uint32_t cpLastSlot,
-                                 const JudgeConfig &c, CudaCandidatePhysicsState &state) {
+                                 const JudgeConfig &c, CudaCandidatePhysicsState &state, const dev::ScriptedCar *scripts = nullptr) {
     SetBody(state.body.current, s.pos, s.vel, s.angVel, s.quat);
     SetBody(state.body.temporary, previous.position, previous.velocity, previous.angular, previous.quat);
     const CHmsDyna::CHmsStateDyna &b = state.body.current;
@@ -249,6 +272,7 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     r.requiredLapCount = c.requiredLaps;
     r.requiredCheckpointCount = c.requiredCheckpoints;
     r.raceCompleted = s.raceCompleted != 0u;
+    if constexpr (kScripts) ReadScripts(s, *scripts, state);
 }
 
 __device__ inline void SetBest(JudgeState &j, const DeviceSample &s, std::uint32_t evaluationTick) {
@@ -287,30 +311,35 @@ static_assert(sizeof(PreviousTick::values) / sizeof(double) == CudaSearchMaximum
 
 // The values the programs read as the previous tick's (ReadPreviousValues: car and wheel values), from the judged
 // tick's state for the next one (TickJudge::Previous).
-__device__ inline void RememberValues(const JudgeConfig &c, const model::TwinState &s, PreviousTick &previous) {
+template <bool kScripts = false>
+__device__ inline void RememberValues(const JudgeConfig &c, const model::TwinState &s, PreviousTick &previous,
+                                      const dev::ScriptedCar *scripts = nullptr) {
     if (c.targets == 0u || c.evaluator == nullptr) return;
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
     if (e.previousValueCount == 0u) return;
     CudaCandidatePhysicsState state;
-    ReadState(s, previous, 0xFFFFFFFFu, c, state);
+    ReadState<kScripts>(s, previous, 0xFFFFFFFFu, c, state, scripts);
     ReadPreviousValues(e, state, previous.values);
 }
 
 // TickJudge::OnTick for the targets above (the kernel's order); scripted: the job's objective scores then metric
 // values (2 x CudaSearchMaximumScriptedObjectives doubles); history: the job's latest ticks (JobHistory).
+template <bool kScripts = false>
 __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t t, const model::TwinState &s,
                                              std::uint32_t control, const PreviousTick &previous, std::uint32_t cpLastSlot, bool finished,
                                              std::uint64_t finishLowerNs, std::uint64_t iteration,
                                              JudgeState &j, double *scripted, experimental::TemporalHistory *history,
                                              std::int64_t stuntPoints = -1,
-                                             bool recordedStuntFinish = false) {
+                                             bool recordedStuntFinish = false, const dev::ScriptedCar *scripts = nullptr) {
     const CudaSearchEvaluatorConfiguration &e = *static_cast<const CudaSearchEvaluatorConfiguration *>(c.evaluator);
+    if constexpr (kScripts)
+        if (scripts->givenUp) return Settle(e, j);   // this tick and later ones count for nothing
     const CudaSearchEvaluatorKind kind = e.kind;
     const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
     if (c.scoringCount != 0u) {
         if (t != c.scoringTick) return kJudgeContinue;
         CudaCandidatePhysicsState state;
-        ReadState(s, previous, cpLastSlot, c, state);
+        ReadState<kScripts>(s, previous, cpLastSlot, c, state, scripts);
         for (std::uint32_t i = 0u; i < c.scoringCount; ++i) {
             const auto field = static_cast<CudaSearchConditionValue>(c.scoringFields[i]);
             const auto value = ConditionSource(field, state, 0u, 0.0, 0.0, 0.0, 0.0);
@@ -321,7 +350,7 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
     if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u &&
         e.temporalConditionReads == 0u) return kJudgeContinue;
     CudaCandidatePhysicsState state;
-    ReadState(s, previous, cpLastSlot, c, state);
+    ReadState<kScripts>(s, previous, cpLastSlot, c, state, scripts);
     // the tick's inputs as the car took them (not twin state: the control word's)
     const race::TwTickInputs inputs = race::TwCtlPhysicsInputs(control);
     state.vehicle.controls.lowSpeedGateA = inputs.gas;

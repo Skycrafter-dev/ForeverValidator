@@ -204,6 +204,7 @@ if(FOREVERVALIDATOR_BUILD_TWIN_GPU AND TW_GPU_HIP)
 elseif(FOREVERVALIDATOR_BUILD_TWIN_GPU)
     add_library(tw_gpu STATIC "${TW_SRC}/gpu/tw_gpu_car.cu" "${TW_SRC}/gpu/tw_gpu_collide.cu" "${TW_SRC}/gpu/tw_gpu_queue.cu"
         "${TW_SRC}/gpu/tw_gpu_k_forces.cu" "${TW_SRC}/gpu/tw_gpu_k_detect.cu" "${TW_SRC}/gpu/tw_gpu_k_moving.cu" "${TW_SRC}/gpu/tw_gpu_k_respond.cu"
+        "${TW_SRC}/gpu/tw_gpu_k_scripts.cu"
         "${TW_SRC}/gpu/tw_gpu_session.cu" "${TW_SRC}/gpu/tw_gpu_world.cpp")
     # the stages are separate modules (tw_gpu_stages.cuh): device-linked in the library; one CUDA compile at a
     # time (ptxas takes several GB per module)

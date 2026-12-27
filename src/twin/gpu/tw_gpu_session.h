@@ -35,6 +35,21 @@ struct CarShapes;
 namespace tw::gpu {
 
 struct HostWorld;
+struct HostScripts;   // tw_gpu.h
+struct ScriptsG;
+
+struct ScriptInput {   // what a map's scripts hear of a key: ReplayScriptInput
+    std::uint32_t kind = 0u;
+    std::int32_t value = 0;
+};
+// A launch on a map with scripts, on the device.
+struct ScriptRun {
+    const ScriptsG *map = nullptr;                 // null: no scripts
+    unsigned char *lanes = nullptr;                // laneBytes for each lane
+    std::size_t laneBytes = 0u;
+    const std::uint32_t *inputsAt = nullptr;       // beside the controls: the first of the tick's inputs * 16 + their count
+    const ScriptInput *inputs = nullptr;
+};
 
 // The twin search session (src/twin/fv/twin_search_executor.cpp) on the device: a batch's candidates one per thread,
 // each from its start state (the branch or a baseline snapshot) over its controls from its first changed tick, the
@@ -71,6 +86,7 @@ struct JudgeConfig {                 // per batch
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
     const ::tw::model::TwinRaceClips *clips = nullptr;   // set by Submit: the map's on the device, null without
+    ScriptRun scripts;                 // set by Submit
     // Native Stunts: seed and metadata for this submission, one mutable
     // sidecar per job (not per physical lane).
     const ::forevervalidator::simulation::stunts::CandidateSidecar *stuntSeed = nullptr;
@@ -152,10 +168,14 @@ public:
     bool Init(const model::CarForceConsts &car, const model::WaterZone *water, const race::TwRaceMap &race,
               const world::WorldPackView &view, const collide::CarShapes &shapes, const model::TwinState *starts,
               std::size_t startCount, std::string *error, const HostWorld *world = nullptr,
-              const model::TwinRaceClips *clips = nullptr);
+              const model::TwinRaceClips *clips = nullptr, const HostScripts *scripts = nullptr);
     // Other start states (a promoted baseline's branch and snapshots) for the later submissions; the sets in flight keep
     // the ones they were submitted with if those are the last ones (two at a time: none in flight reads older ones).
     bool SetStarts(const model::TwinState *starts, std::size_t startCount, std::string *error);
+    // On a map with scripts every job starts where these do (SearchJob::start 0): with SetStarts.
+    bool SetScriptStart(const HostScripts &scripts, std::string *error);
+    // ... and hears `inputs`, which `at` finds beside each of the next Submit's controls (ScriptRun::inputsAt).
+    bool SetScriptInputs(int set, const std::vector<std::uint32_t> &at, const std::vector<ScriptInput> &inputs, std::string *error);
     // Asynchronous job sets (Sets() in flight, each on its own stream, so a set's kernel overlaps the host's work on
     // the next and the previous set's tail): fill Jobs(set, n) and Controls(set, count) (pinned host memory, valid
     // until the set's next Jobs/Controls call), Submit, later Collect (waits; the results stay valid until the set's

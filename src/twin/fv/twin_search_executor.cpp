@@ -95,9 +95,11 @@
 #include "import.h"
 #include "twin_api_internal.h"
 #include "twin_search_candidates.h"
+#include "simulation/backends/cuda/cuda_timeline_executor.h"
 #include "twin_script_physics.h"
 #include "twin_world_build.h"
 #if FOREVERVALIDATOR_TWIN_GPU
+#include "tw_gpu.h"
 #include "tw_gpu_session.h"
 #include "tw_race.h"
 #include "tw_gpu_world.h"
@@ -1143,6 +1145,12 @@ public:
                 }
                 // (after the generation's uploads: SetStarts' wait for its own covers them)
                 if (!gpu_->SetStarts(starts.data(), starts.size(), &error)) return fail(error);
+                if (scriptStart_) {
+                    std::vector<CudaControlTick> ticks;
+                    tw::gpu::HostScripts scripts;
+                    ShareScripts(&ticks, &scripts);
+                    if (!gpu_->SetScriptStart(scripts, &error)) return fail(error);
+                }
                 if (gpuTargets_) {
                     const std::vector<CudaSearchConditionInstruction> none;
                     const std::vector<CudaSearchConditionInstruction> &condition =
@@ -1306,6 +1314,10 @@ private:
     };
 
 
+    static void AddScriptInput(const CudaSearchInputEvent &event, ReplayScriptInputs *inputs) {
+        tw::fv::AddScriptInput(event.action, event.valueKind == 1u && event.value != 0, event.value, inputs);
+    }
+
     // The CUDA kernel's control construction: baseline tick t with the
     // controls of the candidate's events applied from the mutable boundary.
     void BuildTicks(const std::vector<CudaSearchInputEvent> &events, std::vector<ReplayControlTick> *ticks) const {
@@ -1321,10 +1333,7 @@ private:
             if (scripts) tick.scriptInputs = {};
             while (next < events.size() && events[next].timeMs <= suffixTime) {
                 ApplyControlEvent(control, events[next], program_.mutableFromTimeMs);
-                if (scripts) {
-                    tw::fv::AddScriptInput(events[next].action, events[next].valueKind == 1u && events[next].value != 0, events[next].value,
-                                           &tick.scriptInputs);
-                }
+                if (scripts) AddScriptInput(events[next], &tick.scriptInputs);
                 ++next;
             }
             tick.controls = ControlsFromState(control);
@@ -1337,8 +1346,10 @@ private:
     // same control state machine, ControlsFromState and the timeline's actions, so the same words).
     void BuildTwinControls(const std::vector<CudaSearchInputEvent> &events,
                            std::vector<experimental::twin::TwinControl> *out,
-                           std::vector<tw::stunts::TickInputs> *stuntInputs = nullptr) const {
+                           std::vector<tw::stunts::TickInputs> *stuntInputs = nullptr,
+                           std::vector<ReplayScriptInputs> *scriptInputs = nullptr) const {
         out->resize(timelineTickCount_);
+        if (scriptInputs != nullptr) scriptInputs->assign(timelineTickCount_, ReplayScriptInputs{});
         if (stuntInputs != nullptr) stuntInputs->resize(timelineTickCount_);
         DeviceControlState control = program_.mutableBoundaryControls;
         std::size_t next = 0u;
@@ -1348,6 +1359,7 @@ private:
             const std::int64_t suffixTime = publicTime - program_.mutableFromTimeMs;
             while (next < events.size() && events[next].timeMs <= suffixTime) {
                 ApplyControlEvent(control, events[next], program_.mutableFromTimeMs);
+                if (scriptInputs != nullptr) AddScriptInput(events[next], &(*scriptInputs)[t]);
                 ++next;
             }
             const auto &tick = source_.timeline[source_.branchCursor + t];
@@ -1769,6 +1781,7 @@ private:
     struct SlotWork {
         std::vector<experimental::twin::TwinControl> controls;   // every tick's control
         std::vector<tw::stunts::TickInputs> stuntInputs;          // Stunts-only; freed after device staging
+        std::vector<ReplayScriptInputs> scriptInputs;             // a map with scripts; likewise
         std::optional<TickJudge> judge;
         std::uint32_t first = 0u;        // first changed tick: the runner starts there
         bool physics = false;            // the runner simulates it (or its original)
@@ -2175,12 +2188,22 @@ private:
         const std::uint64_t g1 = Tsc();
         w.times.generation += g1 - g0;
         if (!r->active) return;
-        BuildTwinControls(r->events, &sw->controls, stuntsBranch_ ? &sw->stuntInputs : nullptr);
+        BuildTwinControls(r->events, &sw->controls, stuntsBranch_ ? &sw->stuntInputs : nullptr,
+                          scriptStart_ ? &sw->scriptInputs : nullptr);
         const std::uint32_t eventCount = static_cast<std::uint32_t>(r->events.size());
         sw->judge.emplace(*this, id, slot, baseline, eventCount, incumbent);
         TickJudge &judge = *sw->judge;
         const std::uint32_t tickCount = static_cast<std::uint32_t>(sw->controls.size());
-        TwinPhysics::ReadState(twinBranch_, nullptr, &w.view);
+        if (scriptStart_) {   // (twinBranch_ has the clock alone)
+            std::string diagnostic;
+            if (!w.physics->Begin(&diagnostic)) {
+                r->status = SlotStatus::Unsupported;
+                return;
+            }
+            w.physics->Read(&w.view);
+        } else {
+            TwinPhysics::ReadState(twinBranch_, nullptr, &w.view);
+        }
         judge.Start(*w.view.state);
         std::uint32_t firstChange = 0u;
         if (!snapControls_.empty()) {
@@ -2579,7 +2602,6 @@ private:
 #endif
 
     bool InitGpu(std::string *diagnostic) {
-        if (scriptStart_) return true;   // (not on the graphics cards yet)
         const char *engine = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_ENGINE");
         if (engine != nullptr && std::strcmp(engine, "cpu") == 0) {
             if (stuntsBranch_ && source_.options.gpu) {
@@ -2602,7 +2624,7 @@ private:
         // (including velocity) and exactly the same ordering as CUDA/HIP.
         const bool poseSecondary = kind == CudaSearchEvaluatorKind::Pose &&
                 (config_.evaluator.optionFlags & experimental::pose_secondary::kModeMask) != 0u;
-        gpuTargets_ = stuntsBranch_ || fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
+        gpuTargets_ = stuntsBranch_ || scriptStart_ || fullState_ || poseSecondary || !config_.scoringReadFields.empty() ||
                       (config_.evaluator.optionFlags & CudaSearchEntrySpeed) != 0u ||
                       (kind != CudaSearchEvaluatorKind::Velocity && kind != CudaSearchEvaluatorKind::Point &&
                        kind != CudaSearchEvaluatorKind::Pose && kind != CudaSearchEvaluatorKind::VolumeEntry &&
@@ -2627,8 +2649,11 @@ private:
         const std::shared_ptr<const tw::gpu::HostWorld> hostWorld = GpuHostWorld(twinWorld_, p, &error);
         if (!hostWorld) return fail(error);
         SetupStage("gpu world");
+        std::vector<CudaControlTick> scriptTicks;
+        tw::gpu::HostScripts scripts;
+        if (scriptStart_) ShareScripts(&scriptTicks, &scripts);
         if (!engine_->Init(*world.model.car, world.model.water, *world.model.race, p.view, p.shapes, starts.data(), starts.size(),
-                           &error, hostWorld.get(), world.model.clips)) {
+                           &error, hostWorld.get(), world.model.clips, scriptStart_ ? &scripts : nullptr)) {
             return fail(error);
         }
         SetupStage("gpu engine");
@@ -2690,6 +2715,11 @@ private:
     }
 
 #if FOREVERVALIDATOR_TWIN_GPU
+    void ShareScripts(std::vector<CudaControlTick> *ticks, tw::gpu::HostScripts *out) const {
+        tw::fv::ShareScripts(*twinWorld_->Internal().packs, *scriptStart_, source_.timeline.data() + source_.branchCursor, timelineTickCount_, ticks,
+                             out);
+    }
+
     tw::gpu::JudgeConfig GpuJudgeConfig(const DeviceSample &incumbent) const {
         tw::gpu::JudgeConfig jc;
         jc.kind = static_cast<std::uint32_t>(config_.evaluator.kind);
@@ -2823,6 +2853,16 @@ private:
                 }
             })) {
             throw std::bad_alloc();
+        }
+        if (scriptStart_) {
+            std::vector<std::uint32_t> at;
+            std::vector<tw::gpu::ScriptInput> inputs;
+            at.reserve(offset.back());
+            for (const std::uint32_t slot : jobs) {
+                for (const ReplayScriptInputs &heard : work[slot].scriptInputs) tw::fv::ShareScriptInputs(heard, &at, &inputs);
+                std::vector<ReplayScriptInputs>().swap(work[slot].scriptInputs);
+            }
+            if (!gpu_->SetScriptInputs(set, at, inputs, &error)) throw std::runtime_error(error);
         }
         if (!gpu_->Submit(set, jc, jobs.size(), offset.back(), &error, after)) throw std::runtime_error(error);
         b.sets[k] = set;
@@ -3054,8 +3094,8 @@ private:
         std::vector<std::uint32_t> rerun;
         for (const auto &r : reruns) rerun.insert(rerun.end(), r.begin(), r.end());
         Worker &w0 = *workers_[0];
-        if (!rerun.empty() && stuntsBranch_) {
-            // whole attempts on the session's threads: RunJobs' ticks carry no stunt points
+        if (!rerun.empty() && OneByOne()) {
+            // whole attempts on the session's threads: RunJobs' ticks carry no stunt points and run no scripts
             std::atomic<std::size_t> next{0u};
             if (!pool_->Run([&](std::uint32_t t) {
                     for (std::size_t i = next++; i < rerun.size(); i = next++) {

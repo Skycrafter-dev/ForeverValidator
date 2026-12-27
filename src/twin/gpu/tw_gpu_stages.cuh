@@ -35,6 +35,9 @@ __device__ void ForcesIntegrate(const model::CarForceConsts &k, const model::Wat
 // ... on a map whose clips change nothing but the car's setup and size (model::OnlySetups)
 __device__ void ForcesIntegrateSetups(const model::CarForceConsts &k, const model::WaterZone *water, const race::TwRaceMap &race, model::TwinState &s,
                                       const model::CarTickIn &in, float h, model::CarForceOut &f);
+// ... of a car whose fake texture is not in its numbers (scripts change these)
+__device__ void ForcesIntegrateOf(const model::CarForceConsts &k, const std::uint8_t *fakeTexture, const model::WaterZone *water,
+                                  const race::TwRaceMap &race, model::TwinState &s, const model::CarTickIn &in, float h, model::CarForceOut &f);
 // RespondR (TwinStages::Respond).
 __device__ void Respond(const model::CarForceConsts &k, model::TwinState &s, const model::M3 &R, const model::M3 &Rw, const model::RespContact *c,
                         int n, model::RespTick &tick, model::RespOut &out);

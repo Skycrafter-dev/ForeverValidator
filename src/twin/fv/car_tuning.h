@@ -8,16 +8,29 @@
 
 #include "car_force_consts.h"
 #include "engine/physics/geometry/gm_surface.h"
+#if defined(__HIPCC__)
+#include "simulation/backends/hip/generated/hip_static_configuration.h"
+#else
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+#endif
 #include "tw_collide.h"
 
 namespace tw::fv {
 
+// (the generated ones for HIP: twin_script_car.cuh)
+#if defined(__HIPCC__)
+using CudaTuningCurve = forevervalidator::simulation::HipTuningCurve;
+using CudaTuningCurveId = forevervalidator::simulation::HipTuningCurveId;
+using CudaTuningCurveKey = forevervalidator::simulation::HipTuningCurveKey;
+using CudaVehicleCollisionShape = forevervalidator::simulation::HipVehicleCollisionShape;
+using CudaVehicleTuning = forevervalidator::simulation::HipVehicleTuning;
+#else
 using forevervalidator::simulation::CudaTuningCurve;
 using forevervalidator::simulation::CudaTuningCurveId;
 using forevervalidator::simulation::CudaTuningCurveKey;
 using forevervalidator::simulation::CudaVehicleCollisionShape;
 using forevervalidator::simulation::CudaVehicleTuning;
+#endif
 using tw::model::CarForceConsts;
 using tw::model::CompiledCurve;
 
