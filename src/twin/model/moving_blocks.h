@@ -76,7 +76,7 @@ TW_HD inline std::uint32_t BlockClockAfterTick(const MovingBlocks &blocks, std::
         else end = middle;
     }
     if (blocks.clock == BlockClock::RaceClock) return blocks.raceClockMs + tickMs;
-    return raceStarted && tickMs > raceStartMs ? tickMs - raceStartMs : 0u;
+    return raceStarted && tickMs + 10u > raceStartMs ? tickMs + 10u - raceStartMs : 0u;   // the next tick's race time
 }
 
 // Whether the car looks for moving triggers in its step: it does not stand as the tick begins (PrepareCollisions).

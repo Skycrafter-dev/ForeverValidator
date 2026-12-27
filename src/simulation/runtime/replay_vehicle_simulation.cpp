@@ -603,6 +603,15 @@ ReplayVehicleSimulation::BuildDynaParameters() const {
                                wheelCount);
 }
 
+void ReplayVehicleSimulation::ReleaseCar() {
+  vehicle_->car.VehicleBlockSpeedSet(0);
+  vehicle_->car.VehicleReset();
+  for (u32 index = 0u; index < vehicle_->car.WheelGetCount(); ++index) {
+    vehicle_->wheelSurfaces.UpdateLocalIsoFromWheel(
+        index, &vehicle_->car.WheelAt(index));
+  }
+}
+
 void ReplayVehicleSimulation::ApplyTransitionActions(
     const ReplayControlTick &tick, ReplayVehicleBody &body) {
   ApplyControls(tick.controls);
@@ -617,11 +626,7 @@ void ReplayVehicleSimulation::ApplyTransitionActions(
   if (tick.actions.resetAtRaceStart) {
     raceStartTimeMs_ = tick.timeMs;
     vehicle_->car.SetTurboRouletteTickOrigin(tick.timeMs);
-    vehicle_->car.VehicleBlockSpeedSet(0);
-    vehicle_->car.VehicleReset();
-    for (u32 index = 0u; index < vehicle_->car.WheelGetCount(); ++index) {
-      vehicle_->wheelSurfaces.UpdateLocalIsoFromWheel(index, &vehicle_->car.WheelAt(index));
-    }
+    ReleaseCar();
   }
 }
 
@@ -699,11 +704,7 @@ ReplayVehiclePreparationResult ReplayVehicleSimulation::StartVehicle(
   if (tick.actions.resetAtRaceStart) {
     raceStartTimeMs_ = tick.timeMs;
     vehicle_->car.SetTurboRouletteTickOrigin(tick.timeMs);
-    vehicle_->car.VehicleBlockSpeedSet(0);
-    vehicle_->car.VehicleReset();
-    for (u32 index = 0u; index < vehicle_->car.WheelGetCount(); ++index) {
-      vehicle_->wheelSurfaces.UpdateLocalIsoFromWheel(index, &vehicle_->car.WheelAt(index));
-    }
+    ReleaseCar();
   }
 
   if (staticSceneReady) {
@@ -760,6 +761,9 @@ void ReplayVehicleSimulation::RunStartTriggers(const ReplayControlTick &tick,
       player.raceState = forevervalidator::scripts::RaceBeforeStart;
       scripts_->Event(forevervalidator::scripts::ScriptEvent::Start, body,
                       player);
+      // The game lets the car go after the mod told the scripts.
+      ReleaseCar();
+      body.Item().RefreshCorpusesFromSolid();
     }
     DrawFrame(tick.timeMs, body);
   }

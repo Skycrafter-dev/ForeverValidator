@@ -454,8 +454,8 @@ struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxOtherCar> otherCars;
 };
 
-// The clock of the scene's moving blocks at a race time (negative in the
-// countdown). A state of the race has its own: PhysicsSandboxStateView's
+// The clock of the scene's moving blocks after the tick at a race time
+// (negative in the countdown). A state of the race has its own: PhysicsSandboxStateView's
 // blockClockMs also knows the ticks after which no frame was drawn.
 std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
                                std::int32_t raceTimeMs) noexcept;

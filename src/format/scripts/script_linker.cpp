@@ -317,10 +317,9 @@ private:
             const std::uint32_t element = TypeOf(name.arguments[0]);
             if (!Good()) return 0u;
             const ScriptTypeKind kind = image_.types[element].kind;
-            if (kind == ScriptTypeKind::List ||
-                kind == ScriptTypeKind::Values ||
+            if (kind == ScriptTypeKind::Values ||
                 kind == ScriptTypeKind::Stream) {
-                Fail("array of arrays");
+                Fail("array of streams");
                 return 0u;
             }
             return Intern(ScriptTypeKind::List, 12u, element,

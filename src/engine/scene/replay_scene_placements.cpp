@@ -1,5 +1,6 @@
 #include "engine/scene/replay_scene_placements.h"
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include "engine/game/game_ctn_block.h"
 #include "engine/game/game_ctn_block_info.h"
@@ -27,6 +28,12 @@ void ReplaySceneBlockPlacements::Clear() {
 void ReplaySceneBlockPlacements::SetRetainedLogicalStartPlacements(
         std::vector<ReplaySceneLogicalStartPlacement> placements) {
     retainedLogicalStartPlacements_ = std::move(placements);
+    std::stable_sort(retainedLogicalStartPlacements_.begin(),
+                     retainedLogicalStartPlacements_.end(),
+                     [](const ReplaySceneLogicalStartPlacement &left,
+                        const ReplaySceneLogicalStartPlacement &right) {
+                         return left.authoredOrdinal < right.authoredOrdinal;
+                     });
 }
 
 void ReplaySceneBlockPlacements::AppendBlockMobil(
@@ -301,12 +308,8 @@ ReplaySceneModelCounts ReplaySceneBlockPlacements::ModelCounts() const {
 std::optional<GmIso4>
 ReplaySceneBlockPlacements::FirstSurvivingStartLineSpawn()
         const {
-    for (const ReplaySceneBlockPlacement &placement : placements_) {
-        if (placement.IsStartLine()) {
-            return placement.BlockSpawnIso();
-        }
-    }
-    return std::nullopt;
+    const std::vector<GmIso4> spawns = SurvivingStartLineSpawns();
+    return spawns.empty() ? std::nullopt : std::make_optional(spawns.front());
 }
 
 std::optional<GmIso4>
@@ -328,13 +331,33 @@ const ReplaySceneBlockPlacement *ReplaySceneBlockPlacements::Find(
     return nullptr;
 }
 
-std::vector<GmIso4> ReplaySceneBlockPlacements::StartLineSpawns() const {
-    std::vector<GmIso4> spawns;
+// The game goes through the map's list of blocks (5ac670), not through the
+// order in which it puts them into the scene.
+std::vector<GmIso4> ReplaySceneBlockPlacements::SurvivingStartLineSpawns()
+        const {
+    std::vector<const ReplaySceneBlockPlacement *> starts;
     for (const ReplaySceneBlockPlacement &placement : placements_) {
-        if (placement.IsStartLine()) {
-            spawns.push_back(placement.BlockSpawnIso());
-        }
+        if (placement.IsStartLine()) starts.push_back(&placement);
     }
+    const auto place = [](const ReplaySceneBlockPlacement *placement) {
+        const auto &instance = placement->Block().BlockInstanceId();
+        return instance.has_value() ? instance->Value()
+                                    : std::numeric_limits<u32>::max();
+    };
+    std::stable_sort(starts.begin(), starts.end(),
+                     [&place](const ReplaySceneBlockPlacement *left,
+                              const ReplaySceneBlockPlacement *right) {
+                         return place(left) < place(right);
+                     });
+    std::vector<GmIso4> spawns;
+    for (const ReplaySceneBlockPlacement *placement : starts) {
+        spawns.push_back(placement->BlockSpawnIso());
+    }
+    return spawns;
+}
+
+std::vector<GmIso4> ReplaySceneBlockPlacements::StartLineSpawns() const {
+    std::vector<GmIso4> spawns = SurvivingStartLineSpawns();
     if (!spawns.empty()) return spawns;
     for (const auto &placement : retainedLogicalStartPlacements_) {
         spawns.push_back(placement.spawnLocation);

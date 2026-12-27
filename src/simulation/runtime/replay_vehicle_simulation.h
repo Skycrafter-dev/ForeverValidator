@@ -199,6 +199,8 @@ private:
     CSceneVehicleCarTuning &TuningOf(std::size_t setup) noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
+    // The race starts: the car is reset and may move.
+    void ReleaseCar();
     void ApplyTransitionActions(const ReplayControlTick &tick,
                                 ReplayVehicleBody &body);
     void ApplyWheelMaterialFromTuning();

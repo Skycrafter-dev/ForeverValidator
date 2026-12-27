@@ -378,12 +378,14 @@ public:
         }
     }
 
+    template <int Depth = 0>
     FV_SCRIPT_HD void FreeList(std::uint32_t element, std::uint32_t list) {
         const std::uint32_t values = Load(list + 4u);
         if (Type(element).kind != ScriptTypeKind::Plain) {
             const std::uint32_t count = Load(list);
             for (std::uint32_t index = 0u; index < count && Runs(); ++index) {
-                DestroyOne(element, values + index * Type(element).bytes);
+                DestroyOne<Depth>(element,
+                                  values + index * Type(element).bytes);
             }
         }
         memory_.Free(values);
@@ -604,6 +606,7 @@ private:
         }
     }
 
+    template <int Depth = 0>
     FV_SCRIPT_HD void DestroyOne(std::uint32_t type, std::uint32_t at) {
         const ScriptTypeKind kind = Type(type).kind;
         if (kind == ScriptTypeKind::Text) {
@@ -612,6 +615,12 @@ private:
                    kind == ScriptTypeKind::Handle) {
             Drop(Load(at));
             Store(at, 4u, 0u);
+        } else if (kind == ScriptTypeKind::List) {
+            if constexpr (Depth < MaximumScriptDepth) {
+                FreeList<Depth + 1>(Type(type).element, at);
+            } else {
+                Refuse();
+            }
         }
     }
 
