@@ -450,6 +450,26 @@ __device__ inline void PostCollision(
     body.current.position.z += replacement.z;
 }
 
+// CHmsItem::RefreshCorpusesFromSolid
+__device__ inline void RefreshBodyParameters(
+        CudaCandidatePhysicsState &candidate) {
+    candidate.body.parameters.mass =
+            candidate.body.physicalParameters.mass;
+    candidate.body.parameters.bodyInertiaLike =
+            candidate.body.physicalParameters.impulseInertia;
+    candidate.body.parameters.linearDampingScale =
+            candidate.body.physicalParameters.linearFluidFriction;
+    candidate.body.parameters.angularDampingScale =
+            candidate.body.physicalParameters.physicalResponseCoefA;
+    candidate.body.parameters.maxStepDistance =
+            candidate.body.physicalParameters.physicalResponseCoefB;
+    candidate.body.parameters.forceScale =
+            candidate.body.physicalParameters.
+                    vehicleContactFeedbackScale;
+    candidate.body.parameters.localCenterOfMass =
+            candidate.body.physicalParameters.localCenterOfMass;
+}
+
 }  // namespace forevervalidator::simulation::cuda::dynamics
 
 #endif

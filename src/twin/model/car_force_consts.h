@@ -90,9 +90,11 @@ enum CurveId : std::uint32_t {
     kCurveWaterFriction,          // speed
     kCurveLatSlowDown,            // speed (M5 getter: authored interpolation)
     kCurveCount,
-    // of a car with the lateral handling, in the places of curves that only the geared cars have
+    // of a car with an older handling, in the places of curves that only the geared cars have
     kCurveRolloverLateral = kCurveDonutRollover,          // speed
     kCurveRolloverLateralAngle = kCurveBurnoutRollover,   // raw |lateral axis . y|
+    kCurveSteerRadius = kCurveBurnoutRadius,              // speed (kOlderRadius)
+    kCurveSideLimit = kCurveBurnoutLatSpeed,              // side speed (kOlderRadius)
 };
 
 // ---------------------------------------------------------------------------
@@ -132,10 +134,26 @@ struct EngineConsts {
 constexpr std::uint32_t kCarOfClips = 1u;
 constexpr std::uint32_t kCarMagnets = 2u;         // falls along its own up axis: CarTickIn::gravity
 constexpr std::uint32_t kCarStrongMagnets = 4u;   // and faster with its speed
+constexpr std::uint32_t kCarSlipMemory = 8u;      // another of the cars handles as kOlderSlip: remembers for it since when it slips
+
+// CarForceConsts::older: how a car handles that a map's triggers put in place of the Stadium car, FV's model numbers
+constexpr std::uint32_t kGeared = 0u;             // GearedDrive (5), as the Stadium car
+constexpr std::uint32_t kOlderLateral = 1u;       // Snow, Desert and Rally cars
+constexpr std::uint32_t kOlderSpringsOnly = 2u;   // Standard (0) and numbers without a model: nothing drives or steers it
+constexpr std::uint32_t kOlderRadius = 3u;        // RadiusSteering: old tunings of the Coast and Island cars
+constexpr std::uint32_t kOlderSlip = 4u;          // SlipResponse: another one of theirs
+
+// Of a car that handles as kOlderRadius (FV's radiusSteering tuning).
+struct RadiusConsts {
+    float torqueSpeedScale, angularDampingLinear, angularDampingQuadratic;
+    float frictionLinear, frictionQuadratic, exitSideSpeedMax;
+    float inputRadiusScale, slippingFrictionScale, capturedAngleRate;
+    float capturedAngleRadiusScale, angleLimit, angleFromInputScale;
+};
 
 struct CarForceConsts {
     static constexpr std::uint32_t kMagic = 0x43465754u;  // "TWFC"
-    static constexpr std::uint32_t kVersion = 6u;
+    static constexpr std::uint32_t kVersion = 8u;
     std::uint32_t magic = kMagic;
     std::uint32_t version = kVersion;
     std::uint32_t size = sizeof(CarForceConsts);
@@ -156,11 +174,13 @@ struct CarForceConsts {
     // J = (0, (1 - e) s / bumpDenom, 0), d omega_car = (bumpW[0] l.z, 0, bumpW[1] l.x) * J.y at lever l
     float bumpDenom[4];                  // 1/m + n . ((I^-1 (r x n)) x r) = 1/m + Dz r.x^2 + Dx r.z^2
     float bumpW[2];                      // -Dx, Dz, each * angularImpulseScale
-    // Which car a map's triggers can put in place of the Stadium car: 1 handles as FV's model Lateral (Snow, Desert and
-    // Rally cars), 0 as GearedDrive (the others).
-    std::uint32_t lateral;
-    float longitudinalTorque;            // slipResponse.longitudinalTorqueScale, read of a lateral car only
-    float spare[21];                     // room for derived constants without a layout change
+    std::uint32_t older;                 // kGeared or how else it handles; the rest up to `spare` is read of the others only
+    float longitudinalTorque;            // slipResponse.longitudinalTorqueScale
+    std::uint32_t slowsDownLater;        // the slowdown by a side contact lasts on (as the geared cars')
+    RadiusConsts radius;
+    float slipTorqueCap;                 // slipResponse of kOlderSlip
+    std::uint32_t steerMemoryTicks, slipSlowDownEnabled, slipSlowDownTicks;
+    float spare[4];                      // room for derived constants without a layout change
     // material rows by natural surface id (derived; lane lookups of the batch kernel)
     alignas(64) float byIdBlend[4][32];
     alignas(64) float byIdFakePeriodX[32], byIdFakePeriodZ[32], byIdFakeInvX[32], byIdFakeInvZ[32];
@@ -220,17 +240,29 @@ struct CarForceConsts {
     std::uint32_t materialCount;
     std::uint8_t remap[32];       // natural surface id -> material row
     CarMaterial material[32];
-    std::uint8_t fakeTextureRed[128 * 128];   // row-major (z index * 128 + x index)
 
     CompiledCurve curve[kCurveCount];
+    std::uint8_t fakeTextureRed[128 * 128];   // row-major (z index * 128 + x index); last: a car of a map's scripts has none of its own
 };
 
-// Derived fields and curve padding; idempotent (compile and loaders call it).
-inline void FinalizeCarForceConsts(CarForceConsts *k) {
+// Derived fields and curve padding; idempotent (compile and loaders call it). In parts, for a car whose numbers a map's
+// scripts write during the race (fv/twin_script_car.cuh).
+TW_HD inline void FinalizeBody(CarForceConsts *k) {
     k->gravityYOnly = (k->gravity[0] == 0.0f && k->gravity[2] == 0.0f && (k->changes & kCarMagnets) == 0u) ? 1u : 0u;
-    for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
+    for (int w = 0; w < 4; ++w) {
+        const float rx = k->wheel[w].rest[0] - k->com[0], rz = k->wheel[w].rest[2] - k->com[2];
+        k->bumpDenom[w] = k->invMass + (k->inertiaInvBody[2] * (rx * rx) + k->inertiaInvBody[0] * (rz * rz));
+    }
+    k->bumpW[0] = -k->inertiaInvBody[0] * k->angularImpulseScale;
+    k->bumpW[1] = k->inertiaInvBody[2] * k->angularImpulseScale;
+}
+TW_HD inline void FinalizeTuning(CarForceConsts *k) {
     k->invAssistFullSpeed = 1.0f / k->assistFullSpeed;
     k->steerSmall = (k->wheelSpeedBase >= 2.0f && k->wheelSpeedScale >= 0.0f) ? 1u : 0u;
+    for (auto &c : k->curve)
+        for (std::uint32_t j = c.thresholds; j < 16u; ++j) c.thr[j] = __builtin_inff();
+}
+TW_HD inline void FinalizeMaterials(CarForceConsts *k) {
     for (auto &m : k->material) {
         m.fakeInvPeriodX = m.fakePeriodX != 0.0f ? 1.0f / m.fakePeriodX : 0.0f;
         m.fakeInvPeriodZ = m.fakePeriodZ != 0.0f ? 1.0f / m.fakePeriodZ : 0.0f;
@@ -246,15 +278,13 @@ inline void FinalizeCarForceConsts(CarForceConsts *k) {
         k->byIdFakeDepth[id] = m.fakeDepthMax;
         k->byIdFakeUses[id] = m.usesFakeTexture ? 1.0f : 0.0f;
     }
-    for (int w = 0; w < 4; ++w) {
-        const float rx = k->wheel[w].rest[0] - k->com[0], rz = k->wheel[w].rest[2] - k->com[2];
-        k->bumpDenom[w] = k->invMass + (k->inertiaInvBody[2] * (rx * rx) + k->inertiaInvBody[0] * (rz * rz));
-    }
-    k->bumpW[0] = -k->inertiaInvBody[0] * k->angularImpulseScale;
-    k->bumpW[1] = k->inertiaInvBody[2] * k->angularImpulseScale;
+}
+inline void FinalizeCarForceConsts(CarForceConsts *k) {
+    for (int w = 0; w < 4; ++w) k->wFrontMask[w] = k->wheel[w].front ? ~0u : 0u;
     for (int w = 3; w >= 0; --w) (k->wheel[w].front ? k->halfSpanFront : k->halfSpanRear) = k->wheel[w].halfSpanSigned;
-    for (auto &c : k->curve)
-        for (std::uint32_t j = c.thresholds; j < 16u; ++j) c.thr[j] = __builtin_inff();
+    FinalizeBody(k);
+    FinalizeTuning(k);
+    FinalizeMaterials(k);
 }
 
 // Map water zone (world data, board 20 owns it; FV CSceneVehicleWaterZone).

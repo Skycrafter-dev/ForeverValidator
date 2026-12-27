@@ -54,14 +54,16 @@ template <
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
         typename Scratch = collision::HipCollisionScratch,
-        typename ContactCheckObserver = NoContactCheckObserver>
+        typename ContactCheckObserver = NoContactCheckObserver,
+        typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline Status CollisionSubstep(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
         float dt,
         Scratch &scratch,
-        const ContactCheckObserver &observer = {}) {
+        const ContactCheckObserver &observer = {},
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
@@ -82,14 +84,14 @@ __device__ inline Status CollisionSubstep(
                     TrustedInputs,
                     EightOrderedEllipsoids,
                     WarpCoherentAcceleration>(
-                    scene, configuration, candidate, scratch);
+                    scene, configuration, candidate, scratch, scripts);
     if (collisionStatus == collision::Status::Success) {
         collisionStatus =
                 collision::Respond<
                         TrackCollisionDiagnostics,
                         TrustedInputs,
                         CompactReplacements>(
-                        scene, configuration, candidate, scratch);
+                        scene, configuration, candidate, scratch, scripts);
     }
     if (collisionStatus != collision::Status::Success) {
         return static_cast<Status>(
@@ -113,20 +115,22 @@ template <
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
         typename Scratch = collision::HipCollisionScratch,
-        typename ContactCheckObserver = NoContactCheckObserver>
+        typename ContactCheckObserver = NoContactCheckObserver,
+        typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline Status Step(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
         Scratch &scratch,
-        const ContactCheckObserver &observer = {}) {
+        const ContactCheckObserver &observer = {},
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
             0.001f;
     if (scene->movers.count != 0u) {
         const collision::Status status = collision::MeetMovingTriggers(
-                scene, configuration, candidate, scratch);
+                scene, configuration, candidate, scratch, scripts);
         if (status != collision::Status::Success) {
             return static_cast<Status>(
                     static_cast<std::uint32_t>(
@@ -172,7 +176,7 @@ __device__ inline Status Step(
                                 WarpCoherentAcceleration,
                                 Handling>(
                                 scene, configuration, candidate,
-                                split, scratch, observer);
+                                split, scratch, observer, scripts);
                 if (status != Status::Success) return status;
                 remaining -= split;
             }
@@ -187,7 +191,7 @@ __device__ inline Status Step(
                         WarpCoherentAcceleration,
                         Handling>(
                         scene, configuration, candidate,
-                        remaining, scratch, observer);
+                        remaining, scratch, observer, scripts);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }

@@ -6,6 +6,7 @@
 
 #include "engine/core/gm_types.h"
 #include "engine/game/race_car_setup.h"
+#include "engine/game/race_clip_script.h"
 #include "engine/game/tmunlimiter_clips.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -41,6 +42,7 @@ struct RaceTriggerBox {
     // In RaceClipPlan::boxGroups.
     std::uint32_t firstGroup = 0u;
     std::uint32_t groupCount = 0u;
+    std::uint32_t block = 0u;  // in TMUnlimiterMapScripts::blocks
 };
 
 // What happens to a car in the boxes of a group. A group whose condition does
@@ -54,6 +56,16 @@ struct RaceTriggerGroup {
     std::uint32_t leave = NoAction;
 };
 
+// The scripts that a trigger group runs in place of its condition and its
+// parameter sets: functions of the map's program.
+struct RaceGroupScripts {
+    static constexpr std::uint32_t None = 0xffffffffu;
+    std::uint32_t condition = None;
+    std::uint32_t enter = None;
+    std::uint32_t inside = None;
+    std::uint32_t leave = None;
+};
+
 struct RaceClipProgress {
     static constexpr std::int32_t None = -1;
 
@@ -65,11 +77,14 @@ struct RaceClipProgress {
     // that start has waited for already.
     std::uint16_t crossing = 0u;
     std::uint16_t waited = 0u;
+    // What the game adds up for its own display: whole km/h times
+    // milliseconds. Only counted with RaceClipTables::countsDistance.
+    float distance = 0.0f;
 
     FV_RACE_CLIP_HD bool operator==(const RaceClipProgress &other) const {
         return setup == other.setup && lastClip == other.lastClip &&
                started == other.started && crossing == other.crossing &&
-               waited == other.waited;
+               waited == other.waited && distance == other.distance;
     }
     FV_RACE_CLIP_HD bool operator!=(const RaceClipProgress &other) const {
         return !(*this == other);
@@ -78,8 +93,13 @@ struct RaceClipProgress {
 
 // What the caller has to do to a car after AdvanceRaceClips.
 struct RaceCarUpdate {
+    static constexpr std::uint32_t NoBody = 0xffffffffu;
     bool setup = false;  // install the setup with the new number
-    bool body = false;   // work the car's body out again from its tuning
+    // Work the car's body out again, from the setup with this number.
+    std::uint32_t body = NoBody;
+    // Even in the air the car then has the weight and the friction it has on
+    // the ground, until its next forces are worked out.
+    bool bodyAsOnGround = false;
     // Before both: put these cars (RaceCarSetup::car) in place of the one there
     // is, one after the other.
     std::uint32_t carChangeCount = 0u;
@@ -88,18 +108,33 @@ struct RaceCarUpdate {
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
 };
 
+// What a script can change of a car, in the map's axes.
+struct RaceClipBody {
+    GmVec3 position{0.0f, 0.0f, 0.0f};
+    GmVec3 speed{0.0f, 0.0f, 0.0f};
+    GmVec3 spin{0.0f, 0.0f, 0.0f};
+};
+
+// The script of a clip, a range of RaceClipTables::scriptBytes.
+struct RaceClipScriptRange {
+    std::uint32_t first = 0u;
+    std::uint32_t size = 0u;  // 0: the clip runs its effects
+};
+
 // What an action does to the car itself: the cars it puts in place of each
 // other, in `carChanges`, and what holds for the last one.
 struct RaceCarChanges {
     std::uint32_t first = 0u;
     std::uint32_t count = 0u;
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
+    bool bodyAsOnGround = false;  // RaceCarUpdate
 };
 
 // A RaceClipPlan where the engine keeps it.
 struct RaceClipTables {
     const RaceCarSideEffects *sideEffects = nullptr;
     const std::uint32_t *nextSetup = nullptr;
+    const std::uint32_t *bodySetup = nullptr;
     // For the same entries; both null unless a car can change into another.
     const RaceCarChanges *carChangesOfAction = nullptr;
     const std::uint8_t *carChanges = nullptr;
@@ -109,14 +144,21 @@ struct RaceClipTables {
     const std::uint32_t *boxGroups = nullptr;
     const RaceTriggerGroup *groups = nullptr;
     const std::uint8_t *startDelays = nullptr;
+    const std::uint16_t *scriptDraws = nullptr;
+    // For each clip; null when none of them has a script.
+    const RaceClipScriptRange *clipScripts = nullptr;
+    const std::uint8_t *scriptBytes = nullptr;
     std::uint32_t sideEffectCount = 0u;
     std::uint32_t boxCount = 0u;
     std::uint32_t startDelayCount = 0u;
+    std::uint32_t scriptDrawCount = 0u;
     GmVec3 cellSize{0.0f, 0.0f, 0.0f};
     GmInt3 firstCell{0, 0, 0};
     GmInt3 cellCount{0, 0, 0};
     float carPointHeight = 0.0f;
     const float *carPointHeightOfSetup = nullptr;  // instead, unless null
+    bool bodyAsOnGround = false;  // RaceClipPlan
+    bool countsDistance = false;
 };
 
 namespace race_clips {
@@ -217,10 +259,16 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     speed.x += effects.addedSpeed.x;
     speed.y += effects.addedSpeed.y;
     speed.z += effects.addedSpeed.z;
-    update.body = update.body || effects.updatesBody;
     const std::uint32_t before = progress.setup;
     const std::uint32_t entry = before * tables.sideEffectCount + action;
     progress.setup = tables.nextSetup[entry];
+    if (tables.bodySetup[entry] != RaceCarUpdate::NoBody) {
+        update.body = tables.bodySetup[entry];
+        update.bodyAsOnGround =
+                tables.bodyAsOnGround ||
+                (tables.carChangesOfAction != nullptr &&
+                 tables.carChangesOfAction[entry].bodyAsOnGround);
+    }
     update.setup = update.setup || progress.setup != before;
     if (tables.carChangesOfAction == nullptr) return;
     const RaceCarChanges &changes = tables.carChangesOfAction[entry];
@@ -241,10 +289,76 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     }
 }
 
-template <bool CarsChange = true>
+// What the script of a clip asks of the game.
+struct ScriptHost {
+    const RaceClipTables &tables;
+    const GmVec3 position;
+    float speedKmh;
+    std::int32_t clip;
+    RaceClipProgress &progress;
+    RaceClipBody &body;
+    RaceCarUpdate &update;
+
+    FV_RACE_CLIP_HD race_clip_scripts::Value Get(std::uint32_t function) const {
+        namespace scripts = race_clip_scripts;
+        switch (function) {
+        case scripts::CarX: return scripts::OfReal(position.x);
+        case scripts::CarY: return scripts::OfReal(position.y);
+        case scripts::CarZ: return scripts::OfReal(position.z);
+        case scripts::SpeedX: return scripts::OfReal(body.speed.x);
+        case scripts::SpeedY: return scripts::OfReal(body.speed.y);
+        case scripts::SpeedZ: return scripts::OfReal(body.speed.z);
+        case scripts::SpinX: return scripts::OfReal(body.spin.x);
+        case scripts::SpinY: return scripts::OfReal(body.spin.y);
+        case scripts::SpinZ: return scripts::OfReal(body.spin.z);
+        case scripts::OwnClip: return scripts::OfInt(clip);
+        case scripts::DisplaySpeed:
+            return scripts::OfInt(scripts::Truncate(std::fabs(speedKmh)));
+        case scripts::DisplayDistance:
+            return scripts::OfInt(scripts::Truncate(
+                    static_cast<double>(progress.distance) / 3600.0));
+        default: return scripts::OfReal(0.0f);  // the mouse
+        }
+    }
+
+    FV_RACE_CLIP_HD void Do(std::uint32_t function,
+                            const race_clip_scripts::Value &argument) {
+        namespace scripts = race_clip_scripts;
+        if (function == scripts::RunEffects) {
+            const std::int32_t number =
+                    argument.type == scripts::Float
+                            ? scripts::Truncate(argument.real)
+                            : argument.integer;
+            if (number >= 0 && static_cast<std::uint32_t>(number) <
+                                       tables.sideEffectCount) {
+                Run(tables, static_cast<std::uint32_t>(number), progress,
+                    body.speed, update);
+            }
+            return;
+        }
+        const auto value = static_cast<float>(scripts::NumberOf(argument));
+        switch (function) {
+        case scripts::SetPositionX: body.position.x = value; break;
+        case scripts::SetPositionY: body.position.y = value; break;
+        case scripts::SetPositionZ: body.position.z = value; break;
+        case scripts::SetSpeedX: body.speed.x = value; break;
+        case scripts::SetSpeedY: body.speed.y = value; break;
+        case scripts::SetSpeedZ: body.speed.z = value; break;
+        case scripts::SetSpinX: body.spin.x = value; break;
+        case scripts::SetSpinY: body.spin.y = value; break;
+        case scripts::SetSpinZ: body.spin.z = value; break;
+        default: break;
+        }
+    }
+};
+
+// Without Scripts: for a map whose clips have none, whose code then has nothing
+// of them either. CarsChange: as for Run.
+template<bool Scripts = true, bool CarsChange = true>
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
         const RaceClipTables &tables, const GmVec3 &position, float speedKmh,
-        std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
+        std::uint32_t raceTimeMs, RaceClipProgress &progress,
+        RaceClipBody &body) {
     RaceCarUpdate update;
     const std::int32_t clip = ClipAt(tables, position);
     if (clip == RaceClipProgress::None || clip == progress.lastClip ||
@@ -256,12 +370,27 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
     }
     if (WaitForFrame(tables, progress)) return update;
     const RaceClip &started = tables.clips[clip];
-    progress.lastClip = clip;
+    // A clip with a script is over at once and starts again with the next frame
+    // while the car is there; one with effects waits for another clip.
+    const bool isScript = Scripts && tables.clipScripts != nullptr &&
+                          tables.clipScripts[clip].size != 0u;
+    progress.lastClip = isScript ? RaceClipProgress::None : clip;
     if (started.startedBit != NoRaceClipBit) {
         progress.started |= std::uint64_t{1} << started.startedBit;
     }
-    Run<CarsChange>(tables, static_cast<std::uint32_t>(clip), progress, speed,
-                    update);
+    if constexpr (Scripts) {
+        if (isScript) {
+            const RaceClipScriptRange &script = tables.clipScripts[clip];
+            ScriptHost host{tables, position, speedKmh, clip,
+                            progress, body, update};
+            race_clip_scripts::Machine<ScriptHost>(
+                    tables.scriptBytes + script.first, script.size, host)
+                    .Run();
+            return update;
+        }
+    }
+    Run<CarsChange>(tables, static_cast<std::uint32_t>(clip), progress,
+                    body.speed, update);
     return update;
 }
 
@@ -338,7 +467,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
     }
     const bool moved = afterSpeed.x != speed.x || afterSpeed.y != speed.y ||
                        afterSpeed.z != speed.z;
-    if (!moved && !update.setup && !update.body &&
+    if (!moved && !update.setup && update.body == RaceCarUpdate::NoBody &&
         update.carChangeCount == 0u &&
         after.started == progress.started) {
         if (progress.waited != 0u) EndCrossing(tables, progress);
@@ -366,19 +495,39 @@ FV_RACE_CLIP_HD inline void ResetRaceClips(const RaceClipTables &tables,
 }
 
 // The end of a race tick, or a respawn: the car is at the checkpoint for the
-// frames before its next physics step. Changes the car's speed; the caller does
-// what else has to be done to the car.
-template <bool CarsChange = true>
+// frames before its next physics step. Changes the car's body; the caller does
+// what else has to be done to the car. Scripts, CarsChange: as for
+// AdvanceClips.
+template<bool Scripts = true, bool CarsChange = true>
+FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceRaceClips(
+        const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
+        std::uint32_t raceTimeMs, RaceClipProgress &progress,
+        RaceClipBody &body) {
+    if (tables.boxCount != 0u) {
+        return race_clips::AdvanceTriggers<CarsChange>(
+                tables, car, speedKmh, raceTimeMs, progress, body.speed);
+    }
+    const RaceCarUpdate update = race_clips::AdvanceClips<Scripts, CarsChange>(
+            tables, car.translation, speedKmh, raceTimeMs, progress, body);
+    // A frame counts the time since the one before with the speed that the one
+    // before showed.
+    if (tables.countsDistance) {
+        progress.distance += std::floor(std::fabs(speedKmh)) * 10.0f;
+    }
+    return update;
+}
+
+// For maps whose clips have no scripts.
 FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceRaceClips(
         const RaceClipTables &tables, const GmIso4 &car, float speedKmh,
         std::uint32_t raceTimeMs, RaceClipProgress &progress, GmVec3 &speed) {
-    return tables.boxCount == 0u
-                   ? race_clips::AdvanceClips<CarsChange>(
-                             tables, car.translation, speedKmh, raceTimeMs,
-                             progress, speed)
-                   : race_clips::AdvanceTriggers<CarsChange>(
-                             tables, car, speedKmh, raceTimeMs, progress,
-                             speed);
+    RaceClipBody body;
+    body.position = car.translation;
+    body.speed = speed;
+    const RaceCarUpdate update = AdvanceRaceClips(tables, car, speedKmh,
+                                                  raceTimeMs, progress, body);
+    speed = body.speed;
+    return update;
 }
 
 #endif

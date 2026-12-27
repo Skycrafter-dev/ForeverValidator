@@ -583,6 +583,9 @@ static void AbsorbBodyContactWithImpulse(CSceneVehicleCar &car,
 }
 
 void CSceneVehicleCar::AbsorbContact(CHmsPhysicalContact &contact) {
+  if (contactObserver_ != nullptr && contactObserver_->TakeContact(contact)) {
+    return;
+  }
   if (contact.peerMaterial == EPlugSurfaceMaterialId_Water ||
       contact.peerMaterial == EPlugSurfaceMaterialId_GolfBall) {
     contact.accepted = 0;

@@ -1,0 +1,152 @@
+#ifndef FOREVERVALIDATOR_CUDA_RACE_SCRIPTS_LAYOUT_H
+#define FOREVERVALIDATOR_CUDA_RACE_SCRIPTS_LAYOUT_H
+
+#include <cstdint>
+#include <vector>
+
+#include "engine/scripts/script_facts.h"
+#include "engine/scripts/script_program.h"
+#include "simulation/control/replay_control_timeline.h"
+
+// The scripts of a TMUnlimiter 2.0 map (RaceClipPlan::scripts) on a graphics
+// card. The packed configuration holds the program; every candidate has a
+// piece of memory of its own beside its state.
+namespace forevervalidator::simulation {
+
+struct CudaStaticConfigurationSection {
+    std::uint64_t offset = 0u;
+    std::uint32_t count = 0u;
+    std::uint32_t stride = 0u;
+};
+
+// Where a number of the car's tuning that scripts write is in
+// CudaVehicleTuning, in the order of ScriptFacts::tuningOffsets.
+struct CudaScriptTuning {
+    enum class Kind : std::uint32_t {
+        Unused,  // no simulation reads it
+        Word,    // at byte `place`
+        Flag,    // a bool there
+        Curve,   // the CudaTuningCurveId `place`
+    };
+    Kind kind = Kind::Unused;
+    std::uint32_t place = 0u;
+};
+
+struct CudaPackedRaceScripts {
+    // A curve that a script has written may have so many keys.
+    static constexpr std::uint32_t MaximumCurveKeys = 256u;
+    // So many instructions may an event take (ScriptProgram::longestEvent):
+    // one that takes more would hold the card, and the screen it draws, for
+    // seconds. The start of the race may be longer, the processor runs it.
+    static constexpr std::uint32_t LongestEvent = 4000000u;
+
+    std::uint32_t present = 0u;
+    std::uint32_t handlesContacts = 0u;  // ScriptEvent::VehicleCollision
+    std::uint32_t mainModule = 0u;
+    std::uint32_t globalWords = 0u;
+    std::uint32_t memoryWords = 0u;  // the most a race may use
+    std::uint32_t stackWords = 0u;
+    // The most keys that all curves of one setup have, 0 when scripts write no
+    // curve; and how many curves they write.
+    std::uint32_t keysOfSetup = 0u;
+    std::uint32_t writtenCurves = 0u;
+    // The most materials of a car, 0 when scripts write none.
+    std::uint32_t materialCount = 0u;
+    // The most shapes of a car, 0 when scripts do not change its size.
+    std::uint32_t shapeCount = 0u;
+    // Some blocks can be moved or lose their collision.
+    std::uint32_t changesBlocks = 0u;
+    scripts::ScriptFacts facts{};
+
+    // Of ScriptImage.
+    CudaStaticConfigurationSection code{};
+    CudaStaticConfigurationSection functions{};
+    CudaStaticConfigurationSection lives{};
+    CudaStaticConfigurationSection guards{};
+    CudaStaticConfigurationSection variables{};
+    CudaStaticConfigurationSection types{};
+    CudaStaticConfigurationSection classes{};
+    CudaStaticConfigurationSection members{};
+    CudaStaticConfigurationSection interfaces{};
+    CudaStaticConfigurationSection virtualFunctions{};
+    CudaStaticConfigurationSection modules{};
+    CudaStaticConfigurationSection initialisers{};
+    CudaStaticConfigurationSection constants{};
+    // Of RaceScriptPlan and RaceClipPlan.
+    CudaStaticConfigurationSection groups{};
+    CudaStaticConfigurationSection numberOfPlacement{};
+    CudaStaticConfigurationSection placementOfNumber{};
+    CudaStaticConfigurationSection draws{};
+    CudaStaticConfigurationSection tunings{};  // CudaScriptTuning
+    CudaStaticConfigurationSection ticksWithMoreFrames{};
+};
+
+// What of a candidate's scripts lasts from step to step, together with the
+// used part of their memory (ReplayVehicleScripts::RuntimeClone).
+struct CudaRaceScriptState {
+    std::uint32_t respawnCount = 0u;
+    std::uint32_t stopped = 0u;
+    // The memory of the candidate was too small for its scripts: what it did
+    // since then means nothing, it has to run again with more.
+    std::uint32_t outOfMemory = 0u;
+    std::uint32_t reserved = 0u;
+};
+
+// Where a candidate's own words are. Behind what lasts comes what each launch
+// makes again: the stack and the configuration of the car with the numbers
+// that scripts have written.
+struct CudaRaceScriptPlaces {
+    std::uint32_t memoryWords = 0u;  // so much memory the scripts get
+    // As much again for a state to go back to, 0 where none is needed.
+    std::uint32_t kept = 0u;
+    std::uint32_t stack = 0u;
+    std::uint32_t car = 0u;
+    std::uint32_t keys = 0u;
+    std::uint32_t materials = 0u;
+    std::uint32_t shapes = 0u;
+    std::uint32_t words = 0u;  // of a candidate
+
+    static constexpr std::uint32_t Memory = sizeof(CudaRaceScriptState) / 4u;
+};
+
+// ReplayVehicleScripts::RuntimeClone
+struct CudaCandidateScripts {
+    std::vector<std::uint32_t> memory;
+    std::uint32_t respawnCount = 0u;
+    bool stopped = false;
+};
+
+// What a launch gets for the scripts of its candidates, nothing for a map
+// without scripts.
+struct CudaRaceScriptLaunch {
+    CudaRaceScriptPlaces places{};
+    std::uint32_t *words = nullptr;  // `places.words` for each candidate
+    const ReplayScriptInputs *inputs = nullptr;  // for each tick
+    // Where every candidate of a search starts: PackCudaCandidateScripts.
+    const std::uint32_t *start = nullptr;
+};
+
+// Between a candidate's scripts and the first of its words.
+std::vector<std::uint32_t> PackCudaCandidateScripts(
+        const CudaCandidateScripts &scripts);
+CudaCandidateScripts UnpackCudaCandidateScripts(
+        const std::vector<std::uint32_t> &words);
+
+// `memoryWords`: at most CudaPackedRaceScripts::memoryWords.
+CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
+                                          std::uint32_t memoryWords,
+                                          bool keeps) noexcept;
+
+}  // namespace forevervalidator::simulation
+
+namespace forevervalidator::simulation::cuda::race_scripts {
+
+// Stands where a map with scripts has its RaceScriptRun
+// (cuda_race_scripts.cuh): the steps of any other map know nothing of them.
+struct NoRaceScripts {
+    static constexpr bool Runs = false;
+};
+
+}  // namespace forevervalidator::simulation::cuda::race_scripts
+
+#endif

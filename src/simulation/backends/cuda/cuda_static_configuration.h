@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "simulation/backends/cuda/cuda_race_scripts_layout.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 
 namespace forevervalidator::simulation {
@@ -252,32 +253,37 @@ struct CudaHostStaticConfiguration {
     CudaBlockClock blockClock = CudaBlockClock::Still;
     // ReplaySimulationDefinition::ticksWithoutFrame
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // The same for ticksWithMoreFrames. Only RaceClipPlan::scripts need it.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
+    // For each number of the car's tuning that scripts write.
+    std::vector<CudaScriptTuning> scriptTunings;
 
     void Clear() noexcept;
     bool Valid(const CudaStaticConfigurationBuildLimits &limits = {})
             const noexcept;
 };
 
+// What a launch has to know of the map's scripts; the sections are empty.
+CudaPackedRaceScripts DescribeCudaRaceScripts(
+        const CudaHostStaticConfiguration &source);
+
 CudaStaticConfigurationBuildResult BuildCudaHostStaticConfiguration(
         const ReplaySimulationDefinition &source,
         CudaHostStaticConfiguration *destination,
         const CudaStaticConfigurationBuildLimits &limits = {}) noexcept;
 
-struct CudaStaticConfigurationSection {
-    std::uint64_t offset = 0u;
-    std::uint32_t count = 0u;
-    std::uint32_t stride = 0u;
-};
-
 struct CudaPackedRaceClips {
     std::uint32_t setupCount = 0u;  // 0: nothing changes the car
     std::uint32_t waitsForStart = 0u;
-    std::uint32_t hasMagnets = 0u;  // the gravity is CudaRaceClipState's
+    // By magnets or scripts: the gravity is CudaRaceClipState's.
+    std::uint32_t gravityVaries = 0u;
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
-    std::uint32_t reserved = 0u;
+    std::uint32_t bodyAsOnGround = 0u;
+    std::uint32_t countsDistance = 0u;
     CudaStaticConfigurationSection sideEffects{};
     CudaStaticConfigurationSection nextSetup{};
+    CudaStaticConfigurationSection bodySetup{};
     CudaStaticConfigurationSection clips{};
     CudaStaticConfigurationSection clipAtCell{};
     CudaStaticConfigurationSection boxes{};
@@ -288,6 +294,9 @@ struct CudaPackedRaceClips {
     CudaStaticConfigurationSection carChangesOfAction{};
     CudaStaticConfigurationSection carChanges{};
     CudaStaticConfigurationSection carPointHeightOfSetup{};
+    // Empty unless a clip has a script.
+    CudaStaticConfigurationSection clipScripts{};
+    CudaStaticConfigurationSection scriptBytes{};
     GmVec3 cellSize{};
     GmInt3 firstCell{};
     GmInt3 cellCount{};
@@ -336,6 +345,7 @@ struct CudaPackedStaticConfigurationHeader {
     std::uint32_t car = 0u;  // RaceCarSetup::car
     // CSceneVehicleCar::SGearedDriveState, once the body follows the tuning.
     float wheelLongitudinalSpan = 0.0f;
+    CudaPackedRaceScripts scripts{};
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin
@@ -348,7 +358,7 @@ bool PackCudaStaticConfiguration(
         std::vector<std::byte> *destination,
         CudaPackedStaticConfigurationHeader *header = nullptr) noexcept;
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 namespace cuda::facts {
 
 __device__ inline const GmBoxAligned &ShapeLocalBounds(

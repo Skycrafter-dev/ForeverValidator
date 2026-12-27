@@ -43,7 +43,7 @@ void Add(TMUnlimiterClips &clips, GmNat3 cell,
     if (!effects.empty()) {
         clips.clips.push_back(
                 {static_cast<std::uint32_t>(clips.triggers.size()),
-                 std::move(effects)});
+                 std::move(effects), {}});
     }
     clips.triggers.push_back({{cell}, condition, value});
 }
@@ -56,6 +56,7 @@ RaceClipPlan Plan(const TMUnlimiterClips &clips,
 }
 
 GmVec3 speedOfCar;
+GmVec3 positionOfCar;
 RaceCarUpdate updateOfCar;
 
 bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
@@ -64,9 +65,14 @@ bool Advance(const RaceClipPlan &plan, const GmVec3 &position, float speedKmh,
     car.SetIdentity();
     car.translation = position;
     const GmVec3 before{1.0f, 2.0f, 3.0f};
-    speedOfCar = before;
-    updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, speedOfCar);
-    return updateOfCar.setup || updateOfCar.body || speedOfCar.x != before.x ||
+    RaceClipBody body;
+    body.position = position;
+    body.speed = before;
+    updateOfCar = plan.Advance(car, speedKmh, raceTimeMs, progress, body);
+    speedOfCar = body.speed;
+    positionOfCar = body.position;
+    return updateOfCar.setup ||
+           updateOfCar.body != RaceCarUpdate::NoBody || speedOfCar.x != before.x ||
            speedOfCar.y != before.y || speedOfCar.z != before.z;
 }
 
@@ -292,6 +298,86 @@ void Followed() {
           "the same change in many clips stays two cars");
 }
 
+// The scripts of version 1.3, one of them from a map.
+void ClipScripts() {
+    const auto run = [](std::vector<std::uint8_t> script, float speedKmh,
+                        RaceClipProgress progress = {}) {
+        TMUnlimiterClips clips;
+        Add(clips, {1u, 1u, 1u}, {});
+        Add(clips, {2u, 1u, 1u},
+            {{Effect::AddSpeedX, 10.0f, {}}});
+        clips.clips.push_back({0u, {}, std::move(script)});
+        const RaceClipPlan plan = Plan(clips, ETMUnlimiterVersion::V13);
+        Check(plan.Active() && RaceClipsHaveScripts(clips),
+          "a clip with a script makes a plan");
+        static_cast<void>(Advance(plan, InCell1, speedKmh, 0u, progress));
+        Check(progress.lastClip == RaceClipProgress::None,
+          "a clip with a script can start again");
+        return progress;
+    };
+    const auto isSpeed = [](float x, float y, float z) {
+        return speedOfCar.x == x && speedOfCar.y == y && speedOfCar.z == z;
+    };
+
+    // The car goes to x = 900.
+    const std::vector<std::uint8_t> teleport{0x12, 68, 1, 0, 0, 3, 0x84};
+    Check(CheckClipScript(teleport) == ClipScriptSupport::Simulated,
+          "the script of 9204678 is simulated");
+    run(teleport, 100.0f);
+    Check(positionOfCar.x == 900.0f && positionOfCar.y == InCell1.y &&
+            positionOfCar.z == InCell1.z && isSpeed(1.0f, 2.0f, 3.0f),
+          "a script moves the car");
+
+    // Four variables, two of them for a mouse it never looks at. The upward
+    // speed becomes a tenth of the distance the game shows.
+    const std::vector<std::uint8_t> distance{
+            0x11, 1, 21, 0x11, 1, 22, 0x11, 1, 13, 0x11, 1, 59,
+            0x14, 4, 4, 0, 2, 0, 10, 0x14, 1, 4, 0, 3, 4, 0, 2,
+            0x12, 57, 4, 0, 2};
+    Check(CheckClipScript(distance) == ClipScriptSupport::DependsOnPlayer,
+          "a script that shows a distance is a guess");
+    RaceClipProgress driven;
+    driven.distance = 3600000.0f;
+    Check(run(distance, 100.9f, driven).distance == 3601000.0f,
+          "the distance is counted: 100 km/h for 10 ms");
+    Check(isSpeed(1.0f, 100.0f, 3.0f),
+          "a script sets the speed from the distance");
+
+    // int a = 7; a /= 2; if (a > 3) setSpeedX(5); setSpeedZ(a + 0.5f)
+    const std::vector<std::uint8_t> branch{
+            0x10, 0, 0, 7, 0x14, 4, 4, 0, 0, 0, 2,
+            0x13, 2, 4, 0, 0, 0, 3, 0x12, 56, 0, 5, 0x15, 0,
+            0x10, 1, 2, 0x3f, 0, 0, 0, 0x14, 1, 4, 0, 1, 4, 0, 0,
+            0x12, 58, 4, 0, 1};
+    Check(CheckClipScript(branch) == ClipScriptSupport::Simulated,
+          "a script with a condition is simulated");
+    run(branch, 100.0f);
+    Check(isSpeed(1.0f, 2.0f, 3.5f),
+          "integers divide as integers, and a block is left out");
+
+    // if (getSpeedY() == 2) { round(-1.5f) ...; runs the effects of clip 1 }
+    const std::vector<std::uint8_t> calls{
+            0x18, 0, 1, 60, 0, 0, 2, 0x11, 0, 45, 2, 0xbf, 0xc0, 0, 0,
+            0x12, 57, 4, 0, 0, 0x12, 11, 0, 1, 0x15, 1};
+    Check(CheckClipScript(calls) == ClipScriptSupport::Simulated,
+          "a script with calls in a condition is simulated");
+    run(calls, 100.0f);
+    Check(isSpeed(11.0f, -1.0f, 3.0f),
+          "calls, rounding and the effects of another clip");
+
+    // Not simulated: a function of a block, a text, a variable that is not
+    // there, a script that ends in the middle.
+    for (const std::vector<std::uint8_t> &script :
+         {std::vector<std::uint8_t>{0x12, 104, 0, 1},
+          std::vector<std::uint8_t>{0x10, 2, 3, 0, 1, 65},
+          std::vector<std::uint8_t>{0x12, 57, 4, 0, 0},
+          std::vector<std::uint8_t>{0x12, 68, 1, 0, 0},
+          std::vector<std::uint8_t>{}}) {
+        Check(CheckClipScript(script) == ClipScriptSupport::NotSimulated,
+          "a script that asks for something else is not simulated");
+    }
+}
+
 void Magnets() {
     const auto after = [](std::vector<Effect> effects, EMapWorld world) {
         TMUnlimiterClips clips;
@@ -449,7 +535,7 @@ void Triggers() {
           "staying inside does nothing more");
     Check(Advance(plan, InCell2, 0.0f, 30u, car) && car.setup == 0u,
           "leaving resets the boost");
-    Check(!updateOfCar.body, "a boost leaves the car's body alone");
+    Check(updateOfCar.body == RaceCarUpdate::NoBody, "a boost leaves the car's body alone");
 
     triggers.triggerBlocks[0].change.version = ETMUnlimiterVersion::V20;
     triggers.triggerBlocks[0].change.offset = {0.0f, 100.0f, 0.0f};
@@ -478,6 +564,35 @@ void Triggers() {
           "nothing runs on leaving while the condition does not hold");
 }
 
+// Triggers for which every frame is followed by itself (RaceClipPlan::scripts).
+void TriggersInEveryFrame() {
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    TMUnlimiterClips triggers =
+            Trigger({{"in", {{AddSpeedY, Operation::None, 40.0f, 0u, {}}}}},
+                    group);
+    Check(!RaceClipsNeedEveryFrame(triggers) &&
+                  Plan(triggers, ETMUnlimiterVersion::V20).scripts == nullptr,
+          "ordinary triggers do not need every frame");
+
+    triggers.triggers.push_back({{{2u, 1u, 1u}}, Condition::None, 0.0f});
+    triggers.triggerGroups[0].condition = Condition::NotYetStarted;
+    RaceClipPlan plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20) &&
+                  RaceClipsNeedEveryFrame(triggers) && plan.scripts != nullptr,
+          "a trigger that asks for a started clip does");
+    Check(plan.clips.size() == 1u && plan.ClipAt(InCell2) == 0 &&
+                  plan.clips[0].startedBit != NoRaceClipBit &&
+                  plan.groups[0].condition.startedBit ==
+                          plan.clips[0].startedBit,
+          "and has the bit of the clip it asks for");
+
+    triggers.triggerGroups[0].value = 7.0f;
+    plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    Check(plan.groups[0].condition.startedBit == NoRaceClipBit,
+          "a clip that the race does not have has no bit");
+}
+
 void ParameterSets() {
     TMUnlimiterTriggerGroup group;
     group.enter = 0u;
@@ -491,7 +606,7 @@ void ParameterSets() {
     Check(plan.setups[car.setup].tuning.bodyAirResponse.solidPhysicalMass ==
                   0.5f,
           "a set runs another one by its name");
-    Check(updateOfCar.body, "another mass changes the car's body");
+    Check(updateOfCar.body == car.setup, "another mass changes the car's body");
     Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
           "the car's numbers are followed");
 
@@ -499,12 +614,31 @@ void ParameterSets() {
     changed.tuning.bodyAirResponse.solidPhysicalMass = 7.0f;
     RaceCarSideEffects effects;
     std::vector<std::uint32_t> carChanges;
-    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}},
-                         {{{}, AnyRaceCar()}}, changed, effects, carChanges) &&
-                  carChanges.empty() &&
-                  effects.updatesBody &&
+    std::optional<RaceCarSetup> body;
+    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  carChanges.empty() && body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
+    constexpr std::uint16_t SpeedClamp = 2u;
+    Check(ApplyParameter({SpeedClamp, Operation::Set, 80.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  changed.linearSpeedCap == 0x1.638e3ap+4f,
+          "80 km/h as the mod's own division gives it");
+
+    constexpr std::uint16_t MaterialOfTyres = 243u;
+    const auto followsTyres = [&](std::uint32_t material) {
+        triggers.parameterSets[1].changes[0] = {MaterialOfTyres, Operation::Set,
+                                                0.0f, material, {}};
+        return RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20);
+    };
+    Check(followsTyres(EPlugSurfaceMaterialId_Rubber) &&
+                  followsTyres(EPlugSurfaceMaterialId_Ice),
+          "tyres of ice touch the road like those of rubber");
+    Check(!followsTyres(EPlugSurfaceMaterialId_Concrete) && !followsTyres(800u),
+          "other tyres are not followed");
 
     triggers.parameterSets[1].changes[0] = {ScaleOfCar, Operation::Set, 0.5f,
                                             0u, {}};
@@ -514,8 +648,8 @@ void ParameterSets() {
                                             0u, {}};
     triggers.triggerGroups[0] = {};
     triggers.triggerGroups[0].inside = 0u;
-    Check(!RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
-          "a push in every drawn frame is named");
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a push in every drawn frame is followed");
 }
 
 // Triggers that put another car in place of the race's own.
@@ -552,7 +686,8 @@ void CarChanges() {
     Advance(plan, InCell1, 0.0f, 0u, car);
     const RaceCarSetup &changed = plan.setups[car.setup];
     Check(updateOfCar.carChangeCount == 1u && updateOfCar.carChanges[0] == 1u &&
-                  updateOfCar.setup && updateOfCar.body && changed.car == 1u,
+                  updateOfCar.setup &&
+                  updateOfCar.body != RaceCarUpdate::NoBody && changed.car == 1u,
           "the other car takes the place of the first");
     Check(changed.tuning.bodyAirResponse.solidPhysicalMass == 8.0f &&
                   changed.linearSpeedCap == 100.0f,
@@ -615,16 +750,27 @@ void OtherTunings() {
     RaceClipPlan plan = build();
     RaceClipProgress car;
     Advance(plan, InCell1, 0.0f, 0u, car);
-    Check(mass(plan, car) == 10.0f && updateOfCar.body,
+    Check(mass(plan, car) == 10.0f && updateOfCar.body == car.setup,
           "the tuning of that name; factors start from its own values");
+    Check(!updateOfCar.bodyAsOnGround,
+          "a change after the tuning looks whether the car is in the air");
+    car = {};
+    plan.bodyAsOnGround = true;
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(updateOfCar.bodyAsOnGround, "but not in the first versions 2.0");
+    plan.bodyAsOnGround = false;
     Advance(plan, Nowhere, 0.0f, 0u, car);
-    Check(car.setup == 0u && updateOfCar.body,
+    Check(car.setup == 0u && updateOfCar.body == 0u,
           "resetting the tuning brings the usual one back");
 
     triggers.parameterSets[0].changes = {
             {TuningByNumber, Operation::None, 0.0f, 1u, {}}};
     plan = build();
     Check(plan.setups.size() == 1u, "the tuning in use by its number");
+    car = {};
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(updateOfCar.body == 0u && updateOfCar.bodyAsOnGround,
+          "a tuning alone gives the car its weight on the ground");
 }
 
 void CurvesAndFreeWheeling() {
@@ -728,10 +874,12 @@ int main() {
     Version1302();
     Multiplied();
     Followed();
+    ClipScripts();
     Magnets();
     DrawnCars();
     Sizes();
     Triggers();
+    TriggersInEveryFrame();
     ParameterSets();
     CarChanges();
     OtherTunings();

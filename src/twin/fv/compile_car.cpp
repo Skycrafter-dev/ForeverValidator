@@ -1,66 +1,20 @@
 // Twin FV adapter: CarForceConsts from CudaHostStaticConfiguration.
 #include "compile_car.h"
+#include "car_tuning.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 
 namespace tw::fv {
 
 using forevervalidator::simulation::CudaHostStaticConfiguration;
-using forevervalidator::simulation::CudaTuningCurveId;
 using forevervalidator::simulation::CudaTransmissionArrayId;
-using tw::model::CarForceConsts;
-using tw::model::CompiledCurve;
 
 namespace {
-
-// FV func_keys_real.cpp:14-22: key -/+ 1e-5 evaluated in double, rounded to float.
-float LowerBound(float key) { return static_cast<float>(static_cast<double>(key) - static_cast<double>(1.0e-5f)); }
-float UpperBound(float key) { return static_cast<float>(static_cast<double>(key) + static_cast<double>(1.0e-5f)); }
-
-using forevervalidator::simulation::CudaVehicleTuning;
-
-bool CompileCurve(const CudaHostStaticConfiguration &cfg, const CudaVehicleTuning &tuning, CudaTuningCurveId id, float scale, CompiledCurve *out,
-                  std::string *diag, const char *name) {
-    *out = CompiledCurve{};
-    const auto &d = tuning.curves[static_cast<std::size_t>(id)];
-    const std::uint32_t n = d.keyCount;
-    if (n == 0u) return true;                 // empty curve evaluates to 0
-    if (n > static_cast<std::uint32_t>(CompiledCurve::kMaxKeys) || d.firstKey + n > cfg.curveKeys.size()) {
-        *diag = std::string("curve ") + name + ": too many keys";
-        return false;
-    }
-    const auto *keys = cfg.curveKeys.data() + d.firstKey;
-    for (std::uint32_t i = 1; i < n; ++i) {
-        if (!(keys[i - 1].position <= keys[i].position)) {
-            *diag = std::string("curve ") + name + ": keys not sorted";
-            return false;
-        }
-    }
-    const bool linear = d.interpolation == 1u;   // ReplayTuningCurveInterpolation: 0 Constant, 1 Linear
-    out->thresholds = n;
-    out->linear = linear ? 1u : 0u;
-    out->thr[0] = std::nextafter(LowerBound(keys[0].position), -INFINITY);   // x >= L(k0)  <=>  x > prev(L(k0))
-    for (std::uint32_t j = 1; j < n; ++j) out->thr[j] = UpperBound(keys[j].position);
-    out->x0[0] = keys[0].position;
-    out->y0[0] = keys[0].value * scale;
-    out->slope[0] = 0.0f;
-    for (std::uint32_t r = 1; r < n; ++r) {
-        const auto &a = keys[r - 1];
-        const auto &b = keys[r];
-        const float span = b.position - a.position;
-        out->x0[r] = a.position;
-        out->y0[r] = a.value * scale;
-        out->slope[r] = (linear && std::fabs(span) >= 1.0e-5f) ? ((b.value - a.value) / span) * scale : 0.0f;
-    }
-    out->x0[n] = keys[n - 1].position;
-    out->y0[n] = keys[n - 1].value * scale;
-    out->slope[n] = 0.0f;
-    return true;
-}
 
 bool IsPow2(float v) {
     if (!(v >= 1.0f)) return false;
@@ -86,12 +40,11 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     if (number > cfg.otherCars.size()) { *diag = "no such car"; return false; }
     const CudaHostStaticConfiguration &made = number == 0u ? cfg : cfg.otherCars[number - 1u];
     const auto &dp = original ? cfg.dynaParameters : cfg.carSetups[setup].dynaParameters;
-    k.lateral = t.handlingModel == 1u && !original ? 1u : 0u;
-    k.longitudinalTorque = t.slipResponse.longitudinalTorqueScale;
-    if (t.handlingModel != 5u && k.lateral == 0u) {
-        *diag = "handling model is not GearedDrive (5), nor Lateral (1) after a trigger";
+    if (t.handlingModel != 5u && original) {
+        *diag = "handling model is not GearedDrive (5)";
         return false;
     }
+    TakeTuning(t, k);
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
     k.changes = original ? 0u : tw::model::kCarOfClips;
@@ -111,8 +64,6 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.com[0] = dp.localCenterOfMass.x;
     k.com[1] = dp.localCenterOfMass.y;
     k.com[2] = dp.localCenterOfMass.z;
-    const float maxW = t.contactResponse.pointImpulseAngularSpeedMax;
-    k.maxAngularSpeed = maxW > 1.0e-5f ? maxW : 0.0f;
     k.gravity[0] = k.gravity[1] = k.gravity[2] = 0.0f;
     for (std::size_t i = 0; i < fieldCount; ++i) {
         const auto &f = cfg.forceFields[setup * fieldCount + i];
@@ -127,10 +78,6 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.zoneLinDamp = cfg.zoneLinearDampingCoefficient;
     k.zoneAngDamp = cfg.zoneAngularDampingCoefficient;
     k.angularDampingScale = dp.angularDampingScale;
-    const auto &air = t.bodyAirResponse;
-    k.fsGrounded = air.groundedSolidFeedback1;
-    k.fsAirborne = air.airborneSolidFeedback1;
-    k.ldsAirborne = air.airborneSolidFeedback0;
     const auto &ip = made.initialParameters;
     k.linearSpeedCap = original ? ip.linearSpeedCap : cfg.carSetups[setup].linearSpeedCap;
     k.reverseGearSpeedThreshold = ip.reverseGearSpeedThreshold;
@@ -181,119 +128,8 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     const float span = halfZ + halfZ;
     for (int w = 0; w < 4; ++w) k.wheel[w].halfSpanSigned = (k.wheel[w].front ? span : -span) * 0.5f;
 
-    const auto &su = t.suspension;
-    k.restAbsorb = su.wheelRestDamperAbsorb;
-    k.springK = su.wheelSpringCoef;
-    k.damperC = su.wheelDamperCoef;
-    k.followCoef = su.wheelAbsorbFollowCoef;
-    k.minAbs = su.damperModulationMinAbsorb;
-    k.maxAbs = su.damperModulationMaxAbsorb;
-    k.damperModRange = (su.damperModulationMinAbsorb == su.damperModulationMaxAbsorb)
-                               ? 0.0f
-                               : su.damperModulationMaxAbsorb - su.damperModulationMinAbsorb;
+    if (k.older == tw::model::kGeared && (gd.burnout.exitDurationTicks == 0u || gd.burnout.durationTicks == 0u)) { *diag = "zero burnout duration"; return false; }
 
-    const auto &cr = t.contactResponse;
-    k.wheelImpulseMetal = cr.wheelContactImpulseMetal;
-    k.wheelImpulseOther = cr.wheelContactImpulseOther;
-    k.bodyImpulseMetal = cr.bodyContactImpulseMetal;
-    k.bodyImpulseOther = cr.bodyContactImpulseOther;
-    k.tangentLimitMetal = cr.bodyContactTangentLimitMetal;
-    k.tangentLimitOther = cr.bodyContactTangentLimitOther;
-    k.angularImpulseScale = cr.pointImpulseAngularScale;
-    k.angularImpulseYScale = cr.pointImpulseAngularYScale;
-    k.growthLimitSq = cr.pointImpulseLinearSpeedGrowthLimitSq;
-
-    k.slewRate = t.steering.slewRate;
-    k.assistFullSpeed = t.steering.assistFullSpeed;
-    k.slowDownScale = t.steering.slowDownScale;
-    k.wheelSpeedBase = t.visual.wheelSpeedBase;
-    k.wheelSpeedScale = t.visual.wheelSpeedScale;
-
-    k.slope1Min = air.slopeAdherence1Min;
-    k.slope1Max = air.slopeAdherence1Max;
-    k.slope2Min = air.slopeAdherence2Min;
-    k.slope2Max = air.slopeAdherence2Max;
-    k.airTorqueLin = air.airTorqueLinearCoef;
-    k.airTorqueQuad = air.airTorqueQuadraticCoef;
-    k.airYSwitch = air.airControlYSwitchThreshold;
-    k.airMemWindow = air.airControlMemoryTickWindow;
-
-    k.slippingAccelScale = t.slipResponse.slippingAccelScale;
-    k.lowSpeedFrictionMagnitude = t.lowSpeedFrictionMagnitude;
-    k.lowSpeedLinearDamping = t.lowSpeedLinearDamping;
-    k.lateralSlowDownWindow = t.slipResponse.lateralSlowDownTickWindow;
-
-    k.engineSpeedNorm = t.engineSpeedNorm;
-    k.reverseSpeedNorm = gd.reverseSpeedNorm;
-    k.accelBase = gd.forwardAccelBase;
-    k.accelSpeedCoef = gd.forwardAccelSpeedCoef;
-    k.capSlipping = gd.forwardAccelCapWhenSlipping;
-    k.cap = gd.forwardAccelCap;
-    k.capSlippingReverse = gd.forwardAccelCapWhenSlippingReverse;
-    k.capReverse = gd.forwardAccelCapReverse;
-    k.speedLimitForce = gd.speedLimitForce;
-    k.forceZScale = gd.forceZScale;
-    k.sideToDriveTorque = gd.sideForceToDriveTorqueScale;
-    k.slippingSteerTorqueScale = gd.slippingSteerTorqueScale;
-    k.lateralForceScale = gd.lateralForceScale;
-    k.slippingSideFrictionScale = gd.slippingSideFrictionScale;
-    k.sideFrictionSlipBlend = gd.sideFrictionSlipBlend;
-    k.driveSideFrictionSlipBlend = gd.driveSideFrictionSlipBlend;
-    k.slipRatioScale = gd.slipRatioScale;
-    k.currentForceTorqueMin = gd.currentForceTorqueMin;
-    k.currentTorqueXScale = gd.currentTorqueXScale;
-    k.currentTorqueZScale = gd.currentTorqueZScale;
-    k.perSlippingWheelAccelScale = gd.perSlippingWheelAccelScale;
-    k.lowSpeedBSlippingGripScale = gd.lowSpeedBSlippingGripScale;
-    k.dirtSideScale = gd.dirtSlideSideForceScale;
-    k.dirtGateScale = gd.dirtSlideGateScale;
-    k.dirtFwdScale = gd.dirtSlideForwardForceScale;
-    k.dirtFwdGateScale = gd.dirtSlideForwardGateScale;
-    k.forceDivisor = t.feedback.forceDivisor;
-    k.invForceDivisor = 1.0f / t.feedback.forceDivisor;
-
-    const auto &b = gd.burnout;
-    auto &kb = k.burnout;
-    kb.reverseForceThreshold = b.reverseForceThreshold;
-    kb.donutSpeedHigh = b.donutSpeedHigh;
-    kb.donutSpeedLow = b.donutSpeedLow;
-    kb.lateralCorrectionScale = b.lateralCorrectionScale;
-    kb.angleTorqueScale = b.angleTorqueScale;
-    kb.angularDampingLinear = b.angularDampingLinear;
-    kb.angleReturnQuadratic = b.angleReturnQuadratic;
-    kb.tangentAngularDamping = b.tangentAngularDamping;
-    kb.radiusCorrectionScale = b.radiusCorrectionScale;
-    kb.radiusCorrectionSpeedScale = b.radiusCorrectionSpeedScale;
-    kb.radiusMin = b.radiusMin;
-    kb.tangentSpeedMax = b.tangentSpeedMax;
-    kb.angleLimit = b.angleLimit;
-    kb.angleLimitPositive = b.angleLimitPositive;
-    kb.angleLimitNegative = b.angleLimitNegative;
-    kb.durationTicks = b.durationTicks;
-    kb.exitDurationTicks = b.exitDurationTicks;
-    kb.driveFadeScale = b.driveFadeScale;
-    kb.sideForceFadeScale = b.sideForceFadeScale;
-    kb.exitAccelFadeScale = b.exitAccelFadeScale;
-    kb.exitBonusAccelScale = b.exitBonusAccelScale;
-    kb.durationF = static_cast<float>(b.durationTicks);
-    kb.duration2F = static_cast<float>(b.durationTicks * 2u);
-    kb.exitDurationF = static_cast<float>(b.exitDurationTicks);
-    if (b.exitDurationTicks == 0u || b.durationTicks == 0u) { *diag = "zero burnout duration"; return false; }
-
-    const auto &in = gd.input;
-    auto &ke = k.engine;
-    ke.rpmMax = in.engineInputMaximum;
-    ke.burnoutHoldRise = in.burnoutHoldInputRise;
-    ke.airRise = in.airborneInputRise;
-    ke.airFall = in.airborneInputFall;
-    ke.groundBrake = in.groundInputBrake;
-    ke.groundRise = in.groundInputRise;
-    ke.transitionRise = in.transitionInputRise;
-    ke.groundFall = in.groundInputFall;
-    ke.fwdHigh = in.forwardTransitionSpeedHigh;
-    ke.fwdLow = in.forwardTransitionSpeedLow;
-    ke.revHigh = in.reverseTransitionSpeedHigh;
-    ke.revLow = in.reverseTransitionSpeedLow;
     auto array = [&](CudaTransmissionArrayId id, float *dst, const char *name) {
         const auto &d = gd.transmissionArrays[static_cast<std::size_t>(id)];
         if (d.valueCount < 6u || d.firstValue + d.valueCount > made.transmissionValues.size()) {
@@ -303,21 +139,11 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         for (int i = 0; i < 6; ++i) dst[i] = made.transmissionValues[d.firstValue + static_cast<std::uint32_t>(i)];
         return true;
     };
+    auto &ke = k.engine;
     if (!array(CudaTransmissionArrayId::GearSpeedRatio, ke.ratio, "gearSpeedRatio") ||
         !array(CudaTransmissionArrayId::UpshiftThreshold, ke.upshift, "upshift") ||
         !array(CudaTransmissionArrayId::DownshiftThreshold, ke.downshift, "downshift"))
         return false;
-
-    k.turboScaleA = t.turbo.impulseScaleA;
-    k.turboScaleB = t.turbo.impulseScaleB;
-    k.turboDurationA = t.turbo.durationA;
-    k.turboDurationB = t.turbo.durationB;
-
-    k.buoyancy = t.water.buoyancyForce;
-    k.splashHSpeed = t.water.splashHorizontalSpeedThreshold;
-    k.splashTotalSpeed = t.water.splashTotalSpeedThreshold;
-    k.waterAngLinDamp = t.water.angularLinearDamping;
-    k.waterAngSpeedDamp = t.water.angularSpeedDamping;
 
     // materials
     if (made.materials.empty() || made.materials.size() > 32u) { *diag = "material table size outside 1..32"; return false; }
@@ -325,15 +151,7 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     for (std::size_t i = 0; i < made.materials.size(); ++i) {
         const auto &m = made.materials[i];
         auto &o = k.material[i];
-        o.blend[0] = m.blendableValues.x;
-        o.blend[1] = m.blendableValues.y;
-        o.blend[2] = m.blendableValues.z;
-        o.blend[3] = m.blendableValues.w;
-        o.fakePeriodX = m.fakeContactPeriodX;
-        o.fakePeriodZ = m.fakeContactPeriodZ;
-        o.fakeSpeedScale = m.fakeContactSpeedScale;
-        o.fakeDepthMax = m.fakeContactDepthMax;
-        o.usesFakeTexture = (m.usesFakeContactTexture && !made.fakeContactTextureRgb.empty()) ? 1u : 0u;
+        TakeMaterial(m, !made.fakeContactTextureRgb.empty(), o);
         if (o.usesFakeTexture && (!IsPow2(o.fakePeriodX) || !IsPow2(o.fakePeriodZ))) {
             *diag = "fake-contact period is not a power of two (fmod_pow2)";
             return false;
@@ -356,45 +174,8 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         for (std::size_t p = 0; p < 128u * 128u; ++p) k.fakeTextureRed[p] = made.fakeContactTextureRgb[3u * p];
     }
 
-    struct CurveMap {
-        tw::model::CurveId twin;
-        CudaTuningCurveId fv;
-        float scale;
-        const char *name;
-    };
-    const CurveMap curves[] = {
-            {tw::model::kCurveMaxSideFriction, CudaTuningCurveId::MaxSideFrictionFromSpeed, 1.0f, "maxSideFriction"},
-            {tw::model::kCurveSteerDriveTorque, CudaTuningCurveId::SteeringDriveTorqueFromSpeed, 1.0f, "steerDriveTorque"},
-            {tw::model::kCurveSteerSlowDown, CudaTuningCurveId::SteerSlowDownFromSpeed, 1.0f, "steerSlowDown"},
-            {tw::model::kCurveDamperModulation, CudaTuningCurveId::SuspensionDamperAbsorbModulation, 1.0f, "damperModulation"},
-            {tw::model::kCurveAirZScale, CudaTuningCurveId::AirControlZScale, 1.0f, "airControlZScale"},
-            {tw::model::kCurveAccel, CudaTuningCurveId::SlipResponseAccelFromSpeed, 1.0f, "accel"},
-            {tw::model::kCurveSlippingAccel, CudaTuningCurveId::SlipResponseSlippingAccelFromSpeed, 1.0f, "slippingAccel"},
-            {tw::model::kCurveRearGearAccel, CudaTuningCurveId::ReverseGearAccelFromSpeed, 1.0f, "rearGearAccel"},
-            {tw::model::kCurveRollLatRatio, CudaTuningCurveId::BurnoutRolloverLateralFromSpeedRatio, 1.0f, "rolloverLateralRatio"},
-            {tw::model::kCurveBurnoutRadius, CudaTuningCurveId::BurnoutRadiusFromSpeed, 1.0f, "burnoutRadius"},
-            {tw::model::kCurveBurnoutLatSpeed, CudaTuningCurveId::BurnoutLateralSpeedFromRadius, 1.0f, "burnoutLateralSpeed"},
-            {tw::model::kCurveDonutRollover, CudaTuningCurveId::DonutRolloverFromSpeed, 1.0f, "donutRollover"},
-            {tw::model::kCurveBurnoutRollover, CudaTuningCurveId::BurnoutRolloverFromSpeed, 1.0f, "burnoutRollover"},
-            {tw::model::kCurveSplashVertical, CudaTuningCurveId::SplashVerticalImpulse, 1.0f, "splashVertical"},
-            {tw::model::kCurveSplashHorizontal, CudaTuningCurveId::SplashHorizontalImpulse, 1.0f, "splashHorizontal"},
-            {tw::model::kCurveWaterFriction, CudaTuningCurveId::WaterFrictionFromSpeed, 1.0f, "waterFriction"},
-            {tw::model::kCurveLatSlowDown, CudaTuningCurveId::LateralContactSlowDownFromSpeed, 1.0f, "lateralSlowDown"},
-    };
-    for (const auto &c : curves)
-        if (!CompileCurve(made, t, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
-    if (k.lateral != 0u) {
-        // these getters of the lateral cars never go from one key to the next gradually (CudaTuning's forceConstant)
-        for (const auto curve : {tw::model::kCurveAccel, tw::model::kCurveSteerSlowDown, tw::model::kCurveLatSlowDown}) {
-            std::fill(std::begin(k.curve[curve].slope), std::end(k.curve[curve].slope), 0.0f);
-            k.curve[curve].linear = 0u;
-        }
-        if (!CompileCurve(made, t, CudaTuningCurveId::RolloverLateralFromSpeed, 1.0f, &k.curve[tw::model::kCurveRolloverLateral], diag,
-                          "rolloverLateral") ||
-            !CompileCurve(made, t, CudaTuningCurveId::RolloverLateralCoefficientFromAngle, 1.0f,
-                          &k.curve[tw::model::kCurveRolloverLateralAngle], diag, "rolloverLateralAngle"))
-            return false;
-    }
+    const int curve = TakeCurves(t, made.curveKeys.data(), static_cast<std::uint32_t>(made.curveKeys.size()), k);
+    if (curve >= 0) { *diag = "curve " + std::to_string(curve) + ": too many keys or not sorted"; return false; }
 
     tw::model::FinalizeCarForceConsts(&k);
     *out = k;
@@ -431,13 +212,20 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         return false;
     };
     if (setupCount == 0u || setupCount > kLimit || plan.clips.size() >= kLimit || plan.startDelays.size() > kLimit ||
-        plan.nextSetup.size() != setupCount * actions)
+        plan.nextSetup.size() != setupCount * actions || plan.bodySetup.size() != setupCount * actions)
+        return refuse();
+    // (see ProgressOf)
+    if (plan.countsDistance && std::any_of(plan.clips.begin(), plan.clips.end(), [](const RaceClip &clip) {
+            return clip.startedBit != NoRaceClipBit && clip.startedBit >= 32u;
+        }))
         return refuse();
     std::vector<CarForceConsts> setups(setupCount);
     // the first setup with the same body, and with the same engine limit
     std::vector<std::uint32_t> bodyOf(setupCount), engineOf(setupCount);
+    bool slips = false;
     for (std::size_t setup = 0; setup < setupCount; ++setup) {
         if (!CompileCarForceConsts(cfg, &setups[setup], diag, setup)) return false;
+        slips = slips || setups[setup].older == tw::model::kOlderSlip;
         std::uint32_t &body = bodyOf[setup], &engine = engineOf[setup];
         while (!SameBody(setups[body], setups[setup])) ++body;
         while (setups[engine].engine.rpmMax != setups[setup].engine.rpmMax) ++engine;
@@ -456,11 +244,11 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         car.left[modelOf(car.setup)] = out->leftAs[car.setup];
         car.left[modelOf(now)] = 0u;   // (it is not left)
     };
+    std::map<RaceClipCars::Car, std::uint32_t> numbers;
     const auto carNumber = [&](const RaceClipCars::Car &car) {
-        const std::size_t number = static_cast<std::size_t>(
-                std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
-        if (number == out->cars.size()) out->cars.push_back(car);
-        return static_cast<std::uint32_t>(number);
+        const auto [known, added] = numbers.emplace(car, static_cast<std::uint32_t>(out->cars.size()));
+        if (added) out->cars.push_back(car);
+        return known->second;
     };
     RaceClipCars::Car first{0u, bodyOf[0], engineOf[0], {}};
     for (std::uint32_t model = 0u; model <= cfg.otherCars.size(); ++model) first.left[model] = model;   // (as made)
@@ -472,19 +260,23 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         CarForceConsts constants = setups[car.setup];
         TakeBody(setups[car.body], &constants);
         constants.engine.rpmMax = setups[car.engine].engine.rpmMax;
+        if (slips) constants.changes |= tw::model::kCarSlipMemory;
         out->constants.push_back(constants);
         for (std::size_t action = 0; action < actions; ++action) {
             const std::uint32_t setup = plan.nextSetup[car.setup * actions + action];
-            if (setup >= setupCount) return refuse();
+            const std::uint32_t body = plan.bodySetup[car.setup * actions + action];
+            const bool updatesBody = body != RaceCarUpdate::NoBody;
+            if (setup >= setupCount || (updatesBody && body >= setupCount)) return refuse();
             RaceClipCars::Car next = car;
             leave(next, setup);
             next.setup = setup;
-            // another car always gets a new body
-            if (plan.sideEffects[action].updatesBody || modelOf(setup) != modelOf(car.setup)) {
-                next.body = bodyOf[setup];
-                next.engine = engineOf[setup];
+            if (updatesBody) {   // another car always gets a new body
+                next.body = bodyOf[body];
+                next.engine = engineOf[body];
             }
             out->next.push_back(carNumber(next));
+            if (updatesBody) next.setup = body;
+            out->body.push_back(updatesBody ? carNumber(next) : body);
         }
         // ReplayVehicleSimulation::Respawn: triggers update the original car, clips give the body of the car as it is
         RaceClipCars::Car again = car;

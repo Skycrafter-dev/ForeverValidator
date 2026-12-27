@@ -91,7 +91,7 @@ struct CudaCollisionSearchVectorReference {
     float &y;
     float &z;
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
     __device__ operator GmVec3() const {
         return {x, y, z};
     }
@@ -119,7 +119,7 @@ struct CudaCollisionSearchConstVectorReference {
     const float &y;
     const float &z;
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
     __device__ operator GmVec3() const {
         return {x, y, z};
     }

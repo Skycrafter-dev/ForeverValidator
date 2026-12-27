@@ -136,6 +136,11 @@ bool AddTreeDefinition(
     GmIso4 rootPose;
     assembled->GetThisToRootTransfo(rootPose, 1, nullptr);
 
+    if (assembled->Surface() != nullptr &&
+        assembled->Surface()->GeometryNode() != nullptr) {
+        assembled->Surface()->GeometryNode()->SetBounds(geom->BoundingBox());
+    }
+
     VehicleCollisionShapeDefinition shape{
             geom->SurfType(),
             collisionPose,
@@ -170,6 +175,20 @@ bool AddTreeDefinition(
     wheel.collisionRole = wheelSurface->collisionRole;
     definitions.wheels[wheelSurface->wheelIndex] = std::move(wheel);
     return true;
+}
+
+// The box that TMUnlimiter keeps of a car: around the boxes of its parts that
+// can be touched, each one as it is stored, without the places of the parts it
+// belongs to. The part they all belong to holds what is drawn as well.
+void AddPartBoxes(const CPlugTree &tree, GmBoxAligned &box) {
+    if (!tree.State().collisionEnabled) return;
+    if ((tree.UsesLocation() || tree.Surface() != nullptr) &&
+        tree.Box().halfExtents.x >= 0.0f) {
+        box.AddValidPlugTreeBox(tree.Box());
+    }
+    for (unsigned long index = 0u; index < tree.GetChildCount(); ++index) {
+        AddPartBoxes(*tree.GetChild(index), box);
+    }
 }
 
 bool ExtractWheelDefinitions(
@@ -217,6 +236,12 @@ bool ExtractWheelDefinitions(
                 })) {
         return false;
     }
+    // The shapes have their boxes now, so those of the parts are right.
+    collisionRoot->UpdateBoundingBox(0);
+    GmBoxAligned box;
+    box.halfExtents.x = -1.0f;
+    AddPartBoxes(*collisionRoot, box);
+    definitions.collisionModel.SetSolidBox(box);
     return definitions.IsComplete();
 }
 

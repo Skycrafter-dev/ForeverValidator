@@ -6,6 +6,7 @@
 #include "simulation/backends/cuda/cuda_exact_math.cuh"
 #include "simulation/backends/cuda/cuda_memory.cuh"
 #include "simulation/backends/cuda/cuda_collision_layout.h"
+#include "simulation/backends/cuda/cuda_race_scripts_layout.h"
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
@@ -345,6 +346,14 @@ __device__ inline CudaCollisionSearchReference OrderedCollisionAt(
                 static_cast<std::uint64_t>(index) *
                             scratch.stride +
                     scratch.slot]);
+}
+
+// Contacts that are kept in another form (twin/fv/twin_script_car.cuh).
+template <typename Contacts>
+__device__ inline auto OrderedCollisionAt(
+        const Contacts &contacts,
+        std::uint32_t index) -> decltype(contacts.Ordered(index)) {
+    return contacts.Ordered(index);
 }
 
 __device__ inline void InitializeResponseOrder(
@@ -1542,16 +1551,30 @@ __device__ inline GmVec3 MovedBoostAxis(
                  mover.forwardLength);
 }
 
-// The contacts of a shape of the car with a surface that moves.
+// The same where scripts have put the block.
+__device__ inline GmVec3 PlacedBoostAxis(
+        const CudaPackedSceneHeader *scene,
+        std::uint32_t surfaceIndex,
+        const GmIso4 &location) {
+    return Scale(location.rotation.basisZ,
+                 SceneSection<CudaSceneMover>(scene, scene->movers)
+                         [SceneSection<CudaSceneSurfaceMotion>(
+                                  scene, scene->surfaceMotions)[surfaceIndex]
+                                  .mover]
+                                 .forwardLength);
+}
+
+// The contacts of a shape of the car with a surface that moves, when its
+// block is at `location`.
 template<bool TrackDiagnostics, typename Scratch>
-__device__ __noinline__ Status MovingSurfaceContacts(
+__device__ __forceinline__ Status SurfaceContactsAt(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         std::uint32_t surfaceIndex,
         const CudaVehicleCollisionShape &shape,
         std::uint32_t shapeIndex,
         const GmIso4 &shapeWorld,
-        std::uint32_t clockMs,
+        GmIso4 location,
         Scratch &scratch) {
     CudaSceneSurface surface = SceneSection<CudaSceneSurface>(
             scene, scene->surfaces)[surfaceIndex];
@@ -1564,11 +1587,6 @@ __device__ __noinline__ Status MovingSurfaceContacts(
                     scene, scene->surfaceMotions)[surfaceIndex];
     const GmIso4 *links = SceneSection<GmIso4>(
             scene, scene->motionLinks) + motion.firstLink;
-    GmIso4 location = MoverLocation(
-            scene,
-            SceneSection<CudaSceneMover>(
-                    scene, scene->movers)[motion.mover],
-            clockMs);
     for (std::uint32_t link = 0u; link < motion.linkCount; ++link) {
         location = Compose(links[link], location);
     }
@@ -1587,6 +1605,43 @@ __device__ __noinline__ Status MovingSurfaceContacts(
                 scratch);
     }
     return scratch.overflow ? Status::Overflow : Status::Success;
+}
+
+template<bool TrackDiagnostics, typename Scratch>
+__device__ __noinline__ Status MovingSurfaceContacts(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        std::uint32_t surfaceIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        std::uint32_t clockMs,
+        Scratch &scratch) {
+    const std::uint32_t mover = SceneSection<CudaSceneSurfaceMotion>(
+            scene, scene->surfaceMotions)[surfaceIndex].mover;
+    return SurfaceContactsAt<TrackDiagnostics>(
+            scene, configuration, surfaceIndex, shape, shapeIndex, shapeWorld,
+            MoverLocation(scene,
+                          SceneSection<CudaSceneMover>(
+                                  scene, scene->movers)[mover],
+                          clockMs),
+            scratch);
+}
+
+// The same where scripts have put the block.
+template<bool TrackDiagnostics, typename Scratch>
+__device__ __noinline__ Status PlacedSurfaceContacts(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        std::uint32_t surfaceIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        const GmIso4 &location,
+        Scratch &scratch) {
+    return SurfaceContactsAt<TrackDiagnostics>(
+            scene, configuration, surfaceIndex, shape, shapeIndex, shapeWorld,
+            location, scratch);
 }
 
 __device__ inline void BuildMeshCellCache(
@@ -2064,12 +2119,14 @@ template <
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
         bool TriggerOnly = false,
-        typename Scratch = CudaCollisionScratch>
+        typename Scratch = CudaCollisionScratch,
+        typename Scripts = race_scripts::NoRaceScripts>
 __device__ inline Status Detect(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        const Scripts &scripts = {}) {
     detail::Clear<TrackDiagnostics>(scratch);
     if constexpr (!TrustedInputs) {
         if (scene == nullptr || configuration == nullptr ||
@@ -2522,6 +2579,23 @@ __device__ inline Status Detect(
                     }
                     const CudaSceneSurface &surface =
                             surfaces[hit.surfaceIndex];
+                    if constexpr (Scripts::Runs) {
+                        typename Scripts::BlockPlace place;
+                        if (scripts.FindBlock(surface.actorIndex, place)) {
+                            if (!place.collides) continue;
+                            if (place.moved &&
+                                detail::Moves(scene, hit.surfaceIndex)) {
+                                const Status status =
+                                        detail::PlacedSurfaceContacts<false>(
+                                                scene, configuration,
+                                                hit.surfaceIndex, shape,
+                                                shapeIndex, shapeWorld,
+                                                place.location, scratch);
+                                if (status != Status::Success) return status;
+                                continue;
+                            }
+                        }
+                    }
                     if (detail::Moves(scene, hit.surfaceIndex)) {
                         if (!detail::MeetsMover(
                                     scene, surface, candidate)) {
@@ -2663,6 +2737,23 @@ __device__ inline Status Detect(
                         surfaces[cell.surfaceIndex];
                 if constexpr (TrackDiagnostics) {
                     ++scratch.accelerationSurfaceVisits;
+                }
+                if constexpr (Scripts::Runs) {
+                    typename Scripts::BlockPlace place;
+                    if (scripts.FindBlock(surface.actorIndex, place)) {
+                        if (!place.collides) continue;
+                        if (place.moved &&
+                            detail::Moves(scene, cell.surfaceIndex)) {
+                            const Status status = detail::
+                                    PlacedSurfaceContacts<TrackDiagnostics>(
+                                            scene, configuration,
+                                            cell.surfaceIndex, shape,
+                                            shapeIndex, shapeWorld,
+                                            place.location, scratch);
+                            if (status != Status::Success) return status;
+                            continue;
+                        }
+                    }
                 }
                 if (detail::Moves(scene, cell.surfaceIndex)) {
                     if (!detail::MeetsMover(

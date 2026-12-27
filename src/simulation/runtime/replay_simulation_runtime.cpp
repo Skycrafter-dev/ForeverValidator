@@ -244,6 +244,9 @@ void AddRaceProgress(ProjectionHash &hash,
     hash.Add(progress.requiredLapCount);
     hash.Add(progress.requiredCheckpointCount);
     hash.Add(progress.raceCompleted);
+    if (progress.raceGivenUp) {
+        hash.Add(progress.raceGivenUp);
+    }
 }
 
 void AddStuntState(ProjectionHash &hash,
@@ -373,10 +376,18 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.started);
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
+        if (vehicle.raceClips.distance != 0.0f) {
+            hash.Add(vehicle.raceClips.distance);
+        }
         if (vehicle.missesControls) hash.Add(true);
         for (const std::uint16_t setup : vehicle.parkedSetups) {
             hash.Add(setup);
         }
+    }
+    if (!vehicle.scripts.memory.empty()) {
+        hash.AddVector(vehicle.scripts.memory);
+        hash.Add(vehicle.scripts.respawnCount);
+        hash.Add(vehicle.scripts.stopped);
     }
     return hash.Value();
 }
@@ -503,16 +514,71 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     std::vector<GmIso4> contactCheckShapes;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
 
-    // The game draws after a frame's ticks, and moves the blocks then.
+    // How many frames the game drew between a tick and the next one.
+    std::uint32_t FramesAfter(std::uint32_t timeMs) const noexcept {
+        const std::vector<std::uint32_t> &without =
+                definition->ticksWithoutFrame;
+        if (std::binary_search(without.begin(), without.end(), timeMs)) {
+            return 0u;
+        }
+        const std::vector<std::uint32_t> &more =
+                definition->ticksWithMoreFrames;
+        const auto found =
+                std::equal_range(more.begin(), more.end(), timeMs);
+        return 1u + static_cast<std::uint32_t>(found.second - found.first);
+    }
+
+    // What the player did in the tick, and the frames drawn before its physics.
+    void BeforePhysics(const ReplayControlTick &tick,
+                       ReplaySimulationStepExecution &execution) {
+        std::uint32_t respawns = tick.actions.respawnAtCheckpointCount;
+        const auto respawn = [&] {
+            if (vehicle.Respawn(tick.timeMs, body)) {
+                ++execution.respawnExecutedCount;
+                race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
+            }
+        };
+        if (vehicle.HearsInputs()) {
+            for (std::uint32_t index = 0u; index < tick.scriptInputs.count;
+                 ++index) {
+                const ReplayScriptInput &input =
+                        tick.scriptInputs.inputs[index];
+                const bool handled =
+                        vehicle.RunScriptInput(input, tick.timeMs, body);
+                if (input.kind == ReplayScriptInputKind::Respawn &&
+                    input.value != 0 && respawns != 0u) {
+                    --respawns;
+                    if (!handled) respawn();
+                }
+            }
+        }
+        for (; respawns != 0u; --respawns) respawn();
+        if (!vehicle.HasRaceClips()) return;
+        vehicle.RunScriptFrames(tick.timeMs, body,
+                                FramesAfter(tick.timeMs - tick.periodMs));
+        environment.SetGravity(vehicle.Gravity());
+    }
+
+    void AfterScriptedStep(const ReplayControlTick &tick,
+                           ReplaySimulationStepExecution &execution) {
+        vehicle.SteppedForScripts(body);
+        for (std::uint32_t count = vehicle.TakeScriptRespawns(); count != 0u;
+             --count) {
+            ++execution.respawnExecutedCount;
+            race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
+        }
+    }
+
+    // The game draws after a frame's ticks, and moves the blocks then: at the
+    // time the next tick begins.
     void MoveBlocks(const ReplayControlTick &tick) noexcept {
         if (definition->blockPeriodsMs.empty() ||
-            std::binary_search(definition->ticksWithoutFrame.begin(),
-                               definition->ticksWithoutFrame.end(),
-                               tick.timeMs)) {
+            FramesAfter(tick.timeMs) == 0u) {
             return;
         }
         world.MoveBlocks(definition->blocksMoveFromRaceStart
-                                 ? vehicle.RaceTimeMs(tick.timeMs)
+                                 ? vehicle.RaceTimeMs(tick.timeMs +
+                                                      tick.periodMs)
                                  : definition->raceClockMs + tick.timeMs);
     }
 
@@ -654,9 +720,11 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.race.ConfigureReplayStuntsSimulation(
             state.stuntsEnabled,
             firstTick.actions.stuntsTimeLimitMs);
+    const std::optional<GmIso4> scriptSpawn =
+            state.vehicle.TakeScriptSpawn(firstTick);
     state.body.SetSpawnLocation(
             BuildReplayValidationSpawnLocation(
-                    spawnLocation, validationSeed));
+                    scriptSpawn.value_or(spawnLocation), validationSeed));
     state.vehicle.RunStartTriggers(firstTick, state.body);
     state.world.MoveBlocks(
             definition.blocksMoveFromRaceStart
@@ -675,6 +743,11 @@ void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
     if (!forevervalidator::simulation::UsesOptimizedCpuFoundation(
                 state.backend) ||
         state.definition == nullptr || state.phase != Phase::Idle) {
+        return;
+    }
+    // They hold for surfaces that always collide.
+    const RaceClipPlan &clips = state.definition->raceClips;
+    if (clips.scripts != nullptr && clips.scripts->switchesStaticBlocks) {
         return;
     }
     try {
@@ -699,15 +772,21 @@ CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept {
 
 ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         const ReplayControlTick &tick) {
-    State &state = *state_;
-    ReplaySimulationStepExecution execution;
-    if (state.backend == forevervalidator::SimulationBackend::Cuda ||
-        state.backend == forevervalidator::SimulationBackend::Hip ||
-        state.backend == forevervalidator::SimulationBackend::Vulkan) {
+    if (state_->backend == forevervalidator::SimulationBackend::Cuda ||
+        state_->backend == forevervalidator::SimulationBackend::Hip ||
+        state_->backend == forevervalidator::SimulationBackend::Vulkan) {
+        ReplaySimulationStepExecution execution;
         execution.result =
                 ReplaySimulationRunResult::CudaExecutionFailed;
         return execution;
     }
+    return StepOnProcessor(tick);
+}
+
+ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
+        const ReplayControlTick &tick) {
+    State &state = *state_;
+    ReplaySimulationStepExecution execution;
     if (state.definition == nullptr || state.phase != Phase::Idle) {
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return execution;
@@ -735,17 +814,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     state.BeginContactChecks();
     state.world.Step();
@@ -762,6 +831,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
@@ -813,17 +883,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     state.BeginContactChecks();
     if (state.optimizedCpuStaticTransforms != nullptr &&
@@ -847,6 +907,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
@@ -911,17 +972,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {
         state.optimizedCpuVehicleForces.BeginTick(
@@ -954,6 +1005,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.UpdateStunts();
     }
     state.vehicle.RunRaceClips(tick.timeMs, state.body);
+    state.AfterScriptedStep(tick, execution);
     state.MoveBlocks(tick);
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
@@ -1277,6 +1329,10 @@ std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::Curr
 
 ReplayDynaFrameState ReplaySimulationRuntime::CurrentFrame() const {
     return state_->body.CaptureCurrentFrame();
+}
+
+GmVec3 ReplaySimulationRuntime::RecordedPosition() const {
+    return state_->body.CaptureWriteState().position;
 }
 
 ReplayVehicleControlState ReplaySimulationRuntime::CurrentControls() const {

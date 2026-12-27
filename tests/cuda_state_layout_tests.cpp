@@ -41,6 +41,7 @@ ReplaySimulationInstanceClone BuildState() {
     state.runtime.vehicle.raceClips.started = 0x8000000000000005ull;
     state.runtime.vehicle.raceClips.crossing = 7u;
     state.runtime.vehicle.raceClips.waited = 2u;
+    state.runtime.vehicle.raceClips.distance = 1234.5f;
     state.runtime.vehicle.carScale = 0.5f;
     state.runtime.vehicle.gravity = {1.0f, -2.0f, 3.0f};
     state.runtime.vehicle.raceStartTimeMs = 2600u;

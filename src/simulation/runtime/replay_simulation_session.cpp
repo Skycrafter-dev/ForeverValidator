@@ -1027,6 +1027,8 @@ struct ReplaySimulationSession::Impl {
     sandbox::PhysicsSandboxRenderSceneHandle staticRenderScene;
     forevervalidator::simulation::CudaHostScene cudaHostScene;
     forevervalidator::simulation::CudaDeviceScene cudaDeviceScene;
+    // The scripts that the uploaded scene is for.
+    std::shared_ptr<const RaceScriptPlan> sceneScripts;
 #if FOREVERVALIDATOR_HAS_HIP
     forevervalidator::simulation::HipHostScene hipHostScene;
     forevervalidator::simulation::HipDeviceScene hipDeviceScene;
@@ -1067,6 +1069,22 @@ struct ReplaySimulationSession::Impl {
 
     void ResetRuntime() { instance.ResetRuntime(); }
 
+    // A map's scene is there before its scripts are known, and with them it
+    // needs more: what they can change.
+    template<typename Scene, typename Build, typename Upload>
+    bool FitSceneToScripts(const ReplaySimulationDefinition &definition,
+                           Scene &hostScene, const Build &build,
+                           const Upload &upload) {
+        const auto &scripts = definition.raceClips.scripts;
+        if (sceneScripts == scripts) return true;
+        Scene scene;
+        if (!build(mapScene.Models(), &scene, scripts.get())) return false;
+        hostScene = std::move(scene);
+        if (!upload(hostScene)) return false;
+        sceneScripts = scripts;
+        return true;
+    }
+
     ReplaySimulationRunResult PrepareCudaConfiguration(
             const ReplaySimulationDefinition &definition) {
 #if FOREVERVALIDATOR_HAS_HIP
@@ -1082,6 +1100,24 @@ struct ReplaySimulationSession::Impl {
                 cudaInitializationDiagnostic = hipSceneTransfer
                         ? hipSceneTransfer->diagnostic
                         : "HIP immutable scene was not uploaded";
+                return ReplaySimulationRunResult::CudaInitializationFailed;
+            }
+            if (!FitSceneToScripts(
+                        definition, hipHostScene,
+                        [](const auto &models, auto *scene,
+                           const RaceScriptPlan *scripts) {
+                            return forevervalidator::simulation::
+                                           BuildHipHostScene(models, scene, {},
+                                                             scripts) ==
+                                    forevervalidator::simulation::
+                                            HipSceneBuildResult::Success;
+                        },
+                        [this](const auto &scene) {
+                            hipSceneTransfer = hipDeviceScene.Upload(scene);
+                            return hipSceneTransfer->success;
+                        })) {
+                cudaInitializationDiagnostic =
+                        "HIP scene for the map's scripts failed";
                 return ReplaySimulationRunResult::CudaInitializationFailed;
             }
             forevervalidator::simulation::HipHostStaticConfiguration built;
@@ -1153,6 +1189,24 @@ struct ReplaySimulationSession::Impl {
                     : (vulkanSceneTransfer.has_value()
                        ? vulkanSceneTransfer->diagnostic
                        : "Vulkan immutable scene was not uploaded");
+            return ReplaySimulationRunResult::CudaInitializationFailed;
+        }
+        if (useCuda &&
+            !FitSceneToScripts(
+                    definition, cudaHostScene,
+                    [](const auto &models, auto *scene,
+                       const RaceScriptPlan *scripts) {
+                        return forevervalidator::simulation::BuildCudaHostScene(
+                                       models, scene, {}, scripts) ==
+                                forevervalidator::simulation::
+                                        CudaSceneBuildResult::Success;
+                    },
+                    [this](const auto &scene) {
+                        cudaSceneTransfer = cudaDeviceScene.Upload(scene);
+                        return cudaSceneTransfer->success;
+                    })) {
+            cudaInitializationDiagnostic =
+                    "CUDA scene for the map's scripts failed";
             return ReplaySimulationRunResult::CudaInitializationFailed;
         }
         forevervalidator::simulation::CudaHostStaticConfiguration built;
@@ -1237,6 +1291,27 @@ struct ReplaySimulationSession::Impl {
                             ReplaySimulationRunResult::ObservationAllocationFailed;
                     return false;
                 }
+            }
+        }
+        return true;
+    }
+
+    // The first `count` ticks.
+    bool StepReferenceTicks(const std::vector<ReplayControlTick> &controlTicks,
+                            std::size_t count,
+                            ReplaySimulationTimelineResult &result) {
+        for (std::size_t index = 0u; index < count; ++index) {
+            const ReplayControlTick &tick = controlTicks[index];
+            const ReplaySimulationStepExecution execution =
+                    instance.runtime->StepOnProcessor(tick);
+            if (execution.result != ReplaySimulationRunResult::Success) {
+                result.result = execution.result;
+                return false;
+            }
+            result.executedRespawnCount += execution.respawnExecutedCount;
+            if (tick.observe) {
+                result.observations.push_back(
+                        ObserveReplayTrajectory(execution, tick));
             }
         }
         return true;
@@ -1346,10 +1421,36 @@ struct ReplaySimulationSession::Impl {
     }
 
     ReplaySimulationTimelineResult ExecuteCudaTimeline(
-            const std::vector<ReplayControlTick> &controlTicks,
+            const std::vector<ReplayControlTick> &allTicks,
             std::uint32_t validationSeed,
-            std::uint64_t controlCursor) {
+            std::uint64_t firstCursor) {
         ReplaySimulationTimelineResult result;
+        const bool scripted = sceneScripts != nullptr;
+        // Scripts may take seconds at the race's start, to build the road for
+        // example. The processor runs the ticks up to it.
+        std::size_t before = 0u;
+        if (scripted && instance.runtime) {
+            for (std::size_t index = 0u; index < allTicks.size(); ++index) {
+                if (allTicks[index].actions.resetAtRaceStart) {
+                    before = index + 1u;
+                }
+            }
+        }
+        if (before != 0u) {
+            if (!StepReferenceTicks(allTicks, before, result)) {
+                cudaInitializationDiagnostic =
+                        "the start of the race failed on the processor";
+                return result;
+            }
+            instance.incrementalRespawnCount += result.executedRespawnCount;
+        }
+        const std::vector<ReplayControlTick> controlTicks(
+                allTicks.begin() + static_cast<std::ptrdiff_t>(before),
+                allTicks.end());
+        const std::uint64_t controlCursor = firstCursor + before;
+        if (before != 0u && controlTicks.empty()) {
+            return Finished(std::move(result));
+        }
         const bool useVulkan =
                 backend == forevervalidator::SimulationBackend::Vulkan;
 #if FOREVERVALIDATOR_HAS_HIP
@@ -1393,6 +1494,11 @@ struct ReplaySimulationSession::Impl {
                 instance.incrementalRespawnCount;
 
         forevervalidator::simulation::CudaCandidateTimelineInput input;
+        if (scripted) {
+            const auto &scripts = clone.runtime.vehicle.scripts;
+            input.scripts = {scripts.memory, scripts.respawnCount,
+                             scripts.stopped};
+        }
         const auto conversion = forevervalidator::simulation::
                 EncodeCudaCandidateState(
                         clone, validationSeed, controlCursor, 0u,
@@ -1414,6 +1520,7 @@ struct ReplaySimulationSession::Impl {
                 input.ticks.push_back(
                         forevervalidator::simulation::
                                 FlattenCudaControlTick(tick));
+                if (scripted) input.scriptInputs.push_back(tick.scriptInputs);
             }
         } catch (const std::bad_alloc &) {
             cudaInitializationDiagnostic =
@@ -1437,11 +1544,18 @@ struct ReplaySimulationSession::Impl {
                                 BitCopy<forevervalidator::simulation::
                                                 HipControlTick>(tick));
             }
+            hipInput.scripts = {std::move(input.scripts.memory),
+                                input.scripts.respawnCount,
+                                input.scripts.stopped};
+            hipInput.scriptInputs = std::move(input.scriptInputs);
+            const auto packedScripts = forevervalidator::simulation::
+                    DescribeHipRaceScripts(hipHostConfiguration);
             executed = forevervalidator::simulation::hip_bridge::ToCudaResult(
                     forevervalidator::simulation::ExecuteHipTimelineBatch(
                             hipDeviceScene.DeviceData(),
                             hipDeviceConfiguration.DeviceData(),
-                            {std::move(hipInput)}));
+                            {std::move(hipInput)}, false,
+                            scripted ? &packedScripts : nullptr));
 #endif
         } else if (useVulkan) {
             executed = forevervalidator::simulation::
@@ -1450,11 +1564,14 @@ struct ReplaySimulationSession::Impl {
                             vulkanDeviceConfiguration,
                             {std::move(input)});
         } else {
+            const auto packedScripts = forevervalidator::simulation::
+                    DescribeCudaRaceScripts(cudaHostConfiguration);
             executed = forevervalidator::simulation::
                     ExecuteCudaTimelineBatch(
                             cudaDeviceScene.DeviceData(),
                             cudaDeviceConfiguration.DeviceData(),
-                            {std::move(input)});
+                            {std::move(input)}, false,
+                            scripted ? &packedScripts : nullptr);
         }
         cudaTimelineMetrics = executed.metrics;
         cudaInitializationDiagnostic = executed.diagnostic;
@@ -1509,6 +1626,12 @@ struct ReplaySimulationSession::Impl {
         const auto decode = forevervalidator::simulation::
                 DecodeCudaCandidateState(
                         executed.candidates[0].finalState, &restored);
+        if (scripted) {
+            auto &scripts = executed.candidates[0].scripts;
+            restored.runtime.vehicle.scripts = {std::move(scripts.memory),
+                                                scripts.respawnCount,
+                                                scripts.stopped};
+        }
         if (decode != forevervalidator::simulation::
                               CudaStateConversionResult::Success ||
             !instance.race.PrepareRuntimeCloneRestore(restored.race) ||
@@ -1529,6 +1652,7 @@ struct ReplaySimulationSession::Impl {
                 executed.candidates[0].finalState.randomState);
         try {
             result.observations.reserve(
+                    result.observations.size() +
                     executed.candidates[0].observations.size());
             for (const auto &observation :
                  executed.candidates[0].observations) {
@@ -1541,8 +1665,14 @@ struct ReplaySimulationSession::Impl {
                             ObservationAllocationFailed;
             return result;
         }
-        result.executedRespawnCount =
+        result.executedRespawnCount +=
                 executed.candidates[0].executedRespawnCount;
+        return Finished(std::move(result));
+    }
+
+    // With what the race has come to.
+    ReplaySimulationTimelineResult Finished(
+            ReplaySimulationTimelineResult result) const {
         result.finishTimeMs = instance.runtime->FinishTimeMs();
         result.finishTime = instance.runtime->FinishTime();
         result.stuntsScore = instance.runtime->StuntsScore();
@@ -1596,8 +1726,18 @@ const StaticSceneModelCollection &ReplaySimulationSession::StaticModels() const 
     return impl->mapScene.Models();
 }
 
-bool ReplaySimulationSession::StartSpawnLocation(GmIso4 &location) const {
-    return impl->mapScene.FirstStartLineSpawnLocation(location);
+bool ReplaySimulationSession::StartSpawnLocation(std::uint32_t startLine,
+                                                 GmIso4 &location) const {
+    return impl->mapScene.StartLineSpawnLocation(startLine, location);
+}
+
+void ReplaySimulationSession::DescribeBlocks(
+        TMUnlimiterMapScripts &scripts) const {
+    impl->mapScene.DescribeBlocks(scripts);
+}
+
+std::vector<GmIso4> ReplaySimulationSession::StartLineSpawnLocations() const {
+    return impl->mapScene.StartLineSpawnLocations();
 }
 
 std::unique_ptr<ReplaySimulationSession>
@@ -1631,6 +1771,7 @@ void ReplaySimulationSession::Reset() {
     impl->blockMotions.reset();
     impl->staticRenderScene.reset();
     impl->cudaHostScene.Clear();
+    impl->sceneScripts.reset();
 #if FOREVERVALIDATOR_HAS_HIP
     impl->hipHostScene.Clear();
     impl->hipDeviceScene.Reset();
@@ -1733,6 +1874,7 @@ bool ReplaySimulationSession::InstallStaticScene(
     }
     impl->staticRenderScene = std::move(renderScene);
     impl->cudaHostScene = std::move(cudaScene);
+    impl->sceneScripts.reset();
 #if FOREVERVALIDATOR_HAS_HIP
     impl->hipHostScene = std::move(hipScene);
 #endif
@@ -1842,7 +1984,8 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
         return result;
     }
     GmIso4 startLocation;
-    if (!impl->mapScene.FirstStartLineSpawnLocation(startLocation)) {
+    if (!impl->mapScene.StartLineSpawnLocation(
+                simulationDefinition.startLine, startLocation)) {
         result.result = ReplaySimulationRunResult::MapStartUnavailable;
         return result;
     }
@@ -2003,7 +2146,8 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
         return MapReplaySceneResult(readyResult);
     }
     GmIso4 startLocation;
-    if (!impl->mapScene.FirstStartLineSpawnLocation(startLocation)) {
+    if (!impl->mapScene.StartLineSpawnLocation(
+                simulationDefinition.startLine, startLocation)) {
         return ReplaySimulationRunResult::MapStartUnavailable;
     }
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
@@ -2136,6 +2280,11 @@ std::optional<float> ReplaySimulationSession::IntersectStaticSegment(
 void ReplaySimulationSession::SetRecordContactChecks(bool record) {
     impl->recordContactChecks = record;
     if (impl->instance.runtime) impl->instance.runtime->SetRecordContactChecks(record);
+}
+
+GmVec3 ReplaySimulationSession::RecordedPosition() const {
+    return impl->instance.runtime ? impl->instance.runtime->RecordedPosition()
+                                  : GmVec3{};
 }
 
 std::optional<ReplaySimulationStateView>
@@ -2328,6 +2477,13 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
         }
         return {};
     }
+    if (impl->sceneScripts != nullptr) {
+        const auto &scripts = initial->runtime.vehicle.scripts;
+        configuration.branchScripts = {scripts.memory, scripts.respawnCount,
+                                       scripts.stopped};
+        configuration.scripts = forevervalidator::simulation::
+                DescribeCudaRaceScripts(impl->cudaHostConfiguration);
+    }
     configuration.deviceScene =
             impl->cudaDeviceScene.DeviceData();
     configuration.deviceStaticConfiguration =
@@ -2363,6 +2519,15 @@ ReplaySimulationSession::CreateHipSearchExecutor(
             *diagnostic = "HIP search branch state capture failed";
         }
         return {};
+    }
+    if (impl->sceneScripts != nullptr) {
+        const auto &scripts = initial->runtime.vehicle.scripts;
+        configuration.branchScripts = {scripts.memory, scripts.respawnCount,
+                                       scripts.stopped};
+        configuration.scripts = forevervalidator::simulation::hip_bridge::
+                BitCopy<forevervalidator::simulation::CudaPackedRaceScripts>(
+                        forevervalidator::simulation::DescribeHipRaceScripts(
+                                impl->hipHostConfiguration));
     }
     auto hipConfiguration =
             forevervalidator::simulation::hip_bridge::ToHipConfiguration(

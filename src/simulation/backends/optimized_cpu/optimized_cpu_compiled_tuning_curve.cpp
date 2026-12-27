@@ -185,14 +185,9 @@ void OptimizedCpuCompiledTuningCurve::Clear(void) noexcept {
 
 bool OptimizedCpuCompiledTuningCurve::IsFor(
         const CFuncKeysReal &curve) const noexcept {
-    return IsStorageFor(curve) &&
-           interpolation_ == static_cast<unsigned>(curve.Interpolation());
-}
-
-bool OptimizedCpuCompiledTuningCurve::IsStorageFor(
-        const CFuncKeysReal &curve) const noexcept {
     return source_ == &curve &&
-           sourceStorageRevision_ == curve.StorageRevision();
+           sourceStorageRevision_ == curve.StorageRevision() &&
+           interpolation_ == static_cast<unsigned>(curve.Interpolation());
 }
 
 OptimizedCpuCompiledTuningCurve::Lookup
@@ -286,52 +281,6 @@ float OptimizedCpuCompiledTuningCurve::Evaluate(float input) const noexcept {
     return (1.0f - blend) * value0 + blend * value1;
 }
 
-float OptimizedCpuCompiledTuningCurve::EvaluateConstant(float input) const
-        noexcept {
-    const std::uint32_t magnitude = FloatBits(input) & 0x7fffffffu;
-    const bool orderedFastInput = positionsAreNondecreasing_ &&
-            (magnitude == 0u ||
-             (magnitude >= 0x00800000u &&
-              magnitude < 0x7f800000u));
-    if (source_ != nullptr && !orderedFastInput) {
-        unsigned long keyIndex = 0ul;
-        unsigned long nextKeyIndex = 1ul;
-        float blend = 0.0f;
-        float result = 0.0f;
-        source_->GetRealAt(
-                input,
-                result,
-                keyIndex,
-                nextKeyIndex,
-                blend,
-                CFuncKeysReal::Constant,
-                1);
-        return result;
-    }
-    if (positions_.empty()) {
-        return 0.0f;
-    }
-    const Lookup lookup = LookupFor(input);
-    PreserveStatus(lookup);
-    const std::size_t count = positions_.size();
-    const std::size_t keyIndex = lookup.index;
-    const std::size_t nextKeyIndex = keyIndex + 1u < count
-            ? keyIndex + 1u
-            : 0u;
-    const std::size_t effectiveNext = lookup.clamped
-            ? keyIndex
-            : nextKeyIndex;
-    if (keyIndex != effectiveNext) {
-        const float x0 = positions_[keyIndex];
-        const float span = positions_[effectiveNext] - x0;
-        volatile float ignoredBlend = std::fabs(span) >= CurveKeyEpsilon
-                ? (input - x0) / span
-                : 0.0f;
-        static_cast<void>(ignoredBlend);
-    }
-    return values_[keyIndex];
-}
-
 float OptimizedCpuCompiledTuningCurve::ConvertSpeedToKmh(float speed)
         noexcept {
     return ExactSpeedInput(speed);
@@ -341,12 +290,6 @@ float OptimizedCpuCompiledTuningCurve::EvaluateSpeed(float speed) const
         noexcept {
     const float kilometersPerHour = ConvertSpeedToKmh(speed);
     return Evaluate(kilometersPerHour);
-}
-
-float OptimizedCpuCompiledTuningCurve::EvaluateSpeedConstant(float speed) const
-        noexcept {
-    const float kilometersPerHour = ConvertSpeedToKmh(speed);
-    return EvaluateConstant(kilometersPerHour);
 }
 
 }  // namespace forevervalidator::simulation

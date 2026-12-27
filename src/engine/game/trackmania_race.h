@@ -16,6 +16,7 @@
 #include "engine/game/trackmania_player.h"
 #include "engine/scene/scene_mobil.h"
 #include "engine/scene/scene_vehicle_car.h"
+class ReplayStaticCorpus;
 class ReplayStaticCorpusCollection;
 
 struct ReplayRaceProgress {
@@ -34,7 +35,12 @@ struct ReplayRaceProgress {
     u32 requiredLapCount = 1u;
     u32 requiredCheckpointCount = 0u;
     bool raceCompleted = false;
+    // A script gave up: the attempt is over without a finish. The game starts
+    // the race again then, so what the car does afterwards counts for nothing.
+    bool raceGivenUp = false;
 };
+// The graphics card engines hold it as it is.
+static_assert(sizeof(ReplayRaceProgress) == 60u);
 
 struct ReplayAcceptedCheckpointEvent {
     u32 checkpointSlot = 0u;
@@ -73,6 +79,15 @@ struct ReplayStuntEvent {
     bool reverseLanding = false;
     bool masterJump = false;
     u32 chain = 0u;
+};
+
+enum class RaceWaypoint { Checkpoint, Lap, Finish };
+
+// Told of every block that counts, before the race goes on with it.
+class RaceWaypointObserver {
+public:
+    virtual ~RaceWaypointObserver() = default;
+    virtual void OnWaypoint(RaceWaypoint waypoint, u32 raceBlockId) = 0;
 };
 
 class CTrackManiaRace : public ReplayCheckpointContactObserver {
@@ -146,6 +161,10 @@ public:
     bool HasRespawnLocation() const;
     const GmIso4 &RespawnLocation() const;
     const ReplayRaceProgress &Progress() const { return progress_; }
+    bool IsOver() const {
+        return progress_.raceCompleted || progress_.raceGivenUp;
+    }
+    void GiveUp();
     void ClearAcceptedCheckpointEvents() { acceptedCheckpointEvents_.clear(); }
     // This lap's passed checkpoint slots as bits (slot n: bit n % 32 of
     // words[n / 32]); slots beyond the words are left out.
@@ -214,6 +233,25 @@ public:
         return stuntEvents_;
     }
 
+    // Null for nobody. The race does not own it.
+    void SetWaypointObserver(RaceWaypointObserver *observer) {
+        waypointObserver_ = observer;
+    }
+    // A script passes a block, as if the car touched its trigger.
+    void TriggerWaypoint(u32 raceBlockId);
+    // The body of the map that a contact is with, null for another.
+    const ReplayStaticCorpus *FindBody(const CHmsCorpus *body) const;
+    // The body of a block, null for one that has none.
+    ReplayStaticCorpus *BodyOfBlock(u32 blockInstance);
+    // Where the car comes back to, and where it does without a checkpoint's.
+    void SetRespawnLocation(const GmIso4 &location);
+    const GmIso4 &PreviousSpawnLocation() const {
+        return player.Info().PreviousSpawnLocation();
+    }
+    void SetPreviousSpawnLocation(const GmIso4 &location) {
+        player.Info().SetPreviousSpawnLocation(location);
+    }
+
     void OnCheckpointContact(CHmsItem &item,
                              CHmsPhysicalContact &contact) override;
     RuntimeClone CaptureRuntimeClone() const;
@@ -225,6 +263,8 @@ private:
     static constexpr std::size_t ReplayStuntInputHistoryCount = 32u;
     static constexpr std::size_t ReplayStuntLocationHistoryCount = 20u;
 
+    void PassBlock(CGameCtnBlock &block);
+    void TellWaypoint(RaceWaypoint waypoint, const CGameCtnBlock *block);
     void StoreSpawnLocation(const GmIso4 &spawnIso);
     void EnsurePreviousSpawnLocationInitialized(const GmIso4 &spawnIso);
     void ResetCheckpointSlots();
@@ -236,6 +276,7 @@ private:
     CTrackManiaPlayer player{};
     CSceneVehicleCar *vehicle = nullptr;
     ReplayStaticCorpusCollection *checkpointCourse = nullptr;
+    RaceWaypointObserver *waypointObserver_ = nullptr;
     std::vector<std::uint8_t> checkpointSlotsPassed_{};
     std::optional<GmIso4> playerSpawnLocation_;
     std::optional<GmIso4> lastAcceptedSpawnLocation_;

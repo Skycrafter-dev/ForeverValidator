@@ -29,6 +29,8 @@ __device__ inline RaceClipTables Tables(
             first, packed.sideEffects);
     tables.nextSetup = tuning::Section<std::uint32_t>(
             first, packed.nextSetup);
+    tables.bodySetup = tuning::Section<std::uint32_t>(
+            first, packed.bodySetup);
     tables.clips = tuning::Section<RaceClip>(first, packed.clips);
     tables.clipAtCell = tuning::Section<std::int32_t>(
             first, packed.clipAtCell);
@@ -50,8 +52,18 @@ __device__ inline RaceClipTables Tables(
                 first, packed.carChangesOfAction);
         tables.carChanges = tuning::Section<std::uint8_t>(
                 first, packed.carChanges);
+    }
+    if (packed.carPointHeightOfSetup.count != 0u) {
         tables.carPointHeightOfSetup = tuning::Section<float>(
                 first, packed.carPointHeightOfSetup);
+    }
+    tables.bodyAsOnGround = packed.bodyAsOnGround != 0u;
+    if (packed.clipScripts.count != 0u) {
+        tables.clipScripts = tuning::Section<RaceClipScriptRange>(
+                first, packed.clipScripts);
+        tables.scriptBytes = tuning::Section<std::uint8_t>(
+                first, packed.scriptBytes);
+        tables.countsDistance = packed.countsDistance != 0u;
     }
     return tables;
 }
@@ -90,11 +102,13 @@ __device__ inline void CopyBody(
 // CSceneVehicleCar::UpdateBodyFromTuning
 __device__ inline void UpdateBody(
         HipCandidatePhysicsState &candidate,
-        const HipPackedStaticConfigurationHeader *configuration) {
+        const HipPackedStaticConfigurationHeader *configuration,
+        bool asOnGround) {
     const ReplayVehicleTuningBodyAirResponse &air =
             configuration->tuning.bodyAirResponse;
     CopyBody(candidate.body, configuration->dynaParameters);
-    if (!vehicle::force_detail::IsGroundContact(candidate.vehicle)) {
+    if (!asOnGround &&
+        !vehicle::force_detail::IsGroundContact(candidate.vehicle)) {
         candidate.body.parameters.forceScale = air.airborneSolidFeedback1;
         candidate.body.parameters.linearDampingScale =
                 air.airborneSolidFeedback0;
@@ -184,6 +198,20 @@ __device__ inline std::uint32_t RaceTimeMs(
             : 0u;
 }
 
+// ReplayVehicleSimulation::TurnMagnets
+__device__ inline void TurnMagnets(
+        const HipPackedStaticConfigurationHeader *first,
+        HipCandidatePhysicsState &candidate) {
+    const HipPackedStaticConfigurationHeader *setup =
+            CarConfiguration(first, candidate);
+    if (setup->magnets == 0u) return;
+    candidate.raceClips.gravity = ::race_clips::MagnetGravity(
+            candidate.body.write.rotation, setup->strongMagnets != 0u,
+            candidate.vehicle.frameHistory.physicsPrevious.forwardSpeed,
+            setup->linearSpeedCap,
+            first->raceClips.strongMagnetsOf13 != 0u);
+}
+
 // ReplayVehicleSimulation::DrawFrame. Whether another car came.
 template<typename Candidate>
 __device__ inline bool Run(
@@ -200,18 +228,16 @@ __device__ inline bool Run(
     const float speedKmh =
             ::race_clips::Dot(body.rotation.basisZ, body.linearSpeed) * 3.6f;
     RaceClipProgress progress = state.Progress();
+    RaceClipBody moved{body.position, body.linearSpeed, body.angularSpeed};
     const RaceCarUpdate update = AdvanceRaceClips(
             Tables(first), {body.rotation, body.position}, speedKmh,
-            raceTimeMs, progress, body.linearSpeed);
+            raceTimeMs, progress, moved);
+    body.position = moved.position;
+    body.linearSpeed = moved.speed;
+    body.angularSpeed = moved.spin;
     const HipPackedStaticConfigurationHeader *before =
             CarConfiguration(first, candidate);
-    if (before->magnets != 0u) {
-        state.gravity = ::race_clips::MagnetGravity(
-                candidate.body.write.rotation, before->strongMagnets != 0u,
-                candidate.vehicle.frameHistory.physicsPrevious.forwardSpeed,
-                before->linearSpeedCap,
-                first->raceClips.strongMagnetsOf13 != 0u);
-    }
+    TurnMagnets(first, candidate);
     std::uint32_t installed = state.setup;
     for (std::uint32_t index = 0u; index < update.carChangeCount; ++index) {
         installed = detail::ChangeCar(
@@ -226,8 +252,9 @@ __device__ inline bool Run(
             state.gravity = configuration->gravity;
         }
     }
-    if (update.body) {
-        detail::UpdateBody(candidate, configuration);
+    if (update.body != RaceCarUpdate::NoBody) {
+        detail::UpdateBody(
+                candidate, first + update.body, update.bodyAsOnGround);
     }
     if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
         candidate.vehicle.controls.forcedLowSpeedFriction =
@@ -269,18 +296,21 @@ __device__ inline void Reset(
     detail::InstallSetup(candidate, first);
 }
 
-// transition::Respawn, which leaves the body's constants as they are.
+// transition::Respawn, which leaves the body's constants as they are. Not
+// `draws`: the scripts of the map see to the frames.
 template<typename Candidate>
 __device__ inline bool Respawn(
         Candidate &candidate,
         const HipPackedStaticConfigurationHeader *first,
-        const HipControlTick &tick) {
+        const HipControlTick &tick,
+        bool draws = true) {
     const bool clips = first->raceClips.setupCount != 0u;
     const bool resetsBefore =
             clips && first->raceClips.resetsBeforeRespawn != 0u;
     if (resetsBefore && candidate.race.playerSpawnLocation.present) {
         Reset(first, candidate);
-        detail::UpdateBody(candidate, first);
+        detail::UpdateBody(
+                candidate, first, first->raceClips.bodyAsOnGround != 0u);
     }
     const HipPackedStaticConfigurationHeader *configuration =
             CarConfiguration(first, candidate);
@@ -295,12 +325,13 @@ __device__ inline bool Respawn(
         if (!resetsBefore) {
             Reset(first, candidate);
         }
-        Run(first, candidate, tick.timeMs);
+        if (draws) Run(first, candidate, tick.timeMs);
     }
     return true;
 }
 
-// The game draws after a frame's ticks, and moves the blocks then.
+// The game draws after a frame's ticks, and moves the blocks then: at the time
+// the next tick begins.
 __device__ inline void MoveBlocks(
         const HipPackedStaticConfigurationHeader *first,
         HipRaceClipState &state,
@@ -319,7 +350,7 @@ __device__ inline void MoveBlocks(
         }
     }
     state.blockClockMs = first->blockClock == HipBlockClock::RaceTime
-            ? RaceTimeMs(state, timeMs)
+            ? RaceTimeMs(state, timeMs + 10u)
             : first->raceClockMs + timeMs;
 }
 

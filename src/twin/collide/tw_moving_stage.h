@@ -18,11 +18,22 @@
 
 namespace tw::collide {
 
+// The blocks as a car's scripts have left them (a map of TMUnlimiter 2.0: fv/twin_script_physics.h).
+class BlockPlaces {
+public:
+    virtual ~BlockPlaces() = default;
+    // peerId: RespContact's, of a race trigger or of another block.
+    virtual moving::BlockNow Find(std::uint32_t peerId, bool trigger, GmIso4 *location) const = 0;
+};
+
 class MovingCollision final : public step::CollisionStage {
 public:
+    // The scripts of the one car that uses this stage change blocks.
+    void Follow(const BlockPlaces *places) { places_ = places; }
     // still: the stage of what stands still, for a car of any size (TwinRaceClips::shapes); world: B's over the same
     // package. All must outlive this one.
     void Init(const step::CollisionStage &still, const ExactCollision &world, const model::TwinRaceClips &clips) {
+        reach_ = 0.0f;
         still_ = &still;
         world_ = &world;
         clips_ = &clips;
@@ -42,10 +53,12 @@ public:
     void DetectCached(const model::TwinState &s, step::CollisionCache *cache, step::SubstepContacts &out) const override {
         if (NearSwept(s) && DetectNear(s, model::rot_from_quat(s.quat), out)) return;
         still_->DetectCached(s, cache, out);
+        if (places_ != nullptr && TouchesGone(out)) DetectNear(s, model::rot_from_quat(s.quat), out, true);
     }
     void DetectRotated(const model::TwinState &s, const model::M3 &R, step::CollisionCache *cache, step::SubstepContacts &out) const override {
         if (NearSwept(s) && DetectNear(s, R, out)) return;
         still_->DetectRotated(s, R, cache, out);
+        if (places_ != nullptr && TouchesGone(out)) DetectNear(s, R, out, true);
     }
     void MeetMovingTriggers(const model::TwinState &s, const model::M3 &R, std::vector<std::uint32_t> *triggers) const override {
         triggers->clear();
@@ -93,8 +106,29 @@ private:
         std::vector<moving::Near> &near = Found();
         near.resize(clips_->blocks->surfaceCount);
         std::uint32_t lost = 0u;
+        if (places_ != nullptr)
+            return moving::FindNear(*clips_->blocks, s.raceClips, onlyTriggers, BoxOf(all), clips_->blocks->locate, near.data(),
+                                    static_cast<int>(near.size()), &lost, Places{*places_});
         return moving::FindNear(*clips_->blocks, s.raceClips, onlyTriggers, BoxOf(all), clips_->blocks->locate, near.data(),
                                 static_cast<int>(near.size()), &lost);
+    }
+    struct Places {
+        static constexpr bool kChanges = true;
+        const BlockPlaces &now;
+        moving::BlockNow operator()(const model::MovingSurface &f, GmIso4 *location) const {
+            return now.Find(f.peerId, (f.flags & model::kRespTrigger) != 0u, location);
+        }
+    };
+    static bool Gone(const BlockPlaces &places, std::uint32_t peerId, bool trigger) {
+        GmIso4 location;
+        return places.Find(peerId, trigger, &location) == moving::BlockNow::Gone;
+    }
+    // A block that scripts took away is still in the package. It takes nothing from the contacts of the others unless a
+    // contact with it is among these: a face does, and that stays.
+    bool TouchesGone(const step::SubstepContacts &out) const {
+        for (int i = 0; i < out.n; ++i)
+            if (Gone(*places_, out.c[i].peerId, (out.c[i].flags & model::kRespTrigger) != 0u)) return true;
+        return out.overflow;
     }
     static moving::Box BoxOf(const Box3 &b) { return {{b.lo[0], b.lo[1], b.lo[2]}, {b.hi[0], b.hi[1], b.hi[2]}}; }
 
@@ -102,6 +136,7 @@ private:
     struct Still {
         const ExactCollision &world;
         const world::WorldPackView &view;
+        const BlockPlaces *places;   // may be null
 
         moving::I3 Mesh(std::uint32_t instance) const {
             const float *m = view.instances[instance].iso;
@@ -127,6 +162,10 @@ private:
                     static_cast<std::uint8_t>(tri.meta & kMetaMaterialMask),
                     model::RespPeerFlags(trigger != world::kNoTrigger, (actor.flags & world::kActorCollisionStatic) != 0u)};
         }
+        bool IsGone(std::uint32_t t) const {
+            const std::uint16_t trigger = view.triInfo[t].trigger;
+            return trigger != world::kNoTrigger ? Gone(*places, trigger, true) : Gone(*places, view.ActorOf(view.tris[t]).peerId, false);
+        }
 
         class Walk {
         public:
@@ -137,7 +176,10 @@ private:
                     q.lo[a] = shape.box.lo[a];
                     q.hi[a] = shape.box.hi[a];
                 }
-                still.world.Bvh().Query(q, [&](std::uint32_t t) { order_.push_back({view_.triInfo[t].fvOrder, t}); });
+                still.world.Bvh().Query(q, [&](std::uint32_t t) {
+                    if (still.places != nullptr && still.IsGone(t)) return;
+                    order_.push_back({view_.triInfo[t].fvOrder, t});
+                });
                 std::sort(order_.begin(), order_.end());
             }
             bool Next(std::uint32_t rank, std::uint32_t *source, std::uint32_t *tri) {
@@ -159,13 +201,13 @@ private:
         Walk Of(const moving::Shape &shape) const { return Walk(*this, shape); }
     };
 
-    // false: no block is there now
-    bool DetectNear(const model::TwinState &s, const model::M3 &R, step::SubstepContacts &out) const {
+    // false: no block is there now, and it is not to be done `anyway`
+    bool DetectNear(const model::TwinState &s, const model::M3 &R, step::SubstepContacts &out, bool anyway = false) const {
         moving::Shape shapes[8];
         const int count = FindNear(s, R, false, shapes);
-        if (count == 0) return false;
+        if (count == 0 && !anyway) return false;
         std::uint32_t lost = 0u;
-        moving::Detect<kPending>(*clips_->blocks, Found().data(), count, shapes, Still{*world_, world_->View()}, &out, &lost);
+        moving::Detect<kPending>(*clips_->blocks, Found().data(), count, shapes, Still{*world_, world_->View(), places_}, &out, &lost);
         if (lost != 0u) out.overflow = true;
         return true;
     }
@@ -174,6 +216,7 @@ private:
     const step::CollisionStage *still_ = nullptr;
     const ExactCollision *world_ = nullptr;
     const model::TwinRaceClips *clips_ = nullptr;
+    const BlockPlaces *places_ = nullptr;
     float reach_ = 0.0f;   // from the car's position to the farthest point of its shapes, without the wheels' absorb
 };
 

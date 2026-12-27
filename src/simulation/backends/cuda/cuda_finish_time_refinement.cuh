@@ -25,13 +25,15 @@ template <
         bool CompactReplacements,
         bool EightOrderedEllipsoids,
         bool WarpCoherentAcceleration,
-        typename Scratch>
+        typename Scratch,
+        typename Scripts>
 __device__ inline physics::Status ProbeFinishSubstep(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaCandidatePhysicsState &candidate,
         float dt,
-        Scratch &scratch) {
+        Scratch &scratch,
+        Scripts &scripts) {
     const vehicle::ForceStatus forceStatus =
             physics::ForcePass<
                     ReuseWheelPassInvariants,
@@ -55,7 +57,7 @@ __device__ inline physics::Status ProbeFinishSubstep(
                     EightOrderedEllipsoids,
                     WarpCoherentAcceleration,
                     false>(
-                    scene, configuration, candidate, scratch);
+                    scene, configuration, candidate, scratch, scripts);
     if (collisionStatus != collision::Status::Success) {
         return static_cast<physics::Status>(
                 static_cast<std::uint32_t>(
@@ -80,7 +82,7 @@ __device__ inline physics::Status ProbeFinishSubstep(
                 actors[contact.staticActorIndex];
         if (static_cast<std::uint32_t>(
                     actor.itemProperties.collisionGroup) == 1u) {
-            race::OnTriggerContact(candidate, actor);
+            race::OnTriggerContact(candidate, actor, scripts);
         }
     }
     return physics::Status::Success;
@@ -93,7 +95,8 @@ template <
         bool CompactReplacements = false,
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
-        typename Scratch>
+        typename Scratch,
+        typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline bool RefineTransition(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -105,7 +108,8 @@ __device__ inline bool RefineTransition(
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
                 ~std::uint64_t{0},
-        bool *rejected = nullptr) {
+        bool *rejected = nullptr,
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     double lower = substepStartNs;
     double upper =
             lower + static_cast<double>(fullDt) * 1000000000.0;
@@ -150,6 +154,10 @@ __device__ inline bool RefineTransition(
             continue;
         }
         CudaCandidatePhysicsState probe = preSubstep;
+        if constexpr (Scripts::Runs) {
+            scripts.candidate = &probe;
+            scripts.TakeKept();
+        }
         const physics::Status status =
                 ProbeFinishSubstep<
                         TrackCollisionDiagnostics,
@@ -159,7 +167,7 @@ __device__ inline bool RefineTransition(
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration>(
                         scene, configuration, probe,
-                        partialDt, scratch);
+                        partialDt, scratch, scripts);
         if (status != physics::Status::Success) {
             return false;
         }
@@ -185,6 +193,20 @@ __device__ inline bool RefineTransition(
                    targetResolutionNs;
 }
 
+// ReplayFinishTimeAtTickStart: for a finish that no substep passed.
+__device__ inline void FinishAtTickStart(
+        const CudaControlTick &tick,
+        std::uint64_t incumbentUpperNs,
+        Refinement &output) {
+    const std::uint64_t tickStartNs = TickStartNanoseconds(tick.timeMs);
+    output.rejected = tickStartNs >= incumbentUpperNs;
+    output.present = !output.rejected && tickStartNs != 0u;
+    output.failed = !output.rejected && !output.present;
+    output.estimate.lowerBoundNs = tickStartNs - 1u;
+    output.estimate.upperBoundNs = tickStartNs;
+    output.estimate.estimatedNs = tickStartNs;
+}
+
 template <
         bool TrackCollisionDiagnostics = true,
         bool ReuseWheelPassInvariants = false,
@@ -192,7 +214,8 @@ template <
         bool CompactReplacements = false,
         bool EightOrderedEllipsoids = false,
         bool WarpCoherentAcceleration = false,
-        typename Scratch>
+        typename Scratch,
+        typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline physics::Status StepAndRefine(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -202,15 +225,23 @@ __device__ inline physics::Status StepAndRefine(
         Refinement &output,
         std::uint64_t targetResolutionNs = 1u,
         std::uint64_t incumbentUpperNs =
-                ~std::uint64_t{0}) {
+                ~std::uint64_t{0},
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
             0.001f;
     const bool raced = candidate.race.progress.raceCompleted;
+    if constexpr (Scripts::Runs) {
+        if (raced) {
+            // A script did it before the physics.
+            FinishAtTickStart(tick, incumbentUpperNs, output);
+            return physics::Status::Success;
+        }
+    }
     if (scene->movers.count != 0u) {
         const collision::Status status = collision::MeetMovingTriggers(
-                scene, configuration, candidate, scratch);
+                scene, configuration, candidate, scratch, scripts);
         if (status != collision::Status::Success) {
             return static_cast<physics::Status>(
                     static_cast<std::uint32_t>(
@@ -219,14 +250,7 @@ __device__ inline physics::Status StepAndRefine(
         }
         if (!raced && candidate.race.progress.raceCompleted) {
             // The finish came to the car, right as the tick began.
-            const std::uint64_t tickStartNs =
-                    TickStartNanoseconds(tick.timeMs);
-            output.rejected = tickStartNs >= incumbentUpperNs;
-            output.present = !output.rejected && tickStartNs != 0u;
-            output.failed = !output.rejected && !output.present;
-            output.estimate.lowerBoundNs = tickStartNs - 1u;
-            output.estimate.upperBoundNs = tickStartNs;
-            output.estimate.estimatedNs = tickStartNs;
+            FinishAtTickStart(tick, incumbentUpperNs, output);
             return physics::Status::Success;
         }
     }
@@ -258,6 +282,7 @@ __device__ inline physics::Status StepAndRefine(
                               dt, exact::FromUnsignedInteger(substeps))
                     : remaining;
             const CudaCandidatePhysicsState preSubstep = candidate;
+            if constexpr (Scripts::Runs) scripts.Keep();
             const bool wasFinished =
                     preSubstep.race.progress.raceCompleted;
             const physics::Status status =
@@ -270,7 +295,7 @@ __device__ inline physics::Status StepAndRefine(
                             WarpCoherentAcceleration,
                             CudaHandlingSpecialization::Generic>(
                             scene, configuration, candidate,
-                            substepDt, scratch);
+                            substepDt, scratch, {}, scripts);
             if (status != physics::Status::Success) {
                 return status;
             }
@@ -291,9 +316,10 @@ __device__ inline physics::Status StepAndRefine(
                         substepDt, substepStartNs, scratch,
                         &output.estimate, targetResolutionNs,
                         incumbentUpperNs,
-                        &rejected);
+                        &rejected, scripts);
                 output.rejected = rejected;
                 output.failed = !output.present && !output.rejected;
+                if constexpr (Scripts::Runs) scripts.candidate = &candidate;
                 return status;
             }
             elapsed += static_cast<double>(substepDt);

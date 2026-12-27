@@ -1,6 +1,7 @@
 // Generated from src/simulation/backends/cuda/cuda_static_configuration.cpp by tools/hipify_backend.py. Do not edit.
 #include "hip/hip_runtime.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
+
 #include "simulation/backends/hip/generated/hip_clear_padding.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <variant>
 
 #include "engine/game/replay_vehicle_dyna_definition.h"
+#include "engine/scripts/script_memory.h"
 
 namespace forevervalidator::simulation {
 namespace {
@@ -401,6 +403,85 @@ HipStaticConfigurationBuildResult AddRaceClips(
     return HipStaticConfigurationBuildResult::Success;
 }
 
+// Where scripts' numbers of the tuning went: a number changes nothing but its
+// own place in the engines' tuning, which two values of it show.
+HipStaticConfigurationBuildResult AddScriptTunings(
+        const RaceScriptPlan &plan,
+        std::vector<HipScriptTuning> &tunings) {
+    using Result = HipStaticConfigurationBuildResult;
+    constexpr std::size_t Words = sizeof(HipVehicleTuning) / 4u;
+    const std::size_t first =
+            (plan.facts.tuningOffsets - scripts::ConstantBase) / 4u;
+    for (std::uint32_t index = 0u; index < plan.facts.tuningCount; ++index) {
+        const std::uint32_t offset = plan.image.constants[first + index];
+        HipScriptTuning place;
+        if (index >= plan.facts.firstCurve) {
+            ReplayVehicleTuningDefinition definition;
+            std::optional<ReplayTuningCurveDefinition> *const curve =
+                    TuningCurve(offset, definition);
+            if (curve == nullptr) return Result::InvalidSource;
+            curve->emplace();
+            (*curve)->keys.resize(1u);
+            HipVehicleTuning tuning{};
+            std::vector<HipTuningCurveKey> keys;
+            const Result added =
+                    AddCurves(definition.curves, tuning, keys, 1u);
+            if (added != Result::Success) return added;
+            for (std::uint32_t id = 0u; id < tuning.curves.size(); ++id) {
+                if (tuning.curves[id].keyCount == 0u) continue;
+                place = {HipScriptTuning::Kind::Curve, id};
+            }
+            tunings.push_back(place);
+            continue;
+        }
+        // The same objects each time, so that the bytes between their members
+        // are the same too.
+        ReplayVehicleTuningDefinition definition;
+        HipVehicleTuning tuning;
+        const auto wordsWith = [&](std::uint32_t value,
+                                   std::array<std::uint32_t, Words> &words) {
+            std::memset(&tuning, 0, sizeof(tuning));
+            if (!WriteTuningWord(offset, value, definition)) return false;
+            CopyTuningScalars(definition, tuning);
+            std::memcpy(words.data(), &tuning, sizeof(tuning));
+            return true;
+        };
+        // A flag only holds whether a word is 0.
+        constexpr std::uint32_t Any = 0x01010100u;
+        std::array<std::uint32_t, Words> without;
+        std::array<std::uint32_t, Words> with;
+        if (!wordsWith(0u, without) || !wordsWith(Any, with)) {
+            return Result::InvalidSource;
+        }
+        for (std::uint32_t word = 0u; word < Words; ++word) {
+            const std::uint32_t changed = without[word] ^ with[word];
+            if (changed == 0u) continue;
+            if (place.kind != HipScriptTuning::Kind::Unused) {
+                return Result::InvalidSource;
+            }
+            place = {HipScriptTuning::Kind::Word, word * 4u};
+            if (changed == Any) continue;
+            std::uint32_t byte = 0u;
+            while (byte < 3u && (changed >> (byte * 8u) & 0xffu) == 0u) ++byte;
+            if (changed != 1u << (byte * 8u)) return Result::InvalidSource;
+            place = {HipScriptTuning::Kind::Flag, word * 4u + byte};
+        }
+        tunings.push_back(place);
+    }
+    return Result::Success;
+}
+
+HipStaticConfigurationBuildResult AddRaceScripts(
+        const ReplaySimulationDefinition &source,
+        HipHostStaticConfiguration &result) {
+    if (source.raceClips.scripts == nullptr) {
+        return HipStaticConfigurationBuildResult::Success;
+    }
+    result.ticksWithoutFrame = source.ticksWithoutFrame;
+    result.ticksWithMoreFrames = source.ticksWithMoreFrames;
+    return AddScriptTunings(*source.raceClips.scripts, result.scriptTunings);
+}
+
 // What a car brings along, `car` alone or with the setups of a race.
 bool ValidCar(const HipHostStaticConfiguration &car) {
     for (const HipTuningCurve &curve : car.tuning.curves) {
@@ -734,6 +815,9 @@ HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
             result.ticksWithoutFrame = source.ticksWithoutFrame;
         }
         build = AddRaceClips(source, result, limits);
+        if (build == HipStaticConfigurationBuildResult::Success) {
+            build = AddRaceScripts(source, result);
+        }
         if (build != HipStaticConfigurationBuildResult::Success) {
             return build;
         }
@@ -762,6 +846,7 @@ bool AppendRaceClips(const RaceClipPlan &plan,
                      HipPackedRaceClips &packed) {
     return AppendSection(plan.sideEffects, bytes, packed.sideEffects) &&
            AppendSection(plan.nextSetup, bytes, packed.nextSetup) &&
+           AppendSection(plan.bodySetup, bytes, packed.bodySetup) &&
            AppendSection(plan.clips, bytes, packed.clips) &&
            AppendSection(plan.clipAtCell, bytes, packed.clipAtCell) &&
            AppendSection(plan.boxes, bytes, packed.boxes) &&
@@ -772,7 +857,40 @@ bool AppendRaceClips(const RaceClipPlan &plan,
                          packed.carChangesOfAction) &&
            AppendSection(plan.carChanges, bytes, packed.carChanges) &&
            AppendSection(plan.carPointHeightOfSetup, bytes,
-                         packed.carPointHeightOfSetup);
+                         packed.carPointHeightOfSetup) &&
+           AppendSection(plan.clipScripts, bytes, packed.clipScripts) &&
+           AppendSection(plan.scriptBytes, bytes, packed.scriptBytes);
+}
+
+bool AppendRaceScripts(const HipHostStaticConfiguration &source,
+                       std::vector<std::byte> &bytes,
+                       HipPackedRaceScripts &packed) {
+    packed = DescribeHipRaceScripts(source);
+    const RaceScriptPlan &plan = *source.raceClips.scripts;
+    const scripts::ScriptImage &image = plan.image;
+    return AppendSection(image.code, bytes, packed.code) &&
+           AppendSection(image.functions, bytes, packed.functions) &&
+           AppendSection(image.lives, bytes, packed.lives) &&
+           AppendSection(image.guards, bytes, packed.guards) &&
+           AppendSection(image.variables, bytes, packed.variables) &&
+           AppendSection(image.types, bytes, packed.types) &&
+           AppendSection(image.classes, bytes, packed.classes) &&
+           AppendSection(image.members, bytes, packed.members) &&
+           AppendSection(image.interfaces, bytes, packed.interfaces) &&
+           AppendSection(image.virtualFunctions, bytes,
+                         packed.virtualFunctions) &&
+           AppendSection(image.modules, bytes, packed.modules) &&
+           AppendSection(image.initialisers, bytes, packed.initialisers) &&
+           AppendSection(image.constants, bytes, packed.constants) &&
+           AppendSection(plan.groups, bytes, packed.groups) &&
+           AppendSection(plan.numberOfPlacement, bytes,
+                         packed.numberOfPlacement) &&
+           AppendSection(plan.placementOfNumber, bytes,
+                         packed.placementOfNumber) &&
+           AppendSection(source.raceClips.scriptDraws, bytes, packed.draws) &&
+           AppendSection(source.scriptTunings, bytes, packed.tunings) &&
+           AppendSection(source.ticksWithMoreFrames, bytes,
+                         packed.ticksWithMoreFrames);
 }
 
 // The header at place `index`: sections are counted from their own header.
@@ -802,12 +920,23 @@ HipPackedStaticConfigurationHeader HeaderOfSetup(
           &header.forceFields, &header.waterOccupancy,
           &header.waterPlaneIndices, &header.waterPlanes,
           &header.raceClips.sideEffects, &header.raceClips.nextSetup,
+          &header.raceClips.bodySetup,
           &header.raceClips.clips, &header.raceClips.clipAtCell,
           &header.raceClips.boxes, &header.raceClips.boxGroups,
           &header.raceClips.groups, &header.raceClips.startDelays,
           &header.raceClips.carChangesOfAction, &header.raceClips.carChanges,
           &header.raceClips.carPointHeightOfSetup,
-          &header.ticksWithoutFrame}) {
+          &header.raceClips.clipScripts, &header.raceClips.scriptBytes,
+          &header.ticksWithoutFrame, &header.scripts.code,
+          &header.scripts.functions, &header.scripts.lives,
+          &header.scripts.guards, &header.scripts.variables,
+          &header.scripts.types, &header.scripts.classes,
+          &header.scripts.members, &header.scripts.interfaces,
+          &header.scripts.virtualFunctions, &header.scripts.modules,
+          &header.scripts.initialisers, &header.scripts.constants,
+          &header.scripts.groups, &header.scripts.numberOfPlacement,
+          &header.scripts.placementOfNumber, &header.scripts.draws,
+          &header.scripts.tunings, &header.scripts.ticksWithMoreFrames}) {
         section->offset -= before;
     }
     header.forceFields.count /= static_cast<std::uint32_t>(setupCount);
@@ -885,9 +1014,17 @@ bool PackHipStaticConfiguration(
                 static_cast<std::uint32_t>(source.carSetups.size());
         packed.raceClips.waitsForStart =
                 source.raceClips.WaitsForStart() ? 1u : 0u;
-        packed.raceClips.hasMagnets = source.raceClips.hasMagnets ? 1u : 0u;
+        packed.raceClips.gravityVaries =
+                source.raceClips.hasMagnets ||
+                                source.raceClips.scripts != nullptr
+                        ? 1u
+                        : 0u;
         packed.raceClips.strongMagnetsOf13 =
                 source.raceClips.strongMagnetsOf13 ? 1u : 0u;
+        packed.raceClips.bodyAsOnGround =
+                source.raceClips.bodyAsOnGround ? 1u : 0u;
+        packed.raceClips.countsDistance =
+                source.raceClips.countsDistance ? 1u : 0u;
         packed.raceClips.resetsBeforeRespawn =
                 source.raceClips.resetsBeforeRespawn ? 1u : 0u;
         packed.raceClips.cellSize = source.raceClips.cellSize;
@@ -914,6 +1051,10 @@ bool PackHipStaticConfiguration(
         }
         if (!source.carSetups.empty() &&
             !AppendRaceClips(source.raceClips, bytes, packed.raceClips)) {
+            return false;
+        }
+        if (source.raceClips.scripts != nullptr &&
+            !AppendRaceScripts(source, bytes, packed.scripts)) {
             return false;
         }
         // A header for each car, with its sections.
@@ -974,6 +1115,120 @@ bool PackHipStaticConfiguration(
     } catch (...) {
         return false;
     }
+}
+
+HipPackedRaceScripts DescribeHipRaceScripts(
+        const HipHostStaticConfiguration &source) {
+    HipPackedRaceScripts packed;
+    if (source.raceClips.scripts == nullptr) return packed;
+    const RaceScriptPlan &plan = *source.raceClips.scripts;
+    const scripts::ScriptImage &image = plan.image;
+    packed.present = 1u;
+    packed.handlesContacts =
+            plan.Handles(scripts::ScriptEvent::VehicleCollision) ? 1u : 0u;
+    packed.mainModule = image.mainModule;
+    packed.globalWords = image.globalWords;
+    packed.memoryWords = image.memoryWords;
+    packed.stackWords = image.stackWords;
+    packed.facts = plan.facts;
+    packed.writtenCurves = plan.facts.tuningCount - plan.facts.firstCurve;
+    if (packed.writtenCurves != 0u) {
+        for (const HipCarSetup &setup : source.carSetups) {
+            std::uint32_t keys = 0u;
+            for (const HipTuningCurve &curve : setup.tuning.curves) {
+                keys += curve.keyCount;
+            }
+            packed.keysOfSetup = std::max(packed.keysOfSetup, keys);
+        }
+    }
+    if (plan.facts.materials != 0u) {
+        packed.materialCount =
+                static_cast<std::uint32_t>(source.materials.size());
+        for (const HipHostStaticConfiguration &other : source.otherCars) {
+            packed.materialCount = std::max(
+                    packed.materialCount,
+                    static_cast<std::uint32_t>(other.materials.size()));
+        }
+    }
+    // On a map whose scripts change the size no setup has one of its own
+    // (RaceClipsAreSimulated).
+    if (source.raceClips.changesScale &&
+        std::all_of(source.carSetups.begin(), source.carSetups.end(),
+                    [](const HipCarSetup &setup) {
+                        return setup.scale == 1.0f;
+                    })) {
+        packed.shapeCount =
+                static_cast<std::uint32_t>(source.collisionShapes.size());
+        for (const HipHostStaticConfiguration &other : source.otherCars) {
+            packed.shapeCount = std::max(
+                    packed.shapeCount, static_cast<std::uint32_t>(
+                                               other.collisionShapes.size()));
+        }
+    }
+    for (const std::uint32_t placement : plan.placementOfNumber) {
+        if (RaceScriptsChangeBlock(plan, placement)) packed.changesBlocks = 1u;
+    }
+    return packed;
+}
+
+std::vector<std::uint32_t> PackHipCandidateScripts(
+        const HipCandidateScripts &scripts) {
+    HipRaceScriptState state;
+    state.respawnCount = scripts.respawnCount;
+    state.stopped = scripts.stopped ? 1u : 0u;
+    std::vector<std::uint32_t> words(HipRaceScriptPlaces::Memory);
+    std::memcpy(words.data(), &state, sizeof(state));
+    words.insert(words.end(), scripts.memory.begin(), scripts.memory.end());
+    return words;
+}
+
+HipCandidateScripts UnpackHipCandidateScripts(
+        const std::vector<std::uint32_t> &words) {
+    HipCandidateScripts scripts;
+    constexpr std::size_t Memory = HipRaceScriptPlaces::Memory;
+    if (words.size() <= Memory) return scripts;
+    HipRaceScriptState state;
+    std::memcpy(&state, words.data(), sizeof(state));
+    scripts.respawnCount = state.respawnCount;
+    scripts.stopped = state.stopped != 0u;
+    const std::size_t used = std::min<std::size_t>(
+            words[Memory + scripts::ScriptMemory::HeapTop],
+            words.size() - Memory);
+    scripts.memory.assign(words.begin() + Memory,
+                          words.begin() + Memory + used);
+    return scripts;
+}
+
+HipRaceScriptPlaces PlaceHipRaceScripts(const HipPackedRaceScripts &packed,
+                                          std::uint32_t memoryWords,
+                                          bool keeps) noexcept {
+    // The car's configuration has 64 bit members.
+    const auto align = [](std::uint32_t words) { return (words + 3u) & ~3u; };
+    HipRaceScriptPlaces places;
+    places.memoryWords = std::min(memoryWords, packed.memoryWords);
+    places.stack = align(HipRaceScriptPlaces::Memory + places.memoryWords);
+    if (keeps) {
+        places.kept = places.stack;
+        places.stack *= 2u;
+    }
+    places.car = align(places.stack + packed.stackWords);
+    places.keys = places.car +
+                  align(sizeof(HipPackedStaticConfigurationHeader) / 4u);
+    const std::uint32_t keys =
+            packed.writtenCurves == 0u
+                    ? 0u
+                    : packed.keysOfSetup +
+                              packed.writtenCurves *
+                                      HipPackedRaceScripts::MaximumCurveKeys;
+    places.materials =
+            places.keys + align(keys * sizeof(HipTuningCurveKey) / 4u);
+    places.shapes = places.materials +
+                    align(packed.materialCount *
+                          sizeof(VehicleMaterialDefinition) / 4u);
+    places.words = places.shapes +
+                   align(packed.shapeCount *
+                         sizeof(HipVehicleCollisionShape) / 4u);
+    return places;
 }
 
 static_assert(std::is_trivially_copyable_v<HipVehicleTuning>);

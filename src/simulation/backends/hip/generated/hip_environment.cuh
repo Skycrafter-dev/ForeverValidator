@@ -62,7 +62,7 @@ __device__ inline void BeginForcePass(
     for (std::uint32_t index = 0u;
          index < configuration->forceFields.count; ++index) {
         GmVec3 value;
-        if (configuration->raceClips.hasMagnets != 0u &&
+        if (configuration->raceClips.gravityVaries != 0u &&
             fields[index].type == HipForceFieldType::Uniform) {
             AddScaled(accumulatedForce, magnetGravity, fieldScale);
         } else if (ForceFieldValue(

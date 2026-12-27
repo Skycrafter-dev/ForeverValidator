@@ -96,7 +96,7 @@ template <class F> struct TickInT {
     // A value a lane; read if CarForceConsts::changes. Null: a car no clip changes.
     const float *oldScale = nullptr, *oldDamping = nullptr;
     const float *gravity = nullptr;   // x of every lane, y, z
-    bool otherCars = true;            // false: no car here handles as FV's model Lateral
+    bool otherCars = true;            // false: every car here is geared (CarForceConsts::older)
 };
 template <class F> struct ForceOutT {
     V3L<F> force, torque, posePos;   // force world, torque car frame
@@ -425,8 +425,8 @@ template <class F, class S> TW_INLINE void Engine(const CarForceConsts &k, S &s,
     StM<F>(SF(s.shiftCooldown), em, sc);
 }
 
-// IntegrateLegacyEngine + ClampEngineInput (powertrain.cpp:17-82, 293-311), the engine of the lateral cars.
-template <class F, class S> TW_NOINLINE_COLD void LateralEngine(const CarForceConsts &k, S &s, Ctx<F> &c, F input, F h,
+// IntegrateLegacyEngine + ClampEngineInput (powertrain.cpp:17-82, 293-311), the engine of the cars that are not geared.
+template <class F, class S> TW_NOINLINE_COLD void OlderEngine(const CarForceConsts &k, S &s, Ctx<F> &c, F input, F h,
                                                                 LaneM<F> em) {
     using I = LaneI<F>;
     const EngineConsts &e = k.engine;
@@ -482,17 +482,19 @@ template <class F, class S> TW_INLINE void SteerSlew(const CarForceConsts &k, S 
     StM<F>(SF(s.steerCur), c.live, next);
 }
 
-// The car handles as FV's model Lateral. Only a car that triggers put in place of the Stadium car does, so only a map with
-// clips asks (in.oldScale; on a graphics card the others know so when compiled).
-template <class F> TW_INLINE bool IsLateral(const CarForceConsts &k, const TickInT<F> &in) {
-    return in.oldScale != nullptr && in.otherCars && k.lateral != 0u;
+// How the car handles (CarForceConsts::older). Only a car that triggers put in place of the Stadium car is not geared, so only
+// a map with clips asks (in.oldScale; on a graphics card the others know so when compiled).
+template <class F> TW_INLINE std::uint32_t Older(const CarForceConsts &k, const TickInT<F> &in) {
+    return in.oldScale != nullptr && in.otherCars ? k.older : kGeared;
 }
 
 // --- C6 coasting friction and lateral slowdown (feedback.cpp:264-353) ---------
 template <class F, class S> TW_INLINE void Friction(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in) {
     using I = LaneI<F>;
     // EXIT C6: in water (previous substep) and airborne (also skips the lateral window)
-    const auto act = c.live & ~(NzI<F>(LdI<F>(SF(s.inWater))) & ~c.grounded);
+    const std::uint32_t older = Older(k, in);
+    auto act = c.live;
+    if (older == kGeared || older == kOlderSlip) act = act & ~(NzI<F>(LdI<F>(SF(s.inWater))) & ~c.grounded);
     if (!any(act)) return;
     const auto fw = NzI<F>(LdI<F>(SF(s.freewheel)));
     const F pedal = select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas);
@@ -505,7 +507,7 @@ template <class F, class S> TW_INLINE void Friction(const CarForceConsts &k, S &
         f = Sel3(~fw, v * F(-k.lowSpeedLinearDamping) + f, f);
         c.Fc = Sel3(coast, c.Fc + f, c.Fc);
     }
-    if (IsLateral(k, in)) {   // slowed only while it touches (feedback.cpp:309-323)
+    if (older != kGeared && k.slowsDownLater == 0u) {   // slowed only while it touches (feedback.cpp:309-323)
         const auto lc = act & NzI<F>(LdI<F>(SF(s.latContact)));
         if (any(lc)) {
             Arm(c, lc, kArmLatWindow);
@@ -914,6 +916,51 @@ TW_INLINE void ContactWheels(const CarForceConsts &k, S &s, Ctx<F> &c, const Tic
     if (any(ts)) c.Tc.x = select(ts, c.Tc.x + count * EvalSpeedCurveL(k.curve[kCurveBurnoutRollover], c.vl.z), c.Tc.x);
 }
 
+// What the cars remember that handle as kOlderRadius and kOlderSlip (tw_state.h, kOlderTag). A burnout that is going on when a
+// trigger changes to one of these cars ends.
+template <class F> struct OlderMemory {
+    LaneI<F> bits, slipStart, slipTicks, steerTick;
+    F angle;
+};
+template <class F, class S> TW_INLINE OlderMemory<F> LoadOlder(const S &s) {
+    using I = LaneI<F>;
+    const auto word = [](F v) { return tw::math::as_int(v); };
+    const I tag = word(Ld<F>(s.brnNormal[0]));
+    const auto ok = IEq(tag & I(~0xFF), I(kOlderTag));
+    OlderMemory<F> m;
+    m.bits = select(ok, tag & I(0xFF), I(0));
+    m.angle = select(ok, Ld<F>(s.brnNormal[1]), F(0.0f));
+    m.slipStart = select(ok, word(Ld<F>(s.brnNormal[2])), I(-1));
+    m.slipTicks = select(ok, word(Ld<F>(s.brnCenter[0])), I(0));
+    m.steerTick = select(ok, word(Ld<F>(s.brnCenter[1])), I(-1));
+    return m;
+}
+template <class F, class S> TW_INLINE void StoreOlder(S &s, const Ctx<F> &c, LaneM<F> g, const OlderMemory<F> &m) {
+    using I = LaneI<F>;
+    const auto donut = g & IEq(LdI<F>(SF(s.brnPhase)), I(kCircularDrift));
+    StIM<F>(SF(s.brnPhase), donut, I(kTimedSpin));
+    StIM<F>(SF(s.brnStartMs), donut, c.T);
+    StM<F>(s.brnNormal[0], g, tw::math::as_float(m.bits | I(kOlderTag)));
+    StM<F>(s.brnNormal[1], g, m.angle);
+    StM<F>(s.brnNormal[2], g, tw::math::as_float(m.slipStart));
+    StM<F>(s.brnCenter[0], g, tw::math::as_float(m.slipTicks));
+    StM<F>(s.brnCenter[1], g, tw::math::as_float(m.steerTick));
+}
+// UpdateSlipMemory (handling.cpp:532-543) but for lastTick, of the lanes `m`, which slip.
+template <class F, class S> TW_INLINE void SlipMemory(const S &s, const Ctx<F> &c, LaneM<F> m, OlderMemory<F> &memory) {
+    const auto began = m & ~NzI<F>(LdI<F>(SF(s.slipActive)));
+    memory.slipStart = select(began, c.T, memory.slipStart);
+    memory.slipTicks = select(m, c.T - memory.slipStart, memory.slipTicks);
+}
+// A geared car on a map where another one handles as kOlderSlip.
+template <class F, class S> TW_NOINLINE_COLD void GearedSlipMemory(S &s, const Ctx<F> &c, LaneM<F> m) {
+    m = m & INe(LdI<F>(SF(s.brnPhase)), LaneI<F>(kCircularDrift));
+    if (!any(m)) return;
+    OlderMemory<F> memory = LoadOlder<F>(s);
+    SlipMemory<F>(s, c, m, memory);
+    StoreOlder<F>(s, c, m, memory);
+}
+
 // --- C12 ground forces (legacy_models.cpp:993-1070, handling.cpp:156-662) ----
 template <class F, class S>
 TW_INLINE void GroundForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, LaneM<F> water,
@@ -1003,6 +1050,7 @@ TW_INLINE void GroundForces(const CarForceConsts &k, S &s, Ctx<F> &c, const Tick
     // slip memory and accel blend
     I slipLast = select(g & slipSeen, T, LdI<F>(SF(s.slipLastTickMs)));
     StIM<F>(SF(s.slipLastTickMs), g, slipLast);
+    if (in.oldScale != nullptr && (k.changes & kCarSlipMemory) != 0u) GearedSlipMemory<F>(s, c, g & slipSeen);
     const auto mixM = IEq(T, slipLast) & cmp_gt(limit, F(kEps));
     F mix(1.0f);
     if (any(g & mixM))
@@ -1069,10 +1117,45 @@ TW_INLINE void GroundForces(const CarForceConsts &k, S &s, Ctx<F> &c, const Tick
     St3M<F>(s.localSpeedPrev, g, v);
 }
 
-// --- C12 of a car with the lateral handling: ComputeForcesModel3 (legacy_models.cpp:6-240) ------------------------
+// Forwards or backwards; `speed` in any direction.
+template <class F, class S> TW_INLINE LaneM<F> OlderReverse(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in,
+                                                            F speed, LaneM<F> g) {
+    const auto fw = NzI<F>(LdI<F>(SF(s.freewheel)));
+    auto rev = NzI<F>(LdI<F>(SF(s.reverse)));
+    const auto slow = cmp_lt(speed, F(k.reverseGearSpeedThreshold));
+    rev = (fw & rev) | (~fw & ((slow & cmp_lt(F(kGate), in.brake)) | (~slow & rev & ~cmp_gt(in.gas, F(kGate)))));
+    StIM<F>(SF(s.reverse), g, IOf<F>(rev));
+    Arm(c, g & rev, kArmReverse);
+    return rev;
+}
+
+// The drive less the brakes, within the car's top speeds; `speed` along the way it steers. Backwards only a car that wheels
+// freely has brakes, on the other pedal.
+template <class F, class S> TW_INLINE F OlderNet(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, F drive,
+                                                 F speed, const F *mat, LaneM<F> g, LaneM<F> &capped) {
+    const auto fw = NzI<F>(LdI<F>(SF(s.freewheel)));
+    const auto fwd = cmp_gt(speed, F(0.0f));
+    const auto bk = g & (fwd | (cmp_lt(speed, F(0.0f)) & fw));
+    F brake = select(fwd, (F(k.accelBase) + F(k.accelSpeedCoef) * speed) * in.brake,
+                     (F(k.accelBase) - F(k.accelSpeedCoef) * speed) * in.gas);
+    brake = select(bk, brake, F(0.0f));
+    const F cap = mat[2] * select(c.slipFlag, F(k.capSlipping), F(k.cap));
+    capped = bk & cmp_lt(cap, brake);
+    Arm(c, capped, kArmBrakeCap);
+    brake = select(capped, cap, brake);
+    brake = select(fwd, brake, -brake);
+    brake = select(fw & cmp_lt(FabsL(speed), F(1.0f)), brake * FabsL(speed), brake);
+    const auto over = cmp_lt(F(k.engineSpeedNorm) * mat[0], speed);
+    const auto under = cmp_lt(speed, F(-k.reverseSpeedNorm) * mat[0]);
+    Arm(c, g & (over | under), kArmLimiter);
+    return select(under, F(k.speedLimitForce), select(over, F(-k.speedLimitForce), drive - brake));
+}
+
+// --- C12 of the cars that are not geared: ComputeForcesModel3 and 5 (legacy_models.cpp:6-240, 535-830) --------------------
+// inWater: of kOlderSlip only, the others know no water.
 template <class F, class S>
-TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, F slopeA, F slopeB,
-                                    const F *mat, LaneM<F> g) {
+TW_NOINLINE_COLD void OlderForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, LaneM<F> inWater, F slopeA,
+                                  F slopeB, const F *mat, LaneM<F> g) {
     using I = LaneI<F>;
     const V3L<F> v = c.vl;
     const F maxSideCurve = EvalSpeedCurveL(k.curve[kCurveMaxSideFriction], v.z);
@@ -1082,7 +1165,7 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
         const auto cw = g & NzI<F>(LdI<F>(s.contact[w]));
         if (!any(cw)) continue;
         Suspension(k, s, c, w, cw);
-        if (!(k.lateralForceScale > 0.0f)) continue;
+        if (!(k.lateralForceScale > 0.0f) || k.older == kOlderSpringsOnly) continue;
         const I surf = LdI<F>(s.surface[w]) & I(31);
         const V3L<F> n = UnitNormalL<F>(s, w);
         const F s2 = n.y * n.y + n.x * n.x;
@@ -1105,15 +1188,11 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
         c.Tc.z = select(cw, c.Tc.z - roll * force.x, c.Tc.z);
     }
     SuspensionTorque(c, g);
+    if (k.older == kOlderSpringsOnly) return;
 
-    // forwards or backwards
     const F speed = tw::math::sqrt(len2l(v));
     const auto fw = NzI<F>(LdI<F>(SF(s.freewheel)));
-    auto rev = NzI<F>(LdI<F>(SF(s.reverse)));
-    const auto slow = cmp_lt(speed, F(k.reverseGearSpeedThreshold));
-    rev = (fw & rev) | (~fw & ((slow & cmp_lt(F(kGate), in.brake)) | (~slow & rev & ~cmp_gt(in.gas, F(kGate)))));
-    StIM<F>(SF(s.reverse), g, IOf<F>(rev));
-    Arm(c, g & rev, kArmReverse);
+    const auto rev = OlderReverse<F>(k, s, c, in, speed, g);
 
     // yaw torque, all four wheels
     const auto fast = cmp_lt(F(k.assistFullSpeed), speed);
@@ -1123,13 +1202,17 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
     const F cur = Ld<F>(SF(s.steerCur));
     F assist = ramp * cur * EvalSpeedCurveL(k.curve[kCurveSteerDriveTorque], v.z);
     assist = select(rev, -assist, assist);
-    F yaw(0.0f);
+    F yaw(0.0f), limit(0.0f), requested(0.0f);
+    auto slips = MaskFalse<F>();
     for (int w = 0; w < 4; ++w) {
         const float l = k.wheel[w].halfSpanSigned;
         F r = F(-k.lateralForceScale * 0.5f) * (v.x + c.wl.y * F(l));
         const F ar = FabsL(r);
         const auto clip = cmp_lt(maxSide, ar);
         Arm(c, g & clip, kArmYawSlip);
+        slips = slips | clip;
+        limit = select(clip, limit + maxSide, limit);
+        requested = select(clip, requested + ar, requested);
         r = select(clip, SgnDriveL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
         F t = F(k.sideToDriveTorque) * r;
         if (k.wheel[w].front)
@@ -1143,35 +1226,149 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
     const auto turbo = NzI<F>(LdI<F>(SF(s.trbType)));
     Arm(c, g & turbo, kArmTurbo);
     const F boost = select(turbo, Ld<F>(SF(s.trbScale)), F(0.0f));
-    F sideSlow = FabsL(F(k.lateralForceScale * 0.5f) * v.x);
-    sideSlow = select(cmp_lt(maxSide, sideSlow), maxSide, sideSlow);
-    const F pedals = mat[1] * in.gas + select(rev, F(-1.0f), F(0.0f)) * mat[1] * in.brake + boost;
-    F drive = (accel - F(k.slowDownScale) * sideSlow * FabsL(cur) * EvalSpeedCurveL(k.curve[kCurveSteerSlowDown], v.z)) * pedals;
+    const F pedals = mat[1] * in.gas + select(rev, F(-1.0f), F(0.0f)) * mat[1] * in.brake;
+    F drive;
+    if (k.older == kOlderSlip) {
+        const auto seen = g & slips;
+        const I slipLast = select(seen, c.T, LdI<F>(SF(s.slipLastTickMs)));
+        StIM<F>(SF(s.slipLastTickMs), g, slipLast);
+        OlderMemory<F> memory = LoadOlder<F>(s);
+        SlipMemory<F>(s, c, seen, memory);
+        const auto mixed = IEq(c.T, slipLast) & cmp_gt(limit, F(kEps));
+        const F mix = select(mixed, F(1.0f) - Clamp01L((requested - limit) / limit / F(k.slipRatioScale)), F(1.0f));
+        const auto steers = g & cmp_lt(F(kEps), FabsL(in.steer));
+        memory.steerTick = select(steers, c.T, memory.steerTick);
+        memory.bits = select(steers, (memory.bits & I(~kOlderSteerSlip)) | select(seen, I(kOlderSteerSlip), I(0)), memory.bits);
+        StoreOlder<F>(s, c, g, memory);
+        // turning slows it down for a while, but not one that slips
+        auto slowed = ULe(memory.steerTick, c.T) & ULt(c.T - memory.steerTick, I(static_cast<std::int32_t>(k.steerMemoryTicks)));
+        if (k.slipSlowDownEnabled != 0u) {
+            const I window(static_cast<std::int32_t>(k.slipSlowDownTicks));
+            slowed = slowed & ~NzI<F>(memory.bits & I(kOlderSteerSlip)) &
+                     ~(ULe(slipLast, c.T) & ULe(c.T - slipLast, select(ULt(window, memory.slipTicks), window, memory.slipTicks)));
+        }
+        const F slipAccel = F(k.slippingAccelScale) * EvalSpeedCurveL(k.curve[kCurveSlippingAccel], v.z);
+        drive = pedals * ((F(1.0f) - mix) * slipAccel + accel * mix) + accel * boost -
+                select(slowed, F(k.slowDownScale) * EvalSpeedCurveL(k.curve[kCurveSteerSlowDown], v.z), F(0.0f));
+    } else {
+        F sideSlow = FabsL(F(k.lateralForceScale * 0.5f) * v.x);
+        sideSlow = select(cmp_lt(maxSide, sideSlow), maxSide, sideSlow);
+        drive = (accel - F(k.slowDownScale) * sideSlow * FabsL(cur) * EvalSpeedCurveL(k.curve[kCurveSteerSlowDown], v.z)) * (pedals + boost);
+    }
     drive = select(fw, accel * boost, drive);
 
-    // brake; backwards only a car that wheels freely has one, on the other pedal
-    const auto fwd = cmp_gt(v.z, F(0.0f));
-    const auto bk = g & (fwd | (cmp_lt(v.z, F(0.0f)) & fw));
-    F brake = select(fwd, (F(k.accelBase) + F(k.accelSpeedCoef) * v.z) * in.brake, (F(k.accelBase) - F(k.accelSpeedCoef) * v.z) * in.gas);
-    brake = select(bk, brake, F(0.0f));
-    const F cap = mat[2] * select(c.slipFlag, F(k.capSlipping), F(k.cap));
-    const auto capped = bk & cmp_lt(cap, brake);
-    if (any(capped)) {
-        Arm(c, capped, kArmBrakeCap);
-        brake = select(capped, cap, brake);
+    auto capped = MaskFalse<F>();
+    const F along = OlderNet<F>(k, s, c, in, drive, v.z, mat, g, capped) * slopeB;
+    if (any(capped))
         for (int w = 0; w < 4; ++w) StIM<F>(s.slipping[w], capped, I(1));
-    }
-    brake = select(fwd, brake, -brake);
-    brake = select(fw & cmp_lt(FabsL(v.z), F(1.0f)), brake * FabsL(v.z), brake);
-
-    F net = drive - brake;
-    const auto over = cmp_lt(F(k.engineSpeedNorm) * mat[0], v.z);
-    const auto under = cmp_lt(v.z, F(-k.reverseSpeedNorm) * mat[0]);
-    Arm(c, g & (over | under), kArmLimiter);
-    net = select(under, F(k.speedLimitForce), select(over, F(-k.speedLimitForce), net));
-    const F along = net * slopeB;
     c.Fc.z = select(g, c.Fc.z + along + (F(-k.forceZScale) * c.Fl.z) / F(k.fsGrounded), c.Fc.z);
-    c.Tc.x = select(g, c.Tc.x - along * F(k.longitudinalTorque), c.Tc.x);
+    F pitch = along;
+    if (k.older == kOlderSlip) {
+        pitch = select(cmp_lt(F(k.slipTorqueCap), FabsL(along)), SgnL(along) * F(k.slipTorqueCap), along);
+        pitch = select(inWater, F(0.0f), pitch);
+        StIM<F>(SF(s.slipActive), g, IOf<F>(slips | capped));
+    }
+    c.Tc.x = select(g, c.Tc.x - pitch * F(k.longitudinalTorque), c.Tc.x);
+}
+
+// --- C12 of kOlderRadius: ComputeForcesModel4 (legacy_models.cpp:242-533) ---------------------------------------------------
+// It turns by a radius, and slides on at an angle once its brakes were too strong.
+template <class F, class S>
+TW_NOINLINE_COLD void RadiusForces(const CarForceConsts &k, S &s, Ctx<F> &c, const TickInT<F> &in, F h, F slopeA, F slopeB,
+                                   const F *mat, LaneM<F> g) {
+    using I = LaneI<F>;
+    const RadiusConsts &r = k.radius;
+    const V3L<F> v = c.vl;
+    for (int w = 0; w < 4; ++w) {
+        const auto cw = g & NzI<F>(LdI<F>(s.contact[w]));
+        if (any(cw)) Suspension(k, s, c, w, cw);
+    }
+    SuspensionTorque(c, g);
+    const F speed = tw::math::sqrt(len2l(v));
+    const auto rev = OlderReverse<F>(k, s, c, in, speed, g);
+    const F cur = Ld<F>(SF(s.steerCur));
+    const auto straight = cmp_lt(FabsL(cur), F(kEps));
+
+    OlderMemory<F> memory = LoadOlder<F>(s);
+    I phase = memory.bits & I(kOlderPhase);
+    const auto slid = NzI<F>(phase);
+    const auto capture = IEq(phase, I(kOlderDirect)) & straight;
+    phase = select(capture, I(kOlderCaptured), phase);
+    F kept = select(capture, tw::math::atan2(v.x, v.z), memory.angle);
+    const auto captured = IEq(phase, I(kOlderCaptured));
+    const F angle = select(captured, kept, select(IEq(phase, I(kOlderDirect)), -cur * F(r.angleFromInputScale), F(0.0f)));
+    const auto turn = tw::math::sincos(angle);
+    const F along = v.x * turn.sin + v.z * turn.cos;   // the speed the way it steers
+
+    // what holds it to the sides: across that way, and across the car (GetLateralFriction)
+    const auto hold = [&](F side) {
+        const F as = FabsL(side);
+        const F req = F(r.frictionLinear) * -side - side * as * F(r.frictionQuadratic);
+        const F most = EvalSpeedCurveL(k.curve[kCurveSideLimit], as) * (mat[3] * slopeA) *
+                       select(slid, F(r.slippingFrictionScale), F(1.0f));
+        return select(cmp_ge(most, FabsL(req)), req, select(cmp_lt(req, F(0.0f)), -most, most)) * F(0.5f);
+    };
+    const F steered = hold(v.x * turn.cos - v.z * turn.sin);
+    const F side = hold(v.x);
+    const F spin = c.wl.y;
+    F yaw = -spin * F(r.angularDampingLinear) - FabsL(spin) * spin * F(r.angularDampingQuadratic);
+
+    // ApplyModel4SteeringTorque
+    {
+        const F ak = FabsL(kept), ac = FabsL(cur);
+        const auto byAngle = captured & cmp_lt(F(kEps), ak) & cmp_lt(F(kEps), FabsL(F(r.capturedAngleRadiusScale)));
+        const auto byInput = ~byAngle & cmp_lt(F(kEps), ac);
+        const F curve = EvalSpeedCurveL(k.curve[kCurveSteerRadius], speed);
+        const F radius = select(byAngle, curve / (F(r.capturedAngleRadiusScale) * ak),
+                                curve * select(slid, F(r.inputRadiusScale), F(1.0f)));
+        const auto turns = (byAngle | byInput) & cmp_lt(F(kEps), radius);
+        const F way = select(cmp_gt(select(byAngle, kept, cur), F(0.0f)), F(-1.0f), F(1.0f)) * select(rev, F(-1.0f), F(1.0f));
+        const F torque = way * speed * F(r.torqueSpeedScale) * F(r.angularDampingLinear) * select(byAngle, F(1.0f), ac) / radius;
+        yaw = select(turns, yaw + torque, yaw);
+    }
+    c.Tc.y = select(g, c.Tc.y + yaw, c.Tc.y);
+
+    // ComputeModel4Drive
+    const F accel = EvalSpeedCurveL(k.curve[kCurveAccel], along);
+    const auto turbo = NzI<F>(LdI<F>(SF(s.trbType)));
+    Arm(c, g & turbo, kArmTurbo);
+    const F boost = select(turbo, Ld<F>(SF(s.trbScale)), F(0.0f));
+    const F pedals = mat[1] * in.gas + select(rev, F(-1.0f), F(0.0f)) * mat[1] * in.brake;
+    const F drive = accel * select(NzI<F>(LdI<F>(SF(s.freewheel))), boost, pedals + boost);
+    auto slides = MaskFalse<F>();
+    const F net = OlderNet<F>(k, s, c, in, drive, along, mat, g, slides) * slopeB;
+
+    // UpdateModel4RadiusState
+    {
+        const auto begins = ~slid & slides;
+        F turned = kept + F(r.capturedAngleRate) * cur * h;
+        turned = select(cmp_lt(F(r.angleLimit), FabsL(turned)), SgnL(turned) * F(r.angleLimit), turned);
+        const auto crossed = (NzI<F>(memory.bits & I(kOlderRight)) & cmp_lt(turned, F(0.0f))) |
+                             (NzI<F>(memory.bits & I(kOlderLeft)) & cmp_gt(turned, F(0.0f)));
+        const auto ends = slid & ((cmp_lt(FabsL(v.x), F(r.exitSideSpeedMax)) & straight) | crossed);
+        const auto goesOn = slid & ~ends;
+        kept = select(goesOn, turned, select(slid | begins, F(0.0f), kept));
+        const I way = select(begins, select(cmp_gt(cur, F(0.0f)), I(kOlderRight), I(kOlderLeft)),
+                             memory.bits & I(kOlderLeft | kOlderRight));
+        phase = select(begins, I(kOlderDirect), select(goesOn, phase, I(0)));
+        slides = begins | goesOn;
+        memory.bits = phase | way | (memory.bits & I(kOlderSteerSlip));
+        memory.angle = kept;
+        StoreOlder<F>(s, c, g, memory);
+    }
+    for (int w = 0; w < 4; ++w) StIM<F>(s.slipping[w], g, IOf<F>(slides));
+    StIM<F>(SF(s.slipActive), g, IOf<F>(slides));
+    c.Fc = Sel3(g, c.Fc + v3l(side + turn.cos * steered + net * turn.sin, F(0.0f), net * turn.cos - turn.sin * steered), c.Fc);
+    c.Tc.x = select(g, c.Tc.x - net * F(k.longitudinalTorque), c.Tc.x);
+}
+
+// Such a car in the air.
+template <class F, class S> TW_NOINLINE_COLD void OlderAir(const CarForceConsts &k, S &s, LaneM<F> m) {
+    using I = LaneI<F>;
+    if (k.older != kOlderRadius && k.older != kOlderSlip) return;
+    if (k.older == kOlderRadius)
+        for (int w = 0; w < 4; ++w) StIM<F>(s.slipping[w], m, I(0));
+    StIM<F>(SF(s.slipActive), m, I(0));
 }
 
 // --- C14 air control (feedback.cpp:355-463) ------------------------------------
@@ -1198,7 +1395,7 @@ TW_INLINE void AirControl(const CarForceConsts &k, S &s, Ctx<F> &c, const TickIn
         const auto strong = strongA | strongB;
         my = select(strongA | ~condA, w.y, my);
         F mx = w.x;
-        if (!IsLateral(k, in)) {
+        if (Older(k, in) == kGeared || Older(k, in) == kOlderSlip) {
             mx = select(cmp_lt(F(1.0e-5f), in.brake) & cmp_lt(F(0.0f), Ld<F>(s.airMem[0])), F(0.0f), w.x);   // the air brake
             StM<F>(s.airMem[0], wm, mx);
         }
@@ -1400,7 +1597,7 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
         const M em = c.live & ~fw;
         if (any(em)) {
             const F pedal = select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas);
-            if (IsLateral(k, in)) LateralEngine(k, s, c, pedal, h, em);
+            if (Older(k, in) != kGeared) OlderEngine(k, s, c, pedal, h, em);
             else Engine(k, s, c, pedal, h, em);
         }
         const M fwl = c.live & fw;
@@ -1495,16 +1692,23 @@ TW_INLINE void CarForcesT(const CarForceConsts &k, const WaterZone *water, S &s,
     // C11
     St3M<F>(s.localSpeedPrev, c.live, c.vl);
 
-    // C12 Model 6 (legacy_models.cpp:1073-1109), or Model 3 of a lateral car, which no water stops
-    const bool lateral = IsLateral(k, in);
-    if (lateral && any(gl)) LateralForces(k, s, c, in, slopeA, slopeB, mat, gl);
-    const M inWater = lateral ? MaskFalse<F>() : Water(k, water, s, c);
-    StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
+    // C12 Model 6 (legacy_models.cpp:1073-1109), or that of an older car; water stops only the geared cars and one of the others
+    const std::uint32_t older = Older(k, in);
+    const bool swims = older == kGeared || older == kOlderSlip;
+    const M inWater = swims ? Water(k, water, s, c) : MaskFalse<F>();
+    if (swims) StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
+    if (older != kGeared) {
+        if (any(gl)) {
+            if (older == kOlderRadius) RadiusForces(k, s, c, in, h, slopeA, slopeB, mat, gl);
+            else OlderForces(k, s, c, in, inWater, slopeA, slopeB, mat, gl);
+        }
+        OlderAir<F>(k, s, c.live & ~c.grounded);
+    }
     M dirt = MaskTrue<F>();
     for (int w = 0; w < 4; ++w) dirt = dirt & NzI<F>(LdI<F>(s.contact[w])) & IEq(LdI<F>(s.surface[w]), I(kMatDirt));
     const I phase0 = LdI<F>(SF(s.brnPhase));
-    const M dn = c.live & IEq(phase0, I(kCircularDrift));
-    const M nd = lateral ? MaskFalse<F>() : c.live & ~dn;
+    const M dn = older != kGeared ? MaskFalse<F>() : c.live & IEq(phase0, I(kCircularDrift));
+    const M nd = older != kGeared ? MaskFalse<F>() : c.live & ~dn;
     if (any(dn)) {                                           // EXIT DONUT: replaces the whole normal path
         Arm(c, dn, kArmDonut);
         DonutForces(k, s, c, in, inWater, dn);
@@ -1673,7 +1877,7 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
         const M em = c.live & ~fw;
         if (any(em)) {
             const F pedal = select(NzI<F>(LdI<F>(SF(s.reverse))), in.brake, in.gas);
-            if (IsLateral(k, in)) LateralEngine(k, s, c, pedal, h, em);
+            if (Older(k, in) != kGeared) OlderEngine(k, s, c, pedal, h, em);
             else Engine(k, s, c, pedal, h, em);
         }
         const M fwl = c.live & fw;
@@ -1717,11 +1921,14 @@ TW_INLINE void CarForcesAirT(const CarForceConsts &k, const WaterZone *water, S 
     c.sinD = F(0.0f);
     // C11
     St3M<F>(s.localSpeedPrev, c.live, c.vl);
-    // C12: water, burnout phases (not donut), EXIT NOGROUND (none of it for a lateral car)
-    const bool lateral = IsLateral(k, in);
-    const M inWater = lateral ? MaskFalse<F>() : Water(k, water, s, c);
-    StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
-    if (!lateral) {
+    // C12: water, burnout phases (not donut), EXIT NOGROUND (a car that is not geared has no burnouts)
+    const std::uint32_t older = Older(k, in);
+    const bool swims = older == kGeared || older == kOlderSlip;
+    const M inWater = swims ? Water(k, water, s, c) : MaskFalse<F>();
+    if (swims) StIM<F>(SF(s.inWater), c.live, IOf<F>(inWater));
+    if (older != kGeared) {
+        OlderAir<F>(k, s, c.live);
+    } else {
         const M nd = c.live;
         const M slipSeen = AdvanceBurnoutPhases<F>(k, s, c.T, nd);
         const I ph = LdI<F>(SF(s.brnPhase));

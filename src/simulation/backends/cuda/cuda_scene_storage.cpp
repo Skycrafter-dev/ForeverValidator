@@ -81,7 +81,12 @@ bool PackCudaScene(
             !AppendSection(source.surfaceMotions, bytes,
                            packed.surfaceMotions) ||
             !AppendSection(source.motionLinks, bytes,
-                           packed.motionLinks)) {
+                           packed.motionLinks) ||
+            !AppendSection(source.actorBlocks, bytes,
+                           packed.actorBlocks) ||
+            !AppendSection(source.surfaceNames, bytes,
+                           packed.surfaceNames) ||
+            !AppendSection(source.names, bytes, packed.names)) {
             return false;
         }
         packed.totalSize = bytes.size();

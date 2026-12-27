@@ -3,7 +3,9 @@
 #ifndef FOREVERVALIDATOR_HIP_EXACT_MATH_CUH
 #define FOREVERVALIDATOR_HIP_EXACT_MATH_CUH
 
+#if !defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
 #include <hip/hip_runtime.h>
+#endif
 
 #include <cstdint>
 

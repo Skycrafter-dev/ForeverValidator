@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "simulation/backends/cuda/cuda_race_scripts_layout.h"
 #include "simulation/backends/cuda/cuda_state_layout.h"
 
 namespace forevervalidator::simulation {
@@ -56,6 +57,9 @@ enum class CudaTimelineStatus : std::uint32_t {
 struct CudaCandidateTimelineInput {
     CudaCandidateState initialState{};
     std::vector<CudaControlTick> ticks;
+    // Only for a map with scripts; the inputs are for each tick.
+    CudaCandidateScripts scripts;
+    std::vector<ReplayScriptInputs> scriptInputs;
 };
 
 struct CudaCandidateTimelineOutput {
@@ -66,6 +70,7 @@ struct CudaCandidateTimelineOutput {
     std::uint32_t executedRespawnCount = 0u;
     CudaCandidateState finalState{};
     std::vector<CudaTimelineObservation> observations;
+    CudaCandidateScripts scripts;
 };
 
 struct CudaTimelineExecutionMetrics {
@@ -97,7 +102,9 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         const void *deviceScene,
         const void *deviceStaticConfiguration,
         const std::vector<CudaCandidateTimelineInput> &candidates,
-        bool cancellationRequested = false) noexcept;
+        bool cancellationRequested = false,
+        // Of the configuration, null for a map without scripts.
+        const CudaPackedRaceScripts *scripts = nullptr) noexcept;
 
 const char *CudaTimelineStatusName(CudaTimelineStatus status) noexcept;
 

@@ -476,6 +476,7 @@ set(TW_CORE_SOURCES
     "${TW_SRC}/fv/compile_moving_blocks.cpp"
     "${TW_SRC}/fv/compile_car.cpp"
     "${TW_SRC}/fv/compile_car_shapes.cpp"
+    "${TW_SRC}/fv/twin_script_physics.cpp"
     "${TW_SRC}/fv/twin_world_build.cpp"
     "${TW_SRC}/fv/import.cpp"
     # FV runtime clone <-> state words (A's import recipe). twin_harness also
@@ -636,10 +637,22 @@ target_include_directories(forevervalidator-twin-race-clips-tests PRIVATE
 target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervalidator_native forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
 foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass 13-magnets 13-speed-magnets 20-moving-block 20-moving-finish
-        20-trigger-curve 20-other-car 20-older-respawn)
+        20-trigger-curve 20-other-car 20-older-respawn 13-clip-script 13-clip-script-2)
     add_test(NAME forevervalidator-twin-race-clips-${name} COMMAND forevervalidator-twin-race-clips-tests
         "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
     set_tests_properties(forevervalidator-twin-race-clips-${name} PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
+endforeach()
+
+# Maps with scripts of version 2.0, the same way.
+add_executable(forevervalidator-twin-script-tests "${TW_REPO_ROOT}/tests/twin/twin_script_tests.cpp")
+target_include_directories(forevervalidator-twin-script-tests PRIVATE
+    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS})
+target_link_libraries(forevervalidator-twin-script-tests PRIVATE forevervalidator_native forevervalidator_core)
+forevervalidator_configure_target(forevervalidator-twin-script-tests)
+foreach(name 20-scripts 20-script-air 20-script-finish 20-script-give-up)
+    add_test(NAME forevervalidator-twin-${name} COMMAND forevervalidator-twin-script-tests
+        "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
+    set_tests_properties(forevervalidator-twin-${name} PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
 endforeach()
 
 # The per-candidate collision cache is result-invariant: replays tick by tick

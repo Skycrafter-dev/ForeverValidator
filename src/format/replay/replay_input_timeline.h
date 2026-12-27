@@ -6,6 +6,7 @@
 
 #include <limits>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,9 @@ enum class ReplayInputActionKind {
     RaceRunning,
     FinishLine,
     Respawn,
+    Horn,
+    TMUnlimiterKey1,
+    TMUnlimiterKey2,
 };
 
 enum class ReplayInputSwitchState {
@@ -90,9 +94,13 @@ struct ReplayInputEvent {
 struct ReplayInputMetadata {
     uint32_t durationMs = 0u;
     uint32_t validationSeed = 0u;
+    // Of the program that recorded it, like "TmForever.2.11.26".
+    std::string gameVersion;
     std::optional<int32_t> raceTimeMs;
     std::optional<uint32_t> respawnCount;
     std::optional<uint32_t> stuntScore;
+    // When the car passed checkpoints, lap lines and the finish.
+    std::vector<int32_t> checkpointTimesMs;
 };
 
 enum class ReplayInputProvenance {

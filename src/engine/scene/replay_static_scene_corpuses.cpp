@@ -61,6 +61,8 @@ bool ReplayStaticCorpus::Configure(
     body_.Corpus().SetScaledLocation(model.ScaledLocation());
     purpose = model.Purpose();
     installationOrder_ = installationOrder;
+    blockInstance_ = model.Provenance().blockInstanceId;
+    component_ = model.Provenance().componentIndex;
     if (model.ItemProperties().has_value()) {
         body_.Item().SetProperties(*model.ItemProperties());
         if (purpose == StaticScenePurpose::CheckpointTrigger) {
@@ -69,6 +71,7 @@ bool ReplayStaticCorpus::Configure(
     } else {
         body_.Item().ApplyBlockMobilDefaults();
     }
+    collisionCanReturn_ = model.CollisionCanReturn();
     mover_ = model.Mover();
     if (mover_.has_value()) {
         motionKeys_ = TMUnlimiterMotionKeys(*mover_->motion);
@@ -89,9 +92,62 @@ bool ReplayStaticCorpus::Moves() const {
 }
 
 void ReplayStaticCorpus::MoveTo(u32 clockMs) {
+    clockMs_ = clockMs;
     body_.Corpus().SetLocation(TMUnlimiterMovedLocation(
             motionKeys_, mover_->motion->wave, mover_->blockLocation,
             clockMs));
+}
+
+bool ReplayStaticCorpus::IsMainBody() const {
+    return blockInstance_.has_value() && component_ == 0u &&
+           (purpose == StaticScenePurpose::PlacedBlock ||
+            purpose == StaticScenePurpose::Clip);
+}
+
+bool SetSurfaceCollision(CPlugTree &tree, bool enabled) {
+    // Every tree above a surface follows it.
+    bool any = tree.Surface() != nullptr;
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (CPlugTree *child = tree.GetChild(index)) {
+            any = SetSurfaceCollision(*child, enabled) || any;
+        }
+    }
+    if (any) tree.SetCollisionEnabled(enabled);
+    return any;
+}
+
+CollidingSurfaces CountCollidingSurfaces(const CPlugTree &tree) {
+    CollidingSurfaces surfaces;
+    if (tree.Surface() != nullptr) {
+        surfaces.all = 1u;
+        surfaces.count = tree.AllowsSurfaceCollision() ? 1u : 0u;
+    }
+    for (u32 index = 0u; index < tree.GetChildCount(); ++index) {
+        if (const CPlugTree *child = tree.GetChild(index)) {
+            const CollidingSurfaces below = CountCollidingSurfaces(*child);
+            surfaces.all += below.all;
+            surfaces.count += below.count;
+        }
+    }
+    return surfaces;
+}
+
+void ReplayStaticCorpus::SetCollision(bool enabled) {
+    CPlugTree *tree = body_.CollisionTree();
+    if (tree != nullptr && (CountCollidingSurfaces(*tree).count != 0u) != enabled) {
+        SetSurfaceCollision(*tree, enabled);
+    }
+}
+
+void ReplayStaticCorpus::SetLocation(const GmIso4 *location) {
+    if (!mover_.has_value()) return;
+    if (location == nullptr && Moves()) {
+        MoveTo(clockMs_);
+    } else {
+        body_.Corpus().SetLocation(location != nullptr
+                                           ? *location
+                                           : mover_->blockLocation);
+    }
 }
 
 void ReplayStaticCorpus::DetachFromWorld() {
@@ -151,6 +207,13 @@ u32 ReplayStaticCorpus::RaceBlockIdForCheckpointBlock(
             : 0u;
 }
 
+CGameCtnBlock *ReplayStaticCorpus::CheckpointBlock(u32 raceBlockId) {
+    return IsRaceTriggerMobil() && checkpointIdentity.has_value() &&
+                   checkpointIdentity->raceBlockId == raceBlockId
+            ? checkpointTrigger.BlockOwner()
+            : nullptr;
+}
+
 bool ReplayStaticCorpus::IsCheckpoint() const {
     return checkpointIdentity.has_value() &&
            checkpointIdentity->raceRole == BlockRaceRole::Checkpoint;
@@ -168,6 +231,8 @@ bool ReplayStaticCorpus::OwnsTreeInAncestry(
 
 void ReplayStaticCorpusCollection::Clear() {
     moving_.clear();
+    mainBodies_.clear();
+    byBody_.clear();
     corpuses.clear();
 }
 
@@ -213,14 +278,35 @@ bool ReplayStaticCorpusCollection::
          corpuses) {
         corpus->InstallIntoZone(zone);
     }
+    LetCollide(true);
     zone.UpdateStaticCollisionTrees();
+    LetCollide(false);
     return true;
+}
+
+void ReplayStaticCorpusCollection::LetCollide(bool all) {
+    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+        if (corpus->CollisionCanReturn()) corpus->SetCollision(all);
+    }
 }
 
 void ReplayStaticCorpusCollection::MoveTo(u32 clockMs) {
     for (ReplayStaticCorpus *corpus : moving_) {
         corpus->MoveTo(clockMs);
     }
+}
+
+ReplayStaticCorpus *ReplayStaticCorpusCollection::MainBody(
+        u32 blockInstance) {
+    if (mainBodies_.empty()) {
+        for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+            if (corpus->IsMainBody()) {
+                mainBodies_.emplace(*corpus->BlockInstance(), corpus.get());
+            }
+        }
+    }
+    const auto found = mainBodies_.find(blockInstance);
+    return found != mainBodies_.end() ? found->second : nullptr;
 }
 
 u32 ReplayStaticCorpusCollection::Count() const {
@@ -257,6 +343,27 @@ u32 ReplayStaticCorpusCollection::CheckpointCount() const {
         count += corpus->IsCheckpoint() ? 1u : 0u;
     }
     return count;
+}
+
+const ReplayStaticCorpus *ReplayStaticCorpusCollection::Find(
+        const CHmsCorpus *body) const {
+    if (byBody_.empty()) {
+        for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+            byBody_.emplace(&corpus->Corpus(), corpus.get());
+        }
+    }
+    const auto found = byBody_.find(body);
+    return found != byBody_.end() ? found->second : nullptr;
+}
+
+CGameCtnBlock *ReplayStaticCorpusCollection::CheckpointBlock(
+        u32 raceBlockId) {
+    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
+        if (CGameCtnBlock *block = corpus->CheckpointBlock(raceBlockId)) {
+            return block;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<u32>
@@ -310,6 +417,10 @@ u32 ReplayDedicatedCollisionCorpusCollection::Count() const {
     return corpuses_.Count();
 }
 
+void ReplayDedicatedCollisionCorpusCollection::LetCollide(bool all) {
+    corpuses_.LetCollide(all);
+}
+
 ReplayStaticCorpus *ReplayDedicatedCollisionCorpusCollection::CorpusAt(
         u32 index) {
     return corpuses_.CorpusAt(index);
@@ -343,6 +454,10 @@ bool InstallReplaySceneCollisionCorpuses(
             ++dedicatedIndex;
         }
     }
+    staticCorpuses.LetCollide(true);
+    dedicatedCorpuses.LetCollide(true);
     zone.UpdateStaticCollisionTrees();
+    staticCorpuses.LetCollide(false);
+    dedicatedCorpuses.LetCollide(false);
     return true;
 }

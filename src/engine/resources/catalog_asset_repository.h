@@ -20,6 +20,8 @@ enum class CatalogConstructionZoneKind {
 };
 
 struct CatalogWaterZoneDefinition {
+    // The environment of a zone that is not the map's own.
+    std::optional<std::string> collection;
     std::string identifier;
     std::string blockInfoIdentifier;
     std::optional<std::string> clipIdentifier;

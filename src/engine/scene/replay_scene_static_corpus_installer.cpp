@@ -87,6 +87,9 @@ void SetChange(const ReplaySceneBlockPlacement &placement,
     if (const std::optional<TMUnlimiterBlockChange> &change =
                 placement.Block().Change()) {
         model.SetForwardLength(TMUnlimiterForwardLength(*change));
+        model.SetCollisionCanReturn(change->noCollision &&
+                                    change->version ==
+                                            ETMUnlimiterVersion::V20);
         if (change->motion != nullptr) {
             model.SetMover({change->motion, placement.WorldIso()});
         }

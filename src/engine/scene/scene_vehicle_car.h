@@ -23,6 +23,14 @@ void OrderWindowedValues(float &first, float &second, float period);
 class CSceneVehicleCarWheelSurfaceObserver;
 struct OptimizedCpuVehicleForceAccess;
 struct CudaVehicleCpuReferenceAccess;
+struct RaceScriptCarAccess;
+
+class CSceneVehicleCarContactObserver {
+public:
+  virtual ~CSceneVehicleCarContactObserver() = default;
+  // Before the car handles a contact. True when it shall not.
+  virtual bool TakeContact(CHmsPhysicalContact &contact) = 0;
+};
 
 class CSceneVehicleCar : public CSceneVehicle {
 public:
@@ -260,10 +268,12 @@ private:
   friend struct CSceneVehicleCarGearedEngineTestPeer;
   friend struct OptimizedCpuVehicleForceAccess;
   friend struct CudaVehicleCpuReferenceAccess;
+  friend struct RaceScriptCarAccess;
 
   std::optional<std::reference_wrapper<CSceneVehicleStruct>> vehicleStruct;
   std::optional<std::reference_wrapper<CSceneSoundSource>> turboSoundSource;
   CSceneVehicleCarWheelSurfaceObserver *wheelSurfaceObserver = nullptr;
+  CSceneVehicleCarContactObserver *contactObserver_ = nullptr;
   std::vector<SSimulationWheel> wheels;
   SControls controls;
   SFeedback feedback;
@@ -306,7 +316,7 @@ public:
   virtual void OtherVehiclePhysics(void);
   void UpdateParamsFromTuning(void) override;
   // The same for a car on the track, whose wheels may touch the ground.
-  void UpdateBodyFromTuning();
+  void UpdateBodyFromTuning(bool asOnGround);
   // Of the step before the last one.
   float PreviousForwardSpeed() const {
     return frameHistory.physicsPrevious.forwardSpeed;
@@ -339,6 +349,11 @@ public:
   void BindTurboSound(CSceneSoundSource &source, CHmsSoundSource &sound);
   void BindWheelSurfaceObserver(CSceneVehicleCarWheelSurfaceObserver &observer);
   void ClearWheelSurfaceObserver(void);
+  unsigned long GetWheelFromSurfaceTree(const CPlugTree *surfaceTree);
+  // Null for nobody. The car does not own it.
+  void SetContactObserver(CSceneVehicleCarContactObserver *observer) {
+    contactObserver_ = observer;
+  }
   bool WheelSurfaceObserverPreservesDynamics(void) const noexcept;
   RuntimeClone CaptureRuntimeClone(void) const;
   void CaptureRuntimeClone(RuntimeClone &clone) const;
@@ -426,7 +441,6 @@ protected:
                            int hasGroundMaterial,
                            CSceneVehicleMaterial::SBlendableVals *materialVals,
                            int &outSlipFlag, float &outSurfaceFeedback);
-  unsigned long GetWheelFromSurfaceTree(const CPlugTree *surfaceTree);
   int IsGroundContact();
   int IsAllWheelGroundContactId(uint8_t materialId);
   int IsGroundContactId(uint8_t materialId, GmVec3 &outPeerAxis,

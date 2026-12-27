@@ -64,6 +64,12 @@ public:
     GmVec3 BoostAxis() const;
     // A model that moves leaves WorldIso() from the first step on.
     void SetMover(TMUnlimiterMover mover);
+    // It has no collision now, but the race can give it back: the zone has to
+    // know its surfaces.
+    void SetCollisionCanReturn(bool canReturn) {
+        collisionCanReturn_ = canReturn;
+    }
+    bool CollisionCanReturn() const { return collisionCanReturn_; }
     const std::optional<TMUnlimiterMover> &Mover() const;
 
     void SetCheckpoint(
@@ -83,6 +89,7 @@ private:
     float forwardLength_ = 1.0f;
     std::optional<ScaledCorpusLocation> scaledLocation_;
     std::optional<TMUnlimiterMover> mover_;
+    bool collisionCanReturn_ = false;
     std::optional<CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity>
             checkpointIdentity_;
     std::optional<GmIso4> checkpointSpawnIso_;

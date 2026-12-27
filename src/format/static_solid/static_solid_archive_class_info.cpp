@@ -225,6 +225,7 @@ int CGameCtnReplayStaticSolidArchiveClassInfo::IsKnownNodeClass(u32 classId) {
   case TMNF_CLASS_CPlugSurface:
   case TMNF_CLASS_CPlugSurfaceGeom:
   case TMNF_CLASS_CPlugIndexBuffer:
+  case TMNF_CLASS_CPlugVertexStream:
   case TMNF_CLASS_CPlugMaterial:
   case TMNF_CLASS_CPlugMaterialCustom:
   case TMNF_CLASS_CPlugBitmap:
@@ -679,6 +680,9 @@ std::optional<u32> PlugChunkInfo(u32 classId, u32 chunkId) {
   }
   if (classId == TMNF_CLASS_CPlugIndexBuffer) {
     return chunkId == TMNF_CLASS_CPlugIndexBuffer ? 3u : 0u;
+  }
+  if (classId == TMNF_CLASS_CPlugVertexStream) {
+    return chunkId == TMNF_CLASS_CPlugVertexStream ? 3u : 0u;
   }
   if (classId == TMNF_CLASS_CPlugMaterial) {
     if (IsRequiredMaterialPayloadChunk(chunkId)) {

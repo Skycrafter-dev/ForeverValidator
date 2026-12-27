@@ -48,7 +48,7 @@ struct CudaCheckpointSlots {
     std::uint32_t count = 0u;
     std::uint32_t words[WordCount]{};
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
     __host__ __device__ bool Get(std::uint32_t index) const {
         return (words[index / WordBits] &
                 (1u << (index % WordBits))) != 0u;
@@ -146,7 +146,7 @@ struct CudaVehicleState {
     CSceneVehicleCar::SForceAccumulators forceAccumulators{};
 };
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
 namespace cuda::facts {
 
 __device__ inline std::uint32_t WheelCount(
@@ -262,6 +262,7 @@ struct CudaRaceClipState {
     std::uint16_t car = 0u;  // of the setup
     // ReplayVehicleSimulation::RuntimeClone::parkedSetups
     std::uint16_t parkedSetups[MaximumRaceCars] = {};
+    float distance = 0.0f;  // RaceClipProgress
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;
@@ -270,6 +271,7 @@ struct CudaRaceClipState {
         progress.started = started;
         progress.crossing = crossing;
         progress.waited = waited;
+        progress.distance = distance;
         return progress;
     }
     FV_RACE_CLIP_HD void SetProgress(const RaceClipProgress &progress) {
@@ -278,6 +280,7 @@ struct CudaRaceClipState {
         started = progress.started;
         crossing = progress.crossing;
         waited = progress.waited;
+        distance = progress.distance;
     }
 };
 

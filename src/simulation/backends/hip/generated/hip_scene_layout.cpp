@@ -9,10 +9,13 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 #include "engine/physics/collision/static_surface_placement.h"
+#include "engine/game/race_script_plan.h"
 #include "engine/scene/plug_solid.h"
+#include "engine/scene/replay_static_scene_corpuses.h"
 
 namespace forevervalidator::simulation {
 namespace {
@@ -414,6 +417,55 @@ struct Builder {
     std::uint32_t mover = HipSceneSurfaceMotion::Still;
     std::vector<tmunlimiter_motion::Key> keys;
     std::vector<GmIso4> links;
+    // The map's, or null.
+    const RaceScriptPlan *scripts = nullptr;
+    bool scriptsMoveIt = false;
+    std::unordered_set<std::uint32_t> mainBodies;
+
+    // What scripts may do to the model that is being added.
+    HipSceneBuildResult AddBlock(const StaticSceneModel &model,
+                                  CPlugTree *tree) {
+        scriptsMoveIt = false;
+        if (scripts == nullptr) return HipSceneBuildResult::Success;
+        const std::optional<std::uint32_t> placement =
+                model.Provenance().blockInstanceId;
+        HipSceneActorBlock block;
+        if (placement.has_value()) {
+            block.placement = *placement;
+            // The first one, as in ReplayStaticCorpusCollection::MainBody.
+            block.isMainBody =
+                    model.Provenance().componentIndex == 0u &&
+                                    (model.Purpose() ==
+                                             StaticScenePurpose::PlacedBlock ||
+                                     model.Purpose() ==
+                                             StaticScenePurpose::Clip) &&
+                                    mainBodies.insert(*placement).second
+                            ? 1u
+                            : 0u;
+        } else if (model.Purpose() != StaticScenePurpose::Decoration &&
+                   model.Purpose() != StaticScenePurpose::Environment) {
+            block.placement = HipSceneActorBlock::Unlisted;
+        }
+        output.actorBlocks.push_back(block);
+        if (block.isMainBody == 0u || tree == nullptr ||
+            !RaceScriptsChangeBlock(*scripts, block.placement)) {
+            return HipSceneBuildResult::Success;
+        }
+        scriptsMoveIt = model.Mover().has_value();
+        // Only what the zone takes in on the CPU can collide later
+        // (ReplayStaticCorpusCollection::LetCollide).
+        if (model.CollisionCanReturn()) {
+            SetSurfaceCollision(*tree, true);
+        } else if (scriptsMoveIt) {
+            // The zone looks at the tree of a moving body itself: off and on
+            // again would turn on more than there was.
+            const CollidingSurfaces colliding = CountCollidingSurfaces(*tree);
+            if (colliding.count != 0u && colliding.count != colliding.all) {
+                return HipSceneBuildResult::UnsupportedGeometry;
+            }
+        }
+        return HipSceneBuildResult::Success;
+    }
 
     void AddMover(const StaticSceneModel &model) {
         mover = HipSceneSurfaceMotion::Still;
@@ -459,6 +511,10 @@ struct Builder {
             bounds.SetMult(surface.localBounds, rest);
             surface.worldBounds =
                     SweptBounds(output.movers[mover], keys, bounds);
+            if (scriptsMoveIt) {
+                // Anywhere.
+                surface.worldBounds.halfExtents = {1.0e9f, 1.0e9f, 1.0e9f};
+            }
         }
         output.surfaceMotions.push_back(motion);
     }
@@ -625,6 +681,19 @@ struct Builder {
             return HipSceneBuildResult::UnsupportedGeometry;
         }
         AddSurfaceMotion(record);
+        if (scripts != nullptr) {
+            const CMwId *id = tree.MwGetId();
+            const char *name = id != nullptr ? id->GetString() : nullptr;
+            if (output.names.empty()) output.names.push_back(0u);
+            output.surfaceNames.push_back(
+                    name == nullptr || *name == 0
+                            ? 0u
+                            : static_cast<std::uint32_t>(output.names.size()));
+            if (output.surfaceNames.back() != 0u) {
+                output.names.insert(output.names.end(), name,
+                                    name + std::strlen(name) + 1u);
+            }
+        }
         ClearPadding(record);
         output.surfaces.push_back(record);
         return HipSceneBuildResult::Success;
@@ -739,6 +808,10 @@ struct Builder {
             return HipSceneBuildResult::PrototypeConstructionFailed;
         }
         CPlugTree *tree = solid->CollisionTree();
+        const HipSceneBuildResult block = AddBlock(model, tree);
+        if (block != HipSceneBuildResult::Success) {
+            return block;
+        }
         if (tree == nullptr) {
             return HipSceneBuildResult::Success;
         }
@@ -779,6 +852,11 @@ std::uint64_t ComputeHash(const HipHostScene &scene) {
         hash.Add(scene.surfaceMotions);
         hash.Add(scene.motionLinks);
     }
+    if (!scene.actorBlocks.empty()) {
+        hash.Add(scene.actorBlocks);
+        hash.Add(scene.surfaceNames);
+        hash.Add(scene.names);
+    }
     return hash.Value();
 }
 
@@ -799,6 +877,9 @@ void HipHostScene::Clear() noexcept {
     motionKeys.clear();
     surfaceMotions.clear();
     motionLinks.clear();
+    actorBlocks.clear();
+    surfaceNames.clear();
+    names.clear();
 }
 
 bool HipHostScene::Valid(
@@ -864,13 +945,18 @@ bool HipHostScene::Valid(
             return false;
         }
     }
+    if (!actorBlocks.empty() && (actorBlocks.size() != actors.size() ||
+                                 surfaceNames.size() != surfaces.size())) {
+        return false;
+    }
     return deterministicHash == ComputeHash(*this);
 }
 
 HipSceneBuildResult BuildHipHostScene(
         const StaticSceneModelCollection &source,
         HipHostScene *destination,
-        const HipSceneBuildLimits &limits) noexcept {
+        const HipSceneBuildLimits &limits,
+        const RaceScriptPlan *scripts) noexcept {
     if (destination == nullptr || !source.IsComplete() ||
         source.Empty()) {
         return HipSceneBuildResult::InvalidSource;
@@ -880,6 +966,7 @@ HipSceneBuildResult BuildHipHostScene(
         result.actors.reserve(std::min<std::size_t>(
                 source.Models().size(), limits.maximumActors));
         Builder builder{result, limits};
+        builder.scripts = scripts;
         for (std::uint32_t index = 0u;
              index < source.Models().size();
              ++index) {

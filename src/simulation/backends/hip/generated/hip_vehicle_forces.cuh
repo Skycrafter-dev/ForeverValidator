@@ -15,7 +15,6 @@ namespace forevervalidator::simulation::hip::vehicle {
 enum class ForceStatus : std::uint32_t {
     Success,
     UnsupportedWater,
-    UnsupportedHandlingModel,
     UnsupportedCircularBurnout,
     UnsupportedDirtSlide,
     MissingMaterial,
@@ -692,12 +691,14 @@ __device__ inline void ApplyFrictionForces(
         const GmVec3 &speed) {
     HipVehicleState &vehicle = candidate.vehicle;
     bool slipHandling = false;
+    bool slowsDownLater = false;
     if constexpr (
             Handling ==
                     HipHandlingSpecialization::GearedDriveDry ||
             Handling ==
                     HipHandlingSpecialization::GearedDriveWater) {
         slipHandling = true;
+        slowsDownLater = true;
     } else if constexpr (
             Handling == HipHandlingSpecialization::Generic) {
         slipHandling =
@@ -705,6 +706,9 @@ __device__ inline void ApplyFrictionForces(
                         CSceneVehicleCarHandlingModel_SlipResponse ||
                 hip::facts::Tuning(configuration).handlingModel ==
                         CSceneVehicleCarHandlingModel_GearedDrive;
+        slowsDownLater =
+                hip::facts::Tuning(configuration).handlingModel >=
+                        CSceneVehicleCarHandlingModel_SlipResponse;
     }
     if (slipHandling &&
         vehicle.controls.noGroundFrictionGuard &&
@@ -750,7 +754,7 @@ __device__ inline void ApplyFrictionForces(
             AddCentralForce(candidate, force);
         }
     }
-    if (!slipHandling) {
+    if (!slowsDownLater) {
         if (vehicle.contacts.lateralSlowDownContactActive) {
             const float scale = -tuning::EvaluateSpeed(
                     configuration,
@@ -1734,134 +1738,113 @@ struct Model6Result {
     int slipFlag = 0;
 };
 
-template <bool ReuseWheelPassInvariants>
-__device__ inline ForceStatus ComputeModel3Ground(
+// What a wheel's grip to the side does to a car (handling models 1 and 4).
+__device__ __forceinline__ ForceStatus WheelSideGrip(
         HipCandidatePhysicsState &candidate,
         const HipPackedStaticConfigurationHeader *configuration,
-        const GmVec3 &currentForce,
+        HipWheelState &wheel,
+        std::uint32_t index,
         float slopeA,
-        float slopeB,
         const GmVec3 &linearSpeed,
-        const GmVec3 &angularSpeed,
         float visualSteerYaw,
-        bool hasMaterial,
-        const VehicleMaterialBlendValues &material,
-        Model6Result &result) {
-    HipVehicleState &vehicle = candidate.vehicle;
-    const bool lateralHandling =
-            hip::facts::Tuning(configuration).handlingModel ==
-            static_cast<std::uint32_t>(
-                    CSceneVehicleCarHandlingModel_Lateral);
-    GmVec3 sharedWorldCenter{};
-    if constexpr (ReuseWheelPassInvariants) {
-        sharedWorldCenter = WorldCenterOfMass(candidate);
-    }
-    for (std::uint32_t index = 0u;
-         index < facts::WheelCount(vehicle); ++index) {
-        HipWheelState &wheel = vehicle.wheels.values[index];
-        WheelSuspensionForce<ReuseWheelPassInvariants>(
-                candidate, configuration, wheel, index,
-                sharedWorldCenter);
-        if (!wheel.realTime.contactPresent ||
-            !(hip::facts::Tuning(configuration).gearedDrive.
-                      lateralForceScale > 0.0f) ||
-            !lateralHandling) {
-            continue;
-        }
-        const VehicleMaterialDefinition *wheelMaterial =
-                Material(
-                        configuration,
-                        static_cast<std::uint32_t>(
-                                wheel.realTime.contactMaterial));
-        if (wheelMaterial == nullptr) {
-            return ForceStatus::MissingMaterial;
-        }
-        const float slipGrip = wheel.realTime.slipping
-                ? hip::facts::Tuning(configuration).gearedDrive.
-                          slippingSideFrictionScale
-                : 1.0f;
-        const float maximumSide =
-                wheelMaterial->blendableValues.w * slopeA *
-                tuning::EvaluateSpeed(
-                        configuration,
-                        HipTuningCurveId::
-                                MaxSideFrictionFromSpeed,
-                        linearSpeed.z) *
-                slipGrip;
-        GmVec3 lateral = {
-                wheel.realTime.accumulatedContactNormal.y,
-                -wheel.realTime.accumulatedContactNormal.x,
-                0.0f,
-        };
-        lateral = wheel_detail::NormalizeOr(
-                lateral, {1.0f, 0.0f, 0.0f},
-                VectorEpsilonSquared);
-        if (facts::WheelAxle(
+        int &slipFlag) {
+    const VehicleMaterialDefinition *wheelMaterial =
+            Material(
                     configuration,
-                    index) == VehicleWheelAxle::Front) {
-            const exact::SinCosResult sinCos =
-                    exact::SinCos(visualSteerYaw);
-            lateral = {
-                    sinCos.cosine * lateral.x,
-                    sinCos.cosine * lateral.y,
-                    -sinCos.sine +
-                            sinCos.cosine * lateral.z,
-            };
-        }
-        float sideForce =
-                -hip::facts::Tuning(configuration).gearedDrive.
-                         lateralForceScale *
-                0.5f *
-                ((linearSpeed.y * lateral.y +
-                  linearSpeed.x * lateral.x) +
-                 linearSpeed.z * lateral.z);
-        const float sideForceMagnitude = fabsf(sideForce);
-        if (!(maximumSide < sideForceMagnitude)) {
-            wheel.realTime.slipping = false;
-        } else {
-            const float capped =
-                    SignOfSideForce(sideForce) * maximumSide;
-            sideForce =
-                    (1.0f -
-                     hip::facts::Tuning(configuration).gearedDrive.
-                             sideFrictionSlipBlend) *
-                            capped +
-                    hip::facts::Tuning(configuration).gearedDrive.
-                            sideFrictionSlipBlend *
-                            sideForce;
-            wheel.realTime.slipping = true;
-        }
-        if (wheel.realTime.slipping) {
-            result.slipFlag = 1;
-        }
-        const GmVec3 lateralForce = {
-                lateral.x * sideForce,
-                lateral.y * sideForce,
-                lateral.z * sideForce,
+                    static_cast<std::uint32_t>(
+                            wheel.realTime.contactMaterial));
+    if (wheelMaterial == nullptr) {
+        return ForceStatus::MissingMaterial;
+    }
+    const float slipGrip = wheel.realTime.slipping
+            ? hip::facts::Tuning(configuration).gearedDrive.
+                      slippingSideFrictionScale
+            : 1.0f;
+    const float maximumSide =
+            wheelMaterial->blendableValues.w * slopeA *
+            tuning::EvaluateSpeed(
+                    configuration,
+                    HipTuningCurveId::
+                            MaxSideFrictionFromSpeed,
+                    linearSpeed.z) *
+            slipGrip;
+    GmVec3 lateral = {
+            wheel.realTime.accumulatedContactNormal.y,
+            -wheel.realTime.accumulatedContactNormal.x,
+            0.0f,
+    };
+    lateral = wheel_detail::NormalizeOr(
+            lateral, {1.0f, 0.0f, 0.0f},
+            VectorEpsilonSquared);
+    if (facts::WheelAxle(
+                configuration,
+                index) == VehicleWheelAxle::Front) {
+        const exact::SinCosResult sinCos =
+                exact::SinCos(visualSteerYaw);
+        lateral = {
+                sinCos.cosine * lateral.x,
+                sinCos.cosine * lateral.y,
+                -sinCos.sine +
+                        sinCos.cosine * lateral.z,
         };
-        AddCentralForce(candidate, lateralForce);
-        const float rollover =
-                -tuning::EvaluateSpeed(
-                        configuration,
-                        HipTuningCurveId::
-                                RolloverLateralFromSpeed,
-                        linearSpeed.z) *
-                slopeA *
-                tuning::Evaluate(
-                        configuration,
-                        HipTuningCurveId::
-                                RolloverLateralCoefficientFromAngle,
-                        fabsf(lateral.y));
-        AddTorque(candidate, {
-                lateralForce.z * rollover,
-                0.0f,
-                -rollover * lateralForce.x,
-        });
     }
-    if (!hasMaterial || !lateralHandling) {
-        return ForceStatus::Success;
+    float sideForce =
+            -hip::facts::Tuning(configuration).gearedDrive.
+                     lateralForceScale *
+            0.5f *
+            ((linearSpeed.y * lateral.y +
+              linearSpeed.x * lateral.x) +
+             linearSpeed.z * lateral.z);
+    const float sideForceMagnitude = fabsf(sideForce);
+    if (!(maximumSide < sideForceMagnitude)) {
+        wheel.realTime.slipping = false;
+    } else {
+        const float capped =
+                SignOfSideForce(sideForce) * maximumSide;
+        sideForce =
+                (1.0f -
+                 hip::facts::Tuning(configuration).gearedDrive.
+                         sideFrictionSlipBlend) *
+                        capped +
+                hip::facts::Tuning(configuration).gearedDrive.
+                        sideFrictionSlipBlend *
+                        sideForce;
+        wheel.realTime.slipping = true;
     }
+    if (wheel.realTime.slipping) {
+        slipFlag = 1;
+    }
+    const GmVec3 lateralForce = {
+            lateral.x * sideForce,
+            lateral.y * sideForce,
+            lateral.z * sideForce,
+    };
+    AddCentralForce(candidate, lateralForce);
+    const float rollover =
+            -tuning::EvaluateSpeed(
+                    configuration,
+                    HipTuningCurveId::
+                            RolloverLateralFromSpeed,
+                    linearSpeed.z) *
+            slopeA *
+            tuning::Evaluate(
+                    configuration,
+                    HipTuningCurveId::
+                            RolloverLateralCoefficientFromAngle,
+                    fabsf(lateral.y));
+    AddTorque(candidate, {
+            lateralForce.z * rollover,
+            0.0f,
+            -rollover * lateralForce.x,
+    });
+    return ForceStatus::Success;
+}
 
+// Which way the car's engine drives it, for the models before the geared
+// drive. Returns the car's speed.
+__device__ __forceinline__ float UpdateOlderGearDirection(
+        HipVehicleState &vehicle,
+        const GmVec3 &linearSpeed) {
     const float speedMagnitude = exact::Sqrt(
             (linearSpeed.y * linearSpeed.y +
              linearSpeed.x * linearSpeed.x) +
@@ -1880,6 +1863,25 @@ __device__ inline ForceStatus ComputeModel3Ground(
             vehicle.engine.useLowSpeedGateB = true;
         }
     }
+    return speedMagnitude;
+}
+
+struct SideSlip {
+    float limit = 0.0f;
+    float requested = 0.0f;
+    int seen = 0;
+};
+
+// How the wheels turn a car (handling models 1 and 4).
+__device__ __forceinline__ SideSlip ApplyWheelSideTorques(
+        HipCandidatePhysicsState &candidate,
+        const HipPackedStaticConfigurationHeader *configuration,
+        const GmVec3 &linearSpeed,
+        const GmVec3 &angularSpeed,
+        float speedMagnitude,
+        const VehicleMaterialBlendValues &material) {
+    HipVehicleState &vehicle = candidate.vehicle;
+    SideSlip slip;
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         HipWheelState &wheel = vehicle.wheels.values[index];
@@ -1919,6 +1921,9 @@ __device__ inline ForceStatus ComputeModel3Ground(
                          lateralForceScale *
                 0.5f * wheelSideSpeed;
         if (maximumSide < fabsf(sideForce)) {
+            slip.limit += maximumSide;
+            slip.requested += fabsf(sideForce);
+            slip.seen = 1;
             const float blended =
                     (1.0f -
                      hip::facts::Tuning(configuration).gearedDrive.
@@ -1960,6 +1965,59 @@ __device__ inline ForceStatus ComputeModel3Ground(
                 candidate,
                 {0.0f, sideTorque * halfTrack, 0.0f});
     }
+    return slip;
+}
+
+template <bool ReuseWheelPassInvariants>
+__device__ inline ForceStatus ComputeModel3Ground(
+        HipCandidatePhysicsState &candidate,
+        const HipPackedStaticConfigurationHeader *configuration,
+        const GmVec3 &currentForce,
+        float slopeA,
+        float slopeB,
+        const GmVec3 &linearSpeed,
+        const GmVec3 &angularSpeed,
+        float visualSteerYaw,
+        bool hasMaterial,
+        const VehicleMaterialBlendValues &material,
+        Model6Result &result) {
+    HipVehicleState &vehicle = candidate.vehicle;
+    const bool lateralHandling =
+            hip::facts::Tuning(configuration).handlingModel ==
+            static_cast<std::uint32_t>(
+                    CSceneVehicleCarHandlingModel_Lateral);
+    GmVec3 sharedWorldCenter{};
+    if constexpr (ReuseWheelPassInvariants) {
+        sharedWorldCenter = WorldCenterOfMass(candidate);
+    }
+    for (std::uint32_t index = 0u;
+         index < facts::WheelCount(vehicle); ++index) {
+        HipWheelState &wheel = vehicle.wheels.values[index];
+        WheelSuspensionForce<ReuseWheelPassInvariants>(
+                candidate, configuration, wheel, index,
+                sharedWorldCenter);
+        if (!wheel.realTime.contactPresent ||
+            !(hip::facts::Tuning(configuration).gearedDrive.
+                      lateralForceScale > 0.0f) ||
+            !lateralHandling) {
+            continue;
+        }
+        const ForceStatus status = WheelSideGrip(
+                candidate, configuration, wheel, index, slopeA,
+                linearSpeed, visualSteerYaw, result.slipFlag);
+        if (status != ForceStatus::Success) {
+            return status;
+        }
+    }
+    if (!hasMaterial || !lateralHandling) {
+        return ForceStatus::Success;
+    }
+
+    const float speedMagnitude =
+            UpdateOlderGearDirection(vehicle, linearSpeed);
+    static_cast<void>(ApplyWheelSideTorques(
+            candidate, configuration, linearSpeed, angularSpeed,
+            speedMagnitude, material));
 
     const float accelerationBase =
             tuning::EvaluateSpeed(
@@ -2094,6 +2152,440 @@ __device__ inline ForceStatus ComputeModel3Ground(
                             groundedSolidFeedback1),
     });
     return ForceStatus::Success;
+}
+
+struct OlderModelResult {
+    ForceStatus status = ForceStatus::Success;
+    Model6Result result{};
+};
+
+struct SideFriction {
+    float force = 0.0f;
+    bool slipping = false;
+};
+
+// CSceneVehicleCar::GetLateralFriction
+__device__ inline SideFriction LateralFriction(
+        const HipPackedStaticConfigurationHeader *configuration,
+        const GmVec3 &linearSpeed,
+        const GmVec3 &direction,
+        const VehicleMaterialBlendValues &material,
+        float slopeA,
+        bool alreadySlipping) {
+    const ReplayVehicleRadiusSteeringTuning &steering =
+            hip::facts::Tuning(configuration).radiusSteering;
+    const float sideSpeed =
+            linearSpeed.y * direction.y + direction.x * linearSpeed.x +
+            linearSpeed.z * direction.z;
+    const float speed = fabsf(sideSpeed);
+    const float requested =
+            steering.lateralFrictionLinear * -sideSpeed -
+            sideSpeed * speed * steering.lateralFrictionQuadratic;
+    const float slipScale =
+            alreadySlipping ? steering.slippingFrictionScale : 1.0f;
+    const float maximum =
+            tuning::EvaluateSpeed(
+                    configuration,
+                    HipTuningCurveId::RadiusSteeringMaxFrictionFromSpeed,
+                    speed) *
+            (material.w * slopeA) * slipScale;
+    if (maximum >= fabsf(requested)) {
+        return {requested, false};
+    }
+    return {maximum * (requested < 0.0f ? -1.0f : 1.0f), true};
+}
+
+// What holds a car of the older models back. `direction` is the speed along
+// the way it steers.
+__device__ inline float OlderOpposingForce(
+        const HipVehicleState &vehicle,
+        const HipPackedStaticConfigurationHeader *configuration,
+        float speed,
+        float materialLimit,
+        int slipFlag,
+        bool &limited) {
+    const auto &drive = hip::facts::Tuning(configuration).gearedDrive;
+    const float cap =
+            materialLimit * (slipFlag == 0
+                                     ? drive.forwardAccelCap
+                                     : drive.forwardAccelCapWhenSlipping);
+    limited = false;
+    float opposing = 0.0f;
+    if (speed > 0.0f) {
+        opposing = (drive.forwardAccelBase +
+                    drive.forwardAccelSpeedCoef * speed) *
+                   vehicle.controls.lowSpeedGateB;
+        if (cap < opposing) {
+            opposing = cap;
+            limited = true;
+        }
+    }
+    if (speed < 0.0f && vehicle.controls.forcedLowSpeedFriction) {
+        opposing = (drive.forwardAccelBase -
+                    drive.forwardAccelSpeedCoef * speed) *
+                   vehicle.controls.lowSpeedGateA;
+        if (cap < opposing) {
+            opposing = cap;
+            limited = true;
+        }
+        opposing = -opposing;
+    }
+    if (vehicle.controls.forcedLowSpeedFriction && fabsf(speed) < 1.0f) {
+        opposing *= fabsf(speed);
+    }
+    return opposing;
+}
+
+// The drive less what opposes it, within the car's top speeds.
+__device__ inline float OlderNetForce(
+        const HipPackedStaticConfigurationHeader *configuration,
+        float speed,
+        float materialSpeed,
+        float driveForce,
+        float opposing) {
+    const auto &tuning = hip::facts::Tuning(configuration);
+    float net = driveForce - opposing;
+    if (tuning.engineSpeedNorm * materialSpeed < speed) {
+        net = -tuning.gearedDrive.speedLimitForce;
+    }
+    if (speed < -(tuning.gearedDrive.reverseSpeedNorm * materialSpeed)) {
+        net = tuning.gearedDrive.speedLimitForce;
+    }
+    return net;
+}
+
+// CSceneVehicleCar::ComputeForcesModel4 (handling model 3) and
+// ComputeForcesModel5 (4). No car of the game drives with them; TMUnlimiter
+// can choose them, and old tunings of the Island and Coast cars have them. Out
+// of line, so that they stay out of the way of the others.
+template<typename Candidate>
+__device__ __noinline__ OlderModelResult ComputeModel4(
+        Candidate &candidate,
+        const HipPackedStaticConfigurationHeader *configuration,
+        float dt,
+        float slopeA,
+        float slopeB,
+        GmVec3 linearSpeed,
+        GmVec3 angularSpeed,
+        bool hasMaterial,
+        VehicleMaterialBlendValues material) {
+    HipVehicleState &vehicle = candidate.vehicle;
+    CSceneVehicleCar::SRadiusSteeringState &radius = vehicle.radiusSteering;
+    const auto &tuning = hip::facts::Tuning(configuration);
+    const ReplayVehicleRadiusSteeringTuning &steering =
+            tuning.radiusSteering;
+    OlderModelResult out;
+    for (std::uint32_t index = 0u; index < facts::WheelCount(vehicle);
+         ++index) {
+        WheelSuspensionForce(
+                candidate, configuration, vehicle.wheels.values[index],
+                index);
+    }
+    const bool wasActive =
+            radius.phase != CSceneVehicleCarRadiusSteeringPhase_Idle;
+    bool slipSeen = false;
+    if (hasMaterial) {
+        const float speedMagnitude =
+                UpdateOlderGearDirection(vehicle, linearSpeed);
+        const float input = vehicle.controls.currentSteering;
+        if (radius.phase ==
+                    CSceneVehicleCarRadiusSteeringPhase_DirectInput &&
+            fabsf(input) < ScalarEpsilon) {
+            radius.phase =
+                    CSceneVehicleCarRadiusSteeringPhase_CapturedSlipAngle;
+            radius.steerAngle =
+                    exact::Atan2(linearSpeed.x, linearSpeed.z);
+        }
+        const bool captured =
+                radius.phase ==
+                CSceneVehicleCarRadiusSteeringPhase_CapturedSlipAngle;
+        float steerAngle = 0.0f;
+        if (radius.phase ==
+            CSceneVehicleCarRadiusSteeringPhase_DirectInput) {
+            steerAngle = -input * steering.steerAngleFromInputScale;
+        } else if (captured) {
+            steerAngle = radius.steerAngle;
+        }
+        const exact::SinCosResult angle = exact::SinCos(steerAngle);
+        const GmVec3 steeredSide{angle.cosine, 0.0f, -angle.sine};
+        const float forwardSpeed = linearSpeed.x * angle.sine +
+                                   linearSpeed.z * angle.cosine;
+
+        const float steered =
+                LateralFriction(
+                        configuration, linearSpeed, steeredSide, material,
+                        slopeA, wasActive)
+                        .force *
+                0.5f;
+        const float side =
+                LateralFriction(
+                        configuration, linearSpeed, {1.0f, 0.0f, 0.0f},
+                        material, slopeA, wasActive)
+                        .force *
+                0.5f;
+        AddCentralForce(
+                candidate,
+                {steeredSide.x * steered, steeredSide.y * steered,
+                 steeredSide.z * steered});
+        AddCentralForce(candidate, {side, 0.0f, 0.0f});
+        AddTorque(
+                candidate,
+                {0.0f,
+                 -angularSpeed.y * steering.angularDampingLinear -
+                         fabsf(angularSpeed.y) * angularSpeed.y *
+                                 steering.angularDampingQuadratic,
+                 0.0f});
+
+        // ApplyModel4SteeringTorque
+        const float reverse =
+                !vehicle.engine.useLowSpeedGateB ? 1.0f : -1.0f;
+        float turn = 0.0f;
+        if (captured && fabsf(radius.steerAngle) > ScalarEpsilon &&
+            fabsf(steering.capturedAngleRadiusScale) > ScalarEpsilon) {
+            const float turnRadius = exact::Divide(
+                    tuning::EvaluateSpeed(
+                            configuration,
+                            HipTuningCurveId::RadiusSteeringRadiusFromSpeed,
+                            fabsf(speedMagnitude)),
+                    steering.capturedAngleRadiusScale *
+                            fabsf(radius.steerAngle));
+            if (turnRadius > ScalarEpsilon) {
+                const float sign = radius.steerAngle > 0.0f ? 1.0f : -1.0f;
+                turn = exact::Divide(
+                        -(sign * reverse) * speedMagnitude *
+                                steering.steerTorqueSpeedScale *
+                                steering.angularDampingLinear,
+                        turnRadius);
+            }
+        } else if (fabsf(input) > ScalarEpsilon) {
+            const float turnRadius =
+                    tuning::EvaluateSpeed(
+                            configuration,
+                            HipTuningCurveId::RadiusSteeringRadiusFromSpeed,
+                            fabsf(speedMagnitude)) *
+                    (wasActive ? steering.inputSteerRadiusScale : 1.0f);
+            if (turnRadius > ScalarEpsilon) {
+                const float sign = input > 0.0f ? 1.0f : -1.0f;
+                turn = exact::Divide(
+                        -(sign * reverse) * speedMagnitude *
+                                steering.steerTorqueSpeedScale *
+                                steering.angularDampingLinear *
+                                fabsf(input),
+                        turnRadius);
+            }
+        }
+        if (turn != 0.0f) {
+            AddTorque(candidate, {0.0f, turn, 0.0f});
+        }
+
+        // ComputeModel4Drive
+        const float acceleration = tuning::EvaluateSpeed(
+                configuration, HipTuningCurveId::SlipResponseAccelFromSpeed,
+                forwardSpeed, true);
+        const bool turbo = vehicle.turbo.type !=
+                           CSceneVehicleCar::ETurboType_Inactive;
+        float driveForce =
+                acceleration *
+                (material.y * vehicle.controls.lowSpeedGateA +
+                 material.y *
+                         (vehicle.engine.useLowSpeedGateB ? -1.0f : 0.0f) *
+                         vehicle.controls.lowSpeedGateB +
+                 (turbo ? vehicle.turbo.impulseScale : 0.0f));
+        if (vehicle.controls.forcedLowSpeedFriction) {
+            driveForce = turbo ? acceleration * vehicle.turbo.impulseScale
+                               : 0.0f;
+        }
+        const float opposing = OlderOpposingForce(
+                vehicle, configuration, forwardSpeed, material.z, 0,
+                slipSeen);
+
+        // UpdateModel4RadiusState
+        if (!wasActive) {
+            if (slipSeen) {
+                radius.steerAngle = 0.0f;
+                radius.phase =
+                        CSceneVehicleCarRadiusSteeringPhase_DirectInput;
+                radius.previousSteerSign = input > 0.0f ? 1.0f : -1.0f;
+            }
+        } else {
+            radius.steerAngle +=
+                    steering.capturedAngleRate * input * dt;
+            if (fabsf(radius.steerAngle) > steering.steerAngleLimit) {
+                radius.steerAngle = SignNonNegative(radius.steerAngle) *
+                                    steering.steerAngleLimit;
+            }
+            const bool crossedZero =
+                    (radius.previousSteerSign > 0.0f &&
+                     radius.steerAngle < 0.0f) ||
+                    (radius.previousSteerSign < 0.0f &&
+                     radius.steerAngle > 0.0f);
+            slipSeen = !((fabsf(linearSpeed.x) <
+                                  steering.captureExitSideSpeedMax &&
+                          fabsf(input) < ScalarEpsilon) ||
+                         crossedZero);
+            if (!slipSeen) {
+                radius.steerAngle = 0.0f;
+                radius.phase = CSceneVehicleCarRadiusSteeringPhase_Idle;
+            }
+        }
+
+        // ApplyModel4LongitudinalForce
+        out.result.surfaceFeedback = opposing;
+        const float along =
+                OlderNetForce(
+                        configuration, forwardSpeed, material.x, driveForce,
+                        opposing) *
+                slopeB;
+        AddCentralForce(
+                candidate,
+                {along * angle.sine, 0.0f, along * angle.cosine});
+        AddTorque(
+                candidate,
+                {-along * tuning.slipResponse.longitudinalTorqueScale, 0.0f,
+                 0.0f});
+    }
+    for (std::uint32_t index = 0u; index < facts::WheelCount(vehicle);
+         ++index) {
+        vehicle.wheels.values[index].realTime.slipping = slipSeen;
+    }
+    vehicle.slipMemory.active = slipSeen;
+    return out;
+}
+
+template<typename Candidate>
+__device__ __noinline__ OlderModelResult ComputeModel5(
+        Candidate &candidate,
+        const HipPackedStaticConfigurationHeader *configuration,
+        GmVec3 currentForce,
+        float slopeA,
+        float slopeB,
+        GmVec3 linearSpeed,
+        GmVec3 angularSpeed,
+        float visualSteerYaw,
+        bool hasMaterial,
+        VehicleMaterialBlendValues material) {
+    HipVehicleState &vehicle = candidate.vehicle;
+    CSceneVehicleCar::SSlipMemoryState &memory = vehicle.slipMemory;
+    const auto &tuning = hip::facts::Tuning(configuration);
+    OlderModelResult out;
+    const bool inWater =
+            ApplyWaterForces(candidate, configuration, currentForce) != 0;
+    vehicle.controls.noGroundFrictionGuard = inWater;
+
+    // ApplyModel5ContactForces
+    for (std::uint32_t index = 0u; index < facts::WheelCount(vehicle);
+         ++index) {
+        HipWheelState &wheel = vehicle.wheels.values[index];
+        WheelSuspensionForce(candidate, configuration, wheel, index);
+        if (!wheel.realTime.contactPresent ||
+            !(tuning.gearedDrive.lateralForceScale > 0.0f)) {
+            continue;
+        }
+        out.status = WheelSideGrip(
+                candidate, configuration, wheel, index, slopeA, linearSpeed,
+                visualSteerYaw, out.result.slipFlag);
+        if (out.status != ForceStatus::Success) {
+            return out;
+        }
+    }
+    if (!hasMaterial) {
+        memory.active = false;
+        return out;
+    }
+
+    const float speedMagnitude =
+            UpdateOlderGearDirection(vehicle, linearSpeed);
+    const SideSlip slip = ApplyWheelSideTorques(
+            candidate, configuration, linearSpeed, angularSpeed,
+            speedMagnitude, material);
+
+    // ComputeModel5DriveForce
+    const std::uint32_t tick = candidate.world.tickTimeMs;
+    const ReplayVehicleSlipResponseTuning &response = tuning.slipResponse;
+    UpdateSlipMemory(vehicle, tick, slip.seen);
+    const float mix = SlipAccelerationMix(
+            vehicle, configuration, tick, slip.limit, slip.requested);
+    const float whenSlipping =
+            response.slippingAccelScale *
+            tuning::EvaluateSpeed(
+                    configuration,
+                    HipTuningCurveId::SlipResponseSlippingAccelFromSpeed,
+                    linearSpeed.z);
+    const float accelerationBase = tuning::EvaluateSpeed(
+            configuration, HipTuningCurveId::SlipResponseAccelFromSpeed,
+            linearSpeed.z);
+    const float acceleration =
+            (1.0f - mix) * whenSlipping + accelerationBase * mix;
+    if (fabsf(vehicle.controls.steeringControl) > ScalarEpsilon) {
+        memory.steeringMemoryTick = tick;
+        memory.steeringMemorySlip = slip.seen != 0;
+    }
+    float slowdown = 0.0f;
+    if (memory.steeringMemoryTick <= tick &&
+        tick - memory.steeringMemoryTick < response.steeringMemoryTicks) {
+        slowdown = memory.steeringMemorySlip == 0 ||
+                                   !response.slipSlowdownEnabled
+                           ? 1.0f
+                           : 0.0f;
+    }
+    const std::uint32_t window =
+            response.slipSlowdownTicks < memory.elapsedTicks
+                    ? response.slipSlowdownTicks
+                    : memory.elapsedTicks;
+    if (response.slipSlowdownEnabled && memory.lastTick <= tick &&
+        tick - memory.lastTick <= window) {
+        slowdown = 0.0f;
+    }
+    const bool turbo =
+            vehicle.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
+    float driveForce =
+            (material.y * vehicle.controls.lowSpeedGateA +
+             material.y * (vehicle.engine.useLowSpeedGateB ? -1.0f : 0.0f) *
+                     vehicle.controls.lowSpeedGateB) *
+                    acceleration +
+            accelerationBase * (turbo ? vehicle.turbo.impulseScale : 0.0f) -
+            tuning.steering.slowDownScale * slowdown *
+                    tuning::EvaluateSpeed(
+                            configuration,
+                            HipTuningCurveId::SteerSlowDownFromSpeed,
+                            linearSpeed.z);
+    if (vehicle.controls.forcedLowSpeedFriction) {
+        driveForce = turbo ? accelerationBase * vehicle.turbo.impulseScale
+                           : 0.0f;
+    }
+
+    // ApplyModel5LongitudinalForce
+    bool limited = false;
+    const float opposing = OlderOpposingForce(
+            vehicle, configuration, linearSpeed.z, material.z,
+            out.result.slipFlag, limited);
+    if (limited) {
+        MarkAllWheelsSlipping(vehicle);
+    }
+    out.result.surfaceFeedback = opposing;
+    const float along =
+            OlderNetForce(
+                    configuration, linearSpeed.z, material.x, driveForce,
+                    opposing) *
+            slopeB;
+    AddCentralForce(candidate, {0.0f, 0.0f, along});
+    if (!inWater) {
+        const float torque =
+                response.rolloverTorqueCap < fabsf(along)
+                        ? SignNonNegative(along) * response.rolloverTorqueCap
+                        : along;
+        AddTorque(
+                candidate,
+                {-torque * response.longitudinalTorqueScale, 0.0f, 0.0f});
+    }
+    AddCentralForce(
+            candidate,
+            {0.0f, 0.0f,
+             exact::Divide(
+                     -tuning.gearedDrive.forceZScale * currentForce.z,
+                     tuning.bodyAirResponse.groundedSolidFeedback1)});
+    memory.active = slip.seen != 0 || limited;
+    return out;
 }
 
 __device__ inline float SignedAngle(
@@ -3187,25 +3679,6 @@ __device__ inline ForceStatus ComputeForcesModel6(
         force_detail::SetZeroDynamics(candidate);
         return ForceStatus::Success;
     }
-    bool legacyHandling = false;
-    if constexpr (Handling == HipHandlingSpecialization::Generic) {
-        legacyHandling =
-                hip::facts::Tuning(configuration).handlingModel ==
-                        static_cast<std::uint32_t>(
-                                CSceneVehicleCarHandlingModel_Standard) ||
-                hip::facts::Tuning(configuration).handlingModel ==
-                        static_cast<std::uint32_t>(
-                                CSceneVehicleCarHandlingModel_Lateral);
-        if (!legacyHandling &&
-            hip::facts::Tuning(configuration).handlingModel !=
-                    static_cast<std::uint32_t>(
-                            CSceneVehicleCarHandlingModel_GearedDrive)) {
-            return ForceStatus::UnsupportedHandlingModel;
-        }
-    } else if constexpr (
-            Handling == HipHandlingSpecialization::Legacy) {
-        legacyHandling = true;
-    }
     force_detail::CreateFakeContacts(
             candidate, configuration);
     hip::vehicle::IntegrateVehiclePrefix<
@@ -3226,21 +3699,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
             ? 0.0f
             : hip::facts::Tuning(configuration).bodyAirResponse.
                       airborneSolidFeedback0;
-    candidate.body.parameters.mass =
-            candidate.body.physicalParameters.mass;
-    candidate.body.parameters.bodyInertiaLike =
-            candidate.body.physicalParameters.impulseInertia;
-    candidate.body.parameters.linearDampingScale =
-            candidate.body.physicalParameters.linearFluidFriction;
-    candidate.body.parameters.angularDampingScale =
-            candidate.body.physicalParameters.physicalResponseCoefA;
-    candidate.body.parameters.maxStepDistance =
-            candidate.body.physicalParameters.physicalResponseCoefB;
-    candidate.body.parameters.forceScale =
-            candidate.body.physicalParameters.
-                    vehicleContactFeedbackScale;
-    candidate.body.parameters.localCenterOfMass =
-            candidate.body.physicalParameters.localCenterOfMass;
+    dynamics::RefreshBodyParameters(candidate);
 
     GmVec3 linearSpeed = force_detail::WorldToLocal(
             candidate.body, candidate.body.current.linearSpeed);
@@ -3301,7 +3760,30 @@ __device__ inline ForceStatus ComputeForcesModel6(
         if (modelStatus != ForceStatus::Success) {
             return modelStatus;
         }
-    } else if (legacyHandling) {
+    } else if (const std::uint32_t model =
+                       hip::facts::Tuning(configuration).handlingModel;
+               model == static_cast<std::uint32_t>(
+                                CSceneVehicleCarHandlingModel_RadiusSteering) ||
+               model == static_cast<std::uint32_t>(
+                                CSceneVehicleCarHandlingModel_SlipResponse)) {
+        const force_detail::OlderModelResult older =
+                model == static_cast<std::uint32_t>(
+                                 CSceneVehicleCarHandlingModel_RadiusSteering)
+                        ? force_detail::ComputeModel4(
+                                  candidate, configuration, dt, slopeA,
+                                  slopeB, linearSpeed, angularSpeed,
+                                  hasMaterial, material)
+                        : force_detail::ComputeModel5(
+                                  candidate, configuration, currentForce,
+                                  slopeA, slopeB, linearSpeed, angularSpeed,
+                                  visualSteerYaw, hasMaterial, material);
+        if (older.status != ForceStatus::Success) {
+            return older.status;
+        }
+        modelResult = older.result;
+    } else if (model != static_cast<std::uint32_t>(
+                                CSceneVehicleCarHandlingModel_GearedDrive)) {
+        // (every number that is no other model)
         const ForceStatus modelStatus =
                 force_detail::ComputeModel3Ground<
                     ReuseWheelPassInvariants>(

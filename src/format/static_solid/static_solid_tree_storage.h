@@ -10,6 +10,10 @@
 #include "format/static_solid/static_solid_archive_identity.h"
 class CGameCtnReplayStaticSolidArchiveNode;
 
+// Players' own blocks nest their parts much deeper than the game's: 182 is the
+// deepest seen.
+inline constexpr u32 StaticSolidMaximumTreeDepth = 512u;
+
 enum class StaticSolidTreeConnection {
     Connected,
     // The child already has a parent, or there is no such tree or slot.

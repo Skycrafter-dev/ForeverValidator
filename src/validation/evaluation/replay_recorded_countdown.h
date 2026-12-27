@@ -38,6 +38,12 @@ std::uint32_t RecordedClockMs(
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration);
 
+// The start line nearest to where the recording begins, as
+// ReplaySimulationDefinition::startLine: TMUnlimiter can have the game or a
+// script choose one for every try.
+std::uint32_t RecordedStartLine(const ReplayFile &replayFile,
+                                const ReplaySimulationSession &prepared);
+
 // Whether a run of an exact engine leaves the recording so early that another
 // countdown could be why.
 bool LeavesRecordingAtStart(const ReplayValidationResult &validation);

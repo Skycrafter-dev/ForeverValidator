@@ -1,4 +1,6 @@
 #include "simulation/runtime/replay_vehicle_collision_model.h"
+
+#include <algorithm>
 #include <new>
 #include <utility>
 #include <vector>
@@ -75,7 +77,7 @@ bool ReplayVehicleCollisionModel::Build(
     shapes.fill(nullptr);
     archiveShapes.clear();
     sizes.clear();
-    scale = 1.0f;
+    scale = {1.0f, 1.0f, 1.0f};
     if (!definition.IsComplete()) {
         return false;
     }
@@ -108,7 +110,10 @@ bool ReplayVehicleCollisionModel::Build(
             builtShapes[index] = shapePtr;
             sizes.push_back({entry.shape.localBounds.halfExtents,
                              entry.shape.localPose.Translation(),
-                             entry.wheelRole.has_value()});
+                             entry.wheelRole.has_value(),
+                             entry.shape.surfaceType ==
+                                     static_cast<std::uint32_t>(
+                                             GmSurf::EGmSurfType::Sphere)});
             if (entry.wheelRole.has_value()) {
                 shapes[VehicleCollisionRoleIndex(*entry.wheelRole)] = shapePtr;
             }
@@ -138,21 +143,26 @@ std::unique_ptr<CPlugTree> ReplayVehicleCollisionModel::ReleaseTree() {
     return std::move(tree);
 }
 
-void ReplayVehicleCollisionModel::SetScale(float newScale) noexcept {
-    if (newScale == scale) {
+// A sphere stays one: its radius grows by the largest of the three factors.
+void ReplayVehicleCollisionModel::SetScale(const GmVec3 &newScale) noexcept {
+    if (newScale.x == scale.x && newScale.y == scale.y &&
+        newScale.z == scale.z) {
         return;
     }
+    const float largest = std::max({newScale.x, newScale.y, newScale.z});
     scale = newScale;
     for (std::size_t index = 0u; index < archiveShapes.size(); ++index) {
         const ShapeSize &size = sizes[index];
         CPlugTree &shape = *archiveShapes[index];
+        const GmVec3 grown =
+                size.sphere ? GmVec3{largest, largest, largest} : scale;
         shape.Surface()->GeometryNode()->SetRadii(
-                {size.radii.x * scale, size.radii.y * scale,
-                 size.radii.z * scale});
+                {size.radii.x * grown.x, size.radii.y * grown.y,
+                 size.radii.z * grown.z});
         if (!size.wheel) {
-            shape.SetTranslation({size.position.x * scale,
-                                  size.position.y * scale,
-                                  size.position.z * scale});
+            shape.SetTranslation({size.position.x * scale.x,
+                                  size.position.y * scale.y,
+                                  size.position.z * scale.z});
         }
     }
 }

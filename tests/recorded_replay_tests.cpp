@@ -5,6 +5,7 @@
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it only the naming is
 // tested (77).
 #include <forevervalidator/experimental/physics_sandbox.h>
+#include <forevervalidator/json.h>
 #include <forevervalidator/native.h>
 #include <forevervalidator/validation.h>
 
@@ -85,6 +86,10 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-13-clip-actions.Replay.Gbx",
          "actions that 1.3 stores in the clips", MapWorld::TMUnlimiter13},
+        {"tmunlimiter-13-clip-script.Replay.Gbx",
+         "a clip that runs a script of 1.3", MapWorld::TMUnlimiter13},
+        {"tmunlimiter-13-clip-script-2.Replay.Gbx",
+         "another script of 1.3", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-moved.Replay.Gbx",
          "blocks moved and turned with 1.3", MapWorld::TMUnlimiter13},
         {"tmunlimiter-13-scaled.Replay.Gbx",
@@ -132,8 +137,40 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-other-car.Replay.Gbx",
          "a trigger that turns the Stadium car into the snow car",
          MapWorld::Game},
+        // Driven with version 2.0.0 or 2.0.1. The race's clock and how long the
+        // triggers waited for a frame only show together.
+        {"tmunlimiter-20-early-other-car.Replay.Gbx",
+         "triggers that turn the Bay car into the Island and Coast cars",
+         MapWorld::Game},
+        {"tmunlimiter-20-other-tuning.Replay.Gbx",
+         "a trigger that gives a car in the air another tuning",
+         MapWorld::Game},
+        {"tmunlimiter-20-block-groups.Replay.Gbx",
+         "triggers that switch the collision of blocks", MapWorld::Game},
+        {"tmunlimiter-20-own-blocks-shared-materials.Replay.Gbx",
+         "blocks of the map's own with materials that environments share",
+         MapWorld::Game},
         {"tmunlimiter-20-trigger-curve.Replay.Gbx",
          "a trigger that gives the car a whole new curve", MapWorld::Game},
+        {"tmunlimiter-20-scripts.Replay.Gbx",
+         "a map with scripts", MapWorld::Game},
+        {"tmunlimiter-20-script-air.Replay.Gbx",
+         "a car in the air that is let go after a script saw the start",
+         MapWorld::Game},
+        {"tmunlimiter-20-script-finish.Replay.Gbx",
+         "a script that ends the race between two ticks", MapWorld::Game},
+        {"tmunlimiter-20-script-curve.Replay.Gbx",
+         "a script that writes a curve whose keys are joined by lines",
+         MapWorld::Game},
+        {"tmunlimiter-20-script-start.Replay.Gbx",
+         "a restart from where scripts put the start in the try before",
+         MapWorld::Game},
+        {"tmunlimiter-20-script-first-format.Replay.Gbx",
+         "scripts with a class, stored by the first TMUnlimiter 2.0",
+         MapWorld::Game},
+        {"tmunlimiter-20-script-car-size.Replay.Gbx",
+         "scripts that give the car a size, a factor for each axis",
+         MapWorld::Game},
         {"tmunlimiter-07-other-terrain.Replay.Gbx",
          "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
@@ -158,6 +195,45 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter, true},
 };
 
+// The replays that TmForever 2.11.26 validates by itself (/validatepath). It
+// finds all others invalid, so what they need has to be said.
+constexpr const char *AcceptedByGame[] = {
+        "tmunlimiter-04-other-environments.Replay.Gbx",
+        "tmunlimiter-13-terrain.Replay.Gbx",
+};
+
+struct ExpectedVerdict {
+    const char *file;
+    const char *json;
+};
+
+constexpr ExpectedVerdict Caveats[] = {
+        {"recorded-countdown.Replay.Gbx",
+         R"([{"kind":"countdown_length","recorded_ms":2510,"stock_ms":2600}])"},
+        // The car drives as in the game, but 2.0 saved the map.
+        {"tmunlimiter-04-blocks.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"0.4"}])"},
+        {"tmunlimiter-07-inverted.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"0.7"},)"
+         R"({"kind":"map_file"}])"},
+        {"tmunlimiter-13-moved.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"1.3"}])"},
+        {"tmunlimiter-20-moving-block.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"2.0"},)"
+         R"({"kind":"race_clock","recorded_ms":340,"stock_ms":0}])"},
+        {"tmunlimiter-20-script-start.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"2.0"},)"
+         R"({"kind":"script_state"}])"},
+};
+
+// Replays that no engine repeats, and the reason that the file shows.
+constexpr ExpectedVerdict Invalid[] = {
+        {"reloaded-state.Replay.Gbx",
+         R"({"kind":"state_reloaded","at_ms":11800})"},
+        {"unreleased-game.Replay.Gbx",
+         R"({"kind":"other_game_version","version":"2.11.4"})"},
+};
+
 struct NamedContent {
     const char *file;
     std::vector<TMUnlimiterFeature> features;
@@ -174,7 +250,10 @@ const NamedContent NamedContents[] = {
         {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", {}},
         {"tmunlimiter-20-other-car.Replay.Gbx", {}},
-        {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
+        {"tmunlimiter-20-early-other-car.Replay.Gbx",
+         {TMUnlimiterFeature::CarCollisions}},
+        {"tmunlimiter-20-scripts.Replay.Gbx", {}},
+        {"tmunlimiter-20-script-start.Replay.Gbx", {}},
 };
 
 AssetBytes ReadBytes(const std::string &path) {
@@ -190,6 +269,34 @@ bool Fail(const RecordedReplay &replay, const std::string &problem) {
     std::cerr << replay.file << " (" << replay.shows << "): " << problem
               << '\n';
     return false;
+}
+
+bool IsInvalid(const std::string &packs, const std::string &folder,
+               const ExpectedVerdict &replay) {
+    const AssetBytes bytes = ReadBytes(folder + "/" + replay.file);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return false;
+    auto context = CreateValidationContext(std::move(source).Value());
+    if (!context) return false;
+    ReplayIdentity identity;
+    identity.name = replay.file;
+    ValidationOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    const auto report = ValidateReplay(
+            context.Value(), {bytes.data(), bytes.size()}, identity, options);
+    if (!report) return false;
+    const auto json = SerializeValidationReport(report.Value());
+    const bool right =
+            json && json.Value().find("\"status\":\"invalid\",\"caveats\":[],"
+                                      "\"reason\":" +
+                                      std::string(replay.json)) !=
+                            std::string::npos;
+    if (!right) {
+        std::cerr << replay.file << ": another reason: "
+                  << (json ? json.Value().substr(0, 200) : std::string())
+                  << '\n';
+    }
+    return right;
 }
 
 bool Validates(const std::string &packs,
@@ -218,6 +325,24 @@ bool Validates(const std::string &packs,
     }
     if (report.Value().mapWorld != replay.world) {
         return Fail(replay, "wrong world");
+    }
+    const std::string file = replay.file;
+    const bool accepted =
+            std::find(std::begin(AcceptedByGame), std::end(AcceptedByGame),
+                      file) != std::end(AcceptedByGame);
+    if (report.Value().caveats.empty() != accepted) {
+        return Fail(replay, accepted ? "has caveats, but the game accepts it"
+                                     : "valid without what it needs");
+    }
+    const auto json = SerializeValidationReport(report.Value());
+    if (!json) return Fail(replay, json.Error().diagnostic);
+    for (const ExpectedVerdict &expected : Caveats) {
+        if (file == expected.file &&
+            json.Value().find("\"status\":\"valid\",\"caveats\":" +
+                              std::string(expected.json)) ==
+                    std::string::npos) {
+            return Fail(replay, "other caveats: " + json.Value().substr(0, 300));
+        }
     }
     if (report.Value().usesPlayerMapFile != replay.playerMapFile) {
         return Fail(replay, replay.playerMapFile
@@ -260,6 +385,16 @@ bool SandboxFollows(const std::string &packs,
         (rules.playerMapFile.rfind(tracks, 0u) == 0u) !=
                 replay.playerMapFile) {
         return Fail(replay, "the player's map file it was completed from");
+    }
+    // A key that only the scripts of a map read is an unknown one elsewhere.
+    const auto inputs = sandbox.ReadInputs();
+    if (!inputs) return Fail(replay, inputs.Error().diagnostic);
+    const bool hasScripts = (recorded.MapInput().TMUnlimiter().contents &
+                             TMUnlimiterScripts) != 0u;
+    for (const PhysicsSandboxInputEvent &event : inputs.Value()) {
+        if (event.action >= PhysicsSandboxInputAction::Horn && !hasScripts) {
+            return Fail(replay, "a key for scripts on a map without them");
+        }
     }
     // The recording goes on for a moment after the finish.
     const std::size_t samples = std::min<std::size_t>(
@@ -493,8 +628,9 @@ bool Recognizes(const std::string &packs, const std::string &maps,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -6:
-    // a sixth of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox|cuda|hip, and
+    // -1 to -6: a sixth of the replays, so that no test takes long]. cuda and hip
+    // only when named: they need a graphics card.
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -559,8 +695,21 @@ int main(int argc, char **argv) {
             passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::OptimizedCpu) && passed;
         }
+        for (const auto &[part, backend] :
+             {std::pair{"cuda", SimulationBackend::Cuda},
+              std::pair{"hip", SimulationBackend::Hip}}) {
+            if (only == part + sixth) {
+                passed = Validates(packs, tracks, replay, bytes, backend) &&
+                         passed;
+            }
+        }
         if (runs("sandbox")) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
+        }
+    }
+    if (only.empty() || only == "invalid") {
+        for (const ExpectedVerdict &replay : Invalid) {
+            passed = IsInvalid(packs, argv[1], replay) && passed;
         }
     }
     if (passed) std::cout << "recorded replays repeat exactly\n";

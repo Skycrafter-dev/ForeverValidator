@@ -219,11 +219,68 @@ void AppendDeviationJson(
     json.Append(",\"distance_source\":\"trajectory_observation\"}");
 }
 
+// The verdict without its reason.
+const char *VerdictName(const ValidationReport &report) {
+    if (report.valid) return "valid";
+    return report.outcome == ValidationOutcome::Unavailable ||
+                           report.outcome == ValidationOutcome::Error
+                   ? "unavailable"
+                   : "invalid";
+}
+
+void AppendCaveatJson(JsonText &json, const ValidationCaveat &caveat) {
+    json.Append("{\"kind\":");
+    json.AppendJsonString(ValidationCaveatKindName(caveat.kind));
+    switch (caveat.kind) {
+    case ValidationCaveatKind::CountdownLength:
+    case ValidationCaveatKind::RaceClock:
+    case ValidationCaveatKind::RecordingClock:
+        if (caveat.recordedMs.has_value()) {
+            json.AppendFormat(",\"recorded_ms\":%u", *caveat.recordedMs);
+        }
+        json.AppendFormat(",\"stock_ms\":%u", caveat.stockMs);
+        break;
+    case ValidationCaveatKind::MapWorld:
+        json.Append(",\"world\":\"tmunlimiter\"");
+        if (!caveat.version.empty()) {
+            json.Append(",\"version\":");
+            json.AppendJsonString(caveat.version);
+        }
+        break;
+    default: break;
+    }
+    json.Append("}");
+}
+
 void AppendValidationResultJson(
         JsonText &json,
         const ValidationReport &report) {
     json.Append("\"status\":");
-    json.AppendJsonString(ValidationStatusName(report.status));
+    json.AppendJsonString(VerdictName(report));
+    json.Append(",\"caveats\":[");
+    for (std::size_t index = 0u; index < report.caveats.size(); ++index) {
+        if (index != 0u) json.Append(",");
+        AppendCaveatJson(json, report.caveats[index]);
+    }
+    json.Append("],\"reason\":");
+    if (report.valid) {
+        json.Append("null");
+    } else {
+        json.Append("{\"kind\":");
+        json.AppendJsonString(
+                report.cause.has_value()
+                        ? ValidationCauseKindName(report.cause->kind)
+                        : ValidationStatusName(report.status));
+        if (report.cause.has_value()) {
+            if (report.cause->kind != ValidationCauseKind::OtherGameVersion) {
+                json.AppendFormat(",\"at_ms\":%u", report.cause->atMs);
+            } else {
+                json.Append(",\"version\":");
+                json.AppendJsonString(report.cause->version);
+            }
+        }
+        json.Append("}");
+    }
     json.Append(",\"validate_result_code\":");
     const int validationCode = ValidationOutcomeCode(report.outcome);
     if (validationCode >= 0) {
@@ -400,7 +457,7 @@ Result<std::string> SerializeValidationReport(
         AppendValidationResultJson(json, report);
         AppendValidationMetadataJson(json, report.metadata);
         AppendSimulationOutcomeJson(json, report.simulation);
-        json.Append(",\"schema\":\"forevervalidator-result-v1\"");
+        json.Append(",\"schema\":\"forevervalidator-result-v2\"");
         json.Append(",\"replay\":");
         json.AppendJsonString(report.replay.name);
         json.AppendFormat(",\"valid\":%s", report.valid ? "true" : "false");

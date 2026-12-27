@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "simulation/backends/hip/generated/hip_race_scripts_layout.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 
 namespace forevervalidator::simulation {
@@ -253,32 +254,37 @@ struct HipHostStaticConfiguration {
     HipBlockClock blockClock = HipBlockClock::Still;
     // ReplaySimulationDefinition::ticksWithoutFrame
     std::vector<std::uint32_t> ticksWithoutFrame;
+    // The same for ticksWithMoreFrames. Only RaceClipPlan::scripts need it.
+    std::vector<std::uint32_t> ticksWithMoreFrames;
+    // For each number of the car's tuning that scripts write.
+    std::vector<HipScriptTuning> scriptTunings;
 
     void Clear() noexcept;
     bool Valid(const HipStaticConfigurationBuildLimits &limits = {})
             const noexcept;
 };
 
+// What a launch has to know of the map's scripts; the sections are empty.
+HipPackedRaceScripts DescribeHipRaceScripts(
+        const HipHostStaticConfiguration &source);
+
 HipStaticConfigurationBuildResult BuildHipHostStaticConfiguration(
         const ReplaySimulationDefinition &source,
         HipHostStaticConfiguration *destination,
         const HipStaticConfigurationBuildLimits &limits = {}) noexcept;
 
-struct HipStaticConfigurationSection {
-    std::uint64_t offset = 0u;
-    std::uint32_t count = 0u;
-    std::uint32_t stride = 0u;
-};
-
 struct HipPackedRaceClips {
     std::uint32_t setupCount = 0u;  // 0: nothing changes the car
     std::uint32_t waitsForStart = 0u;
-    std::uint32_t hasMagnets = 0u;  // the gravity is HipRaceClipState's
+    // By magnets or scripts: the gravity is HipRaceClipState's.
+    std::uint32_t gravityVaries = 0u;
     std::uint32_t strongMagnetsOf13 = 0u;
     std::uint32_t resetsBeforeRespawn = 0u;
-    std::uint32_t reserved = 0u;
+    std::uint32_t bodyAsOnGround = 0u;
+    std::uint32_t countsDistance = 0u;
     HipStaticConfigurationSection sideEffects{};
     HipStaticConfigurationSection nextSetup{};
+    HipStaticConfigurationSection bodySetup{};
     HipStaticConfigurationSection clips{};
     HipStaticConfigurationSection clipAtCell{};
     HipStaticConfigurationSection boxes{};
@@ -289,6 +295,9 @@ struct HipPackedRaceClips {
     HipStaticConfigurationSection carChangesOfAction{};
     HipStaticConfigurationSection carChanges{};
     HipStaticConfigurationSection carPointHeightOfSetup{};
+    // Empty unless a clip has a script.
+    HipStaticConfigurationSection clipScripts{};
+    HipStaticConfigurationSection scriptBytes{};
     GmVec3 cellSize{};
     GmInt3 firstCell{};
     GmInt3 cellCount{};
@@ -337,6 +346,7 @@ struct HipPackedStaticConfigurationHeader {
     std::uint32_t car = 0u;  // RaceCarSetup::car
     // CSceneVehicleCar::SGearedDriveState, once the body follows the tuning.
     float wheelLongitudinalSpan = 0.0f;
+    HipPackedRaceScripts scripts{};
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin
@@ -349,7 +359,7 @@ bool PackHipStaticConfiguration(
         std::vector<std::byte> *destination,
         HipPackedStaticConfigurationHeader *header = nullptr) noexcept;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
 namespace hip::facts {
 
 __device__ inline const GmBoxAligned &ShapeLocalBounds(

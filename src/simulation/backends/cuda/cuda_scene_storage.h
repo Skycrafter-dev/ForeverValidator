@@ -38,6 +38,9 @@ struct CudaPackedSceneHeader {
     CudaSceneSection motionKeys{};
     CudaSceneSection surfaceMotions{};
     CudaSceneSection motionLinks{};
+    CudaSceneSection actorBlocks{};
+    CudaSceneSection surfaceNames{};
+    CudaSceneSection names{};
 };
 
 struct CudaSceneTransferMetrics {

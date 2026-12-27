@@ -369,6 +369,9 @@ struct CudaSearchExecutorConfiguration {
     const void *deviceStaticConfiguration = nullptr;
     CudaCandidateState branchState{};
     std::vector<CudaControlTick> baselineTicks;
+    // Only for a map with scripts: of the configuration, and at the branch.
+    std::optional<CudaPackedRaceScripts> scripts;
+    CudaCandidateScripts branchScripts;
     std::vector<CudaSearchInputEvent> baselineInputs;
     std::vector<CudaSearchModifierConfiguration> modifiers;
     std::vector<CudaSearchMutationSegment> mutationSegments;
@@ -414,6 +417,8 @@ enum class CudaSearchStatus : std::uint32_t {
     Cancelled,
     DeviceFailure,
     UnsupportedPhysicsTransition,
+    // Within a batch only: it runs again with more.
+    ScriptMemoryExceeded,
 };
 
 struct CudaSearchScoringReading {
@@ -436,6 +441,7 @@ struct CudaSearchBest {
     double detail0 = 0.0;
     double detail1 = 0.0;
     CudaCandidateState state{};
+    CudaCandidateScripts scripts;
     std::vector<CudaSearchInputEvent> inputs;
     std::vector<CudaSearchScoringReading> scoringReadings;
     std::uint32_t scriptedObjectiveCount = 0u;

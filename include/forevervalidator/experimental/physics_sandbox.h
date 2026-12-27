@@ -90,6 +90,11 @@ enum class PhysicsSandboxInputAction : std::uint8_t {
     RaceRunning,
     FinishLine,
     Respawn,
+    // Only for the scripts of a TMUnlimiter map: a replay of any other map has
+    // these keys as Unmapped.
+    Horn,
+    TMUnlimiterKey1,
+    TMUnlimiterKey2,
 };
 
 enum class PhysicsSandboxInputValueKind : std::uint8_t {
@@ -450,8 +455,8 @@ struct PhysicsSandboxSceneView {
     std::vector<PhysicsSandboxOtherCar> otherCars;
 };
 
-// The clock of the scene's moving blocks at a race time (negative in the
-// countdown). A state of the race has its own: PhysicsSandboxStateView's
+// The clock of the scene's moving blocks after the tick at a race time
+// (negative in the countdown). A state of the race has its own: PhysicsSandboxStateView's
 // blockClockMs also knows the ticks after which no frame was drawn.
 std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
                                std::int32_t raceTimeMs) noexcept;
@@ -513,6 +518,10 @@ struct PhysicsSandboxStateView {
     std::uint32_t completedLaps = 0u;
     std::uint32_t totalLaps = 1u;
     bool raceCompleted = false;
+    // A script of the map gave up: the attempt is over without a finish, and
+    // this state and all later ones count for nothing. The game starts the
+    // race again there.
+    bool raceGivenUp = false;
     std::optional<std::uint32_t> finishTimeMs;
     std::optional<FinishTimeEstimate> finishTime;
     std::uint32_t respawnCount = 0u;

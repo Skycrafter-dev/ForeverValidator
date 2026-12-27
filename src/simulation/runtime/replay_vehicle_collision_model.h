@@ -18,19 +18,20 @@ public:
     std::unique_ptr<CPlugTree> ReleaseTree();
     // Every shape `scale` times as large and as far from the car's origin as
     // built. The wheels' own trees follow the wheels.
-    void SetScale(float scale) noexcept;
+    void SetScale(const GmVec3 &scale) noexcept;
 
 private:
     struct ShapeSize {
         GmVec3 radii;
         GmVec3 position;
         bool wheel = false;
+        bool sphere = false;
     };
 
     std::unique_ptr<CPlugTree> tree;
     std::vector<CPlugTree *> archiveShapes;
     std::vector<ShapeSize> sizes;  // as built, in the same order
-    float scale = 1.0f;
+    GmVec3 scale{1.0f, 1.0f, 1.0f};
     std::array<CPlugTree *, VehicleCollisionRolesInDetectorOrder.size()>
             shapes{};
 };

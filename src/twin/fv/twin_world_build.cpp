@@ -15,6 +15,7 @@
 #include "simulation/runtime/replay_simulation_session.h"
 #include "import.h"
 #include "twin_api_internal.h"
+#include "twin_script_physics.h"
 #include "tw_collision_choice.h"
 #include "validation/api/physics_sandbox_twin_test_access.h"
 
@@ -34,7 +35,7 @@ bool TwinWorldSourceFromSession(const ReplaySimulationSession &session, const Re
     TwinWorldSource s;
     s.models = &session.StaticModels();
     s.definition = &definition;
-    if (!session.StartSpawnLocation(s.startSpawn)) {
+    if (!session.StartSpawnLocation(definition.startLine, s.startSpawn)) {
         if (diag) *diag = "twin world: the map has no start line spawn";
         return false;
     }
@@ -51,7 +52,8 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
     // the scene (blocks that move need the car tables of clips)
     auto t0 = std::chrono::steady_clock::now();
     auto scene = std::make_unique<sim::CudaHostScene>();
-    const auto sr = sim::BuildCudaHostScene(*src.models, scene.get(), TwinSceneBuildLimits());
+    const RaceScriptPlan *const scripts = src.definition->raceClips.scripts.get();
+    const auto sr = sim::BuildCudaHostScene(*src.models, scene.get(), TwinSceneBuildLimits(), scripts);
     if (sr != sim::CudaSceneBuildResult::Success) {
         if (diag) *diag = std::string("twin world: BuildCudaHostScene failed: ") + sim::CudaSceneBuildResultName(sr);
         return false;
@@ -71,7 +73,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         return false;
     }
     RaceClipCars cars;
-    if (!CompileRaceClipCars(*cfg, !scene->movers.empty(), &cars, &why)) {
+    if (!CompileRaceClipCars(*cfg, !scene->movers.empty() || scripts != nullptr, &cars, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
     }
@@ -98,6 +100,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         }
         out->clipPlan = cfg->raceClips;
         out->clipPlan.nextSetup = std::move(cars.next);
+        out->clipPlan.bodySetup = std::move(cars.body);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
         out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;
@@ -105,6 +108,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clips.resetsBeforeRespawn = out->clipPlan.resetsBeforeRespawn ? 1u : 0u;
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
+        out->clips.scriptByteCount = static_cast<std::uint32_t>(out->clipPlan.scriptBytes.size());
         out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
         out->clips.carChangeCount = static_cast<std::uint32_t>(out->clipPlan.carChanges.size());
         out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
@@ -146,7 +150,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         if (diag) *diag = "twin collision: " + cch::UnknownDiagnostic(stageName);
         return false;
     }
-    if (!scene->movers.empty()) {
+    if (!scene->movers.empty() || scripts != nullptr) {
         if (!CompileMovingBlocks(*scene, *cfg, out->view, &out->movingBlocks, diag)) return false;
         out->clips.blocks = &out->movingBlocks.blocks;
     }
@@ -195,6 +199,10 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         std::memcpy(out->spawnIsos[i].data(), out->view.spawns[i].iso, sizeof out->spawnIsos[i]);
     out->spawnRots.resize(out->view.spawns.size());
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i) out->spawnRots[i] = out->view.spawns[i].rot;
+    if (scripts != nullptr) {
+        out->scripts = CompileScriptWorld(*scene, *cfg, *out, diag);
+        if (!out->scripts) return false;
+    }
     tw::model::TwGoldenContext &g = out->golden;
     g = tw::model::TwGoldenContext{};
     SetSolidFeedback(out->car, &g);
@@ -264,6 +272,10 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorldFromSandbox(const foreverva
 
 bool ImportSandboxState(const twin::TwinWorld &world, const forevervalidator::experimental::PhysicsSandboxState &state,
                         tw::model::TwinState *out, std::string *diag) {
+    if (world.Internal().packs->scripts != nullptr) {
+        if (diag) *diag = "twin import: a map with scripts has more of a car than this state (a search follows it)";
+        return false;
+    }
     using Access = forevervalidator::experimental::twin_test::PhysicsSandboxTwinTestAccess;
     const std::shared_ptr<const ReplaySimulationInstanceClone> clone = Access::RuntimeClone(state);
     if (clone == nullptr) {

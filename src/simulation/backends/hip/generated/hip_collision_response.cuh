@@ -153,24 +153,24 @@ __device__ inline void AddReplacement(
                     scratch.replacementSumZ);
         }
         candidate.body.dynamicActive = true;
-        return;
-    }
-    auto &items = candidate.body.collisionReplacements;
-    if (items.count <
-        sizeof(items.values) / sizeof(items.values[0])) {
-        items.values[items.count++] = replacement;
+    } else {
+        auto &items = candidate.body.collisionReplacements;
+        if (items.count <
+            sizeof(items.values) / sizeof(items.values[0])) {
+            items.values[items.count++] = replacement;
+            candidate.body.dynamicActive = true;
+            return;
+        }
+        if (scratch.replacementOverflowCount >=
+            HipCollisionReplacementOverflowCapacity) {
+            overflow = true;
+            return;
+        }
+        detail::ReplacementOverflowAt(
+                scratch,
+                scratch.replacementOverflowCount++) = replacement;
         candidate.body.dynamicActive = true;
-        return;
     }
-    if (scratch.replacementOverflowCount >=
-        HipCollisionReplacementOverflowCapacity) {
-        overflow = true;
-        return;
-    }
-    detail::ReplacementOverflowAt(
-            scratch,
-            scratch.replacementOverflowCount++) = replacement;
-    candidate.body.dynamicActive = true;
 }
 
 __device__ inline void Accumulate(
@@ -816,12 +816,14 @@ template <
         bool TrackDiagnostics = true,
         bool TrustedInputs = false,
         bool CompactReplacements = false,
-        typename Scratch = HipCollisionScratch>
+        typename Scratch = HipCollisionScratch,
+        typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline Status Respond(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     if constexpr (!TrustedInputs) {
         if (scene == nullptr || configuration == nullptr) {
             return Status::InvalidScene;
@@ -834,14 +836,15 @@ __device__ inline Status Respond(
             tuning::Section<HipVehicleCollisionShape>(
                     configuration,
                     configuration->collisionShapes);
+    // Scripts may put another car in while the contacts are worked through.
+    const std::uint32_t shapeCount = configuration->collisionShapes.count;
     bool overflow = false;
     for (std::uint32_t index = 0u;
         index < scratch.collisionCount; ++index) {
         decltype(auto) collision =
                 detail::OrderedCollisionAt(scratch, index);
         if (collision.staticActorIndex >= scene->actors.count ||
-            collision.movingShapeIndex >=
-                    configuration->collisionShapes.count) {
+            collision.movingShapeIndex >= shapeCount) {
             return Status::InvalidScene;
         }
         const std::uint32_t targetGroup =
@@ -851,7 +854,7 @@ __device__ inline Status Respond(
         if (targetGroup == 1u) {
             race::OnTriggerContact(
                     candidate,
-                    actors[collision.staticActorIndex]);
+                    actors[collision.staticActorIndex], scripts);
             continue;
         }
         if (targetGroup != 4u) {
@@ -869,6 +872,17 @@ __device__ inline Status Respond(
                     detail::MovedBoostAxis(
                             scene, collision.staticSurfaceIndex,
                             candidate.raceClips.blockClockMs));
+            if constexpr (Scripts::Runs) {
+                typename Scripts::BlockPlace place;
+                if (scripts.FindBlock(collision.staticActorIndex, place) &&
+                    place.moved) {
+                    contact.peerZAxis = response_detail::TransposeDirection(
+                            candidate.body.write.rotation,
+                            detail::PlacedBoostAxis(
+                                    scene, collision.staticSurfaceIndex,
+                                    place.location));
+                }
+            }
         }
         const GmVec3 originalSpeed =
                 response_detail::SpeedAtPoint(
@@ -881,7 +895,15 @@ __device__ inline Status Respond(
                         contact.replacement;
             }
         }
-        if (candidate.vehicle.mobil.absorbContactEnabled) {
+        bool absorbs = candidate.vehicle.mobil.absorbContactEnabled;
+        if constexpr (Scripts::Runs) {
+            absorbs = absorbs &&
+                    !scripts.TakeContact(
+                            contact, collision.materialA,
+                            collision.staticActorIndex,
+                            collision.staticSurfaceIndex);
+        }
+        if (absorbs) {
             response_detail::AbsorbVehicle(
                     candidate, configuration, contact);
         }
@@ -916,12 +938,14 @@ __device__ inline Status Respond(
 
 // CHmsZoneDynamic::PhysicsStep2 before the car's own step: each moving trigger
 // looks for the car where the last tick left it.
-template <typename Scratch>
+template <typename Scratch,
+          typename Scripts = const race_scripts::NoRaceScripts>
 __device__ __noinline__ Status MeetMovingTriggers(
         const HipPackedSceneHeader *scene,
         const HipPackedStaticConfigurationHeader *configuration,
         HipCandidatePhysicsState &candidate,
-        Scratch &scratch) {
+        Scratch &scratch,
+        Scripts &scripts = race_scripts::NoRaceScripts{}) {
     constexpr float StandingSpeedSquared = 1.0e-5f;
     const GmVec3 &speed = candidate.body.current.linearSpeed;
     candidate.raceClips.meetsMovingTriggers =
@@ -940,7 +964,7 @@ __device__ __noinline__ Status MeetMovingTriggers(
     const HipVehicleCollisionShape *shapes =
             tuning::Section<HipVehicleCollisionShape>(
                     configuration, configuration->collisionShapes);
-    const GmIso4 bodyPose = detail::BodyPose(candidate.body);
+    GmIso4 bodyPose = detail::BodyPose(candidate.body);
     const HipSceneAccelerationRange triggers = scene->accelerationGroups[0];
     detail::Clear<false>(scratch);
     std::uint32_t body = 0u;
@@ -976,7 +1000,12 @@ __device__ __noinline__ Status MeetMovingTriggers(
             }
         }
         for (std::uint32_t index = 0u; index < contacts; ++index) {
-            race::OnTriggerContact(candidate, actors[actor]);
+            race::OnTriggerContact(candidate, actors[actor], scripts);
+        }
+        if constexpr (Scripts::Runs) {
+            shapes = tuning::Section<HipVehicleCollisionShape>(
+                    configuration, configuration->collisionShapes);
+            bodyPose = detail::BodyPose(candidate.body);
         }
         body = end;
     }

@@ -207,6 +207,29 @@ const char *ValidationFailureReasonName(
     return "unexpected_failure";
 }
 
+const char *ValidationCaveatKindName(ValidationCaveatKind kind) noexcept {
+    switch (kind) {
+    case ValidationCaveatKind::CountdownLength: return "countdown_length";
+    case ValidationCaveatKind::MapWorld: return "map_world";
+    case ValidationCaveatKind::MapFile: return "map_file";
+    case ValidationCaveatKind::RaceClock: return "race_clock";
+    case ValidationCaveatKind::RecordingClock: return "recording_clock";
+    case ValidationCaveatKind::FrameTimes: return "frame_times";
+    case ValidationCaveatKind::RandomNumbers: return "random_numbers";
+    case ValidationCaveatKind::ScriptState: return "script_state";
+    }
+    return "unknown";
+}
+
+const char *ValidationCauseKindName(ValidationCauseKind kind) noexcept {
+    switch (kind) {
+    case ValidationCauseKind::StateReloaded: return "state_reloaded";
+    case ValidationCauseKind::PositionWritten: return "position_written";
+    case ValidationCauseKind::OtherGameVersion: return "other_game_version";
+    }
+    return "unknown";
+}
+
 const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept {
     switch (feature) {
     case TMUnlimiterFeature::ChangedBlocks: return "changed-blocks";
@@ -217,6 +240,8 @@ const char *TMUnlimiterFeatureName(TMUnlimiterFeature feature) noexcept {
     case TMUnlimiterFeature::Scripts: return "scripts";
     case TMUnlimiterFeature::RandomStart: return "random-start";
     case TMUnlimiterFeature::Magnets: return "magnets";
+    case TMUnlimiterFeature::CarCollisions: return "car-collisions";
+    case TMUnlimiterFeature::UnstoredInput: return "unstored-input";
     case TMUnlimiterFeature::Unknown: return "unknown";
     }
     return "unknown";

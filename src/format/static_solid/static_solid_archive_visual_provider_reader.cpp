@@ -5,6 +5,8 @@
 #include "format/static_solid/static_solid_archive_decode_progress.h"
 #include "format/static_solid/static_solid_archive_feedback.h"
 #include "format/static_solid/static_solid_archive_visual_provider_state.h"
+#include "format/static_solid/static_solid_archive_node_ref_reader.h"
+#include "engine/rendering/plug_vertex_declaration.h"
 #include "format/archive/tmnf_archive_ids.h"
 #include "format/archive/gbx_archive_format.h"
 #include <new>
@@ -132,7 +134,8 @@ int StaticSolidArchiveVisualReader::
         StaticSolidArchiveVisualState *state,
         StaticSolidArchiveLoadSession *store,
         StaticSolidArchiveId payload,
-        ArchiveNodeReference visualNode) {
+        ArchiveNodeReference visualNode,
+        CGameCtnReplayStaticSolidArchiveNodeRefReader *nodeRefs) {
     if (byteStream == nullptr || state == nullptr) {
         return 0;
     }
@@ -147,7 +150,33 @@ int StaticSolidArchiveVisualReader::
         !byteStream->ReadU32(&vertexStreamRefCount) ||
         texcoordStreamCount > 0x100000u ||
         vertexCount > 0x1000000u ||
-        vertexStreamRefCount != 0u) {
+        vertexStreamRefCount > 16u) {
+        return 0;
+    }
+    CGameCtnReplayStaticSolidArchivePayloadSlice vertices =
+            CGameCtnReplayStaticSolidArchivePayloadSlice::Empty();
+    std::vector<StaticSolidArchiveVertexStream::TexCoords> streamTexCoords;
+    for (u32 i = 0u; i < vertexStreamRefCount; ++i) {
+        ArchiveNodeReference node = ArchiveNodeReference::Invalid();
+        if (nodeRefs == nullptr || !nodeRefs->ReadNodeRef(&node) ||
+            node.IsInvalid()) {
+            return 0;
+        }
+        const auto stream = state->vertexStreams.find(node.Index());
+        if (stream == state->vertexStreams.end() ||
+            stream->second.vertexCount != vertexCount) {
+            return 0;
+        }
+        if (stream->second.vertices.HasRecords()) {
+            vertices = stream->second.vertices;
+        }
+        streamTexCoords.insert(streamTexCoords.end(),
+                               stream->second.texCoords.begin(),
+                               stream->second.texCoords.end());
+    }
+    state->verticesInStream = vertexStreamRefCount != 0u;
+    if (state->verticesInStream && vertexCount != 0u &&
+        !vertices.HasRecords()) {
         return 0;
     }
 
@@ -217,6 +246,18 @@ int StaticSolidArchiveVisualReader::
             return 0;
         }
     }
+    for (const auto &stream : streamTexCoords) {
+        if (!geometry.AppendTexCoordStream(
+                    stream.dimension, stream.records)) {
+            return 0;
+        }
+    }
+    if (vertices.HasRecords()) {
+        if (geometry.FaceRecordStride(false) != vertices.RecordStride()) {
+            return 0;
+        }
+        geometry.BindVertexRecords(vertices);
+    }
     if (!state->StartGeometryAndCommit(store, geometry)) {
         return 0;
     }
@@ -227,6 +268,81 @@ int StaticSolidArchiveVisualReader::
         return 0;
     }
     return byteStream->SkipCounted(bitmapPackCount, 0x14u);
+}
+
+int StaticSolidArchiveVisualReader::
+        ParseVertexStream(
+                CGameCtnReplayStaticSolidArchiveByteStream *byteStream,
+                StaticSolidArchiveVisualState *state,
+                ArchiveNodeReference streamNode,
+                CGameCtnReplayStaticSolidArchiveNodeRefReader *nodeRefs) {
+    constexpr u32 maximumDeclarations = 22u;
+    if (byteStream == nullptr || state == nullptr || nodeRefs == nullptr) {
+        return 0;
+    }
+    StaticSolidArchiveVertexStream stream;
+    ArchiveNodeReference model = ArchiveNodeReference::Invalid();
+    if (!byteStream->ReadU32(&stream.vertexCount) ||
+        !byteStream->Skip(4u) ||  // its flags
+        !nodeRefs->ReadNodeRef(&model)) {
+        return 0;
+    }
+    if (!model.IsInvalid()) {
+        const auto found = state->vertexStreams.find(model.Index());
+        if (found == state->vertexStreams.end()) return 0;
+        stream = found->second;
+        state->vertexStreams[streamNode.Index()] = std::move(stream);
+        return 1;
+    }
+    u32 declarations = 0u;
+    if (!byteStream->ReadU32(&declarations) ||
+        declarations > maximumDeclarations) {
+        return 0;
+    }
+    constexpr u32 stored = 0xffffffffu;
+    constexpr u32 vertexStride = 40u;
+    u32 positions = stored;  // the declaration that holds the vertices
+    for (u32 i = 0u; i < declarations; ++i) {
+        u32 packed = 0u;
+        if (!byteStream->ReadU32(&packed)) return 0;
+        const u32 use = packed & 0x1ffu;
+        const u32 type = (packed >> 9u) & 0x1ffu;
+        const u32 stride = (packed >> 18u) & 0x1ffu;
+        u32 owner = stored;
+        u32 offset = 0u;
+        if ((packed & 0x40000000u) != 0u) {
+            const auto records = CGameCtnReplayStaticSolidArchivePayloadSlice::
+                    FromRecords(byteStream->Offset(),
+                                stream.vertexCount,
+                                stride);
+            if (!byteStream->SkipCounted(stream.vertexCount, stride)) return 0;
+            if (use == EPlugVDcl_Position && type == EPlugVDclType_Float3 &&
+                stride == vertexStride) {
+                positions = i;
+                stream.vertices = records;
+                continue;
+            }
+            const u32 dimension = type - EPlugVDclType_Float2 + 2u;
+            if (use >= EPlugVDcl_TexCoord0 && use <= EPlugVDcl_TexCoord7 &&
+                type >= EPlugVDclType_Float2 && type <= EPlugVDclType_Float4 &&
+                stride == dimension * 4u) {
+                stream.texCoords.push_back({dimension, records});
+                continue;
+            }
+            return 0;
+        }
+        if (!byteStream->ReadU16(&owner) || !byteStream->ReadU16(&offset)) {
+            return 0;
+        }
+        // Behind the place in the same record.
+        const bool normal = use == EPlugVDcl_Normal &&
+                            type == EPlugVDclType_Float3 && offset == 12u;
+        const bool color = use == EPlugVDcl_Color0 &&
+                           type == EPlugVDclType_Float4 && offset == 24u;
+        if (owner != positions || (!normal && !color)) return 0;
+    }
+    state->vertexStreams[streamNode.Index()] = std::move(stream);
+    return 1;
 }
 
 int StaticSolidArchiveVisualReader::
@@ -248,17 +364,19 @@ int StaticSolidArchiveVisualReader::
     if (vertexCount > UINT32_MAX / stride) {
         return 0;
     }
-    const u32 vertexRecordByteOffset = byteStream->Offset();
-    if (!byteStream->SkipCounted(vertexCount, stride)) {
-        return 0;
-    }
-    geometry.BindVertexRecords(
-            CGameCtnReplayStaticSolidArchivePayloadSlice::FromRecords(
-                    vertexRecordByteOffset,
-                    vertexCount,
-                    stride));
-    if (!state->CommitActiveGeometry(store)) {
-        return 0;
+    if (!state->verticesInStream) {
+        const u32 vertexRecordByteOffset = byteStream->Offset();
+        if (!byteStream->SkipCounted(vertexCount, stride)) {
+            return 0;
+        }
+        geometry.BindVertexRecords(
+                CGameCtnReplayStaticSolidArchivePayloadSlice::FromRecords(
+                        vertexRecordByteOffset,
+                        vertexCount,
+                        stride));
+        if (!state->CommitActiveGeometry(store)) {
+            return 0;
+        }
     }
 
     u32 tangentCount = 0u;

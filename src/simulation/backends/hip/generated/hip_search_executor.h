@@ -371,6 +371,9 @@ struct HipSearchExecutorConfiguration {
     const void *deviceStaticConfiguration = nullptr;
     HipCandidateState branchState{};
     std::vector<HipControlTick> baselineTicks;
+    // Only for a map with scripts: of the configuration, and at the branch.
+    std::optional<HipPackedRaceScripts> scripts;
+    HipCandidateScripts branchScripts;
     std::vector<HipSearchInputEvent> baselineInputs;
     std::vector<HipSearchModifierConfiguration> modifiers;
     std::vector<HipSearchMutationSegment> mutationSegments;
@@ -416,6 +419,8 @@ enum class HipSearchStatus : std::uint32_t {
     Cancelled,
     DeviceFailure,
     UnsupportedPhysicsTransition,
+    // Within a batch only: it runs again with more.
+    ScriptMemoryExceeded,
 };
 
 struct HipSearchScoringReading {
@@ -438,6 +443,7 @@ struct HipSearchBest {
     double detail0 = 0.0;
     double detail1 = 0.0;
     HipCandidateState state{};
+    HipCandidateScripts scripts;
     std::vector<HipSearchInputEvent> inputs;
     std::vector<HipSearchScoringReading> scoringReadings;
     std::uint32_t scriptedObjectiveCount = 0u;

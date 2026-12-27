@@ -49,7 +49,7 @@ struct HipCheckpointSlots {
     std::uint32_t count = 0u;
     std::uint32_t words[WordCount]{};
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
     __host__ __device__ bool Get(std::uint32_t index) const {
         return (words[index / WordBits] &
                 (1u << (index % WordBits))) != 0u;
@@ -147,7 +147,7 @@ struct HipVehicleState {
     CSceneVehicleCar::SForceAccumulators forceAccumulators{};
 };
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
 namespace hip::facts {
 
 __device__ inline std::uint32_t WheelCount(
@@ -263,6 +263,7 @@ struct HipRaceClipState {
     std::uint16_t car = 0u;  // of the setup
     // ReplayVehicleSimulation::RuntimeClone::parkedSetups
     std::uint16_t parkedSetups[MaximumRaceCars] = {};
+    float distance = 0.0f;  // RaceClipProgress
 
     FV_RACE_CLIP_HD RaceClipProgress Progress() const {
         RaceClipProgress progress;
@@ -271,6 +272,7 @@ struct HipRaceClipState {
         progress.started = started;
         progress.crossing = crossing;
         progress.waited = waited;
+        progress.distance = distance;
         return progress;
     }
     FV_RACE_CLIP_HD void SetProgress(const RaceClipProgress &progress) {
@@ -279,6 +281,7 @@ struct HipRaceClipState {
         started = progress.started;
         crossing = progress.crossing;
         waited = progress.waited;
+        distance = progress.distance;
     }
 };
 

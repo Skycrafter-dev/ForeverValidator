@@ -92,7 +92,7 @@ struct HipCollisionSearchVectorReference {
     float &y;
     float &z;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
     __device__ operator GmVec3() const {
         return {x, y, z};
     }
@@ -120,7 +120,7 @@ struct HipCollisionSearchConstVectorReference {
     const float &y;
     const float &z;
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(FOREVERVALIDATOR_HIP_CODE_ON_PROCESSOR)
     __device__ operator GmVec3() const {
         return {x, y, z};
     }

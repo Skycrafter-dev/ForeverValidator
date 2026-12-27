@@ -1,0 +1,557 @@
+// Twin: the scripts of a TMUnlimiter 2.0 map (scripts of version 1.3 are race_clip_cars.h's).
+//
+// The scripts see and change the car of the game, in more places than TwinState has. So a car with scripts has the exact
+// engines' state beside it (ScriptCar::state) and their program for the scripts runs on that (cuda_race_scripts.cuh), before
+// each tick's physics. Twin moves the car: TakeState and GiveState carry it from one to the other. A map without such scripts
+// knows nothing of any of this.
+//
+// Code for the graphics cards; the processor takes it with cuda_code_on_processor.h.
+#ifndef TW_FV_TWIN_SCRIPT_CAR_CUH
+#define TW_FV_TWIN_SCRIPT_CAR_CUH
+
+#include <cstdint>
+#include <cstring>
+
+#include "car_force_consts.h"
+#include "car_tuning.h"
+#include "forces_io.h"
+#include "response.h"
+#include "stages.h"
+#include "tw_collide.h"
+#include "tw_race.h"
+#include "tw_state.h"
+
+// The cards' code, which their compilers build without these warnings.
+#if defined(__GNUC__) && !defined(__CUDACC__) && !defined(__HIPCC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include "simulation/backends/cuda/cuda_collision_response.cuh"
+#include "simulation/backends/cuda/cuda_race_scripts.cuh"
+#include "simulation/backends/cuda/cuda_vehicle_after_contacts.cuh"
+#if defined(__GNUC__) && !defined(__CUDACC__) && !defined(__HIPCC__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace tw::scripts {
+
+using forevervalidator::simulation::CudaCandidatePhysicsState;
+using forevervalidator::simulation::CudaControlTick;
+using forevervalidator::simulation::CudaPackedSceneHeader;
+using forevervalidator::simulation::CudaPackedStaticConfigurationHeader;
+using forevervalidator::simulation::CudaRaceScriptPlaces;
+using forevervalidator::simulation::CudaSceneActor;
+using forevervalidator::simulation::CudaTuningCurveKey;
+using forevervalidator::simulation::CudaVehicleCollisionShape;
+using forevervalidator::simulation::CudaVehicleTuning;
+using model::CarForceConsts;
+using model::TwinState;
+namespace exact = forevervalidator::simulation::cuda;
+using Run = exact::race_scripts::RaceScriptRun<CudaCandidatePhysicsState>;
+
+// What every car on a map with scripts reads.
+struct ScriptMap {
+    const CudaPackedStaticConfigurationHeader *configuration = nullptr;   // the exact engines' packs
+    const CudaPackedSceneHeader *scene = nullptr;
+    const CarForceConsts *cars = nullptr;             // of each of the map's setups
+    const std::uint32_t *actorOfTrigger = nullptr;    // of each race trigger (TwRaceMap::triggers)
+    const std::uint32_t *firstSurface = nullptr;      // of each actor of the scene, and where the last one's end
+    CudaRaceScriptPlaces places{};
+    std::uint32_t triggerCount = 0u;
+    std::uint32_t requiredCps = 0u;
+    std::uint32_t changesShapes = 0u;                 // the car can get another size or other shapes
+};
+
+// A car with scripts, beside its TwinState and the scripts' own words.
+struct ScriptCar {
+    CudaCandidatePhysicsState state;   // as the exact engines have it
+    race::TwSpawn place;               // TwinState::placedRot 1: the body's matrix is not its quaternion's, but this one
+    collide::CarShapes shapes;         // ScriptMap::changesShapes
+    float scale;                       // how many times its usual size the car is
+    CudaVehicleTuning taken;           // the tuning that the car's numbers have been made of
+    std::uint32_t takenSetup;          // and its setup; kNothing: none yet
+    std::uint32_t takenMaterials;      // with materials that a script wrote
+    std::uint32_t changed;             // the car's numbers have to be made again
+    std::uint32_t failed;              // a script made a car that Twin has no numbers for
+};
+constexpr std::uint32_t kNothing = 0xffffffffu;
+// So much of a car's numbers is its own: all but the last member.
+constexpr std::uint32_t kCarNumbersBytes = static_cast<std::uint32_t>(offsetof(CarForceConsts, fakeTextureRed));
+
+namespace detail {
+
+// One value of TwinState and the same of the exact engines' state.
+template <bool kToExact, class A, class B>
+__device__ __forceinline__ void Same(A &twin, B &exact) {
+    if constexpr (kToExact) exact = static_cast<B>(twin);
+    else twin = static_cast<A>(exact);
+}
+template <bool kToExact>
+__device__ __forceinline__ void Same3(float *twin, GmVec3 &exact) {
+    Same<kToExact>(twin[0], exact.x);
+    Same<kToExact>(twin[1], exact.y);
+    Same<kToExact>(twin[2], exact.z);
+}
+
+// What both have, as state_fields.inc says it (TwinState's flags are 0 and 1, as bool's conversion makes them).
+template <bool kToExact>
+__device__ inline void Exchange(TwinState &s, CudaCandidatePhysicsState &c) {
+    constexpr bool k = kToExact;
+    CHmsDyna::CHmsStateDyna &body = c.body.current;
+    Same3<k>(s.pos, body.position);
+    Same<k>(s.quat[0], body.rotationQuat.x);
+    Same<k>(s.quat[1], body.rotationQuat.y);
+    Same<k>(s.quat[2], body.rotationQuat.z);
+    Same<k>(s.quat[3], body.rotationQuat.w);
+    Same3<k>(s.vel, body.linearSpeed);
+    Same3<k>(s.angVel, body.angularSpeed);
+    auto &vehicle = c.vehicle;
+    for (int w = 0; w < 4; ++w) {
+        auto &wheel = vehicle.wheels.values[w].realTime;
+        Same<k>(s.absorb[w], wheel.damperAbsorb);
+        Same<k>(s.absorbVel[w], wheel.damperVelocity);
+        Same<k>(s.maxRepl[w], wheel.maxReplacementY);
+        Same3<k>(s.normalSum + 3 * w, wheel.accumulatedContactNormal);
+        Same3<k>(s.latestPoint + 3 * w, wheel.latestContactPoint);
+        Same<k>(s.peerAxisZ[w], wheel.peerZAxisInCarLocal.z);
+        Same<k>(s.contact[w], wheel.contactPresent);
+        Same<k>(s.slipping[w], wheel.slipping);
+        Same<k>(s.surface[w], wheel.contactMaterial);
+    }
+    auto &controls = vehicle.controls;
+    Same<k>(s.steerCur, controls.currentSteering);
+    Same<k>(s.freewheel, controls.forcedLowSpeedFriction);
+    Same<k>(s.inWater, controls.noGroundFrictionGuard);
+    Same<k>(s.speedBlocked, vehicle.integration.speedBlocked);
+    Same<k>(s.speedBlocked2, vehicle.integration.speedBlockedSecondary);
+    auto &engine = vehicle.engine;
+    Same<k>(s.rpm, engine.engineInputMemory);
+    Same<k>(s.slipRpmScale, engine.slipRpmScale);
+    Same<k>(s.shiftCooldown, engine.shiftCooldown);
+    Same<k>(s.reverse, engine.useLowSpeedGateB);
+    Same<k>(s.gear, engine.gearIndex);
+    auto &drive = vehicle.gearedDrive;
+    Same<k>(s.engineState, drive.engineState);
+    Same<k>(s.brnPhase, drive.burnoutPhase);
+    Same3<k>(s.localSpeedPrev, drive.localSpeed);
+    Same3<k>(s.prevForce, drive.scaledCurrentForce);
+    Same3<k>(s.brnCenter, drive.burnoutCenter);
+    Same3<k>(s.brnNormal, drive.burnoutContactNormal);
+    Same<k>(s.brnBaseRadius, drive.burnoutBaseRadius);
+    Same<k>(s.brnTargetRadius, drive.burnoutTargetRadius);
+    Same<k>(s.brnDir, drive.burnoutDirection);
+    Same<k>(s.brnStartMs, drive.burnoutStartTick);
+    Same<k>(s.brnExitStartMs, drive.burnoutExitStartTick);
+    auto &turbo = vehicle.turbo;
+    Same<k>(s.trbType, turbo.type);
+    Same<k>(s.trbEndMs, turbo.endTick);
+    Same<k>(s.trbScale, turbo.impulseScale);
+    Same<k>(s.trbRouletteOriginMs, turbo.rouletteTickOrigin);
+    Same<k>(s.trbPhase, turbo.type2Phase);
+    auto &air = vehicle.airControl;
+    Same<k>(s.airRefresh, air.refreshMemory);
+    Same<k>(s.airMemTickMs, air.memoryTick);
+    Same3<k>(s.airMem, air.memoryAngular);
+    auto &contacts = vehicle.contacts;
+    Same<k>(s.bodyContact, contacts.bodyContactPresent);
+    Same<k>(s.latContact, contacts.lateralSlowDownContactActive);
+    Same<k>(s.latTickMs, contacts.lateralSlowDownLastTick);
+    Same<k>(s.slipActive, vehicle.slipMemory.active);
+    Same<k>(s.slipLastTickMs, vehicle.slipMemory.lastTick);
+    auto &progress = c.race.progress;
+    Same<k>(s.cpCount, progress.checkpointCount);
+    Same<k>(s.lapCpCount, progress.currentLapCheckpointCount);
+    Same<k>(s.cpEvents, progress.totalCheckpointEventCount);
+    Same<k>(s.laps, progress.completedLapCount);
+    Same<k>(s.finishCount, progress.finishCount);
+    Same<k>(s.raceCompleted, progress.raceCompleted);
+    Same<k>(s.cpSlots[0], c.race.checkpointSlotsPassed.words[0]);
+    Same<k>(s.cpSlots[1], c.race.checkpointSlotsPassed.words[1]);
+    Same<k>(s.respawns, c.incrementalRespawnCount);
+}
+
+__device__ __forceinline__ model::M3 RotationOf(const GmMat3 &m) {
+    return model::M3{{m.basisX.x, m.basisX.y, m.basisX.z}, {m.basisY.x, m.basisY.y, m.basisY.z}, {m.basisZ.x, m.basisZ.y, m.basisZ.z}};
+}
+__device__ __forceinline__ GmMat3 MatrixOf(const model::M3 &r) {
+    return {{r.c0.x, r.c0.y, r.c0.z}, {r.c1.x, r.c1.y, r.c1.z}, {r.c2.x, r.c2.y, r.c2.z}};
+}
+
+// The body's matrix where it is not the quaternion's (TwinState::placedRot).
+__device__ __forceinline__ GmMat3 BodyMatrix(const TwinState &s, const ScriptCar &car) {
+    if (s.placedRot == 0u) return MatrixOf(model::rot_from_quat(s.quat));
+    float m[9];
+    std::memcpy(m, car.place.iso, sizeof m);
+    return {{m[0], m[1], m[2]}, {m[3], m[4], m[5]}, {m[6], m[7], m[8]}};
+}
+
+// What a car that handles as kOlderRadius or kOlderSlip remembers is in the burnout's words (tw_state.h SetOlderMemory).
+__device__ inline bool HasOlderMemory(const TwinState &s) {
+    std::int32_t bits;
+    std::memcpy(&bits, &s.brnNormal[0], sizeof bits);
+    return (bits & ~0xff) == model::kOlderTag;
+}
+__device__ inline void TakeOlderMemory(const TwinState &s, CudaCandidatePhysicsState &c) {
+    std::int32_t bits;
+    std::memcpy(&bits, &s.brnNormal[0], sizeof bits);
+    auto &radius = c.vehicle.radiusSteering;
+    auto &slip = c.vehicle.slipMemory;
+    radius.phase = (bits & model::kOlderPhase) == model::kOlderDirect     ? CSceneVehicleCarRadiusSteeringPhase_DirectInput
+                   : (bits & model::kOlderPhase) == model::kOlderCaptured ? CSceneVehicleCarRadiusSteeringPhase_CapturedSlipAngle
+                                                                         : CSceneVehicleCarRadiusSteeringPhase_Idle;
+    radius.previousSteerSign = (bits & model::kOlderRight) != 0 ? 1.0f : (bits & model::kOlderLeft) != 0 ? -1.0f : 0.0f;
+    radius.steerAngle = s.brnNormal[1];
+    slip.steeringMemorySlip = (bits & model::kOlderSteerSlip) != 0;
+    std::memcpy(&slip.startTick, &s.brnNormal[2], sizeof slip.startTick);
+    std::memcpy(&slip.elapsedTicks, &s.brnCenter[0], sizeof slip.elapsedTicks);
+    std::memcpy(&slip.steeringMemoryTick, &s.brnCenter[1], sizeof slip.steeringMemoryTick);
+}
+__device__ inline void GiveOlderMemory(const CudaCandidatePhysicsState &c, TwinState &s) {
+    const auto &radius = c.vehicle.radiusSteering;
+    const auto &slip = c.vehicle.slipMemory;
+    std::int32_t bits = radius.phase == CSceneVehicleCarRadiusSteeringPhase_DirectInput         ? model::kOlderDirect
+                        : radius.phase == CSceneVehicleCarRadiusSteeringPhase_CapturedSlipAngle ? model::kOlderCaptured
+                                                                                                : 0;
+    if (radius.previousSteerSign != 0.0f) bits |= radius.previousSteerSign > 0.0f ? model::kOlderRight : model::kOlderLeft;
+    if (slip.steeringMemorySlip) bits |= model::kOlderSteerSlip;
+    bits |= model::kOlderTag;
+    std::memcpy(&s.brnNormal[0], &bits, sizeof bits);
+    s.brnNormal[1] = radius.steerAngle;
+    std::memcpy(&s.brnNormal[2], &slip.startTick, sizeof slip.startTick);
+    std::memcpy(&s.brnCenter[0], &slip.elapsedTicks, sizeof slip.elapsedTicks);
+    std::memcpy(&s.brnCenter[1], &slip.steeringMemoryTick, sizeof slip.steeringMemoryTick);
+}
+
+__device__ __forceinline__ bool SameNumbers(const CudaVehicleTuning &a, const CudaVehicleTuning &b) {
+    const std::uint32_t *const x = reinterpret_cast<const std::uint32_t *>(&a), *const y = reinterpret_cast<const std::uint32_t *>(&b);
+    std::uint32_t differs = 0u;
+    for (std::uint32_t i = 0u; i < sizeof(CudaVehicleTuning) / 4u; ++i) differs |= x[i] ^ y[i];
+    return differs == 0u;
+}
+
+}  // namespace detail
+
+// The car as Twin has it, for the scripts. What only the exact engines have stays as it was. `k`: its numbers.
+__device__ __noinline__ inline void TakeState(const TwinState &twin, const CarForceConsts &k, ScriptCar &car) {
+    CudaCandidatePhysicsState &c = car.state;
+    const std::uint32_t turboEnd = c.vehicle.turbo.endTick;
+    const auto turboType = c.vehicle.turbo.type;
+    TwinState s = twin;   // (Exchange takes both sides as they come)
+    detail::Exchange<true>(s, c);
+    for (int w = 0; w < 4; ++w) c.vehicle.wheels.values[w].realTime.peerCorpusId = CHmsCorpusId::FromValue(twin.peerId[w]);
+    c.vehicle.turbo.sourceCorpusId = CHmsCorpusId::FromValue(twin.trbSourceId);
+    c.body.current.rotation = detail::BodyMatrix(twin, car);
+    if (detail::HasOlderMemory(twin)) detail::TakeOlderMemory(twin, c);
+    const bool grounded = (twin.groundedPrev & 1u) != 0u;
+    if ((twin.groundedPrev & model::kOldFeedback) == 0u) {   // else the body still has what it had
+        c.body.parameters.forceScale = grounded ? k.fsGrounded : k.fsAirborne;
+        c.body.parameters.linearDampingScale = grounded ? 0.0f : k.ldsAirborne;
+    }
+    // Twin does not know since when a turbo lasts, which some scripts show.
+    if (c.vehicle.turbo.type != CSceneVehicleCar::ETurboType_Inactive &&
+        (c.vehicle.turbo.endTick != turboEnd || turboType == CSceneVehicleCar::ETurboType_Inactive))
+        c.vehicle.turbo.startTick = twin.tickMs;
+}
+
+// The other way, but for the race's progress that Twin counts itself. The body keeps its force scale and damping until the
+// car's next forces, which give it new ones: CarTickIn::oldScale (GiveInputs).
+__device__ __noinline__ inline void GiveState(ScriptCar &car, const CarForceConsts &k, TwinState &s) {
+    CudaCandidatePhysicsState &c = car.state;
+    detail::Exchange<false>(s, c);
+    for (int w = 0; w < 4; ++w) s.peerId[w] = c.vehicle.wheels.values[w].realTime.peerCorpusId.Value();
+    s.trbSourceId = c.vehicle.turbo.sourceCorpusId.Value();
+    if ((k.older == model::kOlderRadius || k.older == model::kOlderSlip || (k.changes & model::kCarSlipMemory) != 0u) &&
+        c.vehicle.gearedDrive.burnoutPhase != CSceneVehicleCarBurnoutPhase_CircularDrift)
+        detail::GiveOlderMemory(c, s);
+    const model::M3 turned = model::rot_from_quat(s.quat);
+    const GmMat3 &m = c.body.current.rotation;
+    const float now[9] = {m.basisX.x, m.basisX.y, m.basisX.z, m.basisY.x, m.basisY.y, m.basisY.z, m.basisZ.x, m.basisZ.y, m.basisZ.z};
+    const float of[9] = {turned.c0.x, turned.c0.y, turned.c0.z, turned.c1.x, turned.c1.y, turned.c1.z, turned.c2.x, turned.c2.y, turned.c2.z};
+    s.placedRot = 0u;
+    for (int i = 0; i < 9; ++i)
+        if (now[i] != of[i]) s.placedRot = 1u;
+    if (s.placedRot != 0u) std::memcpy(car.place.iso, now, sizeof now);
+    s.groundedPrev = static_cast<std::uint8_t>((c.body.parameters.linearDampingScale == 0.0f && c.body.parameters.forceScale == k.fsGrounded ? 1u : 0u) |
+                                               model::kOldFeedback);
+    s.magnetPull = 0u;   // (the scripts' own gravity has it: MakeCar)
+    s.spawnInitialized = c.race.playerSpawnLocation.present ? 1u : 0u;
+}
+
+// The numbers of the car as the scripts have left it. `k`: kCarNumbersBytes of it are the car's own. Its fake texture is the
+// one of ScriptMap::cars.
+__device__ __noinline__ inline void MakeCar(const ScriptMap &map, const Run &run, ScriptCar &car, CarForceConsts &k) {
+    const CudaPackedStaticConfigurationHeader &now = *run.car;
+    const CudaCandidatePhysicsState &c = car.state;
+    const auto &packed = *run.packed;
+    const CarForceConsts &made = map.cars[run.setup];
+    car.changed = 0u;
+    const bool other = car.takenSetup != run.setup;
+    if (other) {
+        const std::uint32_t *const from = reinterpret_cast<const std::uint32_t *>(&made);
+        std::uint32_t *const to = reinterpret_cast<std::uint32_t *>(&k);
+        for (std::uint32_t word = 0u; word < kCarNumbersBytes / 4u; ++word) to[word] = from[word];
+        k.changes = (k.changes & ~(model::kCarMagnets | model::kCarStrongMagnets)) | model::kCarOfClips;
+    }
+    // (a script can write into a curve that it has given the car before)
+    const bool curves = packed.facts.firstCurve < 32u && (run.written >> packed.facts.firstCurve) != 0u;
+    if (curves || !detail::SameNumbers(now.tuning, car.taken) || (other && run.written != 0u)) {
+        fv::TakeTuning(now.tuning, k);
+        const CudaTuningCurveKey *const keys = exact::tuning::Section<CudaTuningCurveKey>(run.car, now.curveKeys);
+        const std::uint32_t keyCount = packed.writtenCurves != 0u
+                ? packed.keysOfSetup + packed.writtenCurves * forevervalidator::simulation::CudaPackedRaceScripts::MaximumCurveKeys
+                : now.curveKeys.count;
+        if (fv::TakeCurves(now.tuning, keys, keyCount, k) >= 0) car.failed = 1u;
+        model::FinalizeTuning(&k);
+        car.taken = now.tuning;
+    }
+    car.takenSetup = run.setup;
+    if (packed.materialCount != 0u && (run.materialsWritten || car.takenMaterials != 0u)) {
+        const VehicleMaterialDefinition *const materials = exact::tuning::Section<VehicleMaterialDefinition>(run.car, now.materials);
+        for (std::uint32_t i = 0u; i < k.materialCount; ++i) {
+            const std::uint32_t texture = made.material[i].usesFakeTexture;
+            fv::TakeMaterial(materials[i], texture != 0u, k.material[i]);
+        }
+        model::FinalizeMaterials(&k);
+        car.takenMaterials = run.materialsWritten ? 1u : 0u;
+    }
+    const CHmsDynaParams &body = c.body.parameters;
+    k.mass = body.mass;
+    k.invMass = 1.0f / body.mass;
+    k.inertiaInvBody[0] = body.bodyInertiaLike.basisX.x;
+    k.inertiaInvBody[1] = body.bodyInertiaLike.basisY.y;
+    k.inertiaInvBody[2] = body.bodyInertiaLike.basisZ.z;
+    k.com[0] = body.localCenterOfMass.x;
+    k.com[1] = body.localCenterOfMass.y;
+    k.com[2] = body.localCenterOfMass.z;
+    k.angularDampingScale = body.angularDampingScale;
+    k.linearSpeedCap = c.vehicle.linearSpeedCap;
+    k.engine.rpmMax = c.vehicle.engine.engineInputMax;
+    if (run.first->raceClips.gravityVaries != 0u) {
+        const GmVec3 &gravity = c.raceClips.gravity;
+        k.gravity[0] = gravity.x;
+        k.gravity[1] = gravity.y;
+        k.gravity[2] = gravity.z;
+    }
+    for (int w = 0; w < 4; ++w) {
+        const auto &wheel = c.vehicle.wheels.values[w];
+        k.wheel[w].rest[0] = wheel.restPose.translation.x;
+        k.wheel[w].rest[1] = wheel.restPose.translation.y;
+        k.wheel[w].rest[2] = wheel.restPose.translation.z;
+        k.wheel[w].forcePoint[0] = wheel.forceApplicationPoint.x;
+        k.wheel[w].forcePoint[1] = wheel.forceApplicationPoint.y;
+        k.wheel[w].forcePoint[2] = wheel.forceApplicationPoint.z;
+    }
+    model::FinalizeBody(&k);
+    car.scale = now.carScale;
+    if (map.changesShapes != 0u &&
+        fv::TakeShapes(exact::tuning::Section<CudaVehicleCollisionShape>(run.car, now.collisionShapes), now.collisionShapes.count,
+                       &exact::facts::Wheel(run.car, 0u), car.shapes) != nullptr)
+        car.failed = 1u;
+}
+
+// A tick's inputs, once the scripts have had them.
+__device__ inline void GiveInputs(const ScriptCar &car, std::uint32_t tickMs, model::CarTickIn &in) {
+    const CudaCandidatePhysicsState &c = car.state;
+    in.gas = c.vehicle.controls.lowSpeedGateA;
+    in.brake = c.vehicle.controls.lowSpeedGateB;
+    in.steer = c.vehicle.controls.steeringControl;
+    in.tickMs = tickMs;
+    in.oldScale = c.body.parameters.forceScale;
+    in.oldDamping = c.body.parameters.linearDampingScale;
+}
+
+// What the race's progress did, as Twin's events tell it.
+__device__ inline void TellProgress(const ScriptMap &map, const ReplayRaceProgress &before, const ReplayRaceProgress &now, std::uint32_t slot,
+                                    TwinState &s, race::TwRaceEvents &events) {
+    const std::uint32_t accepted = now.totalCheckpointEventCount - before.totalCheckpointEventCount;
+    if (now.finishCount != before.finishCount) {
+        events.finish = 1u;
+        slot = map.requiredCps;
+    }
+    if (accepted != 0u || now.finishCount != before.finishCount) {
+        events.cpAccepted += accepted != 0u ? accepted : 1u;
+        events.cpLastSlot = slot;
+        s.acceptedEvents = static_cast<std::uint16_t>(s.acceptedEvents + (accepted != 0u ? accepted : 1u));
+    }
+    if (now.raceCompleted && !before.raceCompleted) events.raceCompleted = 1u;
+}
+
+// Everything of a tick before its physics: race::TwRaceTickBegin for a map with scripts. Returns how often the car went back
+// to a checkpoint.
+__device__ __noinline__ inline std::uint32_t BeforePhysics(const ScriptMap &map, Run &run, ScriptCar &car, CarForceConsts &k, const CudaControlTick &tick,
+                                                           const ReplayScriptInputs &inputs, TwinState &s, race::TwRaceEvents &events) {
+    CudaCandidatePhysicsState &c = car.state;
+    TakeState(s, k, car);
+    c.world.schemePeriodMs = tick.periodMs;
+    c.world.tickTimeMs = tick.timeMs;
+    c.vehicle.mobil.absorbContactEnabled = true;
+    c.vehicle.mobil.physicsUpdatesEnabled = true;
+    const ReplayRaceProgress before = c.race.progress;
+    const std::uint32_t respawned = exact::race_scripts::BeforePhysics(run, tick, inputs);
+    c.incrementalRespawnCount += respawned;
+    c.firstStep = false;
+    c.body.write = c.body.current;       // the car as the tick found it, for the frame after it
+    c.body.temporary = c.body.current;
+    s.tickMs = tick.timeMs;
+    MakeCar(map, run, car, k);
+    GiveState(car, k, s);
+    TellProgress(map, before, c.race.progress, events.cpLastSlot, s, events);
+    s.raceClips.raceStarted = c.raceClips.raceStarted;
+    return respawned;
+}
+
+// Whether the car passes a waypoint as it touches a race trigger now (race::detail::Checkpoint and Finish).
+__device__ inline bool Passes(const ScriptMap &map, const TwinState &s, const CudaSceneActor &actor) {
+    if (!actor.hasCheckpoint) return false;
+    const auto role = static_cast<BlockRaceRole>(actor.checkpointRole);
+    if (role == BlockRaceRole::Checkpoint)
+        return actor.checkpointSlot < race::kMaxSlots && !race::detail::SlotPassed(s, actor.checkpointSlot);
+    return (role == BlockRaceRole::FinishLine || role == BlockRaceRole::StartFinishLine) && s.raceCompleted == 0u && s.lapCpCount >= map.requiredCps;
+}
+
+// The car touches a race trigger.
+__device__ __noinline__ inline void MeetTrigger(const ScriptMap &map, Run &run, ScriptCar &car, const CarForceConsts &k, std::uint32_t trigger, TwinState &s,
+                                                race::TwRaceEvents &events) {
+    if (trigger >= map.triggerCount) return;
+    const CudaSceneActor &actor = exact::collision::detail::SceneSection<CudaSceneActor>(map.scene, map.scene->actors)[map.actorOfTrigger[trigger]];
+    ++events.contacts;
+    if (!Passes(map, s, actor)) {
+        if (actor.hasCheckpoint && static_cast<BlockRaceRole>(actor.checkpointRole) == BlockRaceRole::Checkpoint && actor.respawnUsesCurrentTransform)
+            s.freewheel = 0u;
+        return;
+    }
+    TakeState(s, k, car);
+    const ReplayRaceProgress before = car.state.race.progress;
+    exact::race::OnTriggerContact(car.state, actor, run);
+    GiveState(car, k, s);
+    TellProgress(map, before, car.state.race.progress, actor.checkpointSlot, s, events);
+    car.changed = 1u;
+}
+
+// ---- contacts that a script handles ----------------------------------------------------------------------------------
+// On a map whose scripts have a handler for contacts the exact engines' response works through Twin's contacts.
+struct ContactList {   // a scratch of cuda_collision_response.cuh
+    static constexpr std::uint32_t kEnd = static_cast<std::uint32_t>(model::kRespMaxContacts);
+    const ScriptMap *map;
+    const CudaVehicleCollisionShape *shapes;
+    const model::RespContact *contacts;
+    std::uint8_t order[kEnd];
+    std::uint8_t shapeOf[8];   // of each place in the car's tree
+    std::uint32_t collisionCount;
+    std::uint32_t replacementOverflowCount;
+    float replacementSumX, replacementSumY, replacementSumZ;
+    exact::collision::OverflowReason overflowReason;
+
+    __device__ exact::collision::CudaCollision Ordered(std::uint32_t index) const {
+        const model::RespContact &from = contacts[order[index]];
+        exact::collision::CudaCollision to;
+        to.separation = {from.Sep[0], from.Sep[1], from.Sep[2]};
+        to.impulseNormal = {from.N[0], from.N[1], from.N[2]};
+        to.contactPoint = {from.P[0], from.P[1], from.P[2]};
+        to.movingShapeIndex = shapeOf[from.shape & 7u];
+        to.materialA = shapes[to.movingShapeIndex].surfaceMaterial;
+        to.materialB = from.material;
+        to.staticActorIndex = (from.flags & model::kRespTrigger) != 0u ? map->actorOfTrigger[from.peerId] : from.peerId - 1u;
+        to.staticSurfaceIndex = Surface(to.staticActorIndex, to.contactPoint);
+        return to;
+    }
+
+private:
+    // Which part of a block is there: the one whose box is the nearest.
+    __device__ std::uint32_t Surface(std::uint32_t actor, const GmVec3 &point) const {
+        const std::uint32_t begin = map->firstSurface[actor], end = map->firstSurface[actor + 1u];
+        std::uint32_t nearest = begin;
+        if (end - begin < 2u) return nearest;
+        const auto *surfaces = exact::collision::detail::SceneSection<forevervalidator::simulation::CudaSceneSurface>(map->scene, map->scene->surfaces);
+        float least = 3.0e38f;
+        for (std::uint32_t i = begin; i < end; ++i) {
+            const GmBoxAligned &box = surfaces[i].worldBounds;
+            const float x = fmaxf(fabsf(point.x - box.center.x) - box.halfExtents.x, 0.0f), y = fmaxf(fabsf(point.y - box.center.y) - box.halfExtents.y, 0.0f),
+                        z = fmaxf(fabsf(point.z - box.center.z) - box.halfExtents.z, 0.0f);
+            const float away = x * x + y * y + z * z;
+            if (away < least) {
+                least = away;
+                nearest = i;
+            }
+        }
+        return nearest;
+    }
+};
+
+// model::RespondR and race::TwRaceOnTriggerHits. `out`: no triggers, they are done.
+__device__ __noinline__ inline void RespondToAll(const ScriptMap &map, Run &run, ScriptCar &car, const CarForceConsts &k, const model::M3 &before,
+                                                 const step::SubstepContacts &contacts, TwinState &s, race::TwRaceEvents &events, model::RespTick &tick,
+                                                 model::RespOut &out) {
+    out.triggerCount = 0u;
+    out.arms = 0u;
+    out.replacement[0] = out.replacement[1] = out.replacement[2] = 0.0f;
+    if (contacts.n <= 0) return;
+    TakeState(s, k, car);
+    CudaCandidatePhysicsState &c = car.state;
+    c.body.write.rotation = detail::MatrixOf(before);
+    auto &body = c.body.current;
+    body.inverseInertiaWorld = exact::dynamics::detail::Compose(
+            exact::dynamics::detail::Compose(exact::dynamics::detail::Transpose(body.rotation), c.body.parameters.bodyInertiaLike), body.rotation);
+    for (int w = 0; w < 4; ++w) {
+        auto &wheel = c.vehicle.wheels.values[w];
+        wheel.currentPose = wheel.restPose;
+        wheel.currentPose.translation.y -= wheel.realTime.damperAbsorb;
+    }
+    auto &counts = c.vehicle.contacts;
+    counts.wheelContactCount = 0u;
+    counts.bodyContactCount = 0u;
+    counts.bodyContactNormalSum = {};
+    ContactList list;
+    list.map = &map;
+    list.shapes = exact::tuning::Section<CudaVehicleCollisionShape>(run.car, run.car->collisionShapes);
+    list.contacts = contacts.c;
+    list.collisionCount = static_cast<std::uint32_t>(contacts.n);
+    list.replacementOverflowCount = 0u;
+    list.replacementSumX = list.replacementSumY = list.replacementSumZ = 0.0f;
+    for (std::uint8_t &shape : list.shapeOf) shape = 0u;
+    for (std::uint32_t i = 0u; i < run.car->collisionShapes.count; ++i) list.shapeOf[list.shapes[i].traversalOrder & 7u] = static_cast<std::uint8_t>(i);
+    model::RespSortOrder(contacts.c, contacts.n, list.order);
+    const ReplayRaceProgress progress = c.race.progress;
+    if (exact::collision::Respond<false, true, true>(map.scene, run.car, c, list, run) != exact::collision::Status::Success) car.failed = 1u;
+    exact::dynamics::PostCollision<true>(c.body, list);
+    tick.wheelContacts += counts.wheelContactCount;
+    tick.bodyContacts += counts.bodyContactCount;
+    tick.bodyNormalSum[0] += counts.bodyContactNormalSum.x;
+    tick.bodyNormalSum[1] += counts.bodyContactNormalSum.y;
+    tick.bodyNormalSum[2] += counts.bodyContactNormalSum.z;
+    GiveState(car, k, s);
+    std::uint32_t slot = events.cpLastSlot;
+    for (int word = 0; word < 2; ++word) {   // (of more than one the last does)
+        const std::uint32_t added = c.race.checkpointSlotsPassed.words[word];
+        for (std::uint32_t bit = 0u; bit < 32u; ++bit)
+            if ((added >> bit & 1u) != 0u && progress.totalCheckpointEventCount != c.race.progress.totalCheckpointEventCount) slot = 32u * word + bit;
+    }
+    TellProgress(map, progress, c.race.progress, slot, s, events);
+    car.changed = 1u;
+}
+
+// ---- the end of a tick -----------------------------------------------------------------------------------------------
+// What the exact engines show the scripts of the step (AfterContacts), and what the scripts keep of it. Returns how often
+// scripts have put the car back during the step.
+__device__ __noinline__ inline std::uint32_t AfterPhysics(Run &run, ScriptCar &car, const CarForceConsts &k, const model::RespTick &tick, const TwinState &s) {
+    CudaCandidatePhysicsState &c = car.state;
+    const GmMat3 rotation = c.body.temporary.rotation;
+    TakeState(s, k, car);
+    c.body.write = c.body.temporary;
+    c.body.write.rotation = rotation;
+    auto &contacts = c.vehicle.contacts;
+    contacts.wheelContactCount = tick.wheelContacts;
+    contacts.bodyContactCount = tick.bodyContacts;
+    contacts.bodyContactNormalSum = {tick.bodyNormalSum[0], tick.bodyNormalSum[1], tick.bodyNormalSum[2]};
+    exact::vehicle::force_detail::UpdateTurbo(c.vehicle, s.tickMs);
+    exact::vehicle::AfterContacts(c, run.car);
+    const std::uint32_t respawned = exact::race_scripts::Stepped(run);
+    c.incrementalRespawnCount += respawned;
+    return respawned;
+}
+
+}  // namespace tw::scripts
+
+#endif
