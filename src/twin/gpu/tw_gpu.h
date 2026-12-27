@@ -118,7 +118,7 @@ public:
     CollisionPacks(const CollisionPacks &) = delete;
     CollisionPacks &operator=(const CollisionPacks &) = delete;
     // built: BuildHostWorld's result for this view and car, made earlier (null: built here); storedNormals: a car that
-    // clips can bring has spheres
+    // clips can bring has spheres (this one's are seen here)
     bool Upload(const world::WorldPackView &view, const collide::CarShapes &car, std::string *error,
                 const HostWorld *built = nullptr, bool storedNormals = false);
     std::size_t Bytes() const;
