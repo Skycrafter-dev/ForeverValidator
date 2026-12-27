@@ -161,6 +161,9 @@ template <class F> TW_INLINE F InvSqrtL(F x) {
     return F(1.0f) / tw::math::sqrt(x);
 }
 template <class F> TW_INLINE F SgnL(F v) { return select(cmp_lt(v, F(0.0f)), F(-1.0f), F(1.0f)); }   // FV SignNonNegative
+// FV SignOfSideForce, SignOfDriveSideForce: they only matter under a limit below zero, which TMUnlimiter can set.
+template <class F> TW_INLINE F SgnContactL(F v) { return select(cmp_gt(v, F(0.0f)), F(1.0f), F(-1.0f)); }
+template <class F> TW_INLINE F SgnDriveL(F v) { return tw::math::copysign(F(1.0f), v); }
 template <class F> TW_INLINE LaneM<F> NzI(LaneI<F> v) { return INe(v, LaneI<F>(0)); }
 
 // FV ClampZeroOne (scene_vehicle_car_internal.h:124-134).
@@ -866,7 +869,7 @@ TW_INLINE void ContactWheel(const CarForceConsts &k, S &s, Ctx<F> &c, const Tick
                    select(slip & cmp_gt(in.brake, F(kGate)), F(k.lowSpeedBSlippingGripScale), F(1.0f)) * damperMod;
     F req = F(-k.lateralForceScale * 0.5f) * dotl(c.vl, side) * sideFade;
     const auto slipNow = cmp_lt(grip, FabsL(req));
-    req = select(slipNow, F(1.0f - k.sideFrictionSlipBlend) * (SgnL(req) * grip) + F(k.sideFrictionSlipBlend) * req, req);
+    req = select(slipNow, F(1.0f - k.sideFrictionSlipBlend) * (SgnContactL(req) * grip) + F(k.sideFrictionSlipBlend) * req, req);
     StIM<F>(s.slipping[w], cw, IOf<F>(slipNow));
     const auto sl = cw & slipNow;
     c.slipFlag = c.slipFlag | sl;
@@ -978,7 +981,7 @@ TW_INLINE void GroundForces(const CarForceConsts &k, S &s, Ctx<F> &c, const Tick
         F r = F(-k.lateralForceScale * 0.5f) * (v.x + c.wl.y * F(l));
         const F ar = FabsL(r);
         clipAxle[a] = cmp_gt(ar, maxSide);
-        r = select(clipAxle[a], SgnL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
+        r = select(clipAxle[a], SgnDriveL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
         rAxle[a] = ar;
         tAxle[a] = F(k.sideToDriveTorque) * r;
     }
@@ -1092,7 +1095,7 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
                        select(NzI<F>(LdI<F>(s.slipping[w])), F(k.slippingSideFrictionScale), F(1.0f));
         F req = F(-k.lateralForceScale * 0.5f) * dotl(v, side);
         const auto slipNow = cmp_lt(grip, FabsL(req));
-        req = select(slipNow, F(1.0f - k.sideFrictionSlipBlend) * (SgnL(req) * grip) + F(k.sideFrictionSlipBlend) * req, req);
+        req = select(slipNow, F(1.0f - k.sideFrictionSlipBlend) * (SgnContactL(req) * grip) + F(k.sideFrictionSlipBlend) * req, req);
         StIM<F>(s.slipping[w], cw, IOf<F>(slipNow));
         c.slipFlag = c.slipFlag | (cw & slipNow);
         Arm(c, cw & slipNow, kArmSideSlip);
@@ -1128,7 +1131,7 @@ TW_NOINLINE_COLD void LateralForces(const CarForceConsts &k, S &s, Ctx<F> &c, co
         const F ar = FabsL(r);
         const auto clip = cmp_lt(maxSide, ar);
         Arm(c, g & clip, kArmYawSlip);
-        r = select(clip, SgnL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
+        r = select(clip, SgnDriveL(r) * (F(1.0f - k.driveSideFrictionSlipBlend) * maxSide + F(k.driveSideFrictionSlipBlend) * ar), r);
         F t = F(k.sideToDriveTorque) * r;
         if (k.wheel[w].front)
             t = t - select(NzI<F>(LdI<F>(s.slipping[w])), assist * F(k.slippingSteerTorqueScale), assist);

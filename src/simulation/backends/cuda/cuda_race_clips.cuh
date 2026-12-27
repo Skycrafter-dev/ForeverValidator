@@ -275,8 +275,9 @@ __device__ inline bool Respawn(
         const CudaPackedStaticConfigurationHeader *first,
         const CudaControlTick &tick) {
     const bool clips = first->raceClips.setupCount != 0u;
-    const bool triggers = clips && first->raceClips.waitsForStart != 0u;
-    if (triggers && candidate.race.playerSpawnLocation.present) {
+    const bool resetsBefore =
+            clips && first->raceClips.resetsBeforeRespawn != 0u;
+    if (resetsBefore && candidate.race.playerSpawnLocation.present) {
         Reset(first, candidate);
         detail::UpdateBody(candidate, first);
     }
@@ -290,7 +291,7 @@ __device__ inline bool Respawn(
         return false;
     }
     if (clips) {
-        if (!triggers) {
+        if (!resetsBefore) {
             Reset(first, candidate);
         }
         Run(first, candidate, tick.timeMs);

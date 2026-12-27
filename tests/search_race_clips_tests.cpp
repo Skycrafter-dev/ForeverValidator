@@ -57,6 +57,9 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-trigger-mass.Replay.Gbx"},
         {"tmunlimiter-20-other-car.Replay.Gbx"},
         {"tmunlimiter-20-trigger-curve.Replay.Gbx"},
+        // Right before a respawn, which gives the car its own setup back.
+        {"tmunlimiter-20-older-map.Replay.Gbx", 0u, 0u, 87000u},
+        {"tmunlimiter-20-older-respawn.Replay.Gbx", 0u, 0u, 97000u},
         {"tmunlimiter-20-trigger-push.Replay.Gbx"},
         {"tmunlimiter-20-trigger-boost.Replay.Gbx"},
         {"tmunlimiter-20-moving-block.Replay.Gbx"},

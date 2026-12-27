@@ -275,6 +275,8 @@ struct HipPackedRaceClips {
     std::uint32_t waitsForStart = 0u;
     std::uint32_t hasMagnets = 0u;  // the gravity is HipRaceClipState's
     std::uint32_t strongMagnetsOf13 = 0u;
+    std::uint32_t resetsBeforeRespawn = 0u;
+    std::uint32_t reserved = 0u;
     HipStaticConfigurationSection sideEffects{};
     HipStaticConfigurationSection nextSetup{};
     HipStaticConfigurationSection clips{};

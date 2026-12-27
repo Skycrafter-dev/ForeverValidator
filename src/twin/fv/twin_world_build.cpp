@@ -102,6 +102,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clips.tables = out->clipPlan.Tables();
         out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
+        out->clips.resetsBeforeRespawn = out->clipPlan.resetsBeforeRespawn ? 1u : 0u;
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
         out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());

@@ -635,7 +635,7 @@ target_link_libraries(forevervalidator-twin-race-clips-tests PRIVATE forevervali
 forevervalidator_configure_target(forevervalidator-twin-race-clips-tests)
 set(TW_RACE_CLIP_REPLAYS "")
 foreach(name 11-clip-frames 11-clips 20-car-size 20-trigger-mass 13-magnets 13-speed-magnets 20-moving-block 20-moving-finish
-        20-trigger-curve 20-other-car)
+        20-trigger-curve 20-other-car 20-older-respawn)
     list(APPEND TW_RACE_CLIP_REPLAYS "${TW_REPO_ROOT}/tests/data/replays/tmunlimiter-${name}.Replay.Gbx")
 endforeach()
 add_test(NAME forevervalidator-twin-race-clips COMMAND forevervalidator-twin-race-clips-tests ${TW_RACE_CLIP_REPLAYS})

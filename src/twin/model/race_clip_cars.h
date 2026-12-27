@@ -38,6 +38,7 @@ struct TwinRaceClips {
     std::uint32_t raceClockMs = 0u;         // TwRaceMap::raceClockMs
     std::uint32_t magnets = 0u;             // one of the cars at least has them
     std::uint32_t waitsForStart = 0u;       // triggers: nothing before the race start, and once right before its first step
+    std::uint32_t resetsBeforeRespawn = 0u; // the car's own setup comes back before the game resets it, else after
     const MovingBlocks *blocks = nullptr;   // null: none moves
     std::uint32_t carCount = 0u, clipCount = 0u, boxGroupCount = 0u, groupCount = 0u, carChangeCount = 0u;   // the arrays' sizes, for a copy
 };
@@ -258,8 +259,8 @@ TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s, const
     if (clips.waitsForStart != 0u) RunRaceClips(clips, s, rot);
 }
 
-// ReplayVehicleSimulation::Respawn after the car is placed (race::TwRaceRespawns). Triggers give the car its own setup
-// back before the game resets it, clips after that: the first step still has the force scale of the car before then.
+// ReplayVehicleSimulation::Respawn after the car is placed (race::TwRaceRespawns). Version 2.0 gives the car its own
+// setup back before the game resets it, older ones after that: the first step still has the force scale of the car before then.
 TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) {
     const std::uint16_t before = s.raceClips.setup;
     RaceClipProgress progress = ProgressOf(s.raceClips);
@@ -267,7 +268,7 @@ TW_HD inline void ResetClipsAtRespawn(const TwinRaceClips &clips, TwinState &s) 
     if (clips.afterRespawn != nullptr) progress.setup = clips.afterRespawn[before];
     SetProgress(s.raceClips, progress);
     s.magnetPull = 0u;
-    if (clips.waitsForStart != 0u) {
+    if (clips.resetsBeforeRespawn != 0u) {
         for (int w = 0; w < 4; ++w) s.absorb[w] = clips.cars[s.raceClips.setup].restAbsorb;
         return;
     }
