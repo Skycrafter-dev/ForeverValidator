@@ -304,6 +304,13 @@ private:
         }
     }
 
+    FV_SCRIPT_HD std::uint64_t StartedClips() {
+        namespace host = forevervalidator::scripts::host_memory;
+        return Host(host::StartedClips) |
+               static_cast<std::uint64_t>(Host(host::StartedClips + 4u))
+                       << 32u;
+    }
+
     // As race_clips::AdvanceClips, for a map whose clips change nothing by
     // themselves.
     FV_SCRIPT_HD void StartClip(const RaceScriptPlayer &player) {
@@ -311,17 +318,13 @@ private:
         const std::int32_t number =
                 race_clips::ClipAt(tables_, player.position);
         const std::uint32_t counted = static_cast<std::uint32_t>(number + 1);
-        const std::uint64_t started =
-                Host(host::StartedClips) |
-                static_cast<std::uint64_t>(Host(host::StartedClips + 4u))
-                        << 32u;
         if (counted == 0u || counted == Host(host::LastClip) ||
             !race_clips::ConditionHolds(
                     tables_.clips[number].condition, player.speedKmh,
                     player.raceTimeMs > 0
                             ? static_cast<std::uint32_t>(player.raceTimeMs)
                             : 0u,
-                    started)) {
+                    StartedClips())) {
             return;
         }
         Host(host::LastClip) = counted;
@@ -372,7 +375,7 @@ private:
                     player.raceTimeMs > 0
                             ? static_cast<std::uint32_t>(player.raceTimeMs)
                             : 0u,
-                    0u);
+                    StartedClips());
             return true;
         }
         if (!RunGroup(script, number, block, player, 3u)) return false;

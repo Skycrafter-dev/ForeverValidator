@@ -66,7 +66,6 @@ public:
     // Lets every surface of the body collide, or none.
     void SetCollision(bool enabled);
     bool CollisionCanReturn() const { return collisionCanReturn_; }
-    // Only of a block whose map lets scripts move it; null puts it back.
     // Only of a block whose map lets scripts move it; null puts it back to
     // where it is without them.
     void SetLocation(const GmIso4 *location);

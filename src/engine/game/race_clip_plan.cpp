@@ -522,21 +522,34 @@ bool PlaceTriggers(const TMUnlimiterClips &clips, RaceClipPlan &plan) {
 // Clips that some condition asks about get a bit each.
 bool NumberStartedClips(const TMUnlimiterClips &clips, RaceClipPlan &plan) {
     std::uint8_t used = 0u;
-    for (std::size_t index = 0u; index < clips.triggers.size(); ++index) {
-        const MediaClipTrigger &trigger = clips.triggers[index];
-        if (!AsksForClip(trigger.condition)) continue;
-        const float value = trigger.value;
+    const auto number = [&](EMediaClipCondition condition, float value,
+                            RaceClipCondition &out) {
         // A clip that does not exist never started.
-        if (!(value > -1.0f) ||
+        if (!AsksForClip(condition) || !(value > -1.0f) ||
             !(value < static_cast<float>(clips.triggers.size()))) {
-            continue;
+            return true;
         }
         RaceClip &asked = plan.clips[static_cast<std::size_t>(value)];
         if (asked.startedBit == NoRaceClipBit) {
             if (used == MaximumStartedBits) return false;
             asked.startedBit = used++;
         }
-        plan.clips[index].condition.startedBit = asked.startedBit;
+        out.startedBit = asked.startedBit;
+        return true;
+    };
+    for (std::size_t index = 0u; index < clips.triggers.size(); ++index) {
+        const MediaClipTrigger &trigger = clips.triggers[index];
+        if (!number(trigger.condition, trigger.value,
+                    plan.clips[index].condition)) {
+            return false;
+        }
+    }
+    for (std::size_t index = 0u; index < plan.groups.size(); ++index) {
+        const TMUnlimiterTriggerGroup &group = clips.triggerGroups[index];
+        if (!number(group.condition, group.value,
+                    plan.groups[index].condition)) {
+            return false;
+        }
     }
     return true;
 }
@@ -802,12 +815,22 @@ std::vector<bool> UsedParameterSets(const TMUnlimiterClips &triggers) {
     return used;
 }
 
+// Whether a condition of the triggers is about the race's clips.
+bool AskForClips(const TMUnlimiterClips &triggers) {
+    return std::any_of(triggers.triggerGroups.begin(),
+                       triggers.triggerGroups.end(), [](const auto &group) {
+                           return group.conditionScript ==
+                                          TMUnlimiterTriggerGroup::None &&
+                                  AsksForClip(group.condition);
+                       });
+}
+
 // Whether a map's changes depend on how many frames the game draws, so that
 // each frame has to be followed by itself: with scripts, and with a push in
 // every frame that the car is in a trigger. Blocks that are switched are part
 // of the scripts' state too.
 bool NeedsFrames(const TMUnlimiterClips &triggers) {
-    if (triggers.scripts != nullptr ||
+    if (triggers.scripts != nullptr || AskForClips(triggers) ||
         triggers.triggerGroups.size() > MaximumStartedBits) {
         return true;
     }
@@ -951,7 +974,8 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                     return effects;
                 });
         if (plan.scripts == nullptr) return {};
-        if (triggers.scripts != nullptr && triggers.scripts->SeesClips()) {
+        if (AskForClips(triggers) ||
+            (triggers.scripts != nullptr && triggers.scripts->SeesClips())) {
             plan.cellSize = cellSize;
             for (const MediaClipTrigger &trigger : triggers.triggers) {
                 plan.clips.push_back({ConditionOf(trigger), NoRaceClipBit});
@@ -992,7 +1016,7 @@ bool TriggersAreSimulated(const TMUnlimiterClips &triggers) {
     for (std::size_t index = 0u; index < used.size(); ++index) {
         const TMUnlimiterTriggerGroup &group = triggers.triggerGroups[index];
         if (used[index] &&
-            (AsksForClip(group.condition) || !simulated(group.enter) ||
+            (!simulated(group.enter) ||
              !simulated(group.inside) || !simulated(group.leave))) {
             return false;
         }
