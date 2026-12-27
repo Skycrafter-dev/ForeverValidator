@@ -59,9 +59,12 @@ GM_INLINE GmVec3 Cross(const GmVec3 &left, const GmVec3 &right) {
 GM_INLINE GmVec3 TransformDirection(const GmMat3 &matrix,
                           const GmVec3 &direction) {
     return {
-            Dot(matrix.Row(GmAxis::X), direction),
-            Dot(matrix.Row(GmAxis::Y), direction),
-            Dot(matrix.Row(GmAxis::Z), direction),
+            (matrix.basisX.x * direction.x + matrix.basisY.x * direction.y) +
+                    matrix.basisZ.x * direction.z,
+            (matrix.basisX.y * direction.x + matrix.basisY.y * direction.y) +
+                    matrix.basisZ.y * direction.z,
+            (matrix.basisX.z * direction.x + matrix.basisY.z * direction.y) +
+                    matrix.basisZ.z * direction.z,
     };
 }
 
@@ -366,9 +369,9 @@ GM_INLINE void GmMat3::Mult(float scale) {
 
 GM_INLINE void GmMat3::SetTranspose(const GmMat3 &rhs) {
     const GmMat3 source = rhs;
-    basisX = source.Row(GmAxis::X);
-    basisY = source.Row(GmAxis::Y);
-    basisZ = source.Row(GmAxis::Z);
+    basisX = {source.basisX.x, source.basisY.x, source.basisZ.x};
+    basisY = {source.basisX.y, source.basisY.y, source.basisZ.y};
+    basisZ = {source.basisX.z, source.basisY.z, source.basisZ.z};
 }
 
 GM_INLINE void GmMat3::SetMult(const GmMat3 &lhs, const GmMat3 &rhs) {

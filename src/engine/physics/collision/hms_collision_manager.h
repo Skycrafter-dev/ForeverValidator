@@ -208,6 +208,10 @@ struct CHmsCollisionManager {
                 u32 &nextTemporalSlotOrdinal,
                 const OptimizedCpuStaticSurfaceTransformGroup &transforms);
         void DetectCollisionBetween(CHmsCorpus *a, CHmsCorpus *b);
+        void SetActiveCorpusPair(CHmsCorpus *a, CHmsCorpus *b) {
+            activeCorpusA = a;
+            activeCorpusB = b;
+        }
         void DetectCollisionsCorpus(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus *corpus);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -845,6 +846,175 @@ bool TrySkipWholeTreeBoundsEmpty(
 #endif
 }
 
+// One axis of the boxes that GetTransformedCollisionBox makes, tested as
+// GmBoxAligned::TestInter does.
+GM_INLINE bool TransformedBoxesOverlapOnAxis(
+        const GmBoxAligned &boxA,
+        const GmIso4 &isoA,
+        const GmBoxAligned &boxB,
+        const GmIso4 &isoB,
+        float GmVec3::*axis) {
+    const auto center = [axis](const GmBoxAligned &box, const GmIso4 &iso) {
+        const GmMat3 &rotation = iso.rotation;
+        return ((rotation.basisX.*axis * box.center.x +
+                 rotation.basisY.*axis * box.center.y) +
+                rotation.basisZ.*axis * box.center.z) +
+                iso.translation.*axis;
+    };
+    const auto extent = [axis](const GmBoxAligned &box, const GmIso4 &iso) {
+        const GmMat3 &rotation = iso.rotation;
+        return (std::fabs(rotation.basisX.*axis) * box.halfExtents.x +
+                std::fabs(rotation.basisY.*axis) * box.halfExtents.y) +
+                std::fabs(rotation.basisZ.*axis) * box.halfExtents.z;
+    };
+    return GmBoxMath::AxisIntervalsOverlap(
+            center(boxA, isoA), extent(boxA, isoA),
+            center(boxB, isoB), extent(boxB, isoB));
+}
+
+// Whether ComputeCollision looks further than the root boxes of two corpora.
+GM_INLINE bool RootBoxesOverlap(const CHmsCorpus &a, const CHmsCorpus &b) {
+    const CPlugTree &treeA = *a.CollisionTree();
+    const CPlugTree &treeB = *b.CollisionTree();
+    if (!treeA.AllowsSurfaceCollision() || !treeB.HasWorldBox()) {
+        return false;
+    }
+    const GmBoxAligned &boxA = treeA.Box();
+    const GmBoxAligned &boxB = treeB.Box();
+    const GmIso4 &isoA = *a.LocationIso();
+    const GmIso4 &isoB = *b.LocationIso();
+    return TransformedBoxesOverlapOnAxis(boxA, isoA, boxB, isoB, &GmVec3::z) &&
+           TransformedBoxesOverlapOnAxis(boxA, isoA, boxB, isoB, &GmVec3::y) &&
+           TransformedBoxesOverlapOnAxis(boxA, isoA, boxB, isoB, &GmVec3::x);
+}
+
+// The space around the collision boxes of a tree's enabled children, in double
+// so that its rounding stays far below ClearlyOutside's margin.
+struct ChildrenSpace {
+    double low[3];
+    double high[3];
+};
+
+ChildrenSpace SpaceOfChildren(const CPlugTree &tree, const GmIso4 &iso) {
+    constexpr double Infinity = std::numeric_limits<double>::infinity();
+    ChildrenSpace space = {
+            {Infinity, Infinity, Infinity},
+            {-Infinity, -Infinity, -Infinity},
+    };
+    const u32 childCount = tree.GetChildCount();
+    for (u32 childIndex = 0u; childIndex < childCount; ++childIndex) {
+        const CPlugTree &child = *tree.GetChild(childIndex);
+        if (!child.AllowsSurfaceCollision()) {
+            continue;
+        }
+        GmBoxAligned box;
+        child.GetTransformedCollisionBox(iso, box);
+        const float centers[3] = {box.center.x, box.center.y, box.center.z};
+        const float extents[3] = {
+                box.halfExtents.x, box.halfExtents.y, box.halfExtents.z};
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double low = static_cast<double>(centers[axis]) -
+                               static_cast<double>(extents[axis]);
+            const double high = static_cast<double>(centers[axis]) +
+                                static_cast<double>(extents[axis]);
+            // A value that is not a number makes the space endless.
+            space.low[axis] = low >= space.low[axis] ? space.low[axis]
+                    : low < space.low[axis]          ? low
+                                                     : -Infinity;
+            space.high[axis] = high <= space.high[axis] ? space.high[axis]
+                    : high > space.high[axis]           ? high
+                                                        : Infinity;
+        }
+    }
+    return space;
+}
+
+// True only if TestInter answers no on this axis for every box of the space:
+// the margin is many times what its single precision sums can be off by.
+GM_INLINE bool ClearlyOutsideOnAxis(const GmBoxAligned &box,
+                                    const GmIso4 &iso,
+                                    double low,
+                                    double high,
+                                    float GmVec3::*axis) {
+    const GmMat3 &rotation = iso.rotation;
+    const float center = ((rotation.basisX.*axis * box.center.x +
+                           rotation.basisY.*axis * box.center.y) +
+                          rotation.basisZ.*axis * box.center.z) +
+                         iso.translation.*axis;
+    const float extent =
+            (std::fabs(rotation.basisX.*axis) * box.halfExtents.x +
+             std::fabs(rotation.basisY.*axis) * box.halfExtents.y) +
+            std::fabs(rotation.basisZ.*axis) * box.halfExtents.z;
+    const double boxLow =
+            static_cast<double>(center) - static_cast<double>(extent);
+    const double boxHigh =
+            static_cast<double>(center) + static_cast<double>(extent);
+    const double margin =
+            (((std::fabs(boxLow) + std::fabs(boxHigh)) + std::fabs(low)) +
+             std::fabs(high)) * 1.0e-5;
+    return boxHigh + margin < low || high + margin < boxLow;
+}
+
+constexpr std::size_t MaximumNearChildren = 32u;
+
+// ComputeCollision of two corpora whose root boxes overlap. The corpus of all
+// triggers of a map has a child for each one: they are compared with the space
+// around the car's shapes first, and not with each shape.
+void DetectCollisionBetweenNearCorpuses(CHmsCollisionManagerSZone &zone,
+                                        CHmsCorpus *a,
+                                        CHmsCorpus *b) {
+    CPlugTree &treeA = *a->CollisionTree();
+    CPlugTree &treeB = *b->CollisionTree();
+    const u32 childCountA = treeA.GetChildCount();
+    const u32 childCountB = treeB.GetChildCount();
+    if (treeA.Surface() != nullptr || treeB.Surface() != nullptr ||
+        childCountA < 2u || childCountB < 2u) {
+        zone.DetectCollisionBetween(a, b);
+        return;
+    }
+
+    GmIso4 isoA;
+    GmIso4 isoB;
+    treeA.ComposeCollisionIso(*a->LocationIso(), isoA);
+    treeB.ComposeCollisionIso(*b->LocationIso(), isoB);
+    const ChildrenSpace space = SpaceOfChildren(treeA, isoA);
+    std::array<CPlugTree *, MaximumNearChildren> nearChildren;
+    std::size_t nearCount = 0u;
+    for (u32 childIndex = 0u; childIndex < childCountB; ++childIndex) {
+        CPlugTree *const child = treeB.GetChild(childIndex);
+        const GmBoxAligned &box = child->Box();
+        if (!child->HasWorldBox() ||
+            ClearlyOutsideOnAxis(box, isoB, space.low[0], space.high[0],
+                                 &GmVec3::x) ||
+            ClearlyOutsideOnAxis(box, isoB, space.low[2], space.high[2],
+                                 &GmVec3::z) ||
+            ClearlyOutsideOnAxis(box, isoB, space.low[1], space.high[1],
+                                 &GmVec3::y)) {
+            continue;
+        }
+        if (nearCount == MaximumNearChildren) {
+            zone.DetectCollisionBetween(a, b);
+            return;
+        }
+        nearChildren[nearCount++] = child;
+    }
+    if (nearCount == 0u) {
+        return;
+    }
+
+    zone.SetActiveCorpusPair(a, b);
+    for (u32 childIndex = 0u; childIndex < childCountA; ++childIndex) {
+        for (std::size_t nearIndex = 0u; nearIndex < nearCount; ++nearIndex) {
+            zone.ComputeCollision({
+                    treeA.GetChild(childIndex),
+                    &isoA,
+                    nearChildren[nearIndex],
+                    &isoB,
+            });
+        }
+    }
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((hot, noinline))
 #endif
@@ -1168,8 +1338,9 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
         for (const SGroup::MovingCorpusState &target :
              against->targetGroup->movingCorpuses) {
             CHmsCorpus *other = target.corpus;
-            if (against->collisionSchedule.IsEnabled(*corpus, *other)) {
-                DetectCollisionBetween(corpus, other);
+            if (against->collisionSchedule.IsEnabled(*corpus, *other) &&
+                RootBoxesOverlap(*corpus, *other)) {
+                DetectCollisionBetweenNearCorpuses(*this, corpus, other);
             }
         }
 
