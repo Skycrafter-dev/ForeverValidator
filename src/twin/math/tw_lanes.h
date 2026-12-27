@@ -43,7 +43,13 @@ namespace math {
 // ===================================================================== scalar
 
 struct m32x1 {
+#if defined(__HIPCC__)
+    // 0 or 1, not a bool: a struct of one bool is passed as one bit on AMD, and the compiler then keeps every mask in the
+    // stack's memory (about 2400 of them in the lane runner).
+    std::uint32_t v;
+#else
     bool v;
+#endif
     TW_HD TW_INLINE m32x1() : v(false) {}
     TW_HD TW_INLINE explicit m32x1(bool b) : v(b) {}
 };
