@@ -1,5 +1,6 @@
 // Generated from tests/cuda_static_configuration_tests.cpp by tools/hipify_backend.py. Do not edit.
 #include "engine/game/replay_vehicle_dyna_definition.h"
+#include "simulation/backends/hip/generated/hip_clear_padding.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
 #include "simulation/backends/hip/generated/hip_static_configuration_storage.h"
 
@@ -7,8 +8,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -368,10 +371,123 @@ bool CheckCarSize() {
     return source.raceClips.setups.size() == 2u;
 }
 
+// Only the bytes between fields are cleared, `count` of them.
+template<typename T>
+bool ClearsGaps(const char *name, std::size_t count) {
+    using namespace forevervalidator::simulation;
+    static_assert(std::is_trivially_copyable_v<T>);
+    const auto cleared = std::make_unique<T>();
+    std::memset(static_cast<void *>(cleared.get()), 0xff, sizeof(T));
+    ClearPadding(*cleared);
+    std::vector<unsigned char> bytes(sizeof(T));
+    std::memcpy(bytes.data(), cleared.get(), sizeof(T));
+    std::size_t zeros = 0u;
+    for (const unsigned char byte : bytes) zeros += byte == 0u ? 1u : 0u;
+    if (zeros != count) {
+        std::cerr << name << ": " << zeros << " bytes cleared, not " << count
+                  << "\n";
+        return false;
+    }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+    // (its older versions clear bytes of fields)
+    const auto expected = std::make_unique<T>();
+    std::memset(static_cast<void *>(expected.get()), 0xff, sizeof(T));
+    __builtin_clear_padding(expected.get());
+    if (std::memcmp(bytes.data(), expected.get(), sizeof(T)) != 0) {
+        std::cerr << name << ": other bytes than those between its fields\n";
+        return false;
+    }
+#endif
+    return true;
+}
+
+template<typename T>
+bool ElementsClearGaps(const std::vector<T> &, const char *name,
+                       std::size_t count) {
+    return ClearsGaps<T>(name, count);
+}
+
+// Every type that is uploaded.
+bool CheckPadding() {
+    using namespace forevervalidator::simulation;
+    const HipHostStaticConfiguration car;
+    const RaceClipPlan clips;
+    const RaceScriptPlan scripts;
+    const HipHostScene scene;
+    bool passed = ClearsGaps<HipPackedStaticConfigurationHeader>("header",
+                                                                 41u);
+    const auto check = [&](const auto &elements, const char *name,
+                           std::size_t count) {
+        passed = ElementsClearGaps(elements, name, count) && passed;
+    };
+#define CHECK(elements, count) check(elements, #elements, count)
+    CHECK(car.forceFields, 0u);
+    CHECK(car.materials, 3u);
+    CHECK(car.scriptTunings, 0u);
+    CHECK(car.ticksWithMoreFrames, 0u);
+    CHECK(car.ticksWithoutFrame, 0u);
+    CHECK(car.waterOccupancy, 0u);
+    CHECK(car.waterPlaneIndices, 0u);
+    CHECK(car.waterPlanes, 0u);
+    CHECK(car.curveKeys, 0u);
+    CHECK(car.transmissionValues, 0u);
+    CHECK(car.materialIndexByNaturalId, 0u);
+    CHECK(car.fakeContactTextureRgb, 0u);
+    CHECK(car.collisionShapes, 2u);
+    CHECK(clips.bodySetup, 0u);
+    CHECK(clips.boxes, 0u);
+    CHECK(clips.boxGroups, 0u);
+    CHECK(clips.carChanges, 0u);
+    CHECK(clips.carChangesOfAction, 3u);
+    CHECK(clips.carPointHeightOfSetup, 0u);
+    CHECK(clips.clipAtCell, 0u);
+    CHECK(clips.clips, 9u);
+    CHECK(clips.clipScripts, 0u);
+    CHECK(clips.groups, 6u);
+    CHECK(clips.nextSetup, 0u);
+    CHECK(clips.scriptBytes, 0u);
+    CHECK(clips.sideEffects, 2u);
+    CHECK(clips.startDelays, 0u);
+    CHECK(clips.scriptDraws, 0u);
+    CHECK(scripts.numberOfPlacement, 0u);
+    CHECK(scripts.placementOfNumber, 0u);
+    CHECK(scripts.groups, 0u);
+    CHECK(scripts.image.classes, 0u);
+    CHECK(scripts.image.code, 0u);
+    CHECK(scripts.image.constants, 0u);
+    CHECK(scripts.image.functions, 0u);
+    CHECK(scripts.image.guards, 0u);
+    CHECK(scripts.image.initialisers, 0u);
+    CHECK(scripts.image.interfaces, 0u);
+    CHECK(scripts.image.lives, 3u);
+    CHECK(scripts.image.members, 3u);
+    CHECK(scripts.image.modules, 0u);
+    CHECK(scripts.image.types, 0u);
+    CHECK(scripts.image.variables, 0u);
+    CHECK(scripts.image.virtualFunctions, 0u);
+    CHECK(scene.accelerationCells, 0u);
+    CHECK(scene.actorBlocks, 0u);
+    CHECK(scene.actors, 8u);
+    CHECK(scene.materials, 0u);
+    CHECK(scene.motionKeys, 0u);
+    CHECK(scene.motionLinks, 0u);
+    CHECK(scene.movers, 0u);
+    CHECK(scene.names, 0u);
+    CHECK(scene.octreeCells, 0u);
+    CHECK(scene.surfaceMotions, 0u);
+    CHECK(scene.surfaceNames, 0u);
+    CHECK(scene.surfaces, 3u);
+    CHECK(scene.triangles, 2u);
+    CHECK(scene.vertices, 0u);
+#undef CHECK
+    return passed;
+}
+
 }  // namespace
 
 int main() {
     using namespace forevervalidator::simulation;
+    if (!CheckPadding()) return 1;
     const ReplaySimulationDefinition source = BuildDefinition();
     HipHostStaticConfiguration first;
     HipHostStaticConfiguration second;
