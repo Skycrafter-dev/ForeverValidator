@@ -7,7 +7,7 @@
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define FV_SCRIPT_HD __host__ __device__
-#define FV_SCRIPT_CALL __host__ __device__ __attribute__((noinline))
+#define FV_SCRIPT_CALL __host__ __device__ __noinline__
 #else
 #define FV_SCRIPT_HD
 #define FV_SCRIPT_CALL
