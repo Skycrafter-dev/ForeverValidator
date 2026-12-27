@@ -10,6 +10,8 @@ struct ScaledCorpusLocation {
     GmIso4 location;
     GmMat3 rotation;
     GmVec3 sign;  // 1 or -1 along each axis
-    // Every surface turns, and gets its box again from where it is then.
-    bool placesAllAgain = false;
+    // Every surface turns.
+    bool turnsAll = false;
+    // The ones that turn get their boxes again from where they are then.
+    bool boxesAgain = false;
 };

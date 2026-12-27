@@ -312,10 +312,12 @@ std::optional<ScaledCorpusLocation> TMUnlimiterScaledLocation(
     if (change.version == ETMUnlimiterVersion::V20) {
         scaled.rotation = location.rotation;
         scaled.sign = {1.0f, 1.0f, 1.0f};
-        scaled.placesAllAgain = true;
+        scaled.turnsAll = true;
+        scaled.boxesAgain = true;
         return scaled;
     }
     scaled.rotation = DirectionV13(direction);
+    scaled.boxesAgain = change.placedByV20;
     if (HasRotation(change)) Turn(scaled.rotation, change);
     scaled.sign = {std::copysign(1.0f, change.scale.x),
                    std::copysign(1.0f, change.scale.y),

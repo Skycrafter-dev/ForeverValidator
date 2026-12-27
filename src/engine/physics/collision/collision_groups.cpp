@@ -277,11 +277,12 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
     bounds.SetMult(surface->GeomBox(), iso);
     if (const std::optional<ScaledCorpusLocation> &scaled =
                 corpus->ScaledLocation()) {
-        if (scaled->placesAllAgain) {
+        const bool turns = scaled->turnsAll ||
+                           !SameSize(bounds, surface->GeomBox());
+        if (scaled->turnsAll) {
             iso.rotation = scaled->rotation;
             path.Turn(iso.rotation);
-            bounds.SetMult(surface->GeomBox(), iso);
-        } else if (!SameSize(bounds, surface->GeomBox())) {
+        } else if (turns) {
             GmMat3 trees;
             trees.SetIdentity();
             path.Turn(trees);
@@ -291,6 +292,9 @@ void CHmsCollisionManager::SGroup::AddStaticSurfacesFromTree(
             axes.basisX = GmMath::Scale(axes.basisX, scaled->sign.x);
             axes.basisY = GmMath::Scale(axes.basisY, scaled->sign.y);
             axes.basisZ = GmMath::Scale(axes.basisZ, scaled->sign.z);
+        }
+        if (turns && scaled->boxesAgain) {
+            bounds.SetMult(surface->GeomBox(), iso);
         }
     }
     staticSurfaceRecords.push_back(SColOctreeCell::Surface(

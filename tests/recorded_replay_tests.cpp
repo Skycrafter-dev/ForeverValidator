@@ -42,7 +42,7 @@ constexpr RecordedReplay Replays[] = {
         {"stunts-late-finish.Replay.Gbx",
          "a stunt race over its time limit, with a respawn after the limit "
          "and more inputs after the finish",
-         MapWorld::TMUnlimiter},
+         MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-blocks.Replay.Gbx",
          "the blocks of a TMUnlimiter 0.4 map as its version 2.0 stores them",
          MapWorld::TMUnlimiter},
@@ -115,6 +115,10 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-older-map.Replay.Gbx",
          "a map of an older version driven with 2.0: a respawn gives the "
          "original car back before the car is placed",
+         MapWorld::TMUnlimiter20},
+        {"tmunlimiter-20-older-respawn.Replay.Gbx",
+         "the same with the Stadium car, on scaled blocks whose shapes get "
+         "their boxes again",
          MapWorld::TMUnlimiter20},
         {"tmunlimiter-20-moving-finish.Replay.Gbx",
          "a finish line that flies ahead of the car, its trigger with it",
@@ -419,8 +423,8 @@ bool Recognizes(const std::string &packs, const std::string &maps,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -4:
-    // a quarter of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -6:
+    // a sixth of the replays, so that no test takes long]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -456,7 +460,7 @@ int main(int argc, char **argv) {
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        const std::string quarter = "-" + std::to_string(next++ % 4u + 1u);
+        const std::string sixth = "-" + std::to_string(next++ % 6u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -464,7 +468,7 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *part) {
-            return only.empty() || only == part + quarter;
+            return only.empty() || only == part + sixth;
         };
         if (runs("reference")) {
             passed = Validates(packs, tracks, replay, bytes,

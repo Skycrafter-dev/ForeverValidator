@@ -296,11 +296,19 @@ void ScaledLocations() {
     change.version = ETMUnlimiterVersion::V20;
     const auto later =
             TMUnlimiterScaledLocation(change, ECardinalDir::West, location);
-    Check(later.has_value() && later->placesAllAgain &&
+    Check(later.has_value() && later->turnsAll && later->boxesAgain &&
                   later->rotation.basisX.x == 0.0f &&
                   later->rotation.basisX.z == -1.0f,
           "2.0 turns them by the exact one");
     change.version = ETMUnlimiterVersion::V13;
+    Check(!scaled->boxesAgain, "1.3 keeps the boxes of the shapes it turns");
+    change.placedByV20 = true;
+    const auto older =
+            TMUnlimiterScaledLocation(change, ECardinalDir::West, location);
+    Check(older.has_value() && !older->turnsAll && older->boxesAgain &&
+                  older->rotation.basisX.x != 0.0f,
+          "2.0 turns a block of a 1.3 map as 1.3 does, and makes its boxes "
+          "again");
     change.scale = {1.0f, 1.0f, 1.0f};
     Check(!TMUnlimiterScaledLocation(change, ECardinalDir::West, location),
           "a block of its own size has one location");
