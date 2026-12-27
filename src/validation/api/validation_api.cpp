@@ -15,6 +15,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1376,13 +1377,22 @@ std::vector<CustomBlockModel> ReadCustomBlockFiles(
     return models;
 }
 
+constexpr std::array<std::string_view, 7> EnvironmentPacks{
+        "Alpine", "Speed", "Rally", "Island", "Coast", "Bay", "Stadium"};
+
 // The environment whose files most of the map's block types use; `own` when
 // they use none.
 std::string EnvironmentOfFiles(const TMUnlimiterEmbeddedBlocks &blocks,
                                const std::string &own) {
     std::map<std::string, std::size_t> uses;
     for (const StaticSolidLooseTrees::File &file : blocks.solids.files) {
-        ++uses[file.path.substr(0u, file.path.find('\\'))];
+        const std::string folder =
+                file.path.substr(0u, file.path.find('\\'));
+        // Others, such as "Techno2", hold what all environments share.
+        if (std::find(EnvironmentPacks.begin(), EnvironmentPacks.end(),
+                      folder) != EnvironmentPacks.end()) {
+            ++uses[folder];
+        }
     }
     const auto most = std::max_element(
             uses.begin(), uses.end(), [](const auto &a, const auto &b) {
@@ -1395,13 +1405,11 @@ std::string EnvironmentOfFiles(const TMUnlimiterEmbeddedBlocks &blocks,
 // player's own files of these types. Nothing when there are none.
 std::unique_ptr<CustomBlockAssets> PrepareCustomBlocks(
         ValidationState &context,
-        const std::vector<std::string> &names,
+        std::vector<std::string> names,
         std::shared_ptr<const TMUnlimiterEmbeddedBlocks> embedded,
         const CachedPackAssets &own,
         const ReplayIdentity &identity,
         std::vector<std::string> &textures) {
-    std::vector<CustomBlockModel> models =
-            ReadCustomBlockFiles(context, names, textures);
     std::vector<StaticSolidAssetHandle> solids;
     if (embedded != nullptr) {
         const std::string environment =
@@ -1426,6 +1434,15 @@ std::unique_ptr<CustomBlockAssets> PrepareCustomBlocks(
             embedded = nullptr;
         }
     }
+    // The map's own type counts, also when the player has a file of that name.
+    if (embedded != nullptr) {
+        for (const TMUnlimiterEmbeddedBlocks::Type &type : embedded->types) {
+            names.erase(std::remove(names.begin(), names.end(), type.name),
+                        names.end());
+        }
+    }
+    std::vector<CustomBlockModel> models =
+            ReadCustomBlockFiles(context, names, textures);
     if (models.empty() && embedded == nullptr) return nullptr;
     return std::make_unique<CustomBlockAssets>(
             std::move(models), std::move(embedded), std::move(solids));
@@ -1466,8 +1483,8 @@ const CachedJoinedAssets *PrepareJoinedAssets(
     unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
     std::vector<std::string> packNames{own.packName};
     std::vector<ReplayAssetRepository *> others;
-    for (const char *packName : {"Alpine", "Speed", "Rally", "Island",
-                                 "Coast", "Bay", "Stadium"}) {
+    for (const std::string_view environment : EnvironmentPacks) {
+        const std::string packName(environment);
         if (unknown.empty()) break;
         if (own.packName == packName) continue;
         Result<CachedPackAssets *> pack =
