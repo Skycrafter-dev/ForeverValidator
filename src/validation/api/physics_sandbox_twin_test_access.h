@@ -5,6 +5,7 @@
 
 #include <forevervalidator/experimental/physics_sandbox.h>
 
+#include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_simulation_session.h"
 
 namespace forevervalidator::experimental::twin_test {
@@ -37,6 +38,9 @@ struct PhysicsSandboxTwinTestAccess {
     };
     static bool NextTickControls(const PhysicsSandbox &sandbox,
                                  TickControls *controls) noexcept;
+    // That tick as the control plan has it, with what the map's scripts hear.
+    static bool NextTick(const PhysicsSandbox &sandbox,
+                         ReplayControlTick *tick) noexcept;
     static PhysicsSandboxResult<PhysicsSandboxStateView> AdvanceTickWithControls(
             PhysicsSandbox &sandbox, const TickControls &controls) noexcept;
 };

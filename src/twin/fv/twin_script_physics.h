@@ -62,6 +62,8 @@ public:
     const tw::model::TwinState &AfterStep() const;
     std::uint32_t RespawnsBeforeStep() const;
     std::uint32_t RespawnsAfterStep() const;
+    // The memory of the scripts, as ReplayVehicleScripts::RuntimeClone has it.
+    std::vector<std::uint32_t> ScriptMemory() const;
 
     struct Impl;
 

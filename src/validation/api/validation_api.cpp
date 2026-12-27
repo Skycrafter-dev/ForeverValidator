@@ -6760,6 +6760,19 @@ bool twin_test::PhysicsSandboxTwinTestAccess::NextTickControls(
     return true;
 }
 
+bool twin_test::PhysicsSandboxTwinTestAccess::NextTick(
+        const PhysicsSandbox &sandbox, ReplayControlTick *tick) noexcept {
+    if (tick == nullptr || !sandbox.impl_ || !sandbox.impl_->loaded ||
+        !sandbox.impl_->controlPlan) {
+        return false;
+    }
+    const ReplayControlTick *planned =
+            PlanTickAt(*sandbox.impl_->controlPlan, sandbox.impl_->cursor);
+    if (planned == nullptr) return false;
+    *tick = *planned;
+    return true;
+}
+
 PhysicsSandboxResult<PhysicsSandboxStateView>
 twin_test::PhysicsSandboxTwinTestAccess::AdvanceTickWithControls(
         PhysicsSandbox &sandbox, const TickControls &controls) noexcept {

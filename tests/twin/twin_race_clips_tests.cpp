@@ -30,6 +30,7 @@
 #include "tw_isa.h"
 #include "tw_state.h"
 #include "twin_api_internal.h"
+#include "twin_world_build.h"
 #include "twin_world_packs.h"
 
 namespace fv = forevervalidator;
@@ -196,9 +197,11 @@ void TestReplay(const char *packs, const std::string &path) {
     fvx::PhysicsSandbox sandbox = std::move(created).Value();
     auto loaded = sandbox.LoadReplay({bytes.Value().data(), bytes.Value().size()}, fv::ReplayIdentity{path});
     if (!loaded) return Check(false, name + ": does not load");
-    auto compiled = tx::CompileTwinWorld(sandbox, fv::TwinPolicy::FvSubsteps, fv::TwinCollision::Noise);
-    if (!compiled) return Check(false, name + ": " + compiled.Error().diagnostic);
-    const tx::TwinWorld &world = *compiled.Value();
+    // (CompileTwinWorld takes Stadium maps only, a search all of them)
+    std::string why;
+    const auto compiled = tw::fv::BuildTwinWorldFromSandbox(sandbox, fv::TwinPolicy::FvSubsteps, fv::TwinCollision::Noise, {}, &why);
+    if (!compiled) return Check(false, name + ": " + why);
+    const tx::TwinWorld &world = *compiled;
     const auto &twinPacks = *world.Internal().packs;
     if (twinPacks.Clips() == nullptr) return Check(false, name + ": no clip or trigger changes the car");
     auto inputs = sandbox.ReadInputs();

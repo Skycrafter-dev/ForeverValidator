@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <optional>
 
 #include "engine/game/race_script_plan.h"
 #include "simulation/backends/cuda/cuda_scene_storage.h"
@@ -96,18 +95,6 @@ void AddScriptInput(std::uint32_t action, bool active, std::int32_t analog, Repl
     sim::cuda::race_scripts::AddInput(*inputs, action, active, analog);
 }
 
-namespace {
-
-// A candidate at one moment, but for its TwinState.
-struct Moment {
-    std::vector<std::uint32_t> words;
-    scripts::Run run;
-    scripts::ScriptCar car;
-    CarForceConsts k;
-};
-
-}  // namespace
-
 struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
     explicit Impl(const TwinWorldPacks &p) : packs(p), world(*p.scripts), map(p.scripts->map) {
         words.resize(map.places.words);
@@ -162,26 +149,6 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
         return moving::BlockNow::Placed;
     }
 
-    // Without the stack, which is empty between events.
-    template <bool kSave>
-    void Copy(Moment &moment) {
-        const std::uint32_t memory = sim::CudaRaceScriptPlaces::Memory;
-        if constexpr (kSave) moment.words.resize(words.size());
-        std::vector<std::uint32_t> &from = kSave ? words : moment.words, &to = kSave ? moment.words : words;
-        const std::uint32_t used = memory + from[memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
-        std::memcpy(to.data(), from.data(), used * std::size_t{4u});
-        std::memcpy(to.data() + map.places.car, from.data() + map.places.car, (words.size() - map.places.car) * 4u);
-        if constexpr (kSave) {
-            moment.run = run;
-            moment.car = car;
-            std::memcpy(static_cast<void *>(&moment.k), &k, scripts::kCarNumbersBytes);
-        } else {
-            run = moment.run;
-            car = moment.car;
-            std::memcpy(static_cast<void *>(&k), &moment.k, scripts::kCarNumbersBytes);
-        }
-    }
-
     bool Begin(const ScriptStart &start) {
         math::FpGuard guard;
         car = scripts::ScriptCar{};
@@ -199,7 +166,6 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
         s.raceClips.raceStarted = car.state.raceClips.raceStarted;
         s.acceptedEvents = static_cast<std::uint16_t>(car.state.race.progress.totalCheckpointEventCount);
         TakeBlockClock();
-        finish.reset();
         return Works();
     }
     void TakeBlockClock() {
@@ -227,20 +193,36 @@ struct ScriptPhysics::Impl final : tw::collide::BlockPlaces {
     std::unique_ptr<tw::step::CollisionCache> cache;
     tw::step::Events events;
     std::uint32_t respawnsBefore = 0u, respawnsAfter = 0u;
-    // Before the car touched the finish in the step that it is in; the end of the tick, while the finish time is worked out.
-    std::optional<Moment> finish, end;
-    bool finishKept = false;
 };
 
 namespace {
+
+// A step that only asks whether the car touches the finish in it: the scripts do not hear of it.
+struct TouchStages : tw::step::TwinStages {
+    using TwinStages::TwinStages;
+    void Respond(TwinState &s, const tw::step::SubstepPose &, const tw::step::SubstepContacts &c, model::RespOut &out) {
+        out = {};
+        for (int i = 0; i < c.n; ++i) {
+            if ((c.c[i].flags & model::kRespTrigger) == 0u) continue;
+            const race::TwTriggerHit hit{static_cast<std::uint16_t>(c.c[i].peerId), c.c[i].shape, 0u};
+            race::TwRaceOnTriggerHits(*p.race, s, &hit, 1u, raceEv);
+        }
+    }
+};
 
 // TwinStages for a car with scripts: RunTick takes these in place of its.
 struct ScriptStages : tw::step::TwinStages {
     using Impl = ScriptPhysics::Impl;
     Impl &of;
-    const sim::CudaControlTick *tick = nullptr;     // null: a step that is run again for the finish time
+    const sim::CudaControlTick *tick = nullptr;
     const ReplayScriptInputs *inputs = nullptr;
     bool completed = false;                         // before the tick
+    const tw::step::TickContext *now = nullptr;
+    TwinState start;                                // of the step
+    float duration = 0.0f;
+    double elapsed = 0.0;                           // seconds of the tick before it
+    std::uint64_t finishLowerNs = 0u;
+    bool finishFound = false;
 
     explicit ScriptStages(Impl &impl) : TwinStages(impl.step, impl.cache.get()), of(impl) {}
 
@@ -248,6 +230,7 @@ struct ScriptStages : tw::step::TwinStages {
         race::TwRaceEventsClear(raceEv);
         std::memset(&respTick, 0, sizeof respTick);
         completed = of.car.state.race.progress.raceCompleted;
+        now = &t;
         t.respawned = scripts::BeforePhysics(of.map, of.run, of.car, of.k, *tick, *inputs, s, raceEv);
         TakeShapes();
         scripts::GiveInputs(of.car, s.tickMs, t.in);
@@ -262,7 +245,10 @@ struct ScriptStages : tw::step::TwinStages {
     void TakeShapes() {
         if (!of.TakeShapes()) of.car.failed = 1u;
     }
-    void SubstepBegin(TwinState &, float) {
+    void SubstepBegin(TwinState &s, float h) {
+        elapsed += static_cast<double>(duration);
+        duration = h;
+        if (s.raceCompleted == 0u) std::memcpy(&start, &s, sizeof start);
         if (of.car.changed == 0u) return;
         scripts::MakeCar(of.map, of.run, of.car, of.k);
         TakeShapes();
@@ -278,18 +264,14 @@ struct ScriptStages : tw::step::TwinStages {
             finishes = finishes || (actor.hasCheckpoint && static_cast<BlockRaceRole>(actor.checkpointRole) != BlockRaceRole::Checkpoint);
         }
         if (!all) return TwinStages::Respond(s, pose, c, out);
-        if (finishes && tick != nullptr && s.raceCompleted == 0u) {
-            if (!of.finish) of.finish.emplace();
-            of.Copy<true>(*of.finish);
-            of.finishKept = true;
-        }
+        if (finishes && s.raceCompleted == 0u) RefineFinish(s.tickMs);
         model::M3 before;
         std::memcpy(&before, pose.rot, sizeof before);
         scripts::RespondToAll(of.map, of.run, of.car, of.k, before, c, s, raceEv, respTick, out);
     }
     void TickEnd(TwinState &s, tw::step::TickContext &t, const tw::step::FinishSubstep &finish) {
-        const bool byStep = finish.found && of.finishKept;
-        if (byStep) RefineFinish(s, t, finish);   // before the scripts see the end of the tick
+        const bool byStep = finish.found;
+        if (byStep && finishFound) race::TwStoreFinish(s, finishLowerNs);
         of.afterStep = s;
         of.respawnsAfter = scripts::AfterPhysics(of.run, of.car, of.k, respTick, s);
         scripts::GiveState(of.car, of.k, s);
@@ -308,26 +290,18 @@ struct ScriptStages : tw::step::TwinStages {
         for (int axis = 0; axis < 3; ++axis) t.bodyNormalSum[axis] = respTick.bodyNormalSum[axis];
         t.finishPassage = raceEv.finish != 0u;
     }
-    // R4.2, as TwinStages does it: the step that completes the race again, shorter and shorter.
-    void RefineFinish(TwinState &s, const tw::step::TickContext &t, const tw::step::FinishSubstep &finish) {
-        if (!of.end) of.end.emplace();
-        of.Copy<true>(*of.end);
-        tw::step::TickContext probeTick = t;
+    // R4.2: the step in which the car touches the finish, shorter and shorter, before any script hears of it.
+    void RefineFinish(std::uint32_t tickMs) {
+        tw::step::TickContext probeTick = *now;
         const auto probe = [&](float partial) {
-            of.Copy<false>(*of.finish);
             TwinState q;
-            std::memcpy(&q, &finish.start, sizeof q);
-            ScriptStages again(of);
-            again.TakeShapes();
-            RunSubstep(again, q, probeTick, partial, scratch);
+            std::memcpy(&q, &start, sizeof q);
+            TouchStages touch(of.step, of.cache.get());
+            RunSubstep(touch, q, probeTick, partial, scratch);
             return q.raceCompleted != 0u;
         };
-        const race::TwFinishSubstep sub{s.tickMs, finish.startSeconds, finish.duration};
-        std::uint64_t lower = 0u, upper = 0u;
-        const bool found = race::TwRefineFinish(sub, probe, &lower, &upper);
-        of.Copy<false>(*of.end);
-        TakeShapes();
-        if (found) race::TwStoreFinish(s, lower);
+        std::uint64_t upper = 0u;
+        finishFound = race::TwRefineFinish({tickMs, elapsed, duration}, probe, &finishLowerNs, &upper);
     }
 };
 
@@ -336,7 +310,6 @@ struct ScriptStages : tw::step::TwinStages {
 bool ScriptPhysics::Impl::Step(const ReplayControlTick &tick) {
     math::FpGuard guard;
     const sim::CudaControlTick flat = sim::FlattenCudaControlTick(tick);
-    finishKept = false;
     ScriptStages stages(*this);
     stages.tick = &flat;
     stages.inputs = &tick.scriptInputs;
@@ -371,5 +344,6 @@ const tw::step::Events &ScriptPhysics::Events() const { return impl_->events; }
 const TwinState &ScriptPhysics::AfterStep() const { return impl_->afterStep; }
 std::uint32_t ScriptPhysics::RespawnsBeforeStep() const { return impl_->respawnsBefore; }
 std::uint32_t ScriptPhysics::RespawnsAfterStep() const { return impl_->respawnsAfter; }
+std::vector<std::uint32_t> ScriptPhysics::ScriptMemory() const { return sim::UnpackCudaCandidateScripts(impl_->words).memory; }
 
 }  // namespace tw::fv
