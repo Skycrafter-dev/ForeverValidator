@@ -119,6 +119,19 @@ public:
         }
     }
 
+    PhysicsSandboxResult<std::unique_ptr<TwinBridge>> Copy(const PhysicsSandbox &loaded) const noexcept override {
+        using R = PhysicsSandboxResult<std::unique_ptr<TwinBridge>>;
+        try {
+            auto box = ClonePhysicsSandbox(loaded);
+            if (!box) return R::Failure(std::move(box).Error());
+            return R::Success(std::make_unique<Bridge>(std::move(box).Value(), world_, branch_, start_, branchMs_, past_, stunts_));
+        } catch (const std::bad_alloc &) {
+            return R::Failure(BridgeError("allocation failed"));
+        } catch (...) {
+            return R::Failure(BridgeError("unexpected failure"));
+        }
+    }
+
 private:
     PhysicsSandboxResult<TwinBridgeResult> Solve(const std::vector<PhysicsSandboxInputEvent> &inputs, std::uint32_t ticks,
                                                 const TwinBridgeOptions &options) {
@@ -229,15 +242,20 @@ private:
                    double *finalGap, TwinBridgeResult *result) {
         const std::uint32_t n = static_cast<std::uint32_t>(target.size());
         std::vector<Controls> &ctl = *ctlOut;
-        const std::uint32_t threads = std::max(1u, o.threads);
-        while (clones_.size() + 1u < threads) {
-            auto c = ClonePhysicsSandbox(box_);
-            if (!c) break;
-            clones_.push_back(std::move(c).Value());
-        }
-        std::vector<PhysicsSandbox *> boxes{&box_};
-        for (auto &c : clones_) boxes.push_back(&c);
-        if (boxes.size() > threads) boxes.resize(threads);
+        std::vector<PhysicsSandbox *> boxes;
+        std::uint32_t threads = 0u;
+        const auto useThreads = [&](std::uint32_t wanted) {
+            if (wanted == threads) return;
+            threads = wanted;
+            while (clones_.size() + 1u < threads) {
+                auto c = ClonePhysicsSandbox(box_);
+                if (!c) break;
+                clones_.push_back(std::move(c).Value());
+            }
+            boxes.assign(1u, &box_);
+            for (auto &c : clones_) boxes.push_back(&c);
+            if (boxes.size() > threads) boxes.resize(threads);
+        };
         struct Cand {
             Controls c;
             double cost;   // the edit's size (a pedal flip counts 10)
@@ -247,6 +265,7 @@ private:
         PhysicsSandboxState state = start;
         for (std::uint32_t t = 0; t < n; ++t) {
             if (o.cancelled && o.cancelled()) return false;
+            useThreads(std::max(1u, o.threadsNow ? o.threadsNow() : o.threads));
             std::vector<Cand> cands{{ctl[t], 0.0, -1}};
             for (int sign : {1, -1})
                 for (int k = 0; k <= 10; ++k) {
