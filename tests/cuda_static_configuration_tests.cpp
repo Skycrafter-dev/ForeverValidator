@@ -88,6 +88,152 @@ ReplaySimulationDefinition BuildDefinition() {
     return result;
 }
 
+constexpr std::optional<ReplayTuningCurveDefinition>
+        ReplayVehicleTuningCurves::*Curves[] = {
+        &ReplayVehicleTuningCurves::lateralContactSlowDownFromSpeed,
+        &ReplayVehicleTuningCurves::maxSideFrictionFromSpeed,
+        &ReplayVehicleTuningCurves::rolloverLateralFromSpeed,
+        &ReplayVehicleTuningCurves::rolloverLateralCoefficientFromAngle,
+        &ReplayVehicleTuningCurves::wheelVisualSteerAngleFromSpeed,
+        &ReplayVehicleTuningCurves::steeringDriveTorqueFromSpeed,
+        &ReplayVehicleTuningCurves::steerSlowDownFromSpeed,
+        &ReplayVehicleTuningCurves::suspensionDamperAbsorbModulation,
+        &ReplayVehicleTuningCurves::airControlZScale,
+        &ReplayVehicleTuningCurves::radiusSteeringRadiusFromSpeed,
+        &ReplayVehicleTuningCurves::radiusSteeringMaxFrictionFromSpeed,
+        &ReplayVehicleTuningCurves::slipResponseAccelFromSpeed,
+        &ReplayVehicleTuningCurves::slipResponseSlippingAccelFromSpeed,
+        &ReplayVehicleTuningCurves::reverseGearAccelFromSpeed,
+        &ReplayVehicleTuningCurves::burnoutRolloverLateralFromSpeedRatio,
+        &ReplayVehicleTuningCurves::burnoutRadiusFromSpeed,
+        &ReplayVehicleTuningCurves::burnoutLateralSpeedFromRadius,
+        &ReplayVehicleTuningCurves::donutRolloverFromSpeed,
+        &ReplayVehicleTuningCurves::burnoutRolloverFromSpeed,
+        &ReplayVehicleTuningCurves::splashVerticalImpulse,
+        &ReplayVehicleTuningCurves::splashHorizontalImpulse,
+        &ReplayVehicleTuningCurves::waterFrictionFromSpeed,
+        &ReplayVehicleTuningCurves::surfaceFeedback,
+        &ReplayVehicleTuningCurves::vehicleFeedbackRamp1,
+        &ReplayVehicleTuningCurves::vehicleFeedbackRamp0,
+        &ReplayVehicleTuningCurves::vehicleDefault30To100,
+};
+
+// Every setup has its curve keys behind the others': with a few hundred keys
+// before them, each curve must still name its own, and the wheels must be whole.
+bool CheckCurvesOfSetups() {
+    using namespace forevervalidator::simulation;
+    static_assert(sizeof(Curves) / sizeof(Curves[0]) == CudaTuningCurveCount);
+    ReplaySimulationDefinition source = BuildDefinition();
+    const auto fill = [](ReplayVehicleTuningCurves &curves, float setup) {
+        for (std::size_t id = 0u; id < CudaTuningCurveCount; ++id) {
+            ReplayTuningCurveDefinition curve;
+            curve.interpolation = ReplayTuningCurveInterpolation::Linear;
+            for (std::size_t key = 0u; key < 2u + id % 5u; ++key) {
+                curve.keys.push_back(
+                        {static_cast<float>(key),
+                         setup * 1000.0f + static_cast<float>(10u * id + key)});
+            }
+            curves.*Curves[id] = curve;
+        }
+    };
+    fill(source.vehicle.tuning.curves, 0.0f);
+    auto &wheels = source.vehicle.wheels.wheels;
+    for (std::size_t index = 0u; index < wheels.size(); ++index) {
+        const float first = 100.0f * static_cast<float>(index + 1u);
+        VehicleWheelDefinition &wheel = wheels[index];
+        wheel.forceApplicationPoint = {first, first + 1.0f, first + 2.0f};
+        wheel.initialSurfacePoint = {first + 3.0f, first + 4.0f, first + 5.0f};
+        wheel.restSurfacePose.rotation.basisX = {first + 6.0f, first + 7.0f,
+                                                 first + 8.0f};
+        wheel.restSurfacePose.rotation.basisY = {first + 9.0f, first + 10.0f,
+                                                 first + 11.0f};
+        wheel.restSurfacePose.rotation.basisZ = {first + 12.0f, first + 13.0f,
+                                                 first + 14.0f};
+    }
+    TMUnlimiterClips clips;
+    for (std::uint32_t cell = 1u; cell <= 6u; ++cell) {
+        clips.clips.push_back(
+                {static_cast<std::uint32_t>(clips.triggers.size()),
+                 {{ETMUnlimiterEffect::SetGravity,
+                   static_cast<float>(cell),
+                   {}}}});
+        clips.triggers.push_back(
+                {{{cell, 1u, 1u}}, EMediaClipCondition::None, 0.0f});
+    }
+    source.raceClips = BuildRaceClipPlan(
+            clips, ETMUnlimiterVersion::V12, EMapWorld::TMUnlimiter,
+            {32.0f, 8.0f, 32.0f}, source.vehicle);
+    std::vector<RaceCarSetup> &setups = source.raceClips.setups;
+    for (std::size_t index = 1u; index < setups.size(); ++index) {
+        fill(setups[index].tuning.curves, static_cast<float>(index));
+    }
+    CudaHostStaticConfiguration configuration;
+    std::vector<std::byte> packed;
+    if (BuildCudaHostStaticConfiguration(source, &configuration) !=
+                CudaStaticConfigurationBuildResult::Success ||
+        !PackCudaStaticConfiguration(configuration, &packed)) {
+        std::cerr << "the curves of the setups were not packed\n";
+        return false;
+    }
+    if (setups.size() < 5u) {
+        std::cerr << "too few setups to test their curves\n";
+        return false;
+    }
+    bool okay = true;
+    for (std::size_t index = 0u; index < setups.size(); ++index) {
+        const std::byte *at =
+                packed.data() +
+                index * sizeof(CudaPackedStaticConfigurationHeader);
+        CudaPackedStaticConfigurationHeader header;
+        std::memcpy(&header, at, sizeof(header));
+        const auto same3 = [](const GmVec3 &a, const GmVec3 &b) {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        };
+        for (std::size_t id = 0u; id < wheels.size(); ++id) {
+            const VehicleWheelDefinition &wheel = header.wheels.wheels[id];
+            const GmMat3 &turn = wheel.restSurfacePose.rotation;
+            const GmMat3 &made = wheels[id].restSurfacePose.rotation;
+            if (!same3(wheel.forceApplicationPoint,
+                       wheels[id].forceApplicationPoint) ||
+                !same3(wheel.initialSurfacePoint,
+                       wheels[id].initialSurfacePoint) ||
+                !same3(turn.basisX, made.basisX) ||
+                !same3(turn.basisY, made.basisY) ||
+                !same3(turn.basisZ, made.basisZ)) {
+                std::cerr << "wheel " << id << " of setup " << index
+                          << " is another one\n";
+                okay = false;
+            }
+        }
+        for (std::size_t id = 0u; id < CudaTuningCurveCount; ++id) {
+            const CudaTuningCurve &curve = header.tuning.curves[id];
+            const std::vector<ReplayTuningCurveKey> &keys =
+                    (setups[index].tuning.curves.*Curves[id])->keys;
+            bool same = curve.keyCount == keys.size() &&
+                        curve.interpolation ==
+                                static_cast<std::uint32_t>(
+                                        ReplayTuningCurveInterpolation::
+                                                Linear);
+            for (std::size_t key = 0u; same && key < keys.size(); ++key) {
+                CudaTuningCurveKey value;
+                std::memcpy(&value,
+                            at + header.curveKeys.offset +
+                                    (curve.firstKey + key) * sizeof(value),
+                            sizeof(value));
+                same = value.position == keys[key].position &&
+                       value.value == keys[key].value;
+            }
+            if (!same) {
+                std::cerr << "curve " << id << " of setup " << index
+                          << " is another one (first key "
+                          << curve.firstKey << ")\n";
+                okay = false;
+            }
+        }
+    }
+    return okay;
+}
+
 // A map whose clips change the car: one header for each setup, each with its
 // own car and gravity, all finding the same shared tables.
 bool CheckRaceClips() {
@@ -273,7 +419,7 @@ int main() {
         return 1;
     }
 
-    if (!CheckRaceClips() || !CheckCarSize()) {
+    if (!CheckRaceClips() || !CheckCarSize() || !CheckCurvesOfSetups()) {
         return 1;
     }
 

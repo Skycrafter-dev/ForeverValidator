@@ -1,6 +1,7 @@
 // Generated from src/simulation/backends/cuda/cuda_scene_layout.cpp by tools/hipify_backend.py. Do not edit.
 #include "hip/hip_runtime.h"
 #include "simulation/backends/hip/generated/hip_scene_layout.h"
+#include "simulation/backends/hip/generated/hip_clear_padding.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,15 +14,6 @@
 
 namespace forevervalidator::simulation {
 namespace {
-
-template<typename T>
-void ClearPadding(T &value) {
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
-    __builtin_clear_padding(&value);
-#else
-    static_cast<void>(value);
-#endif
-}
 
 class Hash {
 public:

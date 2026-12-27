@@ -1,4 +1,5 @@
 #include "simulation/backends/cuda/cuda_scene_layout.h"
+#include "simulation/backends/cuda/cuda_clear_padding.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,15 +12,6 @@
 
 namespace forevervalidator::simulation {
 namespace {
-
-template<typename T>
-void ClearPadding(T &value) {
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
-    __builtin_clear_padding(&value);
-#else
-    static_cast<void>(value);
-#endif
-}
 
 class Hash {
 public:
