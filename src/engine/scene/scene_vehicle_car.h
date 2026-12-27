@@ -316,7 +316,7 @@ public:
   virtual void OtherVehiclePhysics(void);
   void UpdateParamsFromTuning(void) override;
   // The same for a car on the track, whose wheels may touch the ground.
-  void UpdateBodyFromTuning();
+  void UpdateBodyFromTuning(bool asOnGround);
   // Of the step before the last one.
   float PreviousForwardSpeed() const {
     return frameHistory.physicsPrevious.forwardSpeed;

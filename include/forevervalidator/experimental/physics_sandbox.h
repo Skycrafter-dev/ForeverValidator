@@ -418,8 +418,7 @@ struct PhysicsSandboxRecordedFrames {
     // What the race's clock showed when the race started; none for a map
     // without blocks that move, or without a recording.
     std::optional<std::uint32_t> clockAtStartMs;
-    // For each clip the car started, how many ticks later it began. 128 more
-    // when it put in a car that was last driven in the air, before this race.
+    // For each clip the car started, how many ticks later it began.
     std::vector<std::uint8_t> clipStartDelays;
     // Race times of the ticks, in order, that were not their frame's last.
     std::vector<std::int32_t> ticksWithoutFrame;

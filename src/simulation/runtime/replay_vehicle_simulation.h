@@ -100,7 +100,7 @@ public:
     bool RunAction(std::uint32_t action, std::uint32_t axes,
                    ReplayVehicleBody &body);
     // From the numbers that the scripts have written.
-    void UpdateBodyForScripts();
+    void UpdateBodyForScripts(bool asOnGround);
     void SteppedForScripts(ReplayVehicleBody &body) {
         if (scripts_ != nullptr) scripts_->Stepped(body);
     }
@@ -188,7 +188,7 @@ private:
     float CenterHeight() noexcept;
     void SetWheelScale(float scale) noexcept;
     // Works the car's body out from a setup.
-    void UpdateBody(std::uint32_t setup) noexcept;
+    void UpdateBody(std::uint32_t setup, bool asOnGround) noexcept;
     // Whether another car took the place of the one in the race.
     bool DrawFrame(std::uint32_t timeMs, ReplayVehicleBody &body);
     void PutCars(const RaceCarUpdate &update, ReplayVehicleBody &body);

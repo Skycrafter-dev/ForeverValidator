@@ -27,6 +27,11 @@ namespace {
 
 // A frame at 10 fps. Below that the game itself slows the race down.
 constexpr std::uint8_t MostTicksToFrame = 10u;
+// Where more than two things happen to a car between two recorded positions,
+// as when another car that a trigger puts in stands higher and leaves the
+// trigger again, only the waits of 30 fps and more are tried.
+constexpr std::uint8_t UsualTicksToFrame = 3u;
+constexpr std::size_t MostCrossingsTogether = 4u;
 // A clip can start without the car's path showing it before the next ones do.
 constexpr std::size_t CrossingsBack = 3u;
 // The race's clock changes a flight after a respawn, for as long as the clock
@@ -196,6 +201,7 @@ public:
         drive.ticksWithoutFrame = definition_.ticksWithoutFrame;
         drive.ticksWithMoreFrames = definition_.ticksWithMoreFrames;
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
+        drive.bodyAsOnGround = definition_.raceClips.bodyAsOnGround;
         drive.scriptDraws = draws_;
         drive.scriptStart = definition_.raceClips.scriptStart;
         drive.repeats = Repeats(best);
@@ -218,6 +224,14 @@ private:
         DriveRun run;
         Frames frames;
     };
+    // The drive that comes closest to the position none of them gives.
+    struct NearestDrive {
+        std::size_t exactSamples = 0u;
+        std::size_t clockedSamples = 0u;
+        float missedBy = std::numeric_limits<float>::infinity();
+        std::vector<std::uint8_t> delays;
+        bool bodyAsOnGround = false;
+    };
 
     // What else can have led the car another way.
     void TryWay(const DriveRun &best, const std::vector<std::uint8_t> &delays,
@@ -231,27 +245,89 @@ private:
                 return;
             }
         }
-        const std::size_t reached = best.crossings.size();
-        for (std::size_t back = 1u;
-             back <= std::min(reached, CrossingsBack); ++back) {
-            TryDelays(best, delays, reached - back, 1u, better);
-        }
-        // Two clips can start between the same two recorded positions.
-        if (!better.found && reached >= 2u) {
-            TryDelays(best, delays, reached - 2u, 2u, better);
-        }
-        if (!better.found &&
-            best.exactSamples < best.clockedSamples + ClockSamples) {
-            TryClocks(best, delays, better);
+        nearest_ = {best.exactSamples, best.clockedSamples, best.missedBy,
+                    delays, definition_.raceClips.bodyAsOnGround};
+        TryLastDelays(best, delays, better);
+        if (!better.found) TryOtherVersion(best, delays, better);
+        if (!better.found) TryDriveClocks(best, best.clockedSamples, delays,
+                                          better);
+        bool &body = definition_.raceClips.bodyAsOnGround;
+        if (!better.found && (nearest_.delays != delays ||
+                              nearest_.bodyAsOnGround != body)) {
+            // The clock can change a car that such a clip has just put in.
+            const bool current = std::exchange(body, nearest_.bodyAsOnGround);
+            TryDriveClocks(best, nearest_.clockedSamples, nearest_.delays,
+                           better);
+            if (!better.found) body = current;
         }
         if (!better.found && !best.recent.empty()) {
             TryMotion(best, delays, better);
         }
     }
 
-    // Every delay of the crossings from first on, count of them.
+    void NoteNearest(const DriveRun &run,
+                     const std::vector<std::uint8_t> &delays) {
+        if (run.exactSamples == nearest_.exactSamples &&
+            run.missedBy < nearest_.missedBy) {
+            nearest_ = {run.exactSamples, run.clockedSamples, run.missedBy,
+                        delays, definition_.raceClips.bodyAsOnGround};
+        }
+    }
+
+    void TryLastDelays(const DriveRun &best,
+                       const std::vector<std::uint8_t> &delays,
+                       Improvement &better) {
+        const std::size_t reached = best.crossings.size();
+        for (std::size_t back = 1u;
+             back <= std::min(reached, CrossingsBack); ++back) {
+            TryDelays(best, delays, reached - back, 1u, MostTicksToFrame,
+                      better);
+        }
+        // Two clips can start between the same two recorded positions.
+        if (!better.found && reached >= 2u) {
+            TryDelays(best, delays, reached - 2u, 2u, MostTicksToFrame,
+                      better);
+        }
+        for (std::size_t count = 3u;
+             !better.found && count <= std::min(reached, MostCrossingsTogether) &&
+             best.crossings[reached - count].sample ==
+                     best.crossings[reached - 1u].sample;
+             ++count) {
+            TryDelays(best, delays, reached - count, count, UsualTicksToFrame,
+                      better);
+        }
+    }
+
+    // The same race with another version of TMUnlimiter 2.0. Leaves the better
+    // one in the definition.
+    void TryOtherVersion(const DriveRun &best,
+                         const std::vector<std::uint8_t> &delays,
+                         Improvement &better) {
+        RaceClipPlan &clips = definition_.raceClips;
+        // Only version 2.0 does that.
+        if (!clips.resetsBeforeRespawn || best.crossings.empty()) return;
+        clips.bodyAsOnGround = !clips.bodyAsOnGround;
+        SetDelays(delays);
+        DriveRun other = Start() ? Follow(0u, 0u, {}) : DriveRun{};
+        if (other.exactSamples > best.exactSamples) {
+            better = {true, delays, std::move(other), {}};
+            return;
+        }
+        NoteNearest(other, delays);
+        if (!other.crossings.empty()) {
+            // Only what comes further than the drive so far counts.
+            better.run.exactSamples = best.exactSamples;
+            TryLastDelays(other, delays, better);
+        }
+        if (!better.found) {
+            better.run = {};
+            clips.bodyAsOnGround = !clips.bodyAsOnGround;
+        }
+    }
+
+    // Every delay up to `most` of the crossings from first on, count of them.
     void TryDelays(const DriveRun &best, const std::vector<std::uint8_t> &delays,
-                   std::size_t first, std::size_t count,
+                   std::size_t first, std::size_t count, std::uint8_t most,
                    Improvement &better) {
         std::vector<std::uint8_t> tried = delays;
         tried.resize(first + count, 0u);
@@ -264,11 +340,13 @@ private:
                 if (run.exactSamples >
                     std::max(best.exactSamples, better.run.exactSamples)) {
                     better = {true, tried, std::move(run), {}};
+                } else {
+                    NoteNearest(run, tried);
                 }
             }
             std::size_t crossing = first;
             while (crossing < tried.size() &&
-                   tried[crossing] == MostTicksToFrame) {
+                   tried[crossing] == most) {
                 tried[crossing++] = 0u;
             }
             if (crossing == tried.size()) break;
@@ -280,6 +358,14 @@ private:
         return run.exactSamples == samples_.size() &&
                std::abs(run.finishLateMs.value_or(0)) <=
                        ReplayValidationRaceTimeToleranceMs;
+    }
+
+    void TryDriveClocks(const DriveRun &best, std::size_t clockedSamples,
+                        const std::vector<std::uint8_t> &delays,
+                        Improvement &better) {
+        if (best.exactSamples < clockedSamples + ClockSamples) {
+            TryClocks(best, delays, better);
+        }
     }
 
     // Leaves the best clock in the definition.
@@ -1813,6 +1899,7 @@ private:
 
     ReplaySimulationSession &session_;
     ReplaySimulationDefinition definition_;
+    NearestDrive nearest_;
     bool scripts_ = false;
     bool ratesTried_ = false;
     // The ticks driven, and how many may be.

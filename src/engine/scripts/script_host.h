@@ -38,7 +38,7 @@ enum class ScriptWaypoint : std::uint32_t {
 //   ScriptField Find(HostObject, std::uint32_t offset)
 //       of the car, its body and its wheels (the offset holds the number)
 //   std::uint32_t WheelCount()
-//   void UpdateBody()
+//   void UpdateBody(bool asOnGround)
 //       from the numbers of the car's tuning as they are now
 //   geometry::Vector Gravity(), void SetGravity(const geometry::Vector &)
 //   ScriptCarBox CarBox()
@@ -1021,7 +1021,9 @@ private:
                 m.Store(from + index * 4u, 4u, m.Load(tuning + offset));
             }
         }
-        if (numbers.sets && numbers.ofBody && m.Runs()) race_.UpdateBody();
+        if (numbers.sets && numbers.ofBody && m.Runs()) {
+            race_.UpdateBody(numbers.bodyAsOnGround);
+        }
     }
 
     FV_SCRIPT_HD static ScriptEvent EventOf(ScriptWaypoint passed) {

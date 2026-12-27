@@ -337,7 +337,7 @@ void ReplayVehicleSimulation::PutCars(const RaceCarUpdate &update,
 
 void ReplayVehicleSimulation::FinishUpdate(const RaceCarUpdate &update) {
   if (update.body != RaceCarUpdate::NoBody) {
-    UpdateBody(update.body);
+    UpdateBody(update.body, update.bodyAsOnGround);
   }
   if (update.freeWheeling != ERaceCarFreeWheeling::Stays) {
     vehicle_->car.VehicleFreeWheelingSet(
@@ -345,9 +345,10 @@ void ReplayVehicleSimulation::FinishUpdate(const RaceCarUpdate &update) {
   }
 }
 
-void ReplayVehicleSimulation::UpdateBodyForScripts() {
+void ReplayVehicleSimulation::UpdateBodyForScripts(bool asOnGround) {
   InstallScriptTuning(raceClipProgress_.setup);
-  UpdateBody(raceClipProgress_.setup);
+  UpdateBody(raceClipProgress_.setup,
+             asOnGround || raceClips_->bodyAsOnGround);
 }
 
 RaceScriptPlayer
@@ -428,7 +429,8 @@ void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
   }
 }
 
-void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup) noexcept {
+void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup,
+                                         bool asOnGround) noexcept {
   // Version 2.0 works it out with the wheels of a car of the usual size.
   const bool usualSize =
       raceClips_->changesScale && raceClips_->WaitsForStart();
@@ -438,7 +440,7 @@ void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup) noexcept {
   if (setup != raceClipProgress_.setup) {
     InstallScriptTuning(setup);
   }
-  vehicle_->car.UpdateBodyFromTuning();
+  vehicle_->car.UpdateBodyFromTuning(asOnGround);
   if (setup != raceClipProgress_.setup) {
     InstallScriptTuning(raceClipProgress_.setup);
   }
@@ -776,7 +778,7 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
       raceClips_ != nullptr && raceClips_->resetsBeforeRespawn;
   if (resetsBefore) {
     ResetRaceClips(body);
-    UpdateBody(0u);
+    UpdateBody(0u, raceClips_->bodyAsOnGround);
   }
   vehicle_->car.VehicleReset();
 

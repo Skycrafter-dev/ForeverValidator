@@ -959,10 +959,10 @@ void CSceneVehicleCar::SaveAndClearAccumulatedFeedback(GmVec3 &savedForce,
   forceAccumulators.impulse.x = 0.0f;
 }
 
-void CSceneVehicleCar::UpdateBodyFromTuning() {
+void CSceneVehicleCar::UpdateBodyFromTuning(bool asOnGround) {
   UpdateParamsFromTuning();
   UpdateDynaParamsForGroundContact(Tunings()->ActiveTuning(),
-                                   IsGroundContact());
+                                   asOnGround ? 1 : IsGroundContact());
 }
 
 void CSceneVehicleCar::ComputeForces(float dt) {

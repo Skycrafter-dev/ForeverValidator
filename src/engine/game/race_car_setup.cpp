@@ -658,7 +658,13 @@ bool ApplyParameter(const TMUnlimiterParameterChange &change,
     bool updatesBody = false;
     const bool simulated =
             Apply(change, cars, car, effects, carChanges, updatesBody);
-    if (updatesBody) body = car;
+    if (updatesBody) {
+        body = car;
+        // Another tuning is the last thing the car's body follows as the game
+        // does it. After all others the mod looks for the ground itself.
+        effects.bodyAsOnGround = change.parameter == SetTuningByNumber ||
+                                 change.parameter == SetTuningByName;
+    }
     return simulated;
 }
 

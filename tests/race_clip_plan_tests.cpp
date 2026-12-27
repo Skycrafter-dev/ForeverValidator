@@ -479,6 +479,35 @@ void Triggers() {
           "nothing runs on leaving while the condition does not hold");
 }
 
+// Triggers for which every frame is followed by itself (RaceClipPlan::scripts).
+void TriggersInEveryFrame() {
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    TMUnlimiterClips triggers =
+            Trigger({{"in", {{AddSpeedY, Operation::None, 40.0f, 0u, {}}}}},
+                    group);
+    Check(!RaceClipsNeedEveryFrame(triggers) &&
+                  Plan(triggers, ETMUnlimiterVersion::V20).scripts == nullptr,
+          "ordinary triggers do not need every frame");
+
+    triggers.triggers.push_back({{{2u, 1u, 1u}}, Condition::None, 0.0f});
+    triggers.triggerGroups[0].condition = Condition::NotYetStarted;
+    RaceClipPlan plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20) &&
+                  RaceClipsNeedEveryFrame(triggers) && plan.scripts != nullptr,
+          "a trigger that asks for a started clip does");
+    Check(plan.clips.size() == 1u && plan.ClipAt(InCell2) == 0 &&
+                  plan.clips[0].startedBit != NoRaceClipBit &&
+                  plan.groups[0].condition.startedBit ==
+                          plan.clips[0].startedBit,
+          "and has the bit of the clip it asks for");
+
+    triggers.triggerGroups[0].value = 7.0f;
+    plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    Check(plan.groups[0].condition.startedBit == NoRaceClipBit,
+          "a clip that the race does not have has no bit");
+}
+
 void ParameterSets() {
     TMUnlimiterTriggerGroup group;
     group.enter = 0u;
@@ -620,6 +649,13 @@ void OtherTunings() {
     Advance(plan, InCell1, 0.0f, 0u, car);
     Check(mass(plan, car) == 10.0f && updateOfCar.body == car.setup,
           "the tuning of that name; factors start from its own values");
+    Check(!updateOfCar.bodyAsOnGround,
+          "a change after the tuning looks whether the car is in the air");
+    car = {};
+    plan.bodyAsOnGround = true;
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(updateOfCar.bodyAsOnGround, "but not in the first versions 2.0");
+    plan.bodyAsOnGround = false;
     Advance(plan, Nowhere, 0.0f, 0u, car);
     Check(car.setup == 0u && updateOfCar.body == 0u,
           "resetting the tuning brings the usual one back");
@@ -628,6 +664,10 @@ void OtherTunings() {
             {TuningByNumber, Operation::None, 0.0f, 1u, {}}};
     plan = build();
     Check(plan.setups.size() == 1u, "the tuning in use by its number");
+    car = {};
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(updateOfCar.body == 0u && updateOfCar.bodyAsOnGround,
+          "a tuning alone gives the car its weight on the ground");
 }
 
 void CurvesAndFreeWheeling() {
@@ -735,6 +775,7 @@ int main() {
     DrawnCars();
     Sizes();
     Triggers();
+    TriggersInEveryFrame();
     ParameterSets();
     CarChanges();
     OtherTunings();

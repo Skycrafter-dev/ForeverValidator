@@ -18,6 +18,7 @@ struct TuningFunction {
     bool sets = false;
     // The game copies it into the car's body, which setting it works out again.
     bool ofBody = false;
+    bool bodyAsOnGround = false;  // RaceCarUpdate
 };
 
 FV_SCRIPT_HD constexpr TuningFunction TuningFunctionOf(HostFunction function) {
@@ -39,6 +40,7 @@ FV_SCRIPT_HD constexpr TuningFunction TuningFunctionOf(HostFunction function) {
     case F::TuningGetInertiaHalfDiag:
         result.offset = 0x138u;
         result.count = 3u;
+        result.bodyAsOnGround = true;
         break;
     case F::TuningGetCmAftFore: result.offset = 0x144u; break;
     case F::TuningGetCmDownUp: result.offset = 0x148u; break;

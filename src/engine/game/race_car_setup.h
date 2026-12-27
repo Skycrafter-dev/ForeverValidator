@@ -34,6 +34,7 @@ enum class ERaceCarFreeWheeling : std::uint32_t { Stays, Ends, Starts };
 struct RaceCarSideEffects {
     GmVec3 addedSpeed{0.0f, 0.0f, 0.0f};  // in the map's axes
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
+    bool bodyAsOnGround = false;  // RaceCarUpdate
     // What scripts have done to the materials of the car ends.
     bool resetsMaterials = false;
 };

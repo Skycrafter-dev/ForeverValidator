@@ -1643,6 +1643,7 @@ void SetRecordedDrive(RecordedDrive drive,
                       ReplaySimulationDefinition &definition) {
     definition.raceClockMs = drive.raceClockMs;
     definition.raceClips.startDelays = std::move(drive.clipStartDelays);
+    definition.raceClips.bodyAsOnGround = drive.bodyAsOnGround;
     definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
     definition.ticksWithMoreFrames = std::move(drive.ticksWithMoreFrames);
     definition.raceClips.scriptDraws = std::move(drive.scriptDraws);
@@ -1800,6 +1801,7 @@ Result<ReplayFileValidationResult> ValidateInWorld(
                 definition.Value());
         if (definition.Value().raceClockMs != 0u ||
             !definition.Value().raceClips.startDelays.empty() ||
+            definition.Value().raceClips.bodyAsOnGround ||
             !definition.Value().ticksWithoutFrame.empty() ||
             !definition.Value().ticksWithMoreFrames.empty() ||
             !definition.Value().raceClips.scriptDraws.empty() ||

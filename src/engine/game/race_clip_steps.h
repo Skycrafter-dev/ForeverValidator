@@ -87,28 +87,19 @@ struct RaceClipProgress {
     }
 };
 
-// An entry of RaceClipPlan::startDelays.
-struct RaceClipStartDelay {
-    static constexpr std::uint8_t Ticks = 0x7fu;
-    // Until its first forces are worked out, a car that is put in place of
-    // another falls as it did when it was last driven: as on the ground, or
-    // with this as in the air. Before its first time in the race that was in an
-    // earlier one.
-    static constexpr std::uint8_t CarsWereInAir = 0x80u;
-};
-
 // What the caller has to do to a car after AdvanceRaceClips.
 struct RaceCarUpdate {
     static constexpr std::uint32_t NoBody = 0xffffffffu;
     bool setup = false;  // install the setup with the new number
     // Work the car's body out again, from the setup with this number.
     std::uint32_t body = NoBody;
+    // Even in the air the car then has the weight and the friction it has on
+    // the ground, until its next forces are worked out.
+    bool bodyAsOnGround = false;
     // Before both: put these cars (RaceCarSetup::car) in place of the one there
     // is, one after the other.
     std::uint32_t carChangeCount = 0u;
     std::uint8_t carChanges[MaximumCarChanges] = {};
-    // How a car comes that was not in the race before (RaceClipStartDelay).
-    bool carsWereInAir = false;
     // After both.
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
 };
@@ -119,6 +110,7 @@ struct RaceCarChanges {
     std::uint32_t first = 0u;
     std::uint32_t count = 0u;
     ERaceCarFreeWheeling freeWheeling = ERaceCarFreeWheeling::Stays;
+    bool bodyAsOnGround = false;  // RaceCarUpdate
 };
 
 // A RaceClipPlan where the engine keeps it.
@@ -145,6 +137,7 @@ struct RaceClipTables {
     GmInt3 cellCount{0, 0, 0};
     float carPointHeight = 0.0f;
     const float *carPointHeightOfSetup = nullptr;  // instead, unless null
+    bool bodyAsOnGround = false;  // RaceClipPlan
 };
 
 namespace race_clips {
@@ -223,15 +216,11 @@ FV_RACE_CLIP_HD inline void EndCrossing(const RaceClipTables &tables,
 
 // Whether what is due for the car has to wait for the next frame.
 FV_RACE_CLIP_HD inline bool WaitForFrame(const RaceClipTables &tables,
-                                         RaceClipProgress &progress,
-                                         bool &carsWereInAir) {
-    if (progress.crossing < tables.startDelayCount) {
-        const std::uint8_t delay = tables.startDelays[progress.crossing];
-        if (progress.waited < (delay & RaceClipStartDelay::Ticks)) {
-            ++progress.waited;
-            return true;
-        }
-        carsWereInAir = (delay & RaceClipStartDelay::CarsWereInAir) != 0u;
+                                         RaceClipProgress &progress) {
+    if (progress.crossing < tables.startDelayCount &&
+        progress.waited < tables.startDelays[progress.crossing]) {
+        ++progress.waited;
+        return true;
     }
     EndCrossing(tables, progress);
     return false;
@@ -250,6 +239,10 @@ FV_RACE_CLIP_HD inline void Run(const RaceClipTables &tables,
     progress.setup = tables.nextSetup[entry];
     if (tables.bodySetup[entry] != RaceCarUpdate::NoBody) {
         update.body = tables.bodySetup[entry];
+        update.bodyAsOnGround =
+                tables.bodyAsOnGround ||
+                (tables.carChangesOfAction != nullptr &&
+                 tables.carChangesOfAction[entry].bodyAsOnGround);
     }
     update.setup = update.setup || progress.setup != before;
     if (tables.carChangesOfAction == nullptr) return;
@@ -281,7 +274,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceClips(
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return update;
     }
-    if (WaitForFrame(tables, progress, update.carsWereInAir)) return update;
+    if (WaitForFrame(tables, progress)) return update;
     const RaceClip &started = tables.clips[clip];
     progress.lastClip = clip;
     if (started.startedBit != NoRaceClipBit) {
@@ -369,7 +362,7 @@ FV_RACE_CLIP_HD inline RaceCarUpdate AdvanceTriggers(
         if (progress.waited != 0u) EndCrossing(tables, progress);
         return {};
     }
-    if (WaitForFrame(tables, progress, update.carsWereInAir)) return {};
+    if (WaitForFrame(tables, progress)) return {};
     after.crossing = progress.crossing;
     after.waited = progress.waited;
     progress = after;

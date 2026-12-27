@@ -583,6 +583,7 @@ RaceClipTables RaceClipPlan::Tables() const {
     tables.firstCell = firstCell;
     tables.cellCount = cellCount;
     tables.carPointHeight = carPointHeight;
+    tables.bodyAsOnGround = bodyAsOnGround;
     return tables;
 }
 
@@ -711,6 +712,7 @@ bool FollowActions(const std::vector<RaceAction> &actions,
             changes.first = static_cast<std::uint32_t>(plan.carChanges.size());
             changes.count = static_cast<std::uint32_t>(carChanges.size());
             changes.freeWheeling = effects.freeWheeling;
+            changes.bodyAsOnGround = effects.bodyAsOnGround;
             for (const std::uint32_t model : carChanges) {
                 plan.carChanges.push_back(static_cast<std::uint8_t>(model));
             }
@@ -746,7 +748,7 @@ bool FollowActions(const std::vector<RaceAction> &actions,
     if (std::none_of(plan.carChangesOfAction.begin(),
                      plan.carChangesOfAction.end(),
                      [](const RaceCarChanges &changes) {
-                         return changes.count != 0u ||
+                         return changes.count != 0u || changes.bodyAsOnGround ||
                                 changes.freeWheeling !=
                                         ERaceCarFreeWheeling::Stays;
                      })) {

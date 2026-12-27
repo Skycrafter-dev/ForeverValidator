@@ -21,6 +21,8 @@ struct RecordedDrive {
     // The game starts the clip a car has reached with the next frame it draws
     // (RaceClipPlan::startDelays).
     std::vector<std::uint8_t> clipStartDelays;
+    // RaceClipPlan::bodyAsOnGround.
+    bool bodyAsOnGround = false;
     // ReplaySimulationDefinition::ticksWithoutFrame.
     std::vector<std::uint32_t> ticksWithoutFrame;
     // ReplaySimulationDefinition::ticksWithMoreFrames.

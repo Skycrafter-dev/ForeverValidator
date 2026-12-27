@@ -46,6 +46,10 @@ struct RaceClipPlan {
     bool changesScale = false;  // whether any setup has another scale than 1
     bool hasMagnets = false;
     bool strongMagnetsOf13 = false;  // MagnetGravity
+    // Versions 2.0.0 and 2.0.1: RaceCarUpdate::bodyAsOnGround whenever a car's
+    // body is worked out again. Only a recording tells whether it was driven
+    // with one of them.
+    bool bodyAsOnGround = false;
 
     std::vector<RaceClip> clips;
 
@@ -67,7 +71,7 @@ struct RaceClipPlan {
     // to a frame after the car could start it. One entry for each time
     // something is due for a car: the ticks until the frame. Later ones, or all
     // without entries, happen at once, as at 100 fps and more. Only a recording
-    // tells the frames it was driven with. See RaceClipStartDelay.
+    // tells the frames it was driven with.
     std::vector<std::uint8_t> startDelays;
 
     // Version 2.0: null without scripts. With them a frame runs the scripts
