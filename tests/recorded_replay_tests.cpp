@@ -168,6 +168,9 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-script-first-format.Replay.Gbx",
          "scripts with a class, stored by the first TMUnlimiter 2.0",
          MapWorld::Game},
+        {"tmunlimiter-20-script-give-up.Replay.Gbx",
+         "scripts that would give up if the car stood still for too long",
+         MapWorld::Game},
         {"tmunlimiter-20-script-car-size.Replay.Gbx",
          "scripts that give the car a size, a factor for each axis",
          MapWorld::Game},
@@ -553,6 +556,65 @@ bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
     return fail("not at the car as the race ends");
 }
 
+// A script that gives up when the car stands still for too long, which it does
+// with nothing but the first keys: the attempt has no finish then, in the same
+// tick on both engines, and again from a state saved before it.
+bool GivesUp(const std::string &packs, const std::string &path) {
+    constexpr std::uint32_t GivesUpMs = 15640u;
+    constexpr std::uint32_t TickMs = 10u;
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a script that gives up: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    for (const SimulationBackend backend :
+         {SimulationBackend::Reference, SimulationBackend::OptimizedCpu}) {
+        auto source = OpenInstalledPackDirectory(packs);
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = backend;
+        options.tickDurationMs = TickMs;
+        auto created =
+                CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        ReplayIdentity identity;
+        identity.name = path;
+        if (!sandbox.LoadReplay({bytes.data(), bytes.size()}, identity)) {
+            return fail("not loaded");
+        }
+        const auto recorded = sandbox.ReadInputs();
+        if (!recorded) return fail(recorded.Error().diagnostic);
+        std::vector<PhysicsSandboxInputEvent> first;
+        for (const PhysicsSandboxInputEvent &event : recorded.Value()) {
+            if (event.timeMs < 1500) first.push_back(event);
+        }
+        if (!sandbox.ReplaceInputs(first)) return fail("inputs refused");
+        if (!sandbox.AdvanceTicks(GivesUpMs / TickMs - 10u)) {
+            return fail("not driven");
+        }
+        const auto saved = sandbox.CaptureState();
+        if (!saved) return fail(saved.Error().diagnostic);
+        for (int time = 0; time < 2; ++time) {
+            const auto restored = sandbox.RestoreState(saved.Value());
+            if (!restored || restored.Value().raceGivenUp) {
+                return fail("given up in a state from before it");
+            }
+            for (std::uint32_t tick = 0u; tick < 200u; ++tick) {
+                const auto state = sandbox.AdvanceTicks(1u);
+                if (!state) return fail(state.Error().diagnostic);
+                if (state.Value().raceGivenUp !=
+                            (state.Value().timeMs >= GivesUpMs) ||
+                    state.Value().raceCompleted) {
+                    return fail("another outcome at " +
+                                std::to_string(state.Value().timeMs) + " ms");
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // A server's replay of a player on it: its samples have times of their own, on
 // a clock that started before the race. It repeats bit for bit for 224 s, until
 // a wheel meets grass where the map has fabric (the player's game had another
@@ -662,6 +724,11 @@ int main(int argc, char **argv) {
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-moving-finish"
                                         ".Replay.Gbx") &&
+                 passed;
+        passed = GivesUp(packs,
+                         std::string(argv[1]) +
+                                 "/tmunlimiter-20-script-give-up"
+                                 ".Replay.Gbx") &&
                  passed;
         passed = FollowsServerReplay(
                          packs, std::string(argv[1]) +
