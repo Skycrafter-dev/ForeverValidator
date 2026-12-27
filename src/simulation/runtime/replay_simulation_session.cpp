@@ -2286,7 +2286,7 @@ ReplaySimulationSession::CaptureRuntimeClone() const {
 std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor>
 ReplaySimulationSession::CreateCudaSearchExecutor(
         forevervalidator::simulation::CudaSearchExecutorConfiguration
-                configuration,
+                &&configuration,
         std::uint64_t initialControlCursor,
         std::string *diagnostic) const {
 #if !FOREVERVALIDATOR_HAS_CUDA
@@ -2341,7 +2341,7 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
 std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
 ReplaySimulationSession::CreateHipSearchExecutor(
         forevervalidator::simulation::CudaSearchExecutorConfiguration
-                configuration,
+                &&configuration,
         std::uint64_t initialControlCursor,
         std::string *diagnostic) const {
     if (impl->backend != forevervalidator::SimulationBackend::Hip ||
@@ -2378,7 +2378,7 @@ ReplaySimulationSession::CreateHipSearchExecutor(
 std::unique_ptr<forevervalidator::simulation::VulkanSearchExecutor>
 ReplaySimulationSession::CreateVulkanSearchExecutor(
         forevervalidator::simulation::CudaSearchExecutorConfiguration
-                configuration,
+                &&configuration,
         std::uint64_t initialControlCursor,
         std::string *diagnostic) const {
 #if !FOREVERVALIDATOR_HAS_VULKAN

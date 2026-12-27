@@ -146,7 +146,7 @@ public:
 // Defined in src/twin/fv/twin_search_executor.cpp when the twin is built;
 // otherwise (twin_backend.cpp) it returns null with TwinNotCompiled's text.
 std::unique_ptr<TwinSearchExecutor> CreateTwinSearchExecutor(
-        CudaSearchExecutorConfiguration configuration,
+        CudaSearchExecutorConfiguration &&configuration,
         TwinSearchExecutorSource source, std::string *diagnostic);
 
 }  // namespace forevervalidator::simulation

@@ -51,7 +51,7 @@ TwinTimelineSegmentResult ExecuteTwinTimelineSegment(
 }
 
 std::unique_ptr<TwinSearchExecutor> CreateTwinSearchExecutor(
-        CudaSearchExecutorConfiguration, TwinSearchExecutorSource,
+        CudaSearchExecutorConfiguration &&, TwinSearchExecutorSource,
         std::string *diagnostic) {
     if (diagnostic != nullptr) {
         *diagnostic = QueryTwinBackendDiagnostics().diagnostic;
