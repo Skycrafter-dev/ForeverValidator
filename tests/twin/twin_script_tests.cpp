@@ -71,6 +71,8 @@ bool LastDigitDecides(tw::fv::ScriptPhysics &physics, const tw::fv::ScriptStart 
         if (!physics.Begin(nudged) || !physics.Step(tick)) return false;
         const CudaCandidatePhysicsState &other = physics.Car();
         if (Away(other.body.current.linearSpeed, after.body.current.linearSpeed) > 1.0e-3 ||
+            Away(other.body.current.position, after.body.current.position) > 1.0e-3 ||
+            Away(other.body.current.angularSpeed, after.body.current.angularSpeed) > 1.0e-2 ||
             other.body.parameters.forceScale != after.body.parameters.forceScale ||
             other.vehicle.engine.gearIndex != after.vehicle.engine.gearIndex || other.vehicle.turbo.type != after.vehicle.turbo.type)
             return true;
@@ -116,7 +118,10 @@ void TestReplay(const char *packs, const std::string &path) {
         if (!advanced || !take(&game)) return Check(false, name + ": the exact engine stopped");
         if (!physics->Begin(before) || !physics->Step(tick)) return Check(false, name + ": Twin stopped at " + std::to_string(tick.timeMs) + " ms");
         const CudaCandidatePhysicsState &a = game.car, &b = physics->Car();
-        const double error = Away(a.body.current.linearSpeed, b.body.current.linearSpeed);
+        // (a float's last digit is worth more the faster the car is: beyond 256 m/s as many of them as there)
+        const GmVec3 &fast = a.body.current.linearSpeed;
+        const double error = Away(fast, b.body.current.linearSpeed) /
+                std::max(1.0, std::sqrt(double(fast.x) * fast.x + double(fast.y) * fast.y + double(fast.z) * fast.z) / 256.0);
         changes += std::memcmp(&before.car.body.parameters, &a.body.parameters, sizeof a.body.parameters) != 0;
         const auto &m = a.body.parameters, &n = b.body.parameters;
         const auto &v = a.vehicle, &w = b.vehicle;
