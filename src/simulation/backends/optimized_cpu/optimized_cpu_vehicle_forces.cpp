@@ -1,6 +1,7 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <new>
 #include <typeinfo>
@@ -20,9 +21,11 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define FV_E019_ALWAYS_INLINE inline __attribute__((always_inline))
 #define FV_E019_HOT_NOINLINE __attribute__((hot, noinline))
+#define FV_E019_NOINLINE __attribute__((noinline))
 #else
 #define FV_E019_ALWAYS_INLINE inline
 #define FV_E019_HOT_NOINLINE
+#define FV_E019_NOINLINE
 #endif
 
 using forevervalidator::simulation::OptimizedCpuBinary32MathPath;
@@ -459,6 +462,249 @@ struct OptimizedCpuVehicleForceAccess {
         }
     }
 
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    // The wheels of a car with four of them, one lane for each.
+    static FV_E019_ALWAYS_INLINE __m128 SelectLanes(
+            __m128 mask, __m128 taken, __m128 other) noexcept {
+        return _mm_or_ps(_mm_and_ps(mask, taken), _mm_andnot_ps(mask, other));
+    }
+
+    static FV_E019_ALWAYS_INLINE void StoreVector(
+            GmVec3 &out, __m128 lanes) noexcept {
+        _mm_storel_pi(reinterpret_cast<__m64 *>(&out.x), lanes);
+        _mm_store_ss(&out.z, _mm_movehl_ps(lanes, lanes));
+    }
+
+    static FV_E019_ALWAYS_INLINE void IntegrateFourWheelStates(
+            Car &car,
+            const CSceneVehicleCarTuning &tuning,
+            float forwardSpeed,
+            float dt) {
+        Wheel *const wheels = car.wheels.data();
+        const auto gather = [wheels](auto field) noexcept {
+            return _mm_setr_ps(field(wheels[0].realTimeState),
+                               field(wheels[1].realTimeState),
+                               field(wheels[2].realTimeState),
+                               field(wheels[3].realTimeState));
+        };
+        using State = Wheel::SRealTimeState;
+        const __m128 zero = _mm_setzero_ps();
+        const __m128 one = _mm_set1_ps(1.0f);
+        const __m128 step = _mm_set1_ps(dt);
+
+        const bool allOnGround = wheels[0].realTimeState.contactPresent &&
+                wheels[1].realTimeState.contactPresent &&
+                wheels[2].realTimeState.contactPresent &&
+                wheels[3].realTimeState.contactPresent;
+        __m128 speeds;
+        if (allOnGround && !car.gearedDrive.wheelSpeedOverrideActive) {
+            speeds = _mm_div_ps(
+                    _mm_set1_ps(forwardSpeed),
+                    _mm_setr_ps(wheels[0].rollingRadius,
+                                wheels[1].rollingRadius,
+                                wheels[2].rollingRadius,
+                                wheels[3].rollingRadius));
+            alignas(16) float values[4];
+            _mm_store_ps(values, speeds);
+            for (std::size_t index = 0u; index < 4u; ++index) {
+                wheels[index].realTimeState.wheelAngularSpeed = values[index];
+            }
+        } else {
+            for (std::size_t index = 0u; index < 4u; ++index) {
+                UpdateWheelSpeed(car, wheels[index], tuning, forwardSpeed, dt);
+            }
+            speeds = gather([](const State &state) noexcept {
+                return state.wheelAngularSpeed;
+            });
+        }
+
+        const __m128 period = _mm_set1_ps(SceneVehicleMath::WheelSpinAnglePeriod);
+        __m128 spins = _mm_add_ps(
+                _mm_mul_ps(speeds, step),
+                gather([](const State &state) noexcept {
+                    return state.wheelSpinAngle;
+                }));
+        if (_mm_movemask_ps(_mm_and_ps(_mm_cmplt_ps(zero, spins),
+                                       _mm_cmplt_ps(spins, period))) != 15) {
+            spins = WrapSpins(spins);
+        }
+
+        const __m128 current = gather([](const State &state) noexcept {
+            return state.currentVisualSteerAngle;
+        });
+        const __m128 target = gather([](const State &state) noexcept {
+            return state.targetVisualSteerAngle;
+        });
+        const __m128 raised = _mm_add_ps(current, step);
+        const __m128 lowered = _mm_sub_ps(current, step);
+        const __m128 steer = SelectLanes(
+                _mm_cmplt_ps(current, target),
+                SelectLanes(_mm_cmplt_ps(target, raised), target, raised),
+                SelectLanes(_mm_cmplt_ps(lowered, target), target, lowered));
+        // Spin and steering angle of two wheels each.
+        const __m128 angles01 = _mm_unpacklo_ps(spins, steer);
+        const __m128 angles23 = _mm_unpackhi_ps(spins, steer);
+        alignas(16) float angles[8];
+        _mm_store_ps(angles, angles01);
+        _mm_store_ps(angles + 4, angles23);
+        for (std::size_t index = 0u; index < 4u; ++index) {
+            State &state = wheels[index].realTimeState;
+            state.wheelSpinAngle = angles[2u * index];
+            state.currentVisualSteerAngle = angles[2u * index + 1u];
+        }
+
+        const __m128 x = gather([](const State &state) noexcept {
+            return state.accumulatedContactNormal.x;
+        });
+        const __m128 y = gather([](const State &state) noexcept {
+            return state.accumulatedContactNormal.y;
+        });
+        const __m128 z = gather([](const State &state) noexcept {
+            return state.accumulatedContactNormal.z;
+        });
+        const __m128 lengthSquared = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(y, y), _mm_mul_ps(x, x)),
+                _mm_mul_ps(z, z));
+        const __m128 touches = _mm_cmplt_ps(
+                _mm_set1_ps(VectorEpsilonSquared), lengthSquared);
+        const int touching = _mm_movemask_ps(touches);
+        if (touching == 0) {
+            return;
+        }
+        // A lane that is not used calculates with ones, which raise nothing.
+        const auto inverseLength = [one](__m128 mask, __m128 squared) noexcept {
+            return _mm_div_ps(
+                    one, _mm_sqrt_ps(SelectLanes(mask, squared, one)));
+        };
+        const auto normalize = [&inverseLength](
+                __m128 &a, __m128 &b, __m128 &c) noexcept {
+            const __m128 squared = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(a, a), _mm_mul_ps(b, b)),
+                    _mm_mul_ps(c, c));
+            const __m128 longEnough = _mm_cmplt_ps(
+                    _mm_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared),
+                    squared);
+            const __m128 scale = inverseLength(longEnough, squared);
+            a = SelectLanes(longEnough, _mm_mul_ps(a, scale), a);
+            b = SelectLanes(longEnough, _mm_mul_ps(b, scale), b);
+            c = SelectLanes(longEnough, _mm_mul_ps(c, scale), c);
+        };
+        const __m128 scale = inverseLength(touches, lengthSquared);
+        const __m128 normalX = _mm_mul_ps(x, scale);
+        const __m128 normalY = _mm_mul_ps(y, scale);
+        const __m128 normalZ = _mm_mul_ps(z, scale);
+        const __m128 seedZ = _mm_xor_ps(normalZ, _mm_set1_ps(-0.0f));
+        __m128 sideX = _mm_sub_ps(_mm_mul_ps(normalY, normalY),
+                                  _mm_mul_ps(normalZ, seedZ));
+        __m128 sideY = _mm_sub_ps(_mm_mul_ps(normalZ, zero),
+                                  _mm_mul_ps(normalX, normalY));
+        __m128 sideZ = _mm_sub_ps(_mm_mul_ps(normalX, seedZ),
+                                  _mm_mul_ps(normalY, zero));
+        normalize(sideX, sideY, sideZ);
+        __m128 upX = normalX;
+        __m128 upY = normalY;
+        __m128 upZ = normalZ;
+        normalize(upX, upY, upZ);
+        const __m128 ahead2 = _mm_sub_ps(_mm_mul_ps(sideX, upY),
+                                         _mm_mul_ps(sideY, upX));
+        __m128 normals[4] = {normalX, normalY, normalZ, zero};
+        _MM_TRANSPOSE4_PS(normals[0], normals[1], normals[2], normals[3]);
+        __m128 first[4] = {sideX, sideY, sideZ, upX};
+        _MM_TRANSPOSE4_PS(first[0], first[1], first[2], first[3]);
+        __m128 second[4] = {
+                upY,
+                upZ,
+                _mm_sub_ps(_mm_mul_ps(sideY, upZ), _mm_mul_ps(sideZ, upY)),
+                _mm_sub_ps(_mm_mul_ps(sideZ, upX), _mm_mul_ps(sideX, upZ)),
+        };
+        _MM_TRANSPOSE4_PS(second[0], second[1], second[2], second[3]);
+        alignas(16) float last[4];
+        _mm_store_ps(last, ahead2);
+        for (std::size_t index = 0u; index < 4u; ++index) {
+            if ((touching & (1 << index)) == 0) {
+                continue;
+            }
+            State &state = wheels[index].realTimeState;
+            StoreVector(state.accumulatedContactNormal, normals[index]);
+            static_assert(sizeof(GmMat3) == 9u * sizeof(float));
+            float *const frame = &state.contactFrame.basisX.x;
+            _mm_storeu_ps(frame, first[index]);
+            _mm_storeu_ps(frame + 4, second[index]);
+            frame[8] = last[index];
+        }
+    }
+
+    static FV_E019_NOINLINE __m128 WrapSpins(__m128 lanes) {
+        alignas(16) float spins[4];
+        _mm_store_ps(spins, lanes);
+        for (float &spin : spins) {
+            if (!(0.0f < spin &&
+                  spin < SceneVehicleMath::WheelSpinAnglePeriod)) {
+                spin = GmFunc::Mod(
+                        spin, 0.0f, SceneVehicleMath::WheelSpinAnglePeriod);
+            }
+        }
+        return _mm_load_ps(spins);
+    }
+
+    // Every wheel's suspension follows its rest position.
+    static FV_E019_ALWAYS_INLINE void FollowFourWheelRests(
+            Car &car, const CSceneVehicleCarTuning &tuning, float dt) {
+        Wheel *const wheels = car.wheels.data();
+        const __m128 absorb = _mm_setr_ps(
+                wheels[0].realTimeState.damperAbsorb,
+                wheels[1].realTimeState.damperAbsorb,
+                wheels[2].realTimeState.damperAbsorb,
+                wheels[3].realTimeState.damperAbsorb);
+        const __m128 base = _mm_sub_ps(
+                absorb,
+                _mm_setr_ps(wheels[0].realTimeState.maxReplacementY,
+                            wheels[1].realTimeState.maxReplacementY,
+                            wheels[2].realTimeState.maxReplacementY,
+                            wheels[3].realTimeState.maxReplacementY));
+        const __m128 step = _mm_set1_ps(dt);
+        const __m128 displacement = _mm_sub_ps(
+                _mm_set1_ps(tuning.suspension.wheelRestDamperAbsorb), base);
+        const __m128 target = _mm_add_ps(
+                _mm_mul_ps(
+                        _mm_mul_ps(displacement, step),
+                        _mm_set1_ps(tuning.suspension.wheelAbsorbFollowCoef)),
+                base);
+        const __m128 velocity =
+                _mm_div_ps(_mm_sub_ps(target, absorb), step);
+        alignas(16) float states[8];
+        _mm_store_ps(states, _mm_unpacklo_ps(target, velocity));
+        _mm_store_ps(states + 4, _mm_unpackhi_ps(target, velocity));
+        for (std::size_t index = 0u; index < 4u; ++index) {
+            Wheel &wheel = wheels[index];
+            Wheel::SRealTimeState &state = wheel.realTimeState;
+            state.damperAbsorb = states[2u * index];
+            state.damperVelocity = states[2u * index + 1u];
+            state.maxReplacementY = 0.0f;
+
+            // The rest pose, only lower. Adding -0 changes no float.
+            static_assert(sizeof(GmIso4) == 12u * sizeof(float));
+            const float *const rest =
+                    &wheel.surfaceHandler.RestPose().rotation.basisX.x;
+            const __m128 lowering = _mm_setr_ps(
+                    -0.0f, -0.0f, -states[2u * index], -0.0f);
+            GmIso4 pose;
+            float *const lowered = &pose.rotation.basisX.x;
+            _mm_storeu_ps(lowered, _mm_loadu_ps(rest));
+            _mm_storeu_ps(lowered + 4, _mm_loadu_ps(rest + 4));
+            _mm_storeu_ps(lowered + 8,
+                          _mm_add_ps(_mm_loadu_ps(rest + 8), lowering));
+            wheel.surfaceHandler.SetCurrentPose(pose);
+            if (CPlugTree *tree = wheel.surfaceHandler.Tree()) {
+                tree->SetLocation(pose);
+            }
+            if (car.wheelSurfaceObserver != nullptr) {
+                car.wheelSurfaceObserver->OnWheelSurfaceUpdated(car, wheel);
+            }
+        }
+    }
+#endif
+
     static FV_E019_ALWAYS_INLINE void UpdateWheelSpeed(
             Car &car,
             Wheel &wheel,
@@ -521,6 +767,14 @@ struct OptimizedCpuVehicleForceAccess {
                 rotation = rest;
                 wheel.realTimeState.targetVisualSteerAngle = 0.0f;
             }
+        }
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+        if (car.wheels.size() == 4u) {
+            IntegrateFourWheelStates(car, tuning, forwardSpeed, dt);
+            return;
+        }
+#endif
+        for (Wheel &wheel : car.wheels) {
             UpdateWheelSpeed(car, wheel, tuning, forwardSpeed, dt);
             IntegrateWheelState(wheel.realTimeState, dt);
         }
@@ -537,6 +791,12 @@ struct OptimizedCpuVehicleForceAccess {
             }
             return;
         }
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+        if (car.wheels.size() == 4u) {
+            FollowFourWheelRests(car, tuning, dt);
+            return;
+        }
+#endif
         for (Wheel &wheel : car.wheels) {
             Wheel::SRealTimeState &state = wheel.realTimeState;
             const float baseAbsorb =
@@ -1564,3 +1824,4 @@ void CHmsZoneDynamic::ComputeCorpusForcesOptimizedCpuVehicle(
 
 #undef FV_E019_ALWAYS_INLINE
 #undef FV_E019_HOT_NOINLINE
+#undef FV_E019_NOINLINE
