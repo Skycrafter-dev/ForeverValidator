@@ -73,7 +73,7 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
 
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out) {
-    DetectT<false>(w, car, pos, R, absorb, out, nullptr);
+    DetectT<false, true>(w, car, pos, R, absorb, out, nullptr);
 }
 
 }  // namespace tw::gpu::dev

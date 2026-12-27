@@ -279,7 +279,7 @@ EffectSet ReadEffectSet(Cursor &cursor, ETMUnlimiterVersion version) {
         switch (ValueOf(entry.effect)) {
         case EffectValue::None: break;
         case EffectValue::Number: entry.value = cursor.Real(); break;
-        case EffectValue::Blocks: entry.blocks = cursor.Text(); break;
+        case EffectValue::Blocks: entry.blocks = cursor.ShortText(); break;
         }
         set.push_back(std::move(entry));
     }
@@ -357,7 +357,7 @@ bool ReadRunningActions(const std::vector<std::uint8_t> &plain,
             return false;
         }
         if (value) entry.value = cursor.Real();
-        if (text) entry.blocks = cursor.Text();
+        if (text) entry.blocks = cursor.ShortText();
         if (effect) {
             entry.effect = *effect;
             out->push_back(std::move(entry));
@@ -568,37 +568,43 @@ bool ReadOldVersions(Cursor &cursor, bool stadium,
     return cursor.Good() && cursor.AtEnd();
 }
 
-// A CFuncKeysReal without its number and class.
-std::shared_ptr<const ReplayTuningCurveDefinition> ReadCurve20(
-        Cursor &cursor, const TMUnlimiterArchive &archive) {
-    constexpr std::uint32_t positions = 0x05002001u;
-    constexpr std::uint32_t identifier = 0x05002003u;
-    constexpr std::uint32_t values = 0x0501a001u;
-    std::vector<float> read[2];
-    std::uint32_t mode = 0u;
-    for (std::uint32_t chunk = cursor.U32(); chunk != Facade && cursor.Good();
+std::vector<float> Reals(Cursor &cursor) {
+    std::vector<float> values(cursor.Count(MaximumEntries, 4u));
+    for (float &value : values) value = cursor.Real();
+    return values;
+}
+
+// The chunks of the game's curve (CFuncKeysReal), without a node's head.
+ReplayTuningCurveDefinition ReadCurve(Cursor &cursor,
+                                      const TMUnlimiterArchive &archive) {
+    constexpr std::uint32_t Positions = 0x05002001u;
+    constexpr std::uint32_t Name = 0x05002003u;
+    constexpr std::uint32_t Values = 0x0501a001u;
+    ReplayTuningCurveDefinition curve;
+    std::vector<float> positions;
+    std::vector<float> values;
+    for (std::uint32_t chunk = cursor.U32(); cursor.Good() && chunk != Facade;
          chunk = cursor.U32()) {
-        if (chunk == identifier) {
+        if (chunk == Positions) {
+            positions = Reals(cursor);
+        } else if (chunk == Name) {
             std::string ignored;
             std::size_t offset = cursor.Offset();
             if (!archive.readName(&offset, &ignored)) cursor.Fail();
             cursor.SetOffset(offset);
-        } else if (chunk == positions || chunk == values) {
-            std::vector<float> &list = read[chunk == values ? 1 : 0];
-            list.resize(cursor.Count(MaximumEntries, 4u));
-            for (float &number : list) number = cursor.Real();
-            if (chunk == values) mode = cursor.U32();
+        } else if (chunk == Values) {
+            values = Reals(cursor);
+            curve.interpolation = cursor.U32() == 1u
+                    ? ReplayTuningCurveInterpolation::Constant
+                    : ReplayTuningCurveInterpolation::Linear;
         } else {
             cursor.Fail();
         }
     }
-    if (read[0].size() != read[1].size()) cursor.Fail();
-    if (!cursor.Good()) return nullptr;
-    auto curve = std::make_shared<ReplayTuningCurveDefinition>();
-    curve->interpolation = mode == 1u ? ReplayTuningCurveInterpolation::Constant
-                                      : ReplayTuningCurveInterpolation::Linear;
-    for (std::size_t index = 0u; index < read[0].size(); ++index) {
-        curve->keys.push_back({read[0][index], read[1][index]});
+    if (positions.empty() || positions.size() != values.size()) cursor.Fail();
+    for (std::size_t index = 0u; index < positions.size() && cursor.Good();
+         ++index) {
+        curve.keys.push_back({positions[index], values[index]});
     }
     return curve;
 }
@@ -631,10 +637,9 @@ TMUnlimiterParameterSet ReadParameterSet20(Cursor &cursor,
         } else if (kind == 'n') {
             change.natural = cursor.U32();
         } else if (kind == 'l') {
-            change.list.resize(cursor.Count(MaximumEntries, 4u));
-            for (float &number : change.list) number = cursor.Real();
+            change.list = Reals(cursor);
         } else {
-            change.curve = ReadCurve20(cursor, archive);
+            change.curve = ReadCurve(cursor, archive);
         }
         set.changes.push_back(std::move(change));
     }
@@ -1110,7 +1115,8 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     }
     const std::uint32_t sets = cursor.Count(MaximumEntries, 8u);
     for (std::uint32_t index = 0u; index < sets && cursor.Good(); ++index) {
-        data.clips.parameterSets.push_back(ReadParameterSet20(cursor, archive));
+        data.clips.parameterSets.push_back(
+                ReadParameterSet20(cursor, archive));
     }
     std::vector<std::uint32_t> triggerGroups(
             cursor.Count(MaximumEntries, 5u));
@@ -1158,13 +1164,15 @@ bool ReadVersion20(Cursor &cursor, const std::uint8_t *body,
     const std::uint32_t vehicles = cursor.Count(MaximumEntries, 12u);
     for (std::uint32_t index = 0u; index < vehicles * 3u && cursor.Good();
          ++index) {
-        std::string ignored;
+        // Its name, its environment and its author.
+        std::string name;
         std::size_t offset = cursor.Offset();
-        if (!archive.readName(&offset, &ignored)) {
+        if (!archive.readName(&offset, &name)) {
             cursor.Fail();
             break;
         }
         cursor.SetOffset(offset);
+        if (index % 3u == 0u) data.clips.cars.push_back(std::move(name));
     }
     ReadBlocks20(cursor, archive, triggerGroups,
                  mapScripts != nullptr ? &mapScripts->blocks : nullptr, data);
@@ -1435,8 +1443,10 @@ bool CountsForOldIndex(const std::string &name, const std::string &collection,
 
 constexpr std::uint32_t ClipClass = 0x03079000u;
 constexpr std::uint32_t ClipFirstChunk = 0x03079004u;
-constexpr std::uint32_t ClipActionsChunk = 0x3f00300fu;
-constexpr std::uint32_t ClipScriptChunk = 0x3f00400fu;
+// The first 1.3 wrote them without the F at the end.
+constexpr std::uint32_t ClipActionsChunk = 0x3f003000u;
+constexpr std::uint32_t ClipScriptChunk = 0x3f004000u;
+constexpr std::uint32_t ClipChunkEnding = 0xfu;
 constexpr std::uint32_t SkippableChunk = 0x534b4950u;
 
 // Version 1.3 saves the actions of a clip inside the clip, right behind its
@@ -1453,7 +1463,10 @@ bool ReadClipActions(const std::uint8_t *body, std::size_t begin,
             continue;
         }
         cursor.Skip(4u);
-        const std::uint32_t chunk = cursor.U32();
+        std::uint32_t chunk = cursor.U32();
+        if ((chunk & ClipChunkEnding) == ClipChunkEnding) {
+            chunk &= ~ClipChunkEnding;
+        }
         if ((chunk == ClipActionsChunk || chunk == ClipScriptChunk) &&
             cursor.U32() == SkippableChunk) {
             found = true;

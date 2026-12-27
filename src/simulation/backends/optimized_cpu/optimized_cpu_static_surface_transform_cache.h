@@ -5,14 +5,16 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
+#include "engine/core/cmw_nod.h"
 #include "engine/physics/collision/hms_collision_manager.h"
+#include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_scene_fingerprint.h"
 
-struct CPlugSurface;
 struct CPlugTree;
 
 class OptimizedCpuMovingEllipsoidPacketPlan {
@@ -184,6 +186,27 @@ private:
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
 };
 
+// The triangle grids of a map's meshes. They depend on the mesh alone and take
+// long on maps with large ones, so every run in the same map uses them again.
+class OptimizedCpuMeshSidecars {
+public:
+    std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar> Find(
+            const GmSurfMesh &mesh) const;
+    void Keep(CPlugSurface &surface,
+              const GmSurfMesh &mesh,
+              std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar>
+                      sidecar);
+    void Clear(void) noexcept;
+
+private:
+    struct Entry {
+        // Keeps the mesh alive, so that no other one gets its address.
+        CMwNodRef<CPlugSurface> surface;
+        std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar> sidecar;
+    };
+    std::unordered_map<const GmSurfMesh *, Entry> entries_;
+};
+
 class OptimizedCpuStaticSurfaceTransformCache {
 public:
     OptimizedCpuStaticSurfaceTransformCache(void) = default;
@@ -199,7 +222,8 @@ public:
             const OptimizedCpuStaticSurfaceTransformCache &) = delete;
 
     bool TryRebuild(
-            const CHmsCollisionManagerSZone &zone) noexcept;
+            const CHmsCollisionManagerSZone &zone,
+            OptimizedCpuMeshSidecars *kept = nullptr) noexcept;
     void Clear(void) noexcept;
     void ClearTemporalCandidates(void) noexcept;
     bool CertifyForAdvance(
@@ -227,8 +251,7 @@ private:
     const CPlugTree *certifiedMovingTree_ = nullptr;
     std::array<OptimizedCpuStaticSurfaceTransformGroup,
                CHmsCollisionManager_GroupCount> groups_{};
-    std::vector<std::unique_ptr<OptimizedCpuStaticMeshTriangleSidecar>>
-            triangleSidecars_;
+    OptimizedCpuMeshSidecars triangleSidecars_;
     std::vector<const GmSurfMesh *> unavailableTriangleSidecarMeshes_;
     OptimizedCpuMovingEllipsoidPacketPlan movingEllipsoidPacketPlan_;
 };

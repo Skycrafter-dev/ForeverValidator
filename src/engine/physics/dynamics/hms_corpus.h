@@ -4,6 +4,7 @@
 
 #include "engine/core/engine_types.h"
 #include "engine/core/gm_types.h"
+#include "engine/physics/dynamics/scaled_corpus_location.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_corpus_registry.h"
 #include "engine/physics/dynamics/hms_dyna.h"
@@ -30,13 +31,12 @@ struct CHmsCorpus {
     // How long the forward axis counts for a boost. Not part of the location.
     void SetForwardLength(float length) { forwardLength_ = length; }
     float ForwardLength(void) const { return forwardLength_; }
-    // The rotation the boxes of its static surfaces are made with, when it is
-    // not the location's.
-    void SetBoundsRotation(const std::optional<GmMat3> &rotation) {
-        boundsRotation_ = rotation;
+    // Where its static surfaces go, when that is not its location.
+    void SetScaledLocation(const std::optional<ScaledCorpusLocation> &scaled) {
+        scaledLocation_ = scaled;
     }
-    const std::optional<GmMat3> &BoundsRotation(void) const {
-        return boundsRotation_;
+    const std::optional<ScaledCorpusLocation> &ScaledLocation(void) const {
+        return scaledLocation_;
     }
     void DetachFromWorld(void);
     CHmsZone *OwningZone(void) const;
@@ -101,7 +101,7 @@ private:
     mutable GmIso4 queriedLocation{};
     CHmsZone *zone_ = nullptr;
     float forwardLength_ = 1.0f;
-    std::optional<GmMat3> boundsRotation_;
+    std::optional<ScaledCorpusLocation> scaledLocation_;
 
     friend struct CHmsZone;
 };

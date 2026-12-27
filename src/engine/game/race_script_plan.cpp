@@ -138,11 +138,6 @@ float LengthOf(const TMUnlimiterMediaClip &clip) {
     return length;
 }
 
-bool Uses(const TMUnlimiterMapScripts &scripts, HostFunction function) {
-    return std::find(scripts.functions.begin(), scripts.functions.end(),
-                     function) != scripts.functions.end();
-}
-
 // Writes the clips. A block gets race memory for what scripts may ask about
 // its picture.
 class ClipWriter {
@@ -151,7 +146,7 @@ public:
                std::uint32_t &words)
         : out_(out), words_(words) {
         const auto uses = [&](HostFunction function) {
-            return Uses(scripts, function);
+            return scripts.Call(function);
         };
         readsTexts_ = uses(HostFunction::ClipBlockTextGetText);
         readsVertices_ =
@@ -359,6 +354,7 @@ bool RaceScriptPlan::Handles(
 
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
+        const std::vector<std::string> &carNames,
         const std::function<void(std::size_t set, RaceCarSetup &car)>
                 &runSet) {
     auto result = std::make_shared<RaceScriptPlan>();
@@ -415,7 +411,7 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
     facts.blockCount = static_cast<std::uint32_t>(scripts.blocks.size());
     facts.blocks = out.Reserve(facts.blockCount * block_record::Bytes);
     std::vector<std::uint32_t> blocks;
-    const bool switches = Uses(scripts, HostFunction::BlockStateSetFlags);
+    const bool switches = scripts.Call(HostFunction::BlockStateSetFlags);
     for (std::uint32_t index = 0u; index < facts.blockCount; ++index) {
         const TMUnlimiterScriptBlock &block = scripts.blocks[index];
         const std::uint32_t record =
@@ -486,6 +482,15 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         out.SetText(facts.bindNames + 8u * index, binds[index]);
     }
 
+    const auto setCount =
+            static_cast<std::uint32_t>(clips.parameterSets.size());
+    facts.firstCarSet = setCount;
+    facts.carCount = static_cast<std::uint32_t>(carNames.size());
+    facts.carNames = out.Reserve(8u * facts.carCount);
+    for (std::uint32_t index = 0u; index < facts.carCount; ++index) {
+        out.SetText(facts.carNames + 8u * index, carNames[index]);
+    }
+
     facts.race = out.Reserve(race_record::Bytes);
     out.Set(facts.race + race_record::Challenge, challenge);
     out.Set(facts.race + race_record::InGameClipPlayer,
@@ -495,9 +500,8 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
 
     // Which of the scripts' numbers a set writes: those that come out the same
     // from two different cars.
-    facts.tuningsOfSets = out.Reserve(
-            static_cast<std::uint32_t>(clips.parameterSets.size()) * 4u);
-    for (std::size_t set = 0u; set < clips.parameterSets.size(); ++set) {
+    facts.tuningsOfSets = out.Reserve((setCount + facts.carCount) * 4u);
+    for (std::size_t set = 0u; set < setCount + facts.carCount; ++set) {
         std::uint32_t mask = 0u;
         for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
             std::uint32_t words[2] = {0u, 1u};

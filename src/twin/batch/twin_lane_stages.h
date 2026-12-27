@@ -93,7 +93,7 @@ public:
     // called before TickBegin of tick tick_
     bool TickNeedsFullState() const {
         if (packs_->predictor != nullptr) return true;
-        if (step::MeetsMovingTriggers(*packs_)) return true;
+        if (step::MeetsMovingTriggers(*packs_) || step::HasMagnets(*packs_)) return true;
         constexpr std::uint32_t kFull = race::kCtlRespawnMask | race::kCtlRespawnEscape | race::kCtlRaceStartReset |
                                         race::kCtlEstablishSpawn;
         if (in_->controls[tick_] & kFull) return true;

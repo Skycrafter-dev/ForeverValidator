@@ -10,8 +10,7 @@
 //
 // Hand-off: FV runs the prestart through T = 2600 (race spawn, begin race,
 // race-start reset included); the imported state is the one after T = 2600
-// and the twin's first tick is T = 2610. The seed field (no FV counterpart,
-// informative only) takes the validation seed.
+// and the twin's first tick is T = 2610.
 #ifndef TW_FV_IMPORT_H
 #define TW_FV_IMPORT_H
 
@@ -34,11 +33,11 @@ namespace tw::fv {
 void SetSolidFeedback(const tw::model::CarForceConsts &car, tw::model::TwGoldenContext *context);
 
 bool ImportFvClone(const ReplaySimulationInstanceClone &clone, const tw::model::TwGoldenContext &context,
-                   std::uint32_t seed, tw::model::TwinState *out, std::string *diag);
+                   tw::model::TwinState *out, std::string *diag);
 
 // Same, with the context of a compiled TwinWorld (fv/twin_world_build.h).
 bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
-                   const ReplaySimulationInstanceClone &clone, std::uint32_t seed, tw::model::TwinState *out,
+                   const ReplaySimulationInstanceClone &clone, tw::model::TwinState *out,
                    std::string *diag);
 
 }  // namespace tw::fv

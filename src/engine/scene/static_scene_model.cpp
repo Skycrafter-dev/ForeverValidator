@@ -43,13 +43,14 @@ void StaticSceneModel::SetForwardLength(float length) {
     forwardLength_ = length;
 }
 
-void StaticSceneModel::SetBoundsRotation(
-        const std::optional<GmMat3> &rotation) {
-    boundsRotation_ = rotation;
+void StaticSceneModel::SetScaledLocation(
+        const std::optional<ScaledCorpusLocation> &scaled) {
+    scaledLocation_ = scaled;
 }
 
-const std::optional<GmMat3> &StaticSceneModel::BoundsRotation() const {
-    return boundsRotation_;
+const std::optional<ScaledCorpusLocation> &
+StaticSceneModel::ScaledLocation() const {
+    return scaledLocation_;
 }
 
 float StaticSceneModel::ForwardLength() const {

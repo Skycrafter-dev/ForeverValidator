@@ -466,6 +466,8 @@ enum class MapWorld : std::uint8_t {
     TMUnlimiter1302,
     // As its version 1.3, which creates the blocks in the opposite order.
     TMUnlimiter13,
+    // As its version 2.0 runs a map of an older one.
+    TMUnlimiter20,
 };
 
 // What TMUnlimiter can put into a map beyond the game's own content.

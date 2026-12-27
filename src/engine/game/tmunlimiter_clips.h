@@ -142,9 +142,8 @@ struct TMUnlimiterParameterChange {
     float value = 0.0f;
     std::uint32_t natural = 0u;  // instead of `value` for a whole number
     std::string text;
-    // A curve in place of the car's own.
-    std::shared_ptr<const ReplayTuningCurveDefinition> curve;
-    // A list, with a number for each gear, in place of the car's own.
+    // A curve, or a list with a number for each gear, in place of the car's own.
+    ReplayTuningCurveDefinition curve;
     std::vector<float> list;
 };
 
@@ -199,6 +198,8 @@ struct TMUnlimiterClips {
     std::vector<TMUnlimiterTriggerBlock> triggerBlocks;
     // Null without scripts, or with ones that cannot run.
     std::shared_ptr<const TMUnlimiterMapScripts> scripts;
+    // The names of the cars the triggers may turn the player's car into.
+    std::vector<std::string> cars;
 
     // Whether anything here can change a car.
     bool Any() const {

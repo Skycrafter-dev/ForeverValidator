@@ -6,7 +6,6 @@
 #include <typeinfo>
 #include <utility>
 
-#include "engine/physics/geometry/plug_surface.h"
 #include "engine/rendering/plug_tree.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bounds_overlap.h"
 
@@ -22,18 +21,6 @@ bool IsFiniteTransform(const GmIso4 &transform) noexcept {
         }
     }
     return true;
-}
-
-const OptimizedCpuStaticMeshTriangleSidecar *FindTriangleSidecar(
-        const std::vector<std::unique_ptr<
-                OptimizedCpuStaticMeshTriangleSidecar>> &sidecars,
-        const GmSurfMesh &mesh) {
-    for (const auto &sidecar : sidecars) {
-        if (sidecar->IsFor(mesh)) {
-            return sidecar.get();
-        }
-    }
-    return nullptr;
 }
 
 bool ContainsMesh(const std::vector<const GmSurfMesh *> &meshes,
@@ -455,8 +442,30 @@ OptimizedCpuStaticSurfaceTransformCache::
     ClearTemporalCandidates();
 }
 
+std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar>
+OptimizedCpuMeshSidecars::Find(const GmSurfMesh &mesh) const {
+    const auto found = entries_.find(&mesh);
+    return found != entries_.end() && found->second.sidecar->IsFor(mesh)
+                   ? found->second.sidecar
+                   : nullptr;
+}
+
+void OptimizedCpuMeshSidecars::Keep(
+        CPlugSurface &surface,
+        const GmSurfMesh &mesh,
+        std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar> sidecar) {
+    Entry &entry = entries_[&mesh];
+    entry.surface.MwSetNod(&surface);
+    entry.sidecar = std::move(sidecar);
+}
+
+void OptimizedCpuMeshSidecars::Clear(void) noexcept {
+    entries_.clear();
+}
+
 bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
-        const CHmsCollisionManagerSZone &zone) noexcept {
+        const CHmsCollisionManagerSZone &zone,
+        OptimizedCpuMeshSidecars *kept) noexcept {
     try {
         OptimizedCpuStaticSurfaceTransformCache rebuilt;
         rebuilt.sourceZone_ = &zone;
@@ -517,21 +526,28 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
                             mesh)) {
                     continue;
                 }
-                const OptimizedCpuStaticMeshTriangleSidecar *sidecar =
-                        FindTriangleSidecar(
-                                rebuilt.triangleSidecars_, mesh);
-                if (sidecar == nullptr) {
-                    auto candidate = std::make_unique<
-                            OptimizedCpuStaticMeshTriangleSidecar>();
-                    if (!candidate->TryBuild(mesh)) {
-                        rebuilt.unavailableTriangleSidecarMeshes_.push_back(
-                                &mesh);
-                        continue;
+                std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar>
+                        built = rebuilt.triangleSidecars_.Find(mesh);
+                if (built == nullptr) {
+                    if (kept != nullptr) built = kept->Find(mesh);
+                    if (built == nullptr) {
+                        auto candidate = std::make_shared<
+                                OptimizedCpuStaticMeshTriangleSidecar>();
+                        if (!candidate->TryBuild(mesh)) {
+                            rebuilt.unavailableTriangleSidecarMeshes_
+                                    .push_back(&mesh);
+                            continue;
+                        }
+                        built = std::move(candidate);
+                        if (kept != nullptr) {
+                            kept->Keep(*surface.surface, mesh, built);
+                        }
                     }
-                    sidecar = candidate.get();
-                    rebuilt.triangleSidecars_.push_back(
-                            std::move(candidate));
+                    rebuilt.triangleSidecars_.Keep(
+                            *surface.surface, mesh, built);
                 }
+                const OptimizedCpuStaticMeshTriangleSidecar *sidecar =
+                        built.get();
                 cachedGroup.triangleSidecars_[recordIndex] = sidecar;
                 OptimizedCpuStaticMeshTriangleHierarchyView hierarchy;
                 if (IsFiniteTransform(
@@ -576,7 +592,7 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
         group.certifiedMeshPackets_.clear();
         group.surfaceBvh_.Clear();
     }
-    triangleSidecars_.clear();
+    triangleSidecars_.Clear();
     unavailableTriangleSidecarMeshes_.clear();
 }
 

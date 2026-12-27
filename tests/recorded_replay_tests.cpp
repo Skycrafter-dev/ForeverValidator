@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,10 @@ constexpr RecordedReplay Replays[] = {
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
          MapWorld::Game},
+        {"stunts-late-finish.Replay.Gbx",
+         "a stunt race over its time limit, with a respawn after the limit "
+         "and more inputs after the finish",
+         MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-blocks.Replay.Gbx",
          "the blocks of a TMUnlimiter 0.4 map as its version 2.0 stores them",
          MapWorld::TMUnlimiter},
@@ -101,6 +106,20 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter},
         {"tmunlimiter-20-scaled.Replay.Gbx",
          "blocks moved, turned and scaled with 2.0", MapWorld::Game},
+        {"tmunlimiter-13-scaled-turned.Replay.Gbx",
+         "blocks scaled and turned with 1.3 whose parts are turned too",
+         MapWorld::TMUnlimiter13},
+        {"tmunlimiter-13-scaled-parts.Replay.Gbx",
+         "scaled blocks of 1.3 of which only some parts change size",
+         MapWorld::TMUnlimiter13},
+        {"tmunlimiter-20-older-map.Replay.Gbx",
+         "a map of an older version driven with 2.0: a respawn gives the "
+         "original car back before the car is placed",
+         MapWorld::TMUnlimiter20},
+        {"tmunlimiter-20-older-respawn.Replay.Gbx",
+         "the same with the Stadium car, on scaled blocks whose shapes get "
+         "their boxes again",
+         MapWorld::TMUnlimiter20},
         {"tmunlimiter-20-moving-finish.Replay.Gbx",
          "a finish line that flies ahead of the car, its trigger with it",
          MapWorld::Game},
@@ -110,6 +129,13 @@ constexpr RecordedReplay Replays[] = {
         {"tmunlimiter-20-moving-clock.Replay.Gbx",
          "moving blocks whose clock ran for an unknown time before the race",
          MapWorld::Game},
+        {"tmunlimiter-20-other-car.Replay.Gbx",
+         "a trigger that turns the Stadium car into the snow car",
+         MapWorld::Game},
+        {"tmunlimiter-20-trigger-curve.Replay.Gbx",
+         "a trigger that gives the car a whole new curve", MapWorld::Game},
+        {"tmunlimiter-07-other-terrain.Replay.Gbx",
+         "terrain of another environment, in the air", MapWorld::Game},
         {"tmunlimiter-13-checkpoint-no-collision.Replay.Gbx",
          "checkpoints that count without a collision", MapWorld::TMUnlimiter13},
         {"tmunlimiter-04-other-environments.Replay.Gbx",
@@ -123,6 +149,12 @@ constexpr RecordedReplay Replays[] = {
          MapWorld::TMUnlimiter, true},
         {"tmunlimiter-07-inverted.Replay.Gbx",
          "blocks that only the map's own file has upside down",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-06-wide.Replay.Gbx",
+         "a map 512 cells wide that shows nothing but the sky",
+         MapWorld::TMUnlimiter, true},
+        {"tmunlimiter-07-inverted-marked-clip.Replay.Gbx",
+         "a joint between blocks that only the map's own file has upside down",
          MapWorld::TMUnlimiter, true},
 };
 
@@ -141,6 +173,7 @@ const NamedContent NamedContents[] = {
         // Its map brings the model of one of its blocks along.
         {"tmunlimiter-20-own-blocks.Replay.Gbx", {}},
         {"tmunlimiter-20-moving-finish.Replay.Gbx", {}},
+        {"tmunlimiter-20-other-car.Replay.Gbx", {}},
         {"tmunlimiter-20-scripts.Replay.Gbx", {TMUnlimiterFeature::Scripts}},
 };
 
@@ -233,7 +266,19 @@ bool SandboxFollows(const std::string &packs,
             {trajectory.SampleCount(), 100u,
              loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
-    for (std::size_t sample = 1u; sample < samples; ++sample) {
+    // Driven once, and once more from a state saved on the way.
+    const std::size_t savedSample = std::min<std::size_t>(samples - 1u, 10u);
+    std::optional<PhysicsSandboxState> saved;
+    for (std::size_t step = 1u; step + savedSample + 1u < 2u * samples;
+         ++step) {
+        const bool again = step >= samples;
+        const std::size_t sample =
+                again ? step - samples + savedSample + 1u : step;
+        if (step == samples) {
+            const auto restored = sandbox.RestoreState(*saved);
+            if (!restored) return Fail(replay, restored.Error().diagnostic);
+            tick = restored.Value().tick;
+        }
         const std::uint64_t sampleTick =
                 sample * trajectory.FixedStepMs() / options.tickDurationMs -
                 1u;
@@ -249,10 +294,87 @@ bool SandboxFollows(const std::string &packs,
                                         std::to_string(
                                                 sample *
                                                 trajectory.FixedStepMs()) +
-                                        " ms");
+                                        (again ? " ms the second time"
+                                               : " ms"));
+        }
+        if (step == savedSample) {
+            auto state = sandbox.CaptureState();
+            if (!state) return Fail(replay, state.Error().diagnostic);
+            saved = std::move(state).Value();
         }
     }
     return true;
+}
+
+// The finish line comes to the car: as the race ends, the car is at the
+// finish where the scene's block motions have it, and not where the map places
+// it.
+bool MeetsMovingFinish(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "a finish that moves: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = "moving finish";
+    const auto loaded =
+            sandbox.LoadReplay({bytes.data(), bytes.size()}, identity);
+    if (!loaded) return fail(loaded.Error().diagnostic);
+    const auto read = sandbox.ReadScene();
+    if (!read) return fail(read.Error().diagnostic);
+    const PhysicsSandboxSceneView &scene = read.Value();
+    PhysicsSandboxStateView state = loaded.Value();
+    while (!state.raceCompleted) {
+        const auto next = sandbox.AdvanceTicks(1u);
+        if (!next) return fail("the race does not end");
+        state = next.Value();
+    }
+    const auto at = [&](std::int32_t blockMotion, bool moved) {
+        const PhysicsSandboxTransform by = moved
+                ? BlockMotionTransform(scene.blockMotions[blockMotion],
+                                       state.blockClockMs)
+                : PhysicsSandboxTransform{};
+        Vector3 low{1.0e9f, 1.0e9f, 1.0e9f}, high{-1.0e9f, -1.0e9f, -1.0e9f};
+        for (const auto &trigger : scene.checkpointTriggers) {
+            if (trigger.blockMotion != blockMotion) continue;
+            for (const auto &triangle : trigger.triangles) {
+                for (const Vector3 &v : {triangle.a, triangle.b, triangle.c}) {
+                    const float x = by.basisX.x * v.x + by.basisY.x * v.y +
+                                    by.basisZ.x * v.z + by.translation.x;
+                    const float y = by.basisX.y * v.x + by.basisY.y * v.y +
+                                    by.basisZ.y * v.z + by.translation.y;
+                    const float z = by.basisX.z * v.x + by.basisY.z * v.y +
+                                    by.basisZ.z * v.z + by.translation.z;
+                    low = {std::min(low.x, x), std::min(low.y, y),
+                           std::min(low.z, z)};
+                    high = {std::max(high.x, x), std::max(high.y, y),
+                            std::max(high.z, z)};
+                }
+            }
+        }
+        const float reach = 2.5f;  // (half a car)
+        const Vector3 &car = state.car.position;
+        return car.x > low.x - reach && car.x < high.x + reach &&
+               car.y > low.y - reach && car.y < high.y + reach &&
+               car.z > low.z - reach && car.z < high.z + reach;
+    };
+    for (const auto &trigger : scene.checkpointTriggers) {
+        if (trigger.role == PhysicsSandboxCheckpointTriggerRole::Checkpoint ||
+            trigger.blockMotion < 0) {
+            continue;
+        }
+        if (at(trigger.blockMotion, true) && !at(trigger.blockMotion, false)) {
+            return true;
+        }
+    }
+    return fail("not at the car as the race ends");
 }
 
 struct MapAlone {
@@ -301,8 +423,8 @@ bool Recognizes(const std::string &packs, const std::string &maps,
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -4:
-    // a quarter of the replays, so that no test takes long]
+    // <replays folder> [maps, or reference|optimized-cpu|sandbox, and -1 to -6:
+    // a sixth of the replays, so that no test takes long]
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -329,9 +451,16 @@ int main(int argc, char **argv) {
                                 map) && passed;
         }
     }
+    if (only.empty() || only == "maps") {
+        passed = MeetsMovingFinish(
+                         packs, std::string(argv[1]) +
+                                        "/tmunlimiter-20-moving-finish"
+                                        ".Replay.Gbx") &&
+                 passed;
+    }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        const std::string quarter = "-" + std::to_string(next++ % 4u + 1u);
+        const std::string sixth = "-" + std::to_string(next++ % 6u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -339,7 +468,7 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *part) {
-            return only.empty() || only == part + quarter;
+            return only.empty() || only == part + sixth;
         };
         if (runs("reference")) {
             passed = Validates(packs, tracks, replay, bytes,

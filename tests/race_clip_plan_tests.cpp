@@ -2,10 +2,12 @@
 // ones act where and when, and the cars they lead to.
 #include "engine/game/race_clip_plan.h"
 #include "engine/game/race_clip_steps.h"
+#include "format/replay/tmunlimiter_map_reader.h"
 
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -410,6 +412,8 @@ constexpr std::uint16_t YellowBoost = 5u;
 constexpr std::uint16_t ScaleOfCar = 23u;
 constexpr std::uint16_t AddSpeedY = 27u;
 constexpr std::uint16_t ResetYellowBoost = 35u;
+constexpr std::uint16_t GravityY = 64u;
+constexpr std::uint16_t ResetCar = 463u;
 constexpr std::uint16_t RunSet = 56u;
 constexpr std::uint16_t Mass = 206u;
 constexpr std::uint16_t ResetMass = 400u;
@@ -495,10 +499,12 @@ void ParameterSets() {
     RaceCarSetup changed = AnyRaceCar();
     changed.tuning.bodyAirResponse.solidPhysicalMass = 7.0f;
     RaceCarSideEffects effects;
+    std::vector<std::uint32_t> carChanges;
     std::optional<RaceCarSetup> body;
-    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}},
-                         AnyRaceCar(), changed, effects, body) &&
-                  body.has_value() &&
+    Check(ApplyParameter({ResetMass, Operation::None, 0.0f, 0u, {}, {}, {}},
+                         {{{}, AnyRaceCar(), nullptr}}, changed, effects,
+                         carChanges, body) &&
+                  carChanges.empty() && body.has_value() &&
                   SameRaceCar(changed, AnyRaceCar()),
           "every reset finds its parameter");
 
@@ -512,6 +518,145 @@ void ParameterSets() {
     triggers.triggerGroups[0].inside = 0u;
     Check(!RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
           "a push in every drawn frame is named");
+}
+
+// Triggers that put another car in place of the race's own.
+void CarChanges() {
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    group.leave = 1u;
+    TMUnlimiterClips triggers = Trigger(
+            {{"snow",
+              {{Mass, Operation::Multiply, 3.0f, 0u, {}},
+               {GravityY, Operation::Set, -5.0f, 0u, {}},
+               {ChangeCarParameter, Operation::None, 0.0f, 0u, "SnowCar"},
+               {ChangeCarParameter, Operation::None, 0.0f, 0u, "NoCar"},
+               {Mass, Operation::Multiply, 2.0f, 0u, {}}}},
+             {"back", {{ResetCar, Operation::None, 0.0f, 0u, {}}}}},
+            group);
+    Check(CarsOfRaceClips(triggers).empty(),
+          "a car that the map does not list is not used");
+    triggers.cars = {"BayCar", "SnowCar"};
+    Check(CarsOfRaceClips(triggers) == std::vector<std::string>{"SnowCar"} &&
+                  RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "the cars a map can ask for");
+
+    VehicleSimulationDefinition snow = Car();
+    snow.tuning.bodyAirResponse.solidPhysicalMass = 4.0f;
+    snow.initialParameters.linearSpeedCap = 100.0f;
+    const auto build = [&] {
+        return BuildRaceClipPlan(triggers, ETMUnlimiterVersion::V20,
+                                 EMapWorld::Game, {32.0f, 8.0f, 32.0f}, Car(),
+                                 "StadiumCar", {{"SnowCar", snow}});
+    };
+    RaceClipPlan plan = build();
+    RaceClipProgress car;
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    const RaceCarSetup &changed = plan.setups[car.setup];
+    Check(updateOfCar.carChangeCount == 1u && updateOfCar.carChanges[0] == 1u &&
+                  updateOfCar.setup && updateOfCar.body && changed.car == 1u,
+          "the other car takes the place of the first");
+    Check(changed.tuning.bodyAirResponse.solidPhysicalMass == 8.0f &&
+                  changed.linearSpeedCap == 100.0f,
+          "it comes as it is made, and later changes start from there");
+    Check(changed.gravity.y == -5.0f, "the map's gravity stays");
+    Advance(plan, Nowhere, 0.0f, 0u, car);
+    Check(updateOfCar.carChangeCount == 1u && updateOfCar.carChanges[0] == 0u &&
+                  plan.setups[car.setup].car == 0u &&
+                  plan.setups[car.setup].gravity.y == -5.0f,
+          "resetting the car brings the first one back");
+
+    triggers.parameterSets[0].changes = {
+            {ResetCar, Operation::None, 0.0f, 0u, {}},
+            {ChangeCarParameter, Operation::None, 0.0f, 0u, "SnowCar"}};
+    triggers.triggerGroups[0].leave = 0u;
+    plan = build();
+    car = {};
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Advance(plan, Nowhere, 0.0f, 0u, car);
+    Check(updateOfCar.carChangeCount == 2u && updateOfCar.carChanges[0] == 0u &&
+                  updateOfCar.carChanges[1] == 1u && !updateOfCar.setup,
+          "there and back in one frame are two changes");
+}
+
+void OtherTunings() {
+    constexpr std::uint16_t TuningByNumber = 457u;
+    constexpr std::uint16_t TuningByName = 458u;
+    constexpr std::uint16_t ResetTuning = 461u;
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    group.leave = 1u;
+    TMUnlimiterClips triggers = Trigger(
+            {{"old",
+              {{Mass, Operation::Set, 9.0f, 0u, {}},
+               {TuningByName, Operation::None, 0.0f, 0u, "2003"},
+               {TuningByName, Operation::None, 0.0f, 0u, "none"},
+               {TuningByNumber, Operation::None, 0.0f, 7u, {}},
+               {Mass, Operation::Multiply, 2.0f, 0u, {}}}},
+             {"back", {{ResetTuning, Operation::None, 0.0f, 0u, {}}}}},
+            group);
+    VehicleSimulationDefinition vehicle = Car();
+    const auto tunings = std::make_shared<VehicleTuningSet>();
+    tunings->tunings = {{"2003", vehicle.tuning}, {"2006", vehicle.tuning}};
+    tunings->tunings[0].tuning.bodyAirResponse.solidPhysicalMass = 5.0f;
+    tunings->active = 1u;
+    vehicle.tunings = tunings;
+    const auto mass = [&](const RaceClipPlan &plan, const auto &progress) {
+        return plan.setups[progress.setup]
+                .tuning.bodyAirResponse.solidPhysicalMass;
+    };
+    const auto build = [&] {
+        return BuildRaceClipPlan(triggers, ETMUnlimiterVersion::V20,
+                                 EMapWorld::Game, {32.0f, 8.0f, 32.0f},
+                                 vehicle);
+    };
+    Check(RaceClipsChangeTuning(triggers) &&
+                  !RaceClipsChangeTuning(Trigger({}, {})) &&
+                  RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "a map can ask for another tuning");
+    RaceClipPlan plan = build();
+    RaceClipProgress car;
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    Check(mass(plan, car) == 10.0f && updateOfCar.body,
+          "the tuning of that name; factors start from its own values");
+    Advance(plan, Nowhere, 0.0f, 0u, car);
+    Check(car.setup == 0u && updateOfCar.body,
+          "resetting the tuning brings the usual one back");
+
+    triggers.parameterSets[0].changes = {
+            {TuningByNumber, Operation::None, 0.0f, 1u, {}}};
+    plan = build();
+    Check(plan.setups.size() == 1u, "the tuning in use by its number");
+}
+
+void CurvesAndFreeWheeling() {
+    constexpr std::uint16_t SideFriction = 16u;
+    constexpr std::uint16_t Disable = 464u;
+    constexpr std::uint16_t Enable = 465u;
+    TMUnlimiterParameterChange curve;
+    curve.parameter = SideFriction;
+    curve.operation = Operation::Set;
+    curve.curve.keys = {{0.0f, 80.0f}, {100.0f, 40.0f}};
+    TMUnlimiterTriggerGroup group;
+    group.enter = 0u;
+    group.leave = 1u;
+    TMUnlimiterClips triggers = Trigger(
+            {{"on", {curve, {Enable, Operation::None, 0.0f, 0u, {}}}},
+             {"off", {{Disable, Operation::None, 0.0f, 0u, {}}}}},
+            group);
+    Check(RaceClipsAreSimulated(triggers, ETMUnlimiterVersion::V20),
+          "whole curves and free wheeling are followed");
+    const RaceClipPlan plan = Plan(triggers, ETMUnlimiterVersion::V20);
+    RaceClipProgress car;
+    Advance(plan, InCell1, 0.0f, 0u, car);
+    const auto &set = plan.setups[car.setup].tuning.curves.maxSideFrictionFromSpeed;
+    Check(set && set->keys.size() == 2u && set->keys[1].value == 40.0f,
+          "a whole curve takes the place of the car's");
+    Check(updateOfCar.freeWheeling == ERaceCarFreeWheeling::Starts,
+          "the engine stops driving the car");
+    Advance(plan, Nowhere, 0.0f, 0u, car);
+    Check(updateOfCar.freeWheeling == ERaceCarFreeWheeling::Ends,
+          "the engine drives it again");
 }
 
 }  // namespace
@@ -538,7 +683,43 @@ void Fingerprints() {
     Check(RaceClipsFingerprint(other) != first, "one more trigger block");
 }
 
+// A race clip whose action is in the chunk that 1.3 puts into the clip.
+void ActionsInsideAClip(std::uint32_t chunk) {
+    std::vector<std::uint8_t> body;
+    const auto put = [&](std::initializer_list<std::uint32_t> words) {
+        for (const std::uint32_t word : words) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                body.push_back(static_cast<std::uint8_t>(word >> shift));
+            }
+        }
+    };
+    constexpr std::uint32_t None = 0xffffffffu;
+    constexpr std::uint32_t End = 0xfacade01u;
+    // One clip, its first chunk, then the scrambled "yellow boost 9000".
+    put({0x0307a000u, 0x0307a003u, 10u, 1u});
+    put({0x03079000u, 0x03079004u, None, chunk, 0x534b4950u, 10u});
+    for (const int byte :
+         {0x7a, 0x10, 0xf2, 0xdd, 0xe0, 0x32, 0x51, 0x19, 0x10, 0x41}) {
+        body.push_back(static_cast<std::uint8_t>(byte));
+    }
+    put({End});
+    // One trigger in one cell, and behind it no clips for the race's end.
+    put({1u, None, 0u, None, 0u, 0u, 0u, 1u, 3u, 4u, 5u, End, None});
+
+    TMUnlimiterMapData map;
+    Check(ReadRaceClips(body.data(), body.size(), 0u, &map),
+          "clips with their actions inside");
+    Check(map.clips.clips.size() == 1u &&
+                  map.clips.clips[0].effects.size() == 1u &&
+                  map.clips.clips[0].effects[0].effect ==
+                          Effect::SetYellowBoost &&
+                  map.clips.clips[0].effects[0].value == 9000.0f,
+          "the action inside a clip");
+}
+
 int main() {
+    ActionsInsideAClip(0x3f00300fu);
+    ActionsInsideAClip(0x3f003000u);  // as the first 1.3 wrote it
     Fingerprints();
     Cells();
     Starts();
@@ -554,6 +735,9 @@ int main() {
     Sizes();
     Triggers();
     ParameterSets();
+    CarChanges();
+    OtherTunings();
+    CurvesAndFreeWheeling();
     if (failures == 0) std::cout << "race clip plan: ok\n";
     return failures == 0 ? 0 : 1;
 }

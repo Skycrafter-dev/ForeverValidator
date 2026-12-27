@@ -109,6 +109,11 @@ bool CheckRaceClips() {
     source.raceClips = BuildRaceClipPlan(
             clips, ETMUnlimiterVersion::V12, EMapWorld::TMUnlimiter,
             {32.0f, 8.0f, 32.0f}, source.vehicle);
+    // One has another gearbox, as another tuning of the car can have.
+    std::vector<float> &gears = source.raceClips.setups.back()
+                                        .tuning.gearedDrive.transmission
+                                        .gearSpeedRatio;
+    gears = {7.0f, 6.0f, 5.0f};
     HipHostStaticConfiguration configuration;
     std::vector<std::byte> packed;
     HipPackedStaticConfigurationHeader first;
@@ -143,7 +148,18 @@ bool CheckRaceClips() {
                     sizeof(key));
         const ReplayDynaParameters body = VehicleBodyFromTuning(
                 car.tuning.bodyAirResponse, source.vehicle.wheels);
-        if (header.forceFields.count != 2u ||
+        const HipTransmissionArray &ratios =
+                header.tuning.gearedDrive.transmissionArrays[
+                        static_cast<std::size_t>(
+                                HipTransmissionArrayId::GearSpeedRatio)];
+        std::vector<float> packedGears(ratios.valueCount);
+        std::memcpy(packedGears.data(),
+                    at + header.transmissionValues.offset +
+                            ratios.firstValue * sizeof(float),
+                    packedGears.size() * sizeof(float));
+        if (packedGears !=
+                    car.tuning.gearedDrive.transmission.gearSpeedRatio ||
+            header.forceFields.count != 2u ||
             field.vector.y != car.gravity.y || shape.parentShapeIndex != 4u ||
             curve.keyCount != 2u || key.value != 0.5f ||
             header.linearSpeedCap != car.linearSpeedCap ||

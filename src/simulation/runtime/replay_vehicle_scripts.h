@@ -34,7 +34,8 @@ public:
     void Event(forevervalidator::scripts::ScriptEvent event,
                ReplayVehicleBody &body, const RaceScriptPlayer &player);
 
-    void Input(const RaceScriptInput &input, ReplayVehicleBody &body,
+    // Whether a script took it from the game.
+    bool Input(const RaceScriptInput &input, ReplayVehicleBody &body,
                const RaceScriptPlayer &player);
 
     // The car has passed a block, whose number is that in the map's list.

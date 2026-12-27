@@ -103,8 +103,9 @@ bool IsCopyOf(const CGameCtnReplayMapInputBlock &block,
     const GmNat3 &at = block.Coordinate();
     const GmNat3 &marked = original.Coordinate();
     return block.Identifier().Name() == original.Identifier().Name() &&
-           block.Direction() == original.Direction() && at.x == marked.x &&
-           at.y == (marked.y & 0xffu) && at.z == marked.z;
+           block.Direction() == original.Direction() &&
+           at.x == (marked.x & 0xffu) && at.y == (marked.y & 0xffu) &&
+           at.z == (marked.z & 0xffu);
 }
 
 // The game makes the clips between blocks anew whenever it loads a map: copies
@@ -187,6 +188,16 @@ bool CGameCtnReplayMapInput::TakeBlockMarks(
     }
     skipClips();
     if (from != original.blocks.end()) return false;
+    for (const CGameCtnReplayMapInputBlock &clip : original.blocks) {
+        if (!IsClip(clip) || !clip.Change()) continue;
+        for (CGameCtnReplayMapInputBlock &block : marked) {
+            if (IsClip(block) && !block.Change() && IsCopyOf(block, clip)) {
+                block.SetCoordinate(clip.Coordinate());
+                block.SetChange(*clip.Change());
+                break;
+            }
+        }
+    }
     blocks = std::move(marked);
     tmunlimiter = original.tmunlimiter;
     return true;

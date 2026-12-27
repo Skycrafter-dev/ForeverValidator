@@ -84,6 +84,14 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipCarOrigins = std::move(cars.cars);
         out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
         if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
+        out->clipSetupsLeftAs = std::move(cars.leftAs);
+        out->clipCarModels = std::move(cars.models);
+        out->clipCentreHeights = std::move(cars.centreHeights);
+        if (!out->clipCarModels.empty()) {
+            out->clips.models = out->clipCarModels.data();
+            out->clips.centreHeights = out->clipCentreHeights.data();
+        }
+        out->clips.raceClockMs = cfg->raceClockMs;
         if (!out->clipShapes.empty()) {
             out->clips.shapes = out->clipShapes.data();
             out->clips.scales = out->clipScales.data();
@@ -93,10 +101,13 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipPlan.bodySetup = std::move(cars.body);
         out->clips.cars = out->clipCars.data();
         out->clips.tables = out->clipPlan.Tables();
+        out->clips.magnets = out->clipPlan.hasMagnets ? 1u : 0u;
         out->clips.waitsForStart = out->clipPlan.WaitsForStart() ? 1u : 0u;
+        out->clips.resetsBeforeRespawn = out->clipPlan.resetsBeforeRespawn ? 1u : 0u;
         out->clips.carCount = static_cast<std::uint32_t>(out->clipCars.size());
         out->clips.clipCount = static_cast<std::uint32_t>(out->clipPlan.clips.size());
         out->clips.boxGroupCount = static_cast<std::uint32_t>(out->clipPlan.boxGroups.size());
+        out->clips.carChangeCount = static_cast<std::uint32_t>(out->clipPlan.carChanges.size());
         out->clips.groupCount = static_cast<std::uint32_t>(out->clipPlan.groups.size());
     }
     if (!CompileWaterZone(*cfg, &out->water, &out->waterCells, &why)) {
@@ -260,7 +271,7 @@ bool ImportSandboxState(const twin::TwinWorld &world, const forevervalidator::ex
         if (diag) *diag = "twin import: the sandbox state has no runtime clone";
         return false;
     }
-    return ImportFvClone(world, *clone, 0u, out, diag);
+    return ImportFvClone(world, *clone, out, diag);
 }
 
 }  // namespace tw::fv

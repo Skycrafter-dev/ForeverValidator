@@ -408,6 +408,7 @@ DefaultVehiclePackArchive::LoadFromPack(
             return std::nullopt;
         }
         result.tuning = std::move(*tuning);
+        result.tuningFile = std::move(tuningBytes);
         return result;
     } catch (const std::bad_alloc &) {
         return std::nullopt;

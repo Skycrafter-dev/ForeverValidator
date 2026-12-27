@@ -51,6 +51,8 @@ struct CHmsCollisionManager {
     };
 
     struct SGroup {
+        struct StaticTreePath;
+
         struct SAgainstGroup {
             SGroup *targetGroup = nullptr;
             const CHmsItem::SHmsCollisionGroupPair *collisionGroupPair = nullptr;
@@ -90,7 +92,7 @@ struct CHmsCollisionManager {
                 CHmsCorpus *corpus,
                 CPlugTree *tree,
                 const GmIso4 &parentIso,
-                const GmIso4 *parentBoundsIso,
+                const StaticTreePath *parents,
                 std::vector<SColOctreeCell> &staticSurfaceRecords);
         void RemoveNonStaticCorpus(CHmsCorpus *corpus);
         void RemoveCorpus(CHmsCorpus *corpus);

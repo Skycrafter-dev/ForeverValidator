@@ -196,9 +196,14 @@ struct CudaWaterGrid {
 
 // The car after some of a map's race clips (RaceClipPlan::setups).
 struct CudaCarSetup {
+    std::uint32_t car = 0u;  // RaceCarSetup::car
+    float wheelLongitudinalSpan = 0.0f;
     ReplayDynaParameters dynaParameters{};
     CudaVehicleTuning tuning{};
     float linearSpeedCap = 0.0f;
+    GmVec3 gravity{};
+    bool magnets = false;
+    bool strongMagnets = false;
     VehicleWheelSetDefinition wheels{};  // where they stand on a car this size
     float scale = 1.0f;
 };
@@ -239,6 +244,10 @@ struct CudaHostStaticConfiguration {
     // then holds the fields of each setup, one after the other.
     RaceClipPlan raceClips;
     std::vector<CudaCarSetup> carSetups;
+    // The cars that triggers can put in place of this one, each as if it were
+    // alone in a race without an environment. The setups' curves are with
+    // their car's.
+    std::vector<CudaHostStaticConfiguration> otherCars;
     std::uint32_t raceClockMs = 0u;
     CudaBlockClock blockClock = CudaBlockClock::Still;
     // ReplaySimulationDefinition::ticksWithoutFrame
@@ -263,6 +272,10 @@ struct CudaStaticConfigurationSection {
 struct CudaPackedRaceClips {
     std::uint32_t setupCount = 0u;  // 0: nothing changes the car
     std::uint32_t waitsForStart = 0u;
+    std::uint32_t hasMagnets = 0u;  // the gravity is CudaRaceClipState's
+    std::uint32_t strongMagnetsOf13 = 0u;
+    std::uint32_t resetsBeforeRespawn = 0u;
+    std::uint32_t reserved = 0u;
     CudaStaticConfigurationSection sideEffects{};
     CudaStaticConfigurationSection nextSetup{};
     CudaStaticConfigurationSection bodySetup{};
@@ -272,10 +285,15 @@ struct CudaPackedRaceClips {
     CudaStaticConfigurationSection boxGroups{};
     CudaStaticConfigurationSection groups{};
     CudaStaticConfigurationSection startDelays{};
+    // Empty unless a car can change into another one.
+    CudaStaticConfigurationSection carChangesOfAction{};
+    CudaStaticConfigurationSection carChanges{};
+    CudaStaticConfigurationSection carPointHeightOfSetup{};
     GmVec3 cellSize{};
     GmInt3 firstCell{};
     GmInt3 cellCount{};
     float carPointHeight = 0.0f;
+    std::uint32_t carCount = 0u;  // the first setups: each car as it is made
 };
 
 // With race clips, one header for each setup of the car follow each other, and
@@ -313,6 +331,12 @@ struct CudaPackedStaticConfigurationHeader {
     float carScale = 1.0f;
     CudaBlockClock blockClock = CudaBlockClock::Still;
     CudaStaticConfigurationSection ticksWithoutFrame{};
+    GmVec3 gravity{};  // the setup's, only with race clips
+    std::uint32_t magnets = 0u;
+    std::uint32_t strongMagnets = 0u;
+    std::uint32_t car = 0u;  // RaceCarSetup::car
+    // CSceneVehicleCar::SGearedDriveState, once the body follows the tuning.
+    float wheelLongitudinalSpan = 0.0f;
 };
 
 // The car's collision shapes, `scale` times as large and as far from its origin

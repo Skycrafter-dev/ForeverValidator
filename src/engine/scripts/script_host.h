@@ -43,8 +43,9 @@ enum class ScriptWaypoint : std::uint32_t {
 //   geometry::Vector Gravity(), void SetGravity(const geometry::Vector &)
 //   ScriptCarBox CarBox()
 //   bool Block(bool blocked)
-//   void RunAction(std::uint32_t set, std::uint32_t axes)
-//       a parameter set, and the axes of the gravity that it gives a value
+//   bool RunAction(std::uint32_t set, std::uint32_t axes)
+//       a parameter set, and the axes of the gravity that it gives a value.
+//       Whether another car came
 //   std::uint32_t Setup()
 //       the race's setup of the car now
 //   ScriptWaypoint TriggerWaypoint(std::uint32_t block)
@@ -123,12 +124,16 @@ public:
     }
 
     // The numbers a parameter set gives a value are no longer the scripts'.
-    FV_SCRIPT_HD void RunSet(std::uint32_t set) {
+    FV_SCRIPT_HD bool RunSet(std::uint32_t set) {
         std::uint32_t *host = memory_.At(facts_.hostMemory);
         const std::uint32_t given = Constant(facts_.tuningsOfSets + set * 4u);
         host[host_memory::TuningChanged / 4u] &= ~given;
-        race_.RunAction(set, given / host_memory::SetsGravityX);
+        const bool other =
+                race_.RunAction(set, given / host_memory::SetsGravityX);
+        // Another car comes with its own numbers.
+        if (other) host[host_memory::TuningChanged / 4u] = 0u;
         host[host_memory::Setup / 4u] = race_.Setup();
+        return other;
     }
 
 private:
@@ -824,6 +829,17 @@ private:
         };
         switch (function) {
         case F::PlayerRespawn: done(race_.Respawn()); break;
+        case F::PlayerTransform: {
+            std::uint32_t car = 0u;
+            while (car < facts_.carCount &&
+                   !m.SameText(facts_.carNames + 8u * car, m.Argument(1u))) {
+                ++car;
+            }
+            m.Return(car < facts_.carCount && RunSet(facts_.firstCarSet + car)
+                             ? 1u
+                             : 0u);
+            break;
+        }
         case F::PlayerGiveUp: done(race_.GiveUp()); break;
         case F::PlayerTriggerWaypointBlock: {
             const std::uint32_t block = m.Argument(1u);

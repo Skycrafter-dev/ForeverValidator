@@ -21,6 +21,7 @@
 #include "simulation/backends/cuda/cuda_modifier_event_ops.cuh"
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_search_segments.cuh"
+#include "engine/scene/tmunlimiter_motion.h"
 
 namespace forevervalidator::simulation::cuda::facts {
 // cuda_state_layout.h's, which only the device compiler sees.
@@ -38,6 +39,9 @@ namespace modifier_ops = cuda_search_modifier_detail;
 // The twin's progress names the slot of the tick's last accepted passage in lastAcceptedBlockId.
 inline std::uint32_t CheckpointSlotOfBlock(const void *, std::uint32_t slot) { return slot; }
 using std::isfinite;
+inline GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, const GmIso4 &placed, std::uint32_t clockMs) {
+    return TMUnlimiterMovedLocation(motion, placed, clockMs);
+}
 
 // Verbatim CUDA source: its switches cover only the kinds each function
 // handles (nvcc does not warn about the others).

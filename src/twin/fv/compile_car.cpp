@@ -81,11 +81,22 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     CarForceConsts k{};
     const auto &t = original ? cfg.tuning : cfg.carSetups[setup].tuning;
     const auto &gd = t.gearedDrive;
+    // what does not come with the setup: of the car itself
+    const std::uint32_t number = original ? 0u : cfg.carSetups[setup].car;
+    if (number > cfg.otherCars.size()) { *diag = "no such car"; return false; }
+    const CudaHostStaticConfiguration &made = number == 0u ? cfg : cfg.otherCars[number - 1u];
     const auto &dp = original ? cfg.dynaParameters : cfg.carSetups[setup].dynaParameters;
-    if (t.handlingModel != 5u) { *diag = "handling model is not GearedDrive (5)"; return false; }
+    k.lateral = t.handlingModel == 1u && !original ? 1u : 0u;
+    k.longitudinalTorque = t.slipResponse.longitudinalTorqueScale;
+    if (t.handlingModel != 5u && k.lateral == 0u) {
+        *diag = "handling model is not GearedDrive (5), nor Lateral (1) after a trigger";
+        return false;
+    }
     if (t.wheelForceMode != 2u) { *diag = "wheel force mode is not FollowAbsorbWithImpulse (2)"; return false; }
 
-    k.changes = original ? 0u : 1u;
+    k.changes = original ? 0u : tw::model::kCarOfClips;
+    if (!original && cfg.carSetups[setup].magnets)
+        k.changes |= tw::model::kCarMagnets | (cfg.carSetups[setup].strongMagnets ? tw::model::kCarStrongMagnets : 0u);
     k.mass = dp.mass;
     k.invMass = 1.0f / dp.mass;
     const auto &I = dp.inverseBodyInertia;
@@ -120,7 +131,7 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.fsGrounded = air.groundedSolidFeedback1;
     k.fsAirborne = air.airborneSolidFeedback1;
     k.ldsAirborne = air.airborneSolidFeedback0;
-    const auto &ip = cfg.initialParameters;
+    const auto &ip = made.initialParameters;
     k.linearSpeedCap = original ? ip.linearSpeedCap : cfg.carSetups[setup].linearSpeedCap;
     k.reverseGearSpeedThreshold = ip.reverseGearSpeedThreshold;
     k.waterBoxCenter[0] = ip.waterBoxLocal.center.x;
@@ -131,9 +142,10 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.waterBoxHalf[2] = ip.waterBoxLocal.halfExtents.z;
     k.frozenByWaterBox = ip.waterBoxLocal.halfExtents.x < 0.0f ? 1u : 0u;
 
-    // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857)
+    // wheels; span = 2 * halfExtent.z of the rest points (wheels.cpp:810-857), of the car at its usual size: the game
+    // works it out with the body, which 1.3 never does again and 2.0 with the usual wheels
     float zmin = 0.0f, zmax = 0.0f;
-    const auto &wheels = original ? cfg.wheels : cfg.carSetups[setup].wheels;
+    const auto &wheels = original ? made.wheels : cfg.carSetups[setup].wheels;
     for (int w = 0; w < 4; ++w) {
         const auto &d = wheels.wheels[static_cast<std::size_t>(w)];
         const auto &p = d.restSurfacePose.translation;
@@ -145,19 +157,21 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         k.wheel[w].forcePoint[2] = d.forceApplicationPoint.z;
         k.wheel[w].front = d.axle == VehicleWheelAxle::Front ? 1u : 0u;
         k.wheel[w].killsLateral = d.killsLateralSpeedOnContact ? 1u : 0u;
+        const float z = made.wheels.wheels[static_cast<std::size_t>(w)].restSurfacePose.translation.z;
         if (w == 0) {
-            zmin = zmax = p.z;
+            zmin = zmax = z;
         } else {
-            if (p.z < zmin) zmin = p.z;
-            if (zmax < p.z) zmax = p.z;
+            if (z < zmin) zmin = z;
+            if (zmax < z) zmax = z;
         }
     }
-    if (cfg.collisionShapes.size() != 8u) { *diag = "car collision model is not 8 shapes"; return false; }
-    for (int i = 0; i < 8; ++i) k.wheelOfShape[i] = -2;
-    for (std::size_t i = 0; i < 8u; ++i) {   // indexed by tree (traversal) order
-        const auto &sh = cfg.collisionShapes[i];
+    const std::size_t shapeCount = made.collisionShapes.size();
+    if (shapeCount == 0u || shapeCount > 8u) { *diag = "car collision model is not 1 to 8 shapes"; return false; }
+    for (std::size_t i = 0; i < 8u; ++i) k.wheelOfShape[i] = i < shapeCount ? std::int8_t{-2} : std::int8_t{-1};
+    for (std::size_t i = 0; i < shapeCount; ++i) {   // indexed by tree (traversal) order
+        const auto &sh = made.collisionShapes[i];
         const std::uint32_t wi = sh.wheelIndex;
-        if ((wi != UINT32_MAX && wi > 3u) || sh.traversalOrder >= 8u || k.wheelOfShape[sh.traversalOrder] != -2) {
+        if ((wi != UINT32_MAX && wi > 3u) || sh.traversalOrder >= shapeCount || k.wheelOfShape[sh.traversalOrder] != -2) {
             *diag = "collision shapes: bad wheel index or traversal order";
             return false;
         }
@@ -281,12 +295,12 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     ke.revHigh = in.reverseTransitionSpeedHigh;
     ke.revLow = in.reverseTransitionSpeedLow;
     auto array = [&](CudaTransmissionArrayId id, float *dst, const char *name) {
-        const auto &d = cfg.transmissionArrays[static_cast<std::size_t>(id)];
-        if (d.valueCount < 6u || d.firstValue + d.valueCount > cfg.transmissionValues.size()) {
+        const auto &d = gd.transmissionArrays[static_cast<std::size_t>(id)];
+        if (d.valueCount < 6u || d.firstValue + d.valueCount > made.transmissionValues.size()) {
             *diag = std::string("transmission array ") + name + " has fewer than 6 values";
             return false;
         }
-        for (int i = 0; i < 6; ++i) dst[i] = cfg.transmissionValues[d.firstValue + static_cast<std::uint32_t>(i)];
+        for (int i = 0; i < 6; ++i) dst[i] = made.transmissionValues[d.firstValue + static_cast<std::uint32_t>(i)];
         return true;
     };
     if (!array(CudaTransmissionArrayId::GearSpeedRatio, ke.ratio, "gearSpeedRatio") ||
@@ -306,10 +320,10 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     k.waterAngSpeedDamp = t.water.angularSpeedDamping;
 
     // materials
-    if (cfg.materials.empty() || cfg.materials.size() > 32u) { *diag = "material table size outside 1..32"; return false; }
-    k.materialCount = static_cast<std::uint32_t>(cfg.materials.size());
-    for (std::size_t i = 0; i < cfg.materials.size(); ++i) {
-        const auto &m = cfg.materials[i];
+    if (made.materials.empty() || made.materials.size() > 32u) { *diag = "material table size outside 1..32"; return false; }
+    k.materialCount = static_cast<std::uint32_t>(made.materials.size());
+    for (std::size_t i = 0; i < made.materials.size(); ++i) {
+        const auto &m = made.materials[i];
         auto &o = k.material[i];
         o.blend[0] = m.blendableValues.x;
         o.blend[1] = m.blendableValues.y;
@@ -319,7 +333,7 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         o.fakePeriodZ = m.fakeContactPeriodZ;
         o.fakeSpeedScale = m.fakeContactSpeedScale;
         o.fakeDepthMax = m.fakeContactDepthMax;
-        o.usesFakeTexture = (m.usesFakeContactTexture && !cfg.fakeContactTextureRgb.empty()) ? 1u : 0u;
+        o.usesFakeTexture = (m.usesFakeContactTexture && !made.fakeContactTextureRgb.empty()) ? 1u : 0u;
         if (o.usesFakeTexture && (!IsPow2(o.fakePeriodX) || !IsPow2(o.fakePeriodZ))) {
             *diag = "fake-contact period is not a power of two (fmod_pow2)";
             return false;
@@ -327,9 +341,9 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
     }
     for (int id = 0; id < 32; ++id) {
         std::uint32_t idx = 0u;
-        if (static_cast<std::size_t>(id) < cfg.materialIndexByNaturalId.size()) idx = cfg.materialIndexByNaturalId[id];
+        if (static_cast<std::size_t>(id) < made.materialIndexByNaturalId.size()) idx = made.materialIndexByNaturalId[id];
         if (idx >= k.materialCount) {
-            if (static_cast<std::size_t>(id) < cfg.materialIndexByNaturalId.size() && id < 31) {
+            if (static_cast<std::size_t>(id) < made.materialIndexByNaturalId.size() && id < 31) {
                 *diag = "material remap points outside the table";
                 return false;
             }
@@ -337,9 +351,9 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
         }
         k.remap[id] = static_cast<std::uint8_t>(idx);
     }
-    if (!cfg.fakeContactTextureRgb.empty()) {
-        if (cfg.fakeContactTextureRgb.size() != 128u * 128u * 3u) { *diag = "fake-contact texture is not 128x128 RGB"; return false; }
-        for (std::size_t p = 0; p < 128u * 128u; ++p) k.fakeTextureRed[p] = cfg.fakeContactTextureRgb[3u * p];
+    if (!made.fakeContactTextureRgb.empty()) {
+        if (made.fakeContactTextureRgb.size() != 128u * 128u * 3u) { *diag = "fake-contact texture is not 128x128 RGB"; return false; }
+        for (std::size_t p = 0; p < 128u * 128u; ++p) k.fakeTextureRed[p] = made.fakeContactTextureRgb[3u * p];
     }
 
     struct CurveMap {
@@ -368,7 +382,19 @@ bool CompileCarForceConsts(const CudaHostStaticConfiguration &cfg, CarForceConst
             {tw::model::kCurveLatSlowDown, CudaTuningCurveId::LateralContactSlowDownFromSpeed, 1.0f, "lateralSlowDown"},
     };
     for (const auto &c : curves)
-        if (!CompileCurve(cfg, t, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
+        if (!CompileCurve(made, t, c.fv, c.scale, &k.curve[c.twin], diag, c.name)) return false;
+    if (k.lateral != 0u) {
+        // these getters of the lateral cars never go from one key to the next gradually (CudaTuning's forceConstant)
+        for (const auto curve : {tw::model::kCurveAccel, tw::model::kCurveSteerSlowDown, tw::model::kCurveLatSlowDown}) {
+            std::fill(std::begin(k.curve[curve].slope), std::end(k.curve[curve].slope), 0.0f);
+            k.curve[curve].linear = 0u;
+        }
+        if (!CompileCurve(made, t, CudaTuningCurveId::RolloverLateralFromSpeed, 1.0f, &k.curve[tw::model::kCurveRolloverLateral], diag,
+                          "rolloverLateral") ||
+            !CompileCurve(made, t, CudaTuningCurveId::RolloverLateralCoefficientFromAngle, 1.0f,
+                          &k.curve[tw::model::kCurveRolloverLateralAngle], diag, "rolloverLateralAngle"))
+            return false;
+    }
 
     tw::model::FinalizeCarForceConsts(&k);
     *out = k;
@@ -416,13 +442,29 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
         while (!SameBody(setups[body], setups[setup])) ++body;
         while (setups[engine].engine.rpmMax != setups[setup].engine.rpmMax) ++engine;
     }
+    const auto modelOf = [&](std::uint32_t setup) { return plan.Active() ? cfg.carSetups[setup].car : 0u; };
+    if (cfg.otherCars.size() >= std::size(RaceClipCars::Car{}.left)) return refuse();
+    // The setup that a car is left in only says how high its centre of mass is when it comes back: the first with that height.
+    for (std::uint32_t setup = 0u; setup < setupCount; ++setup) {
+        std::uint32_t first = 0u;
+        while (modelOf(first) != modelOf(setup) || setups[first].com[1] != setups[setup].com[1]) ++first;
+        out->leftAs.push_back(first);
+    }
+    // `now` in place of the car model that `car` has, which stays as it is.
+    const auto leave = [&](RaceClipCars::Car &car, std::uint32_t now) {
+        if (modelOf(now) == modelOf(car.setup)) return;
+        car.left[modelOf(car.setup)] = out->leftAs[car.setup];
+        car.left[modelOf(now)] = 0u;   // (it is not left)
+    };
     const auto carNumber = [&](const RaceClipCars::Car &car) {
         const std::size_t number = static_cast<std::size_t>(
                 std::find(out->cars.begin(), out->cars.end(), car) - out->cars.begin());
         if (number == out->cars.size()) out->cars.push_back(car);
         return static_cast<std::uint32_t>(number);
     };
-    carNumber({0u, bodyOf[0], engineOf[0]});
+    RaceClipCars::Car first{0u, bodyOf[0], engineOf[0], {}};
+    for (std::uint32_t model = 0u; model <= cfg.otherCars.size(); ++model) first.left[model] = model;   // (as made)
+    carNumber(first);
     bool original = true;
     for (std::size_t i = 0; i < out->cars.size(); ++i) {
         if (out->cars.size() > kLimit) return refuse();
@@ -436,16 +478,36 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
             const std::uint32_t body = plan.bodySetup[car.setup * actions + action];
             const bool updatesBody = body != RaceCarUpdate::NoBody;
             if (setup >= setupCount || (updatesBody && body >= setupCount)) return refuse();
-            out->next.push_back(updatesBody ? carNumber({setup, bodyOf[body], engineOf[body]})
-                                            : carNumber({setup, car.body, car.engine}));
-            out->body.push_back(updatesBody ? carNumber({body, bodyOf[body], engineOf[body]}) : body);
+            RaceClipCars::Car next = car;
+            leave(next, setup);
+            next.setup = setup;
+            if (updatesBody) {   // another car always gets a new body
+                next.body = bodyOf[body];
+                next.engine = engineOf[body];
+            }
+            out->next.push_back(carNumber(next));
+            if (updatesBody) next.setup = body;
+            out->body.push_back(updatesBody ? carNumber(next) : body);
         }
         // ReplayVehicleSimulation::Respawn: triggers update the original car, clips give the body of the car as it is
-        const std::uint32_t after = plan.WaitsForStart() ? 0u : carNumber({0u, bodyOf[car.setup], car.engine});
+        RaceClipCars::Car again = car;
+        leave(again, 0u);
+        again.setup = 0u;
+        again.body = plan.WaitsForStart() ? bodyOf[0] : bodyOf[car.setup];
+        if (plan.WaitsForStart()) again.engine = engineOf[0];
+        const std::uint32_t after = carNumber(again);
         out->afterRespawn.push_back(after);
         original = original && after == 0u;
     }
     if (original) out->afterRespawn.clear();
+    if (!cfg.otherCars.empty()) {
+        for (const RaceClipCars::Car &car : out->cars) {
+            const std::uint32_t now = modelOf(car.setup);
+            out->models.push_back(static_cast<std::uint8_t>(now));
+            for (std::uint32_t model = 0u; model < std::size(car.left); ++model)
+                out->centreHeights.push_back(setups[model == now ? car.setup : car.left[model]].com[1]);
+        }
+    }
     return true;
 }
 

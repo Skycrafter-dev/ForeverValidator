@@ -6,8 +6,9 @@
 namespace forevervalidator::simulation {
 
 void PrepareSpeculativeTicking(
-        ReplaySimulationRuntime &runtime) noexcept {
-    runtime.PrepareOptimizedCpuStaticTransforms();
+        ReplaySimulationRuntime &runtime,
+        OptimizedCpuMeshSidecars *kept) noexcept {
+    runtime.PrepareOptimizedCpuStaticTransforms(kept);
 }
 
 void CertifySpeculativeTickingForAdvance(

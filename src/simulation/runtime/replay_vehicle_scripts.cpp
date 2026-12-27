@@ -74,8 +74,8 @@ public:
         return static_cast<std::uint32_t>(vehicle_.Car().WheelGetCount());
     }
     std::uint32_t Setup() const { return vehicle_.SetupNumber(); }
-    void RunAction(std::uint32_t action, std::uint32_t axes) {
-        vehicle_.RunAction(action, axes, body_);
+    bool RunAction(std::uint32_t action, std::uint32_t axes) {
+        return vehicle_.RunAction(action, axes, body_);
     }
 
     void UpdateBody() { vehicle_.UpdateBodyForScripts(); }
@@ -221,11 +221,14 @@ void ReplayVehicleScripts::Event(scripts::ScriptEvent event,
         [&](RaceScripts<Race> &run) { return run.Event(event, player); });
 }
 
-void ReplayVehicleScripts::Input(const RaceScriptInput &input,
+bool ReplayVehicleScripts::Input(const RaceScriptInput &input,
                                  ReplayVehicleBody &body,
                                  const RaceScriptPlayer &player) {
-    Run(body,
-        [&](RaceScripts<Race> &run) { return run.Input(input, player); });
+    bool handled = false;
+    Run(body, [&](RaceScripts<Race> &run) {
+        return run.Input(input, player, &handled);
+    });
+    return handled;
 }
 
 void ReplayVehicleScripts::Waypoint(scripts::ScriptEvent event,

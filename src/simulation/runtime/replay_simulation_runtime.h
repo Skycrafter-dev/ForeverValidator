@@ -18,6 +18,7 @@
 #include "engine/game/trackmania_race.h"
 #include "engine/scene/scene_vehicle_car.h"
 class CTrackManiaRace;
+class OptimizedCpuMeshSidecars;
 class ReplayMapScene;
 struct ReplaySimulationDefinition;
 
@@ -83,7 +84,8 @@ public:
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick);
-    void PrepareOptimizedCpuStaticTransforms(void) noexcept;
+    void PrepareOptimizedCpuStaticTransforms(
+            OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
     std::optional<OptimizedCpuStaticSceneFingerprint>
             CaptureOptimizedCpuStaticSceneFingerprintForTesting(
@@ -104,8 +106,14 @@ public:
         GmQuat rotation{};
         GmVec3 position{};
         float carScale = 1.0f;
+        std::uint32_t blockClockMs = 0u;
+        std::uint32_t car = 0u;
     };
     float CarScale() const;
+    // The clock that the blocks which move are placed by now.
+    std::uint32_t BlockClockMs() const;
+    // ReplayVehicleSimulation::CarNumber.
+    std::uint32_t CarNumber() const;
     const std::vector<ContactCheckBody> &ContactCheckBodies() const;
     std::size_t ContactCheckShapeCount() const;
     // Each wheel's collision shape: its surface's pose on the body (its

@@ -96,6 +96,9 @@ inline bool MeetsMovingTriggers(const TwinPacks &p) {
     return p.clips != nullptr && p.clips->blocks != nullptr && p.clips->blocks->triggerSurfaceCount != 0u;
 }
 
+// A tick begins with the car's rotation (model::PullByMagnets).
+inline bool HasMagnets(const TwinPacks &p) { return p.clips != nullptr && p.clips->magnets != 0u; }
+
 struct TwinStages {
     const TwinPacks &p;
     CollisionCache *cache;     // the caller's per-candidate collision cache, may be null (stages.h)
@@ -137,9 +140,9 @@ struct TwinStages {
     TW_INLINE const model::CarForceConsts &Car(const model::TwinState &s) const {
         return p.clips == nullptr ? *p.car : p.clips->cars[s.raceClips.setup];
     }
-    TW_INLINE float GravityY(const model::TwinState &s) const {
+    TW_INLINE float GravityY(const model::TwinState &s, const TickContext &t) const {
         const model::CarForceConsts &k = Car(s);
-        return k.gravity[1] * ((s.groundedPrev & 1u) != 0u ? k.fsGrounded : k.fsAirborne);
+        return ((k.changes & model::kCarMagnets) != 0u ? t.in.gravity[1] : k.gravity[1]) * ((s.groundedPrev & 1u) != 0u ? k.fsGrounded : k.fsAirborne);
     }
 
     TW_INLINE void TickBegin(model::TwinState &s, TickContext &t) {
@@ -158,7 +161,11 @@ struct TwinStages {
         t.in.brake = in.brake;
         t.in.steer = in.steer;
         t.in.tickMs = s.tickMs;
-        if (p.clips != nullptr) model::SetOldFeedback(*p.clips, s, t.in);
+        if (p.clips != nullptr) {
+            model::MissControls(s, t.in);
+            model::SetOldFeedback(*p.clips, s, t.in);
+            if ((Car(s).changes & model::kCarMagnets) != 0u) model::PullByMagnets(Car(s), s, race::TwBodyRot(*p.race, s), t.in);
+        }
         t.respawned = raceEv.respawned;
         if (MeetsMovingTriggers(p)) MeetTriggers(s, t);
     }
@@ -178,7 +185,7 @@ struct TwinStages {
         startProbe.valid = false;
         const ContactPredictor *predictor =
                 p.predictor != nullptr || p.policy.kind != PolicyKind::Speculative ? p.predictor : &startProbe;
-        plan = PlanSubsteps(p.policy, s, GravityY(s), predictor, t.dt);
+        plan = PlanSubsteps(p.policy, s, GravityY(s, t), predictor, t.dt);
         tickDt = t.dt;
         return plan;
     }

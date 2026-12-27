@@ -115,10 +115,7 @@ public:
                             std::uint32_t second = 0u,
                             std::uint32_t arguments = 1u,
                             std::uint32_t third = 0u) {
-        if (program_.mainModule >= program_.moduleCount) return true;
-        const std::uint32_t function =
-                program_.modules[program_.mainModule]
-                        .events[static_cast<std::uint32_t>(event)];
+        const std::uint32_t function = Handler(event);
         if (function ==
             forevervalidator::scripts::ScriptModuleInfo::None) {
             return true;
@@ -129,9 +126,10 @@ public:
     }
 
     // What the player did. The recording holds the inputs as a script left
-    // them, so what it changes here has been done already.
+    // them, so what it changes here has been done already. `handled`: the game
+    // does nothing more with it, which matters for a respawn.
     FV_SCRIPT_HD bool Input(const RaceScriptInput &input,
-                            const RaceScriptPlayer &player) {
+                            const RaceScriptPlayer &player, bool *handled) {
         namespace record = forevervalidator::scripts::input_record;
         using forevervalidator::scripts::ScriptEvent;
         constexpr std::uint32_t At =
@@ -145,11 +143,17 @@ public:
         Host(At + record::Enabled) = input.enabled ? 1u : 0u;
         Host(At + record::Analog) =
                 forevervalidator::scripts::math::BitsOf(input.analog);
-        return Event(input.kind < RaceScriptInput::FirstBind
-                             ? ScriptEvent::VehicleInput
-                             : ScriptEvent::BindInput,
-                     player, facts_.hostMemory + At, 3u,
-                     static_cast<std::uint32_t>(player.raceTimeMs));
+        const ScriptEvent event = input.kind < RaceScriptInput::FirstBind
+                                          ? ScriptEvent::VehicleInput
+                                          : ScriptEvent::BindInput;
+        const bool good =
+                Event(event, player, facts_.hostMemory + At, 3u,
+                      static_cast<std::uint32_t>(player.raceTimeMs));
+        *handled = good &&
+                   Handler(event) !=
+                           forevervalidator::scripts::ScriptModuleInfo::None &&
+                   machine_.Ended() && (Returned() & 0xffu) != 0u;
+        return good;
     }
 
     // The car has passed a block.
@@ -215,11 +219,12 @@ public:
     FV_SCRIPT_HD bool Frame(const GmIso4 &car,
                             const RaceScriptPlayer &player) {
         TurnClips(player.timeMs);
+        const GmVec3 point = race_clips::CarPoint(tables_, car, race_.Setup());
         if (!Event(forevervalidator::scripts::ScriptEvent::Tick, player)) {
             return false;
         }
         if (tables_.boxCount != 0u &&
-            !Triggers(race_clips::CarPoint(tables_, car), player)) {
+            !Triggers(point, player)) {
             return false;
         }
         if (tables_.cellCount.x != 0) StartClip(player);
@@ -231,6 +236,15 @@ public:
     }
 
 private:
+    // The function of the module without a name for an event.
+    FV_SCRIPT_HD std::uint32_t Handler(
+            forevervalidator::scripts::ScriptEvent event) const {
+        return program_.mainModule < program_.moduleCount
+                       ? program_.modules[program_.mainModule]
+                                 .events[static_cast<std::uint32_t>(event)]
+                       : forevervalidator::scripts::ScriptModuleInfo::None;
+    }
+
     FV_SCRIPT_HD void TakeFromPlace() {
         namespace host = forevervalidator::scripts::host_memory;
         const std::uint32_t One =

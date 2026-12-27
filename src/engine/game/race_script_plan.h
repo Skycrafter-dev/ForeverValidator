@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "engine/game/race_car_setup.h"
@@ -31,10 +32,12 @@ struct RaceScriptPlan {
     bool Handles(forevervalidator::scripts::ScriptEvent event) const;
 };
 
-// `setups` are the race's; `runSet` changes a car as a parameter set does. Null
+// `setups` are the race's; `runSet` changes a car as a parameter set does, or as
+// the change to the car with a name does, counted on behind the sets. Null
 // when the scripts use a number of the car that is not simulated.
 std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         const TMUnlimiterClips &clips, const std::vector<RaceCarSetup> &setups,
+        const std::vector<std::string> &carNames,
         const std::function<void(std::size_t set, RaceCarSetup &car)> &runSet);
 
 #endif

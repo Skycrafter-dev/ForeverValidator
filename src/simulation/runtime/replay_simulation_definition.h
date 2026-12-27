@@ -15,6 +15,8 @@ struct ReplayVehicleSourceBundle;
 struct ReplaySimulationDefinition {
     ReplayEnvironmentDefinition environment{};
     VehicleSimulationDefinition vehicle{};
+    // The cars that triggers can put in its place (RaceCarSetup::car less 1).
+    std::vector<RaceCarChoice> otherCars;
     // Without clips unless the map's TMUnlimiter clips change the car.
     RaceClipPlan raceClips{};
     // What the race's clock shows when the simulation starts. The game starts

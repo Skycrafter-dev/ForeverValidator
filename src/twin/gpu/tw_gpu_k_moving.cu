@@ -33,10 +33,18 @@ struct MotionMath {   // FV's (cuda_collision.cuh)
     __device__ static std::uint32_t TruncateToUint32Modulo(float value) { return fvmath::TruncateToUint32Modulo(value); }
 };
 
+}  // namespace
+
+__device__ GmIso4 MovedBlockLocation(const tmunlimiter_motion::Keys &motion, const GmIso4 &placed, std::uint32_t clockMs) {
+    return tmunlimiter_motion::MovedLocation<MotionMath>(motion, placed, clockMs);
+}
+
+namespace {
+
 struct Locate {
     __device__ GmIso4 operator()(const model::MovingBlocks &blocks, std::uint32_t mover, std::uint32_t clockMs) const {
         const model::BlockMover &m = blocks.movers[mover];
-        return tmunlimiter_motion::MovedLocation<MotionMath>({blocks.keys + m.firstKey, m.keyCount, m.wave}, m.blockLocation, clockMs);
+        return MovedBlockLocation({blocks.keys + m.firstKey, m.keyCount, m.wave}, m.blockLocation, clockMs);
     }
 };
 
@@ -45,8 +53,10 @@ struct Still {
     const DevWorld &w;
 
     __device__ I3 Mesh(std::uint32_t instance) const { return IsoOf(w.iso + 12u * instance); }
-    __device__ void Get(std::uint32_t, std::uint32_t rank, float v[9]) const {
-        for (int i = 0; i < 9; ++i) v[i] = w.rankN[rank].v[i];
+    __device__ void Get(std::uint32_t, std::uint32_t rank, moving::Corners &corners) const {
+        const RankN &r = w.rankN[rank];
+        for (int i = 0; i < 9; ++i) corners.v[i] = r.v[i];
+        for (int i = 0; i < 3; ++i) corners.n[i] = w.normals != nullptr ? w.normals[3u * r.modelTri + i] : 0.0f;
     }
     __device__ moving::Record RecordOf(std::uint32_t, std::uint32_t rank) const {
         const OutRecG &r = w.outRec[w.rankN[rank].tri];
@@ -107,6 +117,7 @@ __device__ __noinline__ int FindNear(const model::MovingBlocks &blocks, const Ca
         shapes[k].world = ShapePose(car, carIso, s.absorb, k);
         const Box box = ShapeBoxT<false>(car, k, shapes[k].world, ok);
         shapes[k].rad = V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]};
+        shapes[k].sphere = car.sphere[k];
         shapes[k].irad = V3{car.irad[k][0], car.irad[k][1], car.irad[k][2]};
         for (int a = 0; a < 3; ++a) {
             shapes[k].box.lo[a] = box.lo[a];

@@ -34,7 +34,7 @@ __global__ void ExecuteVehicleForceKernel(
     }
     if (beginEnvironment) {
         cuda::environment::BeginForcePass(
-                state->body, configuration);
+                state->body, configuration, state->raceClips.gravity);
     }
     *status = static_cast<std::uint32_t>(
             cuda::vehicle::ComputeForcesModel6(

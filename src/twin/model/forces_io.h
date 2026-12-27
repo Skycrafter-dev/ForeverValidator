@@ -17,6 +17,7 @@ struct CarTickIn {
     float gas, brake, steer;           // gas / brake are 0 or 1, steer in [-1, 1]
     std::uint32_t tickMs;              // tick time T the car sees (constant over the tick's substeps)
     float oldScale, oldDamping;        // the body's force scale and damping while groundedPrev has kOldFeedback
+    float gravity[3];                  // a car with magnets (kCarMagnets): instead of CarForceConsts::gravity
 };
 
 // S1..C20 output, consumed by the integrator (S2) and by collision (S3).

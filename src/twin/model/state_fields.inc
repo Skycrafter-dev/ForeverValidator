@@ -88,7 +88,8 @@ TW_S(slipLastTickMs,   U32,     "slip.last_tick",           DIRECT, P)
 TW_S(tickMs,           U32,     "world.tick_ms",            DIRECT, P)
 TW_A(cpSlots,          U32, 2,  "race.cp_slots",            SLOTS,  P)
 TW_A(finishLowerNs,    U32, 2,  "race.finish_ns",           FINLO,  P)
-TW_S(seed,             U32,     "",                         NONE,   P)
+// how the car's magnets pull (race_clip_cars.h MagnetPull), 0: they do not
+TW_S(magnetPull,       U32,     "",                         NONE,   P)
 
 // ---- 2-byte fields ----------------------------------------------------------
 TW_S(cpCount,          U16,     "race.cp_count",            NARROW, P)

@@ -32,9 +32,10 @@ TW_HD inline bool Meet(const Box &a, const Box &b) {
     return a.lo[0] <= b.hi[0] && b.lo[0] <= a.hi[0] && a.lo[1] <= b.hi[1] && b.lo[1] <= a.hi[1] && a.lo[2] <= b.hi[2] && b.lo[2] <= a.hi[2];
 }
 
-struct Shape {   // one of the car's ellipsoids
+struct Shape {   // one of the car's ellipsoids and spheres
     I3 world;
     V3 rad, irad;
+    float sphere;   // CarShapes::sphere
     Box box;     // around it, inflated for rounding
 };
 
@@ -42,6 +43,10 @@ struct Record {   // RespContact's fields of the touched triangle
     float peerZ[3];
     std::uint32_t peerId;
     std::uint8_t material, flags;
+};
+
+struct Corners {   // a triangle in its surface's coordinates
+    float v[9], n[3];   // n: the stored normal
 };
 
 struct Frame {   // from a surface to the unit sphere of a shape, and back
@@ -54,19 +59,28 @@ TW_HD inline Frame FrameOf(const Shape &shape, const I3 &mesh) {
     return f;
 }
 
+TW_HD inline Corners CornersOf(const model::MovingTri &tri) {
+    Corners corners;
+    for (int i = 0; i < 9; ++i) corners.v[i] = tri.v[i];
+    for (int i = 0; i < 3; ++i) corners.n[i] = tri.n[i];
+    return corners;
+}
+
 struct Touch {
     bool face, feature;
     V3 P, N, Sep, K;   // in the unit sphere's coordinates
 };
-TW_HD inline Touch TouchOf(const Frame &f, const float v[9]) {
+TW_HD inline Touch TouchOf(const Frame &f, float sphere, const Corners &corners) {
     Touch t{};
+    const float *v = corners.v;
     V3 vu[3];
     for (int c = 0; c < 3; ++c) vu[c] = L::TPoint(f.toUnit, V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]});
     // the unit sphere is beyond one side of the triangle's box
     constexpr float kReach = 1.001f;
     const auto beyond = [](float a, float b, float c) { return (a > kReach && b > kReach && c > kReach) || (a < -kReach && b < -kReach && c < -kReach); };
     if (beyond(vu[0].x, vu[1].x, vu[2].x) || beyond(vu[0].y, vu[1].y, vu[2].y) || beyond(vu[0].z, vu[1].z, vu[2].z)) return t;
-    N::UnitContact<float, bool>(vu, kDirEpsSq, kCollisionDistance, &t.face, &t.feature, &t.P, &t.N, &t.Sep, &t.K);
+    const N::SphereTriangle<float> round = N::SphereTriangleOf<float>(f.toUnit, sphere, V3{corners.n[0], corners.n[1], corners.n[2]});
+    N::UnitContact<float, bool, true>(vu, kDirEpsSq, kCollisionDistance, &t.face, &t.feature, &t.P, &t.N, &t.Sep, &t.K, &round);
     return t;
 }
 
@@ -76,7 +90,7 @@ TW_HD inline bool NearlyEqual(float value, float reference) {
 }
 
 // One shape's contacts as they come, merged as FV does it: the faces first, then what no face of them absorbs.
-// Triangles: I3 Mesh(source), void Get(source, tri, float v[9]), Record RecordOf(source, tri).
+// Triangles: I3 Mesh(source), void Get(source, tri, Corners &), Record RecordOf(source, tri).
 template <int kPending, class Contacts, class Triangles>
 class Merge {
 public:
@@ -121,13 +135,14 @@ private:
         std::uint32_t source, tri;
     };
     TW_HD Touch Again(std::uint32_t source, std::uint32_t tri) {
-        float v[9];
-        triangles_.Get(source, tri, v);
-        return TouchOf(Take(source), v);
+        Corners corners;
+        triangles_.Get(source, tri, corners);
+        return TouchOf(Take(source), shape_.sphere, corners);
     }
     TW_HD Touch World(const Touch &t) const {
         Touch w = t;
-        N::WorldPayload<float, bool>(frame_.mesh, frame_.back, shape_.rad, shape_.irad, t.P, t.N, t.Sep, kDirEpsSq, &w.P, &w.N, &w.Sep);
+        N::WorldPayload<float, bool, true>(frame_.mesh, frame_.back, shape_.rad, shape_.irad, t.P, t.N, t.Sep, kDirEpsSq, &w.P, &w.N, &w.Sep,
+                                           &shape_.sphere);
         return w;
     }
     TW_HD bool Put(const Touch &w, std::uint32_t source, std::uint32_t tri, bool primary) {
@@ -256,9 +271,9 @@ struct AllTriangles {
     const Still &still;
 
     TW_HD I3 Mesh(std::uint32_t source) const { return (source & kStillSource) != 0u ? still.Mesh(source & ~kStillSource) : near[source].mesh; }
-    TW_HD void Get(std::uint32_t source, std::uint32_t tri, float v[9]) const {
-        if ((source & kStillSource) != 0u) return still.Get(source & ~kStillSource, tri, v);
-        for (int i = 0; i < 9; ++i) v[i] = blocks.tris[tri].v[i];
+    TW_HD void Get(std::uint32_t source, std::uint32_t tri, Corners &corners) const {
+        if ((source & kStillSource) != 0u) return still.Get(source & ~kStillSource, tri, corners);
+        corners = CornersOf(blocks.tris[tri]);
     }
     TW_HD Record RecordOf(std::uint32_t source, std::uint32_t tri) const {
         if ((source & kStillSource) != 0u) return still.RecordOf(source & ~kStillSource, tri);
@@ -303,7 +318,7 @@ TW_HD inline void MeetTriggers(const model::MovingBlocks &blocks, const Near *ne
             Frame frame{};
             SurfaceTriangles(blocks, near[i], shapes[k], [&]() -> const Frame & { return frame = FrameOf(shapes[k], near[i].mesh); },
                              [&](std::uint32_t t) {
-                                 const Touch touch = TouchOf(frame, blocks.tris[t].v);
+                                 const Touch touch = TouchOf(frame, shapes[k].sphere, CornersOf(blocks.tris[t]));
                                  if (touch.face || touch.feature) hit(blocks.surfaces[near[i].surface].peerId);
                              });
         }

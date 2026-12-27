@@ -341,6 +341,8 @@ public:
   void SetLinearSpeedCap(float speed) { linearSpeedCap = speed; }
   // The race's clock when tick 0 is (ReplaySimulationDefinition::raceClockMs).
   void SetRaceClock(u32 timeMs) { raceClockMs = timeMs; }
+  // What a car that takes another one's place in the race keeps of it.
+  void ContinueFrom(const CSceneVehicleCar &other);
   void ConfigureSimulationLimits(float maximumLinearSpeed,
                                  float reverseTransitionSpeed);
   void EstablishRaceSpawnFrame(const GmIso4 &spawnFrame);

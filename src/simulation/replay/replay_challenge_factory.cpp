@@ -292,6 +292,7 @@ CGameCtnBlock *CreateConstructedBlock(
         change.version = challenge.TMUnlimiter().version;
         change.roundsAnglesOnce =
                 challenge.World() == EMapWorld::TMUnlimiter1302;
+        change.placedByV20 = challenge.World() == EMapWorld::TMUnlimiter20;
         block->SetChange(change);
     }
     block->SetMaterialRemaps(

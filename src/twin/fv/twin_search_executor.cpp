@@ -313,7 +313,8 @@ struct EvaluationView {
     // the wheels' rest poses on the body (CudaSearchEvaluatorConfiguration's): the twin places them from its
     // suspension
     const float (*wheelRestPoses)[12] = nullptr;
-    const float *carScales = nullptr;   // TwinRaceClips::scales
+    const CudaSearchOtherCar *otherCars = nullptr;   // CudaSearchEvaluatorConfiguration::otherCars
+    const tw::model::TwinRaceClips *clips = nullptr;   // of a map with clips or blocks that move
     std::optional<FinishTimeEstimate> finish;  // absolute (incl. prestart)
     std::optional<std::uint32_t> stuntsScore;
 };
@@ -455,8 +456,14 @@ public:
         vehicle.controls.forcedLowSpeedFriction = s.freewheel != 0u;
         vehicle.contacts.lateralSlowDownContactActive = s.latContact != 0u;
         vehicle.wheels.count = 4u;
-        const float scale = view->carScales != nullptr ? view->carScales[s.raceClips.setup] : 1.0f;
+        const tw::model::TwinRaceClips *const clips = view->clips;
+        const float scale = clips != nullptr && clips->scales != nullptr ? clips->scales[s.raceClips.setup] : 1.0f;
         state.raceClips.carScale = scale;
+        const std::uint32_t car = clips != nullptr && clips->models != nullptr ? clips->models[s.raceClips.setup] : 0u;
+        state.raceClips.car = static_cast<std::uint16_t>(car);
+        if (clips != nullptr && clips->blocks != nullptr) {
+            state.raceClips.blockClockMs = tw::model::BlockClockOf(*clips->blocks, s.raceClips.blockTicks);
+        }
         for (std::uint32_t i = 0u; i < 4u; ++i) {
             auto &wheel = vehicle.wheels.values[i].realTime;
             wheel.contactPresent = s.contact[i] != 0u;
@@ -464,7 +471,7 @@ public:
             wheel.contactMaterial = static_cast<decltype(wheel.contactMaterial)>(s.surface[i]);
             // the collision shape: at rest, lowered by the damper's absorb (FV's wheel update)
             if (view->wheelRestPoses != nullptr) {
-                const float *rest = view->wheelRestPoses[i];
+                const float *rest = car == 0u ? view->wheelRestPoses[i] : view->otherCars[car - 1u].wheelShapeRestPoses[i];
                 GmIso4 &pose = vehicle.wheels.values[i].currentPose;
                 pose.rotation.basisX = {rest[0], rest[1], rest[2]};
                 pose.rotation.basisY = {rest[3], rest[4], rest[5]};
@@ -821,7 +828,7 @@ public:
                 SetupStage("world (kept)");
             }
             tw::model::TwinState start;
-            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, source_.validationSeed, &start, &build)) {
+            if (!tw::fv::ImportFvClone(*twinWorld_, *branch_, &start, &build)) {
                 return fail("branch state import: " + build);
             }
             twinBranch_ = experimental::twin::internal::FromModel(start);
@@ -858,7 +865,8 @@ public:
         for (std::uint32_t t = 0; t < threads_; ++t) {
             auto worker = std::make_unique<Worker>(program_);
             worker->view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
-            worker->view.carScales = CarScales();
+            worker->view.otherCars = config_.evaluator.otherCars;
+            worker->view.clips = Clips();
             if (delegate_) {
                 auto physics = std::make_unique<FvPhysics>();
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
@@ -1314,11 +1322,8 @@ private:
         std::size_t Count() const { return words == 0u ? 0u : ticks.size() / words; }
     };
     // The words of one attempt's history (0: no program reads the latest ticks).
-    // How much larger than usual the car of each setup is (TwinRaceClips::scales), null when it keeps its size.
-    const float *CarScales() const {
-        const tw::model::TwinRaceClips *clips = twinWorld_ ? twinWorld_->Internal().model.clips : nullptr;
-        return clips != nullptr ? clips->scales : nullptr;
-    }
+    // The map's clips and blocks that move, null when it has none.
+    const tw::model::TwinRaceClips *Clips() const { return twinWorld_ ? twinWorld_->Internal().model.clips : nullptr; }
     std::uint32_t TemporalWords() const {
         const CudaSearchEvaluatorConfiguration &e = config_.evaluator;
         return e.temporalPredicateCount == 0u && e.temporalScalarCount == 0u ? 0u
@@ -2046,7 +2051,8 @@ private:
         histories->ticks.reserve(n * histories->words);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
-        view.carScales = CarScales();
+        view.otherCars = config_.evaluator.otherCars;
+        view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         judge.Start(*view.state);
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -2450,7 +2456,8 @@ private:
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
         EvaluationView view;
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
-        view.carScales = CarScales();
+        view.otherCars = config_.evaluator.otherCars;
+        view.clips = Clips();
         TwinPhysics::ReadState(twinBranch_, nullptr, &view);
         tw::gpu::JudgeState initial;
         fresh.Start(*view.state);
@@ -2844,6 +2851,7 @@ private:
         bool any = false;
         std::unique_lock<std::shared_mutex> lock(aroundWallsMutex_);
         for (std::uint32_t trigger = 0u; trigger < config_.evaluator.distanceTriggerCount; ++trigger) {
+            if (config_.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
             const std::uint64_t offset = config_.evaluator.aroundWallsOffsets[trigger];
             unsigned char *bytes = aroundWalls_ + offset;
             around_walls::Header header;
@@ -4050,6 +4058,7 @@ private:
         namespace around_walls = forevervalidator::experimental::around_walls;
         std::unique_lock<std::shared_mutex> lock(aroundWallsMutex_);
         for (std::uint32_t trigger = 0u; trigger < config_.evaluator.distanceTriggerCount; ++trigger) {
+            if (config_.evaluator.distanceTriggerMotions[trigger] != 0u) continue;   // (has no table)
             unsigned char *bytes = aroundWalls_ + config_.evaluator.aroundWallsOffsets[trigger];
             around_walls::Header header;
             std::memcpy(&header, bytes, sizeof header);

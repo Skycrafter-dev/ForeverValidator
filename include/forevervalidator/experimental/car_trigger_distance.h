@@ -32,6 +32,24 @@ FV_TRIGGER_DISTANCE_HD inline Vec Cross(Vec a, Vec b) {
 }
 FV_TRIGGER_DISTANCE_HD inline Vec Scale(Vec a, Vec b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
 
+// Where a trigger is: on a block that moves, what takes its points from where
+// the map places them (FV's BlockMotionTransform).
+struct Placement {
+    Vec axisX{1.0, 0.0, 0.0};
+    Vec axisY{0.0, 1.0, 0.0};
+    Vec axisZ{0.0, 0.0, 1.0};
+    Vec translation{};
+    bool moves = false;
+
+    FV_TRIGGER_DISTANCE_HD Vec Moved(Vec rest) const {
+        return moves ? axisX * rest.x + axisY * rest.y + axisZ * rest.z + translation : rest;
+    }
+    FV_TRIGGER_DISTANCE_HD Vec AtRest(Vec point) const {
+        const Vec from = point - translation;
+        return moves ? Vec{Dot(axisX, from), Dot(axisY, from), Dot(axisZ, from)} : point;
+    }
+};
+
 // Closest point of triangle abc to the origin (Ericson, Real-Time Collision
 // Detection, 5.1.5).
 FV_TRIGGER_DISTANCE_HD inline Vec ClosestToOrigin(Vec a, Vec b, Vec c) {

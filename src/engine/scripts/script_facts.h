@@ -241,6 +241,11 @@ struct ScriptFacts {
     std::uint32_t triggerGroups = 0u;  // named records, one after another
     std::uint32_t blocks = 0u;         // block records, one after another
     std::uint32_t bindNames = 0u;      // texts, one after another
+    // The cars that scripts can ask for, the race's own first: texts, one after
+    // another, and the parameter set that brings the first one.
+    std::uint32_t carNames = 0u;
+    std::uint32_t firstCarSet = 0u;
+    std::uint32_t carCount = 0u;
     std::uint32_t blockCount = 0u;
     std::uint32_t triggerGroupCount = 0u;
     // Numbers of the car's tuning that scripts use: their offsets in the

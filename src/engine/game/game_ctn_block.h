@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/core/engine_types.h"
+#include "engine/physics/dynamics/scaled_corpus_location.h"
 #include "engine/game/game_ctn_block_unit.h"
 #include "engine/game/game_ctn_block_info.h"
 #include <memory>
@@ -140,7 +141,7 @@ public:
     const std::optional<InstanceId> &BlockInstanceId(void) const;
     GmIso4 PlacedLocation(void) const;
     // The rotation of the boxes around its shapes, if it is another one.
-    std::optional<GmMat3> BoundsRotation(void) const;
+    std::optional<ScaledCorpusLocation> ScaledLocation(void) const;
     void SetMobilVerticalOffset(float offset);
     // What TMUnlimiter changed about the block. PlacedLocation follows it and
     // MobilLocation is the game's own; the start point moves only when the

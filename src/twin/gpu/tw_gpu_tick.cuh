@@ -50,6 +50,7 @@ __device__ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, std
     race::TwRaceRespawns(*P.race, s, race::TwCtlRespawnField(control), CarOf(P, s).restAbsorb, ev,
                          model::RaceClipsAtRespawn<race::TwRaceMap>{*P.clips, *P.race, s});
     model::SetOldFeedback(*P.clips, s, in);
+    if ((CarOf(P, s).changes & model::kCarMagnets) != 0u) model::PullByMagnets(CarOf(P, s), s, race::TwBodyRot(*P.race, s), in);
     if (P.clips->blocks != nullptr && P.clips->blocks->triggerSurfaceCount != 0u)
         *lost += MeetMovingTriggers(*P.clips->blocks, ShapesNow(P, s), *P.race, s, race::TwBodyRot(*P.race, s), ev);
 }
@@ -155,6 +156,7 @@ __device__ inline void RunTick(const DevPacks &P, model::TwinState &s, std::uint
     in.brake = ti.brake;
     in.steer = ti.steer;
     in.tickMs = s.tickMs;
+    if (P.clips != nullptr) model::MissControls(s, in);
     std::uint32_t n = step::FvSubstepCount(s, step::kTickDt);
     if (n == 0u) n = 1u;
     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - b0);

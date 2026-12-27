@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "engine/core/gm_types.h"
@@ -20,7 +21,14 @@
 // which action leads from which state to which. An engine only follows a few
 // numbers per car (RaceClipProgress) and looks the rest up.
 
+// A car that triggers can put in place of the race's own.
+struct RaceCarChoice {
+    std::string name;
+    VehicleSimulationDefinition vehicle;
+};
+
 struct RaceClipPlan {
+    // First each car as it is made, in the order of RaceCarSetup::car.
     std::vector<RaceCarSetup> setups;
     // What each action does besides the setup. A clip's action has its number.
     std::vector<RaceCarSideEffects> sideEffects;
@@ -30,6 +38,11 @@ struct RaceClipPlan {
     // out again, RaceCarUpdate::NoBody without. What a map changes behind that
     // in the same action only reaches the body with the car's next forces.
     std::vector<std::uint32_t> bodySetup;
+    // What that action does to the car on the way there, for each entry of
+    // nextSetup: other cars (a range of `carChanges`), free wheeling. Empty
+    // when no action does any of it.
+    std::vector<RaceCarChanges> carChangesOfAction;
+    std::vector<std::uint8_t> carChanges;
     bool changesScale = false;  // whether any setup has another scale than 1
     bool hasMagnets = false;
     bool strongMagnetsOf13 = false;  // MagnetGravity
@@ -47,6 +60,8 @@ struct RaceClipPlan {
     std::vector<RaceTriggerGroup> groups;
     // The point of the car that has to be in a box: this far above its origin.
     float carPointHeight = 0.0f;
+    // The same for each setup, when they are not all the same car.
+    std::vector<float> carPointHeightOfSetup;
 
     // The game looks at all of this once per drawn frame, so a clip starts up
     // to a frame after the car could start it. One entry for each time
@@ -74,6 +89,9 @@ struct RaceClipPlan {
     bool WaitsForStart() const {
         return !boxes.empty() || scripts != nullptr;
     }
+    // Whether a car gets its own parameters back before the game's reset at a
+    // respawn, which takes the gravity of the first tick from them.
+    bool resetsBeforeRespawn = false;
     RaceClipTables Tables() const;
     std::int32_t ClipAt(const GmVec3 &position) const;
 
@@ -97,13 +115,27 @@ bool RaceClipsUseMagnets(const TMUnlimiterClips &clips,
 // the car in these clips of a map of version 1.3.
 bool TMUnlimiter1302RunsClipsDifferently(const TMUnlimiterClips &clips);
 
+// Whether version 2.0 (EMapWorld::TMUnlimiter20) does something else to the car
+// in these clips of a map of an older version.
+bool TMUnlimiter20RunsClipsDifferently(const TMUnlimiterClips &clips);
+
+// Whether triggers of these clips ask for other tunings of a car.
+bool RaceClipsChangeTuning(const TMUnlimiterClips &clips);
+
+// The names of the cars that triggers of these clips ask for and may have.
+std::vector<std::string> CarsOfRaceClips(const TMUnlimiterClips &clips);
+
 // A number that differs between maps whose clips or triggers do; never 0.
 std::uint64_t RaceClipsFingerprint(const TMUnlimiterClips &clips);
 
-// An inactive plan when nothing changes the car. The cells are the map's.
+// An inactive plan when nothing changes the car. The cells are the map's. The
+// race starts with `vehicle`; RaceCarSetup::car is 0 for it and else one more
+// than the number in `otherCars`.
 RaceClipPlan BuildRaceClipPlan(const TMUnlimiterClips &clips,
                                ETMUnlimiterVersion version, EMapWorld world,
                                const GmVec3 &cellSize,
-                               const VehicleSimulationDefinition &vehicle);
+                               const VehicleSimulationDefinition &vehicle,
+                               const std::string &vehicleName = {},
+                               const std::vector<RaceCarChoice> &otherCars = {});
 
 #endif

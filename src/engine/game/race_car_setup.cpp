@@ -232,8 +232,14 @@ enum Parameter : std::uint16_t {
     ResetGravityAxes = 259,
     FirstDayTime = 453,
     LastDayTime = 456,
+    SetTuningByNumber = 457,
+    SetTuningByName = 458,
     ResetTuningNumbers = 460,
+    ResetTuning = 461,
+    ResetTransform = 462,
     ResetCar = 463,
+    DisableFreeWheeling = 464,
+    EnableFreeWheeling = 465,
 };
 
 // "Reset" has a number of its own for each parameter: 30 to 55 for the first
@@ -354,8 +360,9 @@ bool SameRaceCar(const RaceCarSetup &a, const RaceCarSetup &b) {
     const auto same = [&](const auto &entry) {
         return entry.of(left.tuning) == entry.of(right.tuning);
     };
-    return a.magnets == b.magnets && a.strongMagnets == b.strongMagnets &&
-            Same(a.gravity, b.gravity) &&
+    return a.car == b.car && a.tuningNumber == b.tuningNumber &&
+           a.magnets == b.magnets && a.strongMagnets == b.strongMagnets &&
+           Same(a.gravity, b.gravity) &&
            Bits(a.linearSpeedCap) == Bits(b.linearSpeedCap) &&
            Bits(a.scale) == Bits(b.scale) &&
            std::all_of(std::begin(Reals), std::end(Reals),
@@ -391,11 +398,39 @@ RaceCarSetup AnyRaceCar() {
 namespace {
 
 bool Apply(const TMUnlimiterParameterChange &change,
-           const RaceCarSetup &original, RaceCarSetup &car,
-           RaceCarSideEffects &effects, bool &updatesBody) {
+           const std::vector<RaceCarModel> &cars, RaceCarSetup &car,
+           RaceCarSideEffects &effects, std::vector<std::uint32_t> &carChanges,
+           bool &updatesBody) {
     using Operation = ETMUnlimiterParameterOperation;
     const std::uint16_t number = change.parameter;
+    // The values of the tuning in use are what resets and factors start from.
+    RaceCarSetup original = cars[car.car].original;
+    if (car.tuningNumber != 0u) {
+        original.tuning = cars[car.car].tunings->tunings[car.tuningNumber - 1u]
+                                  .tuning;
+        original.tuningNumber = car.tuningNumber;
+    }
     ReplayVehicleTuningDefinition from = original.tuning;
+    const auto useTuning = [&](std::size_t index) {
+        const VehicleTuningSet *set = cars[car.car].tunings.get();
+        if (set == nullptr || index >= set->tunings.size()) return;
+        car.tuning = set->tunings[index].tuning;
+        car.tuningNumber = index == set->active
+                ? 0u
+                : static_cast<std::uint32_t>(index) + 1u;
+        updatesBody = true;
+    };
+    // The new car comes as it is made; only the map's gravity stays.
+    const auto changeTo = [&](std::uint32_t model) {
+        if (model == car.car) return;
+        const GmVec3 gravity = car.gravity;
+        car = cars[model].original;
+        car.car = model;
+        car.gravity = gravity;
+        carChanges.push_back(model);
+        updatesBody = true;
+        effects.freeWheeling = ERaceCarFreeWheeling::Stays;
+    };
 
     std::uint16_t parameter = 0u;
     if (ResetBy(number, &parameter)) {
@@ -424,9 +459,9 @@ bool Apply(const TMUnlimiterParameterChange &change,
     }
     if (const auto *curve = Find(Curves, number)) {
         if (change.operation == Operation::Set) {
-            if (change.curve == nullptr) return false;
-            curve->of(car.tuning) = *change.curve;
-        } else if (change.operation == Operation::Multiply) {
+            curve->of(car.tuning) = change.curve;
+        }
+        if (change.operation == Operation::Multiply) {
             Multiply(curve->of(from), change.value, curve->of(car.tuning));
         }
         return true;
@@ -475,7 +510,8 @@ bool Apply(const TMUnlimiterParameterChange &change,
         return true;
     case ResetEverything:
         if (change.operation == Operation::None) {
-            car = original;
+            changeTo(0u);
+            car = cars.front().original;
             updatesBody = true;
         }
         return true;
@@ -483,14 +519,63 @@ bool Apply(const TMUnlimiterParameterChange &change,
         if (change.operation == Operation::None) car.gravity = original.gravity;
         return true;
     case ResetCar:
+        if (change.operation == Operation::None) {
+            changeTo(0u);
+            const RaceCarSetup &first = cars.front().original;
+            car.tuning = first.tuning;
+            car.tuningNumber = 0u;
+            car.linearSpeedCap = first.linearSpeedCap;
+            car.scale = first.scale;
+            updatesBody = true;
+        }
+        return true;
     case ResetTuningNumbers:
         if (change.operation == Operation::None) {
-            const float cap = car.linearSpeedCap;
             car.tuning = original.tuning;
-            car.linearSpeedCap =
-                    number == ResetCar ? original.linearSpeedCap : cap;
-            if (number == ResetCar) car.scale = original.scale;
             updatesBody = true;
+        }
+        return true;
+    case ResetTuning:
+        if (change.operation == Operation::None) {
+            car.tuning = cars[car.car].original.tuning;
+            car.tuningNumber = 0u;
+            updatesBody = true;
+        }
+        return true;
+    case SetTuningByNumber:
+        if (change.operation == Operation::None) useTuning(change.natural);
+        return true;
+    case SetTuningByName:
+        if (change.operation == Operation::None &&
+            cars[car.car].tunings != nullptr) {
+            const auto &tunings = cars[car.car].tunings->tunings;
+            const auto named = std::find_if(
+                    tunings.begin(), tunings.end(), [&](const auto &tuning) {
+                        return tuning.name == change.text;
+                    });
+            useTuning(static_cast<std::size_t>(named - tunings.begin()));
+        }
+        return true;
+    case ResetTransform:
+        if (change.operation == Operation::None) changeTo(0u);
+        return true;
+    case ChangeCarParameter:
+        if (change.operation == Operation::None) {
+            // A name that is not among the map's cars does nothing.
+            for (std::uint32_t model = 0u; model < cars.size(); ++model) {
+                if (cars[model].name == change.text) {
+                    changeTo(model);
+                    break;
+                }
+            }
+        }
+        return true;
+    case DisableFreeWheeling:
+    case EnableFreeWheeling:
+        if (change.operation == Operation::None) {
+            effects.freeWheeling = number == EnableFreeWheeling
+                    ? ERaceCarFreeWheeling::Starts
+                    : ERaceCarFreeWheeling::Ends;
         }
         return true;
     // Only seen or heard.
@@ -510,11 +595,13 @@ bool Apply(const TMUnlimiterParameterChange &change,
 }  // namespace
 
 bool ApplyParameter(const TMUnlimiterParameterChange &change,
-                    const RaceCarSetup &original, RaceCarSetup &car,
+                    const std::vector<RaceCarModel> &cars, RaceCarSetup &car,
                     RaceCarSideEffects &effects,
+                    std::vector<std::uint32_t> &carChanges,
                     std::optional<RaceCarSetup> &body) {
     bool updatesBody = false;
-    const bool simulated = Apply(change, original, car, effects, updatesBody);
+    const bool simulated =
+            Apply(change, cars, car, effects, carChanges, updatesBody);
     if (updatesBody) body = car;
     return simulated;
 }

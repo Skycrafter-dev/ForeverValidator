@@ -522,6 +522,14 @@ void CSceneVehicleCar::ResetSolidFeedback(void) {
   solid->Physical().Parameters().linearFluidFriction = 0.0f;
 }
 
+void CSceneVehicleCar::ContinueFrom(const CSceneVehicleCar &other) {
+  frameHistory.physicsPrevious.Set(other.frameHistory.physicsPrevious);
+  frameHistory.physicsCurrent.Set(other.frameHistory.physicsCurrent);
+  frameHistory.asyncPrevious.Set(other.frameHistory.asyncPrevious);
+  frameHistory.asyncCurrent.Set(other.frameHistory.asyncCurrent);
+  raceClockMs = other.raceClockMs;
+}
+
 void CSceneVehicleCar::VehicleReset() {
   ResetPlayerControls();
   CSceneVehicle::VehicleReset();

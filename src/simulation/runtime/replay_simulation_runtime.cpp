@@ -240,6 +240,10 @@ std::uint64_t HashVehicle(
         hash.Add(vehicle.raceClips.started);
         hash.Add(vehicle.raceClips.crossing);
         hash.Add(vehicle.raceClips.waited);
+        if (vehicle.missesControls) hash.Add(true);
+        for (const std::uint16_t setup : vehicle.parkedSetups) {
+            hash.Add(setup);
+        }
     }
     if (!vehicle.scripts.memory.empty()) {
         hash.AddVector(vehicle.scripts.memory);
@@ -385,6 +389,37 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         return 1u + static_cast<std::uint32_t>(found.second - found.first);
     }
 
+    // What the player did in the tick, and the frames drawn before its physics.
+    void BeforePhysics(const ReplayControlTick &tick,
+                       ReplaySimulationStepExecution &execution) {
+        std::uint32_t respawns = tick.actions.respawnAtCheckpointCount;
+        const auto respawn = [&] {
+            if (vehicle.Respawn(tick.timeMs, body)) {
+                ++execution.respawnExecutedCount;
+                race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
+            }
+        };
+        if (vehicle.HearsInputs()) {
+            for (std::uint32_t index = 0u; index < tick.scriptInputs.count;
+                 ++index) {
+                const ReplayScriptInput &input =
+                        tick.scriptInputs.inputs[index];
+                const bool handled =
+                        vehicle.RunScriptInput(input, tick.timeMs, body);
+                if (input.kind == ReplayScriptInputKind::Respawn &&
+                    input.value != 0 && respawns != 0u) {
+                    --respawns;
+                    if (!handled) respawn();
+                }
+            }
+        }
+        for (; respawns != 0u; --respawns) respawn();
+        if (!vehicle.HasRaceClips()) return;
+        vehicle.RunScriptFrames(tick.timeMs, body,
+                                FramesAfter(tick.timeMs - tick.periodMs));
+        environment.SetGravity(vehicle.Gravity());
+    }
+
     void AfterScriptedStep(const ReplayControlTick &tick,
                            ReplaySimulationStepExecution &execution) {
         vehicle.SteppedForScripts(body);
@@ -420,7 +455,10 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         const std::vector<CPlugTree *> &shapes = vehicle.CollisionModel().ShapesInArchiveOrder();
         contactCheckBodies.push_back({body.Dyna().CurrentState().rotationQuat,
                                       body.Dyna().CurrentState().position,
-                                      vehicle.CarScale()});
+                                      vehicle.CarScale(),
+                                      world.BlockClockMs(),
+                                      static_cast<std::uint32_t>(
+                                              vehicle.CarNumber())});
         const std::size_t first = contactCheckShapes.size();
         GmIso4 identity;
         identity.SetIdentity();
@@ -556,7 +594,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
 }
 
 void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
-        void) noexcept {
+        OptimizedCpuMeshSidecars *kept) noexcept {
     State &state = *state_;
     state.optimizedCpuStaticTransforms.reset();
     if (!forevervalidator::simulation::UsesOptimizedCpuFoundation(
@@ -572,7 +610,7 @@ void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
     try {
         auto transforms =
                 std::make_unique<OptimizedCpuStaticSurfaceTransformCache>();
-        if (transforms->TryRebuild(state.world.CollisionZone())) {
+        if (transforms->TryRebuild(state.world.CollisionZone(), kept)) {
             state.optimizedCpuStaticTransforms = std::move(transforms);
         }
     } catch (const std::bad_alloc &) {
@@ -627,21 +665,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.vehicle.RunScriptInputs(tick, state.body);
-        state.vehicle.RunScriptFrames(
-                tick.timeMs, state.body,
-                state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     state.BeginContactChecks();
     state.world.Step();
@@ -710,21 +734,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.vehicle.RunScriptInputs(tick, state.body);
-        state.vehicle.RunScriptFrames(
-                tick.timeMs, state.body,
-                state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     state.BeginContactChecks();
     if (state.optimizedCpuStaticTransforms != nullptr &&
@@ -813,21 +823,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    for (std::uint32_t respawnIndex = 0u;
-         respawnIndex < tick.actions.respawnAtCheckpointCount;
-         ++respawnIndex) {
-        if (state.vehicle.Respawn(tick.timeMs, state.body)) {
-            ++execution.respawnExecutedCount;
-            state.race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
-        }
-    }
-    if (state.vehicle.HasRaceClips()) {
-        state.vehicle.RunScriptInputs(tick, state.body);
-        state.vehicle.RunScriptFrames(
-                tick.timeMs, state.body,
-                state.FramesAfter(tick.timeMs - tick.periodMs));
-        state.environment.SetGravity(state.vehicle.Gravity());
-    }
+    state.BeforePhysics(tick, execution);
 
     if (state.definition->optimizedCpuStadiumSpecializationsEnabled) {
         state.optimizedCpuVehicleForces.BeginTick(
@@ -1139,12 +1135,24 @@ const std::vector<GmIso4> &ReplaySimulationRuntime::ContactCheckShapes() const {
     return state_->contactCheckShapes;
 }
 
+std::uint32_t ReplaySimulationRuntime::BlockClockMs() const {
+    return state_->world.BlockClockMs();
+}
+
 float ReplaySimulationRuntime::CarScale() const {
     return state_->vehicle.CarScale();
 }
 
+std::uint32_t ReplaySimulationRuntime::CarNumber() const {
+    return static_cast<std::uint32_t>(state_->vehicle.CarNumber());
+}
+
 std::size_t ReplaySimulationRuntime::ContactCheckShapeCount() const {
-    return state_->vehicle.CollisionModel().ShapesInArchiveOrder().size();
+    // Of the car the checks were made with; another one may have come since.
+    return state_->contactCheckBodies.empty()
+                   ? 0u
+                   : state_->contactCheckShapes.size() /
+                             state_->contactCheckBodies.size();
 }
 
 std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::CurrentWheelShapes() const {

@@ -1821,14 +1821,15 @@ void CGameCtnChallenge::AddBlockToAddList(
 
 CGameCtnBlock *CGameCtnChallenge::GetBlockFromAddList(void) {
     if (blocksToAdd.empty()) return nullptr;
-    return CreatesLastBlockFirst(world_) ? &blocksToAdd.back().get()
-                                         : &blocksToAdd.front().get();
+    return CreatesLastBlockFirst(world_, tmUnlimiter_.version)
+                   ? &blocksToAdd.back().get()
+                   : &blocksToAdd.front().get();
 }
 
 
 void CGameCtnChallenge::RemoveBlockFromAddList(void) {
     if (blocksToAdd.empty()) return;
-    if (CreatesLastBlockFirst(world_)) {
+    if (CreatesLastBlockFirst(world_, tmUnlimiter_.version)) {
         blocksToAdd.pop_back();
     } else {
         blocksToAdd.pop_front();

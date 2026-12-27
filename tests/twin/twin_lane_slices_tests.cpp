@@ -170,6 +170,7 @@ struct RespTick { unsigned contacts; };
 struct CarTickIn { float gas, brake, steer; unsigned tickMs; };
 struct ToyClips { unsigned seed; };   // (a map's clips: something at each tick's end)
 inline void EndClipTick(const ToyClips &c, TwinState &s, unsigned rotation) { s.hash = Mix(Mix(s.hash, c.seed), rotation); }
+inline void MissControls(const TwinState &, CarTickIn &) {}
 }  // namespace tw::model
 namespace tw::step {
 constexpr float kTickDt = 0.01f;

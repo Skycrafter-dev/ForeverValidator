@@ -83,7 +83,7 @@ StaticSolidPrototype PlacedSolid(const ReplaySceneBlockPlacement &placement,
 // What the block's change gives each of its models, beside the solid.
 void SetChange(const ReplaySceneBlockPlacement &placement,
                StaticSceneModel &model) {
-    model.SetBoundsRotation(placement.BoundsRotation());
+    model.SetScaledLocation(placement.ScaledLocation());
     if (const std::optional<TMUnlimiterBlockChange> &change =
                 placement.Block().Change()) {
         model.SetForwardLength(TMUnlimiterForwardLength(*change));
@@ -115,6 +115,11 @@ bool AddCompositeModel(
     StaticSceneModel model(std::move(prototype), worldIso, purpose);
     model.SetProvenance(std::move(provenance));
     SetChange(placement, model);
+    // Version 2.0 leaves the size of the helper alone.
+    if (purpose == StaticScenePurpose::Helper && placement.Block().Change() &&
+        placement.Block().Change()->version == ETMUnlimiterVersion::V20) {
+        model.SetScaledLocation(std::nullopt);
+    }
     return models.Add(std::move(model));
 }
 
@@ -185,6 +190,7 @@ bool AddCheckpointTriggerModel(
     model.SetItemProperties(placement.CheckpointTriggerProperties());
     model.SetCheckpoint(placement.CheckpointIdentity(),
                         placement.BlockSpawnIso());
+    model.SetScaledLocation(placement.CheckpointTriggerScaledLocation());
     const std::optional<TMUnlimiterBlockChange> &change =
             placement.Block().Change();
     if (change.has_value() && change->motion != nullptr) {

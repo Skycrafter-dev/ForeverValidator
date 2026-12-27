@@ -487,7 +487,8 @@ CSceneVehicleCar::ComputeGearedWheelSideForce(
     result.sideLimit = maxStaticSideForce;
     result.sideRequested = std::fabs(requestedSideForce);
     requestedSideForce =
-        SignNonNegative(requestedSideForce) * clippedSideForceMagnitude;
+        SignOfDriveSideForce(requestedSideForce) *
+        clippedSideForceMagnitude;
     result.slipped = true;
   }
 

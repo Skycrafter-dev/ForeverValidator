@@ -114,6 +114,9 @@ bool CompileMovingBlocks(const CudaHostScene &scene, const CudaHostStaticConfigu
                 tri.v[3 * corner + 1] = v.y;
                 tri.v[3 * corner + 2] = v.z;
             }
+            tri.n[0] = source.normal.x;
+            tri.n[1] = source.normal.y;
+            tri.n[2] = source.normal.z;
             const std::uint16_t local = source.material.Index();
             tri.material = local < s.materialCount ? scene.materials[s.firstMaterial + local] : 0u;
             if (tri.material > w::kModelTriMaterialMask) return refuse("an unknown material");

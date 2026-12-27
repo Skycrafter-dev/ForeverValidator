@@ -1,6 +1,7 @@
 #ifndef TMNF_REPLAY_VEHICLE_SIMULATION_H
 #define TMNF_REPLAY_VEHICLE_SIMULATION_H
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -27,14 +28,20 @@ enum class ReplayVehiclePreparationResult {
 class ReplayVehicleSimulation : private RaceWaypointObserver,
                                 private CSceneVehicleCarContactObserver {
 public:
-    const ReplayVehicleCollisionModel &CollisionModel() const { return collisionModel_; }
+    const ReplayVehicleCollisionModel &CollisionModel() const {
+        return vehicle_->collisionModel;
+    }
     struct RuntimeClone {
         CSceneVehicleCar::RuntimeClone car;
         ReplayVehicleWheelSurfaces::RuntimeClone wheelSurfaces;
         RaceClipProgress raceClips;
+        std::uint32_t carNumber = 0u;  // of the setup in raceClips
         float carScale = 1.0f;  // of the setup in raceClips
         GmVec3 gravity{0.0f, -10.0f, 0.0f};
         std::optional<std::uint32_t> raceStartTimeMs;
+        bool missesControls = false;
+        // For each car that is not in the race now, the setup it was left in.
+        std::array<std::uint16_t, MaximumRaceCars> parkedSetups{};
         ReplayVehicleScripts::RuntimeClone scripts;
     };
     explicit ReplayVehicleSimulation(CTrackManiaRace &race);
@@ -53,10 +60,11 @@ public:
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
-    // Tells the map's scripts what the player did in the tick, before the
-    // frame.
-    void RunScriptInputs(const ReplayControlTick &tick,
-                         ReplayVehicleBody &body);
+    // Whether the map's scripts are told what the player does.
+    bool HearsInputs() const;
+    // Whether a script did what the game would do then in the game's place.
+    bool RunScriptInput(const ReplayScriptInput &input, std::uint32_t timeMs,
+                        ReplayVehicleBody &body);
     // Maps that are followed frame by frame (RaceClipPlan::scripts): the game
     // runs their scripts and triggers once it has given the car the input of
     // the next tick, and has done a respawn, before that tick's physics.
@@ -88,12 +96,11 @@ public:
     std::uint32_t SetupNumber() const { return raceClipProgress_.setup; }
     void SetGravity(const GmVec3 &gravity) { gravity_ = gravity; }
     // A parameter set, at once. It gives the gravity a value along x, y or z
-    // with the bits 0 to 2 of `axes`.
-    void RunAction(std::uint32_t action, std::uint32_t axes,
+    // with the bits 0 to 2 of `axes`. Whether another car came.
+    bool RunAction(std::uint32_t action, std::uint32_t axes,
                    ReplayVehicleBody &body);
     // From the numbers that the scripts have written.
     void UpdateBodyForScripts();
-    // Whether the map's scripts did something that is not simulated.
     void SteppedForScripts(ReplayVehicleBody &body) {
         if (scripts_ != nullptr) scripts_->Stepped(body);
     }
@@ -101,6 +108,7 @@ public:
     std::uint32_t TakeScriptRespawns() {
         return scripts_ != nullptr ? scripts_->TakeOwnRespawns() : 0u;
     }
+    // Whether the map's scripts did something that is not simulated.
     bool ScriptsStopped() const {
         return scripts_ != nullptr && scripts_->Stopped();
     }
@@ -111,7 +119,10 @@ public:
         return HasRaceClips() ? CurrentSetup().scale : 1.0f;
     }
 
-    CSceneVehicleCar &Car() { return car_; }
+    // The one that is in the race now: triggers can put another in its place.
+    CSceneVehicleCar &Car() { return vehicle_->car; }
+    // 0 for the race's own, else one more than in the definition's otherCars.
+    std::size_t CarNumber() const;
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
     std::optional<u32> FinishTimeMs() const;
     RuntimeClone CaptureRuntimeClone() const;
@@ -131,9 +142,41 @@ private:
         float rollingRadius = 0.0f;
     };
 
+    // One of the race's cars with all that belongs to it.
+    struct Vehicle {
+        ~Vehicle();
+
+        CSceneVehicleCar car;
+        CSceneVehicleCarTuning tuning;
+        CSceneVehicleTunings tuningContainer;
+        CSceneVehicleStruct vehicleStruct;
+        ReplayVehicleTuningInstallation tuningInstallation;
+        ReplayVehicleWheelSurfaces wheelSurfaces;
+        ReplayVehicleMaterials materials;
+        ReplayVehicleTurboSound turboSound;
+        ReplayVehicleCollisionModel collisionModel;
+        std::vector<WheelSize> wheelSizes;  // of the car as it starts
+        // While another car is in the race.
+        std::unique_ptr<CPlugTree> parkedTree;
+    };
+
+    static std::unique_ptr<Vehicle> NewVehicle();
+    ReplayVehiclePreparationResult StartVehicle(
+            const ReplaySimulationDefinition &definition,
+            const VehicleSimulationDefinition &vehicleDefinition,
+            const ReplayControlTick &tick,
+            ReplayVehicleBody &body,
+            bool staticSceneReady);
+    // Puts a car in the place of the one in the race, as it was left. The
+    // caller gives it its state.
+    void Exchange(std::size_t number) noexcept;
+    std::size_t CarOf(const RuntimeClone &clone) const noexcept;
+    // Turns the car in the race into another one that drives on from there.
+    void ChangeCar(std::size_t number, ReplayVehicleBody &body);
     void InstallActiveTuning();
     void PrepareRaceClips(const RaceClipPlan &plan);
     void InstallCurrentSetup() noexcept;
+    void InstallSetup(std::size_t number) noexcept;
     void InstallScriptTuning(std::uint32_t setup);
     // The step that scripts are called in from now on.
     void BeginScripts(std::uint32_t timeMs, ReplayVehicleBody &body);
@@ -141,13 +184,19 @@ private:
                                   ReplayVehicleBody &body) const;
     void OnWaypoint(RaceWaypoint waypoint, u32 raceBlockId) override;
     bool TakeContact(CHmsPhysicalContact &contact) override;
+    // The height of the centre of mass of the car with the installed setup.
+    float CenterHeight() noexcept;
     void SetWheelScale(float scale) noexcept;
     // Works the car's body out from a setup.
     void UpdateBody(std::uint32_t setup) noexcept;
-    void ResetRaceClips();
+    // Whether another car took the place of the one in the race.
+    bool DrawFrame(std::uint32_t timeMs, ReplayVehicleBody &body);
+    void PutCars(const RaceCarUpdate &update, ReplayVehicleBody &body);
+    void FinishUpdate(const RaceCarUpdate &update);
+    void StartScripts(const ReplayControlTick &tick, ReplayVehicleBody &body);
+    void ResetRaceClips(ReplayVehicleBody &body);
     void TurnMagnets(ReplayVehicleBody &body);
-    CSceneVehicleCarTuning &TuningOf(std::uint32_t setup) noexcept;
-    CSceneVehicleCarTuning &CurrentTuning() noexcept;
+    CSceneVehicleCarTuning &TuningOf(std::size_t setup) noexcept;
     const CSceneVehicleCarTuning &CurrentTuning() const noexcept;
     void ApplyControls(const ReplayVehicleControlState &controls);
     void ApplyTransitionActions(const ReplayControlTick &tick,
@@ -155,11 +204,12 @@ private:
     void ApplyWheelMaterialFromTuning();
 
     CTrackManiaRace &race_;
-    CSceneVehicleCar car_;
-    CSceneVehicleCarTuning tuning_;
-    CSceneVehicleTunings tuningContainer_;
-    CSceneVehicleStruct vehicleStruct_;
-    ReplayVehicleTuningInstallation tuningInstallation_;
+    // The race's own car first.
+    std::vector<std::unique_ptr<Vehicle>> vehicles_;
+    Vehicle *vehicle_ = nullptr;  // the one in the race
+    std::array<std::uint16_t, MaximumRaceCars> parkedSetups_{};
+    std::size_t installedSetup_ = 0u;  // of the car in the race
+    ReplayVehicleBody *body_ = nullptr;
     const RaceClipPlan *raceClips_ = nullptr;
     std::vector<std::unique_ptr<ClipTuning>> clipTunings_;
     RaceClipProgress raceClipProgress_{};
@@ -174,11 +224,8 @@ private:
     std::unique_ptr<ClipTuning> scriptTuning_;
     GmVec3 gravity_{0.0f, -10.0f, 0.0f};
     std::optional<std::uint32_t> raceStartTimeMs_;
-    ReplayVehicleWheelSurfaces wheelSurfaces_;
-    ReplayVehicleMaterials materials_;
-    ReplayVehicleTurboSound turboSound_;
-    ReplayVehicleCollisionModel collisionModel_;
-    std::vector<WheelSize> wheelSizes_;  // of the car as it starts
+    bool missesControls_ = false;  // those of the next tick
+    CSceneVehicleCar::SControlInput controls_{};  // of this tick
 };
 
 #endif
