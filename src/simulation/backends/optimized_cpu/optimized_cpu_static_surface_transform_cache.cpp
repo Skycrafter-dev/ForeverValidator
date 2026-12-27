@@ -380,30 +380,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         query.halfExtents.x += margins.mesh;
         query.halfExtents.y += margins.mesh;
         query.halfExtents.z += margins.mesh;
-        const OptimizedCpuStaticMeshPacketCell *const cells =
-                mesh.hierarchy.packetCells;
-        for (std::size_t cellIndex = 0u; cellIndex < mesh.hierarchy.count;) {
-            const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
-            if (!forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
-                        query, cell.bounds)) {
-                cellIndex += cell.subtreeEntryCount;
-                continue;
-            }
-            if (cell.ContainsTriangle()) {
-                OptimizedCpuNearTriangle triangle =
-                        MakeOptimizedCpuNearTriangle(
-                                mesh.triangles->TriangleAt(cell.triangleIndex),
-                                mesh.triangles->PlaneAt(cell.triangleIndex),
-                                mesh.meshIso,
-                                margins);
-                triangle.recordIndex = recordIndex;
-                triangle.cellIndex = static_cast<u32>(cellIndex);
-                if (nearTriangles_.Meets(triangle)) {
-                    nearTriangles_.Add(triangle);
-                }
-            }
-            ++cellIndex;
-        }
+        nearTriangles_.AddMesh(recordIndex, mesh, margins, query);
     }
 }
 

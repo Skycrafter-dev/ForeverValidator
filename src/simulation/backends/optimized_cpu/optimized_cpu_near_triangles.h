@@ -50,14 +50,31 @@ struct alignas(32) OptimizedCpuNearBoxes8 {
     std::array<float, 8u> maximumZ;
 };
 
+// How far off the exact collision with a mesh at some place can be.
+struct OptimizedCpuNearMargins {
+    // Of the mesh as a whole; 0 if its place is no rigid motion, which the
+    // tests here do not allow for.
+    float mesh = 0.0f;
+    // Of its points against each other, per unit of distance; the distance is
+    // that of the queries from the mesh's origin.
+    float point = 0.0f;
+    float reach = 0.0f;
+};
+
 // Triangles in the order of the records and of their meshes' cells, complete
 // for every query inside the region.
 class OptimizedCpuNearTriangleSet {
 public:
     void Clear(void) noexcept;
     void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
-    bool Meets(const OptimizedCpuNearTriangle &triangle) const noexcept;
     void Add(const OptimizedCpuNearTriangle &triangle);
+    // The triangles of a mesh that meet the region. The query is a box around
+    // the region in the mesh's space, with the margin.
+    void AddMesh(
+            u32 recordIndex,
+            const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+            const OptimizedCpuNearMargins &margins,
+            const GmBoxAligned &query);
     bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
 
     std::size_t Size(void) const noexcept { return triangles_.size(); }
@@ -101,29 +118,11 @@ std::size_t FindOptimizedCpuNearContacts(
         u32 *triangleIndices,
         OptimizedCpuPacketTriangle *contacts) noexcept;
 
-// How far off the exact collision with a mesh at some place can be.
-struct OptimizedCpuNearMargins {
-    // Of the mesh as a whole; 0 if its place is no rigid motion, which the
-    // tests here do not allow for.
-    float mesh = 0.0f;
-    // Of its points against each other, per unit of distance; the distance is
-    // that of the queries from the mesh's origin.
-    float point = 0.0f;
-    float reach = 0.0f;
-};
-
 // For queries in this region of the world.
 OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
         const GmIso4 &meshIso,
         const GmVec3 &minimum,
         const GmVec3 &maximum) noexcept;
-
-// The triangle in the world's space.
-OptimizedCpuNearTriangle MakeOptimizedCpuNearTriangle(
-        const OptimizedCpuStaticMeshTriangleData &triangle,
-        const OptimizedCpuStaticMeshTrianglePlane &plane,
-        const GmIso4 &meshIso,
-        const OptimizedCpuNearMargins &margins) noexcept;
 
 // A record that only the ordinary collision handles.
 OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(

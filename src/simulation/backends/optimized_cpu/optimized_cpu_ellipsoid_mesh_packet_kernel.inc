@@ -1121,12 +1121,15 @@ FV_PACKET_TARGET void CollidePairs(
     V8F edgeFeature = zero;
     V8F endFeature = zero;
     Vec3x8 contactPoint = projectedPoint;
+    // The edges do not wait for one another's roots: a lane that an edge has
+    // settled takes no notice of the next.
+    const V8F inReach = remaining;
     for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
         const Vec3x8 &edgeStart = vertices[edgeIndex];
         const Vec3x8 &edgeEnd =
                 vertices[edgeIndex == 2u ? 0u : edgeIndex + 1u];
         const Vec3x8 edgeDirection =
-                Normalize(Subtract(edgeEnd, edgeStart), remaining);
+                Normalize(Subtract(edgeEnd, edgeStart), inReach);
         const Vec3x8 edgeNormal = Cross(edgeDirection, triangleNormal);
         const Vec3x8 fromStart = Subtract(projectedPoint, edgeStart);
         const V8F edgeDistance = Dot(fromStart, edgeNormal);

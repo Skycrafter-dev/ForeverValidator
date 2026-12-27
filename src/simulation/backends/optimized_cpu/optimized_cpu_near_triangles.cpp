@@ -72,13 +72,6 @@ void OptimizedCpuNearTriangleSet::Reset(
     available_ = true;
 }
 
-bool OptimizedCpuNearTriangleSet::Meets(
-        const OptimizedCpuNearTriangle &triangle) const noexcept {
-    return triangle.minimum.x <= maximum_.x && minimum_.x <= triangle.maximum.x &&
-           triangle.minimum.y <= maximum_.y && minimum_.y <= triangle.maximum.y &&
-           triangle.minimum.z <= maximum_.z && minimum_.z <= triangle.maximum.z;
-}
-
 bool OptimizedCpuNearTriangleSet::Covers(
         const GmVec3 &minimum, const GmVec3 &maximum) const noexcept {
     return available_ &&
@@ -191,59 +184,6 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
     return margins;
 }
 
-OptimizedCpuNearTriangle MakeOptimizedCpuNearTriangle(
-        const OptimizedCpuStaticMeshTriangleData &triangle,
-        const OptimizedCpuStaticMeshTrianglePlane &plane,
-        const GmIso4 &meshIso,
-        const OptimizedCpuNearMargins &margins) noexcept {
-    const GmMat3 &rotation = meshIso.rotation;
-    const auto rotated = [&](const GmVec3 &value) {
-        return GmVec3{
-            value.x * rotation.basisX.x + value.y * rotation.basisY.x +
-                    value.z * rotation.basisZ.x,
-            value.x * rotation.basisX.y + value.y * rotation.basisY.y +
-                    value.z * rotation.basisZ.y,
-            value.x * rotation.basisX.z + value.y * rotation.basisY.z +
-                    value.z * rotation.basisZ.z,
-        };
-    };
-    const GmVec3 first = rotated(triangle.vertices[0u]);
-    const GmVec3 second = rotated(triangle.vertices[1u]);
-    const GmVec3 third = rotated(triangle.vertices[2u]);
-    const GmVec3 &origin = meshIso.translation;
-    const GmVec3 minimum = {
-        std::min({first.x, second.x, third.x}),
-        std::min({first.y, second.y, third.y}),
-        std::min({first.z, second.z, third.z}),
-    };
-    const GmVec3 maximum = {
-        std::max({first.x, second.x, third.x}),
-        std::max({first.y, second.y, third.y}),
-        std::max({first.z, second.z, third.z}),
-    };
-    const float size = (maximum.x - minimum.x) + (maximum.y - minimum.y) +
-            (maximum.z - minimum.z);
-    const float pointMargin = margins.point * (margins.reach + size);
-    const float boxMargin = margins.mesh + pointMargin * plane.edgeSlack;
-    OptimizedCpuNearTriangle result;
-    result.margin = margins.mesh + pointMargin * plane.slack;
-    result.minimum = {
-        minimum.x + origin.x - boxMargin,
-        minimum.y + origin.y - boxMargin,
-        minimum.z + origin.z - boxMargin,
-    };
-    result.maximum = {
-        maximum.x + origin.x + boxMargin,
-        maximum.y + origin.y + boxMargin,
-        maximum.z + origin.z + boxMargin,
-    };
-    result.normal = rotated(plane.normal);
-    result.distance = result.normal.x * (first.x + origin.x) +
-            result.normal.y * (first.y + origin.y) +
-            result.normal.z * (first.z + origin.z);
-    return result;
-}
-
 OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
         const GmBoxAligned &bounds, u32 recordIndex) noexcept {
     constexpr float Margin = 0.01f;
@@ -263,6 +203,127 @@ OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
     result.recordIndex = recordIndex;
     result.cellIndex = OptimizedCpuNearTriangle::WholeRecord;
     return result;
+}
+
+void OptimizedCpuNearTriangleSet::AddMesh(
+        u32 recordIndex,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuNearMargins &margins,
+        const GmBoxAligned &query) {
+#if FV_NEAR_HAS_X86_PACKET
+    const auto loaded = [](const GmVec3 &value) {
+        return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
+    };
+    // The fourth lane is another field, which may not be a normal number.
+    const __m128 threeLanes = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    const __m128 queryCenter = loaded(query.center);
+    const __m128 queryHalf = loaded(query.halfExtents);
+    const __m128 regionMinimum = loaded(minimum_);
+    const __m128 regionMaximum = loaded(maximum_);
+    const __m128 axisX = loaded(mesh.meshIso.rotation.basisX);
+    const __m128 axisY = loaded(mesh.meshIso.rotation.basisY);
+    const __m128 axisZ = loaded(mesh.meshIso.rotation.basisZ);
+    const __m128 origin = loaded(mesh.meshIso.translation);
+    const auto rotated = [&](const GmVec3 &value) {
+        return _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(_mm_set1_ps(value.x), axisX),
+                           _mm_mul_ps(_mm_set1_ps(value.y), axisY)),
+                _mm_mul_ps(_mm_set1_ps(value.z), axisZ));
+    };
+    const auto sum = [](__m128 value) {
+        const __m128 two = _mm_add_ss(
+                value, _mm_shuffle_ps(value, value, _MM_SHUFFLE(1, 1, 1, 1)));
+        return _mm_cvtss_f32(_mm_add_ss(two, _mm_movehl_ps(value, value)));
+    };
+    const auto stored = [](__m128 value) {
+        alignas(16) float values[4u];
+        _mm_store_ps(values, value);
+        return GmVec3{values[0u], values[1u], values[2u]};
+    };
+
+    const OptimizedCpuStaticMeshPacketCell *const cells =
+            mesh.hierarchy.packetCells;
+    const auto addTriangle = [&](u32 cellIndex) {
+        const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
+        const std::array<GmVec3, 3u> &vertices =
+                mesh.triangles->TriangleAt(cell.triangleIndex).vertices;
+        const OptimizedCpuStaticMeshTrianglePlane &plane =
+                mesh.triangles->PlaneAt(cell.triangleIndex);
+        const __m128 first = _mm_add_ps(rotated(vertices[0u]), origin);
+        const __m128 second = _mm_add_ps(rotated(vertices[1u]), origin);
+        const __m128 third = _mm_add_ps(rotated(vertices[2u]), origin);
+        const __m128 lowest = _mm_min_ps(_mm_min_ps(first, second), third);
+        const __m128 highest = _mm_max_ps(_mm_max_ps(first, second), third);
+        const float pointMargin = margins.point *
+                (margins.reach + sum(_mm_sub_ps(highest, lowest)));
+        const __m128 boxMargin =
+                _mm_set1_ps(margins.mesh + pointMargin * plane.edgeSlack);
+        const __m128 minimum = _mm_sub_ps(lowest, boxMargin);
+        const __m128 maximum = _mm_add_ps(highest, boxMargin);
+        if ((_mm_movemask_ps(_mm_and_ps(
+                     _mm_cmple_ps(minimum, regionMaximum),
+                     _mm_cmple_ps(regionMinimum, maximum))) & 0x7) != 0x7) {
+            return;
+        }
+        const __m128 normal = rotated(plane.normal);
+        OptimizedCpuNearTriangle triangle;
+        triangle.minimum = stored(minimum);
+        triangle.maximum = stored(maximum);
+        triangle.normal = stored(normal);
+        triangle.distance = sum(_mm_mul_ps(normal, first));
+        triangle.margin = margins.mesh + pointMargin * plane.slack;
+        triangle.recordIndex = recordIndex;
+        triangle.cellIndex = cellIndex;
+        Add(triangle);
+    };
+    // The triangles are seldom in the cache yet: a few cells ahead of their
+    // turn, all of them are on their way.
+    std::array<u32, 32u> waiting;
+    std::size_t waitingCount = 0u;
+    static_assert(sizeof(GmBoxAligned) == 6u * sizeof(float));
+    for (std::size_t cellIndex = 0u; cellIndex < mesh.hierarchy.count;) {
+        const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
+        const float *const bounds =
+                reinterpret_cast<const float *>(&cell.bounds);
+        const __m128 distance = _mm_andnot_ps(
+                sign,
+                _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(bounds), threeLanes),
+                           queryCenter));
+        const __m128 reach = _mm_add_ps(
+                _mm_and_ps(_mm_loadu_ps(bounds + 3), threeLanes), queryHalf);
+        if (_mm_movemask_ps(_mm_cmplt_ps(reach, distance)) != 0) {
+            cellIndex += cell.subtreeEntryCount;
+            continue;
+        }
+        if (cell.ContainsTriangle()) {
+            _mm_prefetch(
+                    reinterpret_cast<const char *>(
+                            &mesh.triangles->TriangleAt(cell.triangleIndex)),
+                    _MM_HINT_T0);
+            _mm_prefetch(
+                    reinterpret_cast<const char *>(
+                            &mesh.triangles->PlaneAt(cell.triangleIndex)),
+                    _MM_HINT_T0);
+            waiting[waitingCount++] = static_cast<u32>(cellIndex);
+            if (waitingCount == waiting.size()) {
+                for (const u32 index : waiting) {
+                    addTriangle(index);
+                }
+                waitingCount = 0u;
+            }
+        }
+        ++cellIndex;
+    }
+    for (std::size_t index = 0u; index < waitingCount; ++index) {
+        addTriangle(waiting[index]);
+    }
+#else
+    (void)recordIndex;
+    (void)mesh;
+    (void)margins;
+    (void)query;
+#endif
 }
 
 #undef FV_NEAR_HAS_X86_PACKET
