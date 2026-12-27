@@ -492,10 +492,14 @@ bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
   body.Dyna().GetLocalLinearSpeed(localSpeed);
   TurnMagnets(body);
   const bool hadMagnets = CurrentSetup().magnets;
+  RaceClipBody moved{state.position, state.linearSpeed, state.angularSpeed};
   const RaceCarUpdate update = raceClips_->Advance(
       {state.rotation, state.position},
       localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
-      RaceTimeMs(timeMs), raceClipProgress_, state.linearSpeed);
+      RaceTimeMs(timeMs), raceClipProgress_, moved);
+  state.position = moved.position;
+  state.linearSpeed = moved.speed;
+  state.angularSpeed = moved.spin;
   PutCars(update, body);
   const RaceCarSetup &setup = CurrentSetup();
   if (update.setup && (!setup.magnets || !hadMagnets)) {

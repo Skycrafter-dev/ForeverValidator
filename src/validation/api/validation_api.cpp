@@ -529,6 +529,9 @@ std::vector<TMUnlimiterFeature> NotSimulated(const ReplayFile &replay,
     if (FollowsMapChanges(backend)) {
         contents &= ~static_cast<std::uint32_t>(TMUnlimiterMovingBlocks);
     }
+    if (!FollowsEveryFrame(backend) && RaceClipsHaveScripts(clips)) {
+        contents |= TMUnlimiterScripts;
+    }
     std::vector<TMUnlimiterFeature> features;
     for (const auto &[content, feature] : Features) {
         if ((contents & content) != 0u &&

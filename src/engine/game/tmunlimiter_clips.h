@@ -127,6 +127,8 @@ struct TMUnlimiterClipEffect {
 struct TMUnlimiterClip {
     std::uint32_t clip = 0u;  // index in the race's clips
     std::vector<TMUnlimiterClipEffect> effects;
+    // Version 1.3: what the clip runs instead of effects, race_clip_script.h.
+    std::vector<std::uint8_t> script;
 };
 
 enum class ETMUnlimiterParameterOperation : std::uint8_t {
