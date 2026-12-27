@@ -75,6 +75,21 @@ __global__ void BenchStatsKernel(DevWorld w, const DevWorld *gw, const DetectCas
     }
 }
 
+// A rotation (columns) with one entry of +-1 in each row and column and zeros else: turning a vector with it rounds nothing.
+bool AxesOnly(const float *r) {
+    for (int a = 0; a < 3; ++a) {
+        int col = 0, row = 0;
+        for (int b = 0; b < 3; ++b) {
+            const float c = r[3 * a + b], d = r[3 * b + a];
+            if (c != 0.0f && c != 1.0f && c != -1.0f) return false;
+            col += c != 0.0f;
+            row += d != 0.0f;
+        }
+        if (col != 1 || row != 1) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 CollisionPacks::CollisionPacks() = default;
@@ -93,12 +108,14 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
     if (h.ranks >= (1u << 24)) return *error = "gpu world: more than 2^24 triangles (the candidate list's rank field)", false;
     auto d = std::make_unique<Dev>();
     std::vector<RankN> rankN(h.rank.size());   // plane, RankRef and vertices side by side (Dev::rank holds them; Dev::plane stays empty)
+    std::vector<std::uint32_t> axes(h.iso.size() / 12u);
+    for (std::size_t i = 0; i < axes.size(); ++i) axes[i] = AxesOnly(&h.iso[12u * i]) ? kRankAxes : 0u;
     for (std::size_t r = 0; r < rankN.size(); ++r) {
         for (int a = 0; a < 4; ++a) rankN[r].plane[a] = h.plane[4 * r + a];
         rankN[r].instance = h.rank[r].instance;
         rankN[r].tri = h.rank[r].tri;
         for (int j = 0; j < 9; ++j) rankN[r].v[j] = h.verts[std::size_t(9) * h.rank[r].modelTri + j];
-        rankN[r].modelTri = h.rank[r].modelTri;
+        rankN[r].modelTri = h.rank[r].modelTri | axes[h.rank[r].instance];
     }
     if (!d->qnodes.Put(h.qnodes.data(), sizeof(NodeQ) * h.qnodes.size(), error) ||
         !d->rankBox.Put(h.rankBox.data(), sizeof(RankBox) * h.rankBox.size(), error) ||

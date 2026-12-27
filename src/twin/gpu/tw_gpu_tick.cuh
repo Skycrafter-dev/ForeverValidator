@@ -43,13 +43,16 @@ __device__ __forceinline__ const CarShapesG &ShapesNow(const DevPacks &P, const 
     return P.shapes == nullptr ? P.w.car : P.shapes[s.raceClips.setup];
 }
 // TwinStages::TickBegin's race part: the triggers at the race start come before the respawns.
+// kOnlySetups, here and below: every world's clips change nothing but the car's setup and size (model::OnlySetups, no spheres).
+template <bool kOnlySetups = false>
 __device__ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, std::uint32_t control, model::CarTickIn &in,
                                      race::TwRaceEvents &ev, std::uint32_t *lost) {
     race::TwRaceTickBegin(*P.race, s, control, 0u, s.tickMs + 10u, CarOf(P, s).restAbsorb, ev);
-    if ((control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips(*P.clips, s, race::TwBodyRot(*P.race, s));
+    if ((control & race::kCtlRaceStartReset) != 0u) model::StartRaceClips<kOnlySetups>(*P.clips, s, race::TwBodyRot(*P.race, s));
     race::TwRaceRespawns(*P.race, s, race::TwCtlRespawnField(control), CarOf(P, s).restAbsorb, ev,
                          model::RaceClipsAtRespawn<race::TwRaceMap>{*P.clips, *P.race, s});
     model::SetOldFeedback(*P.clips, s, in);
+    if constexpr (kOnlySetups) return;
     if ((CarOf(P, s).changes & model::kCarMagnets) != 0u) model::PullByMagnets(CarOf(P, s), s, race::TwBodyRot(*P.race, s), in);
     if (P.clips->blocks != nullptr && P.clips->blocks->triggerSurfaceCount != 0u)
         *lost += MeetMovingTriggers(*P.clips->blocks, ShapesNow(P, s), *P.race, s, race::TwBodyRot(*P.race, s), ev);
@@ -73,7 +76,7 @@ __device__ inline void FinishAtTickStart(model::TwinState &s) {
 constexpr bool kInlineDetect = TW_GPU_INLINE_DETECT != 0;   // kInline: the collision inlined too (Detect)
 // K: the car's constants (*P.k, or the same bytes in constant memory: tw_gpu_session.cu). kClips: P may be a map whose
 // clips change the car.
-template <bool kInline = false, bool kClips = false>
+template <bool kInline = false, bool kClips = false, bool kOnlySetups = false>
 __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarForceConsts &K, model::TwinState &s, const model::CarTickIn &in, float h,
                                          model::RespTick &respTick, race::TwRaceEvents &raceEv, GpuContacts &contacts, std::uint32_t *lost,
                                          unsigned long long *clk) {
@@ -87,28 +90,33 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         const std::uint32_t placed = race::TwPlacedRotNext(s);
         model::CarIntegrateR(K, s, f, h, R);
         s.placedRot = placed;
+    } else if constexpr (kOnlySetups) {
+        ForcesIntegrateSetups(K, P.water, *P.race, s, in, h, f);
     } else {
         ForcesIntegrate(K, P.water, *P.race, s, in, h, f);
     }
     const long long t1 = clock64();
+    // the body's rotation after the integration, made once for the collision and the response (neither turns the car)
+    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
     if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
         if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1)
-            Detect(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+            Detect(P.w, s.pos, Rpost, s.absorb, contacts);
         else
-            DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
-    } else if (kClips && P.clips != nullptr && P.clips->blocks != nullptr &&
-               DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, race::TwBodyRot(*P.race, s), contacts)) {
+            DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
+    } else if (kOnlySetups && P.shapes != nullptr) {
+        DetectScaled(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
+    } else if (kClips && !kOnlySetups && P.clips != nullptr && P.clips->blocks != nullptr &&
+               DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, Rpost, contacts)) {
         // (with the blocks that move)
-    } else if (kClips && P.shapes != nullptr) {
-        DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+    } else if (kClips && !kOnlySetups && P.shapes != nullptr) {
+        DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
     } else {
-        DetectAt(P.w, s.pos, race::TwBodyRot(*P.race, s), s.absorb, contacts);
+        DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
     }
     const long long t2 = clock64();
     *lost += contacts.rawLost;
     model::M3 Rw;   // the substep-start pose (CarForceOut::poseRot)
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
-    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
     model::RespOut resp;
     if constexpr (kInline)
         model::RespondR(K, s, Rpost, Rw, contacts.c, contacts.n, respTick, resp);
@@ -131,10 +139,10 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         race::TwRaceOnTriggerHits(*P.race, s, hits, resp.triggerCount, raceEv);
     }
 }
-template <bool kInline = false, bool kClips = false>
+template <bool kInline = false, bool kClips = false, bool kOnlySetups = false>
 __device__ __forceinline__ void RunSubstep(const DevPacks &P, model::TwinState &s, const model::CarTickIn &in, float h, model::RespTick &respTick,
                                         race::TwRaceEvents &raceEv, GpuContacts &contacts, std::uint32_t *lost, unsigned long long *clk) {
-    RunSubstepK<kInline, kClips>(P, CarOf(P, s), s, in, h, respTick, raceEv, contacts, lost, clk);
+    RunSubstepK<kInline, kClips, kOnlySetups>(P, CarOf(P, s), s, in, h, respTick, raceEv, contacts, lost, clk);
 }
 
 // RunTick: `contacts` and `finishStart` are the thread's scratch; *substeps counts the substeps run.

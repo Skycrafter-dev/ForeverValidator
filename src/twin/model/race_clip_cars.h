@@ -45,6 +45,16 @@ struct TwinRaceClips {
     std::uint32_t scriptByteCount = 0u;
 };
 
+// The clips change nothing but the car's setup and size: no other car, none that is not geared, no magnets, no blocks that
+// move, no scripts. The functions below with kOnlySetups leave the rest out, for such a map only (the GPU's lanes have a
+// kernel for them). On the processor: reads the cars.
+inline bool OnlySetups(const TwinRaceClips &clips) {
+    if (clips.models != nullptr || clips.carChangeCount != 0u || clips.magnets != 0u || clips.blocks != nullptr || clips.scriptByteCount != 0u) return false;
+    for (std::uint32_t i = 0u; i < clips.carCount; ++i)
+        if (clips.cars[i].older != kGeared) return false;
+    return true;
+}
+
 // What a clip step reads and changes of a car.
 struct RaceClipCar {
     float pos[3], vel[3], spin[3];
@@ -163,6 +173,7 @@ TW_HD inline void MissControls(const TwinState &s, CarTickIn &in) {
 
 // ReplayVehicleSimulation::RunRaceClips for a car whose race is not completed. True: `car` changed (vel, spin, groundedPrev,
 // magnetPull, freewheel, and pos if `placed`).
+template <bool kOnlySetups = false>
 TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state, RaceClipCar &car) {
     if (clips.clipCount == 0u && clips.groupCount == 0u) return false;   // (a map whose blocks move)
     if (clips.waitsForStart != 0u && state.raceStarted == 0u) return false;
@@ -181,14 +192,14 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     const float speedKmh = race_clips::Dot(pose.rotation.basisZ, body.speed) * 3.6f;
     const std::uint16_t before = state.setup;
     RaceClipProgress progress = ProgressOf(clips, state);
-    const RaceCarUpdate update = AdvanceRaceClips(clips.tables, pose, speedKmh, raceTimeMs, progress, body);
+    const RaceCarUpdate update = AdvanceRaceClips<!kOnlySetups>(clips.tables, pose, speedKmh, raceTimeMs, progress, body);
     SetProgress(clips, state, progress);
     car.replaced = false;
-    car.placed = body.position.x != car.pos[0] || body.position.y != car.pos[1] || body.position.z != car.pos[2];
+    car.placed = !kOnlySetups && (body.position.x != car.pos[0] || body.position.y != car.pos[1] || body.position.z != car.pos[2]);
     car.pos[0] = body.position.x;
     car.pos[1] = body.position.y;
     car.pos[2] = body.position.z;
-    if (clips.models != nullptr) {
+    if (!kOnlySetups && clips.models != nullptr) {
         // The mod raises the car by the centre of mass of each one that comes.
         std::uint32_t model = clips.models[before];
         float raised = 0.0f;
@@ -216,7 +227,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
     car.spin[1] = body.spin.y;
     car.spin[2] = body.spin.z;
     const std::uint32_t pull = car.magnetPull;
-    if ((clips.cars[state.setup].changes & kCarMagnets) == 0u) car.magnetPull = 0u;
+    if (!kOnlySetups && (clips.cars[state.setup].changes & kCarMagnets) == 0u) car.magnetPull = 0u;
     // Mass, centre, inertia and the engine's limit come with the setup: only CSceneVehicleCar::UpdateBodyFromTuning
     // changes them (CompileRaceClipCars checks it). The pair of force scale and damping follows the wheels' contacts of
     // this moment then, and else stays what it was until the car's next forces.
@@ -237,7 +248,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
             car.groundedPrev = prev | kOldFeedback;
         }
     }
-    if (update.carChangeCount != 0u) car.groundedPrev |= kMissesControls;
+    if (!kOnlySetups && update.carChangeCount != 0u) car.groundedPrev |= kMissesControls;
     const std::uint32_t freewheel = car.freewheel;
     if (update.freeWheeling != ERaceCarFreeWheeling::Stays)
         car.freewheel = update.freeWheeling == ERaceCarFreeWheeling::Starts ? 1u : 0u;
@@ -245,6 +256,7 @@ TW_HD inline bool RunRaceClips(const TwinRaceClips &clips, RaceClipState &state,
 }
 
 // rot: the car's rotation (race::TwBodyRot).
+template <bool kOnlySetups = false>
 TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s, const M3 &rot) {
     if (s.raceCompleted != 0u) return;
     RaceClipCar car;
@@ -258,13 +270,13 @@ TW_HD inline void RunRaceClips(const TwinRaceClips &clips, TwinState &s, const M
     car.groundedPrev = s.groundedPrev;
     car.magnetPull = s.magnetPull;
     car.freewheel = s.freewheel;
-    if (!RunRaceClips(clips, s.raceClips, car)) return;
+    if (!RunRaceClips<kOnlySetups>(clips, s.raceClips, car)) return;
     for (int i = 0; i < 3; ++i) s.vel[i] = car.vel[i];
     for (int i = 0; i < 3; ++i) s.angVel[i] = car.spin[i];
     s.groundedPrev = static_cast<std::uint8_t>(car.groundedPrev);
     s.magnetPull = car.magnetPull;
     s.freewheel = static_cast<std::uint8_t>(car.freewheel);
-    if (!car.placed) return;
+    if (kOnlySetups || !car.placed) return;
     for (int i = 0; i < 3; ++i) s.pos[i] = car.pos[i];
     if (car.replaced) StartOtherCar(clips, s);
 }
@@ -282,9 +294,10 @@ TW_HD inline void EndClipTick(const TwinRaceClips &clips, TwinState &s, const M3
 }
 
 // The race-start reset is done: triggers act right before the first race step.
+template <bool kOnlySetups = false>
 TW_HD inline void StartRaceClips(const TwinRaceClips &clips, TwinState &s, const M3 &rot) {
     s.raceClips.raceStarted = 1u;
-    if (clips.waitsForStart != 0u) RunRaceClips(clips, s, rot);
+    if (clips.waitsForStart != 0u) RunRaceClips<kOnlySetups>(clips, s, rot);
 }
 
 // ReplayVehicleSimulation::Respawn after the car is placed (race::TwRaceRespawns). Version 2.0 gives the car its own

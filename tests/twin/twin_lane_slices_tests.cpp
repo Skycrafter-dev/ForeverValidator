@@ -171,6 +171,8 @@ struct CarTickIn { float gas, brake, steer; unsigned tickMs; };
 struct ToyClips { unsigned seed; };   // (a map's clips: something at each tick's end)
 inline void EndClipTick(const ToyClips &c, TwinState &s, unsigned rotation) { s.hash = Mix(Mix(s.hash, c.seed), rotation); }
 inline void MissControls(const TwinState &, CarTickIn &) {}
+template <bool kOnlySetups>
+void RunRaceClips(const ToyClips &c, TwinState &s, unsigned rotation) { EndClipTick(c, s, rotation); }
 }  // namespace tw::model
 namespace tw::step {
 constexpr float kTickDt = 0.01f;
@@ -219,12 +221,13 @@ inline const model::CarForceConsts &CarOf(const DevPacks &, const model::TwinSta
     static const model::CarForceConsts car{false};
     return car;
 }
+template <bool kOnlySetups>
 inline void BeginClipTick(const DevPacks &P, model::TwinState &s, unsigned control, model::CarTickIn &, race::TwRaceEvents &ev, unsigned *) {
     race::TwRaceTickBegin(*P.race, s, control, false, s.tickMs + 10u, false, ev);
     if (s.raceCompleted == 0u && s.hash % 101u == 0u) s.raceCompleted = ev.raceCompleted = 1u;   // (a finish that comes to the car)
 }
 inline void FinishAtTickStart(model::TwinState &s) { race::TwStoreFinish(s, s.tickMs * 1000000ull - 1u); }
-template <bool kInline, bool kClips = false>
+template <bool kInline, bool kClips = false, bool kOnlySetups = false>
 void RunSubstepK(const DevPacks &, const model::CarForceConsts &, model::TwinState &s, const model::CarTickIn &in, float h, model::RespTick &,
                  race::TwRaceEvents &ev, GpuContacts &, unsigned *, unsigned long long *) {
     emu::now += 20u;
@@ -234,7 +237,7 @@ void RunSubstepK(const DevPacks &, const model::CarForceConsts &, model::TwinSta
     s.hash = Mix(s.hash, bits ^ static_cast<unsigned>(in.steer));
     if (s.raceCompleted == 0u && s.hash % 97u == 0u) s.raceCompleted = ev.raceCompleted = 1u;
 }
-template <bool kInline, bool kClips>
+template <bool kInline, bool kClips, bool kOnlySetups>
 void RunSubstep(const DevPacks &, model::TwinState &, const model::CarTickIn &, float, model::RespTick &, race::TwRaceEvents &,
                        GpuContacts &, unsigned *, unsigned long long *) { std::abort(); }
 }  // namespace tw::gpu::dev
@@ -264,6 +267,7 @@ template <bool Clips>
 struct ToyJobs {
     static constexpr bool kSlices = true;
     static constexpr bool kClips = Clips;
+    static constexpr bool kOnlySetups = false;
     static constexpr int kSaveQuads = 1;
     std::uint32_t count;
     const ToyJob *jobs;

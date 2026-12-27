@@ -96,6 +96,7 @@ template <class F> struct TickInT {
     // A value a lane; read if CarForceConsts::changes. Null: a car no clip changes.
     const float *oldScale = nullptr, *oldDamping = nullptr;
     const float *gravity = nullptr;   // x of every lane, y, z
+    bool otherCars = true;            // false: every car here is geared (CarForceConsts::older)
 };
 template <class F> struct ForceOutT {
     V3L<F> force, torque, posePos;   // force world, torque car frame
@@ -484,7 +485,7 @@ template <class F, class S> TW_INLINE void SteerSlew(const CarForceConsts &k, S 
 // How the car handles (CarForceConsts::older). Only a car that triggers put in place of the Stadium car is not geared, so only
 // a map with clips asks (in.oldScale; on a graphics card the others know so when compiled).
 template <class F> TW_INLINE std::uint32_t Older(const CarForceConsts &k, const TickInT<F> &in) {
-    return in.oldScale != nullptr ? k.older : kGeared;
+    return in.oldScale != nullptr && in.otherCars ? k.older : kGeared;
 }
 
 // --- C6 coasting friction and lateral slowdown (feedback.cpp:264-353) ---------
@@ -888,11 +889,7 @@ TW_INLINE void ContactWheels(const CarForceConsts &k, S &s, Ctx<F> &c, const Tic
     using I = LaneI<F>;
     const I phase = LdI<F>(SF(s.brnPhase));
     const F sideFade = SideFadeL<F>(k, s, c.T, phase);
-    if (!(k.lateralForceScale >= 0.0f)) {   // ApplyModel6ContactWheel returns at once (LM:889-892); not StadiumCar
-        for (int w = 0; w < 4; ++w) Suspension(k, s, c, w, g & NzI<F>(LdI<F>(s.contact[w])));
-        SuspensionTorque(c, g);
-        return;
-    }
+    const bool lateral = k.lateralForceScale >= 0.0f;   // else ApplyModel6ContactWheel returns at once (LM:889-892); not StadiumCar
     V3L<F> leverSum = v3l(F(0.0f), F(0.0f), F(0.0f));
     F count(0.0f);
     I oldSlip[4];
@@ -901,11 +898,13 @@ TW_INLINE void ContactWheels(const CarForceConsts &k, S &s, Ctx<F> &c, const Tic
         const auto cw = g & NzI<F>(LdI<F>(s.contact[w]));
         if (!any(cw)) continue;
         Suspension(k, s, c, w, cw);
+        if (!lateral) continue;
         leverSum = Sel3(cw, leverSum + Ld3At<F>(s.latestPoint, 3 * w), leverSum);
         count = select(cw, count + F(1.0f), count);
         ContactWheel(k, s, c, in, w, slopeA, sideFade, maxSideCurve, cw);
     }
     SuspensionTorque(c, g);
+    if (!lateral) return;
     const auto dm = g & dirt;
     if (any(dm)) DirtSlideAll(k, s, c, in, oldSlip, dm);
     V3L<F> Fp = Ld3<F>(s.prevForce) * F(-k.forceDivisor);
@@ -1978,7 +1977,7 @@ TW_INLINE V3 ToV3(V3L<f32x1> a) { return V3{a.x.v, a.y.v, a.z.v}; }
 TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinState &s, const CarTickIn &in, float h,
                           CarForceOut &out, const M3 &R
 #if defined(__CUDACC__) || defined(__HIPCC__)
-                          , const std::uint8_t *fakeTex = nullptr, bool changes = true
+                          , const std::uint8_t *fakeTex = nullptr, bool changes = true, bool onlySetups = false
 #endif
 ) {
     TickInT<f32x1> inl{f32x1(in.gas), f32x1(in.brake), f32x1(in.steer), i32x1(static_cast<std::int32_t>(in.tickMs))};
@@ -1990,6 +1989,12 @@ TW_INLINE void CarForcesR(const CarForceConsts &k, const WaterZone *water, TwinS
         inl.oldDamping = &in.oldDamping;
         inl.gravity = in.gravity;
     }
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    if (onlySetups) {   // (a map whose clips change nothing but the car's setup and size: race_clip_cars.h OnlySetups)
+        inl.gravity = nullptr;
+        inl.otherCars = false;
+    }
+#endif
     ForceOutT<f32x1> o;
 #if defined(__CUDACC__) || defined(__HIPCC__)
     CarForcesT<f32x1>(k, water, s, inl, f32x1(h), o, detail::ToLane(R), MaskTrue<f32x1>(), fakeTex);

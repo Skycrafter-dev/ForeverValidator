@@ -285,12 +285,25 @@ __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso,
     return L::SetMult(local, carIso);
 }
 
-// The narrow phase's payload: the unit-space contact back to world through FV's c2w / n2w (N::WorldPayload).
+// The narrow phase's payload: the unit-space contact back to world through FV's c2w / n2w (N::WorldPayload, its bits).
+// c2w's column j is mesh (back_j rad_j), and back's rotation is mesh^T ell's (MakeMeshToUnitInv: the transposes in between
+// round nothing). For an instance that only swaps axes (kRankAxes: nearly all blocks) both turns are exact, so the
+// column is ell_j rad_j (n2w's: ell_j / rad_j), without the two products of matrices.
 template <bool kSpheres>
-__device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car, int k, const I3 &mesh, const I3 &back, const V3 &P, const V3 &Nn, const V3 &S, V3 *oP, V3 *oN,
-                                        V3 *oS) {
-    N::WorldPayload<float, bool, kSpheres>(mesh, back, V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]}, V3{car.irad[k][0], car.irad[k][1], car.irad[k][2]}, P,
-                                 Nn, S, w.k.dirEpsSq, oP, oN, oS, &car.sphere[k]);
+__device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car, int k, bool axes, const I3 &ell, const I3 &mesh, const I3 &back, const V3 &P,
+                                        const V3 &Nn, const V3 &S, V3 *oP, V3 *oN, V3 *oS) {
+    const float r[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]}, ir[3] = {car.irad[k][0], car.irad[k][1], car.irad[k][2]};
+    L::M3<float> c2w, n2w;
+    for (int j = 0; j < 3; ++j) {
+        c2w.c[j] = L::Scale(ell.r.c[j], r[j]);
+        n2w.c[j] = L::Scale(ell.r.c[j], ir[j]);
+    }
+    if (__builtin_expect(!axes, 0))
+        for (int j = 0; j < 3; ++j) {
+            c2w.c[j] = L::TDir(mesh.r, L::Scale(back.r.c[j], r[j]));
+            n2w.c[j] = L::TDir(mesh.r, L::Scale(back.r.c[j], ir[j]));
+        }
+    N::WorldPayloadWith<float, bool, kSpheres>(c2w, n2w, mesh, back.t, P, Nn, S, w.k.dirEpsSq, oP, oN, oS, &car.sphere[k]);
 }
 
 __device__ __forceinline__ void FillOutV(model::RespContact &o, const V3 &P, const V3 &Nw, const V3 &S, bool primary, const OutRecG &r, int k) {
@@ -620,7 +633,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
                 if constexpr (kSpheres) {
                     N::SphereTriangle<float> round{};
                     if (car.sphere[k] > 0.0f) {
-                        const float *stored = w.normals + 3u * rd.w;
+                        const float *stored = w.normals + 3u * (rd.w & ~kRankAxes);
                         round = N::SphereTriangleOf<float>(f.m2u, car.sphere[k], V3{stored[0], stored[1], stored[2]});
                     }
                     N::UnitContact<float, bool, true>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn, &round);
@@ -638,7 +651,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
                 if (n >= kMax) { full = true; break; }
             }
             V3 oP, oN, oS;
-            Payload<kSpheres>(w, car, k, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
+            Payload<kSpheres>(w, car, k, (rd.w & kRankAxes) != 0u, ell, IsoOf(w.iso + 12u * inst), f.back, P, Nn, S, &oP, &oN, &oS);
             if (second) {
                 int j = 0;
                 for (; j < np; ++j) {
@@ -809,7 +822,12 @@ __device__ __forceinline__ unsigned FKey(float f) {
 }
 __device__ __forceinline__ float FUnkey(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
 
+// (AMD: called, not copied into the lane runner, which holds nearly all its registers around it)
+#if defined(__HIPCC__)
+__device__ __noinline__ void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+#else
 __device__ inline void Detect(const DevWorld &w, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out) {
+#endif
     DetectT<false>(w, w.car, pos, R, absorb, out, nullptr);
 }
 

@@ -77,4 +77,9 @@ __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const floa
     DetectT<false, true>(w, car, pos, R, absorb, out, nullptr);
 }
 
+__device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                             GpuContacts &out) {
+    DetectT<false>(w, car, pos, R, absorb, out, nullptr);
+}
+
 }  // namespace tw::gpu::dev
