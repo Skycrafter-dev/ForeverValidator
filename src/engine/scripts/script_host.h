@@ -1083,8 +1083,7 @@ private:
             StoreVector(m, m.Argument(1u), race_.CarBox().halfDiagonal);
             break;
         case F::PlayerGetCurrentVehicleId:
-            ReturnText(m, facts_.challenge + challenge_record::Identifiers +
-                                  6u * 8u);
+            ReturnText(m, facts_.carNames + 8u * CarNumber());
             break;
         case F::AnyPlayerIsLocalPlayer: m.Return(1u); break;
         case F::AnyPlayerGetLocalPlayer: m.ReturnObject(object); break;

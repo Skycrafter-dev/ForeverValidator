@@ -1506,6 +1506,16 @@ const CachedJoinedAssets *PrepareJoinedAssets(
     return context.joinedAssets.back().get();
 }
 
+// As maps and scripts know the game's cars.
+const char *GameVehicleName(::ReplayVehicleModel vehicle) {
+    switch (vehicle) {
+    case ::ReplayVehicleModel::DesertCar: return "American";
+    case ::ReplayVehicleModel::RallyCar: return "Rally";
+    case ::ReplayVehicleModel::IslandCar: return "SportCar";
+    default: return ReplayVehicleModelName(vehicle);
+    }
+}
+
 Result<PreparedAssets> PrepareAssets(
         ValidationState &context,
         const ReplayAssetRoute &route,
@@ -1535,11 +1545,12 @@ Result<PreparedAssets> PrepareAssets(
     prepared.mapAssets = mapResult.Value()->repository.get();
     prepared.decorationAssets = decorationResult.Value()->repository.get();
     prepared.vehicleSources = &vehicleResult.Value()->vehicleSources;
+    // A map's list of cars need not have its own.
+    prepared.vehicleName = GameVehicleName(route.vehicleModel);
     for (std::string &name : CarsOfRaceClips(mapInput.Clips())) {
         const ::ReplayVehicleModel model = DecodeReplayVehicleModel(name);
-        if (model == route.vehicleModel) {
-            prepared.vehicleName = std::move(name);
-        } else if (model != ::ReplayVehicleModel::Unknown) {
+        if (model != route.vehicleModel &&
+            model != ::ReplayVehicleModel::Unknown) {
             Result<CachedVehicleAssets *> other = PrepareVehicleAssets(
                     context, model, VehiclePackName(model), identity);
             if (!other) {

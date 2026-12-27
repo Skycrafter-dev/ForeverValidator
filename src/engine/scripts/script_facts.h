@@ -296,12 +296,12 @@ struct ScriptFacts {
     std::uint32_t hostMemory = 0u;  // host_memory
     std::uint32_t tunings = 0u;
     std::uint32_t curves = 0u;  // car_curve, one after another
-    // The materials of the car, vehicle_material::Words each, if scripts ask
-    // for them. Among the constants for each of the race's setups the number of
-    // its car, and for each car the address of the count of its materials with
-    // the number of each and then what they are at first.
-    std::uint32_t materials = 0u;
+    // For each of the race's setups the number of its car.
     std::uint32_t carOfSetups = 0u;
+    // The materials of the car, vehicle_material::Words each, if scripts ask
+    // for them. Among the constants for each car the address of the count of
+    // its materials with the number of each and then what they are at first.
+    std::uint32_t materials = 0u;
     std::uint32_t materialsOfCars = 0u;
     // How many trigger groups the car is in, and for each in the order in which
     // it got into them the number and how many boxes it is in this frame.

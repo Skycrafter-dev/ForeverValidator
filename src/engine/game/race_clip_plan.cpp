@@ -754,6 +754,13 @@ bool ScriptsChangeCar(const TMUnlimiterClips &triggers) {
                    forevervalidator::scripts::HostFunction::PlayerTransform);
 }
 
+bool ScriptsNameCars(const TMUnlimiterClips &triggers) {
+    return ScriptsChangeCar(triggers) ||
+           (triggers.scripts != nullptr &&
+            triggers.scripts->Call(forevervalidator::scripts::HostFunction::
+                                           PlayerGetCurrentVehicleId));
+}
+
 std::vector<bool> UsedParameterSets(const TMUnlimiterClips &triggers) {
     using forevervalidator::scripts::HostFunction;
     const bool byScripts =
@@ -843,7 +850,7 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
     };
     // And one for each car that scripts can ask for.
     std::vector<std::string> carNames;
-    if (ScriptsChangeCar(triggers)) {
+    if (ScriptsNameCars(triggers)) {
         for (const RaceCarModel &car : cars) carNames.push_back(car.name);
     }
     for (const std::string &name : carNames) {

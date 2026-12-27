@@ -510,11 +510,11 @@ std::shared_ptr<const RaceScriptPlan> BuildRaceScriptPlan(
         for (std::uint32_t car = 0u; car < records.size(); ++car) {
             out.Set(facts.materialsOfCars + car * 4u, records[car]);
         }
-        facts.carOfSetups =
-                out.Reserve(static_cast<std::uint32_t>(setups.size()) * 4u);
-        for (std::uint32_t setup = 0u; setup < setups.size(); ++setup) {
-            out.Set(facts.carOfSetups + setup * 4u, setups[setup].car);
-        }
+    }
+    facts.carOfSetups =
+            out.Reserve(static_cast<std::uint32_t>(setups.size()) * 4u);
+    for (std::uint32_t setup = 0u; setup < setups.size(); ++setup) {
+        out.Set(facts.carOfSetups + setup * 4u, setups[setup].car);
     }
     facts.triggerGroupCount =
             static_cast<std::uint32_t>(clips.triggerGroups.size());
