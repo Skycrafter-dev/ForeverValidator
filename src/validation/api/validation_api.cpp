@@ -4981,7 +4981,7 @@ PhysicsSandbox::ReadRenderScene() const noexcept {
 std::uint32_t BlockMotionClock(const PhysicsSandboxSceneView &scene,
                                std::int32_t raceTimeMs) noexcept {
     return scene.blockClockWaitsForStart
-            ? static_cast<std::uint32_t>(std::max(raceTimeMs, 0))
+            ? static_cast<std::uint32_t>(std::max(raceTimeMs + 10, 0))
             : scene.recordedFrames.clockAtStartMs.value_or(0u) +
                     static_cast<std::uint32_t>(raceTimeMs);
 }

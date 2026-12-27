@@ -302,7 +302,8 @@ __device__ inline bool Respawn(
     return true;
 }
 
-// The game draws after a frame's ticks, and moves the blocks then.
+// The game draws after a frame's ticks, and moves the blocks then: at the time
+// the next tick begins.
 __device__ inline void MoveBlocks(
         const HipPackedStaticConfigurationHeader *first,
         HipRaceClipState &state,
@@ -321,7 +322,7 @@ __device__ inline void MoveBlocks(
         }
     }
     state.blockClockMs = first->blockClock == HipBlockClock::RaceTime
-            ? RaceTimeMs(state, timeMs)
+            ? RaceTimeMs(state, timeMs + 10u)
             : first->raceClockMs + timeMs;
 }
 

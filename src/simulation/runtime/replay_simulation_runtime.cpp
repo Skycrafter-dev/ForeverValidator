@@ -430,14 +430,16 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         }
     }
 
-    // The game draws after a frame's ticks, and moves the blocks then.
+    // The game draws after a frame's ticks, and moves the blocks then: at the
+    // time the next tick begins.
     void MoveBlocks(const ReplayControlTick &tick) noexcept {
         if (definition->blockPeriodsMs.empty() ||
             FramesAfter(tick.timeMs) == 0u) {
             return;
         }
         world.MoveBlocks(definition->blocksMoveFromRaceStart
-                                 ? vehicle.RaceTimeMs(tick.timeMs)
+                                 ? vehicle.RaceTimeMs(tick.timeMs +
+                                                      tick.periodMs)
                                  : definition->raceClockMs + tick.timeMs);
     }
 
