@@ -273,9 +273,12 @@ inline constexpr std::uint32_t MaterialsChanged = MaterialsCar + 4u;
 inline constexpr std::uint32_t SpawnSet = MaterialsChanged + 4u;
 inline constexpr std::uint32_t Spawn = SpawnSet + 4u;
 inline constexpr std::uint32_t SpawnWords = 12u;
+// The size that a script has given the car, a factor for each of its axes.
+// All 0: none since the start.
+inline constexpr std::uint32_t CarScale = Spawn + 4u * SpawnWords;
 // Behind it: the values of those tuning numbers, the car's materials, the
 // trigger groups that the car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = Spawn + 4u * SpawnWords;
+inline constexpr std::uint32_t Bytes = CarScale + 12u;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 28u;
 // In ScriptFacts::tuningsOfSets: the set gives the car its own materials back.

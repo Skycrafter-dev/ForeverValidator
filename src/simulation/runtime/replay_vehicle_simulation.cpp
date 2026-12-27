@@ -396,11 +396,29 @@ void ReplayVehicleSimulation::InstallSetup(std::size_t number) noexcept {
   const RaceCarSetup &setup = raceClips_->setups[number];
   vehicle_->tuningContainer.SetActiveTuning(TuningOf(number));
   vehicle_->car.SetLinearSpeedCap(setup.linearSpeedCap);
-  if (raceClips_->changesScale) {
-    SetWheelScale(setup.scale);
-    vehicle_->collisionModel.SetScale(setup.scale);
-  }
   installedSetup_ = number;
+  InstallScale();
+}
+
+GmVec3 ReplayVehicleSimulation::CarScaleOfAxes() const noexcept {
+  if (!HasRaceClips()) {
+    return {1.0f, 1.0f, 1.0f};
+  }
+  if (scripts_ != nullptr) {
+    if (const std::optional<GmVec3> scale = scripts_->CarScale()) {
+      return *scale;
+    }
+  }
+  const float scale = CurrentSetup().scale;
+  return {scale, scale, scale};
+}
+
+void ReplayVehicleSimulation::InstallScale() noexcept {
+  if (raceClips_->changesScale) {
+    const GmVec3 scale = CarScaleOfAxes();
+    SetWheelScale(scale);
+    vehicle_->collisionModel.SetScale(scale);
+  }
 }
 
 float ReplayVehicleSimulation::CenterHeight() noexcept {
@@ -418,17 +436,18 @@ float ReplayVehicleSimulation::CenterHeight() noexcept {
 
 // The wheels take their new places at the start of the next step, when the game
 // puts each at its rest point less its damper's travel.
-void ReplayVehicleSimulation::SetWheelScale(float scale) noexcept {
+void ReplayVehicleSimulation::SetWheelScale(const GmVec3 &scale) noexcept {
   for (u32 index = 0u; index < vehicle_->wheelSizes.size(); ++index) {
     CSceneVehicleCar::SSimulationWheel &wheel = vehicle_->car.WheelAt(index);
     const WheelSize &size = vehicle_->wheelSizes[index];
     wheel.surfaceHandler.SetRestPose(
         wheel.surfaceHandler.RestRotation(),
-        {size.restPoint.x * scale, size.restPoint.y * scale,
-         size.restPoint.z * scale});
+        {size.restPoint.x * scale.x, size.restPoint.y * scale.y,
+         size.restPoint.z * scale.z});
     if (raceClips_->WaitsForStart()) {
       // Only version 2.0, which has the triggers.
-      wheel.rollingRadius = size.rollingRadius * scale;
+      wheel.rollingRadius =
+          size.rollingRadius * std::max({scale.x, scale.y, scale.z});
     }
   }
 }
@@ -439,7 +458,7 @@ void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup,
   const bool usualSize =
       raceClips_->changesScale && raceClips_->WaitsForStart();
   if (usualSize) {
-    SetWheelScale(1.0f);
+    SetWheelScale({1.0f, 1.0f, 1.0f});
   }
   if (setup != raceClipProgress_.setup) {
     InstallScriptTuning(setup);
@@ -449,7 +468,7 @@ void ReplayVehicleSimulation::UpdateBody(std::uint32_t setup,
     InstallScriptTuning(raceClipProgress_.setup);
   }
   if (usualSize) {
-    SetWheelScale(CurrentSetup().scale);
+    SetWheelScale(CarScaleOfAxes());
   }
 }
 
@@ -555,6 +574,9 @@ void ReplayVehicleSimulation::ResetRaceClips(ReplayVehicleBody &body) {
   raceClips_->Reset(raceClipProgress_);
   ChangeCar(CurrentSetup().car, body);
   gravity_ = CurrentSetup().gravity;
+  if (scripts_ != nullptr) {
+    scripts_->ForgetCarScale();
+  }
   InstallCurrentSetup();
 }
 
@@ -890,6 +912,7 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
         if (scripts_ != nullptr) {
             scripts_->Restore(clone.scripts);
             InstallScriptTuning(raceClipProgress_.setup);
+            InstallScale();
         }
     }
 }

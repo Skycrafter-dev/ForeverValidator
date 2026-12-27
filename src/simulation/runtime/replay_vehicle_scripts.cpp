@@ -89,7 +89,12 @@ public:
     void SetGravity(const scripts::geometry::Vector &gravity) {
         vehicle_.SetGravity({gravity.x, gravity.y, gravity.z});
     }
-    scripts::ScriptCarBox CarBox() const { return {}; }
+    scripts::ScriptCarBox CarBox() const {
+        const GmVec3 scale = vehicle_.CarScaleOfAxes();
+        scripts::ScriptCarBox box;
+        box.scale = {scale.x, scale.y, scale.z};
+        return box;
+    }
 
     bool Block(bool blocked) {
         RaceScriptCarAccess::Block(vehicle_.Car(), blocked);
@@ -108,7 +113,15 @@ public:
         return true;
     }
     bool GiveUp() { return false; }
-    bool Scale(const scripts::geometry::Vector &) { return false; }
+    bool Scale(const scripts::geometry::Vector &scale) {
+        // A car of no size at all would count as one without a size of its own.
+        if (scale.x == 0.0f && scale.y == 0.0f && scale.z == 0.0f) {
+            return false;
+        }
+        scripts_.SetCarScale({scale.x, scale.y, scale.z});
+        vehicle_.InstallScale();
+        return true;
+    }
     bool SetSpawnRotation(bool respawn,
                           const scripts::geometry::Matrix &rotation) {
         GmIso4 location = vehicle_.SpawnLocation(respawn);
@@ -190,8 +203,23 @@ std::optional<GmIso4> ReplayVehicleScripts::KeptSpawn() const {
     namespace host = scripts::host_memory;
     if (*Host(host::SpawnSet) == 0u) return std::nullopt;
     GmIso4 location;
-    std::memcpy(&location, Host(host::Spawn), sizeof(location));
+    std::memcpy(static_cast<void *>(&location), Host(host::Spawn),
+                sizeof(location));
     return location;
+}
+
+void ReplayVehicleScripts::SetCarScale(const GmVec3 &scale) {
+    std::memcpy(HostToChange(scripts::host_memory::CarScale), &scale,
+                sizeof(scale));
+}
+
+std::optional<GmVec3> ReplayVehicleScripts::CarScale() const {
+    GmVec3 scale;
+    std::memcpy(&scale, Host(scripts::host_memory::CarScale), sizeof(scale));
+    if (scale.x == 0.0f && scale.y == 0.0f && scale.z == 0.0f) {
+        return std::nullopt;
+    }
+    return scale;
 }
 
 // What the scripts have themselves: their variables, which come before what

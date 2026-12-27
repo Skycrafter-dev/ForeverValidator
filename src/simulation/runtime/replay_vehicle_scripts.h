@@ -61,6 +61,10 @@ public:
     // Where the scripts have put the start, nothing if they have not.
     void KeepSpawn(const GmIso4 &location);
     std::optional<GmIso4> KeptSpawn() const;
+    // The size that they gave the car, nothing if they gave none.
+    void SetCarScale(const GmVec3 &scale);
+    std::optional<GmVec3> CarScale() const;
+    void ForgetCarScale() { SetCarScale({}); }
     std::uint32_t RespawnCount() const { return respawnCount_; }
     void RespawnedByScript() { ++ownRespawns_; }
     std::uint32_t TakeOwnRespawns() {
