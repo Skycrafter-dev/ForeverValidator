@@ -260,21 +260,21 @@ public:
     std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor>
             CreateCudaSearchExecutor(
                     forevervalidator::simulation::
-                            CudaSearchExecutorConfiguration configuration,
+                            CudaSearchExecutorConfiguration &&configuration,
                     std::uint64_t initialControlCursor,
                     std::string *diagnostic) const;
 #if FOREVERVALIDATOR_HAS_HIP
     std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
             CreateHipSearchExecutor(
                     forevervalidator::simulation::
-                            CudaSearchExecutorConfiguration configuration,
+                            CudaSearchExecutorConfiguration &&configuration,
                     std::uint64_t initialControlCursor,
                     std::string *diagnostic) const;
 #endif
     std::unique_ptr<forevervalidator::simulation::VulkanSearchExecutor>
             CreateVulkanSearchExecutor(
                     forevervalidator::simulation::
-                            CudaSearchExecutorConfiguration configuration,
+                            CudaSearchExecutorConfiguration &&configuration,
                     std::uint64_t initialControlCursor,
                     std::string *diagnostic) const;
     bool PrepareRuntimeCloneRestore(

@@ -729,7 +729,7 @@ public:
         pool_.reset();
         workers_.clear();   // their lane runners before the world they point into
     }
-    bool Create(CudaSearchExecutorConfiguration configuration, TwinSearchExecutorSource source,
+    bool Create(CudaSearchExecutorConfiguration &&configuration, TwinSearchExecutorSource source,
                 std::string *diagnostic) {
         auto fail = [&](std::string message) {
             if (diagnostic) *diagnostic = "twin search: " + message;
@@ -1027,7 +1027,7 @@ public:
             std::string programDiagnostic;
             if (!twin_search::PrepareMutationProgram(configuration, &program, &programDiagnostic)) return fail(programDiagnostic);
 #if FOREVERVALIDATOR_TWIN_GPU
-            BaselineContext old;
+            std::unique_ptr<BaselineContext> old;
             if (overlap) old = TakeBaseline();
 #endif
             config_ = configuration;
@@ -1055,7 +1055,7 @@ public:
                 // overlap: the kept batch's generation stays as it is; the other one (made at the first overlap) takes this
                 // baseline
                 if (overlap) {
-                    old.generation = std::move(gpuGen_);
+                    old->generation = std::move(gpuGen_);
                     gpuGen_ = std::move(gpuGenSpare_);
                 }
                 if ((gpuGen_ || overlap) && !InitDeviceGeneration(false, &error)) return fail(error);
@@ -1098,10 +1098,10 @@ public:
                 nextSet_ = (keptBatch.sets[0] + 1) % gpu_->Sets();
                 DevTake(keptFirst + count, count, incumbent, std::function<bool()>(), nullptr, promoteAlone_);
                 // the kept batch with its own baseline
-                SwapBaseline(old);
+                SwapBaseline(*old);
                 FinishKept(keptBatch, keptPart, keptIncumbent);
-                SwapBaseline(old);
-                gpuGenSpare_ = std::move(old.generation);
+                SwapBaseline(*old);
+                gpuGenSpare_ = std::move(old->generation);
             }
 #endif
             if (trace_) {
@@ -3326,8 +3326,9 @@ private:
         std::unique_ptr<twin_search::DeviceGeneration> generation;
     };
     // The current baseline's context moved out (Rebaseline makes the next one in its place).
-    BaselineContext TakeBaseline() {
-        BaselineContext c;
+    std::unique_ptr<BaselineContext> TakeBaseline() {
+        auto context = std::make_unique<BaselineContext>();
+        BaselineContext &c = *context;
         c.config = std::move(config_);
         c.source = std::move(source_);
         c.program = std::move(program_);
@@ -3337,10 +3338,13 @@ private:
         c.snapControls = std::move(snapControls_);
         c.snapStates = std::move(snapStates_);
         c.snapEvents = std::move(snapEvents_);
-        return c;
+        return context;
     }
     void SwapBaseline(BaselineContext &c) {
-        std::swap(config_, c.config);
+        // (on the heap: a configuration has hundreds of KB, and a thread may have a stack of 1 MB)
+        const auto config = std::make_unique<CudaSearchExecutorConfiguration>(std::move(config_));
+        config_ = std::move(c.config);
+        c.config = std::move(*config);
         std::swap(source_, c.source);
         std::swap(program_, c.program);
         std::swap(race_, c.race);
@@ -4201,7 +4205,7 @@ private:
 
 }  // namespace
 
-std::unique_ptr<TwinSearchExecutor> CreateTwinSearchExecutor(CudaSearchExecutorConfiguration configuration,
+std::unique_ptr<TwinSearchExecutor> CreateTwinSearchExecutor(CudaSearchExecutorConfiguration &&configuration,
                                                              TwinSearchExecutorSource source,
                                                              std::string *diagnostic) {
     try {

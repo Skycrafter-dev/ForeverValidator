@@ -28,6 +28,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 namespace {
 
 using namespace forevervalidator;
@@ -482,7 +486,7 @@ bool Compiled(const Engine &engine) {
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int RunTests(int argc, char **argv) {
     const char *const packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (argc < 2 || packs == nullptr) {
         std::cout << "skipped: needs a replays folder and "
@@ -536,3 +540,33 @@ int main(int argc, char **argv) {
     }
     return okay ? 0 : 1;
 }
+
+#if defined(_WIN32)
+int main(int argc, char **argv) { return RunTests(argc, argv); }
+#else
+// A search has to be set up and run in the 1 MB of stack that a thread gets on
+// Windows. Its compilers use far more of it than GCC, so this is less.
+constexpr std::size_t TestStackBytes = 384u * 1024u;
+
+int main(int argc, char **argv) {
+    struct Arguments {
+        int argc;
+        char **argv;
+        int result;
+    } arguments{argc, argv, 1};
+    pthread_attr_t attributes;
+    pthread_t thread;
+    if (pthread_attr_init(&attributes) != 0 ||
+        pthread_attr_setstacksize(&attributes, TestStackBytes) != 0 ||
+        pthread_create(&thread, &attributes, [](void *raw) -> void * {
+            auto &given = *static_cast<Arguments *>(raw);
+            given.result = RunTests(given.argc, given.argv);
+            return nullptr;
+        }, &arguments) != 0) {
+        std::cerr << "cannot start the test's thread\n";
+        return 1;
+    }
+    pthread_join(thread, nullptr);
+    return arguments.result;
+}
+#endif
