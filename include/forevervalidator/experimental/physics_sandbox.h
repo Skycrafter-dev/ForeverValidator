@@ -380,6 +380,8 @@ struct PhysicsSandboxRaceRules {
     std::uint32_t stuntsTimeLimitMs = 0u;
     // The world the map is built as, on every backend.
     MapWorld mapWorld = MapWorld::Game;
+    // Whether that world creates the map's blocks from the last to the first.
+    bool lastBlockFirst = false;
     // The clips and triggers of the map that change the car, as a number that
     // differs when they do; 0 without any.
     std::uint64_t carChanges = 0u;
