@@ -268,9 +268,14 @@ inline constexpr std::uint32_t CarPlaceWords = 12u;
 inline constexpr std::uint32_t MaterialsCar =
         CarPlaces + 2u * 4u * CarPlaceWords;
 inline constexpr std::uint32_t MaterialsChanged = MaterialsCar + 4u;
+// Where a script has put the start of the player's races, turn and position,
+// once SpawnSet is not 0. The game keeps it when the player starts again.
+inline constexpr std::uint32_t SpawnSet = MaterialsChanged + 4u;
+inline constexpr std::uint32_t Spawn = SpawnSet + 4u;
+inline constexpr std::uint32_t SpawnWords = 12u;
 // Behind it: the values of those tuning numbers, the car's materials, the
 // trigger groups that the car is in, the states of blocks.
-inline constexpr std::uint32_t Bytes = MaterialsChanged + 4u;
+inline constexpr std::uint32_t Bytes = Spawn + 4u * SpawnWords;
 // So many numbers of a tuning can the scripts of a map use.
 inline constexpr std::uint32_t MaximumTunings = 28u;
 // In ScriptFacts::tuningsOfSets: the set gives the car its own materials back.

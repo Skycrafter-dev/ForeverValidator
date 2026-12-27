@@ -717,9 +717,11 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.race.ConfigureReplayStuntsSimulation(
             state.stuntsEnabled,
             firstTick.actions.stuntsTimeLimitMs);
+    const std::optional<GmIso4> scriptSpawn =
+            state.vehicle.TakeScriptSpawn(firstTick);
     state.body.SetSpawnLocation(
             BuildReplayValidationSpawnLocation(
-                    spawnLocation, validationSeed));
+                    scriptSpawn.value_or(spawnLocation), validationSeed));
     state.vehicle.RunStartTriggers(firstTick, state.body);
     state.world.MoveBlocks(
             definition.blocksMoveFromRaceStart

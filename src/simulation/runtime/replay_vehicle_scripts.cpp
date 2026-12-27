@@ -118,6 +118,7 @@ public:
                              {m[1], m[4], m[7]},
                              {m[2], m[5], m[8]}};
         vehicle_.SetSpawnLocation(respawn, location);
+        if (!respawn) scripts_.KeepSpawn(location);
         return true;
     }
     bool SetSpawnPosition(bool respawn,
@@ -125,6 +126,7 @@ public:
         GmIso4 location = vehicle_.SpawnLocation(respawn);
         location.translation = {position.x, position.y, position.z};
         vehicle_.SetSpawnLocation(respawn, location);
+        if (!respawn) scripts_.KeepSpawn(location);
         return true;
     }
 
@@ -177,9 +179,24 @@ void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body,
     if (plan_.scriptStart != nullptr) TakeVariables(*plan_.scriptStart);
 }
 
+void ReplayVehicleScripts::KeepSpawn(const GmIso4 &location) {
+    namespace host = scripts::host_memory;
+    static_assert(sizeof(location) == 4u * host::SpawnWords);
+    *HostToChange(host::SpawnSet) = 1u;
+    std::memcpy(HostToChange(host::Spawn), &location, sizeof(location));
+}
+
+std::optional<GmIso4> ReplayVehicleScripts::KeptSpawn() const {
+    namespace host = scripts::host_memory;
+    if (*Host(host::SpawnSet) == 0u) return std::nullopt;
+    GmIso4 location;
+    std::memcpy(&location, Host(host::Spawn), sizeof(location));
+    return location;
+}
+
 // What the scripts have themselves: their variables, which come before what
 // the race has, and all that they made. The last clip stays in its player,
-// where they can see it, but does not play.
+// where they can see it, but does not play. The player's start stays as well.
 void ReplayVehicleScripts::TakeVariables(
         const std::vector<std::uint32_t> &memory) {
     using scripts::ScriptMemory;
@@ -198,6 +215,10 @@ void ReplayVehicleScripts::TakeVariables(
     std::copy_n(memory.begin() + static_cast<std::ptrdiff_t>(player),
                 scripts::clip_player::Playing / 4u,
                 memory_.begin() + static_cast<std::ptrdiff_t>(player));
+    const std::size_t spawn = race + scripts::host_memory::SpawnSet / 4u;
+    std::copy_n(memory.begin() + static_cast<std::ptrdiff_t>(spawn),
+                1u + scripts::host_memory::SpawnWords,
+                memory_.begin() + static_cast<std::ptrdiff_t>(spawn));
 }
 
 void ReplayVehicleScripts::FrameBeforeStart(ReplayVehicleBody &body,
