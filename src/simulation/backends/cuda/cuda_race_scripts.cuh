@@ -790,13 +790,13 @@ private:
     State &candidate_;
 };
 
+// The scripts of a candidate for one call.
 template<typename State>
-__device__ inline RaceScripts<Race<State>> With(
-        RaceScriptRun<State> &run,
-        Race<State> &race) {
-    return {run.program, run.packed->facts, run.groups, run.tables,
-            run.memory,  run.stack,         race};
-}
+struct CarScripts : RaceScripts<Race<State>> {
+    __device__ CarScripts(RaceScriptRun<State> &run, Race<State> &race)
+        : RaceScripts<Race<State>>(run.program, run.packed->facts, run.groups,
+                                   run.tables, run.memory, run.stack, race) {}
+};
 
 // Every call of the scripts, at one place in the program. What a call does not
 // need stays as it is.
@@ -829,7 +829,7 @@ __device__ __noinline__ bool Run(
         return false;
     }
     Race<State> race(run);
-    RaceScripts<Race<State>> called = With(run, race);
+    CarScripts<State> called(run, race);
     bool handled = false;
     bool good = true;
     switch (arguments.call) {
@@ -872,7 +872,7 @@ __device__ bool Respawn(RaceScriptRun<State> &run) {
     if (!candidate.race.playerSpawnLocation.present) return false;
     ++run.state->respawnCount;
     Race<State> race(run);
-    With(run, race).Respawned();
+    CarScripts<State>(run, race).Respawned();
     *HostWords(run, scripts::host_memory::TuningChanged) = 0u;
     for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
         HostWords(run, scripts::host_memory::CarScale)[axis] = 0u;
@@ -1286,8 +1286,9 @@ __device__ __noinline__ std::uint32_t BeforePhysics(
 template<typename State>
 __device__ inline std::uint32_t Stepped(RaceScriptRun<State> &run) {
     detail::Race<State> race(run);
-    detail::With(run, race).Stepped(run.candidate->body.write.rotation,
-                                    run.candidate->body.write.position);
+    detail::CarScripts<State>(run, race).Stepped(
+            run.candidate->body.write.rotation,
+            run.candidate->body.write.position);
     const std::uint32_t respawns = run.ownRespawns;
     run.ownRespawns = 0u;
     return respawns;
