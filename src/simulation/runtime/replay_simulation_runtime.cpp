@@ -39,6 +39,139 @@ public:
         AddBytes(&value, sizeof(value));
     }
 
+    // A structure with padding, which holds anything: all of its fields instead,
+    // and the size of the padding, so that no field is forgotten.
+    template<std::size_t Padding, typename T, typename... Fields>
+    void AddFields(const T &, const Fields &...fields) noexcept {
+        static_assert(sizeof(T) == (sizeof(Fields) + ...) + Padding,
+                      "a field is missing");
+        (Add(fields), ...);
+    }
+
+    void Add(const CTrackManiaPlayer::RuntimeClone &player) noexcept {
+        AddFields<3u>(player, player.previousSpawnLocation,
+                      player.currentSpawnLocation, player.eventPrepared);
+    }
+
+    void Add(const CHmsDyna::CHmsStateDyna &state) noexcept {
+        AddFields<3u>(state, state.rotationQuat, state.rotation, state.position,
+                      state.linearSpeed, state.linearCorrectionSpeed,
+                      state.angularSpeed, state.force, state.torque,
+                      state.inverseInertiaWorld, state.tweakedLinearSpeedValid,
+                      state.tweakedLinearSpeed);
+    }
+
+    void Add(const CSceneVehicle::SEventSlot &slot) noexcept {
+        AddFields<3u>(slot, slot.initialized, slot.value);
+    }
+
+    template<std::size_t Count>
+    void Add(const std::array<CSceneVehicle::SEventSlot, Count> &slots) noexcept {
+        for (const CSceneVehicle::SEventSlot &slot : slots) Add(slot);
+    }
+
+    void Add(const CSceneVehicle::SWaterState &water) noexcept {
+        AddFields<3u>(water, water.boxLocal, water.splashPending,
+                      water.splashLocalSpeed);
+    }
+
+    void Add(const CSceneVehicleCar::SSimulationWheel::SRealTimeState &wheel)
+            noexcept {
+        AddFields<4u>(wheel, wheel.damperAbsorb, wheel.damperVelocity,
+                      wheel.maxReplacementY, wheel.visualRotation,
+                      wheel.contactFrame, wheel.latestContactPoint,
+                      wheel.wheelAngularSpeed, wheel.contactPresent,
+                      wheel.contactMaterial, wheel.slipping,
+                      wheel.peerZAxisInCarLocal, wheel.peerCorpusId,
+                      wheel.contactNormalSampleCount,
+                      wheel.accumulatedContactNormal, wheel.wheelSpinAngle,
+                      wheel.currentVisualSteerAngle,
+                      wheel.targetVisualSteerAngle, wheel.rejectedNormalContact,
+                      wheel.rejectedNormalContactPoint);
+    }
+
+    void Add(const CSceneVehicleCar::SSimulationWheel::SState &wheel) noexcept {
+        AddFields<4u>(wheel, wheel.damperAbsorb, wheel.wheelSpinAngle,
+                      wheel.currentVisualSteerAngle, wheel.contactMaterial,
+                      wheel.contactPresent, wheel.slipping,
+                      wheel.worldSurfacePoint, wheel.localSurfacePoint,
+                      wheel.visualRotation, wheel.rejectedNormalContact,
+                      wheel.rejectedNormalContactPoint);
+    }
+
+    void Add(const CSceneVehicleCar::SControls &controls) noexcept {
+        AddFields<1u>(controls, controls.lowSpeedGateA, controls.lowSpeedGateB,
+                      controls.steeringControl,
+                      controls.specialContactResponseGate,
+                      controls.currentSteering, controls.forcedLowSpeedFriction,
+                      controls.specialContactResponseMode,
+                      controls.noGroundFrictionGuard);
+    }
+
+    void Add(const CSceneVehicleCar::SEngine &engine) noexcept {
+        AddFields<3u>(engine, engine.engineInputMax,
+                      engine.lowSpeedFeedbackGateScale,
+                      engine.lowSpeedFeedbackFrictionScale,
+                      engine.lowSpeedFeedbackForce, engine.engineInputMemory,
+                      engine.targetTransmissionInput, engine.slipRpmScale,
+                      engine.shiftCooldown, engine.useLowSpeedGateB,
+                      engine.gearIndex);
+    }
+
+    void Add(const CSceneVehicleCar::SGearedDriveState &drive) noexcept {
+        AddFields<2u>(drive, drive.engineState, drive.burnoutPhase,
+                      drive.wheelSpeedOverrideActive, drive.frameIso,
+                      drive.scaledCurrentForce, drive.burnoutCenter,
+                      drive.burnoutBaseRadius, drive.burnoutTargetRadius,
+                      drive.burnoutStartTick, drive.burnoutExitStartTick,
+                      drive.burnoutContactNormal, drive.burnoutDirection,
+                      drive.localSpeed, drive.activeSteerSlowDownScale,
+                      drive.wheelDriveSpeedInhibited, drive.inputWindowExceeded,
+                      drive.shiftDirection, drive.wheelLongitudinalSpan);
+    }
+
+    void Add(const CSceneVehicleCar::SContacts &contacts) noexcept {
+        AddFields<4u>(contacts, contacts.bodyImpactState,
+                      contacts.lastBodyContactMaterial,
+                      contacts.lastWheelContactMaterial,
+                      contacts.bodyContactPresent,
+                      contacts.lateralSlowDownContactActive,
+                      contacts.lateralSlowDownLastTick,
+                      contacts.specialContactImpulseCooldownUntil,
+                      contacts.frontWheelImpactState,
+                      contacts.rearWheelImpactState,
+                      contacts.peakRearWheelImpactState,
+                      contacts.peakFrontWheelImpactState,
+                      contacts.peakBodyImpactState,
+                      contacts.peakWheelImpactMaterial,
+                      contacts.peakBodyImpactMaterial,
+                      contacts.frontWheelImpactBucket,
+                      contacts.rearWheelImpactBucket, contacts.bodyImpactBucket,
+                      contacts.wheelContactCount, contacts.bodyContactCount,
+                      contacts.bodyContactPointSum,
+                      contacts.bodyContactNormalSum);
+    }
+
+    void Add(const CSceneVehicleCar::SVehicleCarState &state) noexcept {
+        const CSceneVehicle::SVehicleState &vehicle = state;
+        AddFields<9u>(state, vehicle, state.engineInputMemory,
+                      state.airControlRefreshMemory, state.engineControlState,
+                      state.shiftDirection, state.hasWheelContact,
+                      state.hasBodyContact, state.bodyContactVerticalAngle,
+                      state.bodyContactZPositive,
+                      state.bodyContactHorizontalAngle,
+                      state.noGroundFrictionGuard);
+    }
+
+    void Add(const CSceneVehicleCar::SFrameHistory &history) noexcept {
+        AddFields<0u>(history, history.physicsPrevious, history.physicsCurrent,
+                      history.asyncCurrent, history.asyncPrevious);
+    }
+
+    void Add(const CTrackManiaPlayer &player) noexcept {
+        Add(player.CaptureRuntimeClone());
+    }
+
     template<typename T>
     void AddOptional(const std::optional<T> &value) noexcept {
         const bool present = value.has_value();
