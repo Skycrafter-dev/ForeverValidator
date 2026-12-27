@@ -781,7 +781,7 @@ RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
 }
 
 // The mod tests a point this far above the car's origin: half the height of
-// the box around the whole car as its solid was made, its look included.
+// the box it keeps of the car.
 float CarPointHeight(const VehicleCollisionModelDefinition &model) {
     return model.SolidBox().halfExtents.y;
 }

@@ -127,8 +127,8 @@ public:
         return shapes;
     }
 
-    // The box around everything of the car as the solid was made, its look
-    // included. Collisions do not use it; TMUnlimiter does.
+    // The box that TMUnlimiter keeps of the car: around the stored boxes of its
+    // parts that can be touched. Collisions do not use it.
     void SetSolidBox(const GmBoxAligned &box) { solidBox = box; }
     const GmBoxAligned &SolidBox() const { return solidBox; }
 

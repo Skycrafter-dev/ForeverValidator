@@ -109,11 +109,42 @@ struct TMUnlimiterMapScripts {
         }
         return true;
     }
+    // Whether what the scripts do to the race can depend on the car as it was
+    // drawn: in between two ticks, as far as the time of the picture was.
+    bool FollowDrawnCar() const {
+        using forevervalidator::scripts::HostFunction;
+        const auto reads = [this](const char *property) {
+            return std::find(properties.begin(), properties.end(), property) !=
+                   properties.end();
+        };
+        // The place of the last step's state is the one the car had been drawn
+        // at before that step.
+        if (!reads("VehicleCar.asyncVehicleState") &&
+            !reads("VehicleCar.prevAsyncVehicleState") &&
+            !reads("VehicleCarState.worldLocation")) {
+            return false;
+        }
+        for (const HostFunction function :
+             {HostFunction::VehicleCarGetHmsDyna,
+              HostFunction::VehicleCarGetCarTunings,
+              HostFunction::VehicleCarGetVehicleMaterial,
+              HostFunction::PlayerTransform, HostFunction::PlayerRespawn,
+              HostFunction::RaceExecuteParameterSet,
+              HostFunction::RaceSetGravityForce,
+              HostFunction::BlockStateSetPosition,
+              HostFunction::BlockStateSetRotation,
+              HostFunction::BlockStateSetFlags}) {
+            if (Call(function)) return true;
+        }
+        return false;
+    }
     // Whether a recording can lack something the scripts use. It holds the keys
-    // as they are after the scripts, and nothing of the mouse.
+    // as they are after the scripts, and nothing of the mouse or of the times
+    // the pictures were drawn at.
     bool UseUnstoredInput() const {
         using forevervalidator::scripts::HostFunction;
-        return Call(HostFunction::VehicleInputEventSetEnabled) ||
+        return FollowDrawnCar() ||
+               Call(HostFunction::VehicleInputEventSetEnabled) ||
                Call(HostFunction::VehicleInputEventSetAnalog) ||
                Call(HostFunction::RaceGetCursorPos) ||
                Call(HostFunction::NetRaceGetCursorPos);
