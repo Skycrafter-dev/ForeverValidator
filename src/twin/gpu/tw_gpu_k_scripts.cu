@@ -122,6 +122,7 @@ __device__ void MoveCar(const ScriptRun &run, ScriptLane &l, model::TwinState &s
     const scripts::ScriptMap &map = run.map->map;
     model::CarForceOut f;
     ForcesIntegrateOf(l.Car(), map.cars[l.run.setup].fakeTextureRed, l.packs.water, l.race, s, in, h, f);
+    scripts::Shift(l.car.state.body.current.linearCorrectionSpeed, h, s);
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
     R = race::TwBodyRot(l.race, s);
     DetectNow(map, l, s, R, contacts);
@@ -225,6 +226,7 @@ __device__ bool ScriptSubstep(const ScriptRun &run, std::uint32_t lane, model::T
         finishes = finishes || (actor.hasCheckpoint && static_cast<BlockRaceRole>(actor.checkpointRole) != BlockRaceRole::Checkpoint);
     }
     if (all && finishes && askFinish) return false;
+    l.car.state.body.current.linearCorrectionSpeed = {};
     model::RespOut out;
     if (all) {
         scripts::RespondToAll(map, l.run, l.car, l.Car(), Rw, contacts.c, contacts.n, s, ev, tick, out);

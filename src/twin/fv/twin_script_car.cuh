@@ -377,6 +377,13 @@ __device__ inline void GiveFeedback(const ScriptCar &car, model::CarTickIn &in) 
     in.oldDamping = car.state.body.parameters.linearDampingScale;
 }
 
+// A script can have the car moved in its next step, on top of its speed. Twin's state does not have that speed.
+__device__ inline void Shift(const GmVec3 &speed, float h, TwinState &s) {
+    s.pos[0] = s.pos[0] + speed.x * h;
+    s.pos[1] = s.pos[1] + speed.y * h;
+    s.pos[2] = s.pos[2] + speed.z * h;
+}
+
 // A tick's inputs, once the scripts have had them.
 __device__ inline void GiveInputs(const ScriptCar &car, std::uint32_t tickMs, model::CarTickIn &in) {
     const CudaCandidatePhysicsState &c = car.state;

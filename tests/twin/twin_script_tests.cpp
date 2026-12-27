@@ -80,6 +80,20 @@ bool LastDigitDecides(tw::fv::ScriptPhysics &physics, const tw::fv::ScriptStart 
     return false;
 }
 
+// A script can have the car moved in its next step on top of its speed (CHmsStateDyna::linearCorrectionSpeed).
+void TestShift(tw::fv::ScriptPhysics &physics, const tw::fv::ScriptStart &before, const ReplayControlTick &tick, const std::string &name) {
+    if (!physics.Begin(before) || !physics.Step(tick)) return Check(false, name + ": Twin stopped in the test of a moved car");
+    const float still = physics.Car().body.current.position.y;
+    const double expected = 5.0 * 0.01 / physics.Events().substeps;
+    tw::fv::ScriptStart moved = before;
+    moved.car.body.current.linearCorrectionSpeed = {0.0f, 5.0f, 0.0f};
+    if (!physics.Begin(moved) || !physics.Step(tick)) return Check(false, name + ": Twin stopped with a moved car");
+    const double shift = double(physics.Car().body.current.position.y) - still;
+    const GmVec3 &left = physics.Car().body.current.linearCorrectionSpeed;
+    Check(std::fabs(shift - expected) < 0.3 * expected && left.y == 0.0f,
+          name + ": a script moves the car by " + std::to_string(shift) + " m instead of " + std::to_string(expected));
+}
+
 void TestReplay(const char *packs, const std::string &path) {
     const std::string name = path.substr(path.find_last_of("/\\") + 1);
     auto bytes = fv::ReadNativeReplayFile(path, fv::ReplayIdentity{path});
@@ -116,12 +130,14 @@ void TestReplay(const char *packs, const std::string &path) {
     while (Access::NextTick(sandbox, &tick)) {
         auto advanced = sandbox.AdvanceTicks(1);
         if (!advanced || !take(&game)) return Check(false, name + ": the exact engine stopped");
+        if (errors.size() == 100u) TestShift(*physics, before, tick, name);
         if (!physics->Begin(before) || !physics->Step(tick)) return Check(false, name + ": Twin stopped at " + std::to_string(tick.timeMs) + " ms");
         const CudaCandidatePhysicsState &a = game.car, &b = physics->Car();
-        // (a float's last digit is worth more the faster the car is: beyond 256 m/s as many of them as there)
+        // (of a car at 1400 m/s, which takes 90 steps a tick, two last digits a step are more than a millimetre a second)
         const GmVec3 &fast = a.body.current.linearSpeed;
-        const double error = Away(fast, b.body.current.linearSpeed) /
-                std::max(1.0, std::sqrt(double(fast.x) * fast.x + double(fast.y) * fast.y + double(fast.z) * fast.z) / 256.0);
+        const float most = std::max({std::fabs(fast.x), std::fabs(fast.y), std::fabs(fast.z)});
+        const double digits = 2.0 * physics->Events().substeps * (double(std::nextafter(most, 1.0e9f)) - most);
+        const double error = Away(fast, b.body.current.linearSpeed) / std::max(1.0, digits / 1.0e-3);
         changes += std::memcmp(&before.car.body.parameters, &a.body.parameters, sizeof a.body.parameters) != 0;
         const auto &m = a.body.parameters, &n = b.body.parameters;
         const auto &v = a.vehicle, &w = b.vehicle;

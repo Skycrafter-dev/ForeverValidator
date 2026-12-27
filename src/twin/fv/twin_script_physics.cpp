@@ -229,6 +229,11 @@ namespace {
 // A step that only asks whether the car touches the finish in it: the scripts do not hear of it.
 struct TouchStages : tw::step::TwinStages {
     using TwinStages::TwinStages;
+    GmVec3 shift{};   // scripts::Shift
+    void Integrate(TwinState &s, const model::CarForceOut &f, float h) {
+        TwinStages::Integrate(s, f, h);
+        scripts::Shift(shift, h, s);
+    }
     void Respond(TwinState &s, const tw::step::SubstepPose &, const tw::step::SubstepContacts &c, model::RespOut &out) {
         out = {};
         for (int i = 0; i < c.n; ++i) {
@@ -248,6 +253,7 @@ struct ScriptStages : tw::step::TwinStages {
     bool completed = false;                         // before the tick
     tw::step::TickContext *now = nullptr;
     TwinState start;                                // of the step
+    GmVec3 shift{};                                 // in the step
     float duration = 0.0f;
     double elapsed = 0.0;                           // seconds of the tick before it
     std::uint64_t finishLowerNs = 0u;
@@ -282,6 +288,13 @@ struct ScriptStages : tw::step::TwinStages {
         scripts::MakeCar(of.map, of.run, of.car, of.k);
         scripts::GiveFeedback(of.car, now->in);
         TakeShapes();
+    }
+    void Integrate(TwinState &s, const model::CarForceOut &f, float h) {
+        TwinStages::Integrate(s, f, h);
+        GmVec3 &speed = of.car.state.body.current.linearCorrectionSpeed;
+        shift = speed;
+        speed = {};
+        scripts::Shift(shift, h, s);
     }
     void Respond(TwinState &s, const tw::step::SubstepPose &pose, const tw::step::SubstepContacts &c, model::RespOut &out) {
         bool all = of.map.configuration->scripts.handlesContacts != 0u && c.n > 0, finishes = false;
@@ -327,6 +340,7 @@ struct ScriptStages : tw::step::TwinStages {
             TwinState q;
             std::memcpy(&q, &start, sizeof q);
             TouchStages touch(of.step, of.cache.get());
+            touch.shift = shift;
             RunSubstep(touch, q, probeTick, partial, scratch);
             return q.raceCompleted != 0u;
         };
