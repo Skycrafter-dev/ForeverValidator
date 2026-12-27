@@ -397,8 +397,13 @@ void ReplayVehicleSimulation::RunScriptInputs(
 void ReplayVehicleSimulation::RunScriptFrames(std::uint32_t timeMs,
                                               ReplayVehicleBody &body,
                                               std::uint32_t frames) {
-  if (scripts_ == nullptr || race_.Progress().raceCompleted ||
-      !raceStartTimeMs_.has_value()) {
+  if (scripts_ == nullptr || race_.Progress().raceCompleted) {
+    return;
+  }
+  if (!raceStartTimeMs_.has_value()) {
+    if (frames != 0u) {
+      scripts_->FrameBeforeStart(body, ScriptPlayer(timeMs, body));
+    }
     return;
   }
   for (std::uint32_t frame = 0u; frame < frames; ++frame) {

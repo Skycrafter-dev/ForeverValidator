@@ -58,6 +58,13 @@ struct RaceClipPlan {
     // Version 2.0: null without scripts. With them a frame runs the scripts
     // and then the triggers, see RaceScripts.
     std::shared_ptr<const RaceScriptPlan> scripts;
+    // The random numbers that a recording's scripts got, as far as it tells
+    // them (ScriptMemory::Draws).
+    std::vector<std::uint16_t> scriptDraws;
+    // The memory that the try before left to a recording's scripts: their
+    // variables stay when the player starts the race again. Null when they
+    // have the values from the map's loading.
+    std::shared_ptr<const std::vector<std::uint32_t>> scriptStart;
 
     bool Active() const {
         return !clips.empty() || !boxes.empty() || scripts != nullptr;

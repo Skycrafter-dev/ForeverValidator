@@ -1574,6 +1574,8 @@ void SetRecordedDrive(RecordedDrive drive,
     definition.raceClips.startDelays = std::move(drive.clipStartDelays);
     definition.ticksWithoutFrame = std::move(drive.ticksWithoutFrame);
     definition.ticksWithMoreFrames = std::move(drive.ticksWithMoreFrames);
+    definition.raceClips.scriptDraws = std::move(drive.scriptDraws);
+    definition.raceClips.scriptStart = std::move(drive.scriptStart);
 }
 
 void SetStartLine(const ReplayFile &replay,
@@ -1681,7 +1683,9 @@ Result<ReplayFileValidationResult> ValidateInWorld(
         if (definition.Value().raceClockMs != 0u ||
             !definition.Value().raceClips.startDelays.empty() ||
             !definition.Value().ticksWithoutFrame.empty() ||
-            !definition.Value().ticksWithMoreFrames.empty()) {
+            !definition.Value().ticksWithMoreFrames.empty() ||
+            !definition.Value().raceClips.scriptDraws.empty() ||
+            definition.Value().raceClips.scriptStart != nullptr) {
             tmnf::simulation::RestoreGameRandomState(randomState);
             validation = validate();
         }

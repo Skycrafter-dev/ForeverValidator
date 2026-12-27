@@ -14,33 +14,47 @@ public:
     static constexpr std::uint32_t SizeClasses = 24u;
     static constexpr std::uint32_t HeapTop = 0u;
     static constexpr std::uint32_t FirstFree = 1u;
-    // Of the game's random numbers.
-    static constexpr std::uint32_t RandomState = FirstFree + SizeClasses;
-    static constexpr std::uint32_t HeaderWords = RandomState + 1u;
+    // How many random numbers the scripts have drawn.
+    static constexpr std::uint32_t DrawCount = FirstFree + SizeClasses;
+    static constexpr std::uint32_t HeaderWords = DrawCount + 1u;
+    // The random numbers that are known, in the order of the draws.
+    struct Draws {
+        static constexpr std::uint16_t Unknown = 0xffffu;
+        const std::uint16_t *numbers = nullptr;
+        std::uint32_t count = 0u;
+    };
 
-    FV_SCRIPT_HD ScriptMemory(std::uint32_t *words, std::uint32_t count)
-        : words_(words), count_(count) {}
+    FV_SCRIPT_HD ScriptMemory(std::uint32_t *words, std::uint32_t count,
+                              Draws draws)
+        : words_(words), count_(count), draws_(draws) {}
 
     // The random numbers go on.
     FV_SCRIPT_HD void Clear(std::uint32_t variableWords) {
         const std::uint32_t begin = HeaderWords + variableWords;
-        const std::uint32_t random = words_[RandomState];
+        const std::uint32_t drawn = words_[DrawCount];
         for (std::uint32_t index = 0u; index < begin && index < count_;
              ++index) {
             words_[index] = 0u;
         }
         words_[HeapTop] = begin;
-        words_[RandomState] = random;
+        words_[DrawCount] = drawn;
     }
 
-    FV_SCRIPT_HD void SeedRandom(std::uint32_t state) {
-        words_[RandomState] = state;
-    }
-    // 0 to 32767, as the game's rand().
+    // 0 to 32767, as the game's rand(). The game draws from the same sequence
+    // for its pictures and sounds, so the numbers that a race got are only
+    // known from what they did; any others are as good.
     FV_SCRIPT_HD std::uint32_t Random() {
-        std::uint32_t &state = words_[RandomState];
-        state = state * 214013u + 2531011u;
-        return (state >> 16u) & 0x7fffu;
+        const std::uint32_t draw = words_[DrawCount]++;
+        if (draw < draws_.count && draws_.numbers[draw] != Draws::Unknown) {
+            return draws_.numbers[draw];
+        }
+        return AnyNumber(draw);
+    }
+    FV_SCRIPT_HD static std::uint32_t AnyNumber(std::uint32_t draw) {
+        std::uint32_t mixed = (draw + 1u) * 0x9e3779b1u;
+        mixed ^= mixed >> 15u;
+        mixed *= 0x85ebca77u;
+        return (mixed >> 16u) & 0x7fffu;
     }
 
     FV_SCRIPT_HD std::uint32_t Used() const { return words_[HeapTop]; }
@@ -115,6 +129,7 @@ private:
 
     std::uint32_t *words_;
     std::uint32_t count_;
+    Draws draws_;
 };
 
 }  // namespace forevervalidator::scripts

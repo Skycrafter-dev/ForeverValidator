@@ -27,6 +27,8 @@ public:
 
     void Initialise(ReplayVehicleBody &body, std::uint32_t timeMs);
     // A drawn frame.
+    void FrameBeforeStart(ReplayVehicleBody &body,
+                          const RaceScriptPlayer &player);
     void Frame(ReplayVehicleBody &body, const RaceScriptPlayer &player);
     void Event(forevervalidator::scripts::ScriptEvent event,
                ReplayVehicleBody &body, const RaceScriptPlayer &player);
@@ -62,6 +64,7 @@ public:
     void PlaceBlock(std::uint32_t record);
 
 private:
+    void TakeVariables(const std::vector<std::uint32_t> &memory);
     template <class Action>
     void Run(ReplayVehicleBody &body, Action action);
     const std::uint32_t *Host(std::uint32_t offset) const;

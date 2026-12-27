@@ -106,9 +106,11 @@ struct RaceClipTables {
     const std::uint32_t *boxGroups = nullptr;
     const RaceTriggerGroup *groups = nullptr;
     const std::uint8_t *startDelays = nullptr;
+    const std::uint16_t *scriptDraws = nullptr;
     std::uint32_t sideEffectCount = 0u;
     std::uint32_t boxCount = 0u;
     std::uint32_t startDelayCount = 0u;
+    std::uint32_t scriptDrawCount = 0u;
     GmVec3 cellSize{0.0f, 0.0f, 0.0f};
     GmInt3 firstCell{0, 0, 0};
     GmInt3 cellCount{0, 0, 0};

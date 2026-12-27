@@ -557,6 +557,8 @@ RaceClipTables RaceClipPlan::Tables() const {
     tables.sideEffectCount = static_cast<std::uint32_t>(sideEffects.size());
     tables.boxCount = static_cast<std::uint32_t>(boxes.size());
     tables.startDelayCount = static_cast<std::uint32_t>(startDelays.size());
+    tables.scriptDraws = scriptDraws.data();
+    tables.scriptDrawCount = static_cast<std::uint32_t>(scriptDraws.size());
     tables.cellSize = cellSize;
     tables.firstCell = firstCell;
     tables.cellCount = cellCount;

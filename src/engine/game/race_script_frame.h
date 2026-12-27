@@ -61,7 +61,9 @@ public:
             const RaceGroupScripts *groupScripts, const RaceClipTables &tables,
             std::uint32_t *memory, std::uint32_t *stack, Race &race)
         : program_(program), facts_(facts), groupScripts_(groupScripts),
-          tables_(tables), memory_(memory, program.memoryWords), race_(race),
+          tables_(tables), memory_(memory, program.memoryWords,
+                                   {tables.scriptDraws, tables.scriptDrawCount}),
+          race_(race),
           host_(program, facts, memory_, race),
           machine_(program, memory_, stack, host_) {}
 
@@ -183,6 +185,12 @@ public:
         contact.accepted = Host(At + record::AppliesForces) & 0xffu;
         contact.otherMaterial = Host(At + record::OtherMaterial);
         return good;
+    }
+
+    // A drawn frame before the race starts: only the clips run.
+    FV_SCRIPT_HD void FrameBeforeStart(const RaceScriptPlayer &player) {
+        TurnClips(player.timeMs);
+        if (tables_.cellCount.x != 0) StartClip(player);
     }
 
     // A drawn frame: onTick, then the triggers, then the clips that the car

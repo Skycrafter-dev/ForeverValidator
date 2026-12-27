@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,6 +51,29 @@ constexpr std::size_t MotionDrives = 24u;
 // Where scripts look at every frame. The game draws nearly the same number of
 // frames in every tick, and at most so many: 1000 fps.
 constexpr std::uint32_t MostFramesInTick = 10u;
+// The steady frame rates that are looked for: what screens and players set.
+constexpr std::uint32_t FrameRates[] = {60u,  120u, 144u, 240u, 75u,
+                                        165u, 180u, 200u, 90u,  300u,
+                                        360u, 500u, 50u,  30u,  1000u};
+// So many random numbers of a recording's scripts are looked for, so many
+// values are tried for one at first, evenly spread, and so many drives are
+// followed at a time.
+constexpr std::size_t MostDraws = 4096u;
+constexpr std::size_t DrawsBack = 48u;
+constexpr std::uint32_t DrawValues = 32u;
+constexpr std::uint32_t RandomNumbers = 32768u;
+constexpr std::size_t MostDrawnDrives = 256u;
+// A race that ends a little too early is tried so many times with some frames
+// less, at most so many.
+constexpr std::uint32_t FewerFramesTried = 8u;
+constexpr std::int32_t MostFewerFrames = 100;
+// How many states of the scripts are tried as those an earlier try left.
+constexpr std::size_t StartsTried = 32u;
+// So many times the length of the race is driven for what the scripts did.
+constexpr std::uint64_t ScriptRacesDriven = 80u;
+// For so long the car is left where it was at the end, to see how much too
+// late a script ends the race.
+constexpr std::int32_t LateFinishMs = 60000;
 constexpr std::size_t MostScriptDrives = 4096u;
 // The blocks of a map have few periods; their clocks together can have more
 // values than can be told apart.
@@ -73,6 +98,15 @@ struct DriveRun {
     std::vector<CrossingStart> recent;
     // How far the car is from the first recorded position it does not give.
     float missedBy = std::numeric_limits<float>::infinity();
+    // Scripts only, when all positions are right: how much later than recorded
+    // the race ends.
+    std::optional<std::int32_t> finishLateMs;
+
+    std::uint32_t FinishMissedByMs() const {
+        return finishLateMs.has_value()
+                       ? static_cast<std::uint32_t>(std::abs(*finishLateMs))
+                       : std::numeric_limits<std::uint32_t>::max();
+    }
 };
 
 std::uint32_t AirControlMs(const ReplaySimulationDefinition &definition) {
@@ -96,6 +130,7 @@ public:
           definition_(definition),
           plan_(std::move(plan)),
           seed_(RecordedValidationSeed(replayFile)) {
+        scripts_ = definition_.raceClips.scripts != nullptr;
         // After the finish the game drives the car on its own.
         const std::optional<std::int32_t> raceTimeMs =
                 replayFile.InputTimeline().Metadata().raceTimeMs;
@@ -104,6 +139,10 @@ public:
                         ? std::numeric_limits<std::size_t>::max()
                         : replayFile.GhostTrajectory().CountThrough(
                                   *raceTimeMs);
+        if (scripts_ && raceTimeMs.value_or(-1) >= 0) {
+            finishMs_ = static_cast<std::uint32_t>(*raceTimeMs);
+            AddWaiting();
+        }
         // The game records the position a tick starts from.
         for (std::size_t tick = 1u; tick < plan_.ticks.size(); ++tick) {
             if (!plan_.ticks[tick].comparisonTarget.has_value()) continue;
@@ -120,29 +159,19 @@ public:
     }
 
     RecordedDrive Run() {
-        RecordedDrive drive{definition_.raceClockMs, {}, {}, {}, false};
+        RecordedDrive drive;
+        drive.raceClockMs = definition_.raceClockMs;
         SetDelays({});
+        SetDraws({});
         if (samples_.empty() || !Start()) return drive;
         DriveRun best = Follow(0u, 0u, {});
         std::vector<std::uint8_t> &delays = drive.clipStartDelays;
-        while (best.exactSamples < samples_.size()) {
-            const std::size_t reached = best.crossings.size();
+        while (!Repeats(best)) {
             Improvement better;
-            for (std::size_t back = 1u;
-                 back <= std::min(reached, CrossingsBack); ++back) {
-                TryDelays(best, delays, reached - back, 1u, better);
+            if (best.exactSamples < samples_.size()) {
+                TryWay(best, delays, better);
             }
-            // Two clips can start between the same two recorded positions.
-            if (!better.found && reached >= 2u) {
-                TryDelays(best, delays, reached - 2u, 2u, better);
-            }
-            if (!better.found &&
-                best.exactSamples < best.clockedSamples + ClockSamples) {
-                TryClocks(best, delays, better);
-            }
-            if (!better.found && !best.recent.empty()) {
-                TryMotion(best, delays, better);
-            }
+            if (!better.found && scripts_) TryScripts(best, delays, better);
             if (!better.found) break;
             delays = std::move(better.delays);
             best = std::move(better.run);
@@ -151,11 +180,16 @@ public:
         drive.ticksWithoutFrame = definition_.ticksWithoutFrame;
         drive.ticksWithMoreFrames = definition_.ticksWithMoreFrames;
         while (!delays.empty() && delays.back() == 0u) delays.pop_back();
-        drive.repeats = best.exactSamples == samples_.size();
+        drive.scriptDraws = draws_;
+        drive.scriptStart = definition_.raceClips.scriptStart;
+        drive.repeats = Repeats(best);
         return drive;
     }
 
 private:
+    // What a try leaves to the scripts of the next one.
+    using ScriptState = std::shared_ptr<const std::vector<std::uint32_t>>;
+
     // Ticks after which the game did not draw one frame.
     struct Frames {
         std::vector<std::uint32_t> without;
@@ -168,6 +202,36 @@ private:
         DriveRun run;
         Frames frames;
     };
+
+    // What else can have led the car another way.
+    void TryWay(const DriveRun &best, const std::vector<std::uint8_t> &delays,
+                Improvement &better) {
+        if (scripts_ && !ratesTried_) {
+            ratesTried_ = true;
+            SetDelays(delays);
+            TryRates(best, true, better);
+            if (better.found) {
+                better.delays = delays;
+                return;
+            }
+        }
+        const std::size_t reached = best.crossings.size();
+        for (std::size_t back = 1u;
+             back <= std::min(reached, CrossingsBack); ++back) {
+            TryDelays(best, delays, reached - back, 1u, better);
+        }
+        // Two clips can start between the same two recorded positions.
+        if (!better.found && reached >= 2u) {
+            TryDelays(best, delays, reached - 2u, 2u, better);
+        }
+        if (!better.found &&
+            best.exactSamples < best.clockedSamples + ClockSamples) {
+            TryClocks(best, delays, better);
+        }
+        if (!better.found && !best.recent.empty()) {
+            TryMotion(best, delays, better);
+        }
+    }
 
     // Every delay of the crossings from first on, count of them.
     void TryDelays(const DriveRun &best, const std::vector<std::uint8_t> &delays,
@@ -194,6 +258,11 @@ private:
             if (crossing == tried.size()) break;
             ++tried[crossing];
         }
+    }
+
+    bool Repeats(const DriveRun &run) const {
+        return run.exactSamples == samples_.size() &&
+               run.finishLateMs.value_or(0) == 0;
     }
 
     // Leaves the best clock in the definition.
@@ -739,6 +808,7 @@ private:
     // Drives on from a recorded position to the first one it does not give.
     DriveRun Follow(std::size_t sample, std::size_t tick,
                    std::vector<CrossingStart> crossings) {
+        const std::size_t first = tick;
         DriveRun run;
         run.exactSamples = sample;
         run.crossings = std::move(crossings);
@@ -787,6 +857,10 @@ private:
             }
             if (clips.waited == 0u) before = {run.exactSamples, now};
         }
+        if (run.exactSamples == samples_.size() && finishMs_.has_value()) {
+            run.finishLateMs = FinishLateMs(tick);
+        }
+        driven_ += tick - first;
         return run;
     }
 
@@ -797,8 +871,633 @@ private:
         return x * x + y * y + z * z;
     }
 
+    // From the last position on. A race that ended before it ends too early.
+    std::int32_t FinishLateMs(std::size_t tick) {
+        const auto ended = [this] {
+            const Snapshot now = session_.CaptureRuntimeClone();
+            return now != nullptr && now->race.progress.raceCompleted;
+        };
+        const std::int32_t finishMs = static_cast<std::int32_t>(*finishMs_);
+        if (ended()) {
+            // The finish was the last thing that happened in the race.
+            const Snapshot now = session_.CaptureRuntimeClone();
+            return std::min(static_cast<std::int32_t>(
+                                    now->race.preparedEventTimeMs -
+                                    plan_.ticks[samples_.front()].timeMs) -
+                                    finishMs,
+                            -1);
+        }
+        for (; tick < plan_.ticks.size(); ++tick) {
+            const std::int32_t lateMs = RaceMs(tick) - finishMs;
+            if (lateMs > LateFinishMs) break;
+            if (session_.AdvanceIncremental(plan_.ticks, tick, 1u).result !=
+                ReplaySimulationRunResult::Success) {
+                break;
+            }
+            if (ended()) return lateMs;
+        }
+        return LateFinishMs;
+    }
+
+    void AddWaiting() {
+        if (plan_.ticks.empty()) return;
+        ReplayControlTick tick = plan_.ticks.back();
+        tick.actions = {};
+        tick.scriptInputs = {};
+        tick.comparisonTarget.reset();
+        tick.observe = false;
+        for (std::int32_t added = 0; added < LateFinishMs;
+             added += static_cast<std::int32_t>(TickMs)) {
+            tick.timeMs += tick.periodMs;
+            plan_.ticks.push_back(tick);
+        }
+    }
+    // The first recorded position is the one of the race's start.
+    std::int32_t RaceMs(std::size_t tick) const {
+        return static_cast<std::int32_t>(
+                plan_.ticks[tick].timeMs -
+                plan_.ticks[samples_.front()].timeMs);
+    }
+
+    // The random numbers and the variables from an earlier try are left when
+    // nothing else explains the recording.
+    void TryScripts(const DriveRun &best,
+                    const std::vector<std::uint8_t> &delays,
+                    Improvement &better) {
+        SetDelays(delays);
+        drivenLimit_ = driven_ + ScriptRacesDriven * plan_.ticks.size();
+        if (best.exactSamples == samples_.size()) {
+            TryToFinish(best, better);
+        } else {
+            const std::vector<Drawn> drawn = DrawnBy(best);
+            if (!drawn.empty()) TryDraws(best, drawn, better);
+            if (!better.found) TryRates(best, false, better);
+            if (!better.found) TryStarts(best, StartStates(best), better);
+        }
+        if (better.found) better.delays = delays;
+        drivenLimit_ = std::numeric_limits<std::uint64_t>::max();
+    }
+    // For a race that only ends at the wrong time: after no other try, a short
+    // one and one that went as this one; what takes the least time first.
+    void TryToFinish(const DriveRun &best, Improvement &better) {
+        struct From {
+            ScriptState start;
+            DriveRun run;
+        };
+        std::vector<From> starts{{definition_.raceClips.scriptStart, best}};
+        const std::vector<ScriptState> states = StartStates(best);
+        const auto from = [&](const ScriptState &start) {
+            definition_.raceClips.scriptStart = start;
+            DriveRun run = Start() ? Follow(0u, 0u, {}) : DriveRun{};
+            if (Repeats(run)) {
+                better = {true, {}, std::move(run), {}};
+            } else if (run.exactSamples == best.exactSamples) {
+                starts.push_back({start, std::move(run)});
+            }
+        };
+        if (states.size() > 1u) {
+            const auto clip = std::find_if(
+                    states.begin(), states.end(), [&](const auto &state) {
+                        return (*state)[ClipWord()] != 0u;
+                    });
+            if (clip != states.begin() && clip != states.end()) from(*clip);
+            if (!better.found) from(states.back());
+        }
+        const auto each = [&](const auto &look) {
+            for (const From &one : starts) {
+                if (better.found || DrivenEnough()) return;
+                definition_.raceClips.scriptStart = one.start;
+                look(one.run);
+            }
+        };
+        each([&](const DriveRun &run) { TryDrawsAlike(run, better); });
+        if (!better.found) {
+            definition_.raceClips.scriptStart = starts.front().start;
+            TryStarts(best, states, better);
+        }
+        each([&](const DriveRun &run) {
+            const std::vector<Drawn> drawn = DrawnBy(run);
+            if (drawn.empty()) return;
+            TryDrawsTogether(better);
+            if (!better.found) TryDraws(run, drawn, better);
+        });
+        each([&](const DriveRun &run) { TryRatesToFinish(run, better); });
+        if (!better.found) {
+            definition_.raceClips.scriptStart = starts.front().start;
+        }
+    }
+
+    bool DrivenEnough() const { return driven_ > drivenLimit_; }
+
+    // The scripts can add up something with every frame that shows much later.
+    void TryRates(const DriveRun &best, bool whole, Improvement &better) {
+        const Frames known = KnownFrames();
+        for (const std::uint32_t rate : FrameRates) {
+            if (DrivenEnough()) break;
+            DriveRun run = WithRate(rate);
+            if ((whole ? Repeats(run) : Explains(best, run)) &&
+                (!better.found || IsBetter(run, better.run))) {
+                better = {true, {}, std::move(run), KnownFrames()};
+                if (whole) break;
+            }
+        }
+        SetFrames(better.found ? better.frames : known);
+    }
+
+    void TryRatesToFinish(const DriveRun &best, Improvement &better) {
+        const Frames known = KnownFrames();
+        for (const std::uint32_t rate : FrameRates) {
+            if (DrivenEnough()) break;
+            DriveRun run = WithRate(rate);
+            if (run.exactSamples != best.exactSamples) continue;
+            if (Repeats(run)) {
+                better = {true, {}, std::move(run), {}};
+            } else {
+                TryDrawsAlike(run, better);
+            }
+            if (better.found) {
+                better.frames = KnownFrames();
+                return;
+            }
+        }
+        SetFrames(known);
+    }
+
+    // Every frame less near the end gives the scripts one less to act in.
+    template <class TryValue>
+    void TryFewerFrames(const TryValue &tryValue, std::uint32_t value,
+                        Improvement &better) {
+        const Frames known = KnownFrames();
+        const std::uint32_t endMs = plan_.ticks[samples_.back()].timeMs;
+        std::int32_t fewer = 0;
+        for (std::uint32_t tried = 0u; tried < FewerFramesTried; ++tried) {
+            const std::int32_t lateMs = tryValue(value);
+            if (better.found) {
+                better.frames = KnownFrames();
+                return;
+            }
+            fewer -= lateMs / static_cast<std::int32_t>(TickMs);
+            if (fewer <= 0 || fewer > MostFewerFrames) break;
+            Frames frames = known;
+            for (std::int32_t index = 0; index < fewer; ++index) {
+                const std::uint32_t timeMs =
+                        endMs - 2u * TickMs * static_cast<std::uint32_t>(index);
+                std::vector<std::uint32_t> &more = frames.more;
+                const auto one =
+                        std::lower_bound(more.begin(), more.end(), timeMs);
+                if (one != more.end() && *one == timeMs) {
+                    more.erase(one);
+                    continue;
+                }
+                std::vector<std::uint32_t> &without = frames.without;
+                const auto place = std::lower_bound(without.begin(),
+                                                    without.end(), timeMs);
+                if (place == without.end() || *place != timeMs) {
+                    without.insert(place, timeMs);
+                }
+            }
+            SetFrames(frames);
+        }
+        SetFrames(known);
+    }
+
+    // With the same for every number that is not known the race can end too
+    // early and too late, and in time with one between them.
+    void TryDrawsAlike(const DriveRun &best, Improvement &better) {
+        const std::vector<Drawn> drawn = DrawnBy(best);
+        if (drawn.empty()) return;
+        const std::vector<std::uint16_t> known = draws_;
+        const auto tryDraws = [&](const std::vector<std::uint16_t> &draws) {
+            SetDraws(draws);
+            DriveRun run = ContinueFrom(drawn.front().start, best.crossings);
+            const std::int32_t lateMs =
+                    run.exactSamples == best.exactSamples
+                            ? run.finishLateMs.value_or(LateFinishMs)
+                            : LateFinishMs;
+            if (Repeats(run)) {
+                better = {true, {}, std::move(run), {}};
+            }
+            return lateMs;
+        };
+        const auto alike = [&](std::uint32_t value) {
+            std::vector<std::uint16_t> draws = known;
+            draws.resize(MostDraws, ScriptDraws::Unknown);
+            std::replace(draws.begin(), draws.end(), ScriptDraws::Unknown,
+                         static_cast<std::uint16_t>(value));
+            return draws;
+        };
+        const auto tryValue = [&](std::uint32_t value) {
+            return tryDraws(alike(value));
+        };
+        std::uint32_t low = 0u;
+        std::uint32_t high = RandomNumbers - 1u;
+        const std::int32_t lowMs = tryValue(low);
+        const std::int32_t highMs = better.found ? 0 : tryValue(high);
+        if ((lowMs < 0) != (highMs < 0)) {
+            while (!better.found && high - low > 1u && !DrivenEnough()) {
+                const std::uint32_t middle = (low + high) / 2u;
+                ((tryValue(middle) < 0) == (lowMs < 0) ? low : high) = middle;
+            }
+            // Two such values can be the next ones to each other for a script
+            // that rounds. With the one that is a little too early the game
+            // did not draw some frames.
+            if (!better.found) {
+                TryFewerFrames(tryValue, lowMs < 0 ? low : high, better);
+            }
+        }
+        if (!better.found) SetDraws(known);
+    }
+
+    DriveRun WithRate(std::uint32_t rate) {
+        SetFrames(SteadyFrames(rate));
+        return Start() ? Follow(0u, 0u, {}) : DriveRun{};
+    }
+
+    Frames SteadyFrames(std::uint32_t perSecond) const {
+        Frames frames;
+        for (const ReplayControlTick &tick : plan_.ticks) {
+            const auto until = [perSecond](std::uint32_t timeMs) {
+                return std::uint64_t{timeMs} * perSecond / 1000u;
+            };
+            const std::uint64_t count =
+                    until(tick.timeMs + tick.periodMs) - until(tick.timeMs);
+            if (count == 0u) frames.without.push_back(tick.timeMs);
+            for (std::uint64_t more = 1u; more < count; ++more) {
+                frames.more.push_back(tick.timeMs);
+            }
+        }
+        return frames;
+    }
+
+    using ScriptDraws = forevervalidator::scripts::ScriptMemory::Draws;
+
+    // A random number that a drive's scripts drew after a recorded position.
+    struct Drawn {
+        std::uint32_t number = 0u;
+        CrossingStart start;
+    };
+
+    static std::uint32_t DrawCount(const ReplaySimulationInstanceClone &now) {
+        const std::vector<std::uint32_t> &memory =
+                now.runtime.vehicle.scripts.memory;
+        constexpr std::uint32_t At =
+                forevervalidator::scripts::ScriptMemory::DrawCount;
+        return At < memory.size() ? memory[At] : 0u;
+    }
+
+    void SetDraws(const std::vector<std::uint16_t> &draws) {
+        draws_ = draws;
+        // Where the scripts read them they stay in the same place.
+        std::vector<std::uint16_t> &all = definition_.raceClips.scriptDraws;
+        all.assign(MostDraws, ScriptDraws::Unknown);
+        std::copy_n(draws.begin(), std::min(draws.size(), all.size()),
+                    all.begin());
+    }
+    std::vector<std::uint16_t> WithDraw(std::uint32_t number,
+                                        std::uint32_t value) const {
+        std::vector<std::uint16_t> draws = draws_;
+        if (draws.size() <= number) {
+            draws.resize(number + 1u, ScriptDraws::Unknown);
+        }
+        draws[number] = static_cast<std::uint16_t>(value);
+        return draws;
+    }
+
+    // All that a drive drew up to its first wrong position, with the position
+    // before each.
+    std::vector<Drawn> DrawnBy(const DriveRun &best) {
+        std::vector<Drawn> drawn;
+        if (!Start()) return drawn;
+        CrossingStart before{0u, session_.CaptureRuntimeClone()};
+        std::size_t tick = 0u;
+        const std::size_t last =
+                std::min(best.exactSamples, samples_.size() - 1u);
+        for (std::size_t sample = 0u;
+             sample <= last && before.snapshot != nullptr; ++sample) {
+            const std::size_t end = samples_[sample];
+            if (end > tick &&
+                session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                                .result !=
+                        ReplaySimulationRunResult::Success) {
+                break;
+            }
+            tick = end;
+            const Snapshot now = session_.CaptureRuntimeClone();
+            if (now == nullptr) break;
+            // The run from the start has no position before it.
+            const CrossingStart start =
+                    sample == 0u ? CrossingStart{} : before;
+            for (std::uint32_t number = DrawCount(*before.snapshot);
+                 number < DrawCount(*now) && number < MostDraws; ++number) {
+                drawn.push_back({number, start});
+            }
+            before = {sample, now};
+        }
+        return drawn;
+    }
+
+    // How right a drive is.
+    static bool IsBetter(const DriveRun &left, const DriveRun &right) {
+        if (left.exactSamples != right.exactSamples) {
+            return left.exactSamples > right.exactSamples;
+        }
+        if (left.FinishMissedByMs() != right.FinishMissedByMs()) {
+            return left.FinishMissedByMs() < right.FinishMissedByMs();
+        }
+        return left.missedBy < right.missedBy;
+    }
+
+    bool Explains(const DriveRun &best, const DriveRun &run) const {
+        return Repeats(run) || (run.exactSamples > best.exactSamples &&
+                                GainsEnough(best, run));
+    }
+
+    // One number after the other, the last ones first: values all over what
+    // it can be, and then those around the closest one.
+    void TryDraws(const DriveRun &best, const std::vector<Drawn> &drawn,
+                  Improvement &better) {
+        const std::vector<std::uint16_t> known = draws_;
+        std::size_t left = DrawsBack;
+        for (auto draw = drawn.rbegin();
+             draw != drawn.rend() && left != 0u && !DrivenEnough();
+             ++draw, --left) {
+            struct Value {
+                std::uint32_t value = 0u;
+                DriveRun run;
+            };
+            std::optional<Value> closest;
+            bool matters = false;
+            // With which the race ends too early and too late.
+            std::optional<std::uint32_t> early;
+            std::optional<std::uint32_t> late;
+            const auto tryValue = [&](std::uint32_t value) {
+                SetDraws(WithDraw(draw->number, value));
+                Value tried{value, ContinueFrom(draw->start, best.crossings)};
+                SetDraws(known);
+                const std::int32_t lateMs = tried.run.finishLateMs.value_or(0);
+                if (lateMs != 0 && (!early.has_value() || !late.has_value())) {
+                    (lateMs < 0 ? early : late) = value;
+                }
+                if (closest.has_value() &&
+                    (IsBetter(tried.run, closest->run) ||
+                     IsBetter(closest->run, tried.run))) {
+                    matters = true;
+                }
+                if (!closest.has_value() ||
+                    IsBetter(tried.run, closest->run)) {
+                    closest = std::move(tried);
+                }
+            };
+            std::uint32_t apart = RandomNumbers / DrawValues;
+            for (std::uint32_t value = 0u; value < DrawValues; ++value) {
+                tryValue(value * apart + apart / 2u);
+            }
+            // Where the end of the race goes with a number, it is between them.
+            while (early.has_value() && late.has_value() &&
+                   !Explains(best, closest->run)) {
+                const std::uint32_t middle = (*early + *late) / 2u;
+                if (middle == *early || middle == *late) break;
+                SetDraws(WithDraw(draw->number, middle));
+                Value tried{middle, ContinueFrom(draw->start, best.crossings)};
+                SetDraws(known);
+                const std::int32_t lateMs = tried.run.finishLateMs.value_or(0);
+                (lateMs < 0 ? early : late) = middle;
+                if (IsBetter(tried.run, closest->run)) {
+                    closest = std::move(tried);
+                }
+            }
+            while (matters && apart > 1u && !Explains(best, closest->run) &&
+                   !DrivenEnough()) {
+                const std::uint32_t around = closest->value;
+                const std::uint32_t from = around - std::min(around, apart);
+                const std::uint32_t to =
+                        std::min(around + apart, RandomNumbers - 1u);
+                apart = std::max(apart / 8u, 1u);
+                for (std::uint32_t value = from; value <= to;
+                     value += apart) {
+                    if (value != around) tryValue(value);
+                }
+            }
+            if (Explains(best, closest->run)) {
+                SetDraws(WithDraw(draw->number, closest->value));
+                better = {true, {}, std::move(closest->run), {}};
+                return;
+            }
+        }
+    }
+
+    // Where scripts can be with what they drew so far.
+    struct DrawnDrive {
+        Snapshot state;
+        std::vector<std::uint16_t> draws;
+    };
+
+    // Every number that makes a difference to the scripts, for a race whose
+    // positions are right whatever they draw.
+    void TryDrawsTogether(Improvement &better) {
+        const std::vector<std::uint16_t> known = draws_;
+        SetDraws({});
+        keyHasVariables_ = true;
+        std::vector<DrawnDrive> drives;
+        if (Start()) drives.push_back({session_.CaptureRuntimeClone(), {}});
+        std::size_t tick = 0u;
+        for (std::size_t sample = 0u;
+             sample < samples_.size() && !drives.empty(); ++sample) {
+            if (DrivenEnough()) {
+                drives.clear();
+                break;
+            }
+            std::map<std::string, DrawnDrive> after;
+            for (const DrawnDrive &drive : drives) {
+                AddDrawn(drive, tick, samples_[sample], after);
+                if (after.size() > MostDrawnDrives) break;
+            }
+            tick = samples_[sample];
+            drives.clear();
+            if (after.size() > MostDrawnDrives) break;
+            const GmVec3 &recorded = *plan_.ticks[tick].comparisonTarget;
+            for (auto &[key, drive] : after) {
+                const GmVec3 &position =
+                        drive.state->runtime.body.currentState.position;
+                if (position.x == recorded.x && position.y == recorded.y &&
+                    position.z == recorded.z &&
+                    (!drive.state->race.progress.raceCompleted ||
+                     sample + 1u == samples_.size())) {
+                    drives.push_back(std::move(drive));
+                }
+            }
+        }
+        for (const DrawnDrive &drive : drives) {
+            SetDraws(drive.draws);
+            DriveRun run = ContinueFrom({samples_.size() - 1u, drive.state},
+                                        {});
+            if (!Repeats(run)) continue;
+            // The last numbers, after the last position, are any.
+            better = {true, {}, std::move(run), {}};
+            return;
+        }
+        SetDraws(known);
+    }
+
+    // The drive up to a tick, once for every number that it draws until there
+    // and that leads somewhere else.
+    void AddDrawn(const DrawnDrive &drive, std::size_t from, std::size_t to,
+                  std::map<std::string, DrawnDrive> &after) {
+        const auto drawnTo = [&](const std::vector<std::uint16_t> &draws) {
+            SetDraws(draws);
+            if (!session_.PrepareRuntimeCloneRestore(*drive.state)) {
+                return Snapshot{};
+            }
+            session_.RestoreRuntimeClone(*drive.state);
+            driven_ += to - from;
+            if (to > from &&
+                session_.AdvanceIncremental(plan_.ticks, from, to - from)
+                                .result !=
+                        ReplaySimulationRunResult::Success) {
+                return Snapshot{};
+            }
+            return session_.CaptureRuntimeClone();
+        };
+        std::map<std::string, DrawnDrive> now;
+        const Snapshot first = drawnTo(drive.draws);
+        if (first == nullptr) return;
+        const std::size_t number =
+                std::max<std::size_t>(drive.draws.size(),
+                                      DrawCount(*drive.state));
+        if (DrawCount(*first) <= number || number >= MostDraws) {
+            after.try_emplace(StateKey(*first), DrawnDrive{first, drive.draws});
+            return;
+        }
+        for (std::uint32_t value = 0u; value < DrawValues; ++value) {
+            constexpr std::uint32_t Apart = RandomNumbers / DrawValues;
+            std::vector<std::uint16_t> draws = drive.draws;
+            draws.resize(number + 1u, ScriptDraws::Unknown);
+            draws[number] = static_cast<std::uint16_t>(value * Apart +
+                                                       Apart / 2u);
+            const Snapshot state = drawnTo(draws);
+            if (state == nullptr) continue;
+            now.try_emplace(StateKey(*state),
+                            DrawnDrive{drive.state, std::move(draws)});
+        }
+        for (const auto &[key, one] : now) {
+            AddDrawn(one, from, to, after);
+            if (after.size() > MostDrawnDrives || DrivenEnough()) return;
+        }
+    }
+
+    // The try before can have ended anywhere in a drive like this one. The
+    // first is the state from the map's loading.
+    std::vector<ScriptState> StartStates(const DriveRun &best) {
+        std::vector<ScriptState> states;
+        if (definition_.raceClips.scriptStart != nullptr || !Start()) {
+            return states;
+        }
+        std::set<std::string> known;
+        std::size_t tick = 0u;
+        const std::size_t last =
+                std::min(best.exactSamples, samples_.size() - 1u);
+        for (std::size_t sample = 0u; sample <= last; ++sample) {
+            const std::size_t end = samples_[sample];
+            if (end > tick &&
+                session_.AdvanceIncremental(plan_.ticks, tick, end - tick)
+                                .result !=
+                        ReplaySimulationRunResult::Success) {
+                break;
+            }
+            tick = end;
+            const Snapshot now = session_.CaptureRuntimeClone();
+            if (now == nullptr) break;
+            const std::vector<std::uint32_t> &memory =
+                    now->runtime.vehicle.scripts.memory;
+            if (known.insert(ScriptStateKey(memory)).second) {
+                states.push_back(
+                        std::make_shared<const std::vector<std::uint32_t>>(
+                                memory));
+            }
+        }
+        return states;
+    }
+
+    void TryStarts(const DriveRun &best, const std::vector<ScriptState> &states,
+                   Improvement &better) {
+        if (definition_.raceClips.scriptStart != nullptr) return;
+        struct {
+            ScriptState memory;
+            DriveRun run;
+        } closest;
+        const std::size_t count = states.size();
+        const std::size_t tried = std::min(count, StartsTried + 1u);
+        for (std::size_t index = 1u; index < tried && !DrivenEnough();
+             ++index) {
+            // Most tries end soon.
+            const std::size_t at =
+                    tried == count
+                            ? index
+                            : std::max(index, index * index * (count - 1u) /
+                                                      (StartsTried *
+                                                       StartsTried));
+            definition_.raceClips.scriptStart = states[at];
+            if (!Start()) break;
+            DriveRun run = Follow(0u, 0u, {});
+            if (Explains(best, run)) {
+                better = {true, {}, std::move(run), {}};
+                return;
+            }
+            // One with which the race ends at all can need more to be right.
+            if (run.exactSamples == best.exactSamples &&
+                run.FinishMissedByMs() < best.FinishMissedByMs() &&
+                (closest.run.exactSamples == 0u ||
+                 IsBetter(run, closest.run))) {
+                closest = {definition_.raceClips.scriptStart, std::move(run)};
+            }
+        }
+        definition_.raceClips.scriptStart = std::move(closest.memory);
+        if (closest.run.exactSamples != 0u) {
+            better = {true, {}, std::move(closest.run), {}};
+        }
+    }
+
+    // Where the race's memory has the last clip.
+    std::size_t ClipWord() const {
+        namespace scripts = forevervalidator::scripts;
+        return (definition_.raceClips.scripts->facts.hostMemory +
+                scripts::host_memory::InGameClipPlayer +
+                scripts::clip_player::Clip - scripts::MemoryBase) /
+               4u;
+    }
+
+    // What ReplayVehicleScripts takes from a scriptStart.
+    std::string ScriptStateKey(
+            const std::vector<std::uint32_t> &memory) const {
+        namespace scripts = forevervalidator::scripts;
+        const RaceScriptPlan &plan = *definition_.raceClips.scripts;
+        const std::size_t race =
+                (plan.facts.hostMemory - scripts::MemoryBase) / 4u;
+        const std::size_t made =
+                scripts::ScriptMemory::HeaderWords + plan.image.globalWords;
+        const std::size_t clip = ClipWord();
+        std::string key;
+        for (std::size_t index = scripts::ScriptMemory::HeaderWords;
+             index < memory.size(); ++index) {
+            if (index >= race && index < made && index != clip) continue;
+            char bytes[sizeof(std::uint32_t)];
+            std::memcpy(bytes, &memory[index], sizeof(bytes));
+            key.append(bytes, sizeof(bytes));
+        }
+        return key;
+    }
+
+
     ReplaySimulationSession &session_;
     ReplaySimulationDefinition definition_;
+    bool scripts_ = false;
+    bool ratesTried_ = false;
+    // The ticks driven, and how many may be.
+    std::uint64_t driven_ = 0u;
+    std::uint64_t drivenLimit_ = std::numeric_limits<std::uint64_t>::max();
+    // When the recorded race ended, on a map with scripts.
+    std::optional<std::uint32_t> finishMs_;
+    std::vector<std::uint16_t> draws_;
     ReplayControlPlan plan_;
     std::uint32_t seed_ = 0u;
     std::size_t samplesAfterClock_ = 0u;
@@ -824,8 +1523,8 @@ RecordedDrive FindRecordedDrive(
         const ReplaySimulationDefinition &simulationDefinition,
         const ReplayValidationConfiguration &configuration,
         bool wholeRace) {
-    const RecordedDrive unknown{simulationDefinition.raceClockMs, {}, {}, {},
-                                false};
+    RecordedDrive unknown;
+    unknown.raceClockMs = simulationDefinition.raceClockMs;
     if (!configuration.IsValid() || !replayFile.HasValidationInput() ||
         !replayFile.CompatibilityMetadata().IsCompatible() ||
         replayFile.GhostTrajectory().Empty()) {
@@ -861,7 +1560,11 @@ RecordedDrive FindRecordedDrive(
 bool CouldBeAnotherDrive(
         const ReplayValidationResult &validation,
         const ReplaySimulationDefinition &simulationDefinition) {
-    if (!validation.firstExactDeviation.has_value()) return false;
+    // The scripts can end a race that the car drives right.
+    if (!validation.firstExactDeviation.has_value()) {
+        return simulationDefinition.raceClips.scripts != nullptr &&
+               validation.outcome != ReplayValidationOutcome::Valid;
+    }
     return simulationDefinition.raceClips.Active() ||
            !simulationDefinition.blockPeriodsMs.empty() ||
            validation.firstExactDeviation->comparisonOrdinal <

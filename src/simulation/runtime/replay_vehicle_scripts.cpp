@@ -166,6 +166,38 @@ void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body,
         PlaceBlocks();
     }
     Run(body, [&](RaceScripts<Race> &run) { return run.Initialise(timeMs); });
+    if (plan_.scriptStart != nullptr) TakeVariables(*plan_.scriptStart);
+}
+
+// What the scripts have themselves: their variables, which come before what
+// the race has, and all that they made. The last clip stays in its player,
+// where they can see it, but does not play.
+void ReplayVehicleScripts::TakeVariables(
+        const std::vector<std::uint32_t> &memory) {
+    using scripts::ScriptMemory;
+    const std::size_t race =
+            (plan_.scripts->facts.hostMemory - scripts::MemoryBase) / 4u;
+    const std::size_t made = ScriptMemory::HeaderWords + program_.globalWords;
+    if (memory.size() < made || memory.size() > memory_.size()) return;
+    const std::uint32_t drawn = memory_[ScriptMemory::DrawCount];
+    std::copy_n(memory.begin(), race, memory_.begin());
+    std::copy(memory.begin() + static_cast<std::ptrdiff_t>(made),
+              memory.end(),
+              memory_.begin() + static_cast<std::ptrdiff_t>(made));
+    memory_[ScriptMemory::DrawCount] = drawn;
+    const std::size_t player =
+            race + scripts::host_memory::InGameClipPlayer / 4u;
+    std::copy_n(memory.begin() + static_cast<std::ptrdiff_t>(player),
+                scripts::clip_player::Playing / 4u,
+                memory_.begin() + static_cast<std::ptrdiff_t>(player));
+}
+
+void ReplayVehicleScripts::FrameBeforeStart(ReplayVehicleBody &body,
+                                            const RaceScriptPlayer &player) {
+    Run(body, [&](RaceScripts<Race> &run) {
+        run.FrameBeforeStart(player);
+        return true;
+    });
 }
 
 void ReplayVehicleScripts::Frame(ReplayVehicleBody &body,
