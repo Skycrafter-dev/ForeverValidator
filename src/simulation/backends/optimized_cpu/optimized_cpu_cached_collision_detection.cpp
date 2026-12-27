@@ -436,6 +436,32 @@ std::size_t CollectCompiledPlanTraversalLanes(
 }
 
 #if FV_DIRECT_LANE_PACKET
+// The car's eight ellipsoids at one place, prepared once for all groups of
+// static surfaces that a pass looks at.
+class DirectLaneStarPass {
+public:
+    // False if the search among the near triangles does not allow for them.
+    bool Prepare(const GmIso4 &movingIso,
+                 const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        if (state_ == State::Unprepared) {
+            rootLocation = PlanRootLocation(movingIso, movingPlan);
+            PrepareDirectLaneStarPacked(rootLocation, movingPlan, &prepared);
+            state_ = PrepareOptimizedCpuNearLanes(prepared, &lanes)
+                    ? State::Prepared
+                    : State::Unavailable;
+        }
+        return state_ == State::Prepared;
+    }
+
+    GmIso4 rootLocation;
+    OptimizedCpuPreparedEllipsoidMeshPacket prepared;
+    OptimizedCpuNearLanes lanes;
+
+private:
+    enum class State { Unprepared, Prepared, Unavailable };
+    State state_ = State::Unprepared;
+};
+
 // The car's eight ellipsoids against the triangles around it that they can
 // touch. False, before any contact, where that does not hold for sure or a
 // surface that only the ordinary collision handles is among them.
@@ -446,7 +472,8 @@ bool DetectDirectLaneStarAgainstNearTriangles(
         const CPlugTree &movingTree,
         const OptimizedCpuMovingEllipsoidPacketPlan *movingPlan,
         const OptimizedCpuStaticSurfaceTransformGroup &transforms,
-        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees) {
+        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees,
+        DirectLaneStarPass &pass) {
     if (movingPlan == nullptr || !movingPlan->IsDirectLaneStar() ||
         movingPlan->LaneCount() != EllipsoidPacketWidth ||
         !OptimizedCpuEllipsoidMeshPacketAvailable()) {
@@ -464,11 +491,9 @@ bool DetectDirectLaneStarAgainstNearTriangles(
         return false;
     }
 
-    const GmIso4 rootLocation = PlanRootLocation(movingIso, *movingPlan);
-    OptimizedCpuPreparedEllipsoidMeshPacket prepared;
-    PrepareDirectLaneStarPacked(rootLocation, *movingPlan, &prepared);
     OptimizedCpuStaticSurfaceTransformGroup::NearContacts contacts;
-    const bool found = transforms.NearContactsFor(prepared, &contacts);
+    const bool found = pass.Prepare(movingIso, *movingPlan) &&
+            transforms.NearContactsFor(pass.prepared, pass.lanes, &contacts);
     if (_mm_getcsr() != savedMxcsr) {
         _mm_setcsr(savedMxcsr);
     }
@@ -484,9 +509,10 @@ bool DetectDirectLaneStarAgainstNearTriangles(
             return false;
         }
     }
+    OptimizedCpuPreparedEllipsoidMeshPacket &prepared = pass.prepared;
     forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8 laneBounds;
     if (!DirectLaneStarBoundsPacked(
-                rootLocation, *movingPlan, &laneBounds)) {
+                pass.rootLocation, *movingPlan, &laneBounds)) {
         return false;
     }
 
@@ -1386,6 +1412,9 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
         CHmsCollisionBuffer &collisionBuffer,
         CHmsCorpus *corpus,
         const OptimizedCpuStaticSurfaceTransformCache &transforms) {
+#if FV_DIRECT_LANE_PACKET
+    DirectLaneStarPass nearPass;
+#endif
     activeCollisionBuffer = &collisionBuffer;
 
     const u32 groupIndex = corpus->Item()->CollisionGroup();
@@ -1423,7 +1452,8 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                             transforms.MovingEllipsoidPacketPlanFor(
                                     *corpus->CollisionTree()),
                             *groupTransforms,
-                            against->targetGroup->staticTrees)) {
+                            against->targetGroup->staticTrees,
+                            nearPass)) {
                     continue;
                 }
 #endif

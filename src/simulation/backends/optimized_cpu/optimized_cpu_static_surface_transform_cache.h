@@ -146,6 +146,7 @@ public:
     };
     bool NearContactsFor(
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+            const OptimizedCpuNearLanes &lanes,
             NearContacts *result) const noexcept;
     bool WholeTreeBoundsOverlapAnySurface(
             const GmBoxAligned &movingBounds) const noexcept;

@@ -386,11 +386,8 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
 
 bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const OptimizedCpuNearLanes &lanes,
         NearContacts *result) const noexcept {
-    OptimizedCpuNearLanes lanes;
-    if (!PrepareOptimizedCpuNearLanes(prepared, &lanes)) {
-        return false;
-    }
     if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll)) {
         try {
             CollectNearTriangles(lanes.minimumOfAll, lanes.maximumOfAll);
@@ -402,6 +399,10 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
         }
     }
     lastPacketCorner_ = lanes.minimumOfAll;
+    if (nearTriangles_.Size() == 0u) {
+        *result = {};
+        return true;
+    }
     result->size = FindOptimizedCpuNearContacts(
             nearTriangles_, prepared, lanes,
             nearIndices_.data(), nearContacts_.data());
