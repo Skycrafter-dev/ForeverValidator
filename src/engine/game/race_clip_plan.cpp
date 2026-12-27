@@ -780,20 +780,10 @@ RaceCarModel ModelOf(const VehicleSimulationDefinition &vehicle,
     return model;
 }
 
-// Half the height of the box around the car's collision shapes where they are
-// on the car: the mod tests a point this far above the car's origin.
+// The mod tests a point this far above the car's origin: half the height of
+// the box around the whole car as its solid was made, its look included.
 float CarPointHeight(const VehicleCollisionModelDefinition &model) {
-    std::optional<GmBoxAligned> all;
-    for (const VehicleCollisionShapeEntry &entry : model.ShapesInArchiveOrder()) {
-        GmBoxAligned box;
-        box.SetMult(entry.shape.localBounds, entry.shape.localPose);
-        if (all.has_value()) {
-            all->AddValidPlugTreeBox(box);
-        } else {
-            all = box;
-        }
-    }
-    return all.has_value() ? all->halfExtents.y : 0.0f;
+    return model.SolidBox().halfExtents.y;
 }
 
 // The parameter sets that something of the map can run.
