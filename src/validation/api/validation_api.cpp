@@ -6262,6 +6262,7 @@ PromotePhysicsSandboxCudaSearchSession(
                 configuration.useLegacyMutationPipelineForTesting;
         internal.captureBestState = configuration.captureBestState;
         internal.orderedAdmission = configuration.orderedAdmission;
+        internal.candidatesPerBaseline = configuration.candidatesPerBaseline;
         internal.scoringReadFields.reserve(configuration.scoringReadFields.size());
         for (const auto field : configuration.scoringReadFields) {
             internal.scoringReadFields.push_back(static_cast<simulation::CudaSearchConditionValue>(field));

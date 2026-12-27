@@ -536,7 +536,7 @@ struct alignas(16) LaneSaved {
 
 // The lanes' kernels, by what a map's clips change (DevPacks::clips): nothing, the car's setup and size only, or anything (another
 // car, magnets, round shapes, blocks that move). The last one's code costs every tick, also of a map that uses none of it:
-// on a Radeon RX 9070 XT the lanes of a map of the second kind ran 39% slower in it.
+// on a Radeon RX 9070 XT the lanes of a map of the second kind ran 17% slower in it.
 // A map with scripts (tw_gpu_scripts.cuh) has its own too.
 constexpr int kMapPlain = 0, kMapSetups = 1, kMapAll = 2, kMapScripts = 3;
 

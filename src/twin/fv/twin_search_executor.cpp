@@ -3064,7 +3064,8 @@ private:
         }
         const bool runAhead = gpuAhead_ && !baseline && chunks == 1u && config_.evaluator.kind != CudaSearchEvaluatorKind::FinishTime &&
                               aroundWalls_ == nullptr &&
-                              first <= std::numeric_limits<std::uint64_t>::max() - 2ull * count;
+                              first <= std::numeric_limits<std::uint64_t>::max() - 2ull * count &&
+                              SameBaseline(first, first + count, count);
         if (!tookAhead) {
             for (std::uint32_t k = 0; k < chunks; ++k) {
                 GpuPrepareChunk(b, slots, k, k * chunk, std::min(count, k * chunk + chunk), nextSet_, baseline, incumbent, cancel, jc,
@@ -3347,6 +3348,13 @@ private:
         t.results += Tsc() - f1;
     }
 
+    // Whether the `count` candidates from `next` on surely start from the baseline of the candidate `current`
+    // (candidatesPerBaseline): only those are run ahead.
+    bool SameBaseline(std::uint64_t current, std::uint64_t next, std::uint64_t count) const {
+        const std::uint64_t each = config_.candidatesPerBaseline;
+        return each == 0u || (next / each == current / each && count <= each - next % each);
+    }
+
     // The batches run ahead, dropped (their sets' work waited for: the sets are free again).
     // A promotion (Rebaseline) keeps the batch run ahead for the next ids: the device computed it from the old baseline, a
     // complete and valid set of candidates. It is finished with the old program (the host's reruns, the candidates' best's
@@ -3364,7 +3372,7 @@ private:
             const char *value = std::getenv("FOREVERVALIDATOR_TWIN_KEEP_AHEAD");
             return value == nullptr || std::strcmp(value, "0") != 0;
         }();
-        if (!keeps || next.orderedAdmission || config_.orderedAdmission ||
+        if (!keeps || next.orderedAdmission || config_.orderedAdmission || config_.candidatesPerBaseline != 0u ||
             !gpuGen_ || devAhead_.empty() || config_.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ||
             config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ||
             next.evaluationStartTimeMs != config_.evaluationStartTimeMs || next.evaluationEndTimeMs != config_.evaluationEndTimeMs) {
@@ -3585,7 +3593,8 @@ private:
             // first (alone, the first batch's short jobs ran before the next batch's long ones: speedtech 16,384 x 2 178k against
             // 244k); the batches after the group run ahead once its last batch is taken (DevAhead)
             const std::uint32_t firstGroup = !alone && gpuGroupFirst_ > 1u && oneChunk && most > 1u &&
-                                                             first <= std::numeric_limits<std::uint64_t>::max() - (most + 1ull) * count
+                                                             first <= std::numeric_limits<std::uint64_t>::max() - (most + 1ull) * count &&
+                                                             SameBaseline(first, first, std::uint64_t{std::min(gpuGroupFirst_, most)} * count)
                                                      ? std::min(gpuGroupFirst_, most)
                                                      : 1u;
             if (firstGroup > 1u) {
@@ -3627,7 +3636,8 @@ private:
         const std::uint32_t depth = !gpuAhead_ || !oneChunk ? 0u : finishTime ? (lastBatchChanged_ ? 0u : 1u) : gpuDepth_;
         const std::uint32_t most = !gpuAhead_ || !oneChunk || finishTime ? 1u : std::max(1u, std::min(gpuGroup_, chunk / count));
         auto room = [&](std::uint64_t at, std::uint32_t batches) {   // ids at.. of `batches` batches, and the next batch after them
-            return at <= std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(batches + 1u) * count;
+            return at <= std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(batches + 1u) * count &&
+                   SameBaseline(devAhead_.front().first, at, static_cast<std::uint64_t>(batches) * count);
         };
         // A batch not run ahead runs alone (its latency is the caller's), and so does the batch run ahead after it. Later
         // groups: a group's first batch already done when taken (the batch run ahead filled the tail of the one before:
