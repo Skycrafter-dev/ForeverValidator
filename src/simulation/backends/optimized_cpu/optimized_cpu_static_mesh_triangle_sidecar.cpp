@@ -109,83 +109,6 @@ bool HasValidStaticMeshTopology(
     return true;
 }
 
-bool AxisContains(float parentCenter,
-                  float parentHalf,
-                  float childCenter,
-                  float childHalf) {
-    if (!std::isfinite(parentCenter) || !std::isfinite(parentHalf) ||
-        !std::isfinite(childCenter) || !std::isfinite(childHalf) ||
-        parentHalf < 0.0f || childHalf < 0.0f) {
-        return false;
-    }
-    const double scale = std::fabs(static_cast<double>(parentCenter)) +
-                         parentHalf +
-                         std::fabs(static_cast<double>(childCenter)) +
-                         childHalf + 1.0;
-    const double slack = 16.0 * std::numeric_limits<float>::epsilon() * scale;
-    return static_cast<double>(parentCenter) - parentHalf - slack <=
-                   static_cast<double>(childCenter) - childHalf &&
-           static_cast<double>(childCenter) + childHalf <=
-                   static_cast<double>(parentCenter) + parentHalf + slack;
-}
-
-bool BoundsContain(const GmBoxAligned &parent,
-                   const GmBoxAligned &child) {
-    return AxisContains(parent.center.x,
-                        parent.halfExtents.x,
-                        child.center.x,
-                        child.halfExtents.x) &&
-           AxisContains(parent.center.y,
-                        parent.halfExtents.y,
-                        child.center.y,
-                        child.halfExtents.y) &&
-           AxisContains(parent.center.z,
-                        parent.halfExtents.z,
-                        child.center.z,
-                        child.halfExtents.z);
-}
-
-bool HasGridCompatibleHierarchy(
-        const std::vector<GmMeshOctreeCell> &cells) {
-    if (cells.empty() || cells.front().SubtreeEntryCount() != cells.size()) {
-        return false;
-    }
-    struct Parent {
-        std::size_t end;
-        const GmBoxAligned *bounds;
-    };
-    std::vector<Parent> parents;
-    parents.reserve(32u);
-    for (std::size_t cellIndex = 0u;
-         cellIndex < cells.size();
-         ++cellIndex) {
-        while (!parents.empty() && cellIndex == parents.back().end) {
-            parents.pop_back();
-        }
-        if (!parents.empty() &&
-            !BoundsContain(*parents.back().bounds,
-                           cells[cellIndex].Bounds())) {
-            return false;
-        }
-        const u32 subtreeCount = cells[cellIndex].SubtreeEntryCount();
-        if (cells[cellIndex].ContainsTriangle() && subtreeCount != 1u) {
-            return false;
-        }
-        if (subtreeCount > 1u) {
-            const std::size_t end = cellIndex + subtreeCount;
-            if (end > cells.size() ||
-                (!parents.empty() && end > parents.back().end)) {
-                return false;
-            }
-            parents.push_back({end, &cells[cellIndex].Bounds()});
-        }
-    }
-    while (!parents.empty() && parents.back().end == cells.size()) {
-        parents.pop_back();
-    }
-    return parents.empty();
-}
-
 bool BuildTraversalDepths(
         const GmMeshOctreeCell *cells,
         std::size_t count,
@@ -703,41 +626,12 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             Clear();
             return false;
         }
-        rebuilt.traversalDepths_ = std::move(traversalDepths);
         if (triangles.size() > rebuilt.triangles_.max_size()) {
             Clear();
             return false;
         }
         rebuilt.triangles_.resize(triangles.size());
         rebuilt.planes_.resize(triangles.size());
-
-        if (HasGridCompatibleHierarchy(cells)) {
-            std::vector<OptimizedCpuStaticUniformGrid::Entry> gridEntries;
-            gridEntries.reserve(triangles.size());
-            rebuilt.directTrianglePostings_.reserve(triangles.size());
-            for (const GmMeshOctreeCell &cell : cells) {
-                if (cell.ContainsTriangle()) {
-                    gridEntries.push_back({
-                        static_cast<u32>(
-                                rebuilt.directTrianglePostings_.size()),
-                        cell.Bounds(),
-                    });
-                    rebuilt.directTrianglePostings_.push_back({
-                        cell.Bounds(),
-                        cell.TriangleIndex(),
-                    });
-                    rebuilt.directTriangleCells_.push_back(
-                            static_cast<u32>(&cell - cells.data()));
-                }
-            }
-            if (!rebuilt.triangleGrid_.TryBuild(
-                        gridEntries,
-                        rebuilt.directTrianglePostings_.size(),
-                        65536u)) {
-                rebuilt.directTrianglePostings_ = {};
-                rebuilt.directTriangleCells_ = {};
-            }
-        }
 
         for (std::size_t triangleIndex = 0u;
              triangleIndex < triangles.size();
@@ -808,35 +702,12 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     maximumTraversalDepth_ = 0u;
     parentMargin_ = 0.0f;
     slack_ = 0.0f;
-    traversalDepths_.clear();
     parentCells_.clear();
     packetCells_.clear();
     packetGroups_.clear();
     siblingGroups_.clear();
     triangles_.clear();
     planes_.clear();
-    directTrianglePostings_.clear();
-    directTriangleCells_.clear();
-    triangleGrid_.Clear();
-}
-
-bool OptimizedCpuStaticMeshTriangleSidecar::MeetsCellsAround(
-        const GmBoxAligned &query, u32 postingIndex) const noexcept {
-    const auto misses = [&](const GmBoxAligned &bounds,
-                            float GmVec3::*axis) {
-        return bounds.halfExtents.*axis + query.halfExtents.*axis <
-               std::fabs(bounds.center.*axis - query.center.*axis);
-    };
-    for (u32 cellIndex = directTriangleCells_[postingIndex];
-         cellIndex != 0u;) {
-        cellIndex = parentCells_[cellIndex];
-        const GmBoxAligned &bounds = packetCells_[cellIndex].bounds;
-        if (misses(bounds, &GmVec3::x) || misses(bounds, &GmVec3::y) ||
-            misses(bounds, &GmVec3::z)) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool OptimizedCpuStaticMeshTriangleSidecar::IsFor(
@@ -854,7 +725,6 @@ bool OptimizedCpuStaticMeshTriangleSidecar::IsFor(
            sourceVertexCount_ == vertices.size() &&
            sourceTriangleCount_ == triangles.size() &&
            sourceCellCount_ == cells.size() &&
-           traversalDepths_.size() == cells.size() &&
            packetCells_.size() == cells.size() &&
            triangles_.size() == triangles.size();
 }

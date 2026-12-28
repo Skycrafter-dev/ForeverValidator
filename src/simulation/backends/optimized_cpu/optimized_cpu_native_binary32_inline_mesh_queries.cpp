@@ -656,20 +656,7 @@ FV_E012_ALWAYS_INLINE void VisitTrianglesMeeting(
     const std::vector<GmMeshOctreeCell> &cells =
             GmSurfMeshOptimizedCpuAccess::OctreeCells(mesh);
     if (staticTriangles != nullptr) {
-        OptimizedCpuStaticUniformGrid::CandidateSpan candidates;
-        if (staticTriangles->DirectCandidateTriangleSpan(query, &candidates)) {
-            for (std::size_t index = 0u; index < candidates.size; ++index) {
-                const u32 postingIndex = candidates.data[index];
-                const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                        staticTriangles->DirectTriangleAt(postingIndex);
-                if (BoundsIntersect(query, posting.bounds) &&
-                    staticTriangles->ReachesDirectTriangle(
-                            query, postingIndex)) {
-                    visit(posting.triangleIndex);
-                }
-            }
-        } else if (!cells.empty() &&
-                   BoundsIntersect(query, cells[0u].Bounds())) {
+        if (!cells.empty() && BoundsIntersect(query, cells[0u].Bounds())) {
             VisitOptimizedCpuTrianglesMeeting(
                     staticTriangles->SiblingGroups(), query,
                     [&](u32, u32 triangleIndex) { visit(triangleIndex); });

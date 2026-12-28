@@ -4,7 +4,6 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
-#include "simulation/backends/optimized_cpu/optimized_cpu_static_uniform_grid.h"
 
 class OptimizedCpuStaticBvh {
 public:
@@ -13,14 +12,17 @@ public:
         GmBoxAligned bounds{};
     };
 
+    struct Span {
+        const u32 *data = nullptr;
+        std::size_t size = 0u;
+    };
+
     bool TryBuild(const std::vector<Entry> &entries,
                   std::size_t sourceCount) noexcept;
     void Clear(void) noexcept;
 
-    bool CandidateSpanFor(
-            const GmBoxAligned &query,
-            OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
-            noexcept;
+    bool CandidateSpanFor(const GmBoxAligned &query,
+                          Span *result) const noexcept;
     bool OverlapsAny(const GmBoxAligned &query) const noexcept;
 
     bool IsAvailable(void) const noexcept {

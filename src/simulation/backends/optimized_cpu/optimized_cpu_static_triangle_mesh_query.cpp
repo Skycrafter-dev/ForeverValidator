@@ -302,21 +302,9 @@ int RunStaticTriangleSphereMeshQuery(
         }
     };
 
-    OptimizedCpuStaticUniformGrid::CandidateSpan candidates;
     const std::vector<GmMeshOctreeCell> &cells =
             GmSurfMeshStaticInverseOptimizedCpuAccess::OctreeCells(*mesh);
-    if (triangles.DirectCandidateTriangleSpan(sphereBox, &candidates)) {
-        for (std::size_t index = 0u; index < candidates.size; ++index) {
-            const u32 postingIndex = candidates.data[index];
-            const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    triangles.DirectTriangleAt(postingIndex);
-            if (StaticTriangleOptimizedCpuBoundsIntersect(
-                        sphereBox, posting.bounds) &&
-                triangles.ReachesDirectTriangle(sphereBox, postingIndex)) {
-                collideTriangle(posting.triangleIndex);
-            }
-        }
-    } else if (!cells.empty() && StaticTriangleOptimizedCpuBoundsIntersect(
+    if (!cells.empty() && StaticTriangleOptimizedCpuBoundsIntersect(
                 sphereBox, cells[0u].Bounds())) {
         VisitOptimizedCpuTrianglesMeeting(
                 triangles.SiblingGroups(), sphereBox,

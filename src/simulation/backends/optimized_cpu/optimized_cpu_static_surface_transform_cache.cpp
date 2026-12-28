@@ -383,7 +383,7 @@ bool OptimizedCpuStaticSurfaceTransformGroup::IsReachedBy(
 void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
         const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const {
     recordIndices->clear();
-    OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
+    OptimizedCpuStaticBvh::Span acceleratedSpan;
     if (surfaceBvh_.CandidateSpanFor(bounds, &acceleratedSpan)) {
         if (acceleratedSpan.size != 0u) {
             recordIndices->assign(
@@ -911,7 +911,6 @@ bool OptimizedCpuStaticSurfaceTransformCache::CertifyForAdvance(
                             sizeof(GmIso4)) != 0 ||
                 !sidecar->TriangleHierarchyView(&hierarchy) ||
                 packet.hierarchy.cells != hierarchy.cells ||
-                packet.hierarchy.depths != hierarchy.depths ||
                 packet.hierarchy.packetCells != hierarchy.packetCells ||
                 packet.hierarchy.packetGroups != hierarchy.packetGroups ||
                 packet.hierarchy.count != hierarchy.count ||
