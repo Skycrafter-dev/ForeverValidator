@@ -321,6 +321,102 @@ FV_PACKET_TARGET void PlaceMeshTriangles(
     addition->count = added;
 }
 
+// The x, y and z of a triangle's three points or edges.
+struct NearThree {
+    __m128 x;
+    __m128 y;
+    __m128 z;
+};
+
+FV_PACKET_INLINE __m128 NearDot(const NearThree &left, const NearThree &right) {
+    return _mm_add_ps(_mm_add_ps(_mm_mul_ps(left.x, right.x),
+                                 _mm_mul_ps(left.y, right.y)),
+                      _mm_mul_ps(left.z, right.z));
+}
+
+FV_PACKET_INLINE NearThree NearThreeOf(const GmVec3 &value) {
+    return {_mm_set1_ps(value.x), _mm_set1_ps(value.y), _mm_set1_ps(value.z)};
+}
+
+// The next one in each place.
+FV_PACKET_INLINE NearThree NearNext(const NearThree &value) {
+    constexpr int Next = _MM_SHUFFLE(3, 0, 2, 1);
+    return {_mm_shuffle_ps(value.x, value.x, Next),
+            _mm_shuffle_ps(value.y, value.y, Next),
+            _mm_shuffle_ps(value.z, value.z, Next)};
+}
+
+FV_PACKET_TARGET void MakeNearEdges(
+        const OptimizedCpuNearTriangleSet::Source &source,
+        const GmVec3 &triangleNormal,
+        OptimizedCpuNearEdges *edges) noexcept {
+    const GmIso4 &iso = *source.iso;
+    const float *const values = &source.triangle->vertices[0u].x;
+    NearThree local = {_mm_loadu_ps(values),
+                       _mm_loadu_ps(values + 3u),
+                       _mm_loadu_ps(values + 6u)};
+    __m128 unused = _mm_setzero_ps();
+    _MM_TRANSPOSE4_PS(local.x, local.y, local.z, unused);
+    const GmMat3 &rotation = iso.rotation;
+    const NearThree starts = {
+        NearDot(NearThreeOf({rotation.basisX.x, rotation.basisY.x,
+                             rotation.basisZ.x}), local),
+        NearDot(NearThreeOf({rotation.basisX.y, rotation.basisY.y,
+                             rotation.basisZ.y}), local),
+        NearDot(NearThreeOf({rotation.basisX.z, rotation.basisY.z,
+                             rotation.basisZ.z}), local),
+    };
+    const NearThree ends = NearNext(starts);
+    const NearThree along = {_mm_sub_ps(ends.x, starts.x),
+                             _mm_sub_ps(ends.y, starts.y),
+                             _mm_sub_ps(ends.z, starts.z)};
+    const NearThree normal = NearThreeOf(triangleNormal);
+    const NearThree across = {
+        _mm_sub_ps(_mm_mul_ps(along.y, normal.z), _mm_mul_ps(along.z, normal.y)),
+        _mm_sub_ps(_mm_mul_ps(along.z, normal.x), _mm_mul_ps(along.x, normal.z)),
+        _mm_sub_ps(_mm_mul_ps(along.x, normal.y), _mm_mul_ps(along.y, normal.x)),
+    };
+    // Of a tiny edge, or one that is not in the plane, it says nothing.
+    constexpr float MinimumLength = 1.0e-6f;
+    constexpr float MinimumShare = 0.01f;
+    const __m128 lengthSquared = NearDot(across, across);
+    const __m128 isKnown = _mm_and_ps(
+            _mm_cmplt_ps(_mm_set1_ps(MinimumLength * MinimumLength),
+                         lengthSquared),
+            _mm_cmplt_ps(_mm_mul_ps(_mm_set1_ps(MinimumShare * MinimumShare),
+                                    NearDot(along, along)),
+                         lengthSquared));
+    const __m128 scale = _mm_and_ps(
+            isKnown,
+            _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(lengthSquared)));
+    const NearThree outward = {_mm_mul_ps(across.x, scale),
+                               _mm_mul_ps(across.y, scale),
+                               _mm_mul_ps(across.z, scale)};
+    // The whole triangle is behind it even if rounding turned a short edge.
+    const NearThree origin = NearThreeOf(iso.translation);
+    const NearThree first = {_mm_add_ps(starts.x, origin.x),
+                             _mm_add_ps(starts.y, origin.y),
+                             _mm_add_ps(starts.z, origin.z)};
+    const NearThree second = NearNext(first);
+    const NearThree third = NearNext(second);
+    _mm_store_ps(edges->normalsX.data(), outward.x);
+    _mm_store_ps(edges->normalsY.data(), outward.y);
+    _mm_store_ps(edges->normalsZ.data(), outward.z);
+    _mm_store_ps(edges->distances.data(),
+                 _mm_max_ps(_mm_max_ps(NearDot(outward, first),
+                                       NearDot(outward, second)),
+                            NearDot(outward, third)));
+}
+
+FV_PACKET_INLINE V8F NearEdgeHeight(
+        const OptimizedCpuNearEdges &edges,
+        std::size_t edge,
+        const NearVector &points) {
+    return NearHeight({edges.normalsX[edge], edges.normalsY[edge],
+                       edges.normalsZ[edge]},
+                      edges.distances[edge], points);
+}
+
 FV_PACKET_TARGET bool PrepareNearLanes(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         OptimizedCpuNearLanes *lanes) noexcept {
@@ -482,21 +578,23 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
     std::size_t kept = 0u;
     for (std::size_t index = 0u; index < found; ++index) {
         const u32 triangle = triangleIndices[index];
-        const OptimizedCpuNearEdges &edges = set.EdgesOf(triangle);
         const V8F margin = V8_set1_ps(margins[triangle]);
         const GmVec3 normal = {
             normalX[triangle], normalY[triangle], normalZ[triangle]};
+        if (!set.EdgesAreMade(triangle)) {
+            OptimizedCpuNearEdges made;
+            MakeNearEdges(set.SourceOf(triangle), normal, &made);
+            set.SetEdges(triangle, made);
+        }
+        const OptimizedCpuNearEdges &edges = set.EdgesOf(triangle);
         const V8F gap = V8_max_ps(
                 V8_sub_ps(NearHeight(normal, distances[triangle], center),
                           margin),
                 V8_setzero_ps());
-        V8F outside = NearHeight(edges.normals[0u], edges.distances[0u], center);
-        outside = V8_max_ps(
-                NearHeight(edges.normals[1u], edges.distances[1u], center),
-                outside);
-        outside = V8_max_ps(
-                NearHeight(edges.normals[2u], edges.distances[2u], center),
-                outside);
+        V8F outside = V8_max_ps(
+                V8_max_ps(NearEdgeHeight(edges, 0u, center),
+                          NearEdgeHeight(edges, 1u, center)),
+                NearEdgeHeight(edges, 2u, center));
         outside = V8_max_ps(V8_sub_ps(outside, margin), V8_setzero_ps());
         const V8F squaredWay = V8_add_ps(
                 V8_mul_ps(gap, gap), V8_mul_ps(outside, outside));

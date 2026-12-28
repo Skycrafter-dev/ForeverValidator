@@ -48,10 +48,13 @@ struct OptimizedCpuNearTriangle {
 };
 
 // Across a triangle's edges in its plane, out of it, and as far as
-// Dot(normal, point) reaches on them; zero for an edge without a length.
-struct OptimizedCpuNearEdges {
-    std::array<GmVec3, 3u> normals{};
-    std::array<float, 3u> distances{};
+// Dot(normal, point) reaches on them; zero for an edge without a length. By the
+// edge, whose fourth place is not used.
+struct alignas(16) OptimizedCpuNearEdges {
+    std::array<float, 4u> normalsX{};
+    std::array<float, 4u> normalsY{};
+    std::array<float, 4u> normalsZ{};
+    std::array<float, 4u> distances{};
 };
 
 // How far off the exact collision with a mesh at some place can be.
@@ -110,13 +113,25 @@ public:
         return recordIndices_.data();
     }
     const u32 *CellIndices(void) const noexcept { return cellIndices_.data(); }
-    // Few triangles are asked for them, so they are only made then.
-    const OptimizedCpuNearEdges &EdgesOf(std::size_t index) noexcept {
-        if (edgesAreMade_[index] == 0u) {
-            MakeEdges(index);
-        }
+    // Few triangles are asked for their edges, so the search that asks makes
+    // them, and only then.
+    bool EdgesAreMade(std::size_t index) const noexcept {
+        return edgesAreMade_[index] != 0u;
+    }
+    const OptimizedCpuNearEdges &EdgesOf(std::size_t index) const noexcept {
         return edges_[index];
     }
+    void SetEdges(std::size_t index,
+                  const OptimizedCpuNearEdges &edges) noexcept {
+        edges_[index] = edges;
+        edgesAreMade_[index] = 1u;
+    }
+    // The triangle in its mesh, and where that is.
+    struct Source {
+        const GmIso4 *iso;
+        const OptimizedCpuStaticMeshNearTriangle *triangle;
+    };
+    Source SourceOf(std::size_t index) const noexcept;
 
     // Where a search adds triangles of a mesh, after the last one. It may write
     // eight at once.
@@ -150,7 +165,6 @@ private:
     void MakeRoomFor(std::size_t count);
     // After the last triangle.
     void Close(void) noexcept;
-    void MakeEdges(std::size_t index) noexcept;
 
     bool available_ = false;
     GmVec3 minimum_{};

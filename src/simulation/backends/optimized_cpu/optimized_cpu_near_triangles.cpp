@@ -203,62 +203,14 @@ void OptimizedCpuNearTriangleSet::Close(void) noexcept {
     std::fill_n(PlaceIn(MinimumX), 8u, std::numeric_limits<float>::infinity());
 }
 
-void OptimizedCpuNearTriangleSet::MakeEdges(std::size_t index) noexcept {
+OptimizedCpuNearTriangleSet::Source OptimizedCpuNearTriangleSet::SourceOf(
+        std::size_t index) const noexcept {
     const u32 recordIndex = recordIndices_[index];
     const AddedMesh *mesh = &meshes_.back();
     while (mesh->recordIndex != recordIndex) {
         --mesh;
     }
-    const GmMat3 &rotation = mesh->iso.rotation;
-    const GmVec3 &origin = mesh->iso.translation;
-    const auto squaredLength = [](const GmVec3 &value) {
-        return value.x * value.x + value.y * value.y + value.z * value.z;
-    };
-    std::array<GmVec3, 3u> points;
-    for (std::size_t point = 0u; point < 3u; ++point) {
-        const GmVec3 &source =
-                mesh->triangles[numbers_[index]].vertices[point];
-        const auto along = [&](float GmVec3::*axis) {
-            return rotation.basisX.*axis * source.x +
-                   rotation.basisY.*axis * source.y +
-                   rotation.basisZ.*axis * source.z;
-        };
-        points[point] = {
-            along(&GmVec3::x), along(&GmVec3::y), along(&GmVec3::z)};
-    }
-    const GmVec3 normal = {Values(NormalX)[index],
-                           Values(NormalY)[index],
-                           Values(NormalZ)[index]};
-    OptimizedCpuNearEdges &edges = edges_[index];
-    for (std::size_t edge = 0u; edge < 3u; ++edge) {
-        const GmVec3 &start = points[edge];
-        const GmVec3 &end = points[edge == 2u ? 0u : edge + 1u];
-        const GmVec3 along = {end.x - start.x, end.y - start.y, end.z - start.z};
-        const GmVec3 across = {
-            along.y * normal.z - along.z * normal.y,
-            along.z * normal.x - along.x * normal.z,
-            along.x * normal.y - along.y * normal.x,
-        };
-        // Of a tiny edge, or one that is not in the plane, it says nothing.
-        constexpr float MinimumLength = 1.0e-6f;
-        constexpr float MinimumShare = 0.01f;
-        const float length = std::sqrt(squaredLength(across));
-        const bool isKnown = MinimumLength < length &&
-                MinimumShare * std::sqrt(squaredLength(along)) < length;
-        const float scale = isKnown ? 1.0f / length : 0.0f;
-        const GmVec3 outward = {
-            across.x * scale, across.y * scale, across.z * scale};
-        edges.normals[edge] = outward;
-        // The whole triangle is behind it even if rounding turned a short edge.
-        const auto reachOf = [&](const GmVec3 &point) {
-            return outward.x * (point.x + origin.x) +
-                   outward.y * (point.y + origin.y) +
-                   outward.z * (point.z + origin.z);
-        };
-        edges.distances[edge] = std::max(
-                {reachOf(points[0u]), reachOf(points[1u]), reachOf(points[2u])});
-    }
-    edgesAreMade_[index] = 1u;
+    return {&mesh->iso, &mesh->triangles[numbers_[index]]};
 }
 
 void OptimizedCpuNearTriangleSet::Add(
