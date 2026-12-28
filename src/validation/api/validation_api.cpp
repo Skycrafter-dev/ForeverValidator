@@ -3098,6 +3098,8 @@ struct PhysicsSandbox::Impl {
     std::vector<ReplayInputActionKind> definedActions;
     ReplayInputProvenance provenance = ReplayInputProvenance::Unmarked;
     std::shared_ptr<const SandboxInputStorage> inputs;
+    // Canonical mode: PhysicsSandboxRecordedFrames::countdownInputs.
+    std::vector<PhysicsSandboxInputEvent> countdownInputs;
     std::uint32_t simulationHorizonMs = 0u;
     ReplayChallengeMetadata challengeMetadata{};
     ReplayAssetRoute route{};
@@ -3117,28 +3119,31 @@ struct PhysicsSandbox::Impl {
                     std::nullopt) const {
         std::vector<ReplayInputEvent> events;
         try {
-            events.reserve(source.size());
+            events.reserve(countdownInputs.size() + source.size());
         } catch (const std::bad_alloc &) {
             return PhysicsSandboxResult<ReplayControlPlan>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
                                  "could not allocate sandbox inputs"));
         }
-        for (const PhysicsSandboxInputEvent &event : source) {
-            const std::int64_t absoluteTime =
-                    static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
-                    event.timeMs;
-            if (absoluteTime < 0 || absoluteTime >
-                    std::numeric_limits<std::uint32_t>::max() ||
-                (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
-                 !IsAnalogInputStateValid(event.value.analog))) {
-                return PhysicsSandboxResult<ReplayControlPlan>::Failure(
-                        SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                     "sandbox input is out of range"));
+        for (const std::vector<PhysicsSandboxInputEvent> *const part :
+             {&countdownInputs, &source}) {
+            for (const PhysicsSandboxInputEvent &event : *part) {
+                const std::int64_t absoluteTime =
+                        static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
+                        event.timeMs;
+                if (absoluteTime < 0 || absoluteTime >
+                        std::numeric_limits<std::uint32_t>::max() ||
+                    (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
+                     !IsAnalogInputStateValid(event.value.analog))) {
+                    return PhysicsSandboxResult<ReplayControlPlan>::Failure(
+                            SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
+                                         "sandbox input is out of range"));
+                }
+                events.push_back({
+                        static_cast<std::uint32_t>(absoluteTime),
+                        FromSandboxAction(event.action),
+                        FromSandboxValue(event.value)});
             }
-            events.push_back({
-                    static_cast<std::uint32_t>(absoluteTime),
-                    FromSandboxAction(event.action),
-                    FromSandboxValue(event.value)});
         }
 
         ReplayInputTimeline timeline;
@@ -4684,6 +4689,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         const bool hasScripts = (replay.MapInput().TMUnlimiter().contents &
                                  TMUnlimiterScripts) != 0u;
         std::vector<PhysicsSandboxInputEvent> inputs;
+        std::vector<PhysicsSandboxInputEvent> countdownInputs;
         if (impl_->options.timelineMode ==
             PhysicsSandboxTimelineMode::Canonical) {
             inputs.push_back({
@@ -4692,6 +4698,19 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
                     {PhysicsSandboxInputValueKind::Switch,
                      PhysicsSandboxSwitchState::Pressed,
                      0}});
+            for (const ReplayInputEvent &event :
+                 replay.InputTimeline().Events()) {
+                const std::int64_t relative =
+                        static_cast<std::int64_t>(event.timeMs) -
+                        SandboxInputTimeBaseMs;
+                if (hasScripts && !standaloneChallenge && relative < 0 &&
+                    IsScriptKey(event.action)) {
+                    countdownInputs.push_back(
+                            {static_cast<std::int32_t>(relative),
+                             ToSandboxAction(event.action),
+                             ToSandboxValue(event.value)});
+                }
+            }
         } else {
             inputs.reserve(replay.InputTimeline().Events().size());
             for (const ReplayInputEvent &event :
@@ -4760,17 +4779,31 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.playerMapFile = std::move(playerMapFile);
         rules.mapFingerprint = MapFingerprint(scene, mapInput);
         PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
-        if (!definition.Value().blockPeriodsMs.empty() &&
+        const RaceClipPlan &raceClips = definition.Value().raceClips;
+        if ((!definition.Value().blockPeriodsMs.empty() ||
+             raceClips.scripts != nullptr) &&
             !standaloneChallenge) {
             frames.clockAtStartMs =
                     definition.Value().raceClockMs + prestartDurationMs;
         }
-        frames.clipStartDelays = definition.Value().raceClips.startDelays;
+        frames.clipStartDelays = raceClips.startDelays;
         for (const std::uint32_t tickMs :
              definition.Value().ticksWithoutFrame) {
             frames.ticksWithoutFrame.push_back(static_cast<std::int32_t>(
                     tickMs - prestartDurationMs));
         }
+        for (const std::uint32_t tickMs :
+             definition.Value().ticksWithMoreFrames) {
+            frames.ticksWithMoreFrames.push_back(static_cast<std::int32_t>(
+                    tickMs - prestartDurationMs));
+        }
+        frames.bodyAsOnGround = raceClips.bodyAsOnGround;
+        frames.scriptDraws = raceClips.scriptDraws;
+        if (raceClips.scriptStart != nullptr) {
+            frames.scriptStart = *raceClips.scriptStart;
+        }
+        frames.startLine = definition.Value().startLine;
+        frames.countdownInputs = countdownInputs;
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {
@@ -4824,6 +4857,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         impl_->scene = std::move(publishedScene);
         impl_->renderScene = std::move(renderScene);
         impl_->inputs = SandboxInputStorage::Full(std::move(inputs));
+        impl_->countdownInputs = std::move(countdownInputs);
         impl_->options.prestartDurationMs = prestartDurationMs;
         impl_->prestartTicks =
                 impl_->options.prestartDurationMs /
@@ -5563,6 +5597,7 @@ PhysicsSandboxResult<PhysicsSandbox> ClonePhysicsSandbox(
         impl->definedActions = source.impl_->definedActions;
         impl->provenance = source.impl_->provenance;
         impl->inputs = source.impl_->inputs;
+        impl->countdownInputs = source.impl_->countdownInputs;
         impl->simulationHorizonMs = source.impl_->simulationHorizonMs;
         impl->challengeMetadata = source.impl_->challengeMetadata;
         impl->route = source.impl_->route;

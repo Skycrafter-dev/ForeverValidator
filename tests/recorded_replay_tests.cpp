@@ -180,6 +180,9 @@ constexpr RecordedReplay Replays[] = {
          "scripts beside an empty main module, whose trigger groups the car "
          "enters again after a respawn",
          MapWorld::Game},
+        {"tmunlimiter-20-script-countdown-keys.Replay.Gbx",
+         "keys for scripts that the player used before the race started",
+         MapWorld::Game},
         {"tmunlimiter-20-script-clock.Replay.Gbx",
          "moving blocks that several clocks put in the same places for a while",
          MapWorld::Game},
@@ -664,6 +667,45 @@ bool TellsSizeOfAxes(const std::string &packs, const std::string &path) {
     return true;
 }
 
+// Keys for the scripts that the player used before the start: a race driven from
+// other inputs has them too, and they are not among the inputs to change.
+bool KeepsCountdownKeys(const std::string &packs, const std::string &path) {
+    const auto fail = [](const std::string &problem) {
+        std::cerr << "keys for scripts in the countdown: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    options.timelineMode = PhysicsSandboxTimelineMode::Canonical;
+    options.simulationHorizonMs = 20000u;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = path;
+    if (!sandbox.LoadReplay({bytes.data(), bytes.size()}, identity)) {
+        return fail("not loaded");
+    }
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return fail(scene.Error().diagnostic);
+    const auto &keys = scene.Value().recordedFrames.countdownInputs;
+    if (keys.size() != 2u || keys[0].timeMs != -2457 ||
+        keys[1].timeMs != -2387 ||
+        keys[0].action != PhysicsSandboxInputAction::TMUnlimiterKey1 ||
+        keys[1].action != PhysicsSandboxInputAction::TMUnlimiterKey1) {
+        return fail("not the two of the recording");
+    }
+    const auto inputs = sandbox.ReadInputs();
+    if (!inputs) return fail(inputs.Error().diagnostic);
+    for (const PhysicsSandboxInputEvent &event : inputs.Value()) {
+        if (event.timeMs < 0) return fail("among the inputs of the race");
+    }
+    return true;
+}
+
 // A script that gives up when the car stands still for too long, which it does
 // with nothing but the first keys: the attempt has no finish then, in the same
 // tick on both engines, and again from a state saved before it.
@@ -877,6 +919,11 @@ int main(int argc, char **argv) {
         passed = TellsSizeOfAxes(
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-script-car-size"
+                                        ".Replay.Gbx") &&
+                 passed;
+        passed = KeepsCountdownKeys(
+                         packs, std::string(argv[1]) +
+                                        "/tmunlimiter-20-script-countdown-keys"
                                         ".Replay.Gbx") &&
                  passed;
         passed = GivesUp(packs,

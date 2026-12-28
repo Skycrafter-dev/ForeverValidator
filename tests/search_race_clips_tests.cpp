@@ -183,6 +183,13 @@ std::vector<PhysicsSandboxInputEvent> RecordedInputs(
             input.timeMs >= longest) {
             continue;
         }
+        // (Keys for scripts in the countdown: the sandbox has them already.)
+        if (input.timeMs < 0 &&
+            (input.action == PhysicsSandboxInputAction::Horn ||
+             input.action == PhysicsSandboxInputAction::TMUnlimiterKey1 ||
+             input.action == PhysicsSandboxInputAction::TMUnlimiterKey2)) {
+            continue;
+        }
         // (A key held in the countdown is down when the race starts.)
         input.timeMs = std::max(input.timeMs, 0);
         start.push_back(input);
