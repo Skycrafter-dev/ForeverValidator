@@ -47,6 +47,13 @@ struct OptimizedCpuNearTriangle {
     static constexpr u32 WholeRecord = 0xffffffffu;
 };
 
+// Across a triangle's edges in its plane, out of it, and as far as
+// Dot(normal, point) reaches on them; zero for an edge without a length.
+struct OptimizedCpuNearEdges {
+    std::array<GmVec3, 3u> normals{};
+    std::array<float, 3u> distances{};
+};
+
 // How far off the exact collision with a mesh at some place can be.
 struct OptimizedCpuNearMargins {
     // Of the mesh as a whole; 0 if its place is no rigid motion, which the
@@ -103,12 +110,22 @@ public:
         return recordIndices_.data();
     }
     const u32 *CellIndices(void) const noexcept { return cellIndices_.data(); }
+    // Few triangles are asked for them, so they are only made then.
+    const OptimizedCpuNearEdges &EdgesOf(std::size_t index) noexcept {
+        if (edgesAreMade_[index] == 0u) {
+            MakeEdges(index);
+        }
+        return edges_[index];
+    }
+
     // Where a search adds triangles of a mesh, after the last one. It may write
     // eight at once.
     struct Addition {
         std::array<float *, RowCount> values;
         u32 *recordIndices;
         u32 *cellIndices;
+        // In the mesh's order.
+        u32 *numbers;
         std::size_t count;
     };
 
@@ -116,6 +133,12 @@ private:
     struct alignas(32) EightValues {
         std::array<float, 8u> values;
     };
+    struct AddedMesh {
+        u32 recordIndex;
+        GmIso4 iso;
+        const OptimizedCpuStaticMeshNearTriangle *triangles;
+    };
+
     static const float *ValuesOf(const std::vector<EightValues> &values,
                                  std::size_t room,
                                  std::size_t row) noexcept {
@@ -127,6 +150,7 @@ private:
     void MakeRoomFor(std::size_t count);
     // After the last triangle.
     void Close(void) noexcept;
+    void MakeEdges(std::size_t index) noexcept;
 
     bool available_ = false;
     GmVec3 minimum_{};
@@ -136,6 +160,10 @@ private:
     std::vector<EightValues> values_;
     std::vector<u32> recordIndices_;
     std::vector<u32> cellIndices_;
+    std::vector<u32> numbers_;
+    std::vector<std::uint8_t> edgesAreMade_;
+    std::vector<OptimizedCpuNearEdges> edges_;
+    std::vector<AddedMesh> meshes_;
     // For the search in one mesh.
     std::vector<u32> meshNumbers_;
 };
@@ -163,7 +191,7 @@ bool PrepareOptimizedCpuNearLanes(
 // The triangles that a lane of the packet can touch, in order; returns how
 // many. The output has room for Size() of them, the scratch for eight more.
 std::size_t FindOptimizedCpuNearContacts(
-        const OptimizedCpuNearTriangleSet &set,
+        OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
         u32 *triangleIndices,

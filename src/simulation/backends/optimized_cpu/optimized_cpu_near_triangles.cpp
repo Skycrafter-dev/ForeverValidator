@@ -142,11 +142,13 @@ std::size_t FindOptimizedCpuNearBoxes(
 void OptimizedCpuNearTriangleSet::Clear(void) noexcept {
     available_ = false;
     size_ = 0u;
+    meshes_.clear();
 }
 
 void OptimizedCpuNearTriangleSet::Reset(
         const GmVec3 &minimum, const GmVec3 &maximum) noexcept {
     size_ = 0u;
+    meshes_.clear();
     minimum_ = minimum;
     maximum_ = maximum;
     available_ = true;
@@ -190,12 +192,73 @@ void OptimizedCpuNearTriangleSet::MakeRoomFor(std::size_t count) {
     }
     recordIndices_.resize(room);
     cellIndices_.resize(room);
+    numbers_.resize(room);
+    edgesAreMade_.resize(room);
+    edges_.resize(room);
     values_ = std::move(values);
     room_ = room;
 }
 
 void OptimizedCpuNearTriangleSet::Close(void) noexcept {
     std::fill_n(PlaceIn(MinimumX), 8u, std::numeric_limits<float>::infinity());
+}
+
+void OptimizedCpuNearTriangleSet::MakeEdges(std::size_t index) noexcept {
+    const u32 recordIndex = recordIndices_[index];
+    const AddedMesh *mesh = &meshes_.back();
+    while (mesh->recordIndex != recordIndex) {
+        --mesh;
+    }
+    const GmMat3 &rotation = mesh->iso.rotation;
+    const GmVec3 &origin = mesh->iso.translation;
+    const auto squaredLength = [](const GmVec3 &value) {
+        return value.x * value.x + value.y * value.y + value.z * value.z;
+    };
+    std::array<GmVec3, 3u> points;
+    for (std::size_t point = 0u; point < 3u; ++point) {
+        const GmVec3 &source =
+                mesh->triangles[numbers_[index]].vertices[point];
+        const auto along = [&](float GmVec3::*axis) {
+            return rotation.basisX.*axis * source.x +
+                   rotation.basisY.*axis * source.y +
+                   rotation.basisZ.*axis * source.z;
+        };
+        points[point] = {
+            along(&GmVec3::x), along(&GmVec3::y), along(&GmVec3::z)};
+    }
+    const GmVec3 normal = {Values(NormalX)[index],
+                           Values(NormalY)[index],
+                           Values(NormalZ)[index]};
+    OptimizedCpuNearEdges &edges = edges_[index];
+    for (std::size_t edge = 0u; edge < 3u; ++edge) {
+        const GmVec3 &start = points[edge];
+        const GmVec3 &end = points[edge == 2u ? 0u : edge + 1u];
+        const GmVec3 along = {end.x - start.x, end.y - start.y, end.z - start.z};
+        const GmVec3 across = {
+            along.y * normal.z - along.z * normal.y,
+            along.z * normal.x - along.x * normal.z,
+            along.x * normal.y - along.y * normal.x,
+        };
+        // Of a tiny edge, or one that is not in the plane, it says nothing.
+        constexpr float MinimumLength = 1.0e-6f;
+        constexpr float MinimumShare = 0.01f;
+        const float length = std::sqrt(squaredLength(across));
+        const bool isKnown = MinimumLength < length &&
+                MinimumShare * std::sqrt(squaredLength(along)) < length;
+        const float scale = isKnown ? 1.0f / length : 0.0f;
+        const GmVec3 outward = {
+            across.x * scale, across.y * scale, across.z * scale};
+        edges.normals[edge] = outward;
+        // The whole triangle is behind it even if rounding turned a short edge.
+        const auto reachOf = [&](const GmVec3 &point) {
+            return outward.x * (point.x + origin.x) +
+                   outward.y * (point.y + origin.y) +
+                   outward.z * (point.z + origin.z);
+        };
+        edges.distances[edge] = std::max(
+                {reachOf(points[0u]), reachOf(points[1u]), reachOf(points[2u])});
+    }
+    edgesAreMade_[index] = 1u;
 }
 
 void OptimizedCpuNearTriangleSet::Add(
@@ -213,6 +276,8 @@ void OptimizedCpuNearTriangleSet::Add(
     *PlaceIn(Margin) = triangle.margin;
     recordIndices_[size_] = triangle.recordIndex;
     cellIndices_[size_] = triangle.cellIndex;
+    edgesAreMade_[size_] = 1u;
+    edges_[size_] = {};
     ++size_;
     Close();
 }
@@ -241,7 +306,7 @@ bool PrepareOptimizedCpuNearLanes(
 }
 
 std::size_t FindOptimizedCpuNearContacts(
-        const OptimizedCpuNearTriangleSet &set,
+        OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
         u32 *triangleIndices,
@@ -338,16 +403,19 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         return;
     }
     MakeRoomFor(count);
+    meshes_.push_back({recordIndex, mesh.meshIso, triangles});
     Addition addition;
     for (std::size_t row = 0u; row < RowCount; ++row) {
         addition.values[row] = PlaceIn(row);
     }
     addition.recordIndices = recordIndices_.data() + size_;
     addition.cellIndices = cellIndices_.data() + size_;
+    addition.numbers = numbers_.data() + size_;
     addition.count = 0u;
     PlaceMeshTriangles(mesh.meshIso, triangles, meshNumbers_.data(), count,
                        recordIndex, margins,
                        minimum_, maximum_, &addition);
+    std::fill_n(edgesAreMade_.data() + size_, addition.count, std::uint8_t{0u});
     size_ += addition.count;
     Close();
 #else

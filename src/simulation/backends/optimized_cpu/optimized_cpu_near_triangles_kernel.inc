@@ -18,6 +18,13 @@ FV_PACKET_INLINE NearVector NearBroadcast(const GmVec3 &value) {
     return {V8_set1_ps(value.x), V8_set1_ps(value.y), V8_set1_ps(value.z)};
 }
 
+// How far the points are in front of a plane.
+FV_PACKET_INLINE V8F NearHeight(
+        const GmVec3 &normal, float distance, const NearVector &points) {
+    return V8_sub_ps(
+            NearDot(NearBroadcast(normal), points), V8_set1_ps(distance));
+}
+
 FV_PACKET_INLINE V8F NearAbs(V8F value) {
     return V8_andnot_ps(V8_set1_ps(-0.0f), value);
 }
@@ -307,6 +314,7 @@ FV_PACKET_TARGET void PlaceMeshTriangles(
             const u32 number = numbers[first + lane];
             addition->recordIndices[added + lane] = recordIndex;
             addition->cellIndices[added + lane] = triangles[number].cellIndex;
+            addition->numbers[added + lane] = number;
         }
         added += used;
     }
@@ -377,7 +385,7 @@ FV_PACKET_TARGET bool PrepareNearLanes(
 }
 
 FV_PACKET_TARGET std::size_t FindNearContacts(
-        const OptimizedCpuNearTriangleSet &set,
+        OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
         u32 *triangleIndices,
@@ -415,6 +423,7 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
     const u32 *const cellIndices = set.CellIndices();
 
     std::size_t found = 0u;
+    std::size_t pairCount = 0u;
     for (std::size_t index = 0u; index < triangleCount; ++index) {
         const u32 triangle = triangleIndices[index];
         const V8F x = V8_and_ps(
@@ -449,7 +458,54 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
                 V8_movemask_ps(V8_and_ps(overlap, touches)));
         contacts[found] = {
             recordIndices[triangle], cellIndices[triangle], laneMask};
+        triangleIndices[found] = triangle;
         found += laneMask != 0u ? 1u : 0u;
+        pairCount += OptimizedCpuPacketLanesOf.counts[laneMask];
     }
-    return found;
+    // The collision takes eight pairs of a lane and a triangle at once.
+    if (pairCount <= 8u) {
+        return found;
+    }
+
+    // Fewer after a look at the edges. A contact is at a point of the triangle
+    // that the ellipsoid holds, and so does the ball around it: from the
+    // ellipsoid's center to there is no farther than its longest radius, and
+    // no nearer than the way to the plane and, within it, to an edge that the
+    // center is outside of. The margin covers both as it does for the plane.
+    constexpr float RadiusTolerance = 1.0001f;
+    const V8F radius = V8_mul_ps(
+            V8_max_ps(V8_max_ps(NearLoad(prepared.radiiX),
+                                NearLoad(prepared.radiiY)),
+                      NearLoad(prepared.radiiZ)),
+            V8_set1_ps(RadiusTolerance));
+    const V8F squaredRadius = V8_mul_ps(radius, radius);
+    std::size_t kept = 0u;
+    for (std::size_t index = 0u; index < found; ++index) {
+        const u32 triangle = triangleIndices[index];
+        const OptimizedCpuNearEdges &edges = set.EdgesOf(triangle);
+        const V8F margin = V8_set1_ps(margins[triangle]);
+        const GmVec3 normal = {
+            normalX[triangle], normalY[triangle], normalZ[triangle]};
+        const V8F gap = V8_max_ps(
+                V8_sub_ps(NearHeight(normal, distances[triangle], center),
+                          margin),
+                V8_setzero_ps());
+        V8F outside = NearHeight(edges.normals[0u], edges.distances[0u], center);
+        outside = V8_max_ps(
+                NearHeight(edges.normals[1u], edges.distances[1u], center),
+                outside);
+        outside = V8_max_ps(
+                NearHeight(edges.normals[2u], edges.distances[2u], center),
+                outside);
+        outside = V8_max_ps(V8_sub_ps(outside, margin), V8_setzero_ps());
+        const V8F squaredWay = V8_add_ps(
+                V8_mul_ps(gap, gap), V8_mul_ps(outside, outside));
+        const std::uint32_t laneMask = contacts[index].laneMask &
+                static_cast<std::uint32_t>(V8_movemask_ps(V8_cmp_ps(
+                        squaredWay, squaredRadius, _CMP_LE_OQ)));
+        contacts[kept] = {
+            contacts[index].recordIndex, contacts[index].cellIndex, laneMask};
+        kept += laneMask != 0u ? 1u : 0u;
+    }
+    return kept;
 }
