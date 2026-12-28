@@ -342,7 +342,8 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
                         static_cast<unsigned int>(registers[1]);
                 if ((features & Avx2) != 0u) {
                     best = (features & Avx512) == Avx512 &&
-                                   (_xgetbv(0) & Avx512State) == Avx512State
+                                   (EnabledProcessorStates() & Avx512State) ==
+                                           Avx512State
                             ? OptimizedCpuPacketIsa::Avx512
                             : OptimizedCpuPacketIsa::Avx2;
                 }
