@@ -80,8 +80,10 @@ constexpr Replay Replays[] = {
         // The other car's own shapes, closest to the finish.
         {"tmunlimiter-20-other-car.Replay.Gbx", 0u, 30520u},
         // Versions 2.0.0 and 2.0.1: a car in the air whose body is worked out
-        // again falls as on the ground until its next forces.
-        {"tmunlimiter-20-early-other-car.Replay.Gbx"},
+        // again falls as on the ground until its next forces. (It gets the
+        // second car at 14.51 s.)
+        {"tmunlimiter-20-early-other-car.Replay.Gbx", 0u, 0u, 16500u,
+         0u, 0u, 3000u},
         // Clips that run scripts of version 1.3.
         {"tmunlimiter-13-clip-script.Replay.Gbx"},
         {"tmunlimiter-13-clip-script-2.Replay.Gbx"},
@@ -90,8 +92,8 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-script-air.Replay.Gbx"},
         {"tmunlimiter-20-script-finish.Replay.Gbx", 92600u},
         // One gives up when the car has stood still for too long.
-        {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 33300u, 3000u,
-         32590u},
+        {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 32800u, 3000u,
+         32590u, 1100u},
         // Scripts with classes, a script that writes curves, and one that puts
         // the start elsewhere. (The first and last do so much in each frame
         // that a thread of a card runs some 25 ticks a second.)

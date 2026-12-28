@@ -2230,6 +2230,17 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
                             ObservationAllocationFailed;
             return result;
         }
+        // One race alone with scripts: a thread of a card can take seconds for
+        // a second of it, the processor milliseconds.
+        if (impl->sceneScripts != nullptr) {
+            if (!impl->StepReferenceTicks(
+                        cudaTicks, cudaTicks.size(), result)) {
+                return result;
+            }
+            impl->instance.incrementalRespawnCount +=
+                    result.executedRespawnCount;
+            return impl->Finished(std::move(result));
+        }
         return impl->ExecuteCudaTimeline(
                 cudaTicks, impl->incrementalValidationSeed, begin);
     } else if (impl->backend ==

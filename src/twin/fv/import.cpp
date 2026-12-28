@@ -36,8 +36,8 @@ std::size_t CarOfClone(const TwinWorldPacks &packs, const ReplaySimulationInstan
     const auto &parked = clone.runtime.vehicle.parkedSetups;
     const auto sameLeft = [&](std::size_t car) {
         if (packs.clipCarModels.empty()) return true;
-        for (std::size_t model = 0u; model < parked.size(); ++model) {
-            if (model == packs.clipCarModels[car] || model >= packs.clipSetupsLeftAs.size()) continue;
+        for (std::size_t model = 0u; model < packs.clipCarModelCount; ++model) {
+            if (model == packs.clipCarModels[car]) continue;
             if (parked[model] >= packs.clipSetupsLeftAs.size() ||
                 packs.clipCarOrigins[car].left[model] != packs.clipSetupsLeftAs[parked[model]])
                 return false;

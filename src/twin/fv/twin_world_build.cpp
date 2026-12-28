@@ -87,6 +87,7 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         out->clipCarsAfterRespawn = std::move(cars.afterRespawn);
         if (!out->clipCarsAfterRespawn.empty()) out->clips.afterRespawn = out->clipCarsAfterRespawn.data();
         out->clipSetupsLeftAs = std::move(cars.leftAs);
+        out->clipCarModelCount = cars.modelCount;
         out->clipCarModels = std::move(cars.models);
         out->clipCentreHeights = std::move(cars.centreHeights);
         if (!out->clipCarModels.empty()) {

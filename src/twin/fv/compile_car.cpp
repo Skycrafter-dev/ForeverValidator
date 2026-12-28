@@ -234,6 +234,7 @@ bool CompileRaceClipCars(const CudaHostStaticConfiguration &cfg, bool always, Ra
     }
     const auto modelOf = [&](std::uint32_t setup) { return plan.Active() ? cfg.carSetups[setup].car : 0u; };
     if (cfg.otherCars.size() >= std::size(RaceClipCars::Car{}.left)) return refuse();
+    out->modelCount = 1u + cfg.otherCars.size();
     // The setup that a car is left in only says how high its centre of mass is when it comes back: the first with that height.
     for (std::uint32_t setup = 0u; setup < setupCount; ++setup) {
         std::uint32_t first = 0u;

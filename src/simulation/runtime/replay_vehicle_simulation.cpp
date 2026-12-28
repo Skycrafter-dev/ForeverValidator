@@ -914,5 +914,7 @@ void ReplayVehicleSimulation::RestoreRuntimeClone(
             InstallScriptTuning(raceClipProgress_.setup);
             InstallScale();
         }
+        // (a script can have written another than the setup's)
+        vehicle_->car.SetLinearSpeedCap(clone.car.linearSpeedCap);
     }
 }
