@@ -238,7 +238,8 @@ void TestHanging() {
     }
     tw::collide::CarShapes car;
     Check(tw::fv::TakeShapes(shapes, 7u, wheels, car) == nullptr, "a car whose shapes hang on others is taken", 0);
-    Check(car.hanging == 3u, "which shapes hang on others", 0);
+    // the eighth is the filler, a tiny copy of the first body shape, which hangs
+    Check(car.hanging == 0x83u, "which shapes hang on others", 0);
     std::mt19937 random(19u);
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f), place(0.0f, 2000.0f);
     int twoSteps = 0;
