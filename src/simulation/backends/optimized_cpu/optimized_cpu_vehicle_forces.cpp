@@ -90,6 +90,9 @@ struct VehicleVector {
             float x, float y, float z) noexcept {
         return {_mm_setr_ps(x, y, z, 0.0f)};
     }
+    static FV_E019_ALWAYS_INLINE VehicleVector All(float value) noexcept {
+        return {_mm_set1_ps(value)};
+    }
     FV_E019_ALWAYS_INLINE VehicleVector X(void) const noexcept {
         return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 0, 0, 0))};
     }
@@ -130,6 +133,9 @@ struct VehicleVector {
     static FV_E019_ALWAYS_INLINE VehicleVector Of(
             float x, float y, float z) noexcept {
         return {x, y, z};
+    }
+    static FV_E019_ALWAYS_INLINE VehicleVector All(float value) noexcept {
+        return {value, value, value};
     }
     FV_E019_ALWAYS_INLINE VehicleVector X(void) const noexcept {
         return {x, x, x};
@@ -208,7 +214,10 @@ public:
           basisZ_(VehicleVector::Of(state_.rotation.basisZ)),
           position_(VehicleVector::Of(state_.position)),
           center_(PointToWorld(VehicleVector::Of(
-                  dyna.Parameters().localCenterOfMass))) {
+                  dyna.Parameters().localCenterOfMass))),
+          noX_(basisX_ * VehicleVector::All(0.0f)),
+          noY_(basisY_ * VehicleVector::All(0.0f)),
+          noZ_(basisZ_ * VehicleVector::All(0.0f)) {
         Load();
     }
 
@@ -228,19 +237,39 @@ public:
         force_ = force_ + DirectionToWorld(local);
         feedback_ = feedback_ + local;
     }
-    FV_E019_ALWAYS_INLINE void AddForceAt(const GmVec3 &localForce,
-                                          const GmVec3 &localPoint) noexcept {
-        const VehicleVector local = VehicleVector::Of(localForce);
-        const VehicleVector force = DirectionToWorld(local);
+    FV_E019_ALWAYS_INLINE void AddForwardForce(float localZ) noexcept {
+        force_ = force_ + (noX_ + noY_ + basisZ_ * VehicleVector::All(localZ));
+        feedback_ = feedback_ + VehicleVector::Of(0.0f, 0.0f, localZ);
+    }
+    FV_E019_ALWAYS_INLINE void AddUpwardForceAt(
+            float localY, const GmVec3 &localPoint) noexcept {
+        const VehicleVector force =
+                noX_ + basisY_ * VehicleVector::All(localY) + noZ_;
         const VehicleVector lever =
                 PointToWorld(VehicleVector::Of(localPoint)) - center_;
         force_ = force_ + force;
         torque_ = torque_ +
                   (lever.YZX() * force.ZXY() - lever.ZXY() * force.YZX());
-        feedback_ = feedback_ + local;
+        feedback_ = feedback_ + VehicleVector::Of(0.0f, localY, 0.0f);
     }
-    FV_E019_ALWAYS_INLINE void AddTorque(const GmVec3 &localTorque) noexcept {
-        torque_ = torque_ + DirectionToWorld(VehicleVector::Of(localTorque));
+    // Torques around one axis of the car, or around all but its Y axis.
+    FV_E019_ALWAYS_INLINE void AddPitchTorque(float localX) noexcept {
+        torque_ = torque_ +
+                  (basisX_ * VehicleVector::All(localX) + noY_ + noZ_);
+    }
+    FV_E019_ALWAYS_INLINE void AddYawTorque(float localY) noexcept {
+        torque_ = torque_ +
+                  (noX_ + basisY_ * VehicleVector::All(localY) + noZ_);
+    }
+    FV_E019_ALWAYS_INLINE void AddRollTorque(float localZ) noexcept {
+        torque_ = torque_ +
+                  (noX_ + noY_ + basisZ_ * VehicleVector::All(localZ));
+    }
+    FV_E019_ALWAYS_INLINE void AddTiltTorque(float localX,
+                                             float localZ) noexcept {
+        torque_ = torque_ +
+                  (basisX_ * VehicleVector::All(localX) + noY_ +
+                   basisZ_ * VehicleVector::All(localZ));
     }
 
 private:
@@ -261,6 +290,10 @@ private:
     VehicleVector basisZ_;
     VehicleVector position_;
     VehicleVector center_;
+    // What an axis adds that a force does not follow. The sign of a zero counts.
+    VehicleVector noX_;
+    VehicleVector noY_;
+    VehicleVector noZ_;
     VehicleVector force_;
     VehicleVector torque_;
     VehicleVector feedback_;
@@ -372,6 +405,7 @@ struct OptimizedCpuCompiledVehicleTuning {
 
 using forevervalidator::simulation::OptimizedCpuCompiledVehicleTuning;
 using forevervalidator::simulation::OptimizedCpuVehicleLateWheels;
+using forevervalidator::simulation::OptimizedCpuVehicleTickBody;
 
 struct OptimizedCpuVehicleForceAccess {
     using Car = CSceneVehicleCar;
@@ -1104,14 +1138,15 @@ struct OptimizedCpuVehicleForceAccess {
     }
 
     static FV_E019_ALWAYS_INLINE int ApplyWaterForces(
-            Car &car, const GmVec3 &currentForce, VehicleForceSum &sum) {
-        const CSceneVehicleWaterZone *const water =
-                car.HmsItem()->GetZone(0ul)->WaterZone();
+            Car &car,
+            const CSceneVehicleWaterZone *water,
+            const GmIso4 &location,
+            const GmVec3 &currentForce,
+            VehicleForceSum &sum) {
         if (water == nullptr) {
             return 0;
         }
         // Most cars are nowhere near the water, however deep it is.
-        const GmIso4 &location = *car.HmsItem()->CorpusAt(0u)->GetLocation();
         const GmBoxAligned &box = car.WaterState().boxLocal;
         const GmVec3 up{location.rotation.basisX.y, location.rotation.basisY.y,
                         location.rotation.basisZ.y};
@@ -1154,7 +1189,7 @@ struct OptimizedCpuVehicleForceAccess {
         default:
             return;
         }
-        sum.AddForceAt({0.0f, force, 0.0f}, wheel.forceApplicationPoint);
+        sum.AddUpwardForceAt(force, wheel.forceApplicationPoint);
     }
 
     static FV_E019_ALWAYS_INLINE void ApplyModel6ContactForces(
@@ -1164,13 +1199,12 @@ struct OptimizedCpuVehicleForceAccess {
             const OptimizedCpuCompiledVehicleTuning &compiled,
             float speedKilometersPerHour,
             float maxSideFriction,
+            const GmVec3 &bodyCenter,
             CSceneVehicleCar::Model6ForceState &state,
             VehicleForceSum &sum) {
         const CSceneVehicleCarGearedDriveTuning &drive = tuning.gearedDrive;
         const CSceneVehicleCarTuningSuspension &suspension =
                 tuning.suspension;
-        const GmVec3 bodyCenter = car.HmsItem()
-                ->Solid()->Physical().Parameters().localCenterOfMass;
         const bool spins = car.gearedDrive.burnoutPhase ==
                 CSceneVehicleCarBurnoutPhase_TimedSpin;
         const float burnoutRollover = spins
@@ -1191,6 +1225,9 @@ struct OptimizedCpuVehicleForceAccess {
             feedbackForce = {};
         }
 
+        // The wheels mostly share a material.
+        const Wheel *materialWheel = nullptr;
+        float materialGrip = 0.0f;
         for (std::size_t index = 0u; index < car.wheels.size(); ++index) {
             Wheel &wheel = car.wheels[index];
             if (!wheel.realTimeState.contactPresent) {
@@ -1222,13 +1259,11 @@ struct OptimizedCpuVehicleForceAccess {
                      contactPoint.y - bodyCenter.y,
                      contactPoint.z - bodyCenter.z},
                     feedbackForce);
-            sum.AddTorque({
+            sum.AddTiltTorque(
                     feedbackTorque.x * -1.0f * drive.currentTorqueXScale,
-                    0.0f,
-                    feedbackTorque.z * -1.0f * drive.currentTorqueZScale,
-            });
+                    feedbackTorque.z * -1.0f * drive.currentTorqueZScale);
             if (spins) {
-                sum.AddTorque({burnoutRollover, 0.0f, 0.0f});
+                sum.AddPitchTorque(burnoutRollover);
             }
 
             float damper = 0.0f;
@@ -1247,8 +1282,14 @@ struct OptimizedCpuVehicleForceAccess {
                                         LowSpeedGateThreshold
                     ? drive.lowSpeedBSlippingGripScale
                     : 1.0f;
+            if (materialWheel == nullptr ||
+                materialWheel->realTimeState.contactMaterial !=
+                        wheel.realTimeState.contactMaterial) {
+                materialWheel = &wheel;
+                materialGrip = Material(car, wheel)->blendableVals.w;
+            }
             const float maxForce =
-                    Material(car, wheel)->blendableVals.w *
+                    materialGrip *
                     request.slopeAdherenceA * maxSideFriction *
                     slippingGrip * brakingGrip *
                     compiled.damperModulation[index].Evaluate(damper);
@@ -1377,13 +1418,10 @@ struct OptimizedCpuVehicleForceAccess {
         const float rolloverInput =
                 (linearSpeed.x * linearSpeed.x) /
                 (std::fabs(linearSpeed.z) + 1.0f);
-        sum.AddTorque({
-                0.0f,
-                0.0f,
+        sum.AddRollTorque(
                 -SignNonNegative(linearSpeed.x) *
-                        compiled.rolloverLateralFromSpeedRatio.EvaluateSpeed(
-                                rolloverInput),
-        });
+                compiled.rolloverLateralFromSpeedRatio.EvaluateSpeed(
+                        rolloverInput));
 
         // The two wheels of an axle only differ in whether they slip.
         const float maxForce = maxSideFriction * request.materialVals.w;
@@ -1430,7 +1468,7 @@ struct OptimizedCpuVehicleForceAccess {
                         ? turningSteerAssist * drive.slippingSteerTorqueScale
                         : turningSteerAssist;
             }
-            sum.AddTorque({0.0f, torque * axle.halfTrack, 0.0f});
+            sum.AddYawTorque(torque * axle.halfTrack);
             state.sideForceLimitTotal += axle.limit;
             state.requestedSideForceTotal += axle.requested;
             state.slipSeen |= axle.slipped;
@@ -1476,13 +1514,10 @@ struct OptimizedCpuVehicleForceAccess {
                     ? drive.speedLimitForce
                     : netForce + drive.speedLimitForce;
         }
-        sum.AddForce({0.0f, 0.0f, netForce * request.slopeAdherenceB});
-        sum.AddForce({
-                0.0f,
-                0.0f,
+        sum.AddForwardForce(netForce * request.slopeAdherenceB);
+        sum.AddForwardForce(
                 (-drive.forceZScale * request.currentForce.z) /
-                        tuning.bodyAirResponse.groundedSolidFeedback1,
-        });
+                tuning.bodyAirResponse.groundedSolidFeedback1);
         car.slipMemory.active = state.slipSeen != 0;
         car.gearedDrive.localSpeed = linearSpeed;
     }
@@ -1494,6 +1529,7 @@ struct OptimizedCpuVehicleForceAccess {
             const CSceneVehicleCarTuning &tuning,
             const OptimizedCpuCompiledVehicleTuning &compiled,
             const WheelGround &ground,
+            const CSceneVehicleWaterZone *water,
             u32 tick) {
         VehicleForceSum sum(dyna, car.forceAccumulators.force);
         car.gearedDrive.frameIso.Set(
@@ -1501,7 +1537,8 @@ struct OptimizedCpuVehicleForceAccess {
 
         CSceneVehicleCar::Model6ForceState state;
         state.frameY = car.gearedDrive.frameIso.rotation.basisY.y;
-        state.waterActive = ApplyWaterForces(car, request.currentForce, sum);
+        state.waterActive = ApplyWaterForces(
+                car, water, car.gearedDrive.frameIso, request.currentForce, sum);
         car.controls.noGroundFrictionGuard = state.waterActive != 0;
         static_assert(DirtSlideMaterial < WheelGround::LastBit);
         state.dirtSlideSurface = ground.wheelCount == car.wheels.size() &&
@@ -1530,6 +1567,7 @@ struct OptimizedCpuVehicleForceAccess {
                 compiled,
                 speedKilometersPerHour,
                 maxSideFriction,
+                dyna.Parameters().localCenterOfMass,
                 state,
                 sum);
         if (request.hasGroundMaterial) {
@@ -1640,6 +1678,31 @@ struct OptimizedCpuVehicleForceAccess {
                 compiled.feedbackRamp1.Evaluate(curveInput) * dt * direction);
     }
 
+    // The first step of a tick copies all parameters of the car's solid to its
+    // body. Only the two that depend on the ground change after that.
+    static FV_E019_ALWAYS_INLINE void UpdateBodyParameters(
+            Car &car,
+            CHmsDyna &dyna,
+            CSceneVehicleCarTuning &tuning,
+            int isGroundContact,
+            OptimizedCpuVehicleTickBody &tickBody) {
+        if (!tickBody.parametersAreCurrent) {
+            car.UpdateDynaParamsForGroundContact(&tuning, isGroundContact);
+            tickBody.parametersAreCurrent = true;
+            return;
+        }
+        const float forceScale = isGroundContact != 0
+                ? tuning.bodyAirResponse.groundedSolidFeedback1
+                : tuning.bodyAirResponse.airborneSolidFeedback1;
+        const float dampingScale = isGroundContact != 0
+                ? 0.0f
+                : tuning.bodyAirResponse.airborneSolidFeedback0;
+        tickBody.solid->vehicleContactFeedbackScale = forceScale;
+        tickBody.solid->linearFluidFriction = dampingScale;
+        dyna.Parameters().forceScale = forceScale;
+        dyna.Parameters().linearDampingScale = dampingScale;
+    }
+
     static FV_E019_HOT_NOINLINE void ComputeForces(
             Car &car,
             CHmsDyna &dyna,
@@ -1647,6 +1710,7 @@ struct OptimizedCpuVehicleForceAccess {
             CSceneVehicleCarTuning &tuning,
             const OptimizedCpuCompiledVehicleTuning &compiled,
             bool reuseIntegratedLinearSpeed,
+            OptimizedCpuVehicleTickBody &tickBody,
             OptimizedCpuVehicleLateWheels &late,
             const forevervalidator::simulation::
                     OptimizedCpuVehicleCollisionBoundsPlan
@@ -1678,7 +1742,8 @@ struct OptimizedCpuVehicleForceAccess {
 
         const u32 tick = CMwCmdBufferCore::Current()->Timer().GetTickTime();
         const int isGroundContact = ground.wheelCount != 0u ? 1 : 0;
-        car.UpdateDynaParamsForGroundContact(&tuning, isGroundContact);
+        UpdateBodyParameters(car, dyna, tuning, isGroundContact,
+                             tickBody);
 
         if (!car.integration.integrateWheels) {
             return;
@@ -1731,7 +1796,7 @@ struct OptimizedCpuVehicleForceAccess {
                         surfaceFeedback,
                 };
                 ComputeModel6(car, dyna, request, tuning, compiled, ground,
-                              tick);
+                              tickBody.water, tick);
             } else {
                 car.ComputeSelectedHandlingForces(
                         &tuning,
@@ -1760,8 +1825,10 @@ struct OptimizedCpuVehicleForceAccess {
                     tick,
                     isGroundContact != 0,
                     ground.killsSideSpeed);
-            car.ApplySpecialContactResponse(
-                    &tuning, currentForce, tick, isGroundContact);
+            if (car.controls.specialContactResponseGate > ScalarEpsilon) {
+                car.ApplySpecialContactResponse(
+                        &tuning, currentForce, tick, isGroundContact);
+            }
             car.UpdateImpactStates(&tuning);
             car.lastComputeForcesTick = tick;
             ProcessTurboContacts(car, tuning, ground, tick);
@@ -1797,6 +1864,7 @@ void OptimizedCpuVehicleForceContext::BeginTick(
         OptimizedCpuBinary32MathPath mathPath,
         CHmsItem::CCallback *enabledComputeForcesCallback) noexcept {
     tickEligible_ = false;
+    tickCorpus_ = nullptr;
     stepsFollow_ = false;
     lateWheels_.Clear();
     if (mathPath != OptimizedCpuBinary32MathPath::X86Sse2 ||
@@ -1857,6 +1925,16 @@ void OptimizedCpuVehicleForceContext::BeginTick(
     lateWheels_.surfacesMayWait = wheelSurfaceObserverPreservesDynamics_;
     tickEligible_ = stableEligible_ && item->SceneMobilOwner() == &car &&
             CompileTuning(car, *tuning);
+    // Nothing that this depends on changes during a tick.
+    if (WouldUseSpecializationFor(item) && item->CorpusCount() == 1u &&
+        item->CorpusAt(0u)->Dynamics() != nullptr &&
+        item->CorpusAt(0u)->OwningZone() != nullptr &&
+        item->Solid() != nullptr) {
+        tickCorpus_ = item->CorpusAt(0u);
+        tickBody_.water = tickCorpus_->OwningZone()->WaterZone();
+        tickBody_.solid = &item->Solid()->Physical().Parameters();
+        tickBody_.parametersAreCurrent = false;
+    }
 }
 
 bool OptimizedCpuVehicleForceContext::CompileTuning(
@@ -1905,6 +1983,7 @@ void OptimizedCpuVehicleForceContext::Reset(void) noexcept {
     wheelSurfaceObserverPreservesDynamics_ = true;
     stableEligible_ = false;
     tickEligible_ = false;
+    tickCorpus_ = nullptr;
     stepsFollow_ = false;
     lateWheels_.Clear();
 }
@@ -1927,11 +2006,7 @@ bool OptimizedCpuVehicleForceContext::WouldUseSpecializationFor(
 bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
         CHmsCorpus *corpus,
         float dt) {
-    if (corpus == nullptr ||
-        !WouldUseSpecializationFor(corpus->Item()) ||
-        item_->CorpusCount() != 1u ||
-        item_->CorpusAt(0u) != corpus ||
-        corpus->Dynamics() == nullptr) {
+    if (corpus == nullptr || corpus != tickCorpus_) {
         return false;
     }
     // The kernels' shortcuts hold for every speed a race reaches.
@@ -1947,6 +2022,7 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
             *tuning_,
             *compiledTuning_,
             wheelSurfaceObserverPreservesDynamics_,
+            tickBody_,
             lateWheels_,
             collisionBoundsPlan_.IsFor(collisionTree_)
                     ? &collisionBoundsPlan_

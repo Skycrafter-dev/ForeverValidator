@@ -11,6 +11,8 @@ struct CPlugTree;
 class CSceneVehicleCar;
 class CSceneVehicleCarTuning;
 class CSceneVehicleCarWheelSurfaceObserver;
+class CSceneVehicleWaterZone;
+struct CPlugPhysicalParameters;
 struct CHmsCorpus;
 
 namespace forevervalidator::simulation {
@@ -43,6 +45,15 @@ struct OptimizedCpuVehicleLateWheels {
         turned = false;
         surfacesMoved = false;
     }
+};
+
+// What the forces of a tick's steps read about the car's body and zone.
+struct OptimizedCpuVehicleTickBody {
+    // The zone's water, or null.
+    const CSceneVehicleWaterZone *water = nullptr;
+    CPlugPhysicalParameters *solid = nullptr;
+    // Whether a step of this tick has copied the solid's parameters.
+    bool parametersAreCurrent = false;
 };
 
 // Per-runtime routing state for exact native vehicle-force specializations.
@@ -97,6 +108,9 @@ private:
     bool stableEligible_ = false;
     bool tickEligible_ = false;
     bool stepsFollow_ = false;
+    OptimizedCpuVehicleTickBody tickBody_;
+    // The car's corpus in a tick that takes this path.
+    const CHmsCorpus *tickCorpus_ = nullptr;
     OptimizedCpuVehicleLateWheels lateWheels_;
 };
 
