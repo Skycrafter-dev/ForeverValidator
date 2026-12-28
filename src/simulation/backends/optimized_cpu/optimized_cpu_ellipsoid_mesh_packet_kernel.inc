@@ -1045,7 +1045,7 @@ FV_PACKET_INLINE void LoadVertices(
     for (std::size_t half = 0u; half < 2u; ++half) {
         for (std::size_t row = 0u; row < 4u; ++row) {
             const float *const values = reinterpret_cast<const float *>(
-                    pairs.triangles[half * 4u + row]->vertices.data());
+                    pairs.Triangle(half * 4u + row).vertices.data());
             rows[half][0u][row] = _mm_loadu_ps(values);
             rows[half][1u][row] = _mm_loadu_ps(values + 4);
             rows[half][2u][row] = _mm_load_ss(values + 8);
@@ -1082,8 +1082,9 @@ FV_PACKET_TARGET void CollidePairs(
         PacketExecution &execution,
         const OptimizedCpuPacketContactOwners &owners,
         const PacketPairs &pairs) noexcept {
-    const std::uint32_t pairMask =
-            (1u << static_cast<std::uint32_t>(pairs.count)) - 1u;
+    const std::uint32_t pairMask = pairs.count >= PacketWidth
+            ? 0xffu
+            : (1u << static_cast<std::uint32_t>(pairs.count)) - 1u;
     const V8I lanes = V8_setr_epi32(
             static_cast<int>(pairs.lanes[0u]),
             static_cast<int>(pairs.lanes[1u]),
@@ -1314,11 +1315,21 @@ FV_PACKET_TARGET bool RunPacketTriangles(
             meshBounds, activeMask);
 
     const V8F parentMargin = V8_set1_ps(hierarchy.parentMargin);
-    // The pairs that a packet leaves over are earlier ones or this one.
-    PacketPairs pairs;
-    pairs.lanes.fill(static_cast<u32>(__builtin_ctz(activeMask)));
-    pairs.triangles.fill(&mesh.triangles->TriangleAt(
-            hierarchy.packetCells[candidates[0u].cellIndex].triangleIndex));
+    // The pairs in order. Each triangle writes eight and moves on by those
+    // that count.
+    constexpr std::size_t PairCapacity = 64u;
+    std::array<std::uint8_t, PairCapacity + PacketWidth> pairLanes;
+    std::array<u32, PairCapacity + PacketWidth> pairTriangles;
+    std::size_t pairCount = 0u;
+    const auto addPairs = [&](u32 triangleIndex, std::uint32_t lanes) {
+        std::memcpy(&pairLanes[pairCount],
+                    OptimizedCpuPacketLanesOf.lanes[lanes],
+                    PacketWidth);
+        for (std::size_t pair = 0u; pair < PacketWidth; ++pair) {
+            pairTriangles[pairCount + pair] = triangleIndex;
+        }
+        pairCount += OptimizedCpuPacketLanesOf.counts[lanes];
+    };
     for (std::size_t index = 0u; index < candidateCount; ++index) {
         const u32 cellIndex = candidates[index].cellIndex;
         const OptimizedCpuStaticMeshPacketCell &cell =
@@ -1338,21 +1349,32 @@ FV_PACKET_TARGET bool RunPacketTriangles(
                         laneMask);
             }
         }
-        const OptimizedCpuStaticMeshTriangleData *const triangle =
-                &mesh.triangles->TriangleAt(cell.triangleIndex);
-        for (std::uint32_t lanes = Bits(laneMask) & wanted; lanes != 0u;
-             lanes &= lanes - 1u) {
-            pairs.lanes[pairs.count] =
-                    static_cast<u32>(__builtin_ctz(lanes));
-            pairs.triangles[pairs.count] = triangle;
-            if (++pairs.count == PacketWidth) {
-                CollidePairs(execution, owners, pairs);
-                pairs.count = 0u;
+        addPairs(cell.triangleIndex, Bits(laneMask) & wanted);
+        if (pairCount > PairCapacity - PacketWidth) {
+            const std::size_t left = pairCount % PacketWidth;
+            const std::size_t full = pairCount - left;
+            for (std::size_t first = 0u; first < full; first += PacketWidth) {
+                CollidePairs(
+                        execution, owners,
+                        {&pairLanes[first], &pairTriangles[first],
+                         PacketWidth, mesh.triangles});
             }
+            std::memmove(&pairLanes[0u], &pairLanes[full], PacketWidth);
+            std::memmove(&pairTriangles[0u], &pairTriangles[full],
+                         PacketWidth * sizeof(u32));
+            pairCount = left;
         }
     }
-    if (pairs.count != 0u) {
-        CollidePairs(execution, owners, pairs);
+    if (pairCount != 0u) {
+        // Valid lanes after the last pair.
+        const std::size_t end = pairCount;
+        addPairs(pairTriangles[0u], 0u);
+        for (std::size_t first = 0u; first < end; first += PacketWidth) {
+            CollidePairs(
+                    execution, owners,
+                    {&pairLanes[first], &pairTriangles[first], end - first,
+                     mesh.triangles});
+        }
     }
     *hitMask = execution.hitMask;
     return true;

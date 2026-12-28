@@ -142,11 +142,16 @@ bool BuildPreparedPacket(
 
 // Lanes of ellipsoids with a triangle each.
 struct PacketPairs {
-    std::array<u32, PacketWidth> lanes;
-    std::array<const OptimizedCpuStaticMeshTriangleData *, PacketWidth>
-            triangles;
-    // The rest of the lanes and triangles are valid, but no pairs.
-    std::size_t count = 0u;
+    // Eight of each; those after the count are valid, but no pairs.
+    const std::uint8_t *lanes;
+    const u32 *triangleIndices;
+    std::size_t count;
+    const OptimizedCpuStaticMeshTriangleSidecar *mesh;
+
+    const OptimizedCpuStaticMeshTriangleData &Triangle(
+            std::size_t pair) const noexcept {
+        return mesh->TriangleAt(triangleIndices[pair]);
+    }
 };
 
 // What the pairs of a packet touch: x, y and z.
@@ -179,7 +184,7 @@ __attribute__((noinline, flatten)) std::uint32_t WritePairContacts(
         const u32 lane = pairs.lanes[pair];
         const GmLocalMaterialIndex movingMaterial = setup.materials[lane];
         const GmLocalMaterialIndex staticMaterial =
-                pairs.triangles[pair]->material;
+                pairs.Triangle(pair).material;
         owners.buffers[lane]->AddPhysicalCollision(
                 GmCollision{
                     vector(contacts.separation, pair),

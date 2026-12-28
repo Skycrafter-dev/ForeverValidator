@@ -507,7 +507,7 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
         }
         try {
             CollectNearTriangles(lanes.minimumOfAll, lanes.maximumOfAll);
-            nearIndices_.resize(nearTriangles_.Size());
+            nearIndices_.resize(nearTriangles_.Size() + 8u);
             nearContacts_.resize(nearTriangles_.Size());
         } catch (const std::bad_alloc &) {
             nearTriangles_.Clear();

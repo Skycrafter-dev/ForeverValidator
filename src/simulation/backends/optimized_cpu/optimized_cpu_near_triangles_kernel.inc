@@ -70,13 +70,14 @@ FV_PACKET_TARGET std::size_t FindNearTriangles(
                           _CMP_LE_OQ),
                 V8_cmp_ps(minimumZ, V8_load_ps(boxes->maximumZ.data()),
                           _CMP_LE_OQ));
-        std::uint32_t bits = static_cast<std::uint32_t>(
+        const std::uint32_t bits = static_cast<std::uint32_t>(
                 V8_movemask_ps(V8_and_ps(V8_and_ps(x, y), z)));
-        for (; bits != 0u; bits &= bits - 1u) {
-            triangleIndices[found++] =
-                    static_cast<u32>(first) +
-                    static_cast<u32>(__builtin_ctz(bits));
+        const std::uint8_t *const lanes = OptimizedCpuPacketLanesOf.lanes[bits];
+        for (std::size_t lane = 0u; lane < 8u; ++lane) {
+            triangleIndices[found + lane] =
+                    static_cast<u32>(first) + lanes[lane];
         }
+        found += OptimizedCpuPacketLanesOf.counts[bits];
     }
     return found;
 }

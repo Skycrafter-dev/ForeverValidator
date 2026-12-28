@@ -118,7 +118,7 @@ bool PrepareOptimizedCpuNearLanes(
         OptimizedCpuNearLanes *lanes) noexcept;
 
 // The triangles that a lane of the packet can touch, in order; returns how
-// many. The scratch and the output have room for Size() of them.
+// many. The output has room for Size() of them, the scratch for eight more.
 std::size_t FindOptimizedCpuNearContacts(
         const OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,

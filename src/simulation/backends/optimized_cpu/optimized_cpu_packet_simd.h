@@ -17,6 +17,29 @@
 #define FV_PACKET_AVX_INLINE inline __attribute__((always_inline, target("avx")))
 #define FV_PACKET_SSE2_INLINE inline __attribute__((always_inline, target("sse2")))
 
+// The lanes of each mask in order and how many they are. Whoever takes eight
+// lanes at once and goes on by the count needs no loop over the mask's bits,
+// whose end is hard to foresee.
+struct OptimizedCpuPacketMaskLanes {
+    std::uint8_t lanes[256u][8u];
+    std::uint8_t counts[256u];
+};
+
+constexpr OptimizedCpuPacketMaskLanes MakeOptimizedCpuPacketMaskLanes(void) {
+    OptimizedCpuPacketMaskLanes table{};
+    for (unsigned int mask = 0u; mask < 256u; ++mask) {
+        for (std::uint8_t lane = 0u; lane < 8u; ++lane) {
+            if ((mask & (1u << lane)) != 0u) {
+                table.lanes[mask][table.counts[mask]++] = lane;
+            }
+        }
+    }
+    return table;
+}
+
+inline constexpr OptimizedCpuPacketMaskLanes OptimizedCpuPacketLanesOf =
+        MakeOptimizedCpuPacketMaskLanes();
+
 namespace fv_packet_avx_integers {
 
 FV_PACKET_AVX_INLINE __m256i join(__m128i low, __m128i high) {
