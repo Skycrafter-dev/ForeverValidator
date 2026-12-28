@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -25,12 +27,14 @@ struct OptimizedCpuStaticMeshTriangleData {
 struct OptimizedCpuStaticMeshTrianglePlane {
     // Of unit length; zero for a triangle without an area.
     GmVec3 normal{};
-    // How much farther off than its points the plane can be within reach of
-    // the triangle: narrow triangles tilt with the rounding of their points.
+    // How much farther off than its points the plane and the edges can be
+    // within reach of the triangle: narrow triangles tilt with the rounding of
+    // their points.
     float slack = 0.0f;
-    // The same for its edges' lines: that of a very short edge can turn.
-    float edgeSlack = 0.0f;
 };
+
+// Only needles have more slack than this.
+inline constexpr float OptimizedCpuOrdinarySlack = 256.0f;
 
 // How far a rotation's columns may be from unit length and right angles.
 inline constexpr float OptimizedCpuRotationTolerance = 2.0e-4f;
@@ -58,10 +62,15 @@ struct OptimizedCpuStaticMeshPacketCell {
     u32 subtreeEntryCount = 0u;
     u32 triangleIndex = 0u;
     std::uint8_t depth = 0u;
-    std::uint8_t containsTriangle = 0u;
+    std::uint8_t containsTriangle : 1;
+    // Whether a triangle in it has more than the ordinary slack.
+    std::uint8_t holdsNeedle : 1;
     // One-based index into the optional depth-two sibling-group stream.
     // Zero preserves the ordinary per-cell traversal.
     std::uint16_t packetGroupOrdinal = 0u;
+
+    OptimizedCpuStaticMeshPacketCell(void) noexcept
+        : containsTriangle(0u), holdsNeedle(0u) {}
 
     bool ContainsTriangle(void) const noexcept {
         return containsTriangle != 0u;
@@ -92,6 +101,8 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     // A box that meets a cell's by more than this meets those of all its
     // parents, too.
     float parentMargin = 0.0f;
+    // The largest slack of a triangle.
+    float slack = 0.0f;
 };
 
 bool MeasureOptimizedCpuStaticMeshTraversalDepth(
@@ -159,12 +170,31 @@ public:
         result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
         result->parentMargin = parentMargin_;
+        result->slack = slack_;
         return true;
     }
 
     const OptimizedCpuStaticMeshDirectTrianglePosting &DirectTriangleAt(
             u32 postingIndex) const noexcept {
         return directTrianglePostings_[postingIndex];
+    }
+
+    // The game walks down the cells to a triangle's, so a box that only just
+    // meets the triangle's own may miss one of those around it.
+    bool ReachesDirectTriangle(
+            const GmBoxAligned &query, u32 postingIndex) const noexcept {
+        const GmBoxAligned &bounds =
+                directTrianglePostings_[postingIndex].bounds;
+        const auto deep = [&](float GmVec3::*axis) {
+            constexpr float Roundings =
+                    32.0f * std::numeric_limits<float>::epsilon();
+            const float half = query.halfExtents.*axis;
+            return std::fabs(bounds.center.*axis - query.center.*axis) +
+                           parentMargin_ + Roundings * half <=
+                   bounds.halfExtents.*axis + half;
+        };
+        return (deep(&GmVec3::x) && deep(&GmVec3::y) && deep(&GmVec3::z)) ||
+               MeetsCellsAround(query, postingIndex);
     }
 
     std::size_t DirectTriangleCount(void) const noexcept {
@@ -178,6 +208,9 @@ public:
 private:
     friend struct OptimizedCpuStaticMeshTriangleSidecarTestAccess;
 
+    bool MeetsCellsAround(
+            const GmBoxAligned &query, u32 postingIndex) const noexcept;
+
     const GmSurfMesh *sourceMesh_ = nullptr;
     const GmVec3 *sourceVertices_ = nullptr;
     const GmSurfMeshTriangle *sourceTriangles_ = nullptr;
@@ -187,6 +220,7 @@ private:
     std::size_t sourceCellCount_ = 0u;
     std::size_t maximumTraversalDepth_ = 0u;
     float parentMargin_ = 0.0f;
+    float slack_ = 0.0f;
     std::vector<std::uint8_t> traversalDepths_;
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
@@ -195,6 +229,8 @@ private:
     std::vector<OptimizedCpuStaticMeshTrianglePlane> planes_;
     std::vector<OptimizedCpuStaticMeshDirectTrianglePosting>
             directTrianglePostings_;
+    // The cell of each.
+    std::vector<u32> directTriangleCells_;
     OptimizedCpuStaticUniformGrid triangleGrid_;
     OptimizedCpuStaticBvh triangleBvh_;
 };

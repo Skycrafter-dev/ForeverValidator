@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <typeinfo>
 #include <utility>
@@ -296,6 +297,77 @@ void OptimizedCpuStaticSurfaceTransformGroup::ObserveWholePassResult(
     }
 }
 
+void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
+    recordParents_.assign(sourceRecordCount_, {});
+    struct Holder {
+        std::size_t end;
+        u32 recordIndex;
+        double outside;
+    };
+    std::vector<Holder> holders;
+    const auto farthest = [](const GmBoxAligned &bounds) {
+        return std::max({std::fabs(bounds.center.x) + bounds.halfExtents.x,
+                         std::fabs(bounds.center.y) + bounds.halfExtents.y,
+                         std::fabs(bounds.center.z) + bounds.halfExtents.z});
+    };
+    for (std::size_t index = 0u; index < sourceRecordCount_; ++index) {
+        while (!holders.empty() && holders.back().end <= index) {
+            holders.pop_back();
+        }
+        const GmBoxAligned &bounds = sourceRecords_[index].Bounds();
+        // How far it sticks out of those around it.
+        double outside = 0.0;
+        if (!holders.empty()) {
+            const GmBoxAligned &holder =
+                    sourceRecords_[holders.back().recordIndex].Bounds();
+            const auto along = [&](float GmVec3::*axis) {
+                return std::fabs(static_cast<double>(bounds.center.*axis) -
+                                 holder.center.*axis) +
+                       bounds.halfExtents.*axis - holder.halfExtents.*axis;
+            };
+            outside = holders.back().outside +
+                    std::max({0.0, along(&GmVec3::x), along(&GmVec3::y),
+                              along(&GmVec3::z)});
+        }
+        // A few roundings of the coordinates in the tests with all of them.
+        constexpr double Roundings = 32.0;
+        constexpr double QueryReach = 64.0;
+        const float margin = static_cast<float>(
+                outside + (farthest(bounds) + QueryReach) * Roundings *
+                        std::numeric_limits<float>::epsilon());
+        const u32 recordIndex = static_cast<u32>(index);
+        RecordParent &result = recordParents_[index];
+        result.parent = holders.empty() ? recordIndex
+                                        : holders.back().recordIndex;
+        result.sureBounds = bounds;
+        result.sureBounds.halfExtents.x -= margin;
+        result.sureBounds.halfExtents.y -= margin;
+        result.sureBounds.halfExtents.z -= margin;
+        const std::size_t end =
+                index + sourceRecords_[index].SubtreeEntryCount();
+        if (end > index + 1u) {
+            holders.push_back({end, recordIndex, outside});
+        }
+    }
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::IsReachedBy(
+        const GmBoxAligned &movingBounds, u32 recordIndex) const noexcept {
+    using forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap;
+    if (OptimizedCpuStaticBoundsOverlap(
+                movingBounds, SureBoundsAt(recordIndex))) {
+        return true;
+    }
+    for (u32 child = recordIndex, parent = ParentOf(child); parent != child;
+         child = parent, parent = ParentOf(child)) {
+        if (!OptimizedCpuStaticBoundsOverlap(
+                    movingBounds, sourceRecords_[parent].Bounds())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The surfaces whose boxes meet these bounds, in order.
 void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
         const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const {
@@ -358,7 +430,23 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
          (maximum.y - minimum.y) * 0.5f + 0.01f,
          (maximum.z - minimum.z) * 0.5f + 0.01f},
     };
-    CollectSurfaceRecords(region, &nearIndices_);
+    // The records that the ordinary collision's boxes may meet from there.
+    const auto roomAlong = [](float center, float halfExtent) {
+        constexpr float Roundings = 32.0f;
+        return 0.01f + OptimizedCpuNearRecordLooseness * halfExtent +
+               Roundings * std::numeric_limits<float>::epsilon() *
+                       (std::fabs(center) + halfExtent);
+    };
+    const GmVec3 room = {
+        roomAlong(region.center.x, region.halfExtents.x),
+        roomAlong(region.center.y, region.halfExtents.y),
+        roomAlong(region.center.z, region.halfExtents.z),
+    };
+    GmBoxAligned wideRegion = region;
+    wideRegion.halfExtents.x += room.x;
+    wideRegion.halfExtents.y += room.y;
+    wideRegion.halfExtents.z += room.z;
+    CollectSurfaceRecords(wideRegion, &nearIndices_);
     for (const u32 recordIndex : nearIndices_) {
         const OptimizedCpuCertifiedStaticMeshPacket &mesh =
                 certifiedMeshPackets_[recordIndex];
@@ -372,15 +460,31 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         }
         if (margins.mesh == 0.0f) {
             nearTriangles_.Add(MakeOptimizedCpuNearRecord(
-                    sourceRecords_[recordIndex].Bounds(), recordIndex));
+                    sourceRecords_[recordIndex].Bounds(), room, recordIndex));
             continue;
         }
         GmBoxAligned query;
         query.SetMult(region, mesh.meshInverse);
-        query.halfExtents.x += margins.mesh;
-        query.halfExtents.y += margins.mesh;
-        query.halfExtents.z += margins.mesh;
-        nearTriangles_.AddMesh(recordIndex, mesh, margins, query);
+        // Farther out for the triangles that are touched from there.
+        const GmVec3 &size = mesh.hierarchy.packetCells->bounds.halfExtents;
+        const float pointMargin = margins.point *
+                (margins.reach + 4.0f * (size.x + size.y + size.z));
+        const auto farther = [&](GmVec3 half, float slack) {
+            const float tilt = pointMargin * slack;
+            half.x += margins.mesh +
+                    std::min(tilt, OptimizedCpuNearLooseness * half.x);
+            half.y += margins.mesh +
+                    std::min(tilt, OptimizedCpuNearLooseness * half.y);
+            half.z += margins.mesh +
+                    std::min(tilt, OptimizedCpuNearLooseness * half.z);
+            return half;
+        };
+        const GmVec3 needleHalf =
+                farther(query.halfExtents, mesh.hierarchy.slack);
+        query.halfExtents = farther(
+                query.halfExtents,
+                std::min(mesh.hierarchy.slack, OptimizedCpuOrdinarySlack));
+        nearTriangles_.AddMesh(recordIndex, mesh, margins, query, needleHalf);
     }
 }
 
@@ -389,6 +493,18 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
         const OptimizedCpuNearLanes &lanes,
         NearContacts *result) const noexcept {
     if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll)) {
+        // The largest maps end at about 8 km. Farther out than this, the
+        // rounding may be larger than the margins of the tests.
+        constexpr float Farthest = 65536.0f;
+        const auto near = [](const GmVec3 &corner) {
+            return std::fabs(corner.x) <= Farthest &&
+                   std::fabs(corner.y) <= Farthest &&
+                   std::fabs(corner.z) <= Farthest;
+        };
+        if (!near(lanes.minimumOfAll) || !near(lanes.maximumOfAll)) {
+            nearTriangles_.Clear();
+            return false;
+        }
         try {
             CollectNearTriangles(lanes.minimumOfAll, lanes.maximumOfAll);
             nearIndices_.resize(nearTriangles_.Size());
@@ -470,8 +586,17 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
         entry->validityBounds.halfExtents.x += FatMargin;
         entry->validityBounds.halfExtents.y += FatMargin;
         entry->validityBounds.halfExtents.z += FatMargin;
-        CollectSurfaceRecords(
-                entry->validityBounds, &entry->candidateRecordIndices);
+        // The boxes within these may meet others by a few roundings more.
+        GmBoxAligned searched = entry->validityBounds;
+        const auto grow = [](float center, float &halfExtent) {
+            constexpr float Roundings = 32.0f;
+            halfExtent += Roundings * std::numeric_limits<float>::epsilon() *
+                    (std::fabs(center) + halfExtent);
+        };
+        grow(searched.center.x, searched.halfExtents.x);
+        grow(searched.center.y, searched.halfExtents.y);
+        grow(searched.center.z, searched.halfExtents.z);
+        CollectSurfaceRecords(searched, &entry->candidateRecordIndices);
         result->size = entry->candidateRecordIndices.size();
         result->data = result->size == 0u
                 ? nullptr
@@ -582,6 +707,7 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
                     break;
                 }
             }
+            cachedGroup.CollectRecordParents();
             cachedGroup.inverses_.resize(records.size());
             cachedGroup.triangleSidecars_.resize(records.size(), nullptr);
             cachedGroup.certifiedMeshPackets_.resize(records.size());
@@ -677,6 +803,7 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
         group.boundedMovingTrees_.fill(nullptr);
         group.boundedMovingTreeCount_ = 0u;
         group.wholePassPredictions_.fill({});
+        group.recordParents_.clear();
         group.inverses_.clear();
         group.triangleSidecars_.clear();
         group.certifiedMeshPackets_.clear();

@@ -133,6 +133,20 @@ public:
         return packet.IsAvailable() ? &packet : nullptr;
     }
 
+    // The game walks down a hierarchy of boxes to a record's, so a box that
+    // only just meets the record's own may miss one of those around it by a
+    // rounding. One that meets these smaller bounds meets all of them.
+    const GmBoxAligned &SureBoundsAt(u32 recordIndex) const noexcept {
+        return recordParents_[recordIndex].sureBounds;
+    }
+    // The record that holds this one (the first holds itself).
+    u32 ParentOf(u32 recordIndex) const noexcept {
+        return recordParents_[recordIndex].parent;
+    }
+    // For a box that meets the record's own.
+    bool IsReachedBy(const GmBoxAligned &movingBounds,
+                     u32 recordIndex) const noexcept;
+
     bool TemporalCandidateSpanFor(
             const CPlugTree &movingTree,
             u32 temporalSlotOrdinal,
@@ -173,6 +187,12 @@ private:
             const CPlugTree &movingTree,
             bool *entryTagMatches) const noexcept;
 
+    struct RecordParent {
+        GmBoxAligned sureBounds{};
+        u32 parent = 0u;
+    };
+
+    void CollectRecordParents(void);
     void CollectSurfaceRecords(
             const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
     void CollectNearTriangles(
@@ -181,6 +201,7 @@ private:
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
     std::size_t sourceRecordCount_ = 0u;
+    std::vector<RecordParent> recordParents_;
     std::vector<GmIso4> inverses_;
     std::vector<const OptimizedCpuStaticMeshTriangleSidecar *>
             triangleSidecars_;

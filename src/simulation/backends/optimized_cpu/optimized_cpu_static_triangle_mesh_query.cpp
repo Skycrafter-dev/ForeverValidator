@@ -306,10 +306,11 @@ int RunStaticTriangleSphereMeshQuery(
         for (std::size_t candidateIndex = 0u;
              candidateIndex < candidateSpan.size;
              ++candidateIndex) {
-            const auto &posting = triangles.DirectTriangleAt(
-                    candidateSpan.data[candidateIndex]);
+            const u32 postingIndex = candidateSpan.data[candidateIndex];
+            const auto &posting = triangles.DirectTriangleAt(postingIndex);
             if (!StaticTriangleOptimizedCpuBoundsIntersect(
-                        sphereBox, posting.bounds)) {
+                        sphereBox, posting.bounds) ||
+                !triangles.ReachesDirectTriangle(sphereBox, postingIndex)) {
                 continue;
             }
             collideTriangle(posting.triangleIndex);

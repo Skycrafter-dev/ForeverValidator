@@ -20,10 +20,16 @@
 // holds in the world's space too, up to the rounding on both ways: a few units
 // in the last place of the coordinates for the mesh as a whole
 // (OptimizedCpuNearMargins::mesh), and of those within the mesh for its points
-// against each other, which also tilts the planes of narrow triangles and
-// turns short edges (the slacks of OptimizedCpuStaticMeshTrianglePlane). The
-// tests here give way by many times that much, and are off for a transform
-// that does not keep lengths and angles.
+// against each other, which also tilts narrow triangles (the slack of
+// OptimizedCpuStaticMeshTrianglePlane). The tests here give way by many times
+// that much, and are off for a transform that does not keep lengths and
+// angles.
+//
+// The exact collision with a triangle that is hardly wider than the rounding
+// takes a normal at any angle to its edges, and makes contacts far from it.
+// Those only have to meet the box of the triangle's cell, which holds for more
+// than what the ellipsoid touches (OptimizedCpuNearLooseness): no test here
+// leaves such a triangle out.
 struct OptimizedCpuNearTriangle {
     // Its box, with the margin.
     GmVec3 minimum{};
@@ -69,12 +75,14 @@ public:
     void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
     void Add(const OptimizedCpuNearTriangle &triangle);
     // The triangles of a mesh that meet the region. The query is a box around
-    // the region in the mesh's space, with the margin.
+    // the region in the mesh's space, with the margins; its half size is
+    // another one for needles.
     void AddMesh(
             u32 recordIndex,
             const OptimizedCpuCertifiedStaticMeshPacket &mesh,
             const OptimizedCpuNearMargins &margins,
-            const GmBoxAligned &query);
+            const GmBoxAligned &query,
+            const GmVec3 &needleQueryHalf);
     bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
 
     std::size_t Size(void) const noexcept { return triangles_.size(); }
@@ -124,8 +132,18 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
         const GmVec3 &minimum,
         const GmVec3 &maximum) noexcept;
 
-// A record that only the ordinary collision handles.
+// The boxes that the ordinary collision takes of a turned ellipsoid are larger
+// than what the ellipsoid reaches: up to sqrt(3) times in the mesh's space, and
+// 3 times against a record, where it turns the box of its box. So they reach
+// farther out than the region by these shares of half its size.
+constexpr float OptimizedCpuNearLooseness = 0.74f;
+constexpr float OptimizedCpuNearRecordLooseness = 2.01f;
+
+// A record that only the ordinary collision handles. The room is what its
+// queries reach farther out than the region on every axis.
 OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
-        const GmBoxAligned &bounds, u32 recordIndex) noexcept;
+        const GmBoxAligned &bounds,
+        const GmVec3 &room,
+        u32 recordIndex) noexcept;
 
 #endif

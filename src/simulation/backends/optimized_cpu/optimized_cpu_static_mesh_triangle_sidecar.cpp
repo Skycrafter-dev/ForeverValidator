@@ -469,25 +469,20 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         first.x * second.y - first.y * second.x,
     };
     const double area = std::sqrt(cross.SquaredLength());
-    const auto [shortestSquared, longestSquared] = std::minmax(
+    const double longest = std::sqrt(std::max(
             {first.SquaredLength(), second.SquaredLength(),
-             edge(1u, 2u).SquaredLength()});
-    const double longest = std::sqrt(longestSquared);
+             edge(1u, 2u).SquaredLength()}));
     // No car reaches farther from a triangle that it touches.
     constexpr double Reach = 8.0;
     constexpr double Unlimited = 1.0e8;
     OptimizedCpuStaticMeshTrianglePlane plane;
     plane.slack = static_cast<float>(Unlimited);
-    plane.edgeSlack = static_cast<float>(Unlimited);
     if (0.0 < area) {
         plane.normal = {static_cast<float>(cross.x / area),
                         static_cast<float>(cross.y / area),
                         static_cast<float>(cross.z / area)};
         plane.slack = static_cast<float>(std::min(
                 Unlimited, 1.0 + (longest + Reach) * longest / area));
-        plane.edgeSlack = static_cast<float>(std::min(
-                Unlimited,
-                1.0 + (longest + Reach) / std::sqrt(shortestSquared)));
     }
     return plane;
 }
@@ -631,6 +626,8 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
                     cells[cellIndex].Bounds(),
                     cells[cellIndex].TriangleIndex(),
                 });
+                rebuilt.directTriangleCells_.push_back(
+                        static_cast<u32>(cellIndex));
                 gridEntries.push_back({
                     postingIndex,
                     cells[cellIndex].Bounds(),
@@ -670,6 +667,8 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             cached.normal = source.normal;
             cached.material = source.material;
             rebuilt.planes_[triangleIndex] = PlaneOf(cached);
+            rebuilt.slack_ = std::max(
+                    rebuilt.slack_, rebuilt.planes_[triangleIndex].slack);
             for (u32 edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
                 const u32 nextIndex = edgeIndex == 2u
                         ? 0u
@@ -683,6 +682,20 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
                                                 SurfaceDirectionLengthSquared);
                 cached.edgeNormals[edgeIndex] =
                         cached.edgeDirections[edgeIndex].Cross(cached.normal);
+            }
+        }
+
+        for (std::size_t cellIndex = cells.size(); cellIndex-- > 1u;) {
+            OptimizedCpuStaticMeshPacketCell &cell =
+                    rebuilt.packetCells_[cellIndex];
+            if (cell.ContainsTriangle() &&
+                rebuilt.planes_[cell.triangleIndex].slack >
+                        OptimizedCpuOrdinarySlack) {
+                cell.holdsNeedle = 1u;
+            }
+            if (cell.holdsNeedle != 0u) {
+                rebuilt.packetCells_[rebuilt.parentCells_[cellIndex]]
+                        .holdsNeedle = 1u;
             }
         }
 
@@ -708,6 +721,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     sourceCellCount_ = 0u;
     maximumTraversalDepth_ = 0u;
     parentMargin_ = 0.0f;
+    slack_ = 0.0f;
     traversalDepths_.clear();
     parentCells_.clear();
     packetCells_.clear();
@@ -715,8 +729,28 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     triangles_.clear();
     planes_.clear();
     directTrianglePostings_.clear();
+    directTriangleCells_.clear();
     triangleGrid_.Clear();
     triangleBvh_.Clear();
+}
+
+bool OptimizedCpuStaticMeshTriangleSidecar::MeetsCellsAround(
+        const GmBoxAligned &query, u32 postingIndex) const noexcept {
+    const auto misses = [&](const GmBoxAligned &bounds,
+                            float GmVec3::*axis) {
+        return bounds.halfExtents.*axis + query.halfExtents.*axis <
+               std::fabs(bounds.center.*axis - query.center.*axis);
+    };
+    for (u32 cellIndex = directTriangleCells_[postingIndex];
+         cellIndex != 0u;) {
+        cellIndex = parentCells_[cellIndex];
+        const GmBoxAligned &bounds = packetCells_[cellIndex].bounds;
+        if (misses(bounds, &GmVec3::x) || misses(bounds, &GmVec3::y) ||
+            misses(bounds, &GmVec3::z)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool OptimizedCpuStaticMeshTriangleSidecar::IsFor(

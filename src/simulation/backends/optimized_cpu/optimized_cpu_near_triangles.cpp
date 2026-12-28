@@ -177,7 +177,7 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
             farther(minimum.z - origin.z, maximum.z - origin.z);
     // A few roundings of the coordinates, stretched by the ellipsoid's shape
     // at worst.
-    constexpr float Roundings = 32.0f;
+    constexpr float Roundings = 16.0f;
     margins.point = Roundings * std::numeric_limits<float>::epsilon();
     margins.mesh = 0.0005f + extent * margins.point +
             8.0f * skew * margins.reach;
@@ -185,18 +185,19 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
 }
 
 OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
-        const GmBoxAligned &bounds, u32 recordIndex) noexcept {
-    constexpr float Margin = 0.01f;
+        const GmBoxAligned &bounds,
+        const GmVec3 &room,
+        u32 recordIndex) noexcept {
     OptimizedCpuNearTriangle result;
     result.minimum = {
-        bounds.center.x - bounds.halfExtents.x - Margin,
-        bounds.center.y - bounds.halfExtents.y - Margin,
-        bounds.center.z - bounds.halfExtents.z - Margin,
+        bounds.center.x - bounds.halfExtents.x - room.x,
+        bounds.center.y - bounds.halfExtents.y - room.y,
+        bounds.center.z - bounds.halfExtents.z - room.z,
     };
     result.maximum = {
-        bounds.center.x + bounds.halfExtents.x + Margin,
-        bounds.center.y + bounds.halfExtents.y + Margin,
-        bounds.center.z + bounds.halfExtents.z + Margin,
+        bounds.center.x + bounds.halfExtents.x + room.x,
+        bounds.center.y + bounds.halfExtents.y + room.y,
+        bounds.center.z + bounds.halfExtents.z + room.z,
     };
     // It has no plane: every lane that meets the box may touch it.
     result.margin = 1.0e6f;
@@ -209,7 +210,8 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         u32 recordIndex,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
         const OptimizedCpuNearMargins &margins,
-        const GmBoxAligned &query) {
+        const GmBoxAligned &query,
+        const GmVec3 &needleQueryHalf) {
 #if FV_NEAR_HAS_X86_PACKET
     const auto loaded = [](const GmVec3 &value) {
         return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
@@ -218,7 +220,10 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     const __m128 threeLanes = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
     const __m128 sign = _mm_set1_ps(-0.0f);
     const __m128 queryCenter = loaded(query.center);
-    const __m128 queryHalf = loaded(query.halfExtents);
+    const __m128 queryHalves[2u] = {
+        loaded(query.halfExtents),
+        loaded(needleQueryHalf),
+    };
     const __m128 regionMinimum = loaded(minimum_);
     const __m128 regionMaximum = loaded(maximum_);
     const __m128 axisX = loaded(mesh.meshIso.rotation.basisX);
@@ -257,8 +262,13 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         const __m128 highest = _mm_max_ps(_mm_max_ps(first, second), third);
         const float pointMargin = margins.point *
                 (margins.reach + sum(_mm_sub_ps(highest, lowest)));
-        const __m128 boxMargin =
-                _mm_set1_ps(margins.mesh + pointMargin * plane.edgeSlack);
+        const float tilt = pointMargin * plane.slack;
+        const float margin = margins.mesh + tilt;
+        // Tilted by that much, it may be touched from anywhere.
+        constexpr float LargestTilt = 8.0f;
+        const __m128 boxMargin = _mm_set1_ps(
+                tilt < LargestTilt ? margin
+                                   : std::numeric_limits<float>::infinity());
         const __m128 minimum = _mm_sub_ps(lowest, boxMargin);
         const __m128 maximum = _mm_add_ps(highest, boxMargin);
         if ((_mm_movemask_ps(_mm_and_ps(
@@ -272,7 +282,7 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         triangle.maximum = stored(maximum);
         triangle.normal = stored(normal);
         triangle.distance = sum(_mm_mul_ps(normal, first));
-        triangle.margin = margins.mesh + pointMargin * plane.slack;
+        triangle.margin = margin;
         triangle.recordIndex = recordIndex;
         triangle.cellIndex = cellIndex;
         Add(triangle);
@@ -291,7 +301,8 @@ void OptimizedCpuNearTriangleSet::AddMesh(
                 _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(bounds), threeLanes),
                            queryCenter));
         const __m128 reach = _mm_add_ps(
-                _mm_and_ps(_mm_loadu_ps(bounds + 3), threeLanes), queryHalf);
+                _mm_and_ps(_mm_loadu_ps(bounds + 3), threeLanes),
+                queryHalves[cell.holdsNeedle]);
         if (_mm_movemask_ps(_mm_cmplt_ps(reach, distance)) != 0) {
             cellIndex += cell.subtreeEntryCount;
             continue;
@@ -323,6 +334,7 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     (void)mesh;
     (void)margins;
     (void)query;
+    (void)needleQueryHalf;
 #endif
 }
 

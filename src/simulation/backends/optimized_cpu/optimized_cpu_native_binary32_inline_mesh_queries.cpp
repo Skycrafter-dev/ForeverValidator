@@ -689,10 +689,11 @@ int RunInlineSphereMeshQuery(
         const GmMeshOctreeCell *cell = nullptr;
         const GmBoxAligned *candidateBounds = nullptr;
         u32 triangleIndex = 0u;
+        u32 postingIndex = 0u;
         if (hasDirectCandidates) {
+            postingIndex = candidateSpan.data[candidateIndex++];
             const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(
-                            candidateSpan.data[candidateIndex++]);
+                    staticTriangles->DirectTriangleAt(postingIndex);
             candidateBounds = &posting.bounds;
             triangleIndex = posting.triangleIndex;
         } else {
@@ -707,6 +708,9 @@ int RunInlineSphereMeshQuery(
         }
         if (!hasDirectCandidates) {
             ++sourceCellIndex;
+        } else if (!staticTriangles->ReachesDirectTriangle(
+                           sphereBox, postingIndex)) {
+            continue;
         }
 
         if (hasDirectCandidates || cell->ContainsTriangle()) {
@@ -823,10 +827,11 @@ int RunInlineEllipsoidMeshQuery(
         const GmMeshOctreeCell *cell = nullptr;
         const GmBoxAligned *candidateBounds = nullptr;
         u32 triangleIndex = 0u;
+        u32 postingIndex = 0u;
         if (hasDirectCandidates) {
+            postingIndex = candidateSpan.data[candidateIndex++];
             const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(
-                            candidateSpan.data[candidateIndex++]);
+                    staticTriangles->DirectTriangleAt(postingIndex);
             candidateBounds = &posting.bounds;
             triangleIndex = posting.triangleIndex;
         } else {
@@ -841,6 +846,9 @@ int RunInlineEllipsoidMeshQuery(
         }
         if (!hasDirectCandidates) {
             ++sourceCellIndex;
+        } else if (!staticTriangles->ReachesDirectTriangle(
+                           ellipsoidBox, postingIndex)) {
+            continue;
         }
 
         if (hasDirectCandidates || cell->ContainsTriangle()) {

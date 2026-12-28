@@ -462,6 +462,27 @@ private:
     State state_ = State::Unprepared;
 };
 
+// The lanes that meet the boxes of a record and of all those around it.
+__attribute__((cold, noinline))
+std::uint32_t LanesReaching(
+        const forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
+                &laneBounds,
+        const OptimizedCpuStaticSurfaceTransformGroup &transforms,
+        u32 recordIndex) {
+    std::uint32_t lanes = 0xffu;
+    for (;;) {
+        lanes &= forevervalidator::simulation::
+                OptimizedCpuStaticBoundsOverlapPacket8(
+                        laneBounds,
+                        transforms.RecordData()[recordIndex].Bounds());
+        const u32 parent = transforms.ParentOf(recordIndex);
+        if (lanes == 0u || parent == recordIndex) {
+            return lanes;
+        }
+        recordIndex = parent;
+    }
+}
+
 // The car's eight ellipsoids against the triangles around it that they can
 // touch. False, before any contact, where that does not hold for sure or a
 // surface that only the ordinary collision handles is among them.
@@ -531,9 +552,13 @@ bool DetectDirectLaneStarAgainstNearTriangles(
             activeMask |= contacts.data[last].laneMask;
         }
         CHmsCollisionManagerSColOctreeCell *record = &staticTrees[recordIndex];
-        activeMask &= forevervalidator::simulation::
+        const std::uint32_t sureMask = forevervalidator::simulation::
                 OptimizedCpuStaticBoundsOverlapPacket8(
-                        laneBounds, record->Bounds());
+                        laneBounds, transforms.SureBoundsAt(recordIndex));
+        if ((activeMask & ~sureMask) != 0u) {
+            activeMask &= sureMask |
+                    LanesReaching(laneBounds, transforms, recordIndex);
+        }
         if (activeMask == 0u) {
             continue;
         }
@@ -809,6 +834,13 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
                 }
             }
         }
+        for (std::size_t laneIndex = 0u; laneIndex < laneCount; ++laneIndex) {
+            if ((activeMask & (1u << laneIndex)) != 0u &&
+                !transforms.IsReachedBy(
+                        lanes[laneIndex].bounds, staticTreeIndex)) {
+                activeMask &= ~(1u << laneIndex);
+            }
+        }
         if (activeMask == 0u) {
             continue;
         }
@@ -922,6 +954,15 @@ bool TrySkipWholeTreeBoundsEmpty(
     }
     GmBoxAligned movingBounds;
     movingTree.GetTransformedCollisionBox(movingIso, movingBounds);
+    // The boxes of its parts may stick out by a few roundings.
+    constexpr float Roundings = 32.0f;
+    const auto grow = [](float center, float &halfExtent) {
+        halfExtent += Roundings * std::numeric_limits<float>::epsilon() *
+                (std::fabs(center) + halfExtent);
+    };
+    grow(movingBounds.center.x, movingBounds.halfExtents.x);
+    grow(movingBounds.center.y, movingBounds.halfExtents.y);
+    grow(movingBounds.center.z, movingBounds.halfExtents.z);
     const bool empty = !transforms.WholeTreeBoundsOverlapAnySurface(
             movingBounds);
     return empty;
@@ -1126,7 +1167,8 @@ void DetectNativeBinary32CachedTemporalSpan(
         const CHmsCollisionManagerSColOctreeCell *record =
                 &records[staticTreeIndex];
         if (!OptimizedCpuStaticBoundsOverlap(
-                    movingBox, record->Bounds())) {
+                    movingBox, record->Bounds()) ||
+            !transforms.IsReachedBy(movingBox, staticTreeIndex)) {
             continue;
         }
 
@@ -1344,7 +1386,9 @@ DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuCached(
         CHmsCollisionManagerSColOctreeCell *record =
                 &staticTrees[staticTreeIndex];
         if (!OptimizedCpuStaticBoundsOverlap(movingBox, record->Bounds()) ||
-            (!surfaceIsKnown && !record->ContainsSurface())) {
+            (surfaceIsKnown
+                     ? !transforms.IsReachedBy(movingBox, staticTreeIndex)
+                     : !record->ContainsSurface())) {
             return;
         }
 
