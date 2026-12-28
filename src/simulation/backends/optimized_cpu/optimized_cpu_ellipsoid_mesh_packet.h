@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/geometry/gm_surface.h"
+#include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_native_binary32_collision.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
 
@@ -70,6 +72,19 @@ struct OptimizedCpuPacketTriangle {
     std::uint32_t laneMask = 0u;
 };
 
+// Whose contacts the packet makes, to write each of them once.
+struct OptimizedCpuPacketContactOwners {
+    CHmsCorpus *movingCorpus = nullptr;
+    const CHmsItem::SHmsCollisionGroupPair *groupPair = nullptr;
+    CHmsCorpus *staticCorpus = nullptr;
+    CPlugTree *staticTree = nullptr;
+    const CPlugSurface *staticSurface = nullptr;
+    // Those of the active lanes are set.
+    std::array<SHmsSphereBufferContact *, 8u> buffers;
+    std::array<CPlugTree *, 8u> trees;
+    std::array<const CPlugSurface *, 8u> surfaces;
+};
+
 // The packet against these triangles only, in the order of their cells: what
 // the whole mesh gives if no lane touches any other triangle.
 bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
@@ -78,6 +93,7 @@ bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeB
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
         const OptimizedCpuPacketTriangle *triangles,
         std::size_t triangleCount,
+        const OptimizedCpuPacketContactOwners &owners,
         std::uint32_t *hitMask) noexcept;
 
 bool PrepareOptimizedCpuEllipsoidMeshPacket(

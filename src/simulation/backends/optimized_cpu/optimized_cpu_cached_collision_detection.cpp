@@ -541,8 +541,9 @@ bool DetectDirectLaneStarAgainstNearTriangles(
     }
 
     const auto *planLanes = movingPlan->LaneData();
-    std::array<SHmsSphereBufferContact *, EllipsoidPacketWidth>
-            sphereContacts;
+    OptimizedCpuPacketContactOwners owners;
+    owners.movingCorpus = zone.ActiveCorpusA();
+    owners.groupPair = zone.ActiveCollisionGroupPair();
     std::uint32_t boundMask = 0u;
     std::uint32_t collidedMask = 0u;
     for (std::size_t first = 0u, last = 0u; first < contacts.size;
@@ -565,24 +566,26 @@ bool DetectDirectLaneStarAgainstNearTriangles(
         if (activeMask == 0u) {
             continue;
         }
-        std::array<u32, EllipsoidPacketWidth> firstNew;
-        for (std::uint32_t lanes = activeMask; lanes != 0u;
+        for (std::uint32_t lanes = activeMask & ~boundMask; lanes != 0u;
              lanes &= lanes - 1u) {
             const std::size_t laneIndex =
                     static_cast<std::size_t>(__builtin_ctz(lanes));
-            if ((boundMask & (1u << laneIndex)) == 0u) {
-                boundMask |= 1u << laneIndex;
-                const OptimizedCpuMovingEllipsoidPacketPlan::Lane &lane =
-                        planLanes[laneIndex];
-                sphereContacts[laneIndex] =
-                        zone.EnsureTreeSphereContact(lane.tree);
-                prepared.buffers[laneIndex] = sphereContacts[laneIndex];
-                prepared.materials[laneIndex] =
-                        lane.surface->Geometry()->material;
-            }
-            firstNew[laneIndex] =
-                    sphereContacts[laneIndex]->PhysicalCollisionCount();
+            const OptimizedCpuMovingEllipsoidPacketPlan::Lane &lane =
+                    planLanes[laneIndex];
+            owners.buffers[laneIndex] =
+                    zone.EnsureTreeSphereContact(lane.tree);
+            owners.trees[laneIndex] = lane.tree;
+            owners.surfaces[laneIndex] = lane.surface;
+            prepared.buffers[laneIndex] = owners.buffers[laneIndex];
+            prepared.materials[laneIndex] =
+                    lane.surface->Geometry()->material;
         }
+        boundMask |= activeMask;
+        const CHmsCollisionManager::SColOctreeCell::StaticSurface &surface =
+                record->SurfaceData();
+        owners.staticCorpus = surface.corpus;
+        owners.staticTree = surface.tree;
+        owners.staticSurface = surface.surface;
         std::uint32_t hitMask = 0u;
         GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
                 prepared,
@@ -590,27 +593,13 @@ bool DetectDirectLaneStarAgainstNearTriangles(
                 *transforms.CertifiedMeshPacketAt(recordIndex),
                 contacts.data + first,
                 last - first,
+                owners,
                 &hitMask);
         collidedMask |= hitMask;
-        for (std::uint32_t lanes = hitMask; lanes != 0u;
-             lanes &= lanes - 1u) {
-            const std::size_t laneIndex =
-                    static_cast<std::size_t>(__builtin_ctz(lanes));
-            CompletePacketCollisionMaterials(
-                    *sphereContacts[laneIndex],
-                    firstNew[laneIndex],
-                    *planLanes[laneIndex].surface,
-                    *record->SurfaceData().surface);
-            zone.TagNewStaticCollisions(
-                    sphereContacts[laneIndex],
-                    firstNew[laneIndex],
-                    planLanes[laneIndex].tree,
-                    record);
-        }
     }
     for (std::uint32_t lanes = collidedMask; lanes != 0u;
          lanes &= lanes - 1u) {
-        zone.AddSphereContactOnce(sphereContacts[
+        zone.AddSphereContactOnce(owners.buffers[
                 static_cast<std::size_t>(__builtin_ctz(lanes))]);
     }
     return true;

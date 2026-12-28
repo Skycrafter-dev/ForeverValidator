@@ -12,6 +12,20 @@ struct CHmsCorpus;
 struct CPlugTree;
 
 struct SHmsPhysicalCollision : GmCollision {
+    SHmsPhysicalCollision(void) = default;
+    SHmsPhysicalCollision(
+            const GmCollision &collision,
+            CHmsCorpus *corpusA,
+            CPlugTree *sourceTreeA,
+            CHmsCorpus *corpusB,
+            CPlugTree *sourceTreeB,
+            const CHmsItem::SHmsCollisionGroupPair *groupPair) :
+        GmCollision(collision),
+        a(corpusA),
+        treeA(sourceTreeA),
+        b(corpusB),
+        treeB(sourceTreeB),
+        collisionGroupPair(groupPair) {}
     int CompareForCollisionResponseSort(const SHmsPhysicalCollision &other) const;
     void NegateContactGeometryForBodyB();
     void BindCollisionActors(
@@ -54,6 +68,17 @@ struct CHmsCollisionBuffer : CGmCollisionBuffer {
     void Clear(void);
     SHmsPhysicalCollision &AddPhysicalCollision(void);
     void AddPhysicalCollision(const SHmsPhysicalCollision &collision);
+    // Writes the contact once, in its place.
+    void AddPhysicalCollision(
+            const GmCollision &collision,
+            CHmsCorpus *corpusA,
+            CPlugTree *treeA,
+            CHmsCorpus *corpusB,
+            CPlugTree *treeB,
+            const CHmsItem::SHmsCollisionGroupPair *groupPair) {
+        collisions.emplace_back(
+                collision, corpusA, treeA, corpusB, treeB, groupPair);
+    }
     u32 PhysicalCollisionCount() const;
     SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index);
     const SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index) const;

@@ -212,6 +212,10 @@ struct CHmsCollisionManager {
             activeCorpusA = a;
             activeCorpusB = b;
         }
+        CHmsCorpus *ActiveCorpusA(void) const { return activeCorpusA; }
+        const CHmsItem::SHmsCollisionGroupPair *ActiveCollisionGroupPair(void) const {
+            return activeCollisionGroupPair;
+        }
         void DetectCollisionsCorpus(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus *corpus);

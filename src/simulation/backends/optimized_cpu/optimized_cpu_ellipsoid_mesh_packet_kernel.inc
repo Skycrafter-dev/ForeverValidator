@@ -1039,14 +1039,6 @@ FV_PACKET_INLINE V8F BoundsMask(
             V8_cmp_ps(reachZ, distanceZ, _CMP_NLT_UQ));
 }
 
-// Lanes of ellipsoids with a triangle each.
-struct PacketPairs {
-    std::array<u32, PacketWidth> lanes;
-    std::array<const OptimizedCpuStaticMeshTriangleData *, PacketWidth>
-            triangles;
-    std::size_t count = 0u;
-};
-
 FV_PACKET_INLINE void LoadVertices(
         const PacketPairs &pairs, Vec3x8 (&vertices)[3u]) {
     __m128 rows[2u][3u][4u];
@@ -1087,13 +1079,11 @@ FV_PACKET_INLINE void LoadVertices(
 // lane makes at most one contact with a triangle, so the cases are told apart
 // first and what they have in common is computed once.
 FV_PACKET_TARGET void CollidePairs(
-        PacketExecution &execution, PacketPairs &pairs) noexcept {
+        PacketExecution &execution,
+        const OptimizedCpuPacketContactOwners &owners,
+        const PacketPairs &pairs) noexcept {
     const std::uint32_t pairMask =
             (1u << static_cast<std::uint32_t>(pairs.count)) - 1u;
-    for (std::size_t pair = pairs.count; pair < PacketWidth; ++pair) {
-        pairs.lanes[pair] = pairs.lanes[0u];
-        pairs.triangles[pair] = pairs.triangles[0u];
-    }
     const V8I lanes = V8_setr_epi32(
             static_cast<int>(pairs.lanes[0u]),
             static_cast<int>(pairs.lanes[1u]),
@@ -1275,30 +1265,17 @@ FV_PACKET_TARGET void CollidePairs(
     const Vec3x8 separationWorld =
             TransformDirection(contactToWorld.rotation, separationUnit);
 
-    alignas(32) std::array<float, PacketWidth> nx, ny, nz;
-    alignas(32) std::array<float, PacketWidth> sx, sy, sz;
-    alignas(32) std::array<float, PacketWidth> cx, cy, cz;
-    alignas(32) std::array<float, PacketWidth> ex, ey, ez;
-    Store(normalWorld, &nx, &ny, &nz);
-    Store(separationWorld, &sx, &sy, &sz);
-    Store(contactWorld, &cx, &cy, &cz);
-    Store(triangleNormal, &ex, &ey, &ez);
-    const std::uint32_t faceBits = Bits(face);
-    for (std::uint32_t left = hitBits; left != 0u; left &= left - 1u) {
-        const std::size_t pair =
-                static_cast<std::size_t>(__builtin_ctz(left));
-        const u32 lane = pairs.lanes[pair];
-        GmCollision &collision =
-                execution.setup.buffers[lane]->AddCollision();
-        collision.impulseNormal = {nx[pair], ny[pair], nz[pair]};
-        collision.separation = {sx[pair], sy[pair], sz[pair]};
-        collision.contactPoint = {cx[pair], cy[pair], cz[pair]};
-        collision.localMaterialA = execution.setup.materials[lane];
-        collision.localMaterialB = pairs.triangles[pair]->material;
-        collision.sphereMergePrimary = (faceBits & (1u << pair)) != 0u;
-        collision.extraNegated = {ex[pair], ey[pair], ez[pair]};
-        execution.hitMask |= 1u << lane;
-    }
+    PacketPairContacts contacts;
+    Store(normalWorld, &contacts.normal[0u], &contacts.normal[1u],
+          &contacts.normal[2u]);
+    Store(separationWorld, &contacts.separation[0u], &contacts.separation[1u],
+          &contacts.separation[2u]);
+    Store(contactWorld, &contacts.point[0u], &contacts.point[1u],
+          &contacts.point[2u]);
+    Store(triangleNormal, &contacts.extra[0u], &contacts.extra[1u],
+          &contacts.extra[2u]);
+    execution.hitMask |= WritePairContacts(
+            execution.setup, owners, pairs, contacts, hitBits, Bits(face));
 }
 
 // The packet against the triangles of these cells. A lane reaches a triangle
@@ -1309,6 +1286,7 @@ FV_PACKET_TARGET bool RunPacketTriangles(
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
         const OptimizedCpuPacketTriangle *candidates,
         std::size_t candidateCount,
+        const OptimizedCpuPacketContactOwners &owners,
         std::uint32_t *hitMask) noexcept {
     const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy =
             mesh.hierarchy;
@@ -1336,7 +1314,11 @@ FV_PACKET_TARGET bool RunPacketTriangles(
             meshBounds, activeMask);
 
     const V8F parentMargin = V8_set1_ps(hierarchy.parentMargin);
+    // The pairs that a packet leaves over are earlier ones or this one.
     PacketPairs pairs;
+    pairs.lanes.fill(static_cast<u32>(__builtin_ctz(activeMask)));
+    pairs.triangles.fill(&mesh.triangles->TriangleAt(
+            hierarchy.packetCells[candidates[0u].cellIndex].triangleIndex));
     for (std::size_t index = 0u; index < candidateCount; ++index) {
         const u32 cellIndex = candidates[index].cellIndex;
         const OptimizedCpuStaticMeshPacketCell &cell =
@@ -1364,13 +1346,13 @@ FV_PACKET_TARGET bool RunPacketTriangles(
                     static_cast<u32>(__builtin_ctz(lanes));
             pairs.triangles[pairs.count] = triangle;
             if (++pairs.count == PacketWidth) {
-                CollidePairs(execution, pairs);
+                CollidePairs(execution, owners, pairs);
                 pairs.count = 0u;
             }
         }
     }
     if (pairs.count != 0u) {
-        CollidePairs(execution, pairs);
+        CollidePairs(execution, owners, pairs);
     }
     *hitMask = execution.hitMask;
     return true;
