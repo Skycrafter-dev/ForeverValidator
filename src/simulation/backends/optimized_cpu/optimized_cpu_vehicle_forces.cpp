@@ -55,6 +55,9 @@ struct OptimizedCpuVehicleForceAccess {
         return car.wheelSurfaceObserver;
     }
 
+    // Checked before any step of a tick takes the native forces.
+    static constexpr std::size_t Model6WheelCount = 4u;
+
     static bool HasRequiredConfiguration(
             const Car &car,
             const CSceneVehicleCarTuning &tuning) noexcept {
@@ -65,7 +68,7 @@ struct OptimizedCpuVehicleForceAccess {
         if (tuning.handlingModel != CSceneVehicleCarHandlingModel_GearedDrive) {
             return true;
         }
-        return car.wheels.size() == 4u &&
+        return car.wheels.size() == Model6WheelCount &&
                tuning.maxSideFrictionFromSpeedCurve.IsBound() &&
                tuning.suspension.damperAbsorbModulationCurve.IsBound() &&
                tuning.steering.driveTorqueFromSpeedCurve.IsBound() &&
@@ -850,10 +853,11 @@ struct OptimizedCpuVehicleForceAccess {
         }
 
         // The wheels mostly share a material.
+        Wheel *const wheels = car.wheels.data();
         const Wheel *materialWheel = nullptr;
         float materialGrip = 0.0f;
-        for (std::size_t index = 0u; index < car.wheels.size(); ++index) {
-            Wheel &wheel = car.wheels[index];
+        for (std::size_t index = 0u; index < Model6WheelCount; ++index) {
+            Wheel &wheel = wheels[index];
             if (!wheel.realTimeState.contactPresent) {
                 continue;
             }
@@ -1083,7 +1087,9 @@ struct OptimizedCpuVehicleForceAccess {
                 axleForce(car.gearedDrive.wheelLongitudinalSpan * 0.5f);
         const Axle rear =
                 axleForce(-car.gearedDrive.wheelLongitudinalSpan * 0.5f);
-        for (const Wheel &wheel : car.wheels) {
+        const Wheel *const wheels = car.wheels.data();
+        for (std::size_t index = 0u; index < Model6WheelCount; ++index) {
+            const Wheel &wheel = wheels[index];
             const bool isFront = IsFrontVehicleWheel(wheel.axle);
             const Axle &axle = isFront ? front : rear;
             float torque = axle.torque;
@@ -1165,7 +1171,7 @@ struct OptimizedCpuVehicleForceAccess {
                 car, water, car.gearedDrive.frameIso, request.currentForce, sum);
         car.controls.noGroundFrictionGuard = state.waterActive != 0;
         static_assert(DirtSlideMaterial < WheelGround::LastBit);
-        state.dirtSlideSurface = ground.wheelCount == car.wheels.size() &&
+        state.dirtSlideSurface = ground.wheelCount == Model6WheelCount &&
                 ground.materials == WheelGround::Bit(DirtSlideMaterial);
         if (FV_UNLIKELY(car.gearedDrive.burnoutPhase ==
                         CSceneVehicleCarBurnoutPhase_CircularDrift)) {
