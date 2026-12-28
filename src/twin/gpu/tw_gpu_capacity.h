@@ -25,8 +25,9 @@ constexpr bool ScratchSizeSafe(std::size_t bytesPerThread) {
     constexpr std::size_t kRound = 1024u, kSpacing = 4096u;
     return bytesPerThread != 0u && (bytesPerThread * 32u + kRound - 1u) / kRound * kRound % kSpacing != 0u;
 }
-// The scratch the second of two entries adds: enough to leave an unsafe range, too little to reach the next one.
-constexpr std::size_t kScratchShift = 32u;
+// The scratch the second of two entries adds: enough to leave an unsafe range, too little to reach the next one. 64 because a
+// kernel that holds an object aligned to 64 bytes (the scripts') has its size rounded to that: 32 more could change nothing.
+constexpr std::size_t kScratchShift = 64u;
 // The entry to run, of a plain one and a shifted one with these sizes: 0, 1, or -1 (neither is safe).
 constexpr int SafeScratchEntry(std::size_t plain, std::size_t shifted) {
     return ScratchSizeSafe(plain) ? 0 : ScratchSizeSafe(shifted) ? 1 : -1;
