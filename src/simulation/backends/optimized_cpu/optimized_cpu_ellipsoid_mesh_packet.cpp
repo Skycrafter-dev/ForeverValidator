@@ -302,6 +302,17 @@ bool RunPacketTriangles(
 
 #endif
 
+#if FV_E031_HAS_X86_PACKET && defined(_WIN32)
+// The registers that the system saves. GCC allows the instruction only in a
+// function made for it.
+#if !defined(_MSC_VER)
+__attribute__((target("xsave")))
+#endif
+unsigned long long EnabledProcessorStates(void) noexcept {
+    return _xgetbv(0);
+}
+#endif
+
 }  // namespace
 
 // The best instruction set the processor and the system have (AVX and AVX-512
@@ -320,7 +331,7 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
         constexpr unsigned long long XmmAndYmmState = 0x6ull;
         constexpr unsigned long long Avx512State = 0xe6ull;
         if ((registers[2] & (OsXsave | Avx)) == (OsXsave | Avx) &&
-            (_xgetbv(0) & XmmAndYmmState) == XmmAndYmmState) {
+            (EnabledProcessorStates() & XmmAndYmmState) == XmmAndYmmState) {
             best = OptimizedCpuPacketIsa::Avx;
             if (highest >= 7) {
                 __cpuidex(registers, 7, 0);
