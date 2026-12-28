@@ -417,10 +417,10 @@ inline bool operator!=(const PhysicsSandboxRaceRules &a,
 
 // TMUnlimiter runs a map's clips and moves its blocks once per frame, on a
 // clock that a replay does not store: what the replay's ghost shows of it.
-// Empty on a map without either.
+// A few members tell how the race started, on any map.
 struct PhysicsSandboxRecordedFrames {
-    // What the race's clock showed when the race started; none for a map
-    // without blocks that move and without scripts, or without a recording.
+    // What the race's clock showed when the race started; none where nothing
+    // of the race depends on it, and without a recording.
     std::optional<std::uint32_t> clockAtStartMs;
     // For each clip the car started, how many ticks later it began.
     std::vector<std::uint8_t> clipStartDelays;
@@ -443,6 +443,9 @@ struct PhysicsSandboxRecordedFrames {
     // The keys for the map's scripts that the player used before the race
     // started (times below 0): the countdown is always driven with them.
     std::vector<PhysicsSandboxInputEvent> countdownInputs;
+    // How long the race's countdown took; 0: as long as usual
+    // (PhysicsSandboxOptions::prestartDurationMs).
+    std::uint32_t countdownMs = 0u;
 };
 
 // A car that a TMUnlimiter map can put in place of the race's own, as

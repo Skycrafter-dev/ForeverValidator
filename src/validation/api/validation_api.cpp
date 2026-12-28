@@ -4780,7 +4780,8 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         rules.mapFingerprint = MapFingerprint(scene, mapInput);
         PhysicsSandboxRecordedFrames &frames = scene.recordedFrames;
         const RaceClipPlan &raceClips = definition.Value().raceClips;
-        if ((!definition.Value().blockPeriodsMs.empty() ||
+        if ((definition.Value().raceClockMs != 0u ||
+             !definition.Value().blockPeriodsMs.empty() ||
              raceClips.scripts != nullptr) &&
             !standaloneChallenge) {
             frames.clockAtStartMs =
@@ -4804,6 +4805,9 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         }
         frames.startLine = definition.Value().startLine;
         frames.countdownInputs = countdownInputs;
+        if (prestartDurationMs != impl_->requestedPrestartDurationMs) {
+            frames.countdownMs = prestartDurationMs;
+        }
         PhysicsSandboxRenderSceneHandle renderScene =
                 session->StaticRenderScene();
         if (!renderScene) {

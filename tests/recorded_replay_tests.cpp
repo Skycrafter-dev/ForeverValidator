@@ -667,6 +667,38 @@ bool TellsSizeOfAxes(const std::string &packs, const std::string &path) {
     return true;
 }
 
+// How the recorded race started, for a race driven from the map alone: a
+// countdown that was not as long as usual, a clock that had run before.
+bool TellsStartOfRace(const std::string &packs, const std::string &path,
+                      std::uint32_t countdownMs, bool clockRan) {
+    const auto fail = [&](const std::string &problem) {
+        std::cerr << path << ": the start of the race: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    auto source = OpenInstalledPackDirectory(packs);
+    if (!source) return fail(source.Error().diagnostic);
+    PhysicsSandboxOptions options;
+    options.backend = SimulationBackend::OptimizedCpu;
+    auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+    if (!created) return fail(created.Error().diagnostic);
+    PhysicsSandbox sandbox = std::move(created).Value();
+    ReplayIdentity identity;
+    identity.name = path;
+    if (!sandbox.LoadReplay({bytes.data(), bytes.size()}, identity)) {
+        return fail("not loaded");
+    }
+    const auto scene = sandbox.ReadScene();
+    if (!scene) return fail(scene.Error().diagnostic);
+    const PhysicsSandboxRecordedFrames &frames = scene.Value().recordedFrames;
+    if (frames.countdownMs != countdownMs) {
+        return fail("a countdown of " + std::to_string(frames.countdownMs) +
+                    " ms");
+    }
+    return frames.clockAtStartMs.has_value() == clockRan ||
+           fail(clockRan ? "no clock" : "a clock");
+}
+
 // Keys for the scripts that the player used before the start: a race driven from
 // other inputs has them too, and they are not among the inputs to change.
 bool KeepsCountdownKeys(const std::string &packs, const std::string &path) {
@@ -920,6 +952,16 @@ int main(int argc, char **argv) {
                          packs, std::string(argv[1]) +
                                         "/tmunlimiter-20-script-car-size"
                                         ".Replay.Gbx") &&
+                 passed;
+        passed = TellsStartOfRace(packs,
+                                  std::string(argv[1]) +
+                                          "/recorded-countdown.Replay.Gbx",
+                                  2510u, false) &&
+                 passed;
+        passed = TellsStartOfRace(
+                         packs, std::string(argv[1]) +
+                                        "/tmunlimiter-11-race-clock.Replay.Gbx",
+                         0u, true) &&
                  passed;
         passed = KeepsCountdownKeys(
                          packs, std::string(argv[1]) +
