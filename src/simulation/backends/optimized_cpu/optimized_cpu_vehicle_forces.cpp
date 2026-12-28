@@ -46,6 +46,16 @@ FV_E019_ALWAYS_INLINE float VehicleSqrt(float value) noexcept {
             value);
 }
 
+// Keeps clang from reading a float together with its neighbour, which waits if
+// the two were just written in other pieces.
+FV_E019_ALWAYS_INLINE float VehicleReadAlone(const float &value) noexcept {
+    float alone = value;
+#if defined(__clang__) && FOREVERVALIDATOR_INLINE_X86_BINARY32
+    __asm__("" : "+x"(alone));
+#endif
+    return alone;
+}
+
 FV_E019_ALWAYS_INLINE float VehicleLengthSquared(const GmVec3 &value) noexcept {
     const float xy = value.x * value.x + value.y * value.y;
     return xy + value.z * value.z;
@@ -90,6 +100,19 @@ struct VehicleVector {
             float x, float y, float z) noexcept {
         return {_mm_setr_ps(x, y, z, 0.0f)};
     }
+    // In the two pieces that Store writes, so that a read right after it does
+    // not wait. Clang would join them.
+    static FV_E019_ALWAYS_INLINE VehicleVector Of(
+            const GmVec3 &value) noexcept {
+        __m128 xy = _mm_loadl_pi(_mm_setzero_ps(),
+                                 reinterpret_cast<const __m64 *>(&value.x));
+        __m128 z = _mm_load_ss(&value.z);
+#if defined(__clang__)
+        __asm__("" : "+x"(xy));
+        __asm__("" : "+x"(z));
+#endif
+        return {_mm_movelh_ps(xy, z)};
+    }
     static FV_E019_ALWAYS_INLINE VehicleVector All(float value) noexcept {
         return {_mm_set1_ps(value)};
     }
@@ -109,8 +132,7 @@ struct VehicleVector {
         return {_mm_shuffle_ps(lanes, lanes, _MM_SHUFFLE(3, 1, 0, 2))};
     }
     FV_E019_ALWAYS_INLINE void Store(GmVec3 &value) const noexcept {
-        _mm_store_ss(&value.x, lanes);
-        _mm_store_ss(&value.y, Y().lanes);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(&value.x), lanes);
         _mm_store_ss(&value.z, _mm_movehl_ps(lanes, lanes));
     }
     friend FV_E019_ALWAYS_INLINE VehicleVector operator+(
@@ -167,11 +189,11 @@ struct VehicleVector {
             VehicleVector left, VehicleVector right) noexcept {
         return {left.x * right.x, left.y * right.y, left.z * right.z};
     }
-#endif
     static FV_E019_ALWAYS_INLINE VehicleVector Of(
             const GmVec3 &value) noexcept {
         return Of(value.x, value.y, value.z);
     }
+#endif
 };
 
 // Turns directions of the world into the car's own axes.
@@ -1097,14 +1119,31 @@ struct OptimizedCpuVehicleForceAccess {
             const GmVec3 &normal,
             float &outFirst,
             float &outSecond) noexcept {
+        const float upward = VehicleReadAlone(normal.y);
+        const float upwardSquared = upward * upward;
         const float lengthSquared =
-                (normal.y * normal.y + normal.x * normal.x) +
-                normal.z * normal.z;
+                (upwardSquared + normal.x * normal.x) + normal.z * normal.z;
         if (!(1.0e-10f < lengthSquared)) {
             return;
         }
+        // Mostly the car stands flat enough for both limits. Their squares
+        // tell that without a root; close to a limit the exact way decides.
+        const auto &limits = tuning.bodyAirResponse;
+        const float maximum =
+                limits.slopeAdherence1Max > limits.slopeAdherence2Max
+                ? limits.slopeAdherence1Max
+                : limits.slopeAdherence2Max;
+        if (lengthSquared < 1.0e30f && maximum < 2.0f &&
+            0.9999f * upwardSquared >
+                    (maximum * maximum + 1.0e-12f) * lengthSquared &&
+            limits.slopeAdherence1Min <= maximum &&
+            limits.slopeAdherence2Min <= maximum) {
+            outFirst = 1.0f;
+            outSecond = 1.0f;
+            return;
+        }
         const float slope = std::fabs(VehicleFromDouble(
-                static_cast<double>(normal.y) /
+                static_cast<double>(upward) /
                 static_cast<double>(VehicleSqrt(lengthSquared))));
         outFirst = SlopeAdherenceBlend(
                 slope,
