@@ -4,6 +4,8 @@
 #include <cmath>
 #include <limits>
 
+#include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"
+
 #if (defined(__i386__) || defined(__x86_64__)) && \
         (defined(__GNUC__) || defined(__clang__))
 #define FV_NEAR_HAS_X86_PACKET 1
@@ -230,7 +232,6 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     const auto loaded = [](const GmVec3 &value) {
         return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
     };
-    const __m128 sign = _mm_set1_ps(-0.0f);
     const __m128 regionMinimum = loaded(minimum_);
     const __m128 regionMaximum = loaded(maximum_);
     const __m128 axisX = loaded(mesh.meshIso.rotation.basisX);
@@ -299,80 +300,7 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     };
     std::array<WaitingTriangle, 32u> waiting;
     std::size_t waitingCount = 0u;
-    // Depth first, so the triangles come in the order of their cells. Each
-    // step down leaves at most one group behind.
-    using Group = OptimizedCpuStaticMeshSiblingGroup;
-    struct OpenGroup {
-        const Group *group;
-        std::uint32_t lanes;
-    };
-    std::array<OpenGroup,
-               OptimizedCpuPreparedEllipsoidMeshPacket::TraversalCapacity + 1u>
-            open;
-    std::size_t openCount = 0u;
-    const Group *const groups = mesh.hierarchy.siblingGroups;
-    const __m128 queryCenters[3u] = {
-        _mm_set1_ps(query.center.x),
-        _mm_set1_ps(query.center.y),
-        _mm_set1_ps(query.center.z),
-    };
-    struct Halves {
-        __m128 axes[3u];
-    };
-    const auto everyAxis = [](const GmVec3 &half) {
-        return Halves{{_mm_set1_ps(half.x),
-                       _mm_set1_ps(half.y),
-                       _mm_set1_ps(half.z)}};
-    };
-    const Halves queryHalves = everyAxis(query.halfExtents);
-    const Halves needleHalves = everyAxis(needleQueryHalf);
-    const auto lanesMeeting = [&](const Group &group,
-                                  const Halves &halves,
-                                  std::size_t first) {
-        __m128 meets = _mm_castsi128_ps(_mm_set1_epi32(-1));
-        for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            const __m128 distance = _mm_andnot_ps(
-                    sign,
-                    _mm_sub_ps(_mm_load_ps(group.centers[axis].data() + first),
-                               queryCenters[axis]));
-            const __m128 reach = _mm_add_ps(
-                    _mm_load_ps(group.halfExtents[axis].data() + first),
-                    halves.axes[axis]);
-            meets = _mm_and_ps(meets, _mm_cmpnlt_ps(reach, distance));
-        }
-        return static_cast<std::uint32_t>(_mm_movemask_ps(meets));
-    };
-    const auto opened = [&](const Group *group) {
-        std::uint32_t lanes = lanesMeeting(*group, queryHalves, 0u) |
-                lanesMeeting(*group, queryHalves, 4u) << 4u;
-        if (group->needleLanes != 0u) {
-            lanes |= (lanesMeeting(*group, needleHalves, 0u) |
-                      lanesMeeting(*group, needleHalves, 4u) << 4u) &
-                    group->needleLanes;
-        }
-        return OpenGroup{group, lanes};
-    };
-    OpenGroup current = opened(groups);
-    for (;;) {
-        if (current.lanes == 0u) {
-            if (openCount == 0u) {
-                break;
-            }
-            current = open[--openCount];
-            continue;
-        }
-        const std::size_t lane =
-                static_cast<std::size_t>(__builtin_ctz(current.lanes));
-        current.lanes &= current.lanes - 1u;
-        const u32 triangleIndex = current.group->triangleIndices[lane];
-        const u32 index = current.group->indices[lane];
-        if (triangleIndex == Group::Inner) {
-            if (current.lanes != 0u) {
-                open[openCount++] = current;
-            }
-            current = opened(groups + index);
-            continue;
-        }
+    const auto announce = [&](u32 cellIndex, u32 triangleIndex) {
         _mm_prefetch(
                 reinterpret_cast<const char *>(
                         &mesh.triangles->TriangleAt(triangleIndex)),
@@ -381,14 +309,26 @@ void OptimizedCpuNearTriangleSet::AddMesh(
                 reinterpret_cast<const char *>(
                         &mesh.triangles->PlaneAt(triangleIndex)),
                 _MM_HINT_T0);
-        waiting[waitingCount++] = {index, triangleIndex};
+        waiting[waitingCount++] = {cellIndex, triangleIndex};
         if (waitingCount == waiting.size()) {
             for (const WaitingTriangle &next : waiting) {
                 addTriangle(next.cellIndex, next.triangleIndex);
             }
             waitingCount = 0u;
         }
-    }
+    };
+    const GmBoxAligned needleQuery = {query.center, needleQueryHalf};
+    VisitOptimizedCpuTriangles(
+            mesh.hierarchy.siblingGroups,
+            [&](const OptimizedCpuStaticMeshSiblingGroup &group) {
+                std::uint32_t lanes = OptimizedCpuLanesMeeting(group, query);
+                if (group.needleLanes != 0u) {
+                    lanes |= OptimizedCpuLanesMeeting(group, needleQuery) &
+                             group.needleLanes;
+                }
+                return lanes;
+            },
+            announce);
     for (std::size_t index = 0u; index < waitingCount; ++index) {
         addTriangle(waiting[index].cellIndex, waiting[index].triangleIndex);
     }

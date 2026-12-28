@@ -23,6 +23,7 @@
 #include "engine/physics/geometry/physics_tolerances.h"
 #include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
 
 struct GmSurfMeshOptimizedCpuAccess {
@@ -643,6 +644,51 @@ FV_E012_ALWAYS_INLINE void TransformEllipsoidCollisionsToWorld(
     }
 }
 
+// The triangles of the cells whose boxes, and all those around them, meet the
+// query, in order.
+template <typename Visit>
+FV_E012_ALWAYS_INLINE void VisitTrianglesMeeting(
+        const GmSurfMesh &mesh,
+        const OptimizedCpuStaticMeshTriangleSidecar *staticTriangles,
+        const GmBoxAligned &query,
+        const Visit &visit) {
+    const std::vector<GmMeshOctreeCell> &cells =
+            GmSurfMeshOptimizedCpuAccess::OctreeCells(mesh);
+    if (staticTriangles != nullptr) {
+        OptimizedCpuStaticUniformGrid::CandidateSpan candidates;
+        if (staticTriangles->DirectCandidateTriangleSpan(query, &candidates)) {
+            for (std::size_t index = 0u; index < candidates.size; ++index) {
+                const u32 postingIndex = candidates.data[index];
+                const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
+                        staticTriangles->DirectTriangleAt(postingIndex);
+                if (BoundsIntersect(query, posting.bounds) &&
+                    staticTriangles->ReachesDirectTriangle(
+                            query, postingIndex)) {
+                    visit(posting.triangleIndex);
+                }
+            }
+        } else if (!cells.empty() &&
+                   BoundsIntersect(query, cells[0u].Bounds())) {
+            VisitOptimizedCpuTrianglesMeeting(
+                    staticTriangles->SiblingGroups(), query,
+                    [&](u32, u32 triangleIndex) { visit(triangleIndex); });
+        }
+        return;
+    }
+    const u32 cellCount = static_cast<u32>(cells.size());
+    for (u32 cellIndex = 0u; cellIndex < cellCount;) {
+        const GmMeshOctreeCell &cell = cells[cellIndex];
+        if (!BoundsIntersect(query, cell.Bounds())) {
+            cellIndex += cell.SubtreeEntryCount();
+            continue;
+        }
+        if (cell.ContainsTriangle()) {
+            visit(cell.TriangleIndex());
+        }
+        ++cellIndex;
+    }
+}
+
 int RunInlineSphereMeshQuery(
         const LocatedGmSurf &sphere,
         const LocatedGmSurf &meshLocated,
@@ -674,85 +720,43 @@ int RunInlineSphereMeshQuery(
             GmSurfMeshOptimizedCpuAccess::Vertices(mesh);
     const std::vector<GmSurfMeshTriangle> &triangles =
             GmSurfMeshOptimizedCpuAccess::Triangles(mesh);
-    const std::vector<GmMeshOctreeCell> &cells =
-            GmSurfMeshOptimizedCpuAccess::OctreeCells(mesh);
-    const u32 cellCount = static_cast<u32>(cells.size());
-    OptimizedCpuStaticUniformGrid::CandidateSpan candidateSpan;
-    const bool hasDirectCandidates = staticTriangles != nullptr &&
-            staticTriangles->DirectCandidateTriangleSpan(
-                    sphereBox, &candidateSpan);
-    u32 sourceCellIndex = 0u;
-    std::size_t candidateIndex = 0u;
-    while (hasDirectCandidates
-                   ? candidateIndex < candidateSpan.size
-                   : sourceCellIndex < cellCount) {
-        const GmMeshOctreeCell *cell = nullptr;
-        const GmBoxAligned *candidateBounds = nullptr;
-        u32 triangleIndex = 0u;
-        u32 postingIndex = 0u;
-        if (hasDirectCandidates) {
-            postingIndex = candidateSpan.data[candidateIndex++];
-            const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(postingIndex);
-            candidateBounds = &posting.bounds;
-            triangleIndex = posting.triangleIndex;
+    const auto collideTriangle = [&](u32 triangleIndex) {
+        if (staticTriangles != nullptr) {
+            const OptimizedCpuStaticMeshTriangleData &triangle =
+                    staticTriangles->TriangleAt(triangleIndex);
+            SInlineSphereMeshCollide triangleCollide = {
+                &collisionBuffer,
+                sphereCenterMesh,
+                radius,
+                sphereSurface.material,
+                triangle.normal,
+                triangle.material,
+            };
+            if (triangleCollide.CollideTriangle(triangle)) {
+                hit = 1;
+            }
         } else {
-            cell = &cells[sourceCellIndex];
-            candidateBounds = &cell->Bounds();
-        }
-        if (!BoundsIntersect(sphereBox, *candidateBounds)) {
-            if (!hasDirectCandidates) {
-                sourceCellIndex += cell->SubtreeEntryCount();
-            }
-            continue;
-        }
-        if (!hasDirectCandidates) {
-            ++sourceCellIndex;
-        } else if (!staticTriangles->ReachesDirectTriangle(
-                           sphereBox, postingIndex)) {
-            continue;
-        }
-
-        if (hasDirectCandidates || cell->ContainsTriangle()) {
-            if (!hasDirectCandidates) {
-                triangleIndex = cell->TriangleIndex();
-            }
-            if (staticTriangles != nullptr) {
-                const OptimizedCpuStaticMeshTriangleData &triangle =
-                        staticTriangles->TriangleAt(triangleIndex);
-                SInlineSphereMeshCollide triangleCollide = {
-                    &collisionBuffer,
-                    sphereCenterMesh,
-                    radius,
-                    sphereSurface.material,
-                    triangle.normal,
-                    triangle.material,
-                };
-                if (triangleCollide.CollideTriangle(triangle)) {
-                    hit = 1;
-                }
-            } else {
-                const GmSurfMeshTriangle *triangle =
-                        &triangles[triangleIndex];
-                const GmVec3 triangleVertices[3] = {
-                    vertices[triangle->vertexIndex[0]],
-                    vertices[triangle->vertexIndex[1]],
-                    vertices[triangle->vertexIndex[2]],
-                };
-                SInlineSphereMeshCollide triangleCollide = {
-                    &collisionBuffer,
-                    sphereCenterMesh,
-                    radius,
-                    sphereSurface.material,
-                    triangle->normal,
-                    triangle->material,
-                };
-                if (triangleCollide.CollideTriangle(triangleVertices)) {
-                    hit = 1;
-                }
+            const GmSurfMeshTriangle *triangle =
+                    &triangles[triangleIndex];
+            const GmVec3 triangleVertices[3] = {
+                vertices[triangle->vertexIndex[0]],
+                vertices[triangle->vertexIndex[1]],
+                vertices[triangle->vertexIndex[2]],
+            };
+            SInlineSphereMeshCollide triangleCollide = {
+                &collisionBuffer,
+                sphereCenterMesh,
+                radius,
+                sphereSurface.material,
+                triangle->normal,
+                triangle->material,
+            };
+            if (triangleCollide.CollideTriangle(triangleVertices)) {
+                hit = 1;
             }
         }
-    }
+    };
+    VisitTrianglesMeeting(mesh, staticTriangles, sphereBox, collideTriangle);
 
     if (hit) {
         TransformSphereCollisionsToWorld(
@@ -812,125 +816,83 @@ int RunInlineEllipsoidMeshQuery(
             GmSurfMeshOptimizedCpuAccess::Vertices(mesh);
     const std::vector<GmSurfMeshTriangle> &triangles =
             GmSurfMeshOptimizedCpuAccess::Triangles(mesh);
-    const std::vector<GmMeshOctreeCell> &cells =
-            GmSurfMeshOptimizedCpuAccess::OctreeCells(mesh);
-    const u32 cellCount = static_cast<u32>(cells.size());
-    OptimizedCpuStaticUniformGrid::CandidateSpan candidateSpan;
-    const bool hasDirectCandidates = staticTriangles != nullptr &&
-            staticTriangles->DirectCandidateTriangleSpan(
-                    ellipsoidBox, &candidateSpan);
-    u32 sourceCellIndex = 0u;
-    std::size_t candidateIndex = 0u;
-    while (hasDirectCandidates
-                   ? candidateIndex < candidateSpan.size
-                   : sourceCellIndex < cellCount) {
-        const GmMeshOctreeCell *cell = nullptr;
-        const GmBoxAligned *candidateBounds = nullptr;
-        u32 triangleIndex = 0u;
-        u32 postingIndex = 0u;
-        if (hasDirectCandidates) {
-            postingIndex = candidateSpan.data[candidateIndex++];
-            const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(postingIndex);
-            candidateBounds = &posting.bounds;
-            triangleIndex = posting.triangleIndex;
-        } else {
-            cell = &cells[sourceCellIndex];
-            candidateBounds = &cell->Bounds();
+    const auto collideTriangle = [&](u32 triangleIndex) {
+        const GmSurfMeshTriangle *triangle = &triangles[triangleIndex];
+        const OptimizedCpuStaticMeshTriangleData *staticTriangle =
+                staticTriangles == nullptr
+                ? nullptr
+                : &staticTriangles->TriangleAt(triangleIndex);
+        if (staticTriangle != nullptr && planeMargin != 0.0f &&
+            EllipsoidMissesTrianglePlane(
+                    ellipsoidToMesh,
+                    radii,
+                    staticTriangle->vertices[0],
+                    staticTriangles->PlaneAt(triangleIndex),
+                    planeMargin)) {
+            return;
         }
-        if (!BoundsIntersect(ellipsoidBox, *candidateBounds)) {
-            if (!hasDirectCandidates) {
-                sourceCellIndex += cell->SubtreeEntryCount();
-            }
-            continue;
-        }
-        if (!hasDirectCandidates) {
-            ++sourceCellIndex;
-        } else if (!staticTriangles->ReachesDirectTriangle(
-                           ellipsoidBox, postingIndex)) {
-            continue;
-        }
+        const GmVec3 verticesUnit[3] = {
+            TransformPoint(meshToUnitSphereTransform,
+                           staticTriangle == nullptr
+                                   ? vertices[triangle->vertexIndex[0]]
+                                   : staticTriangle->vertices[0]),
+            TransformPoint(meshToUnitSphereTransform,
+                           staticTriangle == nullptr
+                                   ? vertices[triangle->vertexIndex[1]]
+                                   : staticTriangle->vertices[1]),
+            TransformPoint(meshToUnitSphereTransform,
+                           staticTriangle == nullptr
+                                   ? vertices[triangle->vertexIndex[2]]
+                                   : staticTriangle->vertices[2]),
+        };
 
-        if (hasDirectCandidates || cell->ContainsTriangle()) {
-            if (!hasDirectCandidates) {
-                triangleIndex = cell->TriangleIndex();
-            }
-            const GmSurfMeshTriangle *triangle = &triangles[triangleIndex];
-            const OptimizedCpuStaticMeshTriangleData *staticTriangle =
-                    staticTriangles == nullptr
-                    ? nullptr
-                    : &staticTriangles->TriangleAt(triangleIndex);
-            if (staticTriangle != nullptr && planeMargin != 0.0f &&
-                EllipsoidMissesTrianglePlane(
-                        ellipsoidToMesh,
-                        radii,
-                        staticTriangle->vertices[0],
-                        staticTriangles->PlaneAt(triangleIndex),
-                        planeMargin)) {
-                continue;
-            }
-            const GmVec3 verticesUnit[3] = {
-                TransformPoint(meshToUnitSphereTransform,
-                               staticTriangle == nullptr
-                                       ? vertices[triangle->vertexIndex[0]]
-                                       : staticTriangle->vertices[0]),
-                TransformPoint(meshToUnitSphereTransform,
-                               staticTriangle == nullptr
-                                       ? vertices[triangle->vertexIndex[1]]
-                                       : staticTriangle->vertices[1]),
-                TransformPoint(meshToUnitSphereTransform,
-                               staticTriangle == nullptr
-                                       ? vertices[triangle->vertexIndex[2]]
-                                       : staticTriangle->vertices[2]),
+        const GmVec3 edge01 =
+                Subtract(verticesUnit[1], verticesUnit[0]);
+        const GmVec3 edge02 =
+                Subtract(verticesUnit[2], verticesUnit[0]);
+        const float normalX =
+                edge02.z * edge01.y - edge02.y * edge01.z;
+        const float normalY =
+                edge01.z * edge02.x - edge02.z * edge01.x;
+        const float normalZ =
+                edge01.x * edge02.y - edge02.x * edge01.y;
+        GmVec3 unitTriangleNormal = {normalX, normalY, normalZ};
+        const float normalLenSq =
+                (normalY * normalY + normalX * normalX) +
+                normalZ * normalZ;
+        if (normalLenSq >
+            PhysicsTolerance::SurfaceDirectionLengthSquared) {
+            const float normalLen =
+                    NativeBinary32PositiveSqrt(normalLenSq);
+            const float invNormalLen = 1.0f / normalLen;
+            unitTriangleNormal = {
+                normalX * invNormalLen,
+                normalY * invNormalLen,
+                invNormalLen * normalZ,
             };
 
-            const GmVec3 edge01 =
-                    Subtract(verticesUnit[1], verticesUnit[0]);
-            const GmVec3 edge02 =
-                    Subtract(verticesUnit[2], verticesUnit[0]);
-            const float normalX =
-                    edge02.z * edge01.y - edge02.y * edge01.z;
-            const float normalY =
-                    edge01.z * edge02.x - edge02.z * edge01.x;
-            const float normalZ =
-                    edge01.x * edge02.y - edge02.x * edge01.y;
-            GmVec3 unitTriangleNormal = {normalX, normalY, normalZ};
-            const float normalLenSq =
-                    (normalY * normalY + normalX * normalX) +
-                    normalZ * normalZ;
-            if (normalLenSq >
-                PhysicsTolerance::SurfaceDirectionLengthSquared) {
-                const float normalLen =
-                        NativeBinary32PositiveSqrt(normalLenSq);
-                const float invNormalLen = 1.0f / normalLen;
-                unitTriangleNormal = {
-                    normalX * invNormalLen,
-                    normalY * invNormalLen,
-                    invNormalLen * normalZ,
-                };
-
-                const u32 firstNew = collisionBuffer.GetCurrentCount();
-                SInlineSphereMeshCollide triangleCollide = {
-                    &collisionBuffer,
-                    zero,
-                    1.0f,
-                    ellipsoidSurface.material,
-                    unitTriangleNormal,
-                    staticTriangle == nullptr
-                            ? triangle->material
-                            : staticTriangle->material,
-                };
-                if (triangleCollide.CollideTriangle(verticesUnit)) {
-                    TransformEllipsoidCollisionsToWorld(
-                            collisionBuffer,
-                            firstNew,
-                            unitSphereContactToWorldTransform,
-                            unitSphereNormalToWorldTransform);
-                    hit = 1;
-                }
+            const u32 firstNew = collisionBuffer.GetCurrentCount();
+            SInlineSphereMeshCollide triangleCollide = {
+                &collisionBuffer,
+                zero,
+                1.0f,
+                ellipsoidSurface.material,
+                unitTriangleNormal,
+                staticTriangle == nullptr
+                        ? triangle->material
+                        : staticTriangle->material,
+            };
+            if (triangleCollide.CollideTriangle(verticesUnit)) {
+                TransformEllipsoidCollisionsToWorld(
+                        collisionBuffer,
+                        firstNew,
+                        unitSphereContactToWorldTransform,
+                        unitSphereNormalToWorldTransform);
+                hit = 1;
             }
         }
-    }
+    };
+    VisitTrianglesMeeting(mesh, staticTriangles, ellipsoidBox, collideTriangle);
 
     return hit;
 }

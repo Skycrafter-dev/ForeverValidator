@@ -1,5 +1,6 @@
 // OptimizedCpu sphere-mesh query using immutable static-triangle data.
 
+#include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_triangle_mesh_query.h"
 
 #include <cmath>
@@ -301,36 +302,27 @@ int RunStaticTriangleSphereMeshQuery(
         }
     };
 
-    OptimizedCpuStaticUniformGrid::CandidateSpan candidateSpan;
-    if (triangles.DirectCandidateTriangleSpan(sphereBox, &candidateSpan)) {
-        for (std::size_t candidateIndex = 0u;
-             candidateIndex < candidateSpan.size;
-             ++candidateIndex) {
-            const u32 postingIndex = candidateSpan.data[candidateIndex];
-            const auto &posting = triangles.DirectTriangleAt(postingIndex);
-            if (!StaticTriangleOptimizedCpuBoundsIntersect(
-                        sphereBox, posting.bounds) ||
-                !triangles.ReachesDirectTriangle(sphereBox, postingIndex)) {
-                continue;
+    OptimizedCpuStaticUniformGrid::CandidateSpan candidates;
+    const std::vector<GmMeshOctreeCell> &cells =
+            GmSurfMeshStaticInverseOptimizedCpuAccess::OctreeCells(*mesh);
+    if (triangles.DirectCandidateTriangleSpan(sphereBox, &candidates)) {
+        for (std::size_t index = 0u; index < candidates.size; ++index) {
+            const u32 postingIndex = candidates.data[index];
+            const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
+                    triangles.DirectTriangleAt(postingIndex);
+            if (StaticTriangleOptimizedCpuBoundsIntersect(
+                        sphereBox, posting.bounds) &&
+                triangles.ReachesDirectTriangle(sphereBox, postingIndex)) {
+                collideTriangle(posting.triangleIndex);
             }
-            collideTriangle(posting.triangleIndex);
         }
-    } else {
-        const std::vector<GmMeshOctreeCell> &cells =
-                GmSurfMeshStaticInverseOptimizedCpuAccess::OctreeCells(*mesh);
-        const u32 cellCount = static_cast<u32>(cells.size());
-        for (u32 cellIndex = 0u; cellIndex < cellCount;) {
-            const GmMeshOctreeCell *cell = &cells[cellIndex];
-            if (!StaticTriangleOptimizedCpuBoundsIntersect(
-                        sphereBox, cell->Bounds())) {
-                cellIndex += cell->SubtreeEntryCount();
-                continue;
-            }
-            if (cell->ContainsTriangle()) {
-                collideTriangle(cell->TriangleIndex());
-            }
-            ++cellIndex;
-        }
+    } else if (!cells.empty() && StaticTriangleOptimizedCpuBoundsIntersect(
+                sphereBox, cells[0u].Bounds())) {
+        VisitOptimizedCpuTrianglesMeeting(
+                triangles.SiblingGroups(), sphereBox,
+                [&](u32, u32 triangleIndex) {
+                    collideTriangle(triangleIndex);
+                });
     }
 
     if (hit) {

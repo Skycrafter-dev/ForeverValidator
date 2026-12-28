@@ -477,19 +477,22 @@ std::vector<OptimizedCpuStaticMeshSiblingGroup> BuildSiblingGroups(
                     }
                     full.triangleIndices[lane] = Group::Inner;
                     full.indices[lane] = static_cast<u32>(groups.size());
+                    full.lanes |= 1u << lane;
                 }
                 Group empty;
                 for (std::size_t axis = 0u; axis < 3u; ++axis) {
                     empty.centers[axis].fill(0.0f);
-                    empty.halfExtents[axis].fill(-Infinity);
+                    empty.halfExtents[axis].fill(0.0f);
                 }
                 empty.triangleIndices.fill(Group::Inner);
                 empty.indices.fill(0u);
+                empty.lanes = 0u;
                 empty.needleLanes = 0u;
                 groups.push_back(empty);
                 lane = 0u;
             }
             Group &group = groups.back();
+            group.lanes |= 1u << lane;
             const GmBoxAligned &bounds = cells[child].Bounds();
             group.centers[0u][lane] = bounds.center.x;
             group.centers[1u][lane] = bounds.center.y;
@@ -679,44 +682,32 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         rebuilt.triangles_.resize(triangles.size());
         rebuilt.planes_.resize(triangles.size());
 
-        std::vector<OptimizedCpuStaticUniformGrid::Entry> gridEntries;
-        gridEntries.reserve(triangles.size());
-        rebuilt.directTrianglePostings_.reserve(triangles.size());
-        for (std::size_t cellIndex = 0u;
-             cellIndex < cells.size();
-             ++cellIndex) {
-            if (cells[cellIndex].ContainsTriangle()) {
-                const u32 postingIndex = static_cast<u32>(
-                        rebuilt.directTrianglePostings_.size());
-                rebuilt.directTrianglePostings_.push_back({
-                    cells[cellIndex].Bounds(),
-                    cells[cellIndex].TriangleIndex(),
-                });
-                rebuilt.directTriangleCells_.push_back(
-                        static_cast<u32>(cellIndex));
-                gridEntries.push_back({
-                    postingIndex,
-                    cells[cellIndex].Bounds(),
-                });
-            }
-        }
-        bool gridAvailable = false;
         if (HasGridCompatibleHierarchy(cells)) {
-            gridAvailable = rebuilt.triangleGrid_.TryBuild(
-                    gridEntries,
-                    rebuilt.directTrianglePostings_.size(),
-                    65536u);
-        }
-        if (!gridAvailable) {
-            std::vector<OptimizedCpuStaticBvh::Entry> bvhEntries;
-            bvhEntries.reserve(gridEntries.size());
-            for (const OptimizedCpuStaticUniformGrid::Entry &entry :
-                 gridEntries) {
-                bvhEntries.push_back({entry.sourceIndex, entry.bounds});
+            std::vector<OptimizedCpuStaticUniformGrid::Entry> gridEntries;
+            gridEntries.reserve(triangles.size());
+            rebuilt.directTrianglePostings_.reserve(triangles.size());
+            for (const GmMeshOctreeCell &cell : cells) {
+                if (cell.ContainsTriangle()) {
+                    gridEntries.push_back({
+                        static_cast<u32>(
+                                rebuilt.directTrianglePostings_.size()),
+                        cell.Bounds(),
+                    });
+                    rebuilt.directTrianglePostings_.push_back({
+                        cell.Bounds(),
+                        cell.TriangleIndex(),
+                    });
+                    rebuilt.directTriangleCells_.push_back(
+                            static_cast<u32>(&cell - cells.data()));
+                }
             }
-            rebuilt.triangleBvh_.TryBuild(
-                    bvhEntries,
-                    rebuilt.directTrianglePostings_.size());
+            if (!rebuilt.triangleGrid_.TryBuild(
+                        gridEntries,
+                        rebuilt.directTrianglePostings_.size(),
+                        65536u)) {
+                rebuilt.directTrianglePostings_ = {};
+                rebuilt.directTriangleCells_ = {};
+            }
         }
 
         for (std::size_t triangleIndex = 0u;
@@ -798,7 +789,6 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     directTrianglePostings_.clear();
     directTriangleCells_.clear();
     triangleGrid_.Clear();
-    triangleBvh_.Clear();
 }
 
 bool OptimizedCpuStaticMeshTriangleSidecar::MeetsCellsAround(

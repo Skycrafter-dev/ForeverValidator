@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "engine/physics/geometry/gm_surface.h"
-#include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_uniform_grid.h"
 
 struct OptimizedCpuStaticMeshTriangleSidecarTestAccess;
@@ -84,9 +83,8 @@ struct OptimizedCpuStaticMeshPacketGroup {
 };
 
 // Up to eight cells with the same parent, in order, to compare their boxes
-// with one query at once. The lanes left over have boxes that nothing meets. A
-// parent with more children goes on in the group of a last lane whose box
-// everything meets.
+// with one query at once. A parent with more children goes on in the group of a
+// last lane whose box everything meets.
 struct alignas(32) OptimizedCpuStaticMeshSiblingGroup {
     static constexpr std::size_t Width = 8u;
     static constexpr u32 Inner = 0xffffffffu;
@@ -98,6 +96,8 @@ struct alignas(32) OptimizedCpuStaticMeshSiblingGroup {
     std::array<u32, Width> triangleIndices;
     // The cell of a triangle, or the group of an inner cell's first children.
     std::array<u32, Width> indices;
+    // One bit for each lane in use.
+    std::uint32_t lanes;
     // The lanes where a triangle in the cell has more than the ordinary slack.
     std::uint32_t needleLanes;
 };
@@ -157,12 +157,22 @@ public:
         return planes_[triangleIndex];
     }
 
+    // Of the grid that meshes with regular cells have. False where it has too
+    // many: the grid of a large mesh is coarse, and walking the mesh's cells
+    // finds the few that count sooner.
+    static constexpr std::size_t MostGridCandidates = 64u;
     bool DirectCandidateTriangleSpan(
             const GmBoxAligned &query,
             OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
             noexcept {
-        return triangleGrid_.DirectCandidateSpan(query, result) ||
-               triangleBvh_.CandidateSpanFor(query, result);
+        return triangleGrid_.DirectCandidateSpan(query, result) &&
+               result->size <= MostGridCandidates;
+    }
+
+    // For VisitOptimizedCpuTrianglesMeeting; none for a mesh without cells.
+    const OptimizedCpuStaticMeshSiblingGroup *SiblingGroups(void) const
+            noexcept {
+        return siblingGroups_.data();
     }
 
     bool TriangleHierarchyView(
@@ -214,10 +224,6 @@ public:
                MeetsCellsAround(query, postingIndex);
     }
 
-    std::size_t DirectTriangleCount(void) const noexcept {
-        return directTrianglePostings_.size();
-    }
-
     std::size_t MaximumTraversalDepth(void) const noexcept {
         return maximumTraversalDepth_;
     }
@@ -250,5 +256,4 @@ private:
     // The cell of each.
     std::vector<u32> directTriangleCells_;
     OptimizedCpuStaticUniformGrid triangleGrid_;
-    OptimizedCpuStaticBvh triangleBvh_;
 };
