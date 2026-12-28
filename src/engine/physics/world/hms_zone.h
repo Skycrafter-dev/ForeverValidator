@@ -132,6 +132,15 @@ private:
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext *vehicleForceContext);
 
+    // How the last tick was split into steps.
+    struct StepPlan {
+        float dt = 0.0f;
+        u32 count = 0u;
+        float splitDt = 0.0f;
+        float lastDt = 0.0f;
+    };
+
+    StepPlan optimizedCpuStepPlan_;
     float linearDampingCoef_ = 1.0f;
     float angularDampingCoef_ = 1.0f;
     std::vector<CHmsCorpus *> dynamicCorpuses_;

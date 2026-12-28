@@ -518,6 +518,10 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     bool staticSceneReady = false;
     bool firstStep = true;
     bool stuntsEnabled = false;
+    // Whether the map has race clips, scripts or blocks that move: then every
+    // tick has more to do than the car.
+    enum class Scenery : std::uint8_t { Still, Moving };
+    Scenery scenery = Scenery::Moving;
     bool recordContactChecks = false;
     std::vector<GmIso4> contactCheckShapes;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
@@ -536,16 +540,21 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         return 1u + static_cast<std::uint32_t>(found.second - found.first);
     }
 
-    // What the player did in the tick, and the frames drawn before its physics.
-    void BeforePhysics(const ReplayControlTick &tick,
-                       ReplaySimulationStepExecution &execution) {
-        std::uint32_t respawns = tick.actions.respawnAtCheckpointCount;
-        const auto respawn = [&] {
+    void Respawn(const ReplayControlTick &tick,
+                 std::uint32_t count,
+                 ReplaySimulationStepExecution &execution) {
+        for (; count != 0u; --count) {
             if (vehicle.Respawn(tick.timeMs, body)) {
                 ++execution.respawnExecutedCount;
                 race.ApplyReplayStuntRespawnPenalty(tick.timeMs);
             }
-        };
+        }
+    }
+
+    // What the player did in the tick, and the frames drawn before its physics.
+    void BeforePhysics(const ReplayControlTick &tick,
+                       ReplaySimulationStepExecution &execution) {
+        std::uint32_t respawns = tick.actions.respawnAtCheckpointCount;
         if (vehicle.HearsInputs()) {
             for (std::uint32_t index = 0u; index < tick.scriptInputs.count;
                  ++index) {
@@ -556,11 +565,11 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
                 if (input.kind == ReplayScriptInputKind::Respawn &&
                     input.value != 0 && respawns != 0u) {
                     --respawns;
-                    if (!handled) respawn();
+                    if (!handled) Respawn(tick, 1u, execution);
                 }
             }
         }
-        for (; respawns != 0u; --respawns) respawn();
+        Respawn(tick, respawns, execution);
         if (!vehicle.HasRaceClips()) return;
         vehicle.RunScriptFrames(tick.timeMs, body,
                                 FramesAfter(tick.timeMs - tick.periodMs));
@@ -736,6 +745,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.body.BuildCorpus();
     state.body.InstallEmptyCollisionTree();
     state.environment.Build(definition.environment);
+    state.world.ForgetEnvironment();
     state.environment.InstallWater(
             state.world.Zone(),
             state.world.CollisionZone(),
@@ -768,6 +778,10 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
                     ? 0u
                     : definition.raceClockMs + firstTick.timeMs -
                               firstTick.periodMs);
+    state.scenery = state.vehicle.HasRaceClips() ||
+                            !definition.blockPeriodsMs.empty()
+                    ? State::Scenery::Moving
+                    : State::Scenery::Still;
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -974,19 +988,30 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
 ReplaySimulationStepExecution
 ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         const ReplayControlTick &tick) {
-    State &state = *state_;
     ReplaySimulationStepExecution execution;
+    StepOptimizedCpuNativeBinary32(tick, execution);
+    return execution;
+}
+
+void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
+        const ReplayControlTick &tick,
+        ReplaySimulationStepExecution &execution) {
+    State &state = *state_;
     if (state.definition == nullptr || state.phase != Phase::Idle) {
+        execution = {};
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
-        return execution;
+        return;
     }
     if (state.stuntsEnabled
                 ? !state.definition->optimizedCpuStadiumSpecializationsEnabled
                 : !state.definition->optimizedCpuNativeStepEnabled) {
         // The processor's rounding and square root hold for every car.
         const Binary32::NativeSqrtScope nativeMath;
-        return StepOptimizedCpu(tick);
+        execution = StepOptimizedCpu(tick);
+        return;
     }
+    execution.result = ReplaySimulationRunResult::Success;
+    execution.respawnExecutedCount = 0u;
     state.race.ClearAcceptedCheckpointEvents();
     const bool finishPreCaptured =
             !state.captureFinishTransition &&
@@ -1014,7 +1039,11 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
             !tick.actions.suppressVehicleForceCallbacks);
     state.world.SetSimulationTime(tick);
 
-    state.BeforePhysics(tick, execution);
+    if (state.scenery == State::Scenery::Still) {
+        state.Respawn(tick, tick.actions.respawnAtCheckpointCount, execution);
+    } else {
+        state.BeforePhysics(tick, execution);
+    }
 
     state.optimizedCpuVehicleForces.BeginTick(
             car,
@@ -1047,9 +1076,11 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.race.SetReplayStuntSimulationState(stuntState);
         state.race.UpdateStunts();
     }
-    state.vehicle.RunRaceClips(tick.timeMs, state.body);
-    state.AfterScriptedStep(tick, execution);
-    state.MoveBlocks(tick);
+    if (state.scenery != State::Scenery::Still) {
+        state.vehicle.RunRaceClips(tick.timeMs, state.body);
+        state.AfterScriptedStep(tick, execution);
+        state.MoveBlocks(tick);
+    }
     execution.finishTickMs = state.vehicle.FinishTimeMs();
     state.firstStep = false;
     state.phase = Phase::Idle;
@@ -1068,7 +1099,6 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
                 state.finishTickSnapshot.race);
     }
     execution.finishTime = state.finishTime;
-    return execution;
 }
 
 // Keeps what the finish time's estimate needs of the state before this tick.

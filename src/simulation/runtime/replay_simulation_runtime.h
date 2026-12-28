@@ -87,6 +87,10 @@ public:
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick);
+    // The same into an execution that can be of an earlier tick.
+    void StepOptimizedCpuNativeBinary32(
+            const ReplayControlTick &tick,
+            ReplaySimulationStepExecution &execution);
     void PrepareOptimizedCpuStaticTransforms(
             OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
