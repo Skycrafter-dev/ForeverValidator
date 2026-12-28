@@ -120,6 +120,7 @@ bool InTwinTest(const Replay &replay) {
            std::strstr(replay.name, "clip-script") != nullptr ||
            std::strstr(replay.name, "20-script") != nullptr ||
            std::strstr(replay.name, "04-blocks") != nullptr ||
+           std::strstr(replay.name, "recorded-countdown") != nullptr ||
            replay.finishesBeforeMs != 0u || replay.nearFinishAtMs != 0u ||
            replay.untilMs != 0u;
 }
