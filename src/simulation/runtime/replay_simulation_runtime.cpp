@@ -782,6 +782,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
                             !definition.blockPeriodsMs.empty()
                     ? State::Scenery::Moving
                     : State::Scenery::Still;
+    state.optimizedCpuVehicleForces.SetScripted(state.vehicle.HasScripts());
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;

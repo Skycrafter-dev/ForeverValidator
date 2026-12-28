@@ -1636,6 +1636,9 @@ bool OptimizedCpuVehicleForceContext::WouldUseSpecializationFor(
 bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
         CHmsCorpus *corpus,
         float dt) {
+    if (corpus != nullptr && scripted_) {
+        BeginScriptedStep(*corpus);
+    }
     if (corpus == nullptr || corpus != tickCorpus_) {
         return false;
     }
@@ -1654,13 +1657,29 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
             wheelSurfaceObserverPreservesDynamics_,
             tickBody_,
             lateWheels_,
-            collisionBoundsPlan_.IsFor(collisionTree_)
+            !scripted_ && collisionBoundsPlan_.IsFor(collisionTree_)
                     ? &collisionBoundsPlan_
                     : nullptr);
     if (!stepsFollow_) {
         FinishWheels();
     }
     return true;
+}
+
+void OptimizedCpuVehicleForceContext::BeginScriptedStep(
+        const CHmsCorpus &corpus) noexcept {
+    tickCorpus_ = nullptr;
+    CHmsItem *item = corpus.Item();
+    CSceneMobil *owner = item->SceneMobilOwner();
+    if (owner == nullptr) {
+        return;
+    }
+    CSceneMobil &mobil = *owner;
+    if (typeid(mobil) == typeid(CSceneVehicleCar)) {
+        BeginTick(static_cast<CSceneVehicleCar &>(mobil),
+                  OptimizedCpuBinary32MathPath::X86Sse2,
+                  item->CallbackGet(CHmsItem::ECallback_ComputeForces));
+    }
 }
 
 void OptimizedCpuVehicleForceContext::FinishWheels(void) {

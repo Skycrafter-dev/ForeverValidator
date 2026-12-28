@@ -74,6 +74,10 @@ public:
             OptimizedCpuBinary32MathPath mathPath,
             CHmsItem::CCallback *enabledComputeForcesCallback) noexcept;
     void Reset(void) noexcept;
+    // Whether scripts can change the car between two steps of a tick, or look
+    // at its wheels there. Then every step starts anew, nothing waits for a
+    // later one, and the car's shapes can have another size each time.
+    void SetScripted(bool scripted) noexcept { scripted_ = scripted; }
 
     bool IsTickEligible(void) const noexcept { return tickEligible_; }
     bool WouldUseSpecializationFor(
@@ -91,6 +95,7 @@ public:
 private:
     bool CompileTuning(CSceneVehicleCar &car,
                        const CSceneVehicleCarTuning &tuning) noexcept;
+    void BeginScriptedStep(const CHmsCorpus &corpus) noexcept;
 
     CSceneVehicleCar *car_ = nullptr;
     CHmsItem *item_ = nullptr;
@@ -108,6 +113,7 @@ private:
     bool stableEligible_ = false;
     bool tickEligible_ = false;
     bool stepsFollow_ = false;
+    bool scripted_ = false;
     OptimizedCpuVehicleTickBody tickBody_;
     // The car's corpus in a tick that takes this path.
     const CHmsCorpus *tickCorpus_ = nullptr;

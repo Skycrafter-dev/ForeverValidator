@@ -78,6 +78,7 @@ public:
                           ReplayVehicleBody &body);
     bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
+    bool HasScripts() const { return scripts_ != nullptr; }
     // Of the setup the car drives with now.
     const RaceCarSetup &CurrentSetup() const {
         return raceClips_->setups[raceClipProgress_.setup];
