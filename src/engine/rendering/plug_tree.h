@@ -407,3 +407,39 @@ inline void CPlugTree::SetLocation(const GmIso4 &location) {
     this->localIso = location;
     state_.locationDirty = true;
 }
+
+inline const CPlugTree::SFlags &CPlugTree::State(void) const {
+    return state_;
+}
+
+inline bool CPlugTree::UsesLocation(void) const {
+    return state_.usesLocation;
+}
+
+inline void CPlugTree::SetTreeBounds(const GmBoxAligned &bounds) {
+    box = bounds;
+}
+
+inline int CPlugTree::HasWorldBox(void) const {
+    return State().collisionEnabled;
+}
+
+inline int CPlugTree::AllowsSurfaceCollision(void) const {
+    return State().collisionEnabled;
+}
+
+inline int CPlugTree::HasLocalTransform(void) const {
+    return UsesLocation();
+}
+
+inline const GmBoxAligned &CPlugTree::Box(void) const {
+    return box;
+}
+
+inline const GmIso4 &CPlugTree::LocalIso(void) const {
+    return localIso;
+}
+
+inline CPlugSurface *CPlugTree::Surface(void) const {
+    return surface;
+}

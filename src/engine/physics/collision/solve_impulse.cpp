@@ -16,10 +16,6 @@ constexpr float kImpulseSpeedEpsilon = 1.0e-5f;
 
 }
 
-u32 CHmsItem::DynamicTypeForSolveImpulse(void) const {
-    return static_cast<u32>(properties.dynamicType);
-}
-
 int CHmsCorpus::UsesLinearImpulseOnlyForSolveImpulse(void) const {
     return item->GetProperties().forcePointDynamicCollisionResponse;
 }

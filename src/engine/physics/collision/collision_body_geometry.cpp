@@ -19,10 +19,6 @@
 #include "engine/physics/geometry/plug_surface.h"
 #include "engine/rendering/plug_tree.h"
 
-u32 CHmsItem::CollisionGroup(void) const {
-    return static_cast<u32>(properties.collisionGroup);
-}
-
 int CHmsItem::HasStaticCollisionTree(void) const {
     return properties.collisionStatic;
 }
@@ -37,16 +33,6 @@ const GmIso4 *CHmsCorpus::GetLocation(void) const {
     return &this->localIso;
 }
 
-const GmIso4 *CHmsCorpus::LocationIso(void) const {
-    if (dyna != 0) {
-        queriedLocation.Set(
-                dyna->CurrentState().rotation,
-                dyna->CurrentState().position);
-        return &queriedLocation;
-    }
-    return &localIso;
-}
-
 const GmIso4 *CHmsCorpus::VirtualLocationIso(void) {
     return LocationIso();
 }
@@ -54,31 +40,6 @@ const GmIso4 *CHmsCorpus::VirtualLocationIso(void) {
 CPlugTree *CHmsCorpus::CollisionTree(void) const {
     return item->Solid()->CollisionTree();
 }
-
-int CPlugTree::HasWorldBox(void) const {
-    return State().collisionEnabled;
-}
-
-int CPlugTree::AllowsSurfaceCollision(void) const {
-    return State().collisionEnabled;
-}
-
-int CPlugTree::HasLocalTransform(void) const {
-    return UsesLocation();
-}
-
-const GmBoxAligned &CPlugTree::Box(void) const {
-    return box;
-}
-
-const GmIso4 &CPlugTree::LocalIso(void) const {
-    return localIso;
-}
-
-CPlugSurface *CPlugTree::Surface(void) const {
-    return surface;
-}
-
 
 void CPlugTree::ComposeCollisionIso(const GmIso4 &parentIso, GmIso4 &outIso) const {
     if (!HasLocalTransform()) {

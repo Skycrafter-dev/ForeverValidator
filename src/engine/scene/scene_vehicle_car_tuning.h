@@ -89,3 +89,7 @@ public:
 private:
   std::optional<std::reference_wrapper<CSceneVehicleCarTuning>> activeTuning_;
 };
+
+inline CSceneVehicleCarTuning *CSceneVehicleTunings::ActiveTuning(void) const {
+  return activeTuning_.has_value() ? &activeTuning_->get() : nullptr;
+}

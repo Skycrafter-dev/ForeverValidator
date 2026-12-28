@@ -46,3 +46,11 @@ private:
     CMwCmdBuffer highFrequencyCommands_;
     HighFrequencyState highFrequency_;
 };
+
+inline CMwTimerAdapter &CMwCmdBufferCore::Timer(void) {
+    return timer_;
+}
+
+inline const CMwTimerAdapter &CMwCmdBufferCore::Timer(void) const {
+    return timer_;
+}

@@ -99,3 +99,27 @@ struct CHmsPhysicalContact {
         return peerCollisionTree;
     }
 };
+
+inline void CHmsCollisionBuffer::Clear(void) {
+    collisions.clear();
+}
+
+inline u32 CHmsCollisionBuffer::PhysicalCollisionCount() const {
+    return static_cast<u32>(collisions.size());
+}
+
+inline SHmsPhysicalCollision *CHmsCollisionBuffer::PhysicalCollisionAtOrNull(
+        u32 index) {
+    if (index >= collisions.size()) {
+        return nullptr;
+    }
+    return &collisions[index];
+}
+
+inline const SHmsPhysicalCollision *CHmsCollisionBuffer::PhysicalCollisionAtOrNull(
+        u32 index) const {
+    if (index >= collisions.size()) {
+        return nullptr;
+    }
+    return &collisions[index];
+}

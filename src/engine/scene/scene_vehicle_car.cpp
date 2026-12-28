@@ -373,11 +373,6 @@ void CSceneVehicleCar::EstablishRaceSpawnFrame(const GmIso4 &spawnFrame) {
   slipMemory.startTick = UINT32_MAX;
 }
 
-CSceneVehicleCarTuning *CSceneVehicleCar::ActiveTuningOrNull(void) const {
-  CSceneVehicleTunings *container = Tunings();
-  return container != nullptr ? container->ActiveTuning() : nullptr;
-}
-
 void CSceneVehicleCar::OnEnterScene(void) {
   CSceneVehicle::OnEnterScene();
   UpdateParamsFromTuning();

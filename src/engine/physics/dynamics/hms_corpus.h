@@ -110,3 +110,13 @@ private:
 
     friend struct CHmsZone;
 };
+
+inline const GmIso4 *CHmsCorpus::LocationIso(void) const {
+    if (dyna != 0) {
+        queriedLocation.Set(
+                dyna->CurrentState().rotation,
+                dyna->CurrentState().position);
+        return &queriedLocation;
+    }
+    return &localIso;
+}

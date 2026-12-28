@@ -30,3 +30,11 @@ private:
 };
 
 void CMwProfiler_GetTimeStamp_MThreadSafe(long long &outStamp);
+
+inline const unsigned long &CMwTimer::GetTickTime(void) const {
+    return tickTime_;
+}
+
+inline const unsigned long &CMwTimerAdapter::GetTickTime(void) const {
+    return timer_.GetTickTime();
+}

@@ -39,10 +39,6 @@ void CPlugSurfaceGeom::SetRadii(const GmVec3 &radii) {
     ComputeBoundingBox();
 }
 
-const GmSurf *CPlugSurfaceGeom::Surface(void) const {
-    return gmSurf.get();
-}
-
 const CMwId &CPlugSurfaceGeom::Id(void) const {
     return id_;
 }

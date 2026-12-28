@@ -310,3 +310,8 @@ inline void CSceneVehicleCar::ClampLinearSpeed(GmVec3 &linearSpeed) {
     SetVehicleLinearSpeed(linearSpeed);
   }
 }
+
+inline CSceneVehicleCarTuning *CSceneVehicleCar::ActiveTuningOrNull(void) const {
+  CSceneVehicleTunings *container = Tunings();
+  return container != nullptr ? container->ActiveTuning() : nullptr;
+}
