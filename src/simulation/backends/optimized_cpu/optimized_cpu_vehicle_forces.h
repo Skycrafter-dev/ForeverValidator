@@ -83,11 +83,11 @@ public:
         // then: the car may be another one.
         const std::uint32_t *calls = nullptr;
         bool readWheels = false;
-        bool changeSize = false;
     };
-    void SetScripts(const Scripts &scripts) noexcept {
-        scripts_ = scripts;
-        lateWheels_.sizeMayChange = scripts.changeSize;
+    void SetScripts(const Scripts &scripts) noexcept { scripts_ = scripts; }
+    // Whether the car's shapes can have another size in each tick.
+    void SetSizeMayChange(bool mayChange) noexcept {
+        lateWheels_.sizeMayChange = mayChange;
     }
 
     bool IsTickEligible(void) const noexcept { return tickEligible_; }

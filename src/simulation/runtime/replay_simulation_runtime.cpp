@@ -784,8 +784,9 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.optimizedCpuVehicleForces.SetScripts(
             {state.vehicle.HasScripts() ? &state.vehicle.ScriptCallsInStep()
                                         : nullptr,
-             state.vehicle.ScriptsRunInStep(),
-             state.vehicle.ScriptsChangeSize()});
+             state.vehicle.ScriptsRunInStep()});
+    state.optimizedCpuVehicleForces.SetSizeMayChange(
+            state.vehicle.ScriptsChangeSize());
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -1033,6 +1034,8 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.Respawn(tick, tick.actions.respawnAtCheckpointCount, execution);
     } else {
         state.BeforePhysics(tick, execution);
+        state.optimizedCpuVehicleForces.SetSizeMayChange(
+                state.vehicle.ScriptsChangeSize());
     }
 
     // Another car may have come since.
