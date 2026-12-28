@@ -735,6 +735,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-backend-routing
              COMMAND forevervalidator-backend-routing-tests)
 
+    add_executable(forevervalidator-optimized-cpu-contact-tests
+        tests/optimized_cpu_contact_tests.cpp)
+    target_include_directories(forevervalidator-optimized-cpu-contact-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-optimized-cpu-contact-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-optimized-cpu-contact-tests)
+    # (the instruction set is chosen once for a process)
+    foreach(instructions avx512 avx2 avx sse2 scalar)
+        add_test(NAME forevervalidator-optimized-cpu-contacts-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-contact-tests)
+        set_tests_properties(forevervalidator-optimized-cpu-contacts-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
     add_executable(forevervalidator-cuda-state-layout-tests
         tests/cuda_state_layout_tests.cpp)
     target_include_directories(
