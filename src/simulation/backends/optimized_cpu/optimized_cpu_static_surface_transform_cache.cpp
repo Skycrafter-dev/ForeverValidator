@@ -53,10 +53,29 @@ bool IsBoundedBroadPhaseVector(const GmVec3 &value) noexcept {
 }
 
 bool IsBoundedBroadPhaseIso(const GmIso4 &value) noexcept {
+#if defined(__SSE2__)
+    // IsBoundedBroadPhaseFloat of all twelve; magnitudes compare as integers.
+    static_assert(sizeof(GmIso4) == 12u * sizeof(float));
+    const __m128i *const floats = reinterpret_cast<const __m128i *>(&value);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i outside = zero;
+    for (std::size_t index = 0u; index < 3u; ++index) {
+        const __m128i magnitude = _mm_and_si128(
+                _mm_loadu_si128(floats + index), _mm_set1_epi32(0x7fffffff));
+        const __m128i tooSmall = _mm_andnot_si128(
+                _mm_cmpeq_epi32(magnitude, zero),
+                _mm_cmpgt_epi32(_mm_set1_epi32(67 << 23), magnitude));
+        const __m128i tooLarge = _mm_cmpgt_epi32(
+                magnitude, _mm_set1_epi32((188 << 23) - 1));
+        outside = _mm_or_si128(outside, _mm_or_si128(tooSmall, tooLarge));
+    }
+    return _mm_movemask_epi8(outside) == 0;
+#else
     return IsBoundedBroadPhaseVector(value.rotation.basisX) &&
            IsBoundedBroadPhaseVector(value.rotation.basisY) &&
            IsBoundedBroadPhaseVector(value.rotation.basisZ) &&
            IsBoundedBroadPhaseVector(value.translation);
+#endif
 }
 
 bool IsBoundedMovingTree(const CPlugTree &tree) noexcept {

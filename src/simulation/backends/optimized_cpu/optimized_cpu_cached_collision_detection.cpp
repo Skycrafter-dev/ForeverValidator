@@ -708,7 +708,12 @@ bool DetectAgainstNearTriangles(
     if (contacts.size == 0u) {
         return true;
     }
-    for (std::size_t index = 0u; index < contacts.size; ++index) {
+    // The entries of a record lie together, so mostly the first tells for all.
+    const std::size_t entriesToAsk = contacts.data[0u].recordIndex ==
+                    contacts.data[contacts.size - 1u].recordIndex
+            ? 1u
+            : contacts.size;
+    for (std::size_t index = 0u; index < entriesToAsk; ++index) {
         if (contacts.data[index].cellIndex ==
             OptimizedCpuNearTriangle::WholeRecord) {
             return false;
@@ -724,7 +729,7 @@ bool DetectAgainstNearTriangles(
     OptimizedCpuPacketContactOwners owners;
     owners.movingCorpus = zone.ActiveCorpusA();
     owners.groupPair = zone.ActiveCollisionGroupPair();
-    std::uint32_t boundMask = 0u;
+    bool lanesAreBound = false;
     std::uint32_t collidedMask = 0u;
     for (std::size_t first = 0u, last = 0u; first < contacts.size;
          first = last) {
@@ -747,21 +752,24 @@ bool DetectAgainstNearTriangles(
         if (activeMask == 0u) {
             continue;
         }
-        for (std::uint32_t lanes = activeMask & ~boundMask; lanes != 0u;
-             lanes &= lanes - 1u) {
-            const std::size_t laneIndex =
-                    static_cast<std::size_t>(__builtin_ctz(lanes));
+        // All lanes at once: which of them are active is hard to predict.
+        for (std::size_t laneIndex = 0u;
+             !lanesAreBound && laneIndex < EllipsoidPacketWidth;
+             ++laneIndex) {
+            if ((pass.LanesInUse >> laneIndex & 1u) == 0u) {
+                continue;
+            }
             const OptimizedCpuMovingEllipsoidPacketPlan::Lane &lane =
                     planLanes[laneIndex];
             owners.buffers[laneIndex] =
-                    zone.EnsureTreeSphereContact(lane.tree);
+                    zone.EnsureTreeSphereContact(lane.tree, laneIndex);
             owners.trees[laneIndex] = lane.tree;
             owners.surfaces[laneIndex] = lane.surface;
             prepared.buffers[laneIndex] = owners.buffers[laneIndex];
             prepared.materials[laneIndex] =
                     lane.surface->Geometry()->material;
         }
-        boundMask |= activeMask;
+        lanesAreBound = true;
         const CHmsCollisionManager::SColOctreeCell::StaticSurface &surface =
                 record->SurfaceData();
         owners.staticCorpus = surface.corpus;
