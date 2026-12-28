@@ -462,7 +462,7 @@ bool SandboxFollows(const std::string &packs,
              loaded.Value().durationMs / trajectory.FixedStepMs()});
     std::uint64_t tick = loaded.Value().tick;
     // Driven once, and once more from a state saved on the way.
-    const std::size_t savedSample = std::min<std::size_t>(samples - 1u, 10u);
+    const std::size_t savedSample = std::min<std::size_t>(samples - 1u, 50u);
     std::optional<PhysicsSandboxState> saved;
     for (std::size_t step = 1u; step + savedSample + 1u < 2u * samples;
          ++step) {
