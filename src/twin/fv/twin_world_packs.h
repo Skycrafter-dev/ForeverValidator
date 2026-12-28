@@ -51,6 +51,7 @@ struct TwinWorldPacks {
     std::vector<std::uint8_t> clipCarModels;            // TwinRaceClips::models, centreHeights and RaceClipCars::leftAs
     std::vector<float> clipCentreHeights;
     std::vector<std::uint32_t> clipSetupsLeftAs;
+    std::size_t clipCarModelCount = 1u;
     std::vector<RaceClipCars::Car> clipCarOrigins;      // of each: the setups in the plan that it is made of
     std::vector<std::uint32_t> clipCarsAfterRespawn;    // of each; none: always cars[0]
     std::vector<tw::collide::CarShapes> clipShapes;   // one of clipCars each when their sizes differ, else none

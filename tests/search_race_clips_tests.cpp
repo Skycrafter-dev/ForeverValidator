@@ -80,8 +80,10 @@ constexpr Replay Replays[] = {
         // The other car's own shapes, closest to the finish.
         {"tmunlimiter-20-other-car.Replay.Gbx", 0u, 30520u},
         // Versions 2.0.0 and 2.0.1: a car in the air whose body is worked out
-        // again falls as on the ground until its next forces.
-        {"tmunlimiter-20-early-other-car.Replay.Gbx"},
+        // again falls as on the ground until its next forces. (It gets the
+        // second car at 14.51 s.)
+        {"tmunlimiter-20-early-other-car.Replay.Gbx", 0u, 0u, 16500u,
+         0u, 0u, 3000u},
         // Clips that run scripts of version 1.3.
         {"tmunlimiter-13-clip-script.Replay.Gbx"},
         {"tmunlimiter-13-clip-script-2.Replay.Gbx"},

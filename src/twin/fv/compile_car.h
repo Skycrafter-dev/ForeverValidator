@@ -53,6 +53,7 @@ struct RaceClipCars {
     std::vector<std::uint8_t> models;
     std::vector<float> centreHeights;
     std::vector<std::uint32_t> leftAs;                  // of each setup of the plan: the one that Car::left counts it as
+    std::size_t modelCount = 1u;                        // the race's own car and the others
 };
 // always: the original car even without clips (a map whose blocks move).
 bool CompileRaceClipCars(const forevervalidator::simulation::CudaHostStaticConfiguration &cfg, bool always, RaceClipCars *out,
