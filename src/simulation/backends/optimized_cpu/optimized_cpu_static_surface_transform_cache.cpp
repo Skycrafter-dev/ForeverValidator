@@ -307,57 +307,107 @@ void OptimizedCpuStaticSurfaceTransformGroup::ObserveWholePassResult(
 
 void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
     recordParents_.assign(sourceRecordCount_, {});
+    struct Box {
+        std::array<double, 3u> center;
+        std::array<double, 3u> half;
+        // Room for a few roundings of its coordinates in a test.
+        double rounding;
+        // Its values are numbers and far from the largest ones.
+        bool isUsable;
+    };
+    const auto boxOf = [](const GmBoxAligned &bounds) {
+        Box box = {{bounds.center.x, bounds.center.y, bounds.center.z},
+                   {bounds.halfExtents.x, bounds.halfExtents.y,
+                    bounds.halfExtents.z},
+                   0.0,
+                   true};
+        constexpr double Roundings = 32.0;
+        constexpr double QueryReach = 64.0;
+        constexpr double Largest = 1.0e18;
+        double farthest = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double reach = std::fabs(box.center[axis]) + box.half[axis];
+            box.isUsable = box.isUsable && reach <= Largest &&
+                    std::fabs(box.half[axis]) <= Largest;
+            farthest = std::max(farthest, reach);
+        }
+        box.rounding = (farthest + QueryReach) * Roundings *
+                std::numeric_limits<float>::epsilon();
+        return box;
+    };
+    // What a box has in common with all those around it that it does not lie
+    // well inside of, each without its rounding: a query that meets this meets
+    // every one of them. Empty, so that no query is sure to, if one of them has
+    // values that no comparison can count on.
+    struct Common {
+        std::array<double, 3u> minimum;
+        std::array<double, 3u> maximum;
+    };
+    std::vector<Common> commons(sourceRecordCount_);
     struct Holder {
         std::size_t end;
         u32 recordIndex;
-        double outside;
-        float farthest;
+        Box box;
     };
     std::vector<Holder> holders;
-    const auto farthest = [](const GmBoxAligned &bounds) {
-        return std::max({std::fabs(bounds.center.x) + bounds.halfExtents.x,
-                         std::fabs(bounds.center.y) + bounds.halfExtents.y,
-                         std::fabs(bounds.center.z) + bounds.halfExtents.z});
-    };
     for (std::size_t index = 0u; index < sourceRecordCount_; ++index) {
         while (!holders.empty() && holders.back().end <= index) {
             holders.pop_back();
         }
-        const GmBoxAligned &bounds = sourceRecords_[index].Bounds();
-        // How far it sticks out of those around it.
-        double outside = 0.0;
-        float reach = farthest(bounds);
-        if (!holders.empty()) {
-            reach = std::max(reach, holders.back().farthest);
-            const GmBoxAligned &holder =
-                    sourceRecords_[holders.back().recordIndex].Bounds();
-            const auto along = [&](float GmVec3::*axis) {
-                return std::fabs(static_cast<double>(bounds.center.*axis) -
-                                 holder.center.*axis) +
-                       bounds.halfExtents.*axis - holder.halfExtents.*axis;
-            };
-            outside = holders.back().outside +
-                    std::max({0.0, along(&GmVec3::x), along(&GmVec3::y),
-                              along(&GmVec3::z)});
-        }
-        // A few roundings of the coordinates in the tests with all of them.
-        constexpr double Roundings = 32.0;
-        constexpr double QueryReach = 64.0;
-        const float margin = static_cast<float>(
-                outside + (reach + QueryReach) * Roundings *
-                        std::numeric_limits<float>::epsilon());
         const u32 recordIndex = static_cast<u32>(index);
+        const Box box = boxOf(sourceRecords_[index].Bounds());
+        Common &common = commons[index];
+        constexpr double Infinity = std::numeric_limits<double>::infinity();
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double half = box.half[axis] - box.rounding;
+            common.minimum[axis] =
+                    box.isUsable ? box.center[axis] - half : Infinity;
+            common.maximum[axis] =
+                    box.isUsable ? box.center[axis] + half : -Infinity;
+        }
+
         RecordParent &result = recordParents_[index];
-        result.parent = holders.empty() ? recordIndex
-                                        : holders.back().recordIndex;
-        result.sureBounds = bounds;
-        result.sureBounds.halfExtents.x -= margin;
-        result.sureBounds.halfExtents.y -= margin;
-        result.sureBounds.halfExtents.z -= margin;
+        result.parentToAsk = recordIndex;
+        for (std::size_t level = holders.size(); level-- > 0u;) {
+            const Holder &holder = holders[level];
+            const auto isInside = [&](std::size_t axis) {
+                return box.isUsable && holder.box.isUsable &&
+                       std::fabs(box.center[axis] - holder.box.center[axis]) +
+                                       box.half[axis] + box.rounding +
+                                       holder.box.rounding <
+                               holder.box.half[axis];
+            };
+            if (isInside(0u) && isInside(1u) && isInside(2u)) {
+                continue;
+            }
+            result.parentToAsk = holder.recordIndex;
+            const Common &around = commons[holder.recordIndex];
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                common.minimum[axis] = std::max(
+                        common.minimum[axis], around.minimum[axis]);
+                common.maximum[axis] = std::min(
+                        common.maximum[axis], around.maximum[axis]);
+            }
+            break;
+        }
+
+        const auto sureCenter = [&](std::size_t axis) {
+            const double sum = common.minimum[axis] + common.maximum[axis];
+            return std::isfinite(sum) ? static_cast<float>(sum * 0.5) : 0.0f;
+        };
+        // Negative where only a query of some size is sure to meet them all.
+        const auto sureHalf = [&](std::size_t axis) {
+            return static_cast<float>(
+                    (common.maximum[axis] - common.minimum[axis]) * 0.5);
+        };
+        result.sureBounds = {
+            {sureCenter(0u), sureCenter(1u), sureCenter(2u)},
+            {sureHalf(0u), sureHalf(1u), sureHalf(2u)},
+        };
         const std::size_t end =
                 index + sourceRecords_[index].SubtreeEntryCount();
         if (end > index + 1u) {
-            holders.push_back({end, recordIndex, outside, reach});
+            holders.push_back({end, recordIndex, box});
         }
     }
 }
@@ -369,8 +419,8 @@ bool OptimizedCpuStaticSurfaceTransformGroup::IsReachedBy(
                 movingBounds, SureBoundsAt(recordIndex))) {
         return true;
     }
-    for (u32 child = recordIndex, parent = ParentOf(child); parent != child;
-         child = parent, parent = ParentOf(child)) {
+    for (u32 child = recordIndex, parent = ParentToAskOf(child);
+         parent != child; child = parent, parent = ParentToAskOf(child)) {
         if (!OptimizedCpuStaticBoundsOverlap(
                     movingBounds, sourceRecords_[parent].Bounds())) {
             return false;

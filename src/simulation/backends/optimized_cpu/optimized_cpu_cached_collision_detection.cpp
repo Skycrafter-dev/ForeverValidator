@@ -659,7 +659,7 @@ std::uint32_t LanesReaching(
                 OptimizedCpuStaticBoundsOverlapPacket8(
                         laneBounds,
                         transforms.RecordData()[recordIndex].Bounds());
-        const u32 parent = transforms.ParentOf(recordIndex);
+        const u32 parent = transforms.ParentToAskOf(recordIndex);
         if (lanes == 0u || parent == recordIndex) {
             return lanes;
         }

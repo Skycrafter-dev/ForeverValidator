@@ -146,9 +146,10 @@ public:
     const GmBoxAligned &SureBoundsAt(u32 recordIndex) const noexcept {
         return recordParents_[recordIndex].sureBounds;
     }
-    // The record that holds this one (the first holds itself).
-    u32 ParentOf(u32 recordIndex) const noexcept {
-        return recordParents_[recordIndex].parent;
+    // The innermost record around this one that a box may miss though it meets
+    // this one's: the box is not well inside of it. Itself if there is none.
+    u32 ParentToAskOf(u32 recordIndex) const noexcept {
+        return recordParents_[recordIndex].parentToAsk;
     }
     // For a box that meets the record's own.
     bool IsReachedBy(const GmBoxAligned &movingBounds,
@@ -196,7 +197,7 @@ private:
 
     struct RecordParent {
         GmBoxAligned sureBounds{};
-        u32 parent = 0u;
+        u32 parentToAsk = 0u;
     };
 
     void CollectRecordParents(void);
