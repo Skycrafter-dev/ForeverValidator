@@ -321,6 +321,7 @@ TW_HD inline const char *TakeShapes(const CudaVehicleCollisionShape *shapes, std
     k.magic = tw::collide::CarShapes::kMagic;
     k.count = 8u;
     for (float &radius : k.sphere) radius = 0.0f;
+    k.hanging = 0u;
     if (count == 0u || count > 8u) return "car collision model is not 1 to 8 shapes";
     std::uint32_t seen = 0u;
     for (std::uint32_t i = 0u; i < count; ++i) {
@@ -332,6 +333,19 @@ TW_HD inline const char *TakeShapes(const CudaVehicleCollisionShape *shapes, std
         seen |= 1u << sh.traversalOrder;
         tw::collide::CarShape &o = k.shape[sh.traversalOrder];
         TakeIso(sh.bodyPose, &o.bodyPose);
+        // The game's cars hang shapes on one that stands on the car itself, not turned. (Any other way would only round once.)
+        if (sh.parentShapeIndex < count && shapes[sh.parentShapeIndex].parentShapeIndex == UINT32_MAX) {
+            tw::collide::Iso on, own;
+            TakeIso(shapes[sh.parentShapeIndex].bodyPose, &on);
+            TakeIso(sh.localPose, &own);
+            bool turned = shapes[sh.parentShapeIndex].wheelIndex != UINT32_MAX;
+            for (int j = 0; j < 9; ++j) turned |= on.r[j] != (j % 4 == 0 ? 1.0f : 0.0f);
+            for (int a = 0; a < 3 && !turned; ++a) {
+                k.hanging |= 1u << sh.traversalOrder;
+                k.parent[sh.traversalOrder][a] = on.t[a];
+                k.onParent[sh.traversalOrder][a] = own.t[a];
+            }
+        }
         o.radii[0] = sh.localBounds.halfExtents.x;
         o.radii[1] = sh.localBounds.halfExtents.y;
         o.radii[2] = sh.localBounds.halfExtents.z;
@@ -349,6 +363,11 @@ TW_HD inline const char *TakeShapes(const CudaVehicleCollisionShape *shapes, std
     if (count < 8u && body == count) return "car collision model has no body";
     for (std::uint32_t i = count; i < 8u; ++i) {
         k.shape[i] = k.shape[body];
+        k.hanging |= (k.hanging >> body & 1u) << i;
+        for (int a = 0; a < 3; ++a) {
+            k.parent[i][a] = k.parent[body][a];
+            k.onParent[i][a] = k.onParent[body][a];
+        }
         k.shape[i].radii[0] = k.shape[i].radii[1] = k.shape[i].radii[2] = 1.0e-3f;
     }
     for (int w = 0; w < 4; ++w) TakeIso(wheels[w].restSurfacePose, &k.wheelRest[w]);

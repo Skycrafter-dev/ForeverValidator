@@ -287,11 +287,16 @@ struct DetectCount {
     unsigned edgeOut;                  // pairs the plane passes and the edge planes reject (PlaneFilter)
 };
 
-__device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso, const float absorb[4], int k) {   // ShapePoses, one shape
+// ShapePoses, one shape. kHanging: the car's shapes may hang on others (CarShapesG::base).
+template <bool kHanging>
+__device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso, const float absorb[4], int k) {
     I3 local{L::M3<float>{{V3{car.lr[k][0], car.lr[k][1], car.lr[k][2]}, V3{car.lr[k][3], car.lr[k][4], car.lr[k][5]},
                            V3{car.lr[k][6], car.lr[k][7], car.lr[k][8]}}},
              V3{car.lt[k][0], car.lt[k][1], car.lt[k][2]}};
     if (car.wheel[k] >= 0) local.t.y += -absorb[car.wheel[k]];
+    if constexpr (kHanging) {
+        return L::SetMult(local, I3{carIso.r, L::TPoint(carIso, V3{car.base[k][0], car.base[k][1], car.base[k][2]})});
+    }
     return L::SetMult(local, carIso);
 }
 
@@ -335,10 +340,11 @@ struct UnitFrame {
 };
 // irad: CarShapesG::irad, the host's 1.0f / rad (IEEE quotients, the same bits as MakeMeshToUnit's one / rad), so the
 // frame needs no division.
-__device__ __forceinline__ void FrameFor(const DevWorld &w, const I3 &ell, const V3 &irad, std::uint32_t inst, UnitFrame &f) {
+template <bool kSpheres>
+__device__ __forceinline__ void FrameFor(const DevWorld &w, const I3 &ell, const V3 &irad, const float *sphere, std::uint32_t inst, UnitFrame &f) {
     if (inst == f.inst) return;
     f.inst = inst;
-    f.m2u = N::MakeMeshToUnitInv<float>(ell, irad, IsoOf(w.iso + 12u * inst), &f.back);
+    f.m2u = N::MakeMeshToUnitInv<kSpheres>(ell, irad, IsoOf(w.iso + 12u * inst), &f.back, sphere);
 }
 // N::UnitContact<float, bool> (cc_lanes.h), the lane form as is, with warp-uniform skips of work whose results no lane of
 // the calling group reads: the edges once every lane's und is clear (an edge changes nothing then: und, viol false), the
@@ -570,7 +576,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
 #pragma unroll 1   // not 8 copies of the narrow phase: the kernel is instruction-fetch bound
     for (int k = 0; k < 8 && !overflow; ++k) {
         if (!(shapes >> k & 1u)) continue;
-        const I3 ell = ShapePose(car, carIso, absorb, k);
+        const I3 ell = ShapePose<kSpheres>(car, carIso, absorb, k);
         const float radA[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]};
         const V3 irad{car.irad[k][0], car.irad[k][1], car.irad[k][2]};
         float rm = fmaxf(radA[0], fmaxf(radA[1], radA[2])) * 1.0001f;   // EdgeOut's bound and margin base for this shape
@@ -633,7 +639,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
             const float v[9] = {__uint_as_float(rb.z), __uint_as_float(rb.w), __uint_as_float(rc.x), __uint_as_float(rc.y), __uint_as_float(rc.z),
                                 __uint_as_float(rc.w), __uint_as_float(rd.x), __uint_as_float(rd.y), __uint_as_float(rd.z)};
             if constexpr (kCount) cnt->frames += inst != f.inst ? 1u : 0u;
-            FrameFor(w, ell, irad, inst, f);
+            FrameFor<kSpheres>(w, ell, irad, &car.sphere[k], inst, f);
             bool face, feat;
             V3 P, Nn, S, Kn;
             {
@@ -644,7 +650,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
                     N::SphereTriangle<float> round{};
                     if (car.sphere[k] > 0.0f) {
                         const float *stored = w.normals + 3u * (rd.w & ~kRankAxes);
-                        round = N::SphereTriangleOf<float>(f.m2u, car.sphere[k], V3{stored[0], stored[1], stored[2]});
+                        round = N::SphereTriangleOf<float>(f.back, car.sphere[k], V3{stored[0], stored[1], stored[2]});
                     }
                     N::UnitContact<float, bool, true>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn, &round);
                 } else {
@@ -693,9 +699,9 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
     {   // the 24 square roots in one block; a lane with a radicand out of SqrtP's range (none for a car: rad^2-weighted sums of
         // a rotation's squared entries, >= the least rad^2) makes its boxes again with the library's
         bool ok = true;
-        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose(car, carIso, absorb, k), ok);
+        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose<kSpheres>(car, carIso, absorb, k), ok);
         if (!ok)
-            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose(car, carIso, absorb, k), ok);
+            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose<kSpheres>(car, carIso, absorb, k), ok);
     }
     u = box[0];
     for (int k = 1; k < 8; ++k)
@@ -808,7 +814,7 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
                     const float4 pl = make_float4(rn.plane[0], rn.plane[1], rn.plane[2], rn.plane[3]);
                     bool any = false;
                     for (int k = 0; k < 8; ++k)
-                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose(car, carIso, absorb, k), car.rad[k]);
+                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose<kSpheres>(car, carIso, absorb, k), car.rad[k]);
                     if (!any) { cnt->rankRejPairs += __popc(sm); ++cnt->rankRej; }
                 }
                 sm &= pm;

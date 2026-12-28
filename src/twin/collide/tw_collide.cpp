@@ -183,14 +183,12 @@ void ShapePoses(const CarShapes &car, const float pos[3], const model::M3 &R, co
     const I carIso{M{{V{R.c0.x, R.c0.y, R.c0.z}, V{R.c1.x, R.c1.y, R.c1.z}, V{R.c2.x, R.c2.y, R.c2.z}}}, V{pos[0], pos[1], pos[2]}};
     for (std::uint32_t k = 0; k < car.count && k < 8u; ++k) {
         const CarShape &sh = car.shape[k];
-        I local;
-        if (sh.wheel >= 0) {   // FV CopyRestSurfaceIso + OffsetCurrentSurfaceY(-absorb): translation.y += -absorb
-            local = IOf(car.wheelRest[sh.wheel]);
-            local.t.y += -absorb[sh.wheel];
-        } else {
-            local = IOf(sh.bodyPose);
-        }
-        const I w = SetMult(local, carIso);
+        float base[3];
+        I local = IOf(car.OnParent(static_cast<int>(k), base));
+        if (sh.wheel >= 0) local.t.y += -absorb[sh.wheel];   // FV CopyRestSurfaceIso + OffsetCurrentSurfaceY(-absorb)
+        I on = carIso;
+        if ((car.hanging >> k & 1u) != 0u) on.t = TPoint(carIso, V{base[0], base[1], base[2]});
+        const I w = SetMult(local, on);
         for (int c = 0; c < 3; ++c) { out[k].world.r[3 * c] = w.r.c[c].x; out[k].world.r[3 * c + 1] = w.r.c[c].y; out[k].world.r[3 * c + 2] = w.r.c[c].z; }
         out[k].world.t[0] = w.t.x; out[k].world.t[1] = w.t.y; out[k].world.t[2] = w.t.z;
         for (int a = 0; a < 3; ++a) out[k].radii[a] = sh.radii[a];
@@ -239,9 +237,10 @@ bool ExactCollision::Init(const world::WorldPackView &view, const CarShapes &car
     opt_ = opt;
     for (int k = 0; k < 8; ++k) {   // the shapes' constants in lanes (LaneShapes / LaneFilters)
         const CarShape &sh = car.shape[k];
-        const Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
+        float base[3];
+        const Iso local = car.OnParent(k, base);
         for (int j = 0; j < 9; ++j) lane_.lr[j][k] = local.r[j];
-        for (int a = 0; a < 3; ++a) { lane_.lt[a][k] = local.t[a]; lane_.rad[a][k] = sh.radii[a]; }
+        for (int a = 0; a < 3; ++a) { lane_.lt[a][k] = local.t[a]; lane_.base[a][k] = base[a]; lane_.rad[a][k] = sh.radii[a]; }
         lane_.touch[k] = car.Touch(k);
         const cq::ShapeConst c = FilterConst(sh.radii, lane_.touch[k]);
         for (int a = 0; a < 3; ++a) lane_.r2[a][k] = c.r2[a];
@@ -311,6 +310,11 @@ void ExactCollision::LaneShapes(const float pos[3], const float quat[4], const f
     {
         const F vx = F::load(lt[0]), vy = F::load(lt[1]), vz = F::load(lt[2]);
         for (int a = 0; a < 3; ++a) (((F(Rc[0][a]) * vx + F(Rc[1][a]) * vy) + F(Rc[2][a]) * vz) + F(pos[a])).store(wt[a]);
+        if (car_.hanging != 0u) {   // on the shape they hang on
+            const F bx = F::load(lane_.base[0]), by = F::load(lane_.base[1]), bz = F::load(lane_.base[2]);
+            for (int a = 0; a < 3; ++a)
+                (((F(Rc[0][a]) * vx + F(Rc[1][a]) * vy) + F(Rc[2][a]) * vz) + (((F(Rc[0][a]) * bx + F(Rc[1][a]) * by) + F(Rc[2][a]) * bz) + F(pos[a]))).store(wt[a]);
+        }
     }
     // the boxes: h = |r[a]| r0 + |r[3+a]| r1 + |r[6+a]| r2, eps = 1e-3 + 1e-6 |c|, (c - h) - eps .. (c + h) + eps
     alignas(32) float lo[3][8], hi[3][8];

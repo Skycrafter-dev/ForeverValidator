@@ -49,13 +49,18 @@ struct Corners {   // a triangle in its surface's coordinates
     float v[9], n[3];   // n: the stored normal
 };
 
-struct Frame {   // from a surface to the unit sphere of a shape, and back
+struct Frame {   // from a surface to the unit sphere of a shape, and back (of a sphere: cc_lanes.h MakeMeshToUnitInv)
     I3 mesh, toUnit, back;
+    V3 centre;     // the shape's, and how far from it triangles can touch it (CarShapes::Touch), as toUnit gives places
+    float reach;
 };
 TW_HD inline Frame FrameOf(const Shape &shape, const I3 &mesh) {
     Frame f;
     f.mesh = mesh;
-    f.toUnit = N::MakeMeshToUnitInv<float>(shape.world, shape.irad, mesh, &f.back);
+    f.toUnit = N::MakeMeshToUnitInv<true>(shape.world, shape.irad, mesh, &f.back, &shape.sphere);
+    const bool round = shape.sphere > 0.0f;
+    f.centre = round ? f.back.t : V3{0.0f, 0.0f, 0.0f};
+    f.reach = (round ? shape.sphere : 1.0f) * N::Max(1.0f, shape.sphere);
     return f;
 }
 
@@ -68,19 +73,22 @@ TW_HD inline Corners CornersOf(const model::MovingTri &tri) {
 
 struct Touch {
     bool face, feature;
-    V3 P, N, Sep, K;   // in the unit sphere's coordinates
+    V3 P, N, Sep, K;   // in the unit sphere's coordinates, of a sphere in the surface's
 };
 TW_HD inline Touch TouchOf(const Frame &f, float sphere, const Corners &corners) {
     Touch t{};
     const float *v = corners.v;
     V3 vu[3];
     for (int c = 0; c < 3; ++c) vu[c] = L::TPoint(f.toUnit, V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]});
-    // the unit sphere is beyond one side of the triangle's box (CarShapes::Touch)
-    const float reach = 1.001f * N::Max(1.0f, sphere);
-    const auto beyond = [reach](float a, float b, float c) { return (a > reach && b > reach && c > reach) || (a < -reach && b < -reach && c < -reach); };
-    if (beyond(vu[0].x, vu[1].x, vu[2].x) || beyond(vu[0].y, vu[1].y, vu[2].y) || beyond(vu[0].z, vu[1].z, vu[2].z)) return t;
-    const N::SphereTriangle<float> round = N::SphereTriangleOf<float>(f.toUnit, sphere, V3{corners.n[0], corners.n[1], corners.n[2]});
-    N::UnitContact<float, bool, true>(vu, kDirEpsSq, kCollisionDistance, &t.face, &t.feature, &t.P, &t.N, &t.Sep, &t.K, &round);
+    // the sphere is beyond one side of the triangle's box
+    const V3 centre = f.centre;
+    const float reach = 1.001f * f.reach;
+    const auto beyond = [reach](float at, float a, float b, float c) {
+        return (a - at > reach && b - at > reach && c - at > reach) || (a - at < -reach && b - at < -reach && c - at < -reach);
+    };
+    if (beyond(centre.x, vu[0].x, vu[1].x, vu[2].x) || beyond(centre.y, vu[0].y, vu[1].y, vu[2].y) || beyond(centre.z, vu[0].z, vu[1].z, vu[2].z)) return t;
+    const N::SphereTriangle<float> triangle = N::SphereTriangleOf<float>(f.back, sphere, V3{corners.n[0], corners.n[1], corners.n[2]});
+    N::UnitContact<float, bool, true>(vu, kDirEpsSq, kCollisionDistance, &t.face, &t.feature, &t.P, &t.N, &t.Sep, &t.K, &triangle);
     return t;
 }
 
@@ -260,16 +268,19 @@ template <class FrameNow, class Visit>
 TW_HD inline void SurfaceTriangles(const model::MovingBlocks &blocks, const Near &near, const Shape &shape, const FrameNow &frame, const Visit &visit) {
     const model::MovingSurface &f = blocks.surfaces[near.surface];
     if (!Meet(BoxNow(f, near.mesh), shape.box)) return;
-    const I3 toUnit = frame().toUnit;
+    const Frame &now = frame();
+    const I3 toUnit = now.toUnit;
+    const V3 centre = now.centre;
+    const float reach = now.reach;
     for (std::uint32_t c = f.firstCell; c < f.firstCell + f.cellCount; ++c) {
         const model::MovingCell &cell = blocks.cells[c];
-        const V3 center = L::TPoint(toUnit, V3{cell.center[0], cell.center[1], cell.center[2]});
+        const V3 center = L::Sub(L::TPoint(toUnit, V3{cell.center[0], cell.center[1], cell.center[2]}), centre);
         const float at[3] = {center.x, center.y, center.z};
         bool beyond = false;
         for (int a = 0; a < 3; ++a) {
             const V3 row = L::Row(toUnit.r, a);
             const float h = (L::Abs(row.x) * cell.half[0] + L::Abs(row.y) * cell.half[1]) + L::Abs(row.z) * cell.half[2];
-            beyond = beyond || L::Abs(at[a]) > 1.001f * (1.0f + h);
+            beyond = beyond || L::Abs(at[a]) > 1.001f * (reach + h);
         }
         if (beyond) continue;
         for (std::uint32_t t = cell.firstTri; t < cell.firstTri + cell.triCount; ++t) visit(t);

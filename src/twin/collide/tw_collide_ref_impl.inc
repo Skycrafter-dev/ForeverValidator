@@ -180,14 +180,12 @@ void DetectImpl(const ExactCollision &stage, const T pos[3], const T quat[4], co
     std::vector<int> merged;
     for (std::uint32_t k = 0; k < car.count && k < 8u; ++k) {
         const CarShape &sh = car.shape[k];
-        I local;
-        if (sh.wheel >= 0) {   // FV CopyRestSurfaceIso + OffsetCurrentSurfaceY(-absorb)
-            local = IOf(car.wheelRest[sh.wheel]);
-            local.t.y += -absorb[sh.wheel];
-        } else {
-            local = IOf(sh.bodyPose);
-        }
-        const I ell = SetMult(local, carIso);
+        float base[3];
+        I local = IOf(car.OnParent(static_cast<int>(k), base));
+        if (sh.wheel >= 0) local.t.y += -absorb[sh.wheel];   // FV CopyRestSurfaceIso + OffsetCurrentSurfaceY(-absorb)
+        I on = carIso;
+        if ((car.hanging >> k & 1u) != 0u) on.t = TPoint(carIso, V{base[0], base[1], base[2]});
+        const I ell = SetMult(local, on);
         const V rad = {sh.radii[0], sh.radii[1], sh.radii[2]};
         const V invRadii = {T(1) / rad.x, T(1) / rad.y, T(1) / rad.z};
         // candidates: the shape's world AABB inflated by 5 cm, in FV order

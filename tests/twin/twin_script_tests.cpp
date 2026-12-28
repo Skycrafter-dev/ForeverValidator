@@ -133,8 +133,11 @@ void TestReplay(const char *packs, const std::string &path) {
         if (!advanced || !take(&game)) return Check(false, name + ": the exact engine stopped");
         if (!physics->Begin(before) || !physics->Step(tick)) return Check(false, name + ": Twin stopped at " + std::to_string(tick.timeMs) + " ms");
         const CudaCandidatePhysicsState &a = game.car, &b = physics->Car();
-        // (in the air: a car that touches something is held back)
-        const bool flies = physics->Events().wheelContacts + physics->Events().bodyContacts == 0u;
+        // in the air (a car that touches something is held back), and no script puts it anywhere
+        const auto &from = before.car.body.current;
+        const GmVec3 glide = {from.position.x + 0.01f * from.linearSpeed.x, from.position.y + 0.01f * from.linearSpeed.y,
+                              from.position.z + 0.01f * from.linearSpeed.z};
+        const bool flies = physics->Events().wheelContacts + physics->Events().bodyContacts == 0u && Away(glide, b.body.current.position) < 0.01;
         // (of a car at 1400 m/s, which takes 90 steps a tick, two last digits a step are more than a millimetre a second)
         const GmVec3 &fast = a.body.current.linearSpeed;
         const float most = std::max({std::fabs(fast.x), std::fabs(fast.y), std::fabs(fast.z)});

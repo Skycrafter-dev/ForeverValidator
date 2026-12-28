@@ -233,7 +233,13 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                                    G4(sp[0]->radii, sp[1]->radii, sp[2]->radii, sp[3]->radii, 2)};
         float *dst[4];
         lanes::I3<F4> bk;
-        const lanes::I3<F4> f = noise::MakeMeshToUnit(ell, rad, mesh, &bk);
+        lanes::I3<F4> f;
+        if (sphere != nullptr) {
+            const F4 radius{_mm_setr_ps(sphere[jb[0]->shape], sphere[jb[1]->shape], sphere[jb[2]->shape], sphere[jb[3]->shape])};
+            f = noise::MakeMeshToUnit<true>(ell, rad, mesh, &bk, &radius);
+        } else {
+            f = noise::MakeMeshToUnit(ell, rad, mesh, &bk);
+        }
         for (int l = 0; l < 4; ++l) dst[l] = reinterpret_cast<float *>(&sc.back[j0 + l]);
         ScatterIso(bk, dst, 0);
         for (int l = 0; l < 4; ++l) dst[l] = reinterpret_cast<float *>(&sc.miso[j0 + l]);
@@ -270,11 +276,15 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
             }
             const __m512i J = _mm512_load_si512(jx), Ks = _mm512_load_si512(kx), Vb = _mm512_load_si512(vx);
             auto perm = [](const __m512i &idx, const float *row) { return F16{_mm512_permutexvar_ps(idx, _mm512_load_ps(row))}; };
-            lanes::I3<F16> m2u;
-            m2u.r.c[0] = {perm(J, T[0]), perm(J, T[1]), perm(J, T[2])};
-            m2u.r.c[1] = {perm(J, T[3]), perm(J, T[4]), perm(J, T[5])};
-            m2u.r.c[2] = {perm(J, T[6]), perm(J, T[7]), perm(J, T[8])};
-            m2u.t = {perm(J, T[9]), perm(J, T[10]), perm(J, T[11])};
+            auto isoOf = [&](const float (*tab)[16]) {
+                lanes::I3<F16> t;
+                t.r.c[0] = {perm(J, tab[0]), perm(J, tab[1]), perm(J, tab[2])};
+                t.r.c[1] = {perm(J, tab[3]), perm(J, tab[4]), perm(J, tab[5])};
+                t.r.c[2] = {perm(J, tab[6]), perm(J, tab[7]), perm(J, tab[8])};
+                t.t = {perm(J, tab[9]), perm(J, tab[10]), perm(J, tab[11])};
+                return t;
+            };
+            const lanes::I3<F16> m2u = isoOf(T);
             const float *vbase = src.VertBase();
             F16 g[9];
             for (int c = 0; c < 9; ++c) g[c] = F16{_mm512_i32gather_ps(_mm512_add_epi32(Vb, _mm512_set1_epi32(c)), vbase, 4)};
@@ -291,7 +301,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                     r[l] = sphere[kx[l]];
                     for (int a = 0; a < 3; ++a) nm[a][l] = stored[a];
                 }
-                sph = noise::SphereTriangleOf<F16>(m2u, F16{_mm512_load_ps(r)}, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
+                sph = noise::SphereTriangleOf<F16>(isoOf(BK), F16{_mm512_load_ps(r)}, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
                 noise::UnitContact<F16, B16, true>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
             } else {
                 noise::UnitContact<F16, B16>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
@@ -306,14 +316,6 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
             if (!(fb | eb)) continue;
             F16 q[6];
             for (int f = 0; f < 6; ++f) q[f] = perm(Ks, SM[f]);
-            auto isoOf = [&](const float (*tab)[16]) {
-                lanes::I3<F16> t;
-                t.r.c[0] = {perm(J, tab[0]), perm(J, tab[1]), perm(J, tab[2])};
-                t.r.c[1] = {perm(J, tab[3]), perm(J, tab[4]), perm(J, tab[5])};
-                t.r.c[2] = {perm(J, tab[6]), perm(J, tab[7]), perm(J, tab[8])};
-                t.t = {perm(J, tab[9]), perm(J, tab[10]), perm(J, tab[11])};
-                return t;
-            };
             lanes::V3<F16> Pw, Nw, Sw;
             if (sphere != nullptr)
                 noise::WorldPayload<F16, B16, true>(isoOf(MI), isoOf(BK), {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw,
@@ -353,6 +355,11 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
         for (int c = 0; c < 3; ++c) vu[c] = lanes::TPoint(m2u, mv[c]);   // FV's unit-space vertices
         B4 face, feat;
         lanes::V3<F4> P, N, S, Kn;
+        const auto framesOf = [&](const std::vector<lanes::I3<float>> &table) {
+            const float *of[4];
+            for (std::uint32_t l = 0; l < 4; ++l) of[l] = reinterpret_cast<const float *>(&table[sc.pf[j0 + l < np ? j0 + l : j0]]);
+            return GatherIso(of[0], of[1], of[2], of[3], 0);
+        };
         noise::SphereTriangle<F4> sph;
         if (sphere != nullptr) {
             alignas(16) float r[4], nm[3][4];
@@ -362,7 +369,7 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
                 r[l] = sphere[sc.pk[pi]];
                 for (int a = 0; a < 3; ++a) nm[a][l] = stored[a];
             }
-            sph = noise::SphereTriangleOf<F4>(m2u, F4{_mm_load_ps(r)}, {F4{_mm_load_ps(nm[0])}, F4{_mm_load_ps(nm[1])}, F4{_mm_load_ps(nm[2])}});
+            sph = noise::SphereTriangleOf<F4>(framesOf(sc.back), F4{_mm_load_ps(r)}, {F4{_mm_load_ps(nm[0])}, F4{_mm_load_ps(nm[1])}, F4{_mm_load_ps(nm[2])}});
             noise::UnitContact<F4, B4, true>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
         } else {
             noise::UnitContact4(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn);
@@ -379,14 +386,8 @@ void NoiseNarrowT(const Src &src, const collide::ShapePose shapes[8], const cq::
         F4 q[8];   // radii, 1 / radii
         G4x4(g[0], g[1], g[2], g[3], 0, q);
         G4x4(g[0], g[1], g[2], g[3], 4, q + 4);
-        const float *fb4[4], *fm4[4];
-        for (int l = 0; l < 4; ++l) {
-            const std::uint32_t pi = j0 + l < np ? j0 + l : j0;
-            fb4[l] = reinterpret_cast<const float *>(&sc.back[sc.pf[pi]]);
-            fm4[l] = reinterpret_cast<const float *>(&sc.miso[sc.pf[pi]]);
-        }
         lanes::V3<F4> Pw, Nw, Sw;
-        const lanes::I3<F4> mesh4 = GatherIso(fm4[0], fm4[1], fm4[2], fm4[3], 0), back4 = GatherIso(fb4[0], fb4[1], fb4[2], fb4[3], 0);
+        const lanes::I3<F4> mesh4 = framesOf(sc.miso), back4 = framesOf(sc.back);
         if (sphere != nullptr)
             noise::WorldPayload<F4, B4, true>(mesh4, back4, {q[0], q[1], q[2]}, {q[3], q[4], q[5]}, P, N, S, exact::kDirEpsSq, &Pw, &Nw, &Sw, &sph.radius);
         else
@@ -478,7 +479,9 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
     const lanes::V3<F16> invRad = {F16{_mm512_permutexvar_ps(kv, _mm512_loadu_ps(irad[0]))}, F16{_mm512_permutexvar_ps(kv, _mm512_loadu_ps(irad[1]))},
                                    F16{_mm512_permutexvar_ps(kv, _mm512_loadu_ps(irad[2]))}};
     lanes::I3<F16> bk;
-    const lanes::I3<F16> m2u = noise::MakeMeshToUnitInv(ell, invRad, mesh, &bk);
+    F16 radius{_mm512_setzero_ps()};
+    if constexpr (kSpheres) radius = F16{_mm512_permutexvar_ps(kv, _mm512_castps256_ps512(_mm256_loadu_ps(sphere)))};
+    const lanes::I3<F16> m2u = noise::MakeMeshToUnitInv<kSpheres>(ell, invRad, mesh, &bk, &radius);
     const lanes::V3<F16> mv[3] = {{F16{c[0]}, F16{c[1]}, F16{c[2]}}, {F16{c[3]}, F16{c[4]}, F16{c[5]}}, {F16{c[6]}, F16{c[7]}, F16{c[8]}}};
     lanes::V3<F16> vu[3];
     for (int k = 0; k < 3; ++k) vu[k] = lanes::TPoint(m2u, mv[k]);   // FV's unit-space vertices
@@ -486,13 +489,12 @@ __attribute__((noinline, optimize("schedule-insns", "sched-pressure"))) void Nar
     lanes::V3<F16> P, N, S, Kn;
     noise::SphereTriangle<F16> sph;
     if constexpr (kSpheres) {
-        alignas(64) float r[16], nm[3][16];
+        alignas(64) float nm[3][16];
         for (std::uint32_t l = 0; l < 16; ++l) {
             const Stage16 &g = pk[l < nl ? l : 0u];
-            r[l] = sphere[g.row & 7u];
             for (int a = 0; a < 3; ++a) nm[a][l] = modelTris[g.modelTri].n[a];
         }
-        sph = noise::SphereTriangleOf<F16>(m2u, F16{_mm512_load_ps(r)}, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
+        sph = noise::SphereTriangleOf<F16>(bk, radius, {F16{_mm512_load_ps(nm[0])}, F16{_mm512_load_ps(nm[1])}, F16{_mm512_load_ps(nm[2])}});
     }
     noise::UnitContact<F16, B16, kSpheres>(vu, exact::kDirEpsSq, exact::kCollisionDistance, &face, &feat, &P, &N, &S, &Kn, &sph);
     const int lm = nl == 16 ? 0xFFFF : (1 << nl) - 1;
@@ -1102,12 +1104,14 @@ bool CcCollision::Init(const world::WorldPackView &view, const collide::CarShape
     sphere_ = car_.HasSpheres() ? car_.sphere : nullptr;
     for (int k = 0; k < 8; ++k) {   // the shapes' constants in lanes (PrepareLane)
         const collide::CarShape &sh = car.shape[k];
-        const collide::Iso &local = sh.wheel >= 0 ? car.wheelRest[sh.wheel] : sh.bodyPose;
+        float base[3];
+        const collide::Iso local = car.OnParent(k, base);
         for (int j = 0; j < 9; ++j) lc_.lr[j][k] = local.r[j];
         lc_.touch[k] = car.Touch(k);
         float reach[3];
         for (int a = 0; a < 3; ++a) {
             lc_.lt[a][k] = local.t[a];
+            lc_.base[a][k] = base[a];
             lc_.rad[a][k] = sh.radii[a];
             reach[a] = sh.radii[a] * lc_.touch[k];
             lc_.r2[a][k] = reach[a] * reach[a];
@@ -1305,7 +1309,7 @@ float CcCollision::FreeLever() const {
     double lever = 0.0;
     for (int k = 0; k < 8; ++k) {
         double t2 = 0.0, lmax = 0.0;
-        for (int a = 0; a < 3; ++a) t2 += double(lc_.lt[a][k]) * double(lc_.lt[a][k]);
+        for (int a = 0; a < 3; ++a) t2 += (double(lc_.base[a][k]) + double(lc_.lt[a][k])) * (double(lc_.base[a][k]) + double(lc_.lt[a][k]));
         for (int i = 0; i < 3; ++i) {
             double row = 0.0;
             for (int j = 0; j < 3; ++j) {
@@ -1379,7 +1383,11 @@ bool CcCollision::DetectLanes16(const float (*pos)[16], const float (*quat)[16],
         {
             const Z vx = bc(c.lt[0][k]), vz = bc(c.lt[2][k]);
             const Z vy = c.wheel[k] >= 0 ? add(bc(c.lt[1][k]), _mm512_xor_ps(ld(absorb[c.wheel[k]]), sign)) : bc(c.lt[1][k]);   // OffsetCurrentSurfaceY(-absorb)
-            const Z p[3] = {px, py, pz};
+            Z p[3] = {px, py, pz};
+            if ((car_.hanging >> k & 1u) != 0u) {   // on the shape it hangs on
+                const Z bx = bc(c.base[0][k]), by = bc(c.base[1][k]), bz = bc(c.base[2][k]);
+                for (int a = 0; a < 3; ++a) p[a] = add(add(add(mul(Rc[0][a], bx), mul(Rc[1][a], by)), mul(Rc[2][a], bz)), p[a]);
+            }
             for (int a = 0; a < 3; ++a) wt[a] = add(add(add(mul(Rc[0][a], vx), mul(Rc[1][a], vy)), mul(Rc[2][a], vz)), p[a]);
         }
         const Z r0 = bc(c.rad[0][k]), r1 = bc(c.rad[1][k]), r2 = bc(c.rad[2][k]);
@@ -1993,7 +2001,12 @@ void CcCollision::PrepareLane(const float pos[3], const float quat[4], const flo
     }
     {
         const Y vx = ld(c.lt[0]), vy = ld(lty), vz = ld(c.lt[2]);
-        for (int a = 0; a < 3; ++a) wt[a] = add(add(add(mul(bc(Rc[0][a]), vx), mul(bc(Rc[1][a]), vy)), mul(bc(Rc[2][a]), vz)), bc(pos[a]));
+        Y p[3] = {bc(pos[0]), bc(pos[1]), bc(pos[2])};
+        if (car_.hanging != 0u) {   // on the shape they hang on
+            const Y bx = ld(c.base[0]), by = ld(c.base[1]), bz = ld(c.base[2]);
+            for (int a = 0; a < 3; ++a) p[a] = add(add(add(mul(bc(Rc[0][a]), bx), mul(bc(Rc[1][a]), by)), mul(bc(Rc[2][a]), bz)), p[a]);
+        }
+        for (int a = 0; a < 3; ++a) wt[a] = add(add(add(mul(bc(Rc[0][a]), vx), mul(bc(Rc[1][a]), vy)), mul(bc(Rc[2][a]), vz)), p[a]);
     }
     const Y r0 = ld(c.rad[0]), r1 = ld(c.rad[1]), r2 = ld(c.rad[2]);
     // the rows (ShapePose: world r[9], t[3], radii[3], touch) for the narrow phase: an 8 x 16 transpose, row k = shape k
