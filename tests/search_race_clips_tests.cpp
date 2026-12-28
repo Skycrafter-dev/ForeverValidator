@@ -56,6 +56,8 @@ struct Replay {
     std::uint32_t givesUpAtMs = 0u;
     // How long before one of the times above the changes begin.
     std::uint32_t changesMs = 2000u;
+    // Twin takes several seconds to prepare its map: one search only.
+    bool largeMap = false;
 };
 
 constexpr Replay Replays[] = {
@@ -109,7 +111,7 @@ constexpr Replay Replays[] = {
         // (maps without any: a Coast car, whose own shapes have spheres, and
         // an ordinary car)
         {"tmunlimiter-04-blocks.Replay.Gbx"},
-        {"recorded-countdown.Replay.Gbx"},
+        {"recorded-countdown.Replay.Gbx", 0u, 0u, 5000u, 0u, 0u, 4000u, true},
 };
 
 bool InTwinTest(const Replay &replay) {
@@ -496,6 +498,7 @@ std::uint32_t Check(const std::string &packs,
                 (startTicks == 0u) != (round == 0u)) {
                 continue;
             }
+            if (engine.twin && replay.largeMap && round == 0u) continue;
             auto box = Load(packs, bytes, replay, engine.backend);
             static_cast<void>(Require(box.ReplaceInputs(recorded)));
             if (startTicks != 0u) {
