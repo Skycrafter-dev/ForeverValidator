@@ -1311,6 +1311,9 @@ constexpr std::size_t MaximumNearChildren = 32u;
 // ComputeCollision of two corpora whose root boxes overlap. The corpus of all
 // triggers of a map has a child for each one: they are compared with the space
 // around the car's shapes first, and not with each shape.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 void DetectCollisionBetweenNearCorpuses(CHmsCollisionManagerSZone &zone,
                                         CHmsCorpus *a,
                                         CHmsCorpus *b) {
@@ -1486,6 +1489,45 @@ void DetectNativeBinary32CachedColdFallback(
         }
         processSurfaceRecord(staticTreeIndex);
         ++staticTreeIndex;
+    }
+}
+
+// Where the near triangles do not settle a group: without the car's shapes in a
+// packet of their own, or near a surface that only the ordinary collision
+// handles. Apart, as it is large and rarely needed on Stadium's maps.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void DetectAgainstStaticGroupWithoutNearSearch(
+        CHmsCollisionManagerSZone &zone,
+        const CHmsCorpus &corpus,
+        const OptimizedCpuStaticSurfaceTransformCache &transforms,
+        const OptimizedCpuStaticSurfaceTransformGroup &groupTransforms,
+        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees) {
+    const GmIso4 &movingIso = *corpus.LocationIso();
+    const CPlugTree &movingTree = *corpus.CollisionTree();
+    bool empty = false;
+    if (groupTransforms.ShouldRefreshWholePassPrediction(movingTree)) {
+        empty = TrySkipWholeTreeBoundsEmpty(
+                movingIso, movingTree, groupTransforms);
+        groupTransforms.ObserveWholePassResult(movingTree, empty);
+    }
+    if (empty) {
+        return;
+    }
+    if (!DetectEllipsoidPacketAgainstStaticGroup(
+                zone,
+                movingIso,
+                movingTree,
+                transforms.MovingEllipsoidPacketPlanFor(movingTree),
+                groupTransforms,
+                staticTrees)) {
+        u32 nextTemporalSlotOrdinal = 0u;
+        zone.DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuNativeBinary32Cached(
+                movingIso,
+                movingTree,
+                nextTemporalSlotOrdinal,
+                groupTransforms);
     }
 }
 
@@ -1752,34 +1794,12 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                     continue;
                 }
 #endif
-                bool empty = false;
-                if (groupTransforms->ShouldRefreshWholePassPrediction(
-                            *corpus->CollisionTree())) {
-                    empty = TrySkipWholeTreeBoundsEmpty(
-                            *corpus->LocationIso(),
-                            *corpus->CollisionTree(),
-                            *groupTransforms);
-                    groupTransforms->ObserveWholePassResult(
-                            *corpus->CollisionTree(), empty);
-                }
-                if (empty) {
-                    continue;
-                }
-                if (!DetectEllipsoidPacketAgainstStaticGroup(
-                            *this,
-                            *corpus->LocationIso(),
-                            *corpus->CollisionTree(),
-                            transforms.MovingEllipsoidPacketPlanFor(
-                                    *corpus->CollisionTree()),
-                            *groupTransforms,
-                            against->targetGroup->staticTrees)) {
-                    u32 nextTemporalSlotOrdinal = 0u;
-                    DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuNativeBinary32Cached(
-                            *corpus->LocationIso(),
-                            *corpus->CollisionTree(),
-                            nextTemporalSlotOrdinal,
-                            *groupTransforms);
-                }
+                DetectAgainstStaticGroupWithoutNearSearch(
+                        *this,
+                        *corpus,
+                        transforms,
+                        *groupTransforms,
+                        against->targetGroup->staticTrees);
             }
         }
     }
