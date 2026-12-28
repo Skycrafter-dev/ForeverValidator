@@ -682,6 +682,8 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
         std::uint32_t validationSeed) {
     State &state = *state_;
     state.optimizedCpuVehicleForces.Reset();
+    state.optimizedCpuVehicleForces.SetCarSizeCanChange(
+            definition.raceClips.scripts != nullptr);
     state.finishTime.reset();
     state.captureFinishTransition = false;
     state.finishTransitionFound = false;

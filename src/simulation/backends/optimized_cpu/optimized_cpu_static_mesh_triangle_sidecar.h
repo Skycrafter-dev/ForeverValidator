@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "engine/physics/geometry/gm_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_box_parents.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_uniform_grid.h"
 
@@ -124,7 +125,18 @@ public:
             OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
             noexcept {
         return triangleGrid_.DirectCandidateSpan(query, result) ||
-               triangleBvh_.CandidateSpanFor(query, result);
+               triangleBvh_.CandidateSpanFor(
+                       OptimizedCpuBoxWithRoundingRoom(query), result);
+    }
+
+    // Whether the query meets the box of a candidate's cell and all those
+    // around it.
+    bool ReachesDirectTriangle(
+            const GmBoxAligned &query, u32 postingIndex) const noexcept {
+        return forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
+                       query, directTrianglePostings_[postingIndex].bounds) &&
+               cellParents_.AllMeet(
+                       query, sourceCells_, directTriangleCells_[postingIndex]);
     }
 
     bool TriangleHierarchyView(
@@ -179,6 +191,8 @@ private:
     std::vector<OptimizedCpuStaticMeshTrianglePlane> planes_;
     std::vector<OptimizedCpuStaticMeshDirectTrianglePosting>
             directTrianglePostings_;
+    std::vector<u32> directTriangleCells_;
+    OptimizedCpuBoxParents<GmMeshOctreeCell> cellParents_;
     OptimizedCpuStaticUniformGrid triangleGrid_;
     OptimizedCpuStaticBvh triangleBvh_;
 };

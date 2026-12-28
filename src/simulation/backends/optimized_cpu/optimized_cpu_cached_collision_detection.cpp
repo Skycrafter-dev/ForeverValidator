@@ -455,6 +455,7 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
 
     const bool certifiedFullPacket =
             directLaneStar && laneCount == EllipsoidPacketWidth;
+    bool lanesAreSmall = false;
     const u32 *sharedCandidateCurrent = nullptr;
     std::size_t sharedCandidateRemaining = 0u;
     std::array<const u32 *, EllipsoidPacketWidth> candidateCurrent;
@@ -466,6 +467,10 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
         // span for the whole packet.
         GmBoxAligned packetBounds;
         movingTree.GetTransformedCollisionBox(movingIso, packetBounds);
+        lanesAreSmall = std::max({packetBounds.halfExtents.x,
+                                  packetBounds.halfExtents.y,
+                                  packetBounds.halfExtents.z}) <
+                        0.5f * transforms.InnerQueryHalfExtent;
         OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpan span;
         if (!transforms.TemporalCandidateSpanFor(
                     movingTree,
@@ -618,6 +623,25 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
         if (activeMask == 0u) {
             continue;
         }
+        std::uint32_t grazingMask = activeMask;
+        if (usePacketBoundsOverlap && lanesAreSmall) {
+            grazingMask &= ~forevervalidator::simulation::
+                    OptimizedCpuStaticBoundsOverlapPacket8(
+                            packedLaneBounds,
+                            transforms.InnerBoundsAt(staticTreeIndex));
+        }
+        for (std::size_t laneIndex = 0u;
+             grazingMask >> laneIndex != 0u;
+             ++laneIndex) {
+            if ((grazingMask & (1u << laneIndex)) != 0u &&
+                !transforms.RecordsAroundMeet(
+                        lanes[laneIndex].bounds, staticTreeIndex)) {
+                activeMask &= ~(1u << laneIndex);
+            }
+        }
+        if (activeMask == 0u) {
+            continue;
+        }
 
         const CHmsCollisionManagerSColOctreeCell::StaticSurface &staticSurface =
                 record->SurfaceData();
@@ -729,7 +753,7 @@ bool TrySkipWholeTreeBoundsEmpty(
     GmBoxAligned movingBounds;
     movingTree.GetTransformedCollisionBox(movingIso, movingBounds);
     const bool empty = !transforms.WholeTreeBoundsOverlapAnySurface(
-            movingBounds);
+            OptimizedCpuBoxWithRoundingRoom(movingBounds));
     return empty;
 #else
     (void)movingIso;
@@ -763,7 +787,8 @@ void DetectNativeBinary32CachedTemporalSpan(
         const CHmsCollisionManagerSColOctreeCell *record =
                 &records[staticTreeIndex];
         if (!OptimizedCpuStaticBoundsOverlap(
-                    movingBox, record->Bounds())) {
+                    movingBox, record->Bounds()) ||
+            !transforms.RecordsAroundMeet(movingBox, staticTreeIndex)) {
             continue;
         }
 
@@ -981,7 +1006,10 @@ DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuCached(
         CHmsCollisionManagerSColOctreeCell *record =
                 &staticTrees[staticTreeIndex];
         if (!OptimizedCpuStaticBoundsOverlap(movingBox, record->Bounds()) ||
-            (!surfaceIsKnown && !record->ContainsSurface())) {
+            !(surfaceIsKnown
+                      ? transforms.RecordsAroundMeet(
+                                movingBox, staticTreeIndex)
+                      : record->ContainsSurface())) {
             return;
         }
 

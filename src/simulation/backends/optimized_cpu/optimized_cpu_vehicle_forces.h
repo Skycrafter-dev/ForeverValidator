@@ -35,6 +35,12 @@ public:
             OptimizedCpuBinary32MathPath mathPath,
             CHmsItem::CCallback *enabledComputeForcesCallback) noexcept;
     void Reset(void) noexcept;
+    // Whether scripts can give the car another size without the car, its tree
+    // or its tuning being another one, which the bounds plan would not see.
+    // Until told otherwise they cannot.
+    void SetCarSizeCanChange(bool canChange) noexcept {
+        carSizeCanChange_ = canChange;
+    }
 
     bool IsTickEligible(void) const noexcept { return tickEligible_; }
     bool WouldUseSpecializationFor(
@@ -51,6 +57,7 @@ private:
     std::unique_ptr<OptimizedCpuCompiledModel6Tuning> compiledModel6_;
     OptimizedCpuVehicleCollisionBoundsPlan collisionBoundsPlan_;
     bool collisionBoundsPlanAttempted_ = false;
+    bool carSizeCanChange_ = false;
     bool wheelSurfaceObserverPreservesDynamics_ = true;
     bool stableEligible_ = false;
     bool tickEligible_ = false;

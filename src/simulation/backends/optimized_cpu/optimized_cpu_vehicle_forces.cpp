@@ -2146,7 +2146,8 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
                     ? compiledModel6_.get()
                     : nullptr,
             wheelSurfaceObserverPreservesDynamics_,
-            collisionBoundsPlan_.IsFor(collisionTree_)
+            !carSizeCanChange_ &&
+                            collisionBoundsPlan_.IsFor(collisionTree_)
                     ? &collisionBoundsPlan_
                     : nullptr);
     return true;

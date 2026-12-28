@@ -564,12 +564,15 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
                     cells[cellIndex].Bounds(),
                     cells[cellIndex].TriangleIndex(),
                 });
+                rebuilt.directTriangleCells_.push_back(
+                        static_cast<u32>(cellIndex));
                 gridEntries.push_back({
                     postingIndex,
                     cells[cellIndex].Bounds(),
                 });
             }
         }
+        rebuilt.cellParents_.Build(cells.data(), cells.size());
         bool gridAvailable = false;
         if (HasGridCompatibleHierarchy(cells)) {
             gridAvailable = rebuilt.triangleGrid_.TryBuild(
@@ -646,6 +649,8 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     triangles_.clear();
     planes_.clear();
     directTrianglePostings_.clear();
+    directTriangleCells_.clear();
+    cellParents_.Clear();
     triangleGrid_.Clear();
     triangleBvh_.Clear();
 }

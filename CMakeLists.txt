@@ -740,6 +740,18 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         set_tests_properties(forevervalidator-recorded-replay-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
+    add_executable(forevervalidator-script-car-growth-tests
+        tests/script_car_growth_tests.cpp)
+    target_link_libraries(forevervalidator-script-car-growth-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-script-car-growth-tests)
+    target_include_directories(forevervalidator-script-car-growth-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-script-car-growth
+             COMMAND forevervalidator-script-car-growth-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
+    set_tests_properties(forevervalidator-script-car-growth PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
@@ -794,6 +806,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-backend-routing-tests)
     add_test(NAME forevervalidator-backend-routing
              COMMAND forevervalidator-backend-routing-tests)
+
+    add_executable(forevervalidator-optimized-cpu-contact-tests
+        tests/optimized_cpu_contact_tests.cpp)
+    target_include_directories(forevervalidator-optimized-cpu-contact-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-optimized-cpu-contact-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-optimized-cpu-contact-tests)
+    # (the instruction set is chosen once for a process)
+    foreach(instructions avx2 avx sse2 scalar)
+        add_test(NAME forevervalidator-optimized-cpu-contacts-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-contact-tests)
+        set_tests_properties(forevervalidator-optimized-cpu-contacts-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
 
     add_executable(forevervalidator-cuda-state-layout-tests
         tests/cuda_state_layout_tests.cpp)

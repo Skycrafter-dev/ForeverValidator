@@ -356,10 +356,11 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
         entry->validityBounds.halfExtents.y += FatMargin;
         entry->validityBounds.halfExtents.z += FatMargin;
         entry->candidateRecordIndices.clear();
+        const GmBoxAligned searched =
+                OptimizedCpuBoxWithRoundingRoom(entry->validityBounds);
 
         OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
-        if (surfaceBvh_.CandidateSpanFor(
-                    entry->validityBounds, &acceleratedSpan)) {
+        if (surfaceBvh_.CandidateSpanFor(searched, &acceleratedSpan)) {
             if (acceleratedSpan.size != 0u) {
                 entry->candidateRecordIndices.assign(
                         acceleratedSpan.data,
@@ -372,8 +373,7 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
                         sourceRecords_[sourceIndex];
                 if (!forevervalidator::simulation::
                             OptimizedCpuStaticBoundsOverlap(
-                                    entry->validityBounds,
-                                    record.Bounds())) {
+                                    searched, record.Bounds())) {
                     sourceIndex += record.SubtreeEntryCount();
                     continue;
                 }
@@ -483,6 +483,7 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
             const auto &records = group->staticTrees.Entries();
             cachedGroup.sourceRecords_ = records.data();
             cachedGroup.sourceRecordCount_ = records.size();
+            cachedGroup.recordParents_.Build(records.data(), records.size());
             cachedGroup.staticBroadPhaseArithmeticIsBounded_ = true;
             for (const CHmsCollisionManagerSColOctreeCell &record : records) {
                 const GmBoxAligned &bounds = record.Bounds();
@@ -583,6 +584,7 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
         group.sourceGroup_ = nullptr;
         group.sourceRecords_ = nullptr;
         group.sourceRecordCount_ = 0u;
+        group.recordParents_.Clear();
         group.staticBroadPhaseArithmeticIsBounded_ = false;
         group.boundedMovingTrees_.fill(nullptr);
         group.boundedMovingTreeCount_ = 0u;
