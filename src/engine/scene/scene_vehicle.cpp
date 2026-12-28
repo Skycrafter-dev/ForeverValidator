@@ -132,14 +132,6 @@ void CSceneVehicle::BindMaterialContainer(CSceneVehicleMaterialContainer &contai
 
 void CSceneVehicle::ClearMaterialRemap(void) { materialRemap.clear(); }
 
-CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) {
-    return materialRemap[materialId];
-}
-
-const CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) const {
-    return materialRemap[materialId];
-}
-
 void CSceneVehicle::SetWaterBoxLocal(const GmBoxAligned &box) { water.boxLocal = box; }
 
 const GmBoxAligned &CSceneVehicle::WaterBoxLocal(void) const { return water.boxLocal; }

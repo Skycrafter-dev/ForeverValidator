@@ -574,3 +574,11 @@ GM_INLINE void GmBoxAligned::Union(const GmBoxAligned &other) {
             GmMath::Add(other.center, other.halfExtents));
     SetMinMax(minPoint, maxPoint);
 }
+
+GM_INLINE void GmSpring<float>::Integrate(float dt) {
+    const float acceleration =
+            (target - value) * stiffness - damping * velocity;
+    const float nextVelocity = acceleration * dt + velocity;
+    velocity = nextVelocity;
+    value = dt * nextVelocity + value;
+}

@@ -216,10 +216,3 @@ void GmSpring<float>::ClearVals(void) {
     velocity = 0.0f;
 }
 
-void GmSpring<float>::Integrate(float dt) {
-    const float acceleration =
-            (target - value) * stiffness - damping * velocity;
-    const float nextVelocity = acceleration * dt + velocity;
-    velocity = nextVelocity;
-    value = dt * nextVelocity + value;
-}

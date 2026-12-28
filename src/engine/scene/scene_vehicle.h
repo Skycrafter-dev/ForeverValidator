@@ -184,3 +184,11 @@ private:
     std::optional<SStateSampleWindow> stateSampleWindow;
     float asyncPeriodSeconds = 0.0f;
 };
+
+inline CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) {
+    return materialRemap[materialId];
+}
+
+inline const CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) const {
+    return materialRemap[materialId];
+}

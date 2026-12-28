@@ -402,3 +402,8 @@ private:
     std::vector<MipLevel> mipLevels;
     std::optional<unsigned long> currentLevel;
 };
+
+inline void CPlugTree::SetLocation(const GmIso4 &location) {
+    this->localIso = location;
+    state_.locationDirty = true;
+}

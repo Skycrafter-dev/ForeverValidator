@@ -790,3 +790,28 @@ public:
   OnWheelSurfaceUpdated(CSceneVehicleCar &car,
                         CSceneVehicleCar::SSimulationWheel &wheel) = 0;
 };
+
+inline unsigned long CSceneVehicleCar::WheelGetCount(void) const {
+  return static_cast<unsigned long>(wheels.size());
+}
+
+inline CSceneVehicleCar::SSimulationWheel &
+CSceneVehicleCar::WheelAt(u32 wheelIndex) {
+  return wheels[wheelIndex];
+}
+
+inline const CSceneVehicleCar::SSimulationWheel &
+CSceneVehicleCar::WheelAt(u32 wheelIndex) const {
+  return wheels[wheelIndex];
+}
+
+inline int CSceneVehicleCar::IsGroundContact() {
+  u32 wheelCount = WheelGetCount();
+  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
+    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
+    if (wheel->realTimeState.contactPresent) {
+      return 1;
+    }
+  }
+  return 0;
+}

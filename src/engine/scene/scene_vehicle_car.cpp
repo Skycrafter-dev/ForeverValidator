@@ -43,10 +43,6 @@ void CSceneVehicleCar::SSimulationWheel::ResetSimulationState(void) {
   asyncState = {};
 }
 
-void CSceneVehicleCar::SSimulationWheel::ClearContactCarryStamp() {
-  realTimeState.contactMaterial = EPlugSurfaceMaterialId_Concrete;
-}
-
 CSceneVehicleCar::SEngine::SEngine(void)
     : engineInputMax(11000.0f), lowSpeedFeedbackGateScale(1.0f),
       lowSpeedFeedbackFrictionScale(0.0f), lowSpeedFeedbackForce(0.0f),
@@ -170,15 +166,6 @@ void CSceneVehicleCar::HmsAfterContacts(void) { AfterContacts(); }
 
 void CSceneVehicleCar::SetWheelCount(u32 wheelCount) {
   wheels.resize(wheelCount);
-}
-
-CSceneVehicleCar::SSimulationWheel &CSceneVehicleCar::WheelAt(u32 wheelIndex) {
-  return wheels[wheelIndex];
-}
-
-const CSceneVehicleCar::SSimulationWheel &
-CSceneVehicleCar::WheelAt(u32 wheelIndex) const {
-  return wheels[wheelIndex];
 }
 
 void CSceneVehicleCar::BindTurboSound(CSceneSoundSource &source,
