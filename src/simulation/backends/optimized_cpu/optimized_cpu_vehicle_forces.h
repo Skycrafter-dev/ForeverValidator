@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "engine/physics/dynamics/hms_item.h"
@@ -51,6 +52,9 @@ private:
     CSceneVehicleCarWheelSurfaceObserver *wheelSurfaceObserver_ = nullptr;
     CHmsItem::CCallback *canonicalCallback_ = nullptr;
     std::unique_ptr<OptimizedCpuCompiledVehicleTuning> compiledTuning_;
+    // No curve has changed since the tuning was last compared while the latest
+    // revision of all curves is this one.
+    std::uint64_t comparedCurveRevision_ = 0u;
     OptimizedCpuVehicleCollisionBoundsPlan collisionBoundsPlan_;
     bool collisionBoundsPlanAttempted_ = false;
     bool wheelSurfaceObserverPreservesDynamics_ = true;

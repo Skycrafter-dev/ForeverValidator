@@ -1779,14 +1779,22 @@ void OptimizedCpuVehicleForceContext::BeginTick(
         }
     }
     tickEligible_ = stableEligible_ && item->SceneMobilOwner() == &car &&
-            OptimizedCpuVehicleForceAccess::
-                    HasRequiredConfiguration(car, *tuning) &&
             CompileTuning(car, *tuning);
 }
 
 bool OptimizedCpuVehicleForceContext::CompileTuning(
         CSceneVehicleCar &car,
         const CSceneVehicleCarTuning &tuning) noexcept {
+    const std::uint64_t curveRevision = CFuncKeys::LatestStorageRevision();
+    if (compiledTuning_ != nullptr &&
+        comparedCurveRevision_ == curveRevision) {
+        return true;
+    }
+    if (!OptimizedCpuVehicleForceAccess::HasRequiredConfiguration(
+                car, tuning)) {
+        return false;
+    }
+    comparedCurveRevision_ = curveRevision;
     if (compiledTuning_ != nullptr &&
         OptimizedCpuVehicleForceAccess::IsCompiled(
                 car, tuning, *compiledTuning_)) {
