@@ -36,6 +36,9 @@ struct OptimizedCpuVehicleLateWheels {
     // it can wait for them.
     bool surfacesMoved = false;
     bool surfacesMayWait = false;
+    // Whether the shapes can have another size than when their bounds were
+    // compiled.
+    bool sizeMayChange = false;
 
     bool IsClear(void) const noexcept {
         return !turned && touching == 0 && !surfacesMoved;
@@ -74,10 +77,18 @@ public:
             OptimizedCpuBinary32MathPath mathPath,
             CHmsItem::CCallback *enabledComputeForcesCallback) noexcept;
     void Reset(void) noexcept;
-    // Whether scripts can change the car between two steps of a tick, or look
-    // at its wheels there. Then every step starts anew, nothing waits for a
-    // later one, and the car's shapes can have another size each time.
-    void SetScripted(bool scripted) noexcept { scripted_ = scripted; }
+    // What the map's scripts can do in the middle of a tick, if it has any.
+    struct Scripts {
+        // Counts the times they were called there. The next step starts anew
+        // then: the car may be another one.
+        const std::uint32_t *calls = nullptr;
+        bool readWheels = false;
+        bool changeSize = false;
+    };
+    void SetScripts(const Scripts &scripts) noexcept {
+        scripts_ = scripts;
+        lateWheels_.sizeMayChange = scripts.changeSize;
+    }
 
     bool IsTickEligible(void) const noexcept { return tickEligible_; }
     bool WouldUseSpecializationFor(
@@ -87,7 +98,7 @@ public:
     // Whether more steps of the same tick follow the next one. It may leave
     // some work to them then.
     void SetStepsFollow(bool stepsFollow) noexcept {
-        stepsFollow_ = stepsFollow;
+        stepsFollow_ = stepsFollow && !scripts_.readWheels;
     }
     // Does the work that is left now.
     void FinishWheels(void);
@@ -95,7 +106,7 @@ public:
 private:
     bool CompileTuning(CSceneVehicleCar &car,
                        const CSceneVehicleCarTuning &tuning) noexcept;
-    void BeginScriptedStep(const CHmsCorpus &corpus) noexcept;
+    void BeginAfterScripts(const CHmsCorpus &corpus);
 
     CSceneVehicleCar *car_ = nullptr;
     CHmsItem *item_ = nullptr;
@@ -113,7 +124,9 @@ private:
     bool stableEligible_ = false;
     bool tickEligible_ = false;
     bool stepsFollow_ = false;
-    bool scripted_ = false;
+    Scripts scripts_;
+    // How often they had been called when the tick, or the rest of it, began.
+    std::uint32_t scriptCalls_ = 0u;
     OptimizedCpuVehicleTickBody tickBody_;
     // The car's corpus in a tick that takes this path.
     const CHmsCorpus *tickCorpus_ = nullptr;

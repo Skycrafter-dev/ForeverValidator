@@ -661,9 +661,10 @@ struct OptimizedCpuVehicleForceAccess {
         }
         car.UpdateCurrentSteering(
                 const_cast<CSceneVehicleCarTuning *>(&tuning), dt);
-        if (collisionBoundsPlan == nullptr) {
+        if (collisionBoundsPlan == nullptr ||
+            (late.sizeMayChange && !collisionBoundsPlan->TryRefresh())) {
             car.RefreshCollisionTree();
-        } else {
+        } else if (!late.sizeMayChange) {
             collisionBoundsPlan->RefreshRuntimeCertified();
         }
     }
@@ -1505,6 +1506,9 @@ void OptimizedCpuVehicleForceContext::BeginTick(
     tickCorpus_ = nullptr;
     stepsFollow_ = false;
     lateWheels_.Clear();
+    if (scripts_.calls != nullptr) {
+        scriptCalls_ = *scripts_.calls;
+    }
     if (mathPath != OptimizedCpuBinary32MathPath::X86Sse2 ||
         enabledComputeForcesCallback == nullptr ||
         car.ArePhysicsUpdatesEnabled() == 0) {
@@ -1644,8 +1648,9 @@ bool OptimizedCpuVehicleForceContext::WouldUseSpecializationFor(
 bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
         CHmsCorpus *corpus,
         float dt) {
-    if (corpus != nullptr && scripted_) {
-        BeginScriptedStep(*corpus);
+    if (scripts_.calls != nullptr && *scripts_.calls != scriptCalls_ &&
+        corpus != nullptr) {
+        BeginAfterScripts(*corpus);
     }
     if (corpus == nullptr || corpus != tickCorpus_) {
         return false;
@@ -1665,7 +1670,7 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
             wheelSurfaceObserverPreservesDynamics_,
             tickBody_,
             lateWheels_,
-            !scripted_ && collisionBoundsPlan_.IsFor(collisionTree_)
+            collisionBoundsPlan_.IsFor(collisionTree_)
                     ? &collisionBoundsPlan_
                     : nullptr);
     if (!stepsFollow_) {
@@ -1674,8 +1679,10 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
     return true;
 }
 
-void OptimizedCpuVehicleForceContext::BeginScriptedStep(
-        const CHmsCorpus &corpus) noexcept {
+FV_E019_NOINLINE void OptimizedCpuVehicleForceContext::BeginAfterScripts(
+        const CHmsCorpus &corpus) {
+    const bool stepsFollow = stepsFollow_;
+    FinishWheels();
     tickCorpus_ = nullptr;
     CHmsItem *item = corpus.Item();
     CSceneMobil *owner = item->SceneMobilOwner();
@@ -1688,6 +1695,7 @@ void OptimizedCpuVehicleForceContext::BeginScriptedStep(
                   OptimizedCpuBinary32MathPath::X86Sse2,
                   item->CallbackGet(CHmsItem::ECallback_ComputeForces));
     }
+    stepsFollow_ = stepsFollow;
 }
 
 void OptimizedCpuVehicleForceContext::FinishWheels(void) {
