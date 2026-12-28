@@ -287,15 +287,19 @@ struct DetectCount {
     unsigned edgeOut;                  // pairs the plane passes and the edge planes reject (PlaneFilter)
 };
 
-// ShapePoses, one shape. kHanging: the car's shapes may hang on another (CarShapesG::base).
-template <bool kHanging>
+// Which of a car's shapes may hang on another (CarShapesG::base): none, the first three (five of the game's seven cars),
+// or any that MayHang (two have their wheels first).
+enum class Hang { None, Bodies, Any };
+
+// ShapePoses, one shape.
+template <Hang kHang>
 __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso, const float absorb[4], int k) {
     I3 local{L::M3<float>{{V3{car.lr[k][0], car.lr[k][1], car.lr[k][2]}, V3{car.lr[k][3], car.lr[k][4], car.lr[k][5]},
                            V3{car.lr[k][6], car.lr[k][7], car.lr[k][8]}}},
              V3{car.lt[k][0], car.lt[k][1], car.lt[k][2]}};
     if (car.wheel[k] >= 0) local.t.y += -absorb[car.wheel[k]];
     // Base 0 changes no bit: no look at which do hang (that cost up to 6% of such a car's search on an RTX 5060).
-    if (kHanging && CarShapesG::MayHang(k))
+    if (kHang == Hang::Bodies ? k < 3 : kHang == Hang::Any && CarShapesG::MayHang(k))
         return L::SetMult(local, I3{carIso.r, L::TPoint(carIso, V3{car.base[k][0], car.base[k][1], car.base[k][2]})});
     return L::SetMult(local, carIso);
 }
@@ -597,7 +601,7 @@ __device__ __forceinline__ unsigned long long PlaneFilter(unsigned long long m, 
 }
 // Shape by shape over the candidates (rank << 8 | shape mask, in rank order): the plane prefilter, the narrow phase and
 // the merge on the fly. kSpheres: shapes may be spheres (CarShapesG::sphere).
-template <bool kCount, bool kSpheres>
+template <bool kCount, bool kSpheres, Hang kHang>
 __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &car, const I3 &carIso, const float absorb[4], const std::uint32_t *cand, int nc, unsigned shapes,
                                           std::uint32_t lost, GpuContacts &out, DetectCount *cnt) {
     constexpr int kMax = model::kRespMaxContacts;
@@ -609,7 +613,7 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
 #pragma unroll 1   // not 8 copies of the narrow phase: the kernel is instruction-fetch bound
     for (int k = 0; k < 8 && !overflow; ++k) {
         if (!(shapes >> k & 1u)) continue;
-        const I3 ell = ShapePose<kSpheres>(car, carIso, absorb, k);
+        const I3 ell = ShapePose<kHang>(car, carIso, absorb, k);
         const float radA[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]};
         const V3 irad{car.irad[k][0], car.irad[k][1], car.irad[k][2]};
         float rm = fmaxf(radA[0], fmaxf(radA[1], radA[2])) * 1.0001f;   // EdgeOut's bound and margin base for this shape
@@ -724,16 +728,16 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
 // the ranks come out increasing); at a leaf, each rank whose quantized box meets the union box is tested exactly against
 // the 8 shape boxes, and one that meets a shape's box is a candidate (rank << 8 | shape mask); then ShapesOut.
 // car: w.car, or the shapes of a car of another size or of another car (DevPacks::shapes).
-template <bool kCount, bool kSpheres = false>
+template <bool kCount, bool kSpheres = false, Hang kHang = Hang::None>
 __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4], GpuContacts &out, DetectCount *cnt) {
     const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
     Box box[8], u;
     {   // the 24 square roots in one block; a lane with a radicand out of SqrtP's range (none for a car: rad^2-weighted sums of
         // a rotation's squared entries, >= the least rad^2) makes its boxes again with the library's
         bool ok = true;
-        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose<kSpheres>(car, carIso, absorb, k), ok);
+        for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<true>(car, k, ShapePose<kHang>(car, carIso, absorb, k), ok);
         if (!ok)
-            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose<kSpheres>(car, carIso, absorb, k), ok);
+            for (int k = 0; k < 8; ++k) box[k] = ShapeBoxT<false>(car, k, ShapePose<kHang>(car, carIso, absorb, k), ok);
     }
     u = box[0];
     for (int k = 1; k < 8; ++k)
@@ -846,7 +850,7 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
                     const float4 pl = make_float4(rn.plane[0], rn.plane[1], rn.plane[2], rn.plane[3]);
                     bool any = false;
                     for (int k = 0; k < 8; ++k)
-                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose<kSpheres>(car, carIso, absorb, k), car.rad[k]);
+                        if (sm >> k & 1u) any |= PlaneMayTouch(pl, ShapePose<kHang>(car, carIso, absorb, k), car.rad[k]);
                     if (!any) { cnt->rankRejPairs += __popc(sm); ++cnt->rankRej; }
                 }
                 sm &= pm;
@@ -860,7 +864,7 @@ __device__ inline void DetectT(const DevWorld &w, const CarShapesG &car, const f
             }
         }
     }
-    ShapesOut<kCount, kSpheres>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
+    ShapesOut<kCount, kSpheres, kHang>(w, car, carIso, absorb, cand, nc, shapes, lost, out, cnt);
 }
 
 // Order-preserving keys for float min / max with __reduce_*_sync (integers); no NaN here.

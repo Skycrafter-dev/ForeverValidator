@@ -72,9 +72,17 @@ __device__ void DetectAt(const DevWorld &w, const float pos[3], const model::M3 
     }
 }
 
+// A car with its wheels first. On its own: with its two more hanging places in the code below, the other cars' searches ran
+// 3% slower on an RTX 5060.
+static __device__ __noinline__ void DetectWheelsFirst(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R,
+                                                      const float absorb[4], GpuContacts &out) {
+    DetectT<false, true, Hang::Any>(w, car, pos, R, absorb, out, nullptr);
+}
+
 __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                             GpuContacts &out) {
-    DetectT<false, true>(w, car, pos, R, absorb, out, nullptr);
+    if (car.hanging >> 3 != 0u) return DetectWheelsFirst(w, car, pos, R, absorb, out);
+    DetectT<false, true, Hang::Bodies>(w, car, pos, R, absorb, out, nullptr);
 }
 
 __device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
