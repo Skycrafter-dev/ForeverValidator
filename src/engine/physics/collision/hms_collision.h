@@ -99,7 +99,7 @@ private:
     std::vector<SHmsPhysicalCollision> collisions;
 };
 
-struct SHmsSphereBufferContact : CHmsCollisionBuffer {
+struct SHmsSphereBufferContact final : CHmsCollisionBuffer {
     SHmsSphereBufferContact(void);
     void MergeAndAddToCollisions(
             CHmsCollisionBuffer &target);
