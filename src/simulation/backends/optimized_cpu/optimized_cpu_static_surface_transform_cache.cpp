@@ -311,6 +311,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
         std::size_t end;
         u32 recordIndex;
         double outside;
+        float farthest;
     };
     std::vector<Holder> holders;
     const auto farthest = [](const GmBoxAligned &bounds) {
@@ -325,7 +326,9 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
         const GmBoxAligned &bounds = sourceRecords_[index].Bounds();
         // How far it sticks out of those around it.
         double outside = 0.0;
+        float reach = farthest(bounds);
         if (!holders.empty()) {
+            reach = std::max(reach, holders.back().farthest);
             const GmBoxAligned &holder =
                     sourceRecords_[holders.back().recordIndex].Bounds();
             const auto along = [&](float GmVec3::*axis) {
@@ -341,7 +344,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
         constexpr double Roundings = 32.0;
         constexpr double QueryReach = 64.0;
         const float margin = static_cast<float>(
-                outside + (farthest(bounds) + QueryReach) * Roundings *
+                outside + (reach + QueryReach) * Roundings *
                         std::numeric_limits<float>::epsilon());
         const u32 recordIndex = static_cast<u32>(index);
         RecordParent &result = recordParents_[index];
@@ -354,7 +357,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
         const std::size_t end =
                 index + sourceRecords_[index].SubtreeEntryCount();
         if (end > index + 1u) {
-            holders.push_back({end, recordIndex, outside});
+            holders.push_back({end, recordIndex, outside, reach});
         }
     }
 }
