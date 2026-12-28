@@ -268,6 +268,7 @@ private:
   friend struct CSceneVehicleCarLegacyEngineTestPeer;
   friend struct CSceneVehicleCarGearedEngineTestPeer;
   friend struct OptimizedCpuVehicleForceAccess;
+  friend struct OptimizedCpuVehicleHandlingAccess;
   friend struct OptimizedCpuCarStep;
   friend struct CudaVehicleCpuReferenceAccess;
   friend struct RaceScriptCarAccess;
