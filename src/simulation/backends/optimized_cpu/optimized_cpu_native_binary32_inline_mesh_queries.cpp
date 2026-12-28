@@ -690,9 +690,13 @@ int RunInlineSphereMeshQuery(
         const GmBoxAligned *candidateBounds = nullptr;
         u32 triangleIndex = 0u;
         if (hasDirectCandidates) {
+            const u32 postingIndex = candidateSpan.data[candidateIndex++];
+            if (!staticTriangles->ReachesDirectTriangle(
+                        sphereBox, postingIndex)) {
+                continue;
+            }
             const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(
-                            candidateSpan.data[candidateIndex++]);
+                    staticTriangles->DirectTriangleAt(postingIndex);
             candidateBounds = &posting.bounds;
             triangleIndex = posting.triangleIndex;
         } else {
@@ -824,9 +828,13 @@ int RunInlineEllipsoidMeshQuery(
         const GmBoxAligned *candidateBounds = nullptr;
         u32 triangleIndex = 0u;
         if (hasDirectCandidates) {
+            const u32 postingIndex = candidateSpan.data[candidateIndex++];
+            if (!staticTriangles->ReachesDirectTriangle(
+                        ellipsoidBox, postingIndex)) {
+                continue;
+            }
             const OptimizedCpuStaticMeshDirectTrianglePosting &posting =
-                    staticTriangles->DirectTriangleAt(
-                            candidateSpan.data[candidateIndex++]);
+                    staticTriangles->DirectTriangleAt(postingIndex);
             candidateBounds = &posting.bounds;
             triangleIndex = posting.triangleIndex;
         } else {

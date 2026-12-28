@@ -11,6 +11,7 @@
 #include "engine/core/cmw_nod.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/geometry/plug_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_box_parents.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_scene_fingerprint.h"
@@ -132,6 +133,21 @@ public:
         return packet.IsAvailable() ? &packet : nullptr;
     }
 
+    // Whether bounds that meet a record's meet those of all records around it.
+    bool RecordsAroundMeet(const GmBoxAligned &movingBounds,
+                           u32 recordIndex) const noexcept {
+        return recordParents_.AllMeet(
+                movingBounds, sourceRecords_, recordIndex);
+    }
+
+    // Moving bounds of up to InnerQueryHalfExtent that meet this need no such
+    // question.
+    static constexpr float InnerQueryHalfExtent = OptimizedCpuBoxParents<
+            CHmsCollisionManagerSColOctreeCell>::InnerQueryHalfExtent;
+    GmBoxAligned InnerBoundsAt(u32 recordIndex) const noexcept {
+        return recordParents_.InnerBox(sourceRecords_, recordIndex);
+    }
+
     bool TemporalCandidateSpanFor(
             const CPlugTree &movingTree,
             u32 temporalSlotOrdinal,
@@ -165,6 +181,7 @@ private:
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
     std::size_t sourceRecordCount_ = 0u;
+    OptimizedCpuBoxParents<CHmsCollisionManagerSColOctreeCell> recordParents_;
     std::vector<GmIso4> inverses_;
     std::vector<const OptimizedCpuStaticMeshTriangleSidecar *>
             triangleSidecars_;

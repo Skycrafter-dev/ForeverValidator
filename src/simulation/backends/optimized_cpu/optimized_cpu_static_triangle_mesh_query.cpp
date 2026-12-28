@@ -306,13 +306,11 @@ int RunStaticTriangleSphereMeshQuery(
         for (std::size_t candidateIndex = 0u;
              candidateIndex < candidateSpan.size;
              ++candidateIndex) {
-            const auto &posting = triangles.DirectTriangleAt(
-                    candidateSpan.data[candidateIndex]);
-            if (!StaticTriangleOptimizedCpuBoundsIntersect(
-                        sphereBox, posting.bounds)) {
-                continue;
+            const u32 postingIndex = candidateSpan.data[candidateIndex];
+            if (triangles.ReachesDirectTriangle(sphereBox, postingIndex)) {
+                collideTriangle(triangles.DirectTriangleAt(postingIndex)
+                                        .triangleIndex);
             }
-            collideTriangle(posting.triangleIndex);
         }
     } else {
         const std::vector<GmMeshOctreeCell> &cells =
