@@ -88,26 +88,36 @@ CC_LI void Transpose16(__m512 r[16]) {
 }
 #endif
 
+template <class B, class F>
+TW_EXL_GENERIC V3<F> Select3(const B &m, const V3<F> &a, const V3<F> &b) { return {Select(m, a.x, b.x), Select(m, a.y, b.y), Select(m, a.z, b.z)}; }   // m ? a : b
+template <class F>
+TW_EXL_GENERIC F Component(const V3<F> &v, int a) { return a == 0 ? v.x : a == 1 ? v.y : v.z; }
+
 // exact::MakeFrameFv's meshToUnit alone (FV's operations; the maps back to world are not needed).
 // invRadii = 1 / radii (the caller's, the same IEEE quotients).
-template <class F>
-TW_EXL_GENERIC I3<F> MakeMeshToUnitInv(const I3<F> &ell, const V3<F> &invRadii, const I3<F> &mesh, I3<F> *backOut = nullptr) {
-    const I3<F> ellipsoidToMesh = MultInverse(ell, mesh);
-    I3<F> m2u = Inverse(ellipsoidToMesh);
-    if (backOut) *backOut = Inverse(m2u);
-    ScaleRows(m2u, invRadii);
-    return m2u;
-}
-template <class F>
-TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3<F> &mesh, I3<F> *backOut = nullptr) {
-    const F one = K(1.0f, rad.x);
-    const V3<F> invRadii = {one / rad.x, one / rad.y, one / rad.z};
+// kSpheres: FV tests a sphere (*radius > 0; its radius in metres) in the mesh's own coordinates. Its meshToUnit then changes
+// nothing, and backOut is the sphere's place in the mesh (SphereTriangleOf).
+template <bool kSpheres = false, class F>
+TW_EXL_GENERIC I3<F> MakeMeshToUnitInv(const I3<F> &ell, const V3<F> &invRadii, const I3<F> &mesh, I3<F> *backOut = nullptr, const F *radius = nullptr) {
     const I3<F> ellipsoidToMesh = MultInverse(ell, mesh);
     I3<F> m2u = Inverse(ellipsoidToMesh);
     // for WorldPayload: the inverse of the rounded meshToEllipsoid
     if (backOut) *backOut = Inverse(m2u);
     ScaleRows(m2u, invRadii);
+    if constexpr (kSpheres) {
+        const F zero = Zero(F{}), one = K(1.0f, zero);
+        const auto round = zero < *radius;
+        const I3<F> same = Diagonal(V3<F>{one, one, one});
+        for (int a = 0; a < 3; ++a) m2u.r.c[a] = Select3(round, same.r.c[a], m2u.r.c[a]);
+        m2u.t = Select3(round, same.t, m2u.t);
+        if (backOut) backOut->t = Select3(round, ellipsoidToMesh.t, backOut->t);
+    }
     return m2u;
+}
+template <bool kSpheres = false, class F>
+TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3<F> &mesh, I3<F> *backOut = nullptr, const F *radius = nullptr) {
+    const F one = K(1.0f, rad.x);
+    return MakeMeshToUnitInv<kSpheres>(ell, V3<F>{one / rad.x, one / rad.y, one / rad.z}, mesh, backOut, radius);
 }
 
 // FV's SSphereMeshCollide::CollideTriangle on unit-space vertices, operation for operation
@@ -117,20 +127,37 @@ TW_EXL_GENERIC I3<F> MakeMeshToUnit(const I3<F> &ell, const V3<F> &rad, const I3
 // normal from sqrt(distance)), else the FACE. On FV's unit-space vertices the decisions and the
 // unit-space payload are FV's bits. Masks: face, feat (a contact each); outputs P, N, Sep, K = n in
 // unit space.
-// kSpheres: some shapes are FV's spheres. FV tests those in the mesh's metres with the triangle's stored normal, which its
-// merge compares too (K). The metres show at the end vertex: the endpoint-B form compares a distance with a squared radius
-// and takes its root, so it depends on the unit. N is not a unit vector there, and FV leaves a sphere's like that
-// (WorldPayload). A sphere of more than a metre so takes corners beyond its surface, of the triangles that FV asks it about:
-// those whose box in the mesh's axes meets the sphere's (the cube around it in its own axes, taken into the mesh's).
+// kSpheres: some shapes are FV's spheres. FV tests those in the mesh's metres and axes, with the triangle's stored normal,
+// about the sphere's centre: the same operations with that centre and radius in place of 0 and 1 (vu: the mesh's corners,
+// MakeMeshToUnitInv). Two triangles that share an edge so give contacts whose last digits, and with them their order in
+// the response, are FV's. The metres also show at the end vertex: the endpoint-B form compares a distance with a squared
+// radius and takes its root. N is not a unit vector there, and FV leaves a sphere's like that (WorldPayload). A sphere of
+// more than a metre so takes corners beyond its surface, of the triangles that FV asks it about: those whose box in the
+// mesh's axes meets the sphere's (the cube around it in its own axes, taken into the mesh's).
 template <class F>
 struct SphereTriangle {
     F radius;            // in metres; 0: the shape is an ellipsoid, and the rest is not read
-    V3<F> n, stored;     // the triangle's stored normal in unit space, and as it is
-    M3<F> toUnit;        // the mesh's axes in unit space
+    I3<F> toMesh;        // the sphere's place in the mesh
+    V3<F> normal;        // the triangle's stored normal
 };
 template <class F>
-TW_EXL_GENERIC SphereTriangle<F> SphereTriangleOf(const I3<F> &meshToUnit, const F &radius, const V3<F> &stored) {
-    return {radius, Scale(TDir(meshToUnit.r, stored), radius), stored, meshToUnit.r};
+TW_EXL_GENERIC SphereTriangle<F> SphereTriangleOf(const I3<F> &back, const F &radius, const V3<F> &stored) {
+    return {radius, back, stored};
+}
+// Whether the box of a triangle (its corners in the mesh) misses that of a sphere, along the mesh's axes. turn: the sphere's axes there.
+template <class F>
+TW_EXL_GENERIC auto BoxMissesSphere(const V3<F> v[3], const V3<F> &centre, const F &radius, const M3<F> &turn) {
+    const F zero = Zero(F{});
+    const V3<F> at[3] = {Sub(v[0], centre), Sub(v[1], centre), Sub(v[2], centre)};
+    auto apart = zero < zero;
+    for (int a = 0; a < 3; ++a) {
+        const V3<F> own = Row(turn, a), p = {Component(at[0], a), Component(at[1], a), Component(at[2], a)};
+        const F half = radius * (Max(own.x, zero - own.x) + Max(own.y, zero - own.y) + Max(own.z, zero - own.z));
+        const auto above = (half < p.x) & (half < p.y) & (half < p.z);
+        const auto below = (half < zero - p.x) & (half < zero - p.y) & (half < zero - p.z);
+        apart = apart | above | below;
+    }
+    return apart;
 }
 template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kCollisionDistance, B *face, B *feat, V3<F> *P, V3<F> *N, V3<F> *Sep, V3<F> *Kn,
@@ -141,17 +168,21 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     const V3<F> nr = UnitNormal(vu, &lenSq);
     B und = eps < lenSq;
     const F invLen = one / Sqrt(lenSq);
+    V3<F> centre = {zero, zero, zero};
+    F reach = one, reachSq = one;
     V3<F> n = {nr.x * invLen, nr.y * invLen, invLen * nr.z};
     if constexpr (kSpheres) {
         const B round = zero < sphere->radius;
-        n = {Select(round, sphere->n.x, n.x), Select(round, sphere->n.y, n.y), Select(round, sphere->n.z, n.z)};
+        n = Select3(round, sphere->normal, n);
         und = und | round;
+        centre = Select3(round, sphere->toMesh.t, centre);
+        reach = Select(round, sphere->radius, one);
+        reachSq = reach * reach;
     }
-    const V3<F> z3 = {zero, zero, zero};
-    const F pd = Dot(Sub(z3, vu[0]), n);
-    und = AndNot(AndNot(und, one < pd), pd < zero);
-    const F edgeReach = Sqrt(Max(one - pd * pd, zero));
-    const V3<F> proj = Add(z3, Scale(n, -pd));
+    const F pd = Dot(Sub(centre, vu[0]), n);
+    und = AndNot(AndNot(und, reach < pd), pd < zero);
+    const F edgeReach = Sqrt(Max(reachSq - pd * pd, zero));
+    const V3<F> proj = Add(centre, Scale(n, -pd));
     B fe = none, cont = none, endB = none;
     V3<F> fpt = {zero, zero, zero};
     F minD = zero;
@@ -186,62 +217,53 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     }
     *face = und & (zero < pd);
     // features: FV's EmitFeature (squared distance tests) or EmitEndpointB (distance tests, sqrt(d))
-    const V3<F> toC = Sub(z3, fpt);
+    const V3<F> toC = Sub(centre, fpt);
     const F dSq = Dot(toC, toC);
     const F d = Sqrt(dSq);
-    const B okF = AndNot(AndNot(AndNot(fe, endB), cont & (one < dSq)), AndNot(fe, minD < dSq));
-    F unit = one, inUnits = d;   // of the endpoint-B form: the radius it takes for 1, and the distance in it
+    const B okF = AndNot(AndNot(AndNot(fe, endB), cont & (reachSq < dSq)), AndNot(fe, minD < dSq));
+    B okB = AndNot(AndNot(endB, reachSq < d), AndNot(endB, minD < d));
     if constexpr (kSpheres) {
-        unit = Select(zero < sphere->radius, sphere->radius, one);
-        inUnits = d / unit;
-    }
-    B okB = AndNot(AndNot(endB, unit < d), AndNot(endB, minD < d));
-    if constexpr (kSpheres) {
-        const B beyond = okB & (one < d);
-        if (Bits(beyond)) {
-            for (int a = 0; a < 3; ++a) {   // along a mesh axis, both sides over the squared radius
-                const V3<F> &axis = sphere->toUnit.c[a];
-                const F half = Max(axis.x, zero - axis.x) + Max(axis.y, zero - axis.y) + Max(axis.z, zero - axis.z);
-                const F at[3] = {Dot(vu[0], axis), Dot(vu[1], axis), Dot(vu[2], axis)};
-                const B above = (half < at[0]) & (half < at[1]) & (half < at[2]);
-                const B below = (half < zero - at[0]) & (half < zero - at[1]) & (half < zero - at[2]);
-                okB = AndNot(okB, beyond & (above | below));
-            }
-        }
+        const B beyond = okB & (reach < d);
+        if (Bits(beyond)) okB = AndNot(okB, beyond & BoxMissesSphere(vu, centre, reach, sphere->toMesh.r));
     }
     *feat = okF | okB;
-    const F dd = Select(endB, Sqrt(inUnits), d);
+    const F dd = Select(endB, Sqrt(d), d);
     const F inv = one / dd;
     const V3<F> normal = Scale(toC, inv);
-    const V3<F> pen = Scale(toC, (dd - one) * inv);
+    const V3<F> pen = Scale(toC, (dd - reach) * inv);
     const F along = Dot(pen, n);
     const B f = *face;
     *P = {Select(f, proj.x, fpt.x), Select(f, proj.y, fpt.y), Select(f, proj.z, fpt.z)};
     *N = {Select(f, n.x, normal.x), Select(f, n.y, normal.y), Select(f, n.z, normal.z)};
-    const F sepS = Select(f, pd - one, along);
+    const F sepS = Select(f, pd - reach, along);
     *Sep = Scale(n, sepS);
     *Kn = n;
-    if constexpr (kSpheres) {
-        const B round = zero < sphere->radius;
-        *Kn = {Select(round, sphere->stored.x, n.x), Select(round, sphere->stored.y, n.y), Select(round, sphere->stored.z, n.z)};
-    }
 }
 
 // The unit-space contact back to world through FV's maps, FV's bits: c2w = D(rad) back mesh, n2w = D(1 / rad) back mesh
 // (exact::MakeFrameFv; back = the inverse of the rounded meshToEllipsoid), P = c2w P, Sep = c2w.r Sep, N = normalize(n2w.r N).
 // Left out: the diagonal factors' zero terms (they add +-0) and n2w's translation (FV does not use it).
-// kSpheres: as for UnitContact, *radius: SphereTriangle::radius.
+// kSpheres: a sphere's contact (*radius > 0) is in the mesh's coordinates (UnitContact), and FV only takes it to the world.
 template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void WorldPayloadWith(const M3<F> &c2w, const M3<F> &n2w, const I3<F> &mesh, const V3<F> &backT, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,
                                      float kDirEpsSq, V3<F> *Pw, V3<F> *Nw, V3<F> *Sw, const F *radius = nullptr) {
-    *Pw = Add(TDir(c2w, P), TPoint(mesh, backT));
-    *Nw = NormalizeSel<F, B>(TDir(n2w, N), kDirEpsSq);
-    if constexpr (kSpheres) {   // FV's length of an endpoint-B normal; the others are unit vectors but for rounding
-        const F lenSq = Dot(N, N), one = K(1.0f, lenSq);
-        const F off = Max(lenSq - one, one - lenSq);
-        *Nw = Scale(*Nw, Select(Zero(F{}) < *radius & K(1.0e-5f, lenSq) < off, Sqrt(lenSq), one));
+    if constexpr (kSpheres) {
+        const F zero = Zero(F{});
+        const B round = zero < *radius;
+        M3<F> places, normals;
+        for (int a = 0; a < 3; ++a) {
+            places.c[a] = Select3(round, mesh.r.c[a], c2w.c[a]);
+            normals.c[a] = Select3(round, mesh.r.c[a], n2w.c[a]);
+        }
+        *Pw = Add(TDir(places, P), Select3(round, mesh.t, TPoint(mesh, backT)));
+        const V3<F> normal = TDir(normals, N);
+        *Nw = Select3(round, normal, NormalizeSel<F, B>(normal, kDirEpsSq));
+        *Sw = TDir(places, Sep);
+    } else {
+        *Pw = Add(TDir(c2w, P), TPoint(mesh, backT));
+        *Nw = NormalizeSel<F, B>(TDir(n2w, N), kDirEpsSq);
+        *Sw = TDir(c2w, Sep);
     }
-    *Sw = TDir(c2w, Sep);
 }
 template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void WorldPayload(const I3<F> &mesh, const I3<F> &back, const V3<F> &r, const V3<F> &ir, const V3<F> &P, const V3<F> &N, const V3<F> &Sep,

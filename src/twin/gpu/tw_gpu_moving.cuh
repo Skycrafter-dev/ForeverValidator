@@ -103,7 +103,7 @@ __device__ __noinline__ int FindNear(const model::MovingBlocks &blocks, const Ca
 #pragma unroll 1
     for (int k = 0; k < 8; ++k) {
         bool ok = true;
-        shapes[k].world = ShapePose(car, carIso, s.absorb, k);
+        shapes[k].world = ShapePose<Hang::Any>(car, carIso, s.absorb, k);
         const Box box = ShapeBoxT<false>(car, k, shapes[k].world, ok);
         shapes[k].rad = V3{car.rad[k][0], car.rad[k][1], car.rad[k][2]};
         shapes[k].sphere = car.sphere[k];

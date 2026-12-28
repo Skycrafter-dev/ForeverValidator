@@ -2,8 +2,10 @@
 //   sort     RespSortOrder gives the order of CHmsCollisionBuffer::SortForCollisionResponse, full ties included (a wheel on
 //            two coplanar surfaces: the last contact names the wheel's material and block);
 //   payload  the noise narrow phase's way back to world (noise::WorldPayload) gives the bits of FV's composed maps;
-//   spheres  a round shape and a triangle, anywhere around it, touch where GmCollision_Sphere_Mesh says: one of more than a
-//            metre takes corners beyond its surface, of the triangles whose box meets its own;
+//   spheres  a round shape and a triangle, anywhere around it, touch where GmCollision_Sphere_Mesh says, with its bits (two
+//            triangles that share an edge touch at one point: the last digit of the normal decides which contact comes
+//            first); one of more than a metre takes corners beyond its surface, of the triangles whose box meets its own;
+//   hanging  a body shape that hangs on another one is in the world where the game's two steps put it, to the bit;
 //   levers   a contact's impulse turns the car with the game's lever (world positions rounded at map coordinates);
 //   turning  a body that a map gave another tuning during the race turns as fast as the first one allows, and an impulse on it
 //            is held to the new one's limit.
@@ -16,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "car_tuning.h"
 #include "cc_lanes.h"
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/geometry/gm_surface.h"
@@ -23,6 +26,8 @@
 #include "forces.h"
 #include "impulse.h"
 #include "response.h"
+#include "simulation/backends/cuda/cuda_static_configuration.h"
+#include "tw_collide.h"
 #include "tw_exact_fast.h"
 #include "tw_moving_collide.h"
 
@@ -116,7 +121,7 @@ void TestPayload() {
         std::memcpy(&ell.t, at, sizeof at);
         std::memcpy(&iso, mesh, sizeof mesh);
         const L::V3<float> r = {radii[0], radii[1], radii[2]}, ir = {1.0f / r.x, 1.0f / r.y, 1.0f / r.z};
-        tw::collide_c::noise::MakeMeshToUnitInv<float>(ell, ir, iso, &back);
+        tw::collide_c::noise::MakeMeshToUnitInv(ell, ir, iso, &back);
         const tw::exact::V p = {unit(random), unit(random), unit(random)}, n = {unit(random), unit(random), unit(random)},
                            s = {0.05f * n.x, 0.05f * n.y, 0.05f * n.z};
         L::V3<float> pw, nw, sw;
@@ -151,10 +156,11 @@ void TestSpheres() {
     };
     int touches = 0, beyond = 0, differ = 0;
     for (int round = 0; round < 200000; ++round) {
-        const float radius = 1.65f + 1.35f * unit(random);
+        const float radius = round % 2 == 0 ? 1.65f + 1.35f * unit(random) : 0.4f + 0.2f * unit(random);   // (wheels are of the second kind)
         const GmIso4 meshIso = place(0.0f), sphereIso = place(1.5f * radius);
+        const float size = 1.25f * radius;
         std::vector<GmVec3> corners;
-        for (int c = 0; c < 3; ++c) corners.push_back({2.0f * unit(random), 2.0f * unit(random), 2.0f * unit(random)});
+        for (int c = 0; c < 3; ++c) corners.push_back({size * unit(random), size * unit(random), size * unit(random)});
         GmSurfMeshTriangle triangle;
         triangle.vertexIndex = {0u, 1u, 2u};
         GmSurfMesh mesh;
@@ -194,11 +200,11 @@ void TestSpheres() {
         tw::collide_c::noise::WorldPayload<float, bool, true>(frame.mesh, frame.back, shape.rad, shape.irad, touch.P, touch.N, touch.Sep,
                                                               tw::exact::kDirEpsSq, &P, &N, &S, &shape.sphere);
         const GmCollision &contact = found.GetCollision(0u);
-        const auto near = [](const M::V3 &a, const GmVec3 &b, float within) {
-            return std::fabs(a.x - b.x) < within && std::fabs(a.y - b.y) < within && std::fabs(a.z - b.z) < within;
-        };
-        Check(near(P, contact.contactPoint, 2.0e-3f), "a sphere's contact point = the game's", round);
-        Check(near(N, contact.impulseNormal, 5.0e-3f), "a sphere's contact normal = the game's", round);
+        const auto same = [](const M::V3 &a, const GmVec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+        Check(same(P, contact.contactPoint), "a sphere's contact point = the game's bits", round);
+        Check(same(N, contact.impulseNormal), "a sphere's contact normal = the game's bits", round);
+        Check(same(S, contact.separation), "a sphere's push-out = the game's bits", round);
+        Check(same(touch.K, contact.extraNegated), "the normal that the merge compares = the game's bits", round);
         const float x = contact.contactPoint.x - sphereIso.translation.x, y = contact.contactPoint.y - sphereIso.translation.y,
                     z = contact.contactPoint.z - sphereIso.translation.z;
         beyond += std::sqrt(x * x + y * y + z * z) > 1.01f * radius;
@@ -209,6 +215,65 @@ void TestSpheres() {
 
 // One wheel contact far from the map's origin: the change of the angular velocity against the game's operations
 // (AddVehicleImpulse: world point minus world centre of mass, both rounded), and against the unrounded lever, which must differ.
+// The SnowCar's body: two shapes on a third, then the wheels.
+// wheelsFirst: the order of the shapes, as in two of the game's cars (else the bodies come first)
+void TestHanging(bool wheelsFirst) {
+    using forevervalidator::simulation::CudaVehicleCollisionShape;
+    const float centres[7][3] = {{0.0f, 0.702f, -0.401549f}, {0.002096f, -0.202838f, 1.60845f}, {0.002097f, -0.134363f, -1.11676f},
+                                 {-0.793f, 0.329765f, 1.32764f}, {0.788812f, 0.329765f, 1.32764f}, {0.789f, 0.33f, -1.4f}, {-0.793f, 0.33f, -1.4f}};
+    const std::uint32_t bodies[7] = {2u, 0u, 1u, 3u, 4u, 5u, 6u}, wheels4[7] = {6u, 4u, 5u, 0u, 1u, 2u, 3u};
+    const std::uint32_t *const order = wheelsFirst ? wheels4 : bodies;
+    const std::uint32_t wheel[7] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u, 0u, 3u, 2u};
+    CudaVehicleCollisionShape shapes[7]{};
+    struct { GmIso4 restSurfacePose; } wheels[4]{};
+    for (std::uint32_t i = 0u; i < 7u; ++i) {
+        CudaVehicleCollisionShape &shape = shapes[i];
+        shape.localPose.SetIdentity();
+        shape.localPose.translation = {centres[i][0], centres[i][1], centres[i][2]};
+        shape.parentShapeIndex = i == 1u || i == 2u ? 0u : UINT32_MAX;
+        shape.bodyPose = shape.localPose;
+        if (shape.parentShapeIndex == 0u) shape.bodyPose.SetMult(shape.localPose, shapes[0].bodyPose);
+        shape.wheelIndex = wheel[i];
+        if (wheel[i] != UINT32_MAX) wheels[wheel[i]].restSurfacePose = shape.localPose;
+        shape.traversalOrder = order[i];
+        shape.surfaceType = static_cast<std::uint32_t>(i < 3u ? GmSurf::EGmSurfType::Ellipsoid : GmSurf::EGmSurfType::Sphere);
+        shape.localBounds.halfExtents = i < 3u ? GmVec3{1.1f, 0.5f, 1.2f} : GmVec3{0.33f, 0.33f, 0.33f};
+    }
+    tw::collide::CarShapes car;
+    Check(tw::fv::TakeShapes(shapes, 7u, wheels, car) == nullptr, "a car whose shapes hang on others is taken", 0);
+    Check(car.hanging == (wheelsFirst ? 0x30u : 3u), "which shapes hang on others", 0);
+    std::mt19937 random(19u);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f), place(0.0f, 2000.0f);
+    int twoSteps = 0;
+    for (int round = 0; round < 20000; ++round) {
+        float quat[4] = {unit(random), unit(random), unit(random), unit(random)};
+        const float size = std::sqrt(quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]);
+        for (float &q : quat) q /= size;
+        const float pos[3] = {place(random), 0.1f * place(random), place(random)}, absorb[4] = {};
+        const tw::model::M3 R = tw::model::rot_from_quat(quat);
+        GmIso4 body;
+        body.rotation.basisX = {R.c0.x, R.c0.y, R.c0.z};
+        body.rotation.basisY = {R.c1.x, R.c1.y, R.c1.z};
+        body.rotation.basisZ = {R.c2.x, R.c2.y, R.c2.z};
+        body.translation = {pos[0], pos[1], pos[2]};
+        tw::collide::ShapePose poses[8];
+        tw::collide::ShapePoses(car, pos, quat, absorb, poses);
+        for (std::uint32_t i = 0u; i < 7u; ++i) {
+            GmIso4 on = body, world, once;
+            if (shapes[i].parentShapeIndex == 0u) on.SetMult(shapes[0].localPose, body);
+            world.SetMult(shapes[i].localPose, on);
+            once.SetMult(shapes[i].bodyPose, body);
+            const tw::collide::Iso &got = poses[order[i]].world;
+            const float want[12] = {world.rotation.basisX.x, world.rotation.basisX.y, world.rotation.basisX.z, world.rotation.basisY.x,
+                                    world.rotation.basisY.y, world.rotation.basisY.z, world.rotation.basisZ.x, world.rotation.basisZ.y,
+                                    world.rotation.basisZ.z, world.translation.x,     world.translation.y,     world.translation.z};
+            for (int j = 0; j < 12; ++j) Check((j < 9 ? got.r[j] : got.t[j - 9]) == want[j], "a shape's place in the world = FV's bits", round);
+            twoSteps += once.translation.x != world.translation.x;
+        }
+    }
+    Check(twoSteps > 1000, "the two steps round otherwise than one", twoSteps);
+}
+
 void TestLevers() {
     using namespace tw::model;
     std::mt19937 random(11u);
@@ -304,12 +369,14 @@ int main() {
     TestSort();
     TestPayload();
     TestSpheres();
+    TestHanging(false);
+    TestHanging(true);
     TestLevers();
     TestTurning();
     if (failures != 0) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;
     }
-    std::puts("twin contacts: order, world payload, spheres, levers and turning are the game's");
+    std::puts("twin contacts: order, world payload, spheres, hanging shapes, levers and turning are the game's");
     return 0;
 }

@@ -121,7 +121,7 @@ void RunReplay(const std::string &packDir, const std::string &path, std::uint32_
     if (!world || !tw::step::ParsePolicy(pol, &spec)) { std::printf("%s: compile failed\n", name.c_str()); return; }
     const tx::TwinWorld &w = *world.Value();
     auto imported = tx::TwinImportState(w, handoff.Value());
-    auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 2610u, maxTicks);
+    auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), w.Internal().timeline.prestartMs + 10u, maxTicks);
     if (!imported || !stream || !w.Internal().packs) { std::printf("%s: import/controls failed\n", name.c_str()); return; }
     const tw::fv::TwinWorldPacks &packs = *w.Internal().packs;
     tw::collide_c::CcCollision cstage;

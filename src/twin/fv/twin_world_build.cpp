@@ -229,6 +229,8 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorld(const TwinWorldSource &src
         impl->info.mapName = label.mapName;
         impl->info.carPackReady = true;
         impl->info.worldPackReady = true;
+        impl->timeline.prestartMs = src.prestartMs;
+        impl->timeline.enableRaceAfterMs = static_cast<std::int32_t>(src.prestartMs);
         impl->model.policy = twin::internal::ToStepPolicy(policy);
         impl->model.car = &packs->car;
         impl->model.clips = packs->Clips();
@@ -268,6 +270,7 @@ std::shared_ptr<const twin::TwinWorld> BuildTwinWorldFromSandbox(const foreverva
     TwinWorldSource src;
     if (!TwinWorldSourceFromSession(*session, *definition, *clone, &src, diag)) return nullptr;
     src.collision = collision;
+    src.prestartMs = Access::PrestartMs(loaded);
     return BuildTwinWorld(src, policy, label, diag);
 }
 

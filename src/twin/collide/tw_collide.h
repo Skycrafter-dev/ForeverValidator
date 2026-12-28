@@ -40,6 +40,7 @@
 #include "tw_accel.h"
 #include "tw_car_query.h"
 #include "tw_exact_fast.h"
+#include "tw_math_config.h"
 #include "tw_patches.h"
 #include "tw_world_pack.h"
 
@@ -65,6 +66,14 @@ struct CarShapes {
     std::uint32_t count = 8u;
     CarShape shape[8];
     Iso wheelRest[4];        // FV wheel restSurfacePose (car frame), canonical wheel order
+    // Shape k hangs on another body shape (bit k of `hanging`; the cars of the other six environments): FV puts that shape into
+    // the world first and this one into it, which rounds its centre twice. parent: the other's centre in the car's axes;
+    // onParent: this one's centre from there. (bodyPose stays the whole way to the car.)
+    // In the game's seven cars these are among shapes 0 to 2 (body first) or 4 and 5 (wheels first); the GPU code relies on it.
+    TW_HD static constexpr bool MayHang(int k) { return k < 6 && k != 3; }
+    std::uint32_t hanging = 0u;
+    float parent[8][3] = {};
+    float onParent[8][3] = {};
     float sphere[8] = {};    // the radius of a shape that is a sphere to FV (cc_lanes.h UnitContact), 0 of an ellipsoid
     // How far shape k meets triangles, in radii: FV's sphere takes a corner past an edge's end up to its squared radius
     // away (cc_lanes.h UnitContact), so one of more than a metre reaches beyond itself.
@@ -73,6 +82,16 @@ struct CarShapes {
         for (const float radius : sphere)
             if (radius > 0.0f) return true;
         return false;
+    }
+    // Shape k's pose on what it hangs on, and (base) where that is on the car: 0 when that is the car itself.
+    TW_HD Iso OnParent(int k, float base[3]) const {
+        Iso pose = shape[k].wheel >= 0 ? wheelRest[shape[k].wheel] : shape[k].bodyPose;
+        for (int a = 0; a < 3; ++a) {
+            const bool hangs = (hanging >> k & 1u) != 0u;
+            base[a] = hangs ? parent[k][a] : 0.0f;
+            if (hangs) pose.t[a] = onParent[k][a];
+        }
+        return pose;
     }
 };
 
@@ -241,7 +260,7 @@ private:
     mutable std::atomic<std::uint64_t> frameMismatches_{0};   // checkFrames test mode
     mutable std::atomic<std::uint64_t> setupMismatches_{0};   // checkSetup test mode
     struct LaneConsts {   // the 8 shapes' constants, SoA (lane = shape)
-        alignas(32) float lr[9][8], lt[3][8], rad[3][8], touch[8], r2[3][8], rmax[8], rmin[8], ratio[8];
+        alignas(32) float lr[9][8], lt[3][8], base[3][8], rad[3][8], touch[8], r2[3][8], rmax[8], rmin[8], ratio[8];
         int wheel[8];
     } lane_{};
     void LaneShapes(const float pos[3], const float quat[4], const float absorb[4], ShapePose shapes[8], Box3 q[8], Box3 *u, float wr[9][8],

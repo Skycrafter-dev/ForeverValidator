@@ -124,6 +124,7 @@ bool CollisionPacks::Upload(const world::WorldPackView &view, const collide::Car
         !d->iso.Put(h.iso.data(), sizeof(float) * h.iso.size(), error) ||
         !d->outRec.Put(h.outRec.data(), sizeof(OutRecG) * h.outRec.size(), error))
         return false;
+    storedNormals |= h.car.hanging != 0u;   // (DevWorld::normals also chooses DetectSized)
     for (const float radius : h.car.sphere) storedNormals |= radius > 0.0f;
     if (storedNormals) {
         std::vector<float> normals;

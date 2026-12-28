@@ -22,7 +22,7 @@ namespace forevervalidator::experimental::twin {
 struct TwinWorld::Impl {
     TwinWorldInfo info;
     tw::step::Model model;            // points into `packs`
-    tw::race::TwTimeline timeline;    // FV sandbox defaults: 10 ms ticks, 2600 ms prestart
+    tw::race::TwTimeline timeline;    // 10 ms ticks and the loaded scenario's countdown (2600 ms in the game)
     // World package (M2), CarForceConsts + WaterZone (M4), TwRaceMap, import
     // context; built by tw::fv::BuildTwinWorld (src/twin/fv/twin_world_build.h).
     // Null for a world built without FV (tests): the engine then reports
