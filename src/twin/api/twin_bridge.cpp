@@ -11,6 +11,7 @@
 #include <forevervalidator/experimental/twin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -38,6 +39,8 @@ PhysicsSandboxError BridgeError(std::string diagnostic) {
 struct Body {
     float pos[3];
 };
+
+constexpr double kNearBest = 1.05;   // the steer moves the smallest edit is chosen from
 
 double Gap(const PhysicsSandboxCarState &f, const Body &t) {
     const double x = double(f.position.x) - t.pos[0], y = double(f.position.y) - t.pos[1], z = double(f.position.z) - t.pos[2];
@@ -247,6 +250,7 @@ private:
         const auto useThreads = [&](std::uint32_t wanted) {
             if (wanted == threads) return;
             threads = wanted;
+            if (clones_.size() >= threads) clones_.erase(clones_.begin() + (threads - 1u), clones_.end());
             while (clones_.size() + 1u < threads) {
                 auto c = ClonePhysicsSandbox(box_);
                 if (!c) break;
@@ -254,7 +258,6 @@ private:
             }
             boxes.assign(1u, &box_);
             for (auto &c : clones_) boxes.push_back(&c);
-            if (boxes.size() > threads) boxes.resize(threads);
         };
         struct Cand {
             Controls c;
@@ -287,6 +290,7 @@ private:
                 c.steering = ctl[t - 1u].steering;
                 cands.push_back({c, std::fabs(double(c.steering) - ctl[t].steering), 1});
             }
+            const std::size_t steerEnd = cands.size();
             for (int g = 0; g < 2; ++g) {
                 auto gate = [g](const Controls &c) { return g == 0 ? c.gateA : c.gateB; };
                 bool near = false;
@@ -300,36 +304,52 @@ private:
                 cands.push_back({c, 10.0, 2});
             }
             const std::uint32_t end = std::min(n, t + o.lookTicks);
-            auto work = [&](std::size_t tid) {
-                PhysicsSandbox &box = *boxes[tid];
-                for (std::size_t i = tid; i < cands.size(); i += boxes.size()) {
-                    if (!box.RestoreState(state)) continue;
-                    double acc = 0.0;
-                    bool ok = true;
-                    for (std::uint32_t k = t; k < end; ++k) {
-                        auto view = Access::AdvanceTickWithControls(box, k == t ? cands[i].c : ctl[k]);
-                        if (!view) {
-                            ok = false;
-                            break;
+            const double ticks = end - t;
+            // Scores cands[first..last); a candidate stops when it is past `limit` (as a score), which can only become
+            // smaller: whatever it does then, it is not chosen and changes no choice.
+            std::atomic<double> limit{1e300};
+            const auto scoreRange = [&](std::size_t first, std::size_t last, double overBest) {
+                std::atomic<std::size_t> next{first};
+                auto work = [&](std::size_t tid) {
+                    PhysicsSandbox &box = *boxes[tid];
+                    for (std::size_t i; (i = next.fetch_add(1u)) < last;) {
+                        if (!box.RestoreState(state)) continue;
+                        double acc = 0.0;
+                        bool ok = true;
+                        for (std::uint32_t k = t; ok && k < end; ++k) {
+                            auto view = Access::AdvanceTickWithControls(box, k == t ? cands[i].c : ctl[k]);
+                            if (view) {
+                                const double g = Gap(view.Value().car, target[k]);
+                                acc += g * g;
+                            }
+                            ok = view && !(std::sqrt(acc / ticks) > limit.load(std::memory_order_relaxed));
                         }
-                        const double g = Gap(view.Value().car, target[k]);
-                        acc += g * g;
+                        if (!ok) continue;
+                        cands[i].score = std::sqrt(acc / ticks);
+                        const double mine = cands[i].score * overBest;
+                        for (double now = limit.load(); mine < now && !limit.compare_exchange_weak(now, mine);) {}
                     }
-                    if (ok) cands[i].score = std::sqrt(acc / (end - t));
-                }
+                };
+                forevervalidator::simulation::RunOnThreads(std::min(boxes.size(), last - first), work);
             };
-            forevervalidator::simulation::RunOnThreads(boxes.size(), work);
+            scoreRange(0u, 1u, 1.0);   // no edit
             const double base = cands[0].score;
             const Cand *best = nullptr;
             double bestSteer = base;
+            // the steer moves: one is chosen only when the best of them beats no edit by the margin, and then only from
+            // those within kNearBest of the best
+            limit = base * std::max(1.0, (1.0 - o.margin) * kNearBest);
+            if (steerEnd > 1u && base > 0.0) scoreRange(1u, steerEnd, kNearBest);
             for (const auto &cd : cands)
                 if ((cd.kind == 0 || cd.kind == 1) && cd.score < bestSteer) bestSteer = cd.score;
             if (bestSteer < base * (1.0 - o.margin)) {
-                const double lim = bestSteer * 1.05;
+                const double lim = bestSteer * kNearBest;
                 for (const auto &cd : cands)
                     if ((cd.kind == 0 || cd.kind == 1) && cd.score <= lim && (!best || cd.cost < best->cost)) best = &cd;
             }
             const double ref = best ? best->score : base;
+            limit = ref * (1.0 - o.pedalMargin);
+            if (steerEnd < cands.size() && ref > 0.0) scoreRange(steerEnd, cands.size(), 1.0);
             for (const auto &cd : cands)
                 if (cd.kind == 2 && cd.score < ref * (1.0 - o.pedalMargin) && (!best || best->kind != 2 || cd.score < best->score)) best = &cd;
             if (best) {
