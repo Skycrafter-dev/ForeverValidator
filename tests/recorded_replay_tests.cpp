@@ -35,9 +35,25 @@ struct RecordedReplay {
     MapWorld world;
     // Only the map's own file (in the folder Tracks) has all of the map.
     bool playerMapFile = false;
+    // The reference engine needs a minute for it.
+    bool slow = false;
 };
 
 constexpr RecordedReplay Replays[] = {
+        // Maps that say they are larger than their decoration. The game gives
+        // them the decoration's size.
+        {"map-size-accepted.Replay.Gbx",
+         "a map with a size of its own and all blocks in the game's",
+         MapWorld::TMUnlimiter13},
+        {"map-size-blocks-removed.Replay.Gbx",
+         "a road that goes on where the game removes the blocks",
+         MapWorld::TMUnlimiter13},
+        {"map-size-first-block-outside.Replay.Gbx",
+         "a map that the game ends on, as it can not place the first block",
+         MapWorld::TMUnlimiter},
+        {"map-size-only.Replay.Gbx",
+         "the game's own rules in a size that the game does not give a map",
+         MapWorld::GameInMapSize},
         {"puzzle.Replay.Gbx", "a race on a Puzzle map", MapWorld::Game},
         {"recorded-countdown.Replay.Gbx",
          "a countdown some ticks longer than the validation's, on a slope",
@@ -143,7 +159,7 @@ constexpr RecordedReplay Replays[] = {
         // triggers waited for a frame only show together.
         {"tmunlimiter-20-early-other-car.Replay.Gbx",
          "triggers that turn the Bay car into the Island and Coast cars",
-         MapWorld::Game},
+         MapWorld::Game, false, true},
         {"tmunlimiter-20-other-tuning.Replay.Gbx",
          "a trigger that gives a car in the air another tuning",
          MapWorld::Game},
@@ -228,6 +244,8 @@ constexpr FollowedStart FollowedStarts[] = {
 // The replays that TmForever 2.11.26 validates by itself (/validatepath). It
 // finds all others invalid, so what they need has to be said.
 constexpr const char *AcceptedByGame[] = {
+        // All blocks lie in the size that the game gives the map.
+        "map-size-accepted.Replay.Gbx",
         "tmunlimiter-04-other-environments.Replay.Gbx",
         "tmunlimiter-13-terrain.Replay.Gbx",
 };
@@ -238,6 +256,12 @@ struct ExpectedVerdict {
 };
 
 constexpr ExpectedVerdict Caveats[] = {
+        {"map-size-blocks-removed.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter","version":"1.3"}])"},
+        {"map-size-first-block-outside.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter"}])"},
+        {"map-size-only.Replay.Gbx",
+         R"([{"kind":"map_world","world":"tmunlimiter"}])"},
         {"puzzle.Replay.Gbx", R"([{"kind":"puzzle_map"}])"},
         {"recorded-countdown.Replay.Gbx",
          R"([{"kind":"countdown_length","recorded_ms":2510,"stock_ms":2600}])"},
@@ -914,7 +938,7 @@ bool HoldsCarWithNestedLists(const std::string &packs,
 
 int main(int argc, char **argv) {
     // <replays folder> [maps, or reference|optimized-cpu|sandbox|cuda|hip, and
-    // -1 to -8: an eighth of the replays, so that no test takes long]. cuda and
+    // -1 to -12: a twelfth of the replays, so that no test takes long]. cuda and
     // hip only when named: they need a graphics card.
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
@@ -1002,7 +1026,7 @@ int main(int argc, char **argv) {
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        const std::string eighth = "-" + std::to_string(next++ % 8u + 1u);
+        const std::string share = "-" + std::to_string(next++ % 12u + 1u);
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -1010,9 +1034,9 @@ int main(int argc, char **argv) {
             continue;
         }
         const auto runs = [&](const char *part) {
-            return only.empty() || only == part + eighth;
+            return only.empty() || only == part + share;
         };
-        if (runs("reference")) {
+        if (runs("reference") && !replay.slow) {
             passed = Validates(packs, tracks, replay, bytes,
                                SimulationBackend::Reference) && passed;
         }
@@ -1023,7 +1047,7 @@ int main(int argc, char **argv) {
         for (const auto &[part, backend] :
              {std::pair{"cuda", SimulationBackend::Cuda},
               std::pair{"hip", SimulationBackend::Hip}}) {
-            if (only == part + eighth) {
+            if (only == part + share) {
                 passed = Validates(packs, tracks, replay, bytes, backend) &&
                          passed;
             }

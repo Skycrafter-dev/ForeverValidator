@@ -74,6 +74,7 @@ bool InstallConstructedChallengeZones(
         const ReplaySceneDefinition &scene,
         const std::vector<CGameCtnBlock *> &immediateInitialMobils,
         std::vector<CGameCtnBlock *> *removedInitialBlocks,
+        bool *removesFirstBlock,
         std::vector<CGameCtnBlock *> *createdInitialMobils) {
     removedInitialBlocks->clear();
     createdInitialMobils->clear();
@@ -240,6 +241,7 @@ bool InstallConstructedChallengeZones(
                 // United removes failed non-terrain entries before their
                 // initial mobil can be created or queued.
                 removedInitialBlocks->push_back(block);
+                if (index == 0u) *removesFirstBlock = true;
                 if (challenge.RemoveBlock(block) == 0) {
                     return false;
                 }
@@ -604,6 +606,7 @@ bool BuildReplayChallenge(
     ApplyFieldUnitRemoval(
             *challenge, fieldUnits, authoredByOrdinal, automaticBase);
     std::vector<CGameCtnBlock *> removedInitialBlocks;
+    bool removesFirstBlock = false;
     std::vector<CGameCtnBlock *> immediateInitialMobils;
     for (CGameCtnBlock *block : authored) {
         if (block != nullptr && block->GetType() > EBlockType::Frontier) {
@@ -616,6 +619,7 @@ bool BuildReplayChallenge(
                 scene,
                 immediateInitialMobils,
                 &removedInitialBlocks,
+                &removesFirstBlock,
                 &createdInitialMobils)) {
         return false;
     }
@@ -648,6 +652,7 @@ bool BuildReplayChallenge(
             static_cast<u32>(automaticBase.size()) - rejectedAutomaticBase,
             0u,
             missingBlocks);
+    construction.SetRemovesFirstBlock(removesFirstBlock);
     construction.SetChallenge(std::move(challenge));
     construction.SetRetainedLogicalStartPlacements(
             std::move(logicalStarts));

@@ -110,6 +110,8 @@ public:
     // that. Version 2.0 does not work without the mod, and keeps it.
     void SetWorld(EMapWorld value);
     EMapWorld World() const;
+    // The game gives a map the size of its decoration, whatever the file says.
+    void SetSize(const GmNat3 &value) { size = value; }
     void SetTMUnlimiter(const TMUnlimiterMapSettings &value);
     const TMUnlimiterMapSettings &TMUnlimiter() const;
     // Takes from the file the map was made in what TMUnlimiter 0.6 and 0.7 only

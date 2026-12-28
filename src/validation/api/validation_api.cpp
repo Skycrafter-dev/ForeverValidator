@@ -415,6 +415,7 @@ MapWorld ToPublicMapWorld(EMapWorld world) noexcept {
     case EMapWorld::TMUnlimiter1302: return MapWorld::TMUnlimiter1302;
     case EMapWorld::TMUnlimiter13: return MapWorld::TMUnlimiter13;
     case EMapWorld::TMUnlimiter20: return MapWorld::TMUnlimiter20;
+    case EMapWorld::GameInMapSize: return MapWorld::GameInMapSize;
     case EMapWorld::Game: break;
     }
     return MapWorld::Game;
@@ -426,6 +427,7 @@ EMapWorld FromPublicMapWorld(MapWorld world) noexcept {
     case MapWorld::TMUnlimiter1302: return EMapWorld::TMUnlimiter1302;
     case MapWorld::TMUnlimiter13: return EMapWorld::TMUnlimiter13;
     case MapWorld::TMUnlimiter20: return EMapWorld::TMUnlimiter20;
+    case MapWorld::GameInMapSize: return EMapWorld::GameInMapSize;
     case MapWorld::Game: break;
     }
     return EMapWorld::Game;
@@ -1681,16 +1683,42 @@ bool ReproducesRecording(const ReplayValidationResult &validation) {
 struct MapWorldDifference {
     bool any = false;
     bool blockOutsideMap = false;
+    bool size = false;
 };
+
+bool SameSize(const GmNat3 &left, const GmNat3 &right) {
+    return left.x == right.x && left.y == right.y && left.z == right.z;
+}
+
+// Whether the map says it has another size than its decoration.
+bool HasOwnSize(const ReplayFile &replay, const PreparedAssets &prepared) {
+    const auto decoration =
+            prepared.decorationAssets->DecorationSize(replay.MapInput());
+    return decoration.has_value() &&
+           !SameSize(replay.MapInput().Size(), decoration->gameMapSize);
+}
+
+void SetWorld(EMapWorld world,
+              const PreparedAssets &prepared,
+              CGameCtnReplayMapInput &map) {
+    map.SetWorld(world);
+    if (world != EMapWorld::Game || map.BuiltByTMUnlimiter()) return;
+    if (const auto decoration =
+                prepared.decorationAssets->DecorationSize(map)) {
+        map.SetSize(decoration->gameMapSize);
+    }
+}
 
 MapWorldDifference WorldDifference(
         const CGameCtnReplayChallengeMapPreload &preload,
         const PreparedAssets &prepared,
         const ReplayFile &replay) {
+    const bool size = HasOwnSize(replay, prepared);
     return {preload.WorldsDiffer() ||
                     prepared.allEnvironmentAssets != nullptr ||
-                    replay.MapInput().Clips().Any(),
-            preload.BlockOutsideMap()};
+                    replay.MapInput().Clips().Any() ||
+                    size,
+            preload.BlockOutsideMap(), size};
 }
 
 void SetRecordedDrive(RecordedDrive drive,
@@ -1780,6 +1808,7 @@ struct RaceValidation : ReplayFileValidationResult {
     RaceAssumptions assumed;
     // Valid also with nothing assumed.
     bool validWithoutAssumptions = false;
+    bool gameOpensMap = true;
     std::optional<ReplayInvalidCause> cause;
 };
 
@@ -1954,7 +1983,8 @@ Result<RaceValidation> ValidateInWorld(
     }
     return Result<RaceValidation>::Success(RaceValidation{
             std::move(validation).Value(), std::move(assumed),
-            validWithoutAssumptions, std::move(cause)});
+            validWithoutAssumptions, preload.GameOpensMap(),
+            std::move(cause)});
 }
 
 // Whether TMUnlimiter stored something in the map that only the mod builds.
@@ -1983,7 +2013,7 @@ EMapWorld ExpectedWorld(const ReplayFile &replay,
     }
     if (const auto decoration =
                 prepared.decorationAssets->DecorationSize(map)) {
-        evidence.decorationSize = decoration->mapSize;
+        evidence.decorationSize = decoration->gameMapSize;
     }
     evidence.blockOutsideMap = blockOutsideMap;
     return WorldOfTMUnlimiterVersion(
@@ -2052,6 +2082,7 @@ std::vector<EMapWorld> OtherWorlds(const ReplayFile &replay,
         }
         if (difference.any) worlds.push_back(EMapWorld::TMUnlimiter);
         worlds.push_back(EMapWorld::TMUnlimiter13);
+        if (difference.size) worlds.push_back(EMapWorld::GameInMapSize);
     }
     worlds.erase(std::remove(worlds.begin(), worlds.end(), expected),
                  worlds.end());
@@ -2072,11 +2103,19 @@ Result<RaceValidation> ValidateInRecordedWorld(
         EMapWorld *world) {
     *world = ExpectedWorld(replayFile, prepared);
     CGameCtnReplayMapInput map = replayFile.MapInput();
-    map.SetWorld(*world);
+    SetWorld(*world, prepared, map);
     MapWorldDifference difference;
     Result<RaceValidation> best = ValidateInWorld(
             replayFile, map, route, prepared, identity, options,
             configuration, &difference);
+    if (best && *world == EMapWorld::Game && !best.Value().gameOpensMap) {
+        *world = EMapWorld::TMUnlimiter;
+        map = replayFile.MapInput();
+        SetWorld(*world, prepared, map);
+        tmnf::simulation::ResetGameRandomSequence();
+        best = ValidateInWorld(replayFile, map, route, prepared, identity,
+                               options, configuration, &difference);
+    }
     if (!best) return best;
     if (*world == EMapWorld::TMUnlimiter && !difference.any &&
         !HoldsTMUnlimiterContents(replayFile)) {
@@ -2115,12 +2154,15 @@ Result<RaceValidation> ValidateInRecordedWorld(
     }
     for (const EMapWorld other : others) {
         map = replayFile.MapInput();
-        map.SetWorld(other);
+        SetWorld(other, prepared, map);
         tmnf::simulation::ResetGameRandomSequence();
         Result<RaceValidation> next = ValidateInWorld(
                 replayFile, map, route, prepared, identity, options,
                 configuration, nullptr);
-        if (!next) continue;
+        if (!next ||
+            (other == EMapWorld::Game && !next.Value().gameOpensMap)) {
+            continue;
+        }
         const ReplayValidationResult &result = next.Value().validation;
         if (approximate || ReproducesRecording(result)) {
             *world = other;
@@ -2247,6 +2289,7 @@ std::string TMUnlimiterVersionOf(const ReplayFile &replay, EMapWorld world) {
     case EMapWorld::TMUnlimiter13: return "1.3";
     case EMapWorld::TMUnlimiter1302: return "1.3.0.2";
     case EMapWorld::TMUnlimiter20: return "2.0";
+    case EMapWorld::GameInMapSize: return {};
     case EMapWorld::TMUnlimiter:
     case EMapWorld::Game: break;
     }
@@ -2340,13 +2383,14 @@ std::vector<ValidationCaveat> CaveatsOf(
                 !with.playerFile && recorded.stored.has_value()
                         ? *recorded.stored
                         : replay.MapInput();
-        map.SetWorld(with.world);
+        SetWorld(with.world, prepared, map);
         tmnf::simulation::ResetGameRandomSequence();
         const Result<RaceValidation> run = ValidateInWorld(
                 replay, map, route, prepared, identity, exact, configuration,
                 nullptr, &with.race);
-        return run && run.Value().validation.status ==
-                              ReplayValidationStatus::Valid;
+        return run &&
+               (with.world != EMapWorld::Game || run.Value().gameOpensMap) &&
+               run.Value().validation.status == ReplayValidationStatus::Valid;
     };
     constexpr Kind Kinds[] = {
             Kind::CountdownLength, Kind::MapWorld,       Kind::MapFile,
@@ -4537,10 +4581,10 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
         // in any process, whatever was loaded there before.
         tmnf::simulation::ResetGameRandomSequence();
         CGameCtnReplayMapInput mapInput = replay.MapInput();
-        mapInput.SetWorld(!impl_->options.mapWorld.has_value()
-                                  ? ExpectedWorld(replay, prepared.Value())
-                                  : FromPublicMapWorld(
-                                            *impl_->options.mapWorld));
+        SetWorld(!impl_->options.mapWorld.has_value()
+                         ? ExpectedWorld(replay, prepared.Value())
+                         : FromPublicMapWorld(*impl_->options.mapWorld),
+                 prepared.Value(), mapInput);
         auto preload = std::make_unique<CGameCtnReplayChallengeMapPreload>();
         ReplayChallengePreloadResult preloadResult = preload->Preload(
                 mapInput,
@@ -4587,7 +4631,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::LoadScenarioFile(
             }
             if (usesPlayerMapFile || recorded.world != mapInput.World()) {
                 mapInput = replay.MapInput();
-                mapInput.SetWorld(recorded.world);
+                SetWorld(recorded.world, prepared.Value(), mapInput);
                 session = std::make_unique<ReplaySimulationSession>(
                         impl_->options.backend);
                 tmnf::simulation::ResetGameRandomSequence();

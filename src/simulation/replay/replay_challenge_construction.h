@@ -43,6 +43,11 @@ public:
     u32 AutomaticBaseBlockCount(void) const;
     u32 TerrainModifierBlockCount(void) const;
     u32 MissingBlockCount(void) const;
+    // The game removes a block that does not fit in the map, and goes on with
+    // the one before it in its list. Before the first there is none: it reads
+    // outside the list and ends.
+    void SetRemovesFirstBlock(bool value) { removesFirstBlock_ = value; }
+    bool RemovesFirstBlock() const { return removesFirstBlock_; }
     u32 BlockCount(void) const;
 
 private:
@@ -55,4 +60,5 @@ private:
     u32 automaticBaseBlockCount_ = 0u;
     u32 terrainModifierBlockCount_ = 0u;
     u32 missingBlockCount_ = 0u;
+    bool removesFirstBlock_ = false;
 };

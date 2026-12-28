@@ -509,6 +509,7 @@ SelectReplayDecorationSizeCandidate(
         return std::nullopt;
     }
     CatalogDecorationSizeDefinition result = *candidate;
+    result.gameMapSize = candidate->mapSize;
     result.mapSize = serializedMapSize;
     return result;
 }

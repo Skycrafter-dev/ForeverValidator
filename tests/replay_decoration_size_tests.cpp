@@ -24,6 +24,9 @@ bool TestExpandedMapSelectionAndAmbiguity() {
     bool okay = Check(
             selected.has_value() && selected->mapSize.x == 100u &&
                     selected->mapSize.y == 100u && selected->mapSize.z == 100u &&
+                    selected->gameMapSize.x == 45u &&
+                    selected->gameMapSize.y == 36u &&
+                    selected->gameMapSize.z == 45u &&
                     selected->defaultZoneHeight == 8u &&
                     selected->selectedDecorationPath ==
                             candidate.selectedDecorationPath,

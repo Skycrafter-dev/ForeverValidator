@@ -24,10 +24,13 @@ enum class EMapWorld : std::uint8_t {
     // game resets it, the others after that. Its magnets keep the strength that
     // a clip gave them, and it makes the surfaces of scaled blocks itself.
     TMUnlimiter20,
+    // The game's own rules, but in the size that the map says, which the game
+    // ignores: a version of the mod that changes no more than that.
+    GameInMapSize,
 };
 
 constexpr bool IsTMUnlimiterWorld(EMapWorld world) {
-    return world != EMapWorld::Game;
+    return world != EMapWorld::Game && world != EMapWorld::GameInMapSize;
 }
 
 constexpr bool IsTMUnlimiter13World(EMapWorld world) {
