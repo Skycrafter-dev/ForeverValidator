@@ -258,6 +258,28 @@ make -j"$(nproc)"
 
 Output: `build/native/forevervalidator` and the three libraries.
 
+### Profile feedback
+
+GCC and clang can record what the program runs most and arrange its code for
+that. On the optimized CPU backend a GCC build gains about 6 % in Stadium;
+results stay the same. Three steps with CMake, in one build folder:
+
+```sh
+cmake -S . -B build/profile -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFOREVERVALIDATOR_PROFILE=GENERATE && cmake --build build/profile
+
+build/profile/forevervalidator --pak-dir "/path/to/Packs" \
+  --backend optimized-cpu --out-dir results/ replays/
+
+cmake -B build/profile -DFOREVERVALIDATOR_PROFILE=USE && cmake --build build/profile
+```
+
+About ten replays are enough; take the environments and the backend that you
+run most. The profile lies in `FOREVERVALIDATOR_PROFILE_DIR` (default: `profile`
+in the build folder). Train again after larger code changes. Clang and clang-cl
+need their profile runtime and `llvm-profdata`; the option is untested with
+them. MSVC's own compiler is not supported.
+
 ### GPU backends
 
 The GPU backends build with CMake and run Stadium/StadiumCar:
