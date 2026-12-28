@@ -2,7 +2,9 @@
 //
 // Every seed makes a scene of a few meshes and puts a car in many places, most
 // of them where a shape only just touches a face, an edge or a corner. That is
-// where a search that leaves out one test too many, or one too few, shows.
+// where a search that leaves out one test too many, or one too few, shows. From
+// some of them it drives on in small steps, for what the engine keeps from one
+// step to the next.
 //
 //   (no arguments)       scenes that failed once, then some with new seeds
 //   FIRST_SEED SCENES    that many scenes from there
@@ -537,6 +539,55 @@ GmIso4 TouchingPlace(Random &random, const Map &map, const Car &car) {
     return place;
 }
 
+// A way to a place: from far off to just beside it and there, which leaves or
+// just does not leave what the engine keeps around a car that stands; tick by
+// tick through it; or away from it in ever larger steps and back.
+std::vector<GmIso4> WayThrough(Random &random, const GmIso4 &place) {
+    std::vector<GmIso4> way;
+    const auto add = [&](const Vector &moved) {
+        GmIso4 step = place;
+        step.translation = ToGame(FromGame(place.translation) + moved);
+        way.push_back(step);
+    };
+    const std::uint32_t kind = random.Below(16u);
+    if (kind < 13u) {
+        const double beside = random.SignedMagnitude(0.3, 0.45);
+        const std::uint32_t axis = random.Below(3u);
+        add({300.0, 0.0, 0.0});
+        add({axis == 0u ? beside : 0.0, axis == 1u ? beside : 0.0, axis == 2u ? beside : 0.0});
+    } else if (kind == 13u) {
+        const Vector direction = RandomDirection(random);
+        std::vector<double> distances;
+        for (double at = 0.3; at < 1e8; at *= random.Between(1.3, 12.0)) {
+            distances.push_back(at);
+        }
+        for (const double at : distances) {
+            add(direction * at);
+        }
+        for (std::size_t left = distances.size(); left > 0u; --left) {
+            add(direction * distances[left - 1u]);
+        }
+    } else {
+        // The turn of a tick, as a rule less than a hundredth of a radian.
+        Vector turn = RandomDirection(random);
+        turn = turn * random.Magnitude(1e-4, 0.05);
+        Vector speed = RandomDirection(random);
+        speed = speed * random.Magnitude(1e-3, 2.0);
+        const int before = static_cast<int>(random.Below(24u));
+        const int after = static_cast<int>(random.Below(24u));
+        for (int tick = -before; tick <= after; ++tick) {
+            add(speed * tick);
+            for (GmVec3 GmMat3::*basis : {&GmMat3::basisX, &GmMat3::basisY, &GmMat3::basisZ}) {
+                const Vector turned = FromGame(place.rotation.*basis);
+                way.back().rotation.*basis =
+                        ToGame(Unit(turned + Cross(turn, turned) * tick));
+            }
+        }
+    }
+    add({});
+    return way;
+}
+
 // ---- Comparing ---------------------------------------------------------------
 
 bool SameBits(const GmVec3 &a, const GmVec3 &b) {
@@ -594,16 +645,8 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
         std::cerr << "seed " << seed << ": the optimized engine did not take the map\n";
         return false;
     }
-    for (int number = 0; number < PlacesPerScene; ++number) {
-        if (random.OneIn(8u)) {
-            // A wheel moves.
-            const Shape &shape =
-                    car.shapes[random.Below(static_cast<std::uint32_t>(car.shapes.size()))];
-            PlaceShape(random, *shape.tree, stadium ? Turn::Level : RandomTurnKind(random),
-                       FromGame(shape.tree->LocalIso().translation));
-            carTree.UpdateBoundingBox(0);
-        }
-        const GmIso4 place = TouchingPlace(random, map, car);
+    // Whether both ways through the optimized engine agree with the reference.
+    const auto compare = [&](const GmIso4 &place, int number) {
         car.body.corpus.SetLocation(place);
         // Each engine starts with the same flags, as in a race.
         CHmsCollisionBuffer expected;
@@ -634,6 +677,25 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
         }
         ++totals.places;
         totals.touching += expected.PhysicalCollisionCount() != 0u ? 1u : 0u;
+    };
+    // Draws of its own, so that the places stay the same.
+    Random ways(~seed);
+    for (int number = 0; number < PlacesPerScene; ++number) {
+        if (random.OneIn(8u)) {
+            // A wheel moves.
+            const Shape &shape =
+                    car.shapes[random.Below(static_cast<std::uint32_t>(car.shapes.size()))];
+            PlaceShape(random, *shape.tree, stadium ? Turn::Level : RandomTurnKind(random),
+                       FromGame(shape.tree->LocalIso().translation));
+            carTree.UpdateBoundingBox(0);
+        }
+        const GmIso4 place = TouchingPlace(random, map, car);
+        compare(place, number);
+        if (ways.OneIn(2u)) {
+            for (const GmIso4 &step : WayThrough(ways, place)) {
+                compare(step, number);
+            }
+        }
     }
     return true;
 }
@@ -643,7 +705,7 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
 int main(int argc, char **argv) {
     std::vector<std::uint64_t> seeds;
     std::uint64_t first = 0u;
-    std::uint64_t scenes = 1000u;
+    std::uint64_t scenes = 500u;
     if (argc == 3) {
         first = std::strtoull(argv[1], nullptr, 10);
         scenes = std::strtoull(argv[2], nullptr, 10);
