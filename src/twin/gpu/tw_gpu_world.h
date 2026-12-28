@@ -98,7 +98,8 @@ struct CarShapesG {
                         // phase 2's front test (BoxPlaneMask)
     std::int32_t wheel[8];   // canonical wheel of a wheel shape (absorb index), -1 for a body shape
     float sphere[8];         // collide::CarShapes::sphere: read by DetectSized only
-    float base[8][3];        // collide::CarShapes::OnParent: where the shape that this one hangs on is on the car (DetectSized only)
+    static constexpr int kMayHang = 3;   // collide::CarShapes::kMayHang
+    float base[kMayHang][3];             // collide::CarShapes::OnParent of the first kMayHang shapes (DetectSized only)
     std::uint32_t hanging;   // collide::CarShapes::hanging
 };
 

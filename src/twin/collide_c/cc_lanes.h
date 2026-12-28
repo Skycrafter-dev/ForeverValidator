@@ -144,6 +144,21 @@ template <class F>
 TW_EXL_GENERIC SphereTriangle<F> SphereTriangleOf(const I3<F> &back, const F &radius, const V3<F> &stored) {
     return {radius, back, stored};
 }
+// Whether the box of a triangle (its corners in the mesh) misses that of a sphere, along the mesh's axes. turn: the sphere's axes there.
+template <class F>
+TW_EXL_GENERIC auto BoxMissesSphere(const V3<F> v[3], const V3<F> &centre, const F &radius, const M3<F> &turn) {
+    const F zero = Zero(F{});
+    const V3<F> at[3] = {Sub(v[0], centre), Sub(v[1], centre), Sub(v[2], centre)};
+    auto apart = zero < zero;
+    for (int a = 0; a < 3; ++a) {
+        const V3<F> own = Row(turn, a), p = {Component(at[0], a), Component(at[1], a), Component(at[2], a)};
+        const F half = radius * (Max(own.x, zero - own.x) + Max(own.y, zero - own.y) + Max(own.z, zero - own.z));
+        const auto above = (half < p.x) & (half < p.y) & (half < p.z);
+        const auto below = (half < zero - p.x) & (half < zero - p.y) & (half < zero - p.z);
+        apart = apart | above | below;
+    }
+    return apart;
+}
 template <class F, class B, bool kSpheres = false>
 TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kCollisionDistance, B *face, B *feat, V3<F> *P, V3<F> *N, V3<F> *Sep, V3<F> *Kn,
                                 const SphereTriangle<F> *sphere = nullptr) {
@@ -209,17 +224,7 @@ TW_EXL_GENERIC void UnitContact(const V3<F> vu[3], float kDirEpsSq, float kColli
     B okB = AndNot(AndNot(endB, reachSq < d), AndNot(endB, minD < d));
     if constexpr (kSpheres) {
         const B beyond = okB & (reach < d);
-        if (Bits(beyond)) {
-            const M3<F> &turn = sphere->toMesh.r;
-            const V3<F> at[3] = {Sub(vu[0], centre), Sub(vu[1], centre), Sub(vu[2], centre)};
-            for (int a = 0; a < 3; ++a) {   // along a mesh axis
-                const V3<F> own = Row(turn, a), p = {Component(at[0], a), Component(at[1], a), Component(at[2], a)};
-                const F half = reach * (Max(own.x, zero - own.x) + Max(own.y, zero - own.y) + Max(own.z, zero - own.z));
-                const B above = (half < p.x) & (half < p.y) & (half < p.z);
-                const B below = (half < zero - p.x) & (half < zero - p.y) & (half < zero - p.z);
-                okB = AndNot(okB, beyond & (above | below));
-            }
-        }
+        if (Bits(beyond)) okB = AndNot(okB, beyond & BoxMissesSphere(vu, centre, reach, sphere->toMesh.r));
     }
     *feat = okF | okB;
     const F dd = Select(endB, Sqrt(d), d);

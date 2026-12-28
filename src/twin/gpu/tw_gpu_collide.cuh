@@ -287,16 +287,16 @@ struct DetectCount {
     unsigned edgeOut;                  // pairs the plane passes and the edge planes reject (PlaneFilter)
 };
 
-// ShapePoses, one shape. kHanging: the car's shapes may hang on others (CarShapesG::base).
+// ShapePoses, one shape. kHanging: the car's shapes may hang on another (CarShapesG::base).
 template <bool kHanging>
 __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso, const float absorb[4], int k) {
     I3 local{L::M3<float>{{V3{car.lr[k][0], car.lr[k][1], car.lr[k][2]}, V3{car.lr[k][3], car.lr[k][4], car.lr[k][5]},
                            V3{car.lr[k][6], car.lr[k][7], car.lr[k][8]}}},
              V3{car.lt[k][0], car.lt[k][1], car.lt[k][2]}};
     if (car.wheel[k] >= 0) local.t.y += -absorb[car.wheel[k]];
-    if constexpr (kHanging) {
+    // Only the first shapes hang, and base 0 changes no bit: no look at which do (that cost up to 6% of such a car's search on an RTX 5060).
+    if (kHanging && k < CarShapesG::kMayHang)
         return L::SetMult(local, I3{carIso.r, L::TPoint(carIso, V3{car.base[k][0], car.base[k][1], car.base[k][2]})});
-    }
     return L::SetMult(local, carIso);
 }
 
@@ -308,6 +308,14 @@ template <bool kSpheres>
 __device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car, int k, bool axes, const I3 &ell, const I3 &mesh, const I3 &back, const V3 &P,
                                         const V3 &Nn, const V3 &S, V3 *oP, V3 *oN, V3 *oS) {
     const float r[3] = {car.rad[k][0], car.rad[k][1], car.rad[k][2]}, ir[3] = {car.irad[k][0], car.irad[k][1], car.irad[k][2]};
+    if constexpr (kSpheres) {
+        if (car.sphere[k] > 0.0f) {   // the sphere's side of WorldPayloadWith
+            *oP = L::TPoint(mesh, P);
+            *oN = L::TDir(mesh.r, Nn);
+            *oS = L::TDir(mesh.r, S);
+            return;
+        }
+    }
     L::M3<float> c2w, n2w;
     for (int j = 0; j < 3; ++j) {
         c2w.c[j] = L::Scale(ell.r.c[j], r[j]);
@@ -318,7 +326,7 @@ __device__ __forceinline__ void Payload(const DevWorld &w, const CarShapesG &car
             c2w.c[j] = L::TDir(mesh.r, L::Scale(back.r.c[j], r[j]));
             n2w.c[j] = L::TDir(mesh.r, L::Scale(back.r.c[j], ir[j]));
         }
-    N::WorldPayloadWith<float, bool, kSpheres>(c2w, n2w, mesh, back.t, P, Nn, S, w.k.dirEpsSq, oP, oN, oS, &car.sphere[k]);
+    N::WorldPayloadWith<float, bool>(c2w, n2w, mesh, back.t, P, Nn, S, w.k.dirEpsSq, oP, oN, oS);
 }
 
 __device__ __forceinline__ void FillOutV(model::RespContact &o, const V3 &P, const V3 &Nw, const V3 &S, bool primary, const OutRecG &r, int k) {
@@ -344,29 +352,50 @@ template <bool kSpheres>
 __device__ __forceinline__ void FrameFor(const DevWorld &w, const I3 &ell, const V3 &irad, const float *sphere, std::uint32_t inst, UnitFrame &f) {
     if (inst == f.inst) return;
     f.inst = inst;
-    f.m2u = N::MakeMeshToUnitInv<kSpheres>(ell, irad, IsoOf(w.iso + 12u * inst), &f.back, sphere);
+    const I3 mesh = IsoOf(w.iso + 12u * inst);
+    if constexpr (kSpheres) {
+        if (*sphere > 0.0f) {   // tested in the mesh's coordinates about its centre there (MakeMeshToUnitInv<true>'s back.t): the rest is not read
+            f.back.t = L::TPoint(L::Inverse(mesh), ell.t);
+            return;
+        }
+    }
+    f.m2u = N::MakeMeshToUnitInv(ell, irad, mesh, &f.back);
 }
 // N::UnitContact<float, bool> (cc_lanes.h), the lane form as is, with warp-uniform skips of work whose results no lane of
 // the calling group reads: the edges once every lane's und is clear (an edge changes nothing then: und, viol false), the
 // feature's distances when no lane has a violated edge (fe false everywhere: feat false, P, N, S take the face's values).
 // A per-lane exit would make the lanes that take different ways run them one after the other (lost: gpu-narrow2-exp).
 // kFast: the square roots and reciprocals as SqrtF / RcpF (one block; *ok cleared for an input out of their ranges), else the
-// library's.
-template <bool kFast>
+// library's. kSphere: the shape is a sphere, N::UnitContact<float, bool, true>'s side for one (sphere: read then).
+struct SphereAt {   // a sphere and a triangle in the mesh's coordinates
+    V3 centre, normal;      // normal: the triangle's stored one
+    float radius;
+    const I3 *ell, *mesh;   // the sphere's place and the mesh's in the world
+};
+template <bool kFast, bool kSphere>
 __device__ __forceinline__ void UnitContactT(unsigned am, const V3 vu[3], float kDirEpsSq, float kCollisionDistance, bool *face, bool *feat, V3 *P, V3 *Nn,
-                                             V3 *S, V3 *Kn, bool *okp) {
+                                             V3 *S, V3 *Kn, const SphereAt *sphere, bool *okp) {
     bool ok = true;
     const float zero = 0.0f, one = 1.0f, eps = kDirEpsSq, cdist = kCollisionDistance;
-    float lenSq;
-    const V3 nr = L::UnitNormal(vu, &lenSq);
-    bool und = eps < lenSq;
-    const float invLen = RsqK<kFast>(lenSq, ok);
-    const V3 n = {nr.x * invLen, nr.y * invLen, invLen * nr.z};
-    const V3 z3 = {zero, zero, zero};
-    const float pd = L::Dot(L::Sub(z3, vu[0]), n);
-    und = N::AndNot(N::AndNot(und, one < pd), pd < zero);
-    const float edgeReach = SqrtK<kFast>(N::Max(one - pd * pd, zero), ok);
-    const V3 proj = L::Add(z3, L::Scale(n, -pd));
+    V3 n, centre = {zero, zero, zero};
+    float reach = one, reachSq = one;
+    bool und = true;
+    if constexpr (kSphere) {
+        n = sphere->normal;
+        centre = sphere->centre;
+        reach = sphere->radius;
+        reachSq = reach * reach;
+    } else {
+        float lenSq;
+        const V3 nr = L::UnitNormal(vu, &lenSq);
+        und = eps < lenSq;
+        const float invLen = RsqK<kFast>(lenSq, ok);
+        n = {nr.x * invLen, nr.y * invLen, invLen * nr.z};
+    }
+    const float pd = L::Dot(L::Sub(centre, vu[0]), n);
+    und = N::AndNot(N::AndNot(und, reach < pd), pd < zero);
+    const float edgeReach = SqrtK<kFast>(N::Max(reachSq - pd * pd, zero), ok);
+    const V3 proj = L::Add(centre, L::Scale(n, -pd));
     bool fe = false, cont = false, endB = false;
     V3 fpt = {zero, zero, zero};
     float minD = zero;
@@ -407,15 +436,18 @@ __device__ __forceinline__ void UnitContactT(unsigned am, const V3 vu[3], float 
         *feat = false;
         *P = proj;
         *Nn = n;
-        *S = L::Scale(n, pd - one);
+        *S = L::Scale(n, pd - reach);
         *okp = ok;
         return;
     }
-    const V3 toC = L::Sub(z3, fpt);
+    const V3 toC = L::Sub(centre, fpt);
     const float dSq = L::Dot(toC, toC);
     const float d = SqrtK<kFast>(dSq, ok);
-    const bool okF = N::AndNot(N::AndNot(N::AndNot(fe, endB), cont & (one < dSq)), N::AndNot(fe, minD < dSq));
-    const bool okB = N::AndNot(N::AndNot(endB, one < d), N::AndNot(endB, minD < d));
+    const bool okF = N::AndNot(N::AndNot(N::AndNot(fe, endB), cont & (reachSq < dSq)), N::AndNot(fe, minD < dSq));
+    bool okB = N::AndNot(N::AndNot(endB, reachSq < d), N::AndNot(endB, minD < d));
+    if constexpr (kSphere) {   // a sphere of more than a metre only
+        if (okB & (reach < d)) okB = !N::BoxMissesSphere(vu, centre, reach, L::MultInverse(*sphere->ell, *sphere->mesh).r);
+    }
     *feat = okF | okB;
     // d in [2^-50.5, 2^64] or +-0 when dSq passed SqrtF's check, so its square root and the reciprocal of either need none
     float dd, inv;
@@ -427,23 +459,24 @@ __device__ __forceinline__ void UnitContactT(unsigned am, const V3 vu[3], float 
         inv = 1.0f / dd;
     }
     const V3 normal = L::Scale(toC, inv);
-    const V3 pen = L::Scale(toC, (dd - one) * inv);
+    const V3 pen = L::Scale(toC, (dd - reach) * inv);
     const float along = L::Dot(pen, n);
     const bool f = *face;
     *P = {L::Select(f, proj.x, fpt.x), L::Select(f, proj.y, fpt.y), L::Select(f, proj.z, fpt.z)};
     *Nn = {L::Select(f, n.x, normal.x), L::Select(f, n.y, normal.y), L::Select(f, n.z, normal.z)};
-    const float sepS = L::Select(f, pd - one, along);
+    const float sepS = L::Select(f, pd - reach, along);
     *S = L::Scale(n, sepS);
     *okp = ok;
 }
 // The fast form; the library's for a group in which a lane's square root or reciprocal had an input out of the fast ranges
 // (a uniform branch, almost never taken).
+template <bool kSphere>
 __device__ __forceinline__ void UnitContactW(const V3 vu[3], float kDirEpsSq, float kCollisionDistance, bool *face, bool *feat, V3 *P, V3 *Nn, V3 *S,
-                                             V3 *Kn) {
+                                             V3 *Kn, const SphereAt *sphere = nullptr) {
     const unsigned am = __activemask();
     bool ok;
-    UnitContactT<true>(am, vu, kDirEpsSq, kCollisionDistance, face, feat, P, Nn, S, Kn, &ok);
-    if (!__all_sync(am, ok)) UnitContactT<false>(am, vu, kDirEpsSq, kCollisionDistance, face, feat, P, Nn, S, Kn, &ok);
+    UnitContactT<true, kSphere>(am, vu, kDirEpsSq, kCollisionDistance, face, feat, P, Nn, S, Kn, sphere, &ok);
+    if (!__all_sync(am, ok)) UnitContactT<false, kSphere>(am, vu, kDirEpsSq, kCollisionDistance, face, feat, P, Nn, S, Kn, sphere, &ok);
 }
 
 // The narrow phase on a rank's mesh-local vertices (RankN::v, FV stored order).
@@ -644,17 +677,16 @@ __device__ __forceinline__ void ShapesOut(const DevWorld &w, const CarShapesG &c
             V3 P, Nn, S, Kn;
             {
                 V3 vu[3];
-                for (int c = 0; c < 3; ++c) vu[c] = L::TPoint(f.m2u, V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]});
+                for (int c = 0; c < 3; ++c) vu[c] = V3{v[3 * c], v[3 * c + 1], v[3 * c + 2]};
                 if constexpr (kCount) { if (second) ++cnt->second; else ++cnt->ucRuns; }
-                if constexpr (kSpheres) {
-                    N::SphereTriangle<float> round{};
-                    if (car.sphere[k] > 0.0f) {
-                        const float *stored = w.normals + 3u * (rd.w & ~kRankAxes);
-                        round = N::SphereTriangleOf<float>(f.back, car.sphere[k], V3{stored[0], stored[1], stored[2]});
-                    }
-                    N::UnitContact<float, bool, true>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn, &round);
+                if (kSpheres && car.sphere[k] > 0.0f) {
+                    const float *stored = w.normals + 3u * (rd.w & ~kRankAxes);
+                    const I3 mesh = IsoOf(w.iso + 12u * inst);
+                    const SphereAt at{f.back.t, V3{stored[0], stored[1], stored[2]}, car.sphere[k], &ell, &mesh};
+                    UnitContactW<true>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn, &at);
                 } else {
-                    UnitContactW(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn);
+                    for (V3 &corner : vu) corner = L::TPoint(f.m2u, corner);
+                    UnitContactW<false>(vu, w.k.dirEpsSq, w.k.collisionDistance, &face, &feat, &P, &Nn, &S, &Kn);
                 }
             }
             if (!second) {
