@@ -601,6 +601,8 @@ struct MapAlone {
 
 // Maps without any recording.
 const MapAlone MapsAlone[] = {
+        // The game ends while it builds this one.
+        {"map-size-first-block-outside.Challenge.Gbx", MapWorld::TMUnlimiter},
         {"plain.Challenge.Gbx", MapWorld::Game},
         {"tmunlimiter-04-other-environments.Challenge.Gbx",
          MapWorld::TMUnlimiter},
