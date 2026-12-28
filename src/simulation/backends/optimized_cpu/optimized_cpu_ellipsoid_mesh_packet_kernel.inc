@@ -503,7 +503,8 @@ struct PacketExecution {
     const GmIso4 *meshWorldSource;
     Boxx8 meshBounds;
     V8F packetMask;
-    // Set with the first contact.
+    // Set with the first contact. Cleared for GCC, which else warns of a use
+    // before that.
     Iso3x8 contactToWorld;
     Mat3x8 normalToWorld;
     bool outputTransformsReady = false;
@@ -524,7 +525,12 @@ struct PacketExecution {
         inverseRadii(ellipsoidInverseRadii),
         meshWorldSource(&meshIso),
         meshBounds(bounds),
-        packetMask(MaskForBits(activeMask)) {}
+        packetMask(MaskForBits(activeMask)) {
+        const V8F zero = V8_setzero_ps();
+        normalToWorld = {
+            zero, zero, zero, zero, zero, zero, zero, zero, zero};
+        contactToWorld = {normalToWorld, {zero, zero, zero}};
+    }
 
     FV_PACKET_INLINE void EnsureOutputTransforms(void) {
         if (outputTransformsReady) {
@@ -894,7 +900,7 @@ FV_PACKET_TARGET bool RunPacket(
     const Boxx8 meshBounds =
             TransformEllipsoidBox(ellipsoidToMesh, radii);
     const Iso3x8 meshToEllipsoid = Inverse(ellipsoidToMesh);
-    PacketGroupQueryBounds packetGroupQueries;
+    PacketGroupQueryBounds packetGroupQueries{};
     constexpr unsigned int MxcsrControlMask = 0xffc0u;
     constexpr unsigned int DeterministicMxcsrControl = 0x1f80u;
     const unsigned int mxcsr = _mm_getcsr();
