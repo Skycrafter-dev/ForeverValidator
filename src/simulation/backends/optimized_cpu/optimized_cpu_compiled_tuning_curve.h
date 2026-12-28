@@ -34,7 +34,7 @@ public:
         const double converted =
                 static_cast<double>(speed) * static_cast<double>(3.6f);
         const std::uint32_t magnitude = Magnitude(speed);
-        if (magnitude != 0u && magnitude < SmallestNormal) {
+        if (FV_UNLIKELY(magnitude != 0u && magnitude < SmallestNormal)) {
             return ConvertSubnormal(converted);
         }
         return OptimizedCpuBinary32FromDoubleX86Sse2(converted);
@@ -43,8 +43,9 @@ public:
         const std::uint32_t magnitude = Magnitude(input);
         const bool isNormal =
                 magnitude - SmallestNormal < InfinityBits - SmallestNormal;
-        if ((!isNormal && magnitude != 0u) || !(input > current_.above) ||
-            !(input <= current_.upTo)) {
+        if (FV_UNLIKELY((!isNormal && magnitude != 0u) ||
+                        !(input > current_.above) ||
+                        !(input <= current_.upTo))) {
             return EvaluateElsewhere(input);
         }
         RaiseInexact(current_.raisesInexact);

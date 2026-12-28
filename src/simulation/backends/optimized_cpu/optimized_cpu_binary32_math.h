@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define FOREVERVALIDATOR_INLINE_X86_BINARY32 1
 #include <cstring>
@@ -32,7 +34,7 @@ SelectOptimizedCpuBinary32MathPathForActiveExecution() noexcept;
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
 inline float OptimizedCpuBinary32FromDoubleX86Sse2(double value) noexcept {
     constexpr double MaximumFloat = 3.4028234663852885981e38;
-    if (!(value >= -MaximumFloat && value <= MaximumFloat)) {
+    if (FV_UNLIKELY(!(value >= -MaximumFloat && value <= MaximumFloat))) {
         return Binary32::FromDouble(value);
     }
     return static_cast<float>(value);
@@ -42,7 +44,7 @@ inline float OptimizedCpuBinary32SqrtX86Sse2(float value) noexcept {
     constexpr std::uint32_t NegativeZeroBits = 0x80000000u;
     std::uint32_t bits = 0u;
     std::memcpy(&bits, &value, sizeof(bits));
-    if (bits > PositiveInfinityBits && bits != NegativeZeroBits) {
+    if (FV_UNLIKELY(bits > PositiveInfinityBits && bits != NegativeZeroBits)) {
         return CIsqrt(value);
     }
     return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value)));

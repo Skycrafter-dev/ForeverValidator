@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "engine/core/binary32_math.h"
+#include "engine/core/gm_inline.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
 
 namespace forevervalidator::simulation {
@@ -22,15 +23,15 @@ public:
 
     static float Sine(float input) noexcept {
         float result;
-        return IsFastAngle(input) &&
-                        Round(QuadrantSine(Reduce(input)), result)
+        return FV_LIKELY(IsFastAngle(input) &&
+                         Round(QuadrantSine(Reduce(input)), result))
                 ? result
                 : CIsin(input);
     }
     static float Cosine(float input) noexcept {
         float result;
-        return IsFastAngle(input) &&
-                        Round(QuadrantCosine(Reduce(input)), result)
+        return FV_LIKELY(IsFastAngle(input) &&
+                         Round(QuadrantCosine(Reduce(input)), result))
                 ? result
                 : CIcos(input);
     }
@@ -41,8 +42,8 @@ public:
         if (IsFastAngle(input)) {
             const ReducedAngle reduced = Reduce(input);
             SineCosine result;
-            if (Round(QuadrantSine(reduced), result.sine) &&
-                Round(QuadrantCosine(reduced), result.cosine)) {
+            if (FV_LIKELY(Round(QuadrantSine(reduced), result.sine) &&
+                          Round(QuadrantCosine(reduced), result.cosine))) {
                 return result;
             }
         }
@@ -59,7 +60,7 @@ public:
                     ? ArctangentUnit(y / x)
                     : HalfPi - ArctangentUnit(x / y);
             float result;
-            if (Round(angle, result)) {
+            if (FV_LIKELY(Round(angle, result))) {
                 return input < 0.0f ? -result : result;
             }
         }
@@ -144,7 +145,7 @@ private:
     }
 
     // Of a value from 0 to 1. Fitted to 48 bits.
-    static double ArctangentUnit(double value) noexcept {
+    static GM_INLINE double ArctangentUnit(double value) noexcept {
         const bool aroundOne = value > 0.4142135623730950488;
         const double reduced = aroundOne
                 ? (value - 1.0) / (value + 1.0)

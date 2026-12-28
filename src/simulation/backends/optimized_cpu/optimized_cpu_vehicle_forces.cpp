@@ -16,6 +16,7 @@
 #include "engine/physics/geometry/physics_tolerances.h"
 #include "engine/physics/world/hms_zone.h"
 #include "engine/scene/scene_vehicle_car_internal.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_force_types.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_handling.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_math.h"
@@ -145,7 +146,7 @@ struct OptimizedCpuVehicleForceAccess {
     static FV_E019_ALWAYS_INLINE void CreateFakeContacts(Car &car) {
         for (const Wheel &wheel : car.wheels) {
             if (wheel.realTimeState.contactPresent) {
-                if (Material(car, wheel)->fakeContactBitmap != nullptr) {
+                if (FV_UNLIKELY(Material(car, wheel)->fakeContactBitmap != nullptr)) {
                     car.CreateFakeContacts();
                 }
                 return;
@@ -562,7 +563,7 @@ struct OptimizedCpuVehicleForceAccess {
                     IsFrontVehicleWheel(wheel.axle) ? steerAngle : 0.0f;
         }
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
-        if (car.wheels.size() == 4u) {
+        if (FV_LIKELY(car.wheels.size() == 4u)) {
             late.turned = true;
             late.steering = steering;
             late.yawDenominator = denominator;
@@ -594,7 +595,7 @@ struct OptimizedCpuVehicleForceAccess {
             return;
         }
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
-        if (car.wheels.size() == 4u) {
+        if (FV_LIKELY(car.wheels.size() == 4u)) {
             FollowFourWheelRests(car, tuning, dt, late);
             return;
         }
@@ -793,7 +794,7 @@ struct OptimizedCpuVehicleForceAccess {
             const GmIso4 &location,
             const GmVec3 &currentForce,
             VehicleForceSum &sum) {
-        if (water == nullptr) {
+        if (FV_UNLIKELY(water == nullptr)) {
             return 0;
         }
         // Most cars are nowhere near the water, however deep it is.
@@ -805,7 +806,8 @@ struct OptimizedCpuVehicleForceAccess {
         const float halfY = GmMath::Dot(
                 {std::fabs(up.x), std::fabs(up.y), std::fabs(up.z)},
                 box.halfExtents);
-        if (!(water->SurfaceHeight() - (centerY - std::fabs(halfY)) > 0.5f)) {
+        if (FV_LIKELY(!(water->SurfaceHeight() -
+                                (centerY - std::fabs(halfY)) > 0.5f))) {
             return 0;
         }
         sum.Store();
@@ -829,10 +831,10 @@ struct OptimizedCpuVehicleForceAccess {
                 tuning.suspension;
         const bool spins = car.gearedDrive.burnoutPhase ==
                 CSceneVehicleCarBurnoutPhase_TimedSpin;
-        const float burnoutRollover = spins
+        const float burnoutRollover = FV_UNLIKELY(spins)
                 ? compiled.burnoutRollover.Evaluate(speedKilometersPerHour)
                 : 0.0f;
-        const float burnoutSideScale = spins
+        const float burnoutSideScale = FV_UNLIKELY(spins)
                 ? car.BurnoutSideForceFade(&tuning, state.tick)
                 : 1.0f;
         const OptimizedCpuVehicleMath::SineCosine steer =
@@ -856,7 +858,7 @@ struct OptimizedCpuVehicleForceAccess {
                 continue;
             }
             Handling::AddSuspensionForce(wheel, tuning, sum);
-            if (!(drive.lateralForceScale >= 0.0f)) {
+            if (FV_UNLIKELY(!(drive.lateralForceScale >= 0.0f))) {
                 continue;
             }
 
@@ -884,7 +886,7 @@ struct OptimizedCpuVehicleForceAccess {
             sum.AddTiltTorque(
                     feedbackTorque.x * -1.0f * drive.currentTorqueXScale,
                     feedbackTorque.z * -1.0f * drive.currentTorqueZScale);
-            if (spins) {
+            if (FV_UNLIKELY(spins)) {
                 sum.AddPitchTorque(burnoutRollover);
             }
 
@@ -926,7 +928,7 @@ struct OptimizedCpuVehicleForceAccess {
                 request.outSlipFlag = 1;
             }
 
-            if (state.dirtSlideSurface) {
+            if (FV_UNLIKELY(state.dirtSlideSurface)) {
                 sum.Store();
                 car.ApplyModel6DirtSlide(request, tuning, state);
                 sum.Load();
@@ -968,7 +970,7 @@ struct OptimizedCpuVehicleForceAccess {
                 car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
                 ? gearAcceleration * car.turbo.impulseScale
                 : 0.0f;
-        if (car.controls.forcedLowSpeedFriction) {
+        if (FV_UNLIKELY(car.controls.forcedLowSpeedFriction)) {
             return turboForce;
         }
 
@@ -990,9 +992,9 @@ struct OptimizedCpuVehicleForceAccess {
         const bool burns = car.gearedDrive.burnoutPhase !=
                 CSceneVehicleCarBurnoutPhase_Inactive;
         const float exitAcceleration =
-                burns ? car.BurnoutExitAcceleration(&tuning, tick) : 0.0f;
+                FV_UNLIKELY(burns) ? car.BurnoutExitAcceleration(&tuning, tick) : 0.0f;
         const float driveFade =
-                burns ? car.BurnoutDriveFade(&tuning, tick) : 1.0f;
+                FV_UNLIKELY(burns) ? car.BurnoutDriveFade(&tuning, tick) : 1.0f;
         const float driveForce =
                 exitAcceleration +
                 driveFade *
@@ -1018,8 +1020,8 @@ struct OptimizedCpuVehicleForceAccess {
             VehicleForceSum &sum) {
         const CSceneVehicleCarGearedDriveTuning &drive = tuning.gearedDrive;
         const GmVec3 linearSpeed = request.linearSpeed;
-        if (!car.controls.forcedLowSpeedFriction &&
-            car.controls.lowSpeedGateB > LowSpeedGateThreshold) {
+        if (FV_UNLIKELY(!car.controls.forcedLowSpeedFriction &&
+                        car.controls.lowSpeedGateB > LowSpeedGateThreshold)) {
             if (car.controls.lowSpeedGateA < LowSpeedGateThreshold &&
                 car.gearedDrive.burnoutPhase ==
                         CSceneVehicleCarBurnoutPhase_TimedSpin) {
@@ -1165,16 +1167,16 @@ struct OptimizedCpuVehicleForceAccess {
         static_assert(DirtSlideMaterial < WheelGround::LastBit);
         state.dirtSlideSurface = ground.wheelCount == car.wheels.size() &&
                 ground.materials == WheelGround::Bit(DirtSlideMaterial);
-        if (car.gearedDrive.burnoutPhase ==
-            CSceneVehicleCarBurnoutPhase_CircularDrift) {
+        if (FV_UNLIKELY(car.gearedDrive.burnoutPhase ==
+                        CSceneVehicleCarBurnoutPhase_CircularDrift)) {
             sum.Store();
             car.HandleModel6CircularBurnout(request, tuning, state);
             return;
         }
 
         state.tick = tick;
-        if (car.gearedDrive.burnoutPhase !=
-            CSceneVehicleCarBurnoutPhase_Inactive) {
+        if (FV_UNLIKELY(car.gearedDrive.burnoutPhase !=
+                        CSceneVehicleCarBurnoutPhase_Inactive)) {
             state.slipSeen = car.AdvanceBurnoutPhases(&tuning, state.tick);
         }
         const float speedKilometersPerHour =
@@ -1225,7 +1227,7 @@ struct OptimizedCpuVehicleForceAccess {
                 WheelGround::Bit(TurboDurationBContactId) |
                 WheelGround::Bit(TurboRouletteContactId) |
                 WheelGround::Bit(ForcedLowSpeedFrictionContactId);
-        if ((ground.materials & TurboMaterials) != 0u) {
+        if (FV_UNLIKELY((ground.materials & TurboMaterials) != 0u)) {
             car.ProcessTurboContacts(&tuning, tick);
         }
     }
@@ -1341,9 +1343,9 @@ struct OptimizedCpuVehicleForceAccess {
         GmVec3 savedImpulse;
         car.SaveAndClearAccumulatedFeedback(savedForce, savedImpulse);
 
-        if (car.integration.speedBlocked ||
-            car.integration.speedBlockedSecondary ||
-            car.WaterState().boxLocal.halfExtents.x < 0.0f) {
+        if (FV_UNLIKELY(car.integration.speedBlocked ||
+                        car.integration.speedBlockedSecondary ||
+                        car.WaterState().boxLocal.halfExtents.x < 0.0f)) {
             car.SetZeroDynamics();
             return;
         }
@@ -1367,7 +1369,7 @@ struct OptimizedCpuVehicleForceAccess {
         UpdateBodyParameters(car, dyna, tuning, isGroundContact,
                              tickBody);
 
-        if (!car.integration.integrateWheels) {
+        if (FV_UNLIKELY(!car.integration.integrateWheels)) {
             return;
         }
         // Wheel integration itself does not change item speed. Reuse its
@@ -1378,7 +1380,7 @@ struct OptimizedCpuVehicleForceAccess {
         }
 
         float surfaceFeedback = 0.0f;
-        if (car.integration.zeroHorizontalSpeed) {
+        if (FV_UNLIKELY(car.integration.zeroHorizontalSpeed)) {
             linearSpeed.x = 0.0f;
             linearSpeed.z = 0.0f;
             car.HmsItem()->SetLinearSpeed(linearSpeed);
@@ -1455,7 +1457,7 @@ struct OptimizedCpuVehicleForceAccess {
                     tick,
                     isGroundContact != 0,
                     ground.killsSideSpeed);
-            if (car.controls.specialContactResponseGate > ScalarEpsilon) {
+            if (FV_UNLIKELY(car.controls.specialContactResponseGate > ScalarEpsilon)) {
                 car.ApplySpecialContactResponse(
                         &tuning, currentForce, tick, isGroundContact);
             }
