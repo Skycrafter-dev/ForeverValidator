@@ -268,6 +268,7 @@ struct TwinBridgeOptions {
     double margin = 0.02;             // an edit must beat no edit by this fraction
     double pedalMargin = 0.10;        // a pedal timing shift must beat the best steer move by this
     std::uint32_t threads = 1u;       // candidate moves scored in parallel (FV sandboxes, one a thread)
+    std::function<std::uint32_t()> threadsNow;  // when set, asked once a tick instead of `threads` (the result is the same)
     std::function<bool()> cancelled;  // polled once a tick; true ends Run with a failure
 };
 struct TwinBridgeResult {
@@ -289,6 +290,11 @@ public:
     virtual PhysicsSandboxResult<TwinBridgeResult> Run(
             const std::vector<PhysicsSandboxInputEvent> &inputs, std::uint32_t ticks,
             const TwinBridgeOptions &options = {}) noexcept = 0;
+    // Another bridge to run beside this one, also while this one runs: the twin
+    // world is shared, not compiled again. `loaded`: as for CreateTwinBridge,
+    // at the same branch.
+    virtual PhysicsSandboxResult<std::unique_ptr<TwinBridge>> Copy(
+            const PhysicsSandbox &loaded) const noexcept = 0;
 };
 // `loaded`: an optimized-CPU sandbox at the branch the twin search started from
 // (cloned; the twin world compiled from it once).
