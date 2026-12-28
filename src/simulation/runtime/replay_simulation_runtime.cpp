@@ -22,7 +22,6 @@
 #include "simulation/runtime/replay_vehicle_body.h"
 #include "simulation/runtime/replay_vehicle_simulation.h"
 #include "simulation/runtime/replay_validation_spawn.h"
-#include "engine/core/binary32_math.h"
 #include "engine/game/game_random_sequence.h"
 #include "engine/game/trackmania_race.h"
 namespace {
@@ -1007,14 +1006,6 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return;
     }
-    if (state.stuntsEnabled
-                ? !state.definition->optimizedCpuStadiumSpecializationsEnabled
-                : !state.definition->optimizedCpuNativeStepEnabled) {
-        // The processor's rounding and square root hold for every car.
-        const Binary32::NativeSqrtScope nativeMath;
-        execution = StepOptimizedCpu(tick);
-        return;
-    }
     execution.result = ReplaySimulationRunResult::Success;
     execution.respawnExecutedCount = 0u;
     state.race.ClearAcceptedCheckpointEvents();
@@ -1032,12 +1023,6 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
     car.EnsurePhysicsCallbacks(
             1,
             tick.actions.suppressVehicleForceCallbacks ? 0 : 1);
-    CHmsItem *enabledItem = car.HmsItem();
-    CHmsItem::CCallback *enabledComputeForcesCallback =
-            enabledItem != nullptr
-                    ? enabledItem->CallbackGet(
-                              CHmsItem::ECallback_ComputeForces)
-                    : nullptr;
     state.world.InstallEnvironment(
             state.environment,
             state.definition->environment,
@@ -1050,8 +1035,16 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.BeforePhysics(tick, execution);
     }
 
+    // Another car may have come since.
+    CSceneVehicleCar &driven = state.vehicle.Car();
+    CHmsItem *enabledItem = driven.HmsItem();
+    CHmsItem::CCallback *enabledComputeForcesCallback =
+            enabledItem != nullptr
+                    ? enabledItem->CallbackGet(
+                              CHmsItem::ECallback_ComputeForces)
+                    : nullptr;
     state.optimizedCpuVehicleForces.BeginTick(
-            car,
+            driven,
             forevervalidator::simulation::
                     OptimizedCpuBinary32MathPath::X86Sse2,
             enabledComputeForcesCallback);
