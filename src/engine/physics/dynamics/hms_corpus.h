@@ -8,6 +8,7 @@
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_corpus_registry.h"
 #include "engine/physics/dynamics/hms_dyna.h"
+#include "engine/physics/dynamics/hms_item.h"
 struct CHmsItem;
 struct CHmsPhysicalContact;
 struct CHmsCorpus;
@@ -119,4 +120,8 @@ inline const GmIso4 *CHmsCorpus::LocationIso(void) const {
         return &queriedLocation;
     }
     return &localIso;
+}
+
+inline int CHmsCorpus::WantsAbsorbContactForCollisionResponse(void) const {
+    return item != nullptr ? item->WantsAbsorbContactCallback() : 0;
 }
