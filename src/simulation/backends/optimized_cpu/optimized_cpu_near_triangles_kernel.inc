@@ -14,6 +14,10 @@ FV_PACKET_INLINE V8F NearDot(const NearVector &left, const NearVector &right) {
             V8_mul_ps(left.z, right.z));
 }
 
+FV_PACKET_INLINE NearVector NearBroadcast(const GmVec3 &value) {
+    return {V8_set1_ps(value.x), V8_set1_ps(value.y), V8_set1_ps(value.z)};
+}
+
 FV_PACKET_INLINE V8F NearAbs(V8F value) {
     return V8_andnot_ps(V8_set1_ps(-0.0f), value);
 }
@@ -51,24 +55,30 @@ FV_PACKET_TARGET std::size_t FindNearTriangles(
     const V8F maximumX = V8_set1_ps(maximum.x);
     const V8F maximumY = V8_set1_ps(maximum.y);
     const V8F maximumZ = V8_set1_ps(maximum.z);
-    const OptimizedCpuNearBoxes8 *boxes = set.Boxes();
+    using Set = OptimizedCpuNearTriangleSet;
+    const float *const lowX = set.Values(Set::MinimumX);
+    const float *const lowY = set.Values(Set::MinimumY);
+    const float *const lowZ = set.Values(Set::MinimumZ);
+    const float *const highX = set.Values(Set::MaximumX);
+    const float *const highY = set.Values(Set::MaximumY);
+    const float *const highZ = set.Values(Set::MaximumZ);
     const std::size_t count = set.Size();
     std::size_t found = 0u;
-    for (std::size_t first = 0u; first < count; first += 8u, ++boxes) {
+    for (std::size_t first = 0u; first < count; first += 8u) {
         const V8F x = V8_and_ps(
-                V8_cmp_ps(V8_load_ps(boxes->minimumX.data()), maximumX,
+                V8_cmp_ps(V8_load_ps(lowX + first), maximumX,
                           _CMP_LE_OQ),
-                V8_cmp_ps(minimumX, V8_load_ps(boxes->maximumX.data()),
+                V8_cmp_ps(minimumX, V8_load_ps(highX + first),
                           _CMP_LE_OQ));
         const V8F y = V8_and_ps(
-                V8_cmp_ps(V8_load_ps(boxes->minimumY.data()), maximumY,
+                V8_cmp_ps(V8_load_ps(lowY + first), maximumY,
                           _CMP_LE_OQ),
-                V8_cmp_ps(minimumY, V8_load_ps(boxes->maximumY.data()),
+                V8_cmp_ps(minimumY, V8_load_ps(highY + first),
                           _CMP_LE_OQ));
         const V8F z = V8_and_ps(
-                V8_cmp_ps(V8_load_ps(boxes->minimumZ.data()), maximumZ,
+                V8_cmp_ps(V8_load_ps(lowZ + first), maximumZ,
                           _CMP_LE_OQ),
-                V8_cmp_ps(minimumZ, V8_load_ps(boxes->maximumZ.data()),
+                V8_cmp_ps(minimumZ, V8_load_ps(highZ + first),
                           _CMP_LE_OQ));
         const std::uint32_t bits = static_cast<std::uint32_t>(
                 V8_movemask_ps(V8_and_ps(V8_and_ps(x, y), z)));
@@ -80,6 +90,227 @@ FV_PACKET_TARGET std::size_t FindNearTriangles(
         found += OptimizedCpuPacketLanesOf.counts[bits];
     }
     return found;
+}
+
+// The lanes of the group whose boxes meet the query: those that no axis keeps
+// apart, as the collision itself tests a mesh's cells.
+FV_PACKET_INLINE std::uint32_t NearGroupLanes(
+        const OptimizedCpuNearBoxGroup &group,
+        const NearVector &center,
+        const NearVector &halfExtents) {
+    const V8F x = V8_cmp_ps(
+            V8_add_ps(V8_load_ps(group.halfExtents[0u].data()), halfExtents.x),
+            NearAbs(V8_sub_ps(V8_load_ps(group.centers[0u].data()), center.x)),
+            _CMP_LT_OQ);
+    const V8F y = V8_cmp_ps(
+            V8_add_ps(V8_load_ps(group.halfExtents[1u].data()), halfExtents.y),
+            NearAbs(V8_sub_ps(V8_load_ps(group.centers[1u].data()), center.y)),
+            _CMP_LT_OQ);
+    const V8F z = V8_cmp_ps(
+            V8_add_ps(V8_load_ps(group.halfExtents[2u].data()), halfExtents.z),
+            NearAbs(V8_sub_ps(V8_load_ps(group.centers[2u].data()), center.z)),
+            _CMP_LT_OQ);
+    return static_cast<std::uint32_t>(
+            V8_movemask_ps(V8_or_ps(V8_or_ps(x, y), z))) ^ 0xffu;
+}
+
+// FindOptimizedCpuNearBoxes, with twice MostInLevel() + 8 places for numbers.
+FV_PACKET_TARGET std::size_t FindNearBoxes(
+        const OptimizedCpuNearBoxTree &tree,
+        const GmBoxAligned &query,
+        const GmVec3 &needleHalfExtents,
+        const OptimizedCpuNearBoxTargets &targets,
+        u32 *numbers) noexcept {
+    const NearVector center = NearBroadcast(query.center);
+    const NearVector half = NearBroadcast(query.halfExtents);
+    const NearVector halfForNeedles = NearBroadcast(needleHalfExtents);
+    const OptimizedCpuNearBoxGroup *const groups = tree.Groups();
+    // Each level takes the numbers of one half to the other; the last one
+    // leaves them in the first.
+    u32 *const second = numbers + tree.MostInLevel() + 8u;
+    u32 *found = tree.LevelCount() % 2u == 0u ? numbers : second;
+    u32 *next = tree.LevelCount() % 2u == 0u ? second : numbers;
+    std::size_t count = tree.OutermostCount();
+    for (std::size_t index = 0u; index < count; ++index) {
+        found[index] = tree.FirstOutermost() + static_cast<u32>(index);
+    }
+    for (u32 level = tree.LevelCount(); level-- > 0u;) {
+        std::size_t nextCount = 0u;
+        for (std::size_t index = 0u; index < count; ++index) {
+            const OptimizedCpuNearBoxGroup &group = groups[found[index]];
+            std::uint32_t bits = NearGroupLanes(group, center, half);
+            if (group.needleLanes != 0u) {
+                bits |= NearGroupLanes(group, center, halfForNeedles) &
+                        group.needleLanes;
+            }
+            bits &= group.lanes;
+            const std::uint8_t *const lanes =
+                    OptimizedCpuPacketLanesOf.lanes[bits];
+            for (std::size_t lane = 0u; lane < 8u; ++lane) {
+                next[nextCount + lane] = group.first + lanes[lane];
+            }
+            nextCount += OptimizedCpuPacketLanesOf.counts[bits];
+        }
+        const OptimizedCpuNearBoxTargets ahead = level == 0u
+                ? targets
+                : OptimizedCpuNearBoxTargets{groups, sizeof(*groups)};
+        for (std::size_t index = 0u; index < nextCount; ++index) {
+            for (std::size_t offset = 0u; offset < ahead.size; offset += 64u) {
+                _mm_prefetch(static_cast<const char *>(ahead.place) +
+                                     next[index] * ahead.size + offset,
+                             _MM_HINT_T0);
+            }
+        }
+        count = nextCount;
+        std::swap(found, next);
+    }
+    return count;
+}
+
+// Turns these triangles of a mesh into the world's space, eight at once, and
+// adds those that meet the region.
+FV_PACKET_TARGET void PlaceMeshTriangles(
+        const GmIso4 &meshIso,
+        const OptimizedCpuStaticMeshNearTriangle *triangles,
+        const u32 *numbers,
+        std::size_t count,
+        u32 recordIndex,
+        const OptimizedCpuNearMargins &margins,
+        const GmVec3 &regionMinimum,
+        const GmVec3 &regionMaximum,
+        OptimizedCpuNearTriangleSet::Addition *addition) noexcept {
+    using Set = OptimizedCpuNearTriangleSet;
+    // By the world's axis.
+    const NearVector rows[3u] = {
+        {V8_set1_ps(meshIso.rotation.basisX.x),
+         V8_set1_ps(meshIso.rotation.basisY.x),
+         V8_set1_ps(meshIso.rotation.basisZ.x)},
+        {V8_set1_ps(meshIso.rotation.basisX.y),
+         V8_set1_ps(meshIso.rotation.basisY.y),
+         V8_set1_ps(meshIso.rotation.basisZ.y)},
+        {V8_set1_ps(meshIso.rotation.basisX.z),
+         V8_set1_ps(meshIso.rotation.basisY.z),
+         V8_set1_ps(meshIso.rotation.basisZ.z)},
+    };
+    const NearVector origin = NearBroadcast(meshIso.translation);
+    const NearVector lowest = NearBroadcast(regionMinimum);
+    const NearVector highest = NearBroadcast(regionMaximum);
+    const V8F infinity = V8_set1_ps(std::numeric_limits<float>::infinity());
+    const V8I bitValues = V8_setr_epi32(
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80);
+    std::size_t added = 0u;
+    for (std::size_t first = 0u; first < count; first += 8u) {
+        std::size_t used = std::min<std::size_t>(count - first, 8u);
+        const float *sources[8u];
+        for (std::size_t lane = 0u; lane < 8u; ++lane) {
+            sources[lane] = reinterpret_cast<const float *>(
+                    triangles +
+                    numbers[first + std::min(lane, used - 1u)]);
+        }
+        // The points, the normal and the slack.
+        V8F values[16u];
+        for (std::size_t column = 0u; column < 16u; column += 4u) {
+            __m128 low[4u];
+            __m128 high[4u];
+            for (std::size_t lane = 0u; lane < 4u; ++lane) {
+                low[lane] = _mm_load_ps(sources[lane] + column);
+                high[lane] = _mm_load_ps(sources[lane + 4u] + column);
+            }
+            _MM_TRANSPOSE4_PS(low[0u], low[1u], low[2u], low[3u]);
+            _MM_TRANSPOSE4_PS(high[0u], high[1u], high[2u], high[3u]);
+            for (std::size_t value = 0u; value < 4u; ++value) {
+                values[column + value] = V8_join_ps(low[value], high[value]);
+            }
+        }
+        NearVector points[3u];
+        for (std::size_t point = 0u; point < 3u; ++point) {
+            const NearVector source = {values[point * 3u],
+                                       values[point * 3u + 1u],
+                                       values[point * 3u + 2u]};
+            points[point] = {
+                V8_add_ps(NearDot(rows[0u], source), origin.x),
+                V8_add_ps(NearDot(rows[1u], source), origin.y),
+                V8_add_ps(NearDot(rows[2u], source), origin.z),
+            };
+        }
+        NearVector minimum = {
+            V8_min_ps(V8_min_ps(points[0u].x, points[1u].x), points[2u].x),
+            V8_min_ps(V8_min_ps(points[0u].y, points[1u].y), points[2u].y),
+            V8_min_ps(V8_min_ps(points[0u].z, points[1u].z), points[2u].z),
+        };
+        NearVector maximum = {
+            V8_max_ps(V8_max_ps(points[0u].x, points[1u].x), points[2u].x),
+            V8_max_ps(V8_max_ps(points[0u].y, points[1u].y), points[2u].y),
+            V8_max_ps(V8_max_ps(points[0u].z, points[1u].z), points[2u].z),
+        };
+        const V8F size = V8_add_ps(
+                V8_add_ps(V8_sub_ps(maximum.x, minimum.x),
+                          V8_sub_ps(maximum.y, minimum.y)),
+                V8_sub_ps(maximum.z, minimum.z));
+        const V8F tilt = V8_mul_ps(
+                V8_mul_ps(V8_set1_ps(margins.point),
+                          V8_add_ps(V8_set1_ps(margins.reach), size)),
+                values[12u]);
+        const V8F margin = V8_add_ps(V8_set1_ps(margins.mesh), tilt);
+        // Tilted by that much, it may be touched from anywhere.
+        constexpr float LargestTilt = 8.0f;
+        const V8F boxMargin = V8_blendv_ps(
+                infinity, margin,
+                V8_cmp_ps(tilt, V8_set1_ps(LargestTilt), _CMP_LT_OQ));
+        minimum = {V8_sub_ps(minimum.x, boxMargin),
+                   V8_sub_ps(minimum.y, boxMargin),
+                   V8_sub_ps(minimum.z, boxMargin)};
+        maximum = {V8_add_ps(maximum.x, boxMargin),
+                   V8_add_ps(maximum.y, boxMargin),
+                   V8_add_ps(maximum.z, boxMargin)};
+        const V8F meets = V8_and_ps(
+                V8_and_ps(
+                        V8_and_ps(V8_cmp_ps(minimum.x, highest.x, _CMP_LE_OQ),
+                                  V8_cmp_ps(lowest.x, maximum.x, _CMP_LE_OQ)),
+                        V8_and_ps(V8_cmp_ps(minimum.y, highest.y, _CMP_LE_OQ),
+                                  V8_cmp_ps(lowest.y, maximum.y, _CMP_LE_OQ))),
+                V8_and_ps(V8_cmp_ps(minimum.z, highest.z, _CMP_LE_OQ),
+                          V8_cmp_ps(lowest.z, maximum.z, _CMP_LE_OQ)));
+        const std::uint32_t kept =
+                static_cast<std::uint32_t>(V8_movemask_ps(meets)) &
+                ((1u << used) - 1u);
+        if (kept == 0u) {
+            continue;
+        }
+        while ((kept >> (used - 1u)) == 0u) {
+            --used;
+        }
+        // Nothing meets the box of one left out.
+        const V8F keptLanes = V8_castsi256_ps(V8_cmpeq_epi32(
+                V8_and_si256(V8_set1_epi32(static_cast<int>(kept)), bitValues),
+                bitValues));
+        minimum.x = V8_blendv_ps(infinity, minimum.x, keptLanes);
+        const NearVector source = {values[9u], values[10u], values[11u]};
+        const NearVector normal = {
+            NearDot(rows[0u], source),
+            NearDot(rows[1u], source),
+            NearDot(rows[2u], source),
+        };
+        const auto &places = addition->values;
+        V8_storeu_ps(places[Set::MinimumX] + added, minimum.x);
+        V8_storeu_ps(places[Set::MinimumY] + added, minimum.y);
+        V8_storeu_ps(places[Set::MinimumZ] + added, minimum.z);
+        V8_storeu_ps(places[Set::MaximumX] + added, maximum.x);
+        V8_storeu_ps(places[Set::MaximumY] + added, maximum.y);
+        V8_storeu_ps(places[Set::MaximumZ] + added, maximum.z);
+        V8_storeu_ps(places[Set::NormalX] + added, normal.x);
+        V8_storeu_ps(places[Set::NormalY] + added, normal.y);
+        V8_storeu_ps(places[Set::NormalZ] + added, normal.z);
+        V8_storeu_ps(places[Set::Distance] + added, NearDot(normal, points[0u]));
+        V8_storeu_ps(places[Set::Margin] + added, margin);
+        for (std::size_t lane = 0u; lane < used; ++lane) {
+            const u32 number = numbers[first + lane];
+            addition->recordIndices[added + lane] = recordIndex;
+            addition->cellIndices[added + lane] = triangles[number].cellIndex;
+        }
+        added += used;
+    }
+    addition->count = added;
 }
 
 FV_PACKET_TARGET bool PrepareNearLanes(
@@ -168,32 +399,44 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
         NearLoad(lanes.minimum[0u]), NearLoad(lanes.minimum[1u]), NearLoad(lanes.minimum[2u])};
     const NearVector maximum = {
         NearLoad(lanes.maximum[0u]), NearLoad(lanes.maximum[1u]), NearLoad(lanes.maximum[2u])};
-    const OptimizedCpuNearTriangle *const triangles = set.Triangles();
+    using Set = OptimizedCpuNearTriangleSet;
+    const float *const lowX = set.Values(Set::MinimumX);
+    const float *const lowY = set.Values(Set::MinimumY);
+    const float *const lowZ = set.Values(Set::MinimumZ);
+    const float *const highX = set.Values(Set::MaximumX);
+    const float *const highY = set.Values(Set::MaximumY);
+    const float *const highZ = set.Values(Set::MaximumZ);
+    const float *const normalX = set.Values(Set::NormalX);
+    const float *const normalY = set.Values(Set::NormalY);
+    const float *const normalZ = set.Values(Set::NormalZ);
+    const float *const distances = set.Values(Set::Distance);
+    const float *const margins = set.Values(Set::Margin);
+    const u32 *const recordIndices = set.RecordIndices();
+    const u32 *const cellIndices = set.CellIndices();
 
     std::size_t found = 0u;
     for (std::size_t index = 0u; index < triangleCount; ++index) {
-        const OptimizedCpuNearTriangle &triangle =
-                triangles[triangleIndices[index]];
+        const u32 triangle = triangleIndices[index];
         const V8F x = V8_and_ps(
-                V8_cmp_ps(V8_set1_ps(triangle.minimum.x), maximum.x, _CMP_LE_OQ),
-                V8_cmp_ps(minimum.x, V8_set1_ps(triangle.maximum.x), _CMP_LE_OQ));
+                V8_cmp_ps(V8_set1_ps(lowX[triangle]), maximum.x, _CMP_LE_OQ),
+                V8_cmp_ps(minimum.x, V8_set1_ps(highX[triangle]), _CMP_LE_OQ));
         const V8F y = V8_and_ps(
-                V8_cmp_ps(V8_set1_ps(triangle.minimum.y), maximum.y, _CMP_LE_OQ),
-                V8_cmp_ps(minimum.y, V8_set1_ps(triangle.maximum.y), _CMP_LE_OQ));
+                V8_cmp_ps(V8_set1_ps(lowY[triangle]), maximum.y, _CMP_LE_OQ),
+                V8_cmp_ps(minimum.y, V8_set1_ps(highY[triangle]), _CMP_LE_OQ));
         const V8F z = V8_and_ps(
-                V8_cmp_ps(V8_set1_ps(triangle.minimum.z), maximum.z, _CMP_LE_OQ),
-                V8_cmp_ps(minimum.z, V8_set1_ps(triangle.maximum.z), _CMP_LE_OQ));
+                V8_cmp_ps(V8_set1_ps(lowZ[triangle]), maximum.z, _CMP_LE_OQ),
+                V8_cmp_ps(minimum.z, V8_set1_ps(highZ[triangle]), _CMP_LE_OQ));
         const V8F overlap = V8_and_ps(V8_and_ps(x, y), z);
 
         // In front of the plane, and no farther than the ellipsoid reaches.
         const NearVector normal = {
-            V8_set1_ps(triangle.normal.x),
-            V8_set1_ps(triangle.normal.y),
-            V8_set1_ps(triangle.normal.z),
+            V8_set1_ps(normalX[triangle]),
+            V8_set1_ps(normalY[triangle]),
+            V8_set1_ps(normalZ[triangle]),
         };
         const V8F height = V8_sub_ps(
-                NearDot(normal, center), V8_set1_ps(triangle.distance));
-        const V8F margin = V8_set1_ps(triangle.margin);
+                NearDot(normal, center), V8_set1_ps(distances[triangle]));
+        const V8F margin = V8_set1_ps(margins[triangle]);
         const NearVector reach = {
             NearDot(normal, axisX), NearDot(normal, axisY), NearDot(normal, axisZ)};
         const V8F gap = V8_max_ps(V8_sub_ps(height, margin), V8_setzero_ps());
@@ -205,7 +448,7 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
         const std::uint32_t laneMask = static_cast<std::uint32_t>(
                 V8_movemask_ps(V8_and_ps(overlap, touches)));
         contacts[found] = {
-            triangle.recordIndex, triangle.cellIndex, laneMask};
+            recordIndices[triangle], cellIndices[triangle], laneMask};
         found += laneMask != 0u ? 1u : 0u;
     }
     return found;

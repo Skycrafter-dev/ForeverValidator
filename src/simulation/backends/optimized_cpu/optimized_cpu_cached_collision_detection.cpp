@@ -813,6 +813,21 @@ bool DetectAgainstNearTriangles(
     }
     return true;
 }
+
+// On its own, to keep the way of Stadium's car short.
+__attribute__((noinline))
+bool DetectShapesAgainstNearTriangles(
+        CHmsCollisionManagerSZone &zone,
+        const GmIso4 &movingIso,
+        const CPlugTree &movingTree,
+        const OptimizedCpuMovingEllipsoidPacketPlan *movingPlan,
+        const OptimizedCpuStaticSurfaceTransformGroup &transforms,
+        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees) {
+    MovingShapesPass pass;
+    return DetectAgainstNearTriangles(
+            zone, movingIso, movingTree, movingPlan, transforms, staticTrees,
+            pass);
+}
 #endif
 
 bool DetectEllipsoidPacketAgainstStaticGroup(
@@ -1674,7 +1689,6 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
         const OptimizedCpuStaticSurfaceTransformCache &transforms) {
 #if FV_DIRECT_LANE_PACKET
     DirectLaneStarPass nearPass;
-    MovingShapesPass shapesPass;
 #endif
     activeCollisionBuffer = &collisionBuffer;
 
@@ -1720,14 +1734,13 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                                       *groupTransforms,
                                       against->targetGroup->staticTrees,
                                       nearPass)
-                            : DetectAgainstNearTriangles(
+                            : DetectShapesAgainstNearTriangles(
                                       *this,
                                       *corpus->LocationIso(),
                                       *corpus->CollisionTree(),
                                       shapes,
                                       *groupTransforms,
-                                      against->targetGroup->staticTrees,
-                                      shapesPass)) {
+                                      against->targetGroup->staticTrees)) {
                     continue;
                 }
 #endif

@@ -196,6 +196,11 @@ FV_PACKET_SSE2_INLINE void store_ps(float *values, F8 value) {
     _mm_store_ps(values + 4, value.high);
 }
 
+FV_PACKET_SSE2_INLINE void storeu_ps(float *values, F8 value) {
+    _mm_storeu_ps(values, value.low);
+    _mm_storeu_ps(values + 4, value.high);
+}
+
 FV_PACKET_SSE2_INLINE I8 castps_si256(F8 value) {
     return {_mm_castps_si128(value.low), _mm_castps_si128(value.high)};
 }

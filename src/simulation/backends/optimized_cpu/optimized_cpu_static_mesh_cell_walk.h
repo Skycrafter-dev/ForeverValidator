@@ -58,12 +58,12 @@ inline std::uint32_t OptimizedCpuLanesMeeting(
 }
 
 // Calls visit(cellIndex, triangleIndex) for the triangles whose own cell and
-// all those around it are among the lanes that lanesOf(group) gives, in the
-// order of the cells. The mesh's cell 0 is left to the caller.
-template <typename LanesOf, typename Visit>
-inline void VisitOptimizedCpuTriangles(
+// all those around it have boxes that meet the query, in the order of the
+// cells. The mesh's cell 0 is left to the caller.
+template <typename Visit>
+inline void VisitOptimizedCpuTrianglesMeeting(
         const OptimizedCpuStaticMeshSiblingGroup *groups,
-        const LanesOf &lanesOf,
+        const GmBoxAligned &query,
         Visit &&visit) {
     struct OpenGroup {
         const OptimizedCpuStaticMeshSiblingGroup *group;
@@ -77,7 +77,7 @@ inline void VisitOptimizedCpuTriangles(
             std::size_t{1u};
     std::array<OpenGroup, Capacity> open;
     std::size_t openCount = 0u;
-    OpenGroup current = {groups, lanesOf(*groups)};
+    OpenGroup current = {groups, OptimizedCpuLanesMeeting(*groups, query)};
     for (;;) {
         if (current.lanes == 0u) {
             if (openCount == 0u) {
@@ -106,22 +106,8 @@ inline void VisitOptimizedCpuTriangles(
             open[openCount++] = current;
         }
         const OptimizedCpuStaticMeshSiblingGroup *const next = groups + index;
-        current = {next, lanesOf(*next)};
+        current = {next, OptimizedCpuLanesMeeting(*next, query)};
     }
-}
-
-// The same for the cells whose boxes meet the query.
-template <typename Visit>
-inline void VisitOptimizedCpuTrianglesMeeting(
-        const OptimizedCpuStaticMeshSiblingGroup *groups,
-        const GmBoxAligned &query,
-        Visit &&visit) {
-    VisitOptimizedCpuTriangles(
-            groups,
-            [&](const OptimizedCpuStaticMeshSiblingGroup &group) {
-                return OptimizedCpuLanesMeeting(group, query);
-            },
-            visit);
 }
 
 #undef FV_CELL_WALK_HAS_SSE2

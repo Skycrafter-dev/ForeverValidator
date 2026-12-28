@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
-#include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
 
 #if (defined(__i386__) || defined(__x86_64__)) && \
         (defined(__GNUC__) || defined(__clang__))
@@ -67,18 +68,85 @@ namespace near_sse2 {
 
 #endif
 
+#if FV_NEAR_HAS_X86_PACKET
+
+void PlaceMeshTriangles(
+        const GmIso4 &meshIso,
+        const OptimizedCpuStaticMeshNearTriangle *triangles,
+        const u32 *numbers,
+        std::size_t count,
+        u32 recordIndex,
+        const OptimizedCpuNearMargins &margins,
+        const GmVec3 &regionMinimum,
+        const GmVec3 &regionMaximum,
+        OptimizedCpuNearTriangleSet::Addition *addition) noexcept {
+    const auto place = [&] {
+        switch (OptimizedCpuPacketIsaInUse()) {
+        case OptimizedCpuPacketIsa::Avx512:
+            return near_avx512::PlaceMeshTriangles;
+        case OptimizedCpuPacketIsa::Avx2:
+            return near_avx2::PlaceMeshTriangles;
+        case OptimizedCpuPacketIsa::Avx:
+            return near_avx::PlaceMeshTriangles;
+        case OptimizedCpuPacketIsa::Sse2:
+        case OptimizedCpuPacketIsa::Scalar:
+            break;
+        }
+        return near_sse2::PlaceMeshTriangles;
+    }();
+    place(meshIso, triangles, numbers, count, recordIndex, margins,
+          regionMinimum, regionMaximum, addition);
+}
+#endif
+
 }  // namespace
+
+std::size_t FindOptimizedCpuNearBoxes(
+        const OptimizedCpuNearBoxTree &tree,
+        const GmBoxAligned &query,
+        const GmVec3 &needleHalfExtents,
+        const OptimizedCpuNearBoxTargets &targets,
+        std::vector<u32> *numbers) {
+#if FV_NEAR_HAS_X86_PACKET
+    const std::size_t room = 2u * (tree.MostInLevel() + 8u);
+    if (numbers->size() < room) {
+        numbers->resize(room);
+    }
+    u32 *const place = numbers->data();
+    switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return near_avx512::FindNearBoxes(
+                tree, query, needleHalfExtents, targets, place);
+    case OptimizedCpuPacketIsa::Avx2:
+        return near_avx2::FindNearBoxes(
+                tree, query, needleHalfExtents, targets, place);
+    case OptimizedCpuPacketIsa::Avx:
+        return near_avx::FindNearBoxes(
+                tree, query, needleHalfExtents, targets, place);
+    case OptimizedCpuPacketIsa::Sse2:
+    case OptimizedCpuPacketIsa::Scalar:
+        break;
+    }
+    return near_sse2::FindNearBoxes(
+            tree, query, needleHalfExtents, targets, place);
+#else
+    (void)tree;
+    (void)query;
+    (void)needleHalfExtents;
+    (void)targets;
+    (void)numbers;
+    return 0u;
+#endif
+}
 
 void OptimizedCpuNearTriangleSet::Clear(void) noexcept {
     available_ = false;
-    triangles_.clear();
-    boxes_.clear();
+    size_ = 0u;
 }
 
 void OptimizedCpuNearTriangleSet::Reset(
         const GmVec3 &minimum, const GmVec3 &maximum) noexcept {
-    triangles_.clear();
-    boxes_.clear();
+    size_ = 0u;
     minimum_ = minimum;
     maximum_ = maximum;
     available_ = true;
@@ -92,29 +160,61 @@ bool OptimizedCpuNearTriangleSet::Covers(
            minimum.z >= minimum_.z && maximum.z <= maximum_.z;
 }
 
+OptimizedCpuNearTriangle OptimizedCpuNearTriangleSet::At(
+        std::size_t index) const noexcept {
+    const auto vector = [&](Row x, Row y, Row z) {
+        return GmVec3{Values(x)[index], Values(y)[index], Values(z)[index]};
+    };
+    OptimizedCpuNearTriangle result;
+    result.minimum = vector(MinimumX, MinimumY, MinimumZ);
+    result.maximum = vector(MaximumX, MaximumY, MaximumZ);
+    result.normal = vector(NormalX, NormalY, NormalZ);
+    result.distance = Values(Distance)[index];
+    result.margin = Values(Margin)[index];
+    result.recordIndex = recordIndices_[index];
+    result.cellIndex = cellIndices_[index];
+    return result;
+}
+
+void OptimizedCpuNearTriangleSet::MakeRoomFor(std::size_t count) {
+    // Eight more for what is written at once, and eight that nothing meets.
+    const std::size_t needed = size_ + count + 16u;
+    if (needed <= room_) {
+        return;
+    }
+    const std::size_t room = (std::max(needed, 2u * room_) + 7u) / 8u * 8u;
+    std::vector<EightValues> values(room / 8u * RowCount);
+    for (std::size_t row = 0u; row < RowCount; ++row) {
+        std::copy_n(ValuesOf(values_, room_, row), size_,
+                    reinterpret_cast<float *>(values.data()) + room * row);
+    }
+    recordIndices_.resize(room);
+    cellIndices_.resize(room);
+    values_ = std::move(values);
+    room_ = room;
+}
+
+void OptimizedCpuNearTriangleSet::Close(void) noexcept {
+    std::fill_n(PlaceIn(MinimumX), 8u, std::numeric_limits<float>::infinity());
+}
+
 void OptimizedCpuNearTriangleSet::Add(
         const OptimizedCpuNearTriangle &triangle) {
-    const std::size_t lane = triangles_.size() % 8u;
-    if (lane == 0u) {
-        // Nothing meets the boxes of the lanes left over.
-        constexpr float Infinity = std::numeric_limits<float>::infinity();
-        OptimizedCpuNearBoxes8 boxes;
-        for (auto *values : {&boxes.minimumX, &boxes.minimumY, &boxes.minimumZ}) {
-            values->fill(Infinity);
-        }
-        for (auto *values : {&boxes.maximumX, &boxes.maximumY, &boxes.maximumZ}) {
-            values->fill(-Infinity);
-        }
-        boxes_.push_back(boxes);
-    }
-    triangles_.push_back(triangle);
-    OptimizedCpuNearBoxes8 &boxes = boxes_.back();
-    boxes.minimumX[lane] = triangle.minimum.x;
-    boxes.minimumY[lane] = triangle.minimum.y;
-    boxes.minimumZ[lane] = triangle.minimum.z;
-    boxes.maximumX[lane] = triangle.maximum.x;
-    boxes.maximumY[lane] = triangle.maximum.y;
-    boxes.maximumZ[lane] = triangle.maximum.z;
+    MakeRoomFor(1u);
+    const auto put = [&](Row x, const GmVec3 &value) {
+        *PlaceIn(x) = value.x;
+        *PlaceIn(x + 1u) = value.y;
+        *PlaceIn(x + 2u) = value.z;
+    };
+    put(MinimumX, triangle.minimum);
+    put(MaximumX, triangle.maximum);
+    put(NormalX, triangle.normal);
+    *PlaceIn(Distance) = triangle.distance;
+    *PlaceIn(Margin) = triangle.margin;
+    recordIndices_[size_] = triangle.recordIndex;
+    cellIndices_[size_] = triangle.cellIndex;
+    ++size_;
+    Close();
 }
 
 bool PrepareOptimizedCpuNearLanes(
@@ -229,109 +329,27 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         const GmBoxAligned &query,
         const GmVec3 &needleQueryHalf) {
 #if FV_NEAR_HAS_X86_PACKET
-    const auto loaded = [](const GmVec3 &value) {
-        return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
-    };
-    const __m128 regionMinimum = loaded(minimum_);
-    const __m128 regionMaximum = loaded(maximum_);
-    const __m128 axisX = loaded(mesh.meshIso.rotation.basisX);
-    const __m128 axisY = loaded(mesh.meshIso.rotation.basisY);
-    const __m128 axisZ = loaded(mesh.meshIso.rotation.basisZ);
-    const __m128 origin = loaded(mesh.meshIso.translation);
-    const auto rotated = [&](const GmVec3 &value) {
-        return _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(_mm_set1_ps(value.x), axisX),
-                           _mm_mul_ps(_mm_set1_ps(value.y), axisY)),
-                _mm_mul_ps(_mm_set1_ps(value.z), axisZ));
-    };
-    const auto sum = [](__m128 value) {
-        const __m128 two = _mm_add_ss(
-                value, _mm_shuffle_ps(value, value, _MM_SHUFFLE(1, 1, 1, 1)));
-        return _mm_cvtss_f32(_mm_add_ss(two, _mm_movehl_ps(value, value)));
-    };
-    const auto stored = [](__m128 value) {
-        alignas(16) float values[4u];
-        _mm_store_ps(values, value);
-        return GmVec3{values[0u], values[1u], values[2u]};
-    };
-
-    const auto addTriangle = [&](u32 cellIndex, u32 triangleIndex) {
-        const std::array<GmVec3, 3u> &vertices =
-                mesh.triangles->TriangleAt(triangleIndex).vertices;
-        const OptimizedCpuStaticMeshTrianglePlane &plane =
-                mesh.triangles->PlaneAt(triangleIndex);
-        const __m128 first = _mm_add_ps(rotated(vertices[0u]), origin);
-        const __m128 second = _mm_add_ps(rotated(vertices[1u]), origin);
-        const __m128 third = _mm_add_ps(rotated(vertices[2u]), origin);
-        const __m128 lowest = _mm_min_ps(_mm_min_ps(first, second), third);
-        const __m128 highest = _mm_max_ps(_mm_max_ps(first, second), third);
-        const float pointMargin = margins.point *
-                (margins.reach + sum(_mm_sub_ps(highest, lowest)));
-        const float tilt = pointMargin * plane.slack;
-        const float margin = margins.mesh + tilt;
-        // Tilted by that much, it may be touched from anywhere.
-        constexpr float LargestTilt = 8.0f;
-        const __m128 boxMargin = _mm_set1_ps(
-                tilt < LargestTilt ? margin
-                                   : std::numeric_limits<float>::infinity());
-        const __m128 minimum = _mm_sub_ps(lowest, boxMargin);
-        const __m128 maximum = _mm_add_ps(highest, boxMargin);
-        if ((_mm_movemask_ps(_mm_and_ps(
-                     _mm_cmple_ps(minimum, regionMaximum),
-                     _mm_cmple_ps(regionMinimum, maximum))) & 0x7) != 0x7) {
-            return;
-        }
-        const __m128 normal = rotated(plane.normal);
-        OptimizedCpuNearTriangle triangle;
-        triangle.minimum = stored(minimum);
-        triangle.maximum = stored(maximum);
-        triangle.normal = stored(normal);
-        triangle.distance = sum(_mm_mul_ps(normal, first));
-        triangle.margin = margin;
-        triangle.recordIndex = recordIndex;
-        triangle.cellIndex = cellIndex;
-        Add(triangle);
-    };
-    // The triangles are seldom in the cache yet: a few cells ahead of their
-    // turn, all of them are on their way.
-    struct WaitingTriangle {
-        u32 cellIndex;
-        u32 triangleIndex;
-    };
-    std::array<WaitingTriangle, 32u> waiting;
-    std::size_t waitingCount = 0u;
-    const auto announce = [&](u32 cellIndex, u32 triangleIndex) {
-        _mm_prefetch(
-                reinterpret_cast<const char *>(
-                        &mesh.triangles->TriangleAt(triangleIndex)),
-                _MM_HINT_T0);
-        _mm_prefetch(
-                reinterpret_cast<const char *>(
-                        &mesh.triangles->PlaneAt(triangleIndex)),
-                _MM_HINT_T0);
-        waiting[waitingCount++] = {cellIndex, triangleIndex};
-        if (waitingCount == waiting.size()) {
-            for (const WaitingTriangle &next : waiting) {
-                addTriangle(next.cellIndex, next.triangleIndex);
-            }
-            waitingCount = 0u;
-        }
-    };
-    const GmBoxAligned needleQuery = {query.center, needleQueryHalf};
-    VisitOptimizedCpuTriangles(
-            mesh.hierarchy.siblingGroups,
-            [&](const OptimizedCpuStaticMeshSiblingGroup &group) {
-                std::uint32_t lanes = OptimizedCpuLanesMeeting(group, query);
-                if (group.needleLanes != 0u) {
-                    lanes |= OptimizedCpuLanesMeeting(group, needleQuery) &
-                             group.needleLanes;
-                }
-                return lanes;
-            },
-            announce);
-    for (std::size_t index = 0u; index < waitingCount; ++index) {
-        addTriangle(waiting[index].cellIndex, waiting[index].triangleIndex);
+    const OptimizedCpuStaticMeshNearTriangle *const triangles =
+            mesh.triangles->NearTriangles();
+    const std::size_t count = FindOptimizedCpuNearBoxes(
+            mesh.triangles->NearTree(), query, needleQueryHalf,
+            {triangles, sizeof(*triangles)}, &meshNumbers_);
+    if (count == 0u) {
+        return;
     }
+    MakeRoomFor(count);
+    Addition addition;
+    for (std::size_t row = 0u; row < RowCount; ++row) {
+        addition.values[row] = PlaceIn(row);
+    }
+    addition.recordIndices = recordIndices_.data() + size_;
+    addition.cellIndices = cellIndices_.data() + size_;
+    addition.count = 0u;
+    PlaceMeshTriangles(mesh.meshIso, triangles, meshNumbers_.data(), count,
+                       recordIndex, margins,
+                       minimum_, maximum_, &addition);
+    size_ += addition.count;
+    Close();
 #else
     (void)recordIndex;
     (void)mesh;

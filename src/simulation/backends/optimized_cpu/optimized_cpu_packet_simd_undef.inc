@@ -38,5 +38,6 @@
 #undef V8_srai_epi32
 #undef V8_srli_epi32
 #undef V8_store_ps
+#undef V8_storeu_ps
 #undef V8_sub_ps
 #undef V8_xor_ps

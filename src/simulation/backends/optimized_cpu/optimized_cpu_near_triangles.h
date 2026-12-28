@@ -47,15 +47,6 @@ struct OptimizedCpuNearTriangle {
     static constexpr u32 WholeRecord = 0xffffffffu;
 };
 
-struct alignas(32) OptimizedCpuNearBoxes8 {
-    std::array<float, 8u> minimumX;
-    std::array<float, 8u> minimumY;
-    std::array<float, 8u> minimumZ;
-    std::array<float, 8u> maximumX;
-    std::array<float, 8u> maximumY;
-    std::array<float, 8u> maximumZ;
-};
-
 // How far off the exact collision with a mesh at some place can be.
 struct OptimizedCpuNearMargins {
     // Of the mesh as a whole; 0 if its place is no rigid motion, which the
@@ -68,9 +59,26 @@ struct OptimizedCpuNearMargins {
 };
 
 // Triangles in the order of the records and of their meshes' cells, complete
-// for every query inside the region.
+// for every query inside the region. Among them are places without one, whose
+// box nothing meets, and so are the eight after the last.
 class OptimizedCpuNearTriangleSet {
 public:
+    // The values of OptimizedCpuNearTriangle, each in a row of its own.
+    enum Row : std::size_t {
+        MinimumX,
+        MinimumY,
+        MinimumZ,
+        MaximumX,
+        MaximumY,
+        MaximumZ,
+        NormalX,
+        NormalY,
+        NormalZ,
+        Distance,
+        Margin,
+        RowCount,
+    };
+
     void Clear(void) noexcept;
     void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
     void Add(const OptimizedCpuNearTriangle &triangle);
@@ -85,20 +93,51 @@ public:
             const GmVec3 &needleQueryHalf);
     bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
 
-    std::size_t Size(void) const noexcept { return triangles_.size(); }
-    const OptimizedCpuNearTriangle *Triangles(void) const noexcept {
-        return triangles_.data();
+    std::size_t Size(void) const noexcept { return size_; }
+    OptimizedCpuNearTriangle At(std::size_t index) const noexcept;
+    // Aligned for eight at once.
+    const float *Values(Row row) const noexcept {
+        return ValuesOf(values_, room_, row);
     }
-    const OptimizedCpuNearBoxes8 *Boxes(void) const noexcept {
-        return boxes_.data();
+    const u32 *RecordIndices(void) const noexcept {
+        return recordIndices_.data();
     }
+    const u32 *CellIndices(void) const noexcept { return cellIndices_.data(); }
+    // Where a search adds triangles of a mesh, after the last one. It may write
+    // eight at once.
+    struct Addition {
+        std::array<float *, RowCount> values;
+        u32 *recordIndices;
+        u32 *cellIndices;
+        std::size_t count;
+    };
 
 private:
+    struct alignas(32) EightValues {
+        std::array<float, 8u> values;
+    };
+    static const float *ValuesOf(const std::vector<EightValues> &values,
+                                 std::size_t room,
+                                 std::size_t row) noexcept {
+        return reinterpret_cast<const float *>(values.data()) + room * row;
+    }
+    float *PlaceIn(std::size_t row) noexcept {
+        return reinterpret_cast<float *>(values_.data()) + room_ * row + size_;
+    }
+    void MakeRoomFor(std::size_t count);
+    // After the last triangle.
+    void Close(void) noexcept;
+
     bool available_ = false;
     GmVec3 minimum_{};
     GmVec3 maximum_{};
-    std::vector<OptimizedCpuNearTriangle> triangles_;
-    std::vector<OptimizedCpuNearBoxes8> boxes_;
+    std::size_t size_ = 0u;
+    std::size_t room_ = 0u;
+    std::vector<EightValues> values_;
+    std::vector<u32> recordIndices_;
+    std::vector<u32> cellIndices_;
+    // For the search in one mesh.
+    std::vector<u32> meshNumbers_;
 };
 
 // The ellipsoids of a packet, in the world's space.

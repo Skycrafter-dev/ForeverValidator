@@ -464,8 +464,8 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         float boxReach) const {
     // Room for the passes to come: a little on every side, and more where the
     // car goes, as fast as since the last pass.
-    constexpr float Margin = 0.35f;
-    constexpr float Passes = 45.0f;
+    constexpr float Margin = 0.2f;
+    constexpr float Passes = 30.0f;
     constexpr float LongestWay = 24.0f;
     constexpr float LongestStep = 1.0f;
     const auto way = [&](float corner, float lastCorner) {

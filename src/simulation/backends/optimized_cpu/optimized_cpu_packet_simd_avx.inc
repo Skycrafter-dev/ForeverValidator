@@ -23,6 +23,7 @@
 #define V8_setzero_ps _mm256_setzero_ps
 #define V8_load_ps _mm256_load_ps
 #define V8_store_ps _mm256_store_ps
+#define V8_storeu_ps _mm256_storeu_ps
 #define V8_blendv_ps _mm256_blendv_ps
 #define V8_movemask_ps _mm256_movemask_ps
 #define V8_cmp_ps(a, b, predicate) _mm256_cmp_ps(a, b, predicate)

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "engine/physics/geometry/gm_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_boxes.h"
 
 struct OptimizedCpuStaticMeshTriangleSidecarTestAccess;
 
@@ -92,9 +93,19 @@ struct alignas(32) OptimizedCpuStaticMeshSiblingGroup {
     std::array<u32, Width> indices;
     // One bit for each lane in use.
     std::uint32_t lanes;
-    // The lanes where a triangle in the cell has more than the ordinary slack.
-    std::uint32_t needleLanes;
 };
+
+// What collecting a triangle takes, in the order of the cells.
+struct alignas(64) OptimizedCpuStaticMeshNearTriangle {
+    std::array<GmVec3, 3> vertices;
+    OptimizedCpuStaticMeshTrianglePlane plane;
+    u32 cellIndex;
+};
+static_assert(sizeof(OptimizedCpuStaticMeshNearTriangle) == 64u);
+static_assert(offsetof(OptimizedCpuStaticMeshNearTriangle, plane) ==
+              9u * sizeof(float));
+static_assert(offsetof(OptimizedCpuStaticMeshTrianglePlane, slack) ==
+              3u * sizeof(float));
 
 struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const GmMeshOctreeCell *cells = nullptr;
@@ -102,8 +113,6 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const u32 *parents = nullptr;
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
     const OptimizedCpuStaticMeshPacketGroup *packetGroups = nullptr;
-    // The first one is that of the root's children.
-    const OptimizedCpuStaticMeshSiblingGroup *siblingGroups = nullptr;
     std::size_t count = 0u;
     std::size_t packetGroupCount = 0u;
     std::size_t maximumTraversalDepth = 0u;
@@ -142,10 +151,24 @@ public:
         return planes_[triangleIndex];
     }
 
-    // For VisitOptimizedCpuTrianglesMeeting; none for a mesh without cells.
+    // For VisitOptimizedCpuTrianglesMeeting: the first one is that of the
+    // root's children; none for a mesh without cells.
     const OptimizedCpuStaticMeshSiblingGroup *SiblingGroups(void) const
             noexcept {
         return siblingGroups_.data();
+    }
+
+    // The boxes of the cells with a triangle, to collect those near a car. The
+    // other cells are not asked: the collision itself asks all of them that are
+    // around a triangle.
+    const OptimizedCpuNearBoxTree &NearTree(void) const noexcept {
+        return nearTree_;
+    }
+
+    // In the same order.
+    const OptimizedCpuStaticMeshNearTriangle *NearTriangles(void) const
+            noexcept {
+        return nearTriangles_.data();
     }
 
     bool TriangleHierarchyView(
@@ -163,7 +186,6 @@ public:
         result->packetGroups = packetGroups_.empty()
                 ? nullptr
                 : packetGroups_.data();
-        result->siblingGroups = siblingGroups_.data();
         result->count = sourceCellCount_;
         result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
@@ -193,6 +215,8 @@ private:
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
     std::vector<OptimizedCpuStaticMeshSiblingGroup> siblingGroups_;
+    OptimizedCpuNearBoxTree nearTree_;
+    std::vector<OptimizedCpuStaticMeshNearTriangle> nearTriangles_;
     std::vector<OptimizedCpuStaticMeshTriangleData> triangles_;
     std::vector<OptimizedCpuStaticMeshTrianglePlane> planes_;
 };

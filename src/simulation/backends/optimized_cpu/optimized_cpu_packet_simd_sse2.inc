@@ -21,6 +21,7 @@
 #define V8_setzero_ps fv_packet_sse2::setzero_ps
 #define V8_load_ps fv_packet_sse2::load_ps
 #define V8_store_ps fv_packet_sse2::store_ps
+#define V8_storeu_ps fv_packet_sse2::storeu_ps
 #define V8_blendv_ps fv_packet_sse2::blendv_ps
 #define V8_movemask_ps fv_packet_sse2::movemask_ps
 #define V8_cmp_ps(a, b, predicate) fv_packet_sse2::cmp_ps<predicate>(a, b)
