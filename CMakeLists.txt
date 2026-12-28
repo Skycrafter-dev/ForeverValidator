@@ -746,10 +746,10 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()
-    foreach(part RANGE 1 23)
+    foreach(part RANGE 1 24)
         add_test(NAME forevervalidator-search-race-clips-twin-${part}
                  COMMAND forevervalidator-search-race-clips-tests
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/23)
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/24)
         set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
