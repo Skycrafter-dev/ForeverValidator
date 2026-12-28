@@ -444,7 +444,9 @@ struct CudaSearchBest {
     double timeMs = 0.0;
     double detail0 = 0.0;
     double detail1 = 0.0;
-    CudaCandidateState state{};
+    // Only when it is captured. Tens of kilobytes: not on the stack, where the
+    // results of every call on the way would add up.
+    std::shared_ptr<CudaCandidateState> state;
     CudaCandidateScripts scripts;
     std::vector<CudaSearchInputEvent> inputs;
     std::vector<CudaSearchScoringReading> scoringReadings;

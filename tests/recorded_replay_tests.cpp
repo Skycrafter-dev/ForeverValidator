@@ -37,6 +37,10 @@ struct RecordedReplay {
     bool playerMapFile = false;
     // The reference engine needs a minute for it.
     bool slow = false;
+    // One thread of a graphics card needs more than a minute for it: its
+    // scripts do much in every frame. The cards search on these maps instead
+    // (search_race_clips_tests).
+    bool slowOnCards = false;
 };
 
 constexpr RecordedReplay Replays[] = {
@@ -179,16 +183,16 @@ constexpr RecordedReplay Replays[] = {
          "a script that ends the race between two ticks", MapWorld::Game},
         {"tmunlimiter-20-script-curve.Replay.Gbx",
          "a script that writes a curve whose keys are joined by lines",
-         MapWorld::Game},
+         MapWorld::Game, false, false, true},
         {"tmunlimiter-20-script-start.Replay.Gbx",
          "a restart from where scripts put the start in the try before",
-         MapWorld::Game},
+         MapWorld::Game, false, false, true},
         {"tmunlimiter-20-script-first-format.Replay.Gbx",
          "scripts with a class, stored by the first TMUnlimiter 2.0",
-         MapWorld::Game},
+         MapWorld::Game, false, false, true},
         {"tmunlimiter-20-script-give-up.Replay.Gbx",
          "scripts that would give up if the car stood still for too long",
-         MapWorld::Game},
+         MapWorld::Game, false, false, true},
         {"tmunlimiter-20-script-car-size.Replay.Gbx",
          "scripts that give the car a size, a factor for each axis",
          MapWorld::Game},
@@ -1047,7 +1051,7 @@ int main(int argc, char **argv) {
         for (const auto &[part, backend] :
              {std::pair{"cuda", SimulationBackend::Cuda},
               std::pair{"hip", SimulationBackend::Hip}}) {
-            if (only == part + share) {
+            if (only == part + share && !replay.slowOnCards) {
                 passed = Validates(packs, tracks, replay, bytes, backend) &&
                          passed;
             }

@@ -42,8 +42,8 @@ bool SameResult(const CudaSearchBatchExecution &left,
                     sizeof(left.best.detail1)) != 0 ||
         left.best.stateCaptured != right.best.stateCaptured ||
         (left.best.stateCaptured &&
-         std::memcmp(&left.best.state, &right.best.state,
-                     sizeof(left.best.state)) != 0) ||
+         std::memcmp(left.best.state.get(), right.best.state.get(),
+                     sizeof(*left.best.state)) != 0) ||
         left.best.inputs.size() != right.best.inputs.size()) {
         return false;
     }

@@ -1140,7 +1140,9 @@ struct VulkanSearchExecutor::Impl {
                             globalBestSample.metricValues[i];
                 }
                 if (configuration.captureBestState) {
-                    result.best.state = globalBestState;
+                    result.best.state =
+                            std::make_shared<CudaCandidateState>(
+                                    globalBestState);
                 }
                 result.best.inputs = globalBestInputs;
             }

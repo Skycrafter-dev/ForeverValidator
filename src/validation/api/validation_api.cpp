@@ -5849,13 +5849,14 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
         return PhysicsSandboxResult<
                 PhysicsSandboxCudaSearchBatch>::Success(std::move(result));
     }
+    const simulation::CudaCandidateState &captured = *best.state;
 
     ReplaySimulationInstanceClone clone;
     if (simulation::DecodeCudaCandidateState(
-                best.state, &clone) !=
+                captured, &clone) !=
         simulation::CudaStateConversionResult::Success ||
-        best.state.controlCursor < prestartTicks ||
-        best.state.controlCursor >
+        captured.controlCursor < prestartTicks ||
+        captured.controlCursor >
                 std::numeric_limits<std::size_t>::max()) {
         return PhysicsSandboxResult<
                 PhysicsSandboxCudaSearchBatch>::Failure(
@@ -5868,13 +5869,13 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                                      best.scripts.stopped};
 
     PhysicsSandboxStateView view;
-    view.tick = best.state.controlCursor - prestartTicks;
+    view.tick = captured.controlCursor - prestartTicks;
     view.timeMs = view.tick * tickDurationMs;
     view.durationMs = durationMs;
     view.mapEnvironment = mapEnvironment;
     view.vehicleModel = vehicleModel;
     view.playMode = playMode;
-    const CHmsDyna::CHmsStateDyna &frame = best.state.body.current;
+    const CHmsDyna::CHmsStateDyna &frame = captured.body.current;
     view.car.rotationX = frame.rotationQuat.x;
     view.car.rotationY = frame.rotationQuat.y;
     view.car.rotationZ = frame.rotationQuat.z;
@@ -5886,10 +5887,10 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                  ToPublicVector(frame.rotation.basisZ), ToPublicVector(frame.position)};
     view.car.force = ToPublicVector(frame.force);
     view.car.torque = ToPublicVector(frame.torque);
-    view.accelerate = best.state.vehicle.controls.lowSpeedGateA;
-    view.brake = best.state.vehicle.controls.lowSpeedGateB;
-    view.steering = best.state.vehicle.controls.steeringControl;
-    const ReplayRaceProgress &race = best.state.race.progress;
+    view.accelerate = captured.vehicle.controls.lowSpeedGateA;
+    view.brake = captured.vehicle.controls.lowSpeedGateB;
+    view.steering = captured.vehicle.controls.steeringControl;
+    const ReplayRaceProgress &race = captured.race.progress;
     view.checkpointsCollected = race.checkpointCount;
     view.checkpointsTotal = race.requiredCheckpointCount;
     view.currentLapCheckpoints = race.currentLapCheckpointCount;
@@ -5898,12 +5899,12 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     view.raceCompleted = race.raceCompleted;
     view.raceGivenUp = race.raceGivenUp;
     if (race.raceCompleted) {
-        if (best.state.finishTime.present) {
+        if (captured.finishTime.present) {
             const std::uint64_t prestartNs =
                     static_cast<std::uint64_t>(
                             prestartDurationMs) *
                     1000000u;
-            view.finishTime = best.state.finishTime.value;
+            view.finishTime = captured.finishTime.value;
             view.finishTime->lowerBoundNs =
                     view.finishTime->lowerBoundNs >= prestartNs
                     ? view.finishTime->lowerBoundNs - prestartNs
@@ -5925,9 +5926,9 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
                     : 0u;
         }
     }
-    view.respawnCount = best.state.incrementalRespawnCount;
-    if (best.state.stuntsEnabled) {
-        view.stuntsScore = best.state.stunts.stuntsScore;
+    view.respawnCount = captured.incrementalRespawnCount;
+    if (captured.stuntsEnabled) {
+        view.stuntsScore = captured.stunts.stuntsScore;
     }
     result.bestState = view;
 
@@ -5946,7 +5947,7 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     state->simulationHorizonMs = static_cast<std::uint32_t>(durationMs);
     state->timelineMode = timelineMode;
     state->cursor =
-            static_cast<std::size_t>(best.state.controlCursor);
+            static_cast<std::size_t>(captured.controlCursor);
     state->runtimeCloneSchema = SandboxRuntimeCloneSchema;
     PhysicsSandboxState snapshot(std::move(state));
     result.bestSnapshot = std::move(snapshot);

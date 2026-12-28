@@ -19,6 +19,7 @@
 #include "simulation/backends/hip/generated/hip_race_clips.cuh"
 #include "simulation/backends/hip/generated/hip_race_scripts.cuh"
 #include "simulation/backends/hip/generated/hip_script_kernels.h"
+#include "simulation/backends/hip/generated/hip_slice_timer.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
@@ -29,6 +30,13 @@ namespace {
 
 constexpr std::uint64_t MaximumTotalTicks = 100000000u;
 constexpr std::uint64_t MaximumTotalObservations = 10000000u;
+
+// A kernel runs the ticks in launches of about this long, one after another:
+// a race can take a minute on one thread of the card, and Windows resets a
+// card that a single launch holds for two seconds.
+constexpr double LaunchMilliseconds = 30.0;
+// A candidate's cursor, the tick its next launch starts at, once it is over.
+constexpr std::uint32_t TimelineOver = UINT32_MAX;
 
 struct DeviceTimelineDescriptor {
     std::uint64_t firstTick = 0u;
@@ -190,13 +198,22 @@ __global__ void RefineFinishTimesKernel(
         const std::uint8_t *required,
         DeviceFinishRefinement *outputs,
         hip::collision::HipCollisionScratch *scratch,
+        std::uint32_t *cursors,
+        std::uint64_t launchTime,
         std::uint32_t candidateCount,
         HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
-    if (candidate >= candidateCount || !required[candidate]) {
+    if (candidate >= candidateCount || cursors[candidate] == TimelineOver) {
         return;
     }
+    const std::uint32_t start = cursors[candidate];
+    // (over, unless this launch ends with it still running)
+    cursors[candidate] = TimelineOver;
+    if (!required[candidate]) {
+        return;
+    }
+    const std::uint64_t started = hip::SliceTimer();
     auto *scene = static_cast<const HipPackedSceneHeader *>(sceneData);
     auto *configuration =
             static_cast<const HipPackedStaticConfigurationHeader *>(
@@ -205,9 +222,13 @@ __global__ void RefineFinishTimesKernel(
     const DeviceTimelineDescriptor descriptor = descriptors[candidate];
     auto scripts = hip::race_scripts::OpenLaunch<Scripted>(
             static_cast<HipCandidatePhysicsState &>(state),
-            configurationData, sceneData, scriptLaunch, candidate);
-    for (std::uint32_t index = 0u;
+            configurationData, sceneData, scriptLaunch, candidate, start == 0u);
+    for (std::uint32_t index = start;
          index < descriptor.tickCount; ++index) {
+        if (index != start && hip::SliceTimer() - started >= launchTime) {
+            cursors[candidate] = index;
+            return;
+        }
         const HipControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
@@ -275,13 +296,19 @@ __global__ void ExecuteTimelineKernel(
         DeviceTimelineResult *results,
         hip::collision::HipCollisionScratch *scratch,
         const std::uint32_t *cancellation,
+        std::uint32_t *cursors,
+        std::uint64_t launchTime,
         std::uint32_t candidateCount,
         HipRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
-    if (candidate >= candidateCount) {
+    if (candidate >= candidateCount || cursors[candidate] == TimelineOver) {
         return;
     }
+    const std::uint32_t start = cursors[candidate];
+    // (over, unless this launch ends with it still running)
+    cursors[candidate] = TimelineOver;
+    const std::uint64_t started = hip::SliceTimer();
     DeviceTimelineResult &result = results[candidate];
     HipCandidateState &state = states[candidate];
     if (!ValidPackedInputs(sceneData, configurationData)) {
@@ -300,9 +327,14 @@ __global__ void ExecuteTimelineKernel(
         return;
     }
     auto scripts = hip::race_scripts::OpenLaunch<Scripted>(
-            state, configurationData, sceneData, scriptLaunch, candidate);
-    for (std::uint32_t index = 0u;
+            state, configurationData, sceneData, scriptLaunch, candidate,
+            start == 0u);
+    for (std::uint32_t index = start;
          index < descriptor.tickCount; ++index) {
+        if (index != start && hip::SliceTimer() - started >= launchTime) {
+            cursors[candidate] = index;
+            return;
+        }
         if (atomicAdd(
                     const_cast<std::uint32_t *>(cancellation),
                     0u) != 0u) {
@@ -533,6 +565,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
         DeviceAllocation<hip::collision::HipCollisionScratch>
                 deviceScratch;
         DeviceAllocation<std::uint32_t> deviceCancellation;
+        DeviceAllocation<std::uint32_t> deviceCursors;
         DeviceAllocation<std::uint32_t> deviceScriptWords;
         DeviceAllocation<ReplayScriptInputs> deviceScriptInputs;
         HipRaceScriptLaunch scriptLaunch;
@@ -547,6 +580,7 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
             !deviceResultsAllocation.Allocate(deviceResults.size()) ||
             !deviceScratch.Allocate(candidates.size()) ||
             !deviceCancellation.Allocate(1u) ||
+            !deviceCursors.Allocate(candidates.size()) ||
             !deviceScriptWords.Allocate(candidates.size() *
                                         scriptLaunch.places.words) ||
             !deviceScriptInputs.Allocate(scriptInputs.size())) {
@@ -565,7 +599,8 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 deviceTicks.Bytes() + deviceObservations.Bytes() +
                 deviceResultsAllocation.Bytes() +
                 deviceScratch.Bytes() +
-                deviceCancellation.Bytes() + deviceScriptWords.Bytes() +
+                deviceCancellation.Bytes() + deviceCursors.Bytes() +
+                deviceScriptWords.Bytes() +
                 deviceScriptInputs.Bytes();
         scriptLaunch.words = deviceScriptWords.Get();
         scriptLaunch.inputs = deviceScriptInputs.Get();
@@ -629,6 +664,42 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 deviceTicks.Bytes() + deviceResultsAllocation.Bytes() +
                 sizeof(cancellation);
 
+        int device = 0;
+        hipResult = hipGetDevice(&device);
+        const std::uint64_t launchTime = static_cast<std::uint64_t>(
+                LaunchMilliseconds *
+                (hipResult == hipSuccess
+                         ? hip::SliceTimerTicksPerMillisecond(device)
+                         : 0.0));
+        if (launchTime == 0u) {
+            result.status = HipTimelineStatus::DeviceFailure;
+            result.diagnostic = "reading the rate of the card's timer failed";
+            return result;
+        }
+        // Launches until no candidate runs any more.
+        std::vector<std::uint32_t> cursors(candidates.size());
+        const auto runToTheEnd = [&](const auto &launch) {
+            hipError_t error = hipMemset(
+                    deviceCursors.Get(), 0, deviceCursors.Bytes());
+            while (error == hipSuccess) {
+                launch();
+                error = hipGetLastError();
+                if (error == hipSuccess) {
+                    error = hipMemcpy(
+                            cursors.data(), deviceCursors.Get(),
+                            deviceCursors.Bytes(), hipMemcpyDeviceToHost);
+                }
+                if (error == hipSuccess &&
+                    std::all_of(cursors.begin(), cursors.end(),
+                                [](std::uint32_t cursor) {
+                                    return cursor == TimelineOver;
+                                })) {
+                    break;
+                }
+            }
+            return error;
+        };
+
         Event kernelStart;
         Event kernelEnd;
         if (!kernelStart.Valid() || !kernelEnd.Valid()) {
@@ -650,15 +721,17 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 ? HipScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
                           HipScriptTimelineKernel())
                 : unscripted;
-        execute<<<blocks, Threads>>>(
-                deviceScene, deviceStaticConfiguration,
-                deviceStates.Get(), deviceDescriptors.Get(),
-                deviceTicks.Get(), deviceObservations.Get(),
-                deviceResultsAllocation.Get(),
-                deviceScratch.Get(),
-                deviceCancellation.Get(),
-                static_cast<std::uint32_t>(candidates.size()), scriptLaunch);
-        hipResult = hipGetLastError();
+        hipResult = runToTheEnd([&]() {
+            execute<<<blocks, Threads>>>(
+                    deviceScene, deviceStaticConfiguration,
+                    deviceStates.Get(), deviceDescriptors.Get(),
+                    deviceTicks.Get(), deviceObservations.Get(),
+                    deviceResultsAllocation.Get(),
+                    deviceScratch.Get(),
+                    deviceCancellation.Get(), deviceCursors.Get(), launchTime,
+                    static_cast<std::uint32_t>(candidates.size()),
+                    scriptLaunch);
+        });
         if (hipResult != hipSuccess) {
             result.status = HipTimelineStatus::DeviceFailure;
             result.diagnostic =
@@ -820,16 +893,17 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                               std::remove_const_t<decltype(unscripted)>>(
                               HipScriptTimelineFinishKernel())
                     : unscripted;
-            refine<<<blocks, Threads>>>(
-                    deviceScene, deviceStaticConfiguration,
-                    deviceStates.Get(), deviceDescriptors.Get(),
-                    deviceTicks.Get(), deviceFinishRequired.Get(),
-                    deviceFinishRefinements.Get(),
-                    deviceScratch.Get(),
-                    static_cast<std::uint32_t>(
-                            candidates.size()),
-                    scriptLaunch);
-            hipResult = hipGetLastError();
+            hipResult = runToTheEnd([&]() {
+                refine<<<blocks, Threads>>>(
+                        deviceScene, deviceStaticConfiguration,
+                        deviceStates.Get(), deviceDescriptors.Get(),
+                        deviceTicks.Get(), deviceFinishRequired.Get(),
+                        deviceFinishRefinements.Get(),
+                        deviceScratch.Get(), deviceCursors.Get(), launchTime,
+                        static_cast<std::uint32_t>(
+                                candidates.size()),
+                        scriptLaunch);
+            });
             if (hipResult == hipSuccess) {
                 hipEventRecord(refinementEnd.Get());
                 hipResult =

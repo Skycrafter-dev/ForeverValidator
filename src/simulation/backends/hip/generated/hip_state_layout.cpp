@@ -510,7 +510,7 @@ HipStateConversionResult EncodeHipRaceState(
     if (destination == nullptr) {
         return HipStateConversionResult::InvalidArgument;
     }
-    *destination = HipRaceState{};
+    ::new (static_cast<void *>(destination)) HipRaceState{};
     return EncodeRace(
             source, *destination, destination->stunts,
             destination->stuntEvents);
@@ -552,7 +552,8 @@ HipStateConversionResult EncodeHipCandidateState(
     if (destination == nullptr) {
         return HipStateConversionResult::InvalidArgument;
     }
-    *destination = HipCandidateState{};
+    // (in its place: a copy to assign would take its size of the stack)
+    ::new (static_cast<void *>(destination)) HipCandidateState{};
     destination->candidateId = candidateId;
     destination->validationSeed = validationSeed;
     destination->randomState = randomState;

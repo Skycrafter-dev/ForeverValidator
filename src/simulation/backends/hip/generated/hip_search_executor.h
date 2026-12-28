@@ -446,7 +446,9 @@ struct HipSearchBest {
     double timeMs = 0.0;
     double detail0 = 0.0;
     double detail1 = 0.0;
-    HipCandidateState state{};
+    // Only when it is captured. Tens of kilobytes: not on the stack, where the
+    // results of every call on the way would add up.
+    std::shared_ptr<HipCandidateState> state;
     HipCandidateScripts scripts;
     std::vector<HipSearchInputEvent> inputs;
     std::vector<HipSearchScoringReading> scoringReadings;

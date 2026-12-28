@@ -50,6 +50,7 @@
 #include "simulation/backends/hip/generated/hip_search_segments.cuh"
 #include "simulation/backends/hip/generated/hip_search_winner_selection.cuh"
 #include "simulation/backends/ordered_search_admission.h"
+#include "simulation/backends/hip/generated/hip_slice_timer.cuh"
 #include "simulation/backends/hip/generated/hip_stunts.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
 
@@ -4139,17 +4140,7 @@ private:
     std::uint32_t next_ = 1u;
 };
 
-// The device's timer, for a slice's time limit: %globaltimer (ns) on NVIDIA,
-// the constant-rate wall clock on AMD (hipDeviceAttributeWallClockRate).
-__device__ __forceinline__ std::uint64_t SliceTimer() {
-#if defined(__HIP_PLATFORM_AMD__)
-    return static_cast<std::uint64_t>(wall_clock64());
-#else
-    std::uint64_t time;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(time));
-    return time;
-#endif
-}
+using hip::SliceTimer;
 
 template <typename T>
 constexpr std::uint32_t ResumeWords() {
@@ -6132,20 +6123,13 @@ struct HipSearchExecutor::Impl {
         multiprocessorCount =
                 static_cast<std::uint32_t>(
                         properties.multiProcessorCount);
-#if defined(__HIP_PLATFORM_AMD__)
-        // (wall_clock64's rate, kHz)
-        int wallClockRate = 0;
-        if (hipDeviceGetAttribute(&wallClockRate,
-                                  hipDeviceAttributeWallClockRate,
-                                  device) != hipSuccess ||
-            wallClockRate <= 0) {
+        timerTicksPerMillisecond = hip::SliceTimerTicksPerMillisecond(device);
+        if (timerTicksPerMillisecond <= 0.0) {
             if (diagnostic != nullptr) {
                 *diagnostic = "querying the HIP wall clock's rate failed";
             }
             return false;
         }
-        timerTicksPerMillisecond = static_cast<double>(wallClockRate);
-#endif
         return LoadSimulationKernelMetrics(
                 SelectedSimulationKernel(),
                 properties,
@@ -7229,10 +7213,13 @@ struct HipSearchExecutor::Impl {
             error = hipMemcpy(
                     &bestSample, globalBestSample.Get(),
                     sizeof(bestSample), hipMemcpyDeviceToHost);
+            if (configuration.captureBestState) {
+                result.best.state = std::make_shared<HipCandidateState>();
+            }
             if (error == hipSuccess && configuration.captureBestState) {
                 error = hipMemcpy(
-                        &result.best.state, globalBestState.Get(),
-                        sizeof(result.best.state),
+                        result.best.state.get(), globalBestState.Get(),
+                        sizeof(HipCandidateState),
                         hipMemcpyDeviceToHost);
             }
             if (error != hipSuccess) {
@@ -7341,7 +7328,7 @@ struct HipSearchExecutor::Impl {
             }
             result.deviceToHostBytes += sizeof(bestSample) +
                     (configuration.captureBestState
-                             ? sizeof(result.best.state) : 0u) +
+                             ? sizeof(HipCandidateState) : 0u) +
                     hostSummary.globalEventCount *
                             sizeof(HipSearchInputEvent);
         }

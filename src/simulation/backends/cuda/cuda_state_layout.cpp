@@ -508,7 +508,7 @@ CudaStateConversionResult EncodeCudaRaceState(
     if (destination == nullptr) {
         return CudaStateConversionResult::InvalidArgument;
     }
-    *destination = CudaRaceState{};
+    ::new (static_cast<void *>(destination)) CudaRaceState{};
     return EncodeRace(
             source, *destination, destination->stunts,
             destination->stuntEvents);
@@ -550,7 +550,8 @@ CudaStateConversionResult EncodeCudaCandidateState(
     if (destination == nullptr) {
         return CudaStateConversionResult::InvalidArgument;
     }
-    *destination = CudaCandidateState{};
+    // (in its place: a copy to assign would take its size of the stack)
+    ::new (static_cast<void *>(destination)) CudaCandidateState{};
     destination->candidateId = candidateId;
     destination->validationSeed = validationSeed;
     destination->randomState = randomState;

@@ -17,6 +17,7 @@
 #include "simulation/backends/cuda/cuda_race_clips.cuh"
 #include "simulation/backends/cuda/cuda_race_scripts.cuh"
 #include "simulation/backends/cuda/cuda_script_kernels.h"
+#include "simulation/backends/cuda/cuda_slice_timer.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_powertrain.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
@@ -27,6 +28,13 @@ namespace {
 
 constexpr std::uint64_t MaximumTotalTicks = 100000000u;
 constexpr std::uint64_t MaximumTotalObservations = 10000000u;
+
+// A kernel runs the ticks in launches of about this long, one after another:
+// a race can take a minute on one thread of the card, and Windows resets a
+// card that a single launch holds for two seconds.
+constexpr double LaunchMilliseconds = 30.0;
+// A candidate's cursor, the tick its next launch starts at, once it is over.
+constexpr std::uint32_t TimelineOver = UINT32_MAX;
 
 struct DeviceTimelineDescriptor {
     std::uint64_t firstTick = 0u;
@@ -188,13 +196,22 @@ __global__ void RefineFinishTimesKernel(
         const std::uint8_t *required,
         DeviceFinishRefinement *outputs,
         cuda::collision::CudaCollisionScratch *scratch,
+        std::uint32_t *cursors,
+        std::uint64_t launchTime,
         std::uint32_t candidateCount,
         CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
-    if (candidate >= candidateCount || !required[candidate]) {
+    if (candidate >= candidateCount || cursors[candidate] == TimelineOver) {
         return;
     }
+    const std::uint32_t start = cursors[candidate];
+    // (over, unless this launch ends with it still running)
+    cursors[candidate] = TimelineOver;
+    if (!required[candidate]) {
+        return;
+    }
+    const std::uint64_t started = cuda::SliceTimer();
     auto *scene = static_cast<const CudaPackedSceneHeader *>(sceneData);
     auto *configuration =
             static_cast<const CudaPackedStaticConfigurationHeader *>(
@@ -203,9 +220,13 @@ __global__ void RefineFinishTimesKernel(
     const DeviceTimelineDescriptor descriptor = descriptors[candidate];
     auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
             static_cast<CudaCandidatePhysicsState &>(state),
-            configurationData, sceneData, scriptLaunch, candidate);
-    for (std::uint32_t index = 0u;
+            configurationData, sceneData, scriptLaunch, candidate, start == 0u);
+    for (std::uint32_t index = start;
          index < descriptor.tickCount; ++index) {
+        if (index != start && cuda::SliceTimer() - started >= launchTime) {
+            cursors[candidate] = index;
+            return;
+        }
         const CudaControlTick &tick =
                 ticks[descriptor.firstTick + index];
         ApplyControlAndTimingPrefix(state, tick, false);
@@ -273,13 +294,19 @@ __global__ void ExecuteTimelineKernel(
         DeviceTimelineResult *results,
         cuda::collision::CudaCollisionScratch *scratch,
         const std::uint32_t *cancellation,
+        std::uint32_t *cursors,
+        std::uint64_t launchTime,
         std::uint32_t candidateCount,
         CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t candidate =
             blockIdx.x * blockDim.x + threadIdx.x;
-    if (candidate >= candidateCount) {
+    if (candidate >= candidateCount || cursors[candidate] == TimelineOver) {
         return;
     }
+    const std::uint32_t start = cursors[candidate];
+    // (over, unless this launch ends with it still running)
+    cursors[candidate] = TimelineOver;
+    const std::uint64_t started = cuda::SliceTimer();
     DeviceTimelineResult &result = results[candidate];
     CudaCandidateState &state = states[candidate];
     if (!ValidPackedInputs(sceneData, configurationData)) {
@@ -298,9 +325,14 @@ __global__ void ExecuteTimelineKernel(
         return;
     }
     auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
-            state, configurationData, sceneData, scriptLaunch, candidate);
-    for (std::uint32_t index = 0u;
+            state, configurationData, sceneData, scriptLaunch, candidate,
+            start == 0u);
+    for (std::uint32_t index = start;
          index < descriptor.tickCount; ++index) {
+        if (index != start && cuda::SliceTimer() - started >= launchTime) {
+            cursors[candidate] = index;
+            return;
+        }
         if (atomicAdd(
                     const_cast<std::uint32_t *>(cancellation),
                     0u) != 0u) {
@@ -531,6 +563,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
         DeviceAllocation<cuda::collision::CudaCollisionScratch>
                 deviceScratch;
         DeviceAllocation<std::uint32_t> deviceCancellation;
+        DeviceAllocation<std::uint32_t> deviceCursors;
         DeviceAllocation<std::uint32_t> deviceScriptWords;
         DeviceAllocation<ReplayScriptInputs> deviceScriptInputs;
         CudaRaceScriptLaunch scriptLaunch;
@@ -545,6 +578,7 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
             !deviceResultsAllocation.Allocate(deviceResults.size()) ||
             !deviceScratch.Allocate(candidates.size()) ||
             !deviceCancellation.Allocate(1u) ||
+            !deviceCursors.Allocate(candidates.size()) ||
             !deviceScriptWords.Allocate(candidates.size() *
                                         scriptLaunch.places.words) ||
             !deviceScriptInputs.Allocate(scriptInputs.size())) {
@@ -563,7 +597,8 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 deviceTicks.Bytes() + deviceObservations.Bytes() +
                 deviceResultsAllocation.Bytes() +
                 deviceScratch.Bytes() +
-                deviceCancellation.Bytes() + deviceScriptWords.Bytes() +
+                deviceCancellation.Bytes() + deviceCursors.Bytes() +
+                deviceScriptWords.Bytes() +
                 deviceScriptInputs.Bytes();
         scriptLaunch.words = deviceScriptWords.Get();
         scriptLaunch.inputs = deviceScriptInputs.Get();
@@ -627,6 +662,42 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 deviceTicks.Bytes() + deviceResultsAllocation.Bytes() +
                 sizeof(cancellation);
 
+        int device = 0;
+        cudaResult = cudaGetDevice(&device);
+        const std::uint64_t launchTime = static_cast<std::uint64_t>(
+                LaunchMilliseconds *
+                (cudaResult == cudaSuccess
+                         ? cuda::SliceTimerTicksPerMillisecond(device)
+                         : 0.0));
+        if (launchTime == 0u) {
+            result.status = CudaTimelineStatus::DeviceFailure;
+            result.diagnostic = "reading the rate of the card's timer failed";
+            return result;
+        }
+        // Launches until no candidate runs any more.
+        std::vector<std::uint32_t> cursors(candidates.size());
+        const auto runToTheEnd = [&](const auto &launch) {
+            cudaError_t error = cudaMemset(
+                    deviceCursors.Get(), 0, deviceCursors.Bytes());
+            while (error == cudaSuccess) {
+                launch();
+                error = cudaGetLastError();
+                if (error == cudaSuccess) {
+                    error = cudaMemcpy(
+                            cursors.data(), deviceCursors.Get(),
+                            deviceCursors.Bytes(), cudaMemcpyDeviceToHost);
+                }
+                if (error == cudaSuccess &&
+                    std::all_of(cursors.begin(), cursors.end(),
+                                [](std::uint32_t cursor) {
+                                    return cursor == TimelineOver;
+                                })) {
+                    break;
+                }
+            }
+            return error;
+        };
+
         Event kernelStart;
         Event kernelEnd;
         if (!kernelStart.Valid() || !kernelEnd.Valid()) {
@@ -648,15 +719,17 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                 ? CudaScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
                           CudaScriptTimelineKernel())
                 : unscripted;
-        execute<<<blocks, Threads>>>(
-                deviceScene, deviceStaticConfiguration,
-                deviceStates.Get(), deviceDescriptors.Get(),
-                deviceTicks.Get(), deviceObservations.Get(),
-                deviceResultsAllocation.Get(),
-                deviceScratch.Get(),
-                deviceCancellation.Get(),
-                static_cast<std::uint32_t>(candidates.size()), scriptLaunch);
-        cudaResult = cudaGetLastError();
+        cudaResult = runToTheEnd([&]() {
+            execute<<<blocks, Threads>>>(
+                    deviceScene, deviceStaticConfiguration,
+                    deviceStates.Get(), deviceDescriptors.Get(),
+                    deviceTicks.Get(), deviceObservations.Get(),
+                    deviceResultsAllocation.Get(),
+                    deviceScratch.Get(),
+                    deviceCancellation.Get(), deviceCursors.Get(), launchTime,
+                    static_cast<std::uint32_t>(candidates.size()),
+                    scriptLaunch);
+        });
         if (cudaResult != cudaSuccess) {
             result.status = CudaTimelineStatus::DeviceFailure;
             result.diagnostic =
@@ -818,16 +891,17 @@ CudaTimelineBatchResult ExecuteCudaTimelineBatch(
                               std::remove_const_t<decltype(unscripted)>>(
                               CudaScriptTimelineFinishKernel())
                     : unscripted;
-            refine<<<blocks, Threads>>>(
-                    deviceScene, deviceStaticConfiguration,
-                    deviceStates.Get(), deviceDescriptors.Get(),
-                    deviceTicks.Get(), deviceFinishRequired.Get(),
-                    deviceFinishRefinements.Get(),
-                    deviceScratch.Get(),
-                    static_cast<std::uint32_t>(
-                            candidates.size()),
-                    scriptLaunch);
-            cudaResult = cudaGetLastError();
+            cudaResult = runToTheEnd([&]() {
+                refine<<<blocks, Threads>>>(
+                        deviceScene, deviceStaticConfiguration,
+                        deviceStates.Get(), deviceDescriptors.Get(),
+                        deviceTicks.Get(), deviceFinishRequired.Get(),
+                        deviceFinishRefinements.Get(),
+                        deviceScratch.Get(), deviceCursors.Get(), launchTime,
+                        static_cast<std::uint32_t>(
+                                candidates.size()),
+                        scriptLaunch);
+            });
             if (cudaResult == cudaSuccess) {
                 cudaEventRecord(refinementEnd.Get());
                 cudaResult =

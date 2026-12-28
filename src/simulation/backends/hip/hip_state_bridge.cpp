@@ -1,5 +1,8 @@
 #include "simulation/backends/hip/hip_state_bridge.h"
 
+#include <cstring>
+#include <memory>
+
 namespace forevervalidator::simulation::hip_bridge {
 
 CudaTimelineBatchResult ToCudaResult(
@@ -146,7 +149,12 @@ CudaSearchBatchExecution ToCudaResult(
         result.best.metricValues[i] =
                 source.best.metricValues[i];
     }
-    result.best.state = BitCopy<CudaCandidateState>(source.best.state);
+    if (source.best.state != nullptr) {
+        result.best.state = std::make_shared<CudaCandidateState>();
+        static_assert(sizeof(*result.best.state) == sizeof(*source.best.state));
+        std::memcpy(result.best.state.get(), source.best.state.get(),
+                    sizeof(*result.best.state));
+    }
     result.best.scripts = {source.best.scripts.memory,
                            source.best.scripts.respawnCount,
                            source.best.scripts.stopped};

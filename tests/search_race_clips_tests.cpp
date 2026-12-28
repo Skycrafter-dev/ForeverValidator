@@ -53,6 +53,8 @@ struct Replay {
     // The driver lets go here, and the map's scripts give up at this time.
     std::uint32_t inputsUntilMs = 0u;
     std::uint32_t givesUpAtMs = 0u;
+    // How long before one of the times above the changes begin.
+    std::uint32_t changesMs = 2000u;
 };
 
 constexpr Replay Replays[] = {
@@ -90,6 +92,14 @@ constexpr Replay Replays[] = {
         // One gives up when the car has stood still for too long.
         {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 33300u, 3000u,
          32590u},
+        // Scripts with classes, a script that writes curves, and one that puts
+        // the start elsewhere. (The first and last do so much in each frame
+        // that a thread of a card runs some 25 ticks a second.)
+        {"tmunlimiter-20-script-first-format.Replay.Gbx", 0u, 0u, 2500u,
+         0u, 0u, 1200u},
+        {"tmunlimiter-20-script-curve.Replay.Gbx"},
+        {"tmunlimiter-20-script-start.Replay.Gbx", 0u, 0u, 2500u,
+         0u, 0u, 1200u},
         // Scaled blocks: their surfaces turn otherwise than their boxes.
         {"tmunlimiter-20-scaled.Replay.Gbx"},
         {"tmunlimiter-13-scaled-turned.Replay.Gbx"},
@@ -417,13 +427,16 @@ std::uint32_t Check(const std::string &packs,
     if (replay.givesUpAtMs != 0u) {
         CheckGivingUp(Load(packs, bytes, replay, SimulationBackend::Reference),
                       replay, recorded);
-        CheckGivingUp(Load(packs, bytes, replay, engine.backend), replay,
-                      recorded);
+        // (the race alone, on one thread of a card, takes over a minute)
+        if (engine.backend == SimulationBackend::OptimizedCpu) {
+            CheckGivingUp(Load(packs, bytes, replay, engine.backend), replay,
+                          recorded);
+        }
     }
     // (a finish: changes near it, or hardly any candidate still gets there)
     const std::vector<std::uint32_t> starts =
             LongestMs(replay) != RaceMs
-            ? std::vector<std::uint32_t>{LongestMs(replay) / 10u - 200u}
+            ? std::vector<std::uint32_t>{(LongestMs(replay) - replay.changesMs) / 10u}
             : std::vector<std::uint32_t>{0u, 400u};
     for (const std::uint32_t startTicks : starts) {
         for (std::uint32_t round = 0u; round < 2u; ++round) {

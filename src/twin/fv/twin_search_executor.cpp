@@ -914,8 +914,9 @@ public:
                     branchTickMs > UINT32_MAX - config_.tickDurationMs)
                     return fail("invalid Stunts branch clock or mode");
                 replayPlayMode_ = static_cast<std::uint32_t>(EChallengePlayMode::Stunts);
-                CudaRaceState encoded{};
-                if (EncodeCudaRaceState(branch_->race, &encoded) != CudaStateConversionResult::Success)
+                const auto held = std::make_unique<CudaRaceState>();
+                const CudaRaceState &encoded = *held;
+                if (EncodeCudaRaceState(branch_->race, held.get()) != CudaStateConversionResult::Success)
                     return fail("Stunts branch score could not be encoded");
                 stuntsBranch_ = std::make_unique<stunts::CandidateSidecar>();
                 if (!stunts::Resume(*stuntsBranch_, encoded.stunts, encoded.stuntEvents.count,
@@ -4123,7 +4124,7 @@ private:
                     best.objectiveScores[i] = globalBest_.objectiveScores[i];
                     best.metricValues[i] = globalBest_.metricValues[i];
                 }
-                if (best.stateCaptured) best.state = globalBestState_;
+                if (best.stateCaptured) best.state = std::make_shared<CudaCandidateState>(globalBestState_);
                 best.inputs = program_.immutablePrefix;
                 for (CudaSearchInputEvent e : globalBestEvents_) {
                     best.inputs.push_back(cuda_search_detail::AbsoluteSuffixEvent(e, program_.mutableFromTimeMs));

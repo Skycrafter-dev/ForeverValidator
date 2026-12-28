@@ -38,8 +38,8 @@ bool SameResult(
     }
     if (left.best.stateCaptured != right.best.stateCaptured ||
         (left.best.stateCaptured &&
-         std::memcmp(&left.best.state, &right.best.state,
-                     sizeof(left.best.state)) != 0)) {
+         std::memcmp(left.best.state.get(), right.best.state.get(),
+                     sizeof(*left.best.state)) != 0)) {
         return false;
     }
     for (std::size_t index = 0u; index < left.best.inputs.size(); ++index) {

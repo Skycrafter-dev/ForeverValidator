@@ -47,6 +47,7 @@
 #include "simulation/backends/cuda/cuda_search_segments.cuh"
 #include "simulation/backends/cuda/cuda_search_winner_selection.cuh"
 #include "simulation/backends/ordered_search_admission.h"
+#include "simulation/backends/cuda/cuda_slice_timer.cuh"
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
 
@@ -4136,17 +4137,7 @@ private:
     std::uint32_t next_ = 1u;
 };
 
-// The device's timer, for a slice's time limit: %globaltimer (ns) on NVIDIA,
-// the constant-rate wall clock on AMD (hipDeviceAttributeWallClockRate).
-__device__ __forceinline__ std::uint64_t SliceTimer() {
-#if defined(__HIP_PLATFORM_AMD__)
-    return static_cast<std::uint64_t>(wall_clock64());
-#else
-    std::uint64_t time;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(time));
-    return time;
-#endif
-}
+using cuda::SliceTimer;
 
 template <typename T>
 constexpr std::uint32_t ResumeWords() {
@@ -6129,20 +6120,13 @@ struct CudaSearchExecutor::Impl {
         multiprocessorCount =
                 static_cast<std::uint32_t>(
                         properties.multiProcessorCount);
-#if defined(__HIP_PLATFORM_AMD__)
-        // (wall_clock64's rate, kHz)
-        int wallClockRate = 0;
-        if (hipDeviceGetAttribute(&wallClockRate,
-                                  hipDeviceAttributeWallClockRate,
-                                  device) != hipSuccess ||
-            wallClockRate <= 0) {
+        timerTicksPerMillisecond = cuda::SliceTimerTicksPerMillisecond(device);
+        if (timerTicksPerMillisecond <= 0.0) {
             if (diagnostic != nullptr) {
                 *diagnostic = "querying the HIP wall clock's rate failed";
             }
             return false;
         }
-        timerTicksPerMillisecond = static_cast<double>(wallClockRate);
-#endif
         return LoadSimulationKernelMetrics(
                 SelectedSimulationKernel(),
                 properties,
@@ -7226,10 +7210,13 @@ struct CudaSearchExecutor::Impl {
             error = cudaMemcpy(
                     &bestSample, globalBestSample.Get(),
                     sizeof(bestSample), cudaMemcpyDeviceToHost);
+            if (configuration.captureBestState) {
+                result.best.state = std::make_shared<CudaCandidateState>();
+            }
             if (error == cudaSuccess && configuration.captureBestState) {
                 error = cudaMemcpy(
-                        &result.best.state, globalBestState.Get(),
-                        sizeof(result.best.state),
+                        result.best.state.get(), globalBestState.Get(),
+                        sizeof(CudaCandidateState),
                         cudaMemcpyDeviceToHost);
             }
             if (error != cudaSuccess) {
@@ -7338,7 +7325,7 @@ struct CudaSearchExecutor::Impl {
             }
             result.deviceToHostBytes += sizeof(bestSample) +
                     (configuration.captureBestState
-                             ? sizeof(result.best.state) : 0u) +
+                             ? sizeof(CudaCandidateState) : 0u) +
                     hostSummary.globalEventCount *
                             sizeof(CudaSearchInputEvent);
         }
