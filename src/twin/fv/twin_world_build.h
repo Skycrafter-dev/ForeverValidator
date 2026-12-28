@@ -31,6 +31,7 @@ struct TwinWorldSource {
     const StaticSceneModelCollection *models = nullptr;     // the session's installed static models
     const ReplaySimulationDefinition *definition = nullptr;  // car tuning, water
     GmIso4 startSpawn{};                                     // race start spawn (unseeded)
+    std::uint32_t prestartMs = 2600u;                        // the countdown (a recording's own)
     std::uint32_t requiredLaps = 1u;                         // clone race.progress.requiredLapCount
     bool shortcutMode = false;
     bool includeWorldEnclosure = false;                      // WorldCompileInputs::includeWorldEnclosure

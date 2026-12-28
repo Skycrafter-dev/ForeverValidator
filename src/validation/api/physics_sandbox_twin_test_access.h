@@ -1,6 +1,7 @@
 #ifndef FOREVERVALIDATOR_PHYSICS_SANDBOX_TWIN_TEST_ACCESS_H
 #define FOREVERVALIDATOR_PHYSICS_SANDBOX_TWIN_TEST_ACCESS_H
 
+#include <cstdint>
 #include <memory>
 
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -27,6 +28,8 @@ struct PhysicsSandboxTwinTestAccess {
             const PhysicsSandbox &sandbox) noexcept;
     static const ReplaySimulationDefinition *Definition(
             const PhysicsSandbox &sandbox) noexcept;
+    // The loaded scenario's countdown: a recording's own, not always 2600.
+    static std::uint32_t PrestartMs(const PhysicsSandbox &sandbox) noexcept;
     // The bridge (tools/twin/twin_bridge.cpp): the vehicle controls of the
     // tick AdvanceTicks(1) would run next, and that tick run with other
     // controls (the control plan's tick otherwise: its time, race actions);

@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "twin_api_internal.h"
 #include "twin_world_build.h"
 #include "simulation/backends/run_on_threads.h"
 #include "validation/api/physics_sandbox_twin_test_access.h"
@@ -135,7 +136,7 @@ private:
         if (!planned) return R::Failure(BridgeError("capturing the branch"));
         const PhysicsSandboxState start = std::move(planned).Value();
         // the twin's path (the target) and controls, from the same state
-        auto stream = TwinControlsFromEvents(*world_, inputs, 2610u + static_cast<std::uint32_t>(branchMs_), ticks);
+        auto stream = TwinControlsFromEvents(*world_, inputs, internal::ToModel(start_).tickMs + 10u, ticks);
         if (!stream) return R::Failure(BridgeError(stream.Error().diagnostic));
         std::vector<Body> target;
         std::vector<Controls> twinCtl;

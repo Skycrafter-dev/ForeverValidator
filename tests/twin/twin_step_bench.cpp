@@ -141,7 +141,7 @@ void RunReplay(const std::string &packDir, const std::string &path, std::uint32_
         if (!world || !tw::step::ParsePolicy(std::getenv("TWB_POLICY") ? std::getenv("TWB_POLICY") : "spec1n0b1", &specAb)) { std::printf("%s: compile failed\n", name.c_str()); return; }
         const tx::TwinWorld &w = *world.Value();
         auto imported = tx::TwinImportState(w, handoff.Value());
-        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 2610u, maxTicks);
+        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), w.Internal().timeline.prestartMs + 10u, maxTicks);
         if (!imported || !stream) { std::printf("%s: import/controls failed\n", name.c_str()); return; }
         double best[2] = {1e30, 1e30}, insPmu[2] = {0, 0};
         // TWB_ALT="key=value,...": compare against the same stage built with other CollideOptions instead of the
@@ -283,7 +283,7 @@ void RunReplay(const std::string &packDir, const std::string &path, std::uint32_
         const tx::TwinWorld &w = *world.Value();
         auto imported = tx::TwinImportState(w, handoff.Value());
         if (!imported) { std::printf("%s: import failed: %s\n", name.c_str(), imported.Error().diagnostic.c_str()); return; }
-        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 2610u, maxTicks);
+        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), w.Internal().timeline.prestartMs + 10u, maxTicks);
         if (!stream) { std::printf("%s: controls failed\n", name.c_str()); return; }
         tw::step::Model model = w.Internal().model;
         if (pi == 1) model.policyConfig = &spec;   // explicit: the policy grammar's spec1n0b1

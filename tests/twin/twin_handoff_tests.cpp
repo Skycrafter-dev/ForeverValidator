@@ -1,9 +1,9 @@
 // Twin session creation from an FV-loaded replay, up to the first twin tick.
 //
-//   forevervalidator-twin-handoff-tests PACKS REPLAY...
+//   forevervalidator-twin-handoff-tests [PACKS] REPLAY...
 //
 // Per replay (FV optimized_cpu sandbox; LoadReplay runs FV's prestart through
-// T = 2600, the twin hand-off):
+// the countdown, the twin hand-off):
 //  1. CompileTwinWorld compiles the world package, car pack, water and race
 //     map (fv/twin_world_build.cpp); TwRaceMapValid holds;
 //  2. the car pack's fs/lds pairs equal M1's TwCarPack from the StadiumCar
@@ -11,12 +11,13 @@
 //  3. TwinImportState: the imported state equals FV's state at the hand-off.
 //     ImportGolden's refusals are hard errors; then every word ImportGolden
 //     reads round-trips: ExportGolden(imported) == FV's state words
-//     (w.peer_z: z only, as in M1). tickMs = 2600;
-//  4. TwinStep on the first twin tick (T = 2610, controls from
-//     TwinControlsFromEvents) runs all-twin (M3 collision): Ok, tickMs = 2610;
+//     (w.peer_z: z only, as in M1). tickMs = the countdown;
+//  4. TwinStep on the first twin tick (controls from
+//     TwinControlsFromEvents) runs all-twin (M3 collision): Ok, 10 ms on;
 //  5. with a no-contact collision stand-in, one tick runs on the imported
-//     state: Ok, tickMs = 2610, the car moved (forces, integration, race
+//     state: Ok, 10 ms on, the car moved (forces, integration, race
 //     layer and response all ran).
+//  6. every tick's controls are FV's, and the bridge follows the first half second.
 // Needs the game packs and replays, so it is not a quick test.
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/experimental/twin.h>
@@ -74,6 +75,43 @@ std::uint32_t Bits(float f) {
     std::uint32_t u;
     std::memcpy(&u, &f, 4);
     return u;
+}
+
+// 6. every tick of the race hears the inputs FV's own plan gives it, whatever countdown the recording had; and the
+//    bridge, which follows the twin's path with those controls, has next to nothing to correct.
+void TestInputTimes(fvx::PhysicsSandbox &sandbox, const tx::TwinWorld &world,
+                    const std::vector<fvx::PhysicsSandboxInputEvent> &inputs, std::uint32_t tickMs, const std::string &name) {
+    using Access = fvx::twin_test::PhysicsSandboxTwinTestAccess;
+    constexpr std::uint32_t kBridged = 50u;   // before a last digit has had the time to grow; 90 ms off is 0.6 m by then
+    auto bridge = tx::CreateTwinBridge(sandbox);
+    Check(bridge.HasValue(), name + ": the bridge: " + (bridge ? "" : bridge.Error().diagnostic));
+    if (bridge) {
+        tx::TwinBridgeOptions options;
+        options.lookTicks = 10u;
+        auto followed = bridge.Value()->Run(inputs, kBridged, options);
+        Check(followed && followed.Value().passOneMaxDriftMeters < 1.0e-3,
+              name + ": the bridge's car leaves the twin's by " +
+                      (followed ? std::to_string(followed.Value().passOneMaxDriftMeters) + " m" : followed.Error().diagnostic));
+    }
+    auto view = sandbox.ReadState();
+    if (!view) return Check(false, name + ": no state");
+    const std::uint32_t count = static_cast<std::uint32_t>(view.Value().durationMs / 10u);
+    auto stream = tx::TwinControlsFromEvents(world, inputs, tickMs + 10u, count);
+    if (!stream) return Check(false, name + ": " + stream.Error().diagnostic);
+    std::uint32_t differ = 0u, compared = 0u;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ReplayControlTick tick;
+        if (!Access::NextTick(sandbox, &tick)) break;
+        const tx::TwinControl twin = stream.Value().ticks[i];
+        differ += tw::race::TwCtlSteer(twin) != tick.controls.steering || ((twin & tw::race::kCtlGas) != 0u) != (tick.controls.lowSpeedGateA != 0.0f) ||
+                  ((twin & tw::race::kCtlBrake) != 0u) != (tick.controls.lowSpeedGateB != 0.0f) ||
+                  tw::race::TwCtlRespawnField(twin) != tick.actions.respawnAtCheckpointCount;
+        ++compared;
+        auto advanced = sandbox.AdvanceTicks(1);
+        if (!advanced || advanced.Value().raceCompleted) break;
+    }
+    Check(compared > 100u && differ == 0u, name + ": " + std::to_string(differ) + " of " + std::to_string(compared) +
+                                                   " ticks hear other inputs than FV's");
 }
 
 void RunReplay(const std::string &packDir, const std::string &path, const tw::model::TwCarPack &json) {
@@ -142,7 +180,8 @@ void RunReplay(const std::string &packDir, const std::string &path, const tw::mo
     Check(imported.HasValue(), name + ": TwinImportState: " + (imported ? "" : imported.Error().diagnostic));
     if (!imported) return;
     tw::model::TwinState s = tx::internal::ToModel(imported.Value());
-    Check(s.tickMs == 2600u, name + ": hand-off tick " + std::to_string(s.tickMs));
+    const std::uint32_t countdown = fvx::twin_test::PhysicsSandboxTwinTestAccess::PrestartMs(sb);
+    Check(s.tickMs == countdown, name + ": hand-off tick " + std::to_string(s.tickMs));
     std::vector<std::uint32_t> fvWords(twin_fv::StateWordCount());
     twin_fv::ExtractState(*clone, fvWords.data());
     std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> at;
@@ -182,16 +221,16 @@ void RunReplay(const std::string &packDir, const std::string &path, const tw::mo
     auto inputs = sb.ReadInputs();
     Check(inputs.HasValue(), name + ": inputs");
     if (!inputs) return;
-    auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 10u, 262u);
-    Check(stream.HasValue() && stream.Value().ticks.size() == 262u, name + ": control stream from T=10");
+    auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 10u, countdown / 10u + 2u);
+    Check(stream.HasValue() && stream.Value().ticks.size() == countdown / 10u + 2u, name + ": control stream from T=10");
     if (!stream) return;
-    const tx::TwinControl first = stream.Value().ticks[260];   // tick T = 2610
+    const tx::TwinControl first = stream.Value().ticks[countdown / 10u];   // the first after the countdown
     tx::TwinState t = imported.Value();
     tx::TwinEvents ev;
     const tx::TwinStatus st = tx::TwinStep(w, t, first, &ev);
     const tw::model::TwinState tm = tx::internal::ToModel(t);
-    Check(st == tx::TwinStatus::Ok && tm.tickMs == 2610u,
-          name + ": TwinStep T=2610 -> " + tx::TwinStatusName(st) + ", tickMs " + std::to_string(tm.tickMs));
+    Check(st == tx::TwinStatus::Ok && tm.tickMs == countdown + 10u,
+          name + ": the first TwinStep -> " + tx::TwinStatusName(st) + ", tickMs " + std::to_string(tm.tickMs));
 
     // 5. the same tick with a no-contact collision stand-in
     tw::step::Model model = w.Internal().model;
@@ -202,28 +241,32 @@ void RunReplay(const std::string &packDir, const std::string &path, const tw::mo
     tw::step::Events sev;
     const tw::step::Status ss = tw::step::Step(model, u, first, &sev);
     const bool moved = Bits(u.pos[0]) != Bits(s.pos[0]) || Bits(u.pos[1]) != Bits(s.pos[1]) || Bits(u.pos[2]) != Bits(s.pos[2]);
-    Check(ss == tw::step::Status::Ok && u.tickMs == 2610u && moved && sev.substeps >= 1u,
+    Check(ss == tw::step::Status::Ok && u.tickMs == countdown + 10u && moved && sev.substeps >= 1u,
           name + ": one tick with no contacts: " + tw::step::StatusName(ss) + ", T=" + std::to_string(u.tickMs) + ", " +
                   std::to_string(sev.substeps) + " substeps, moved " + (moved ? "yes" : "no"));
-    std::printf("%s: %zu tris, %zu triggers, %zu spawns, laps %u; import ok (%u fields); T=2610 %s; stand-in tick %s, %u substeps\n",
+    std::printf("%s: %zu tris, %zu triggers, %zu spawns, laps %u; import ok (%u fields); first tick %s; stand-in tick %s, %u substeps\n",
                 name.c_str(), packs->view.tris.size(), packs->view.triggers.size(), packs->view.spawns.size(),
                 packs->race.requiredLaps, compared, tx::TwinStatusName(st), tw::step::StatusName(ss), sev.substeps);
+    TestInputTimes(sb, w, inputs.Value(), s.tickMs, name);
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: %s PACKS REPLAY...\n", argv[0]);
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s [PACKS] REPLAY...\n", argv[0]);
         return 2;
     }
+    // one replay alone: the packs are the environment's, as in the other tests of the repository's replays
+    const char *packs = argc > 2 ? argv[1] : std::getenv("FOREVERVALIDATOR_TEST_PACKS");
+    if (packs == nullptr || *packs == '\0') return 77;
     tw::model::TwCarPack json;
     std::string err;
     if (!tw::model::CompileCarFromJson(TW_STADIUMCAR_JSON, &json, &err)) {
         std::fprintf(stderr, "car json: %s\n", err.c_str());
         return 2;
     }
-    for (int i = 2; i < argc; ++i) RunReplay(argv[1], argv[i], json);
+    for (int i = argc > 2 ? 2 : 1; i < argc; ++i) RunReplay(packs, argv[i], json);
     std::printf("%d passed, %d failed\n%s\n", g_pass, g_fail, g_fail ? "RESULT: FAIL" : "RESULT: PASS");
     return g_fail ? 1 : 0;
 }

@@ -7078,6 +7078,12 @@ const ReplaySimulationDefinition *twin_test::PhysicsSandboxTwinTestAccess::Defin
     return sandbox.impl_ && sandbox.impl_->loaded ? &sandbox.impl_->definition : nullptr;
 }
 
+std::uint32_t twin_test::PhysicsSandboxTwinTestAccess::PrestartMs(
+        const PhysicsSandbox &sandbox) noexcept {
+    return sandbox.impl_ ? sandbox.impl_->options.prestartDurationMs
+                         : StockCountdownMs;
+}
+
 namespace {
 // The control plan's tick at `cursor` (AdvanceControlPlan's choice between the replacement and the base).
 const ReplayControlTick *PlanTickAt(const SandboxControlPlanStorage &plan, std::size_t cursor) noexcept {

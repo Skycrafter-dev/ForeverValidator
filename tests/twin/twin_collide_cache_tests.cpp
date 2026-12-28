@@ -87,7 +87,7 @@ void RunReplay(const std::string &packDir, const std::string &path, std::uint32_
         if (!world) return;
         const tx::TwinWorld &w = *world.Value();
         auto imported = tx::TwinImportState(w, handoff.Value());
-        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), 2610u, maxTicks);
+        auto stream = tx::TwinControlsFromEvents(w, inputs.Value(), w.Internal().timeline.prestartMs + 10u, maxTicks);
         Check(imported && stream, name + ": import / controls");
         if (!imported || !stream) return;
         tw::step::Model model = w.Internal().model;
