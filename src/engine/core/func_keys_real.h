@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -35,6 +36,10 @@ public:
     unsigned long KeyCount(void) const;
     float XAt(unsigned long index) const;
     std::uint64_t StorageRevision(void) const noexcept;
+    // The number of the last change of any curve in this process.
+    static std::uint64_t LatestStorageRevision(void) noexcept {
+        return latestStorageRevision_.load(std::memory_order_relaxed);
+    }
 
 protected:
     friend struct OptimizedCpuVehicleForceAccess;
@@ -44,6 +49,9 @@ protected:
     std::vector<float> keyPositions;
     CMwId id;
     std::uint64_t storageRevision_ = 0u;
+
+private:
+    inline static std::atomic<std::uint64_t> latestStorageRevision_{0u};
 };
 
 class CFuncKeysReal : public CFuncKeys {

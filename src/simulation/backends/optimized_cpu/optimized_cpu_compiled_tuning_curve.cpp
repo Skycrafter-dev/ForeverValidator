@@ -3,6 +3,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -70,7 +71,7 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
         rebuilt.sourceStorageRevision_ = curve.StorageRevision();
         rebuilt.interpolation_ =
                 static_cast<unsigned>(curve.Interpolation());
-        rebuilt.isConstant_ =
+        const bool isConstant =
                 curve.Interpolation() == CFuncKeysReal::Constant;
         const std::size_t count = curve.KeyCount();
         rebuilt.keyCount_ = count;
@@ -92,29 +93,54 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
             const CompiledBound lowest = BuildBound(curve.XAt(0u), false);
             const CompiledBound highest =
                     BuildBound(curve.XAt(count - 1u), true);
-            rebuilt.lowerBound_ = lowest.value;
-            rebuilt.lowerClampRaisesInexact_ = lowest.raisesInexact;
-            rebuilt.upperClampRaisesInexact_ =
+            constexpr float Infinity =
+                    std::numeric_limits<float>::infinity();
+            // The lowest bound itself belongs to the first key.
+            const float belowLowest = std::nextafter(lowest.value, -Infinity);
+            bool raisesInexact =
                     lowest.raisesInexact || highest.raisesInexact;
-            bool raisesInexact = rebuilt.upperClampRaisesInexact_;
-            rebuilt.intervals_.resize(count - 1u);
+            rebuilt.intervals_.resize(count + 1u);
+            Interval &before = rebuilt.intervals_.front();
+            before.above = -Infinity;
+            before.upTo = belowLowest;
+            before.value = curve.ValueAt(0u);
+            before.raisesInexact = lowest.raisesInexact;
+            Interval &after = rebuilt.intervals_.back();
+            after.above = highest.value;
+            after.upTo = std::numeric_limits<float>::max();
+            after.value = curve.ValueAt(count - 1u);
+            after.raisesInexact = raisesInexact;
+            float above = belowLowest;
             for (std::size_t index = 0u; index + 1u < count; ++index) {
                 const CompiledBound upper =
                         BuildBound(curve.XAt(index + 1u), true);
                 raisesInexact = raisesInexact ||
                         BuildBound(curve.XAt(index), false).raisesInexact ||
                         upper.raisesInexact;
-                Interval &interval = rebuilt.intervals_[index];
-                interval.upperBound = upper.value;
+                Interval &interval = rebuilt.intervals_[index + 1u];
+                interval.above = above;
+                interval.upTo = upper.value;
                 interval.position = curve.XAt(index);
                 interval.span = curve.XAt(index + 1u) - curve.XAt(index);
                 interval.value = curve.ValueAt(index);
                 interval.nextValue = curve.ValueAt(index + 1u);
-                interval.blends =
-                        std::fabs(interval.span) >= CurveKeyEpsilon;
+                interval.isFlat = isConstant ||
+                        !(std::fabs(interval.span) >= CurveKeyEpsilon);
+                if (interval.isFlat && !isConstant) {
+                    const float blend = 0.0f;
+                    interval.value = (1.0f - blend) * interval.value +
+                                     blend * interval.nextValue;
+                }
                 interval.raisesInexact = raisesInexact;
+                above = upper.value;
             }
             rebuilt.isSearchable_ = rebuilt.positionsAreNondecreasing_;
+        } else if (count == 1u) {
+            // A single key holds everywhere.
+            Interval &everywhere = rebuilt.current_;
+            everywhere.above = -std::numeric_limits<float>::infinity();
+            everywhere.upTo = std::numeric_limits<float>::max();
+            everywhere.value = rebuilt.onlyValue_;
         }
         *this = std::move(rebuilt);
         return true;
@@ -125,19 +151,15 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
 }
 
 void OptimizedCpuCompiledTuningCurve::Clear(void) noexcept {
+    current_ = {};
     source_ = nullptr;
     intervals_.clear();
     sourceStorageRevision_ = 0u;
-    lastInterval_ = 0u;
     keyCount_ = 0u;
     interpolation_ = 0u;
-    lowerBound_ = 0.0f;
     onlyValue_ = 0.0f;
-    isConstant_ = false;
     isSearchable_ = false;
     positionsAreNondecreasing_ = false;
-    lowerClampRaisesInexact_ = false;
-    upperClampRaisesInexact_ = false;
 }
 
 bool OptimizedCpuCompiledTuningCurve::IsFor(
@@ -147,19 +169,27 @@ bool OptimizedCpuCompiledTuningCurve::IsFor(
            interpolation_ == static_cast<unsigned>(curve.Interpolation());
 }
 
-std::size_t OptimizedCpuCompiledTuningCurve::FindInterval(
+float OptimizedCpuCompiledTuningCurve::EvaluateElsewhere(
         float input) const noexcept {
+    const std::uint32_t magnitude = Magnitude(input);
+    if (!isSearchable_ ||
+        (magnitude != 0u &&
+         (magnitude < SmallestNormal || magnitude >= InfinityBits))) {
+        return EvaluateUncommon(input);
+    }
+    // Every other input belongs to one interval.
     std::size_t first = 0u;
     std::size_t last = intervals_.size() - 1u;
     while (first < last) {
         const std::size_t middle = first + (last - first) / 2u;
-        if (input <= intervals_[middle].upperBound) {
+        if (input <= intervals_[middle].upTo) {
             last = middle;
         } else {
             first = middle + 1u;
         }
     }
-    return first;
+    current_ = intervals_[first];
+    return Evaluate(input);
 }
 
 void OptimizedCpuCompiledTuningCurve::RaiseInexactStatus(void) noexcept {
@@ -172,7 +202,7 @@ float OptimizedCpuCompiledTuningCurve::ConvertSubnormal(
 }
 
 float OptimizedCpuCompiledTuningCurve::EvaluateUncommon(
-        float input, bool constant) const noexcept {
+        float input) const noexcept {
     const std::uint32_t magnitude = Magnitude(input);
     const bool orderedFastInput = positionsAreNondecreasing_ &&
             (magnitude == 0u ||
@@ -188,7 +218,7 @@ float OptimizedCpuCompiledTuningCurve::EvaluateUncommon(
                 keyIndex,
                 nextKeyIndex,
                 blend,
-                constant ? CFuncKeysReal::Constant : source_->Interpolation(),
+                source_->Interpolation(),
                 1);
         return value;
     }

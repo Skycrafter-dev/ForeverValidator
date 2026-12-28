@@ -301,6 +301,28 @@ void CTrackManiaRace::TellWaypoint(RaceWaypoint waypoint,
     }
 }
 
+std::vector<GmVec3> CTrackManiaRace::FinishPlaces() const {
+    std::vector<GmVec3> places;
+    const u32 count =
+            checkpointCourse != nullptr ? checkpointCourse->Count() : 0u;
+    for (u32 index = 0u; index < count; ++index) {
+        const ReplayStaticCorpus &corpus =
+                *static_cast<const ReplayStaticCorpusCollection *>(
+                         checkpointCourse)->CorpusAt(index);
+        if (corpus.TriggerBlock() == nullptr ||
+            corpus.TriggerBlock()->BlockInfoRef() == nullptr) {
+            continue;
+        }
+        const BlockRaceRole role =
+                corpus.TriggerBlock()->BlockInfoRef()->RaceRole();
+        if (role == BlockRaceRole::FinishLine ||
+            role == BlockRaceRole::StartFinishLine) {
+            places.push_back(corpus.Corpus().LocalLocation().translation);
+        }
+    }
+    return places;
+}
+
 const ReplayStaticCorpus *CTrackManiaRace::FindBody(
         const CHmsCorpus *body) const {
     return checkpointCourse != nullptr ? checkpointCourse->Find(body) : nullptr;

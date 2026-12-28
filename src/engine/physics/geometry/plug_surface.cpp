@@ -144,10 +144,6 @@ void CPlugSurface::TranslateMeshVerticesAbove(float yThreshold,
     }
 }
 
-const GmSurf *CPlugSurface::Geometry(void) const {
-    return geom != nullptr ? geom->Surface() : nullptr;
-}
-
 void CPlugSurface::SetGeomBox(const GmBoxAligned &box) {
     if (geom != nullptr) geom->SetBounds(box);
 }
@@ -158,10 +154,6 @@ const GmBoxAligned &CPlugSurface::GeomBox(void) const {
 
 u32 CPlugSurface::MaterialCount(void) const {
     return (u32)materials.size();
-}
-
-CPlugMaterial *CPlugSurface::MaterialAt(u32 localIndex) const {
-    return materials[localIndex];
 }
 
 CPlugMaterial *CPlugSurface::SingleMaterial(void) const {

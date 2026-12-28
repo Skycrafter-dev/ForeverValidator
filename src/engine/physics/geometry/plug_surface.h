@@ -108,3 +108,20 @@ private:
     CMwNodRef<CPlugSurfaceGeom> geom;
     std::vector<CMwNodRef<CPlugMaterial>> materials;
 };
+
+inline const GmSurf *CPlugSurfaceGeom::Surface(void) const {
+    return gmSurf.get();
+}
+
+inline const GmSurf *CPlugSurface::Geometry(void) const {
+    return geom != nullptr ? geom->Surface() : nullptr;
+}
+
+inline CPlugMaterial *CPlugSurface::MaterialAt(u32 localIndex) const {
+    return materials[localIndex];
+}
+
+inline EPlugSurfaceMaterialId CPlugSurface::SurfaceMaterialIdFromLocalIndex(
+        GmLocalMaterialIndex localIndex) const {
+    return MaterialAt(localIndex.Index())->SurfaceMaterialId();
+}

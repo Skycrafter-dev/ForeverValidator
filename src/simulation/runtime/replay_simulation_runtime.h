@@ -87,6 +87,10 @@ public:
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick);
+    // The same into an execution that can be of an earlier tick.
+    void StepOptimizedCpuNativeBinary32(
+            const ReplayControlTick &tick,
+            ReplaySimulationStepExecution &execution);
     void PrepareOptimizedCpuStaticTransforms(
             OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
@@ -169,6 +173,8 @@ private:
             RuntimeClone preTickRuntime,
             CTrackManiaRace::RuntimeClone preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
+    bool KeepFinishTick(const ReplayControlTick &tick);
+    bool RepeatFinishTicks();
 
     struct State;
     std::unique_ptr<State> state_;

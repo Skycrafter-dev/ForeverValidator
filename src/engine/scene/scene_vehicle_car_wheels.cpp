@@ -233,27 +233,12 @@ CSceneVehicleCar::GetWheelFromSurfaceTree(const CPlugTree *surfaceTree) {
   return UINT32_MAX;
 }
 
-int CSceneVehicleCar::IsGroundContact() {
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    if (wheel->realTimeState.contactPresent) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
 float CSceneVehicleCar::GetMaxSpeed(void) {
   const CSceneVehicleCarTuning *tuning = Tunings()->ActiveTuning();
   const float rounded =
       (static_cast<double>(tuning->engineSpeedNorm) *
        static_cast<double>(SceneVehicleMath::SpeedKilometersPerHourScale));
   return rounded;
-}
-
-unsigned long CSceneVehicleCar::WheelGetCount(void) const {
-  return static_cast<unsigned long>(wheels.size());
 }
 
 int CSceneVehicleCar::WheelIsSliding(unsigned long wheelIndex) const {

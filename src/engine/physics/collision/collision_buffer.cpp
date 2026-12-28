@@ -23,10 +23,6 @@ void CHmsCollisionBuffer::Reset(u32 minimumCapacity) {
     collisions.reserve(minimumCapacity);
 }
 
-void CHmsCollisionBuffer::Clear(void) {
-    collisions.clear();
-}
-
 GmCollision &CHmsCollisionBuffer::GetCollision(unsigned long index) {
     return collisions[index];
 }

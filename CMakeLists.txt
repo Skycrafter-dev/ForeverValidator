@@ -8,6 +8,14 @@ option(FOREVERVALIDATOR_BUILD_TESTS "Build ForeverValidator public tests" OFF)
 option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
        "Enable supported GCC interprocedural optimization in Release builds"
        ON)
+option(FOREVERVALIDATOR_ENABLE_CLANG_RELEASE_IPO
+       "Enable ThinLTO in Release builds with clang and clang-cl; whatever links the libraries needs lld"
+       OFF)
+set(FOREVERVALIDATOR_PROFILE "OFF" CACHE STRING
+    "Profile feedback in Release builds: GENERATE builds a binary that records what it runs, USE optimizes for that record")
+set_property(CACHE FOREVERVALIDATOR_PROFILE PROPERTY STRINGS OFF GENERATE USE)
+set(FOREVERVALIDATOR_PROFILE_DIR "${CMAKE_BINARY_DIR}/profile" CACHE PATH
+    "Folder of the recorded profile")
 option(FOREVERVALIDATOR_ENABLE_CUDA
        "Build the optional NVIDIA CUDA simulation backend" OFF)
 option(FOREVERVALIDATOR_ENABLE_HIP
@@ -81,10 +89,33 @@ if(FOREVERVALIDATOR_ENABLE_RELEASE_IPO AND
             "GCC Release IPO is unavailable; using the portable non-IPO "
             "build: ${FOREVERVALIDATOR_RELEASE_IPO_ERROR}")
     endif()
+elseif(FOREVERVALIDATOR_ENABLE_CLANG_RELEASE_IPO AND
+       CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    include(CheckIPOSupported)
+    check_ipo_supported(
+        RESULT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE
+        OUTPUT FOREVERVALIDATOR_RELEASE_IPO_ERROR
+        LANGUAGES CXX)
+    if(NOT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
+        message(WARNING
+            "Clang ThinLTO is unavailable (it needs lld); using the portable "
+            "non-IPO build: ${FOREVERVALIDATOR_RELEASE_IPO_ERROR}")
+    endif()
 elseif(FOREVERVALIDATOR_ENABLE_RELEASE_IPO)
     message(STATUS
         "Release IPO is currently enabled only for GCC; using the portable "
         "non-IPO build")
+endif()
+
+set(FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS "")
+set(FOREVERVALIDATOR_PROFILE_LINK_OPTIONS "")
+if(FOREVERVALIDATOR_PROFILE STREQUAL "GENERATE" OR
+   FOREVERVALIDATOR_PROFILE STREQUAL "USE")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/profile_feedback.cmake")
+elseif(FOREVERVALIDATOR_PROFILE)
+    message(FATAL_ERROR
+        "FOREVERVALIDATOR_PROFILE must be OFF, GENERATE or USE, not "
+        "\"${FOREVERVALIDATOR_PROFILE}\"")
 endif()
 
 file(GLOB_RECURSE FOREVERVALIDATOR_CORE_SOURCES CONFIGURE_DEPENDS
@@ -124,6 +155,15 @@ function(forevervalidator_configure_target target)
             "$<$<COMPILE_LANGUAGE:CXX>:-frandom-seed=forevervalidator>"
             "$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.>")
     endif()
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS)
+        target_compile_options(${target} PRIVATE
+            "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:${option}>")
+    endforeach()
+    # Whatever links the libraries needs these too.
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_LINK_OPTIONS)
+        target_link_options(${target} PUBLIC
+            "$<$<CONFIG:Release>:${option}>")
+    endforeach()
 endfunction()
 
 add_library(forevervalidator_core STATIC ${FOREVERVALIDATOR_CORE_SOURCES})
@@ -441,10 +481,12 @@ endif()
 if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
     set_property(TARGET forevervalidator_core PROPERTY
         INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    target_compile_definitions(forevervalidator_core PRIVATE
-        "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_definitions(forevervalidator_core PRIVATE
+            "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    endif()
     # Keep Reference routing and its observable mesh boundary as ordinary
-    # externally visible code while the OptimizedCpu hot graph uses GCC IPA.
+    # externally visible code while the OptimizedCpu hot graph uses IPA.
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/reference/reference_backend.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/physics/geometry/mesh_collision_queries.cpp"
@@ -679,6 +721,18 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                          "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${part})
         set_tests_properties(forevervalidator-recorded-replay-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+
+    add_executable(forevervalidator-script-car-growth-tests
+        tests/script_car_growth_tests.cpp)
+    target_link_libraries(forevervalidator-script-car-growth-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-script-car-growth-tests)
+    target_include_directories(forevervalidator-script-car-growth-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-script-car-growth
+             COMMAND forevervalidator-script-car-growth-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
+    set_tests_properties(forevervalidator-script-car-growth PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)

@@ -78,6 +78,18 @@ public:
                           ReplayVehicleBody &body);
     bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
+    bool HasScripts() const { return scripts_ != nullptr; }
+    // Whether the map's scripts hear contacts or checkpoints, so that they run
+    // in the middle of a step, and whether they can change the car's size.
+    bool ScriptsRunInStep() const;
+    bool ScriptsChangeSize() const {
+        return scripts_ != nullptr && raceClips_->changesScale;
+    }
+    // Counts what the map's scripts were told in the middle of steps, whether
+    // they listened or not: the car's tuning is installed again each time.
+    const std::uint32_t &ScriptCallsInStep() const {
+        return scriptCallsInStep_;
+    }
     // Of the setup the car drives with now.
     const RaceCarSetup &CurrentSetup() const {
         return raceClips_->setups[raceClipProgress_.setup];
@@ -230,6 +242,7 @@ private:
     // What scripts need when the game calls them in the middle of a step.
     ReplayVehicleBody *scriptBody_ = nullptr;
     std::uint32_t scriptTimeMs_ = 0u;
+    std::uint32_t scriptCallsInStep_ = 0u;
     const CHmsPhysicalContact *scriptContact_ = nullptr;
     forevervalidator::scripts::ScriptWaypoint passed_ =
             forevervalidator::scripts::ScriptWaypoint::Nothing;

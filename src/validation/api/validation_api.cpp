@@ -1750,9 +1750,9 @@ std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
                  std::move(otherCars), definition);
     SetBlockMotion(mapInput, definition);
     definition.optimizedCpuStadiumSpecializationsEnabled =
-            route.vehicleModel == ::ReplayVehicleModel::StadiumCar &&
             definition.otherCars.empty() &&
-            definition.vehicle.tunings == nullptr;
+            definition.vehicle.tunings == nullptr &&
+            route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
     return std::nullopt;
 }
 
