@@ -96,6 +96,16 @@ bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeB
         const OptimizedCpuPacketContactOwners &owners,
         std::uint32_t *hitMask) noexcept;
 
+// The same for a sphere, which is one of the lanes that the triangles name.
+bool GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+        const GmIso4 &sphereIso,
+        const GmSurfSphere &sphere,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        std::uint32_t laneMask,
+        CGmCollisionBuffer &collisionBuffer);
+
 bool PrepareOptimizedCpuEllipsoidMeshPacket(
         const OptimizedCpuEllipsoidMeshPacketLane *lanes,
         std::size_t laneCount,

@@ -1297,9 +1297,6 @@ FV_PACKET_TARGET bool RunPacketTriangles(
         std::uint32_t *hitMask) noexcept {
     const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy =
             mesh.hierarchy;
-    if (hierarchy.maximumTraversalDepth > PacketTraversalCapacity) {
-        return false;
-    }
     const Iso3x8 ellipsoidWorld = LoadIso(setup);
     const Vec3x8 radii = {
         Load(setup.radiiX.values),

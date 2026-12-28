@@ -169,9 +169,7 @@ inline void PopulateCertifiedPacketLane(
         OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         std::size_t laneIndex,
         const GmIso4 &ellipsoidWorld,
-        const GmSurfEllipsoid &ellipsoid,
-        CHmsCollisionBuffer *buffer) noexcept {
-    const GmVec3 radii = ellipsoid.radii;
+        const GmVec3 &radii) noexcept {
     prepared.worldXx.values[laneIndex] =
             ellipsoidWorld.rotation.basisX.x;
     prepared.worldXy.values[laneIndex] =
@@ -199,8 +197,6 @@ inline void PopulateCertifiedPacketLane(
     prepared.inverseRadiiX.values[laneIndex] = 1.0f / radii.x;
     prepared.inverseRadiiY.values[laneIndex] = 1.0f / radii.y;
     prepared.inverseRadiiZ.values[laneIndex] = 1.0f / radii.z;
-    prepared.materials[laneIndex] = ellipsoid.material;
-    prepared.buffers[laneIndex] = buffer;
 }
 
 #if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
@@ -443,6 +439,14 @@ std::size_t CollectCompiledPlanTraversalLanes(
 // static surfaces that a pass looks at.
 class DirectLaneStarPass {
 public:
+    static constexpr std::uint32_t LanesInUse = 0xffu;
+    static constexpr std::uint32_t SphereLanes = 0u;
+
+    static bool Takes(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        return movingPlan.IsDirectLaneStar() &&
+               movingPlan.LaneCount() == EllipsoidPacketWidth;
+    }
+
     // False if the search among the near triangles does not allow for them.
     bool Prepare(const GmIso4 &movingIso,
                  const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
@@ -456,6 +460,15 @@ public:
         return state_ == State::Prepared;
     }
 
+    bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
+                forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
+                        *bounds) const {
+        return DirectLaneStarBoundsPacked(rootLocation, movingPlan, bounds);
+    }
+
+    // It has no spheres.
+    const GmIso4 &LocationOf(std::size_t) const { return rootLocation; }
+
     GmIso4 rootLocation;
     OptimizedCpuPreparedEllipsoidMeshPacket prepared;
     OptimizedCpuNearLanes lanes;
@@ -463,6 +476,174 @@ public:
 private:
     enum class State { Unprepared, Prepared, Unavailable };
     State state_ = State::Unprepared;
+};
+
+// The same for one to eight ellipsoids and spheres, however they hang together.
+class MovingShapesPass {
+public:
+    std::uint32_t LanesInUse = 0u;
+    std::uint32_t SphereLanes = 0u;
+
+    static bool Takes(const OptimizedCpuMovingEllipsoidPacketPlan &) {
+        return true;
+    }
+
+    bool Prepare(const GmIso4 &movingIso,
+                 const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        if (state_ == State::Unprepared) {
+            state_ = Place(movingIso, movingPlan) &&
+                            PrepareOptimizedCpuNearLanes(prepared, &lanes) &&
+                            MeasureBoxes(movingPlan)
+                    ? State::Prepared
+                    : State::Unavailable;
+        }
+        return state_ == State::Prepared;
+    }
+
+    bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
+                forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
+                        *bounds) const {
+        const auto *planNodes = movingPlan.NodeData();
+        const auto *planLanes = movingPlan.LaneData();
+        for (std::size_t lane = 0u; lane < EllipsoidPacketWidth; ++lane) {
+            const auto &planLane = planLanes[SourceOf(lane, movingPlan)];
+            GmBoxAligned box;
+            planLane.tree->GetTransformedCollisionBox(
+                    ParentLocationOf(planNodes[planLane.nodeIndex]), box);
+            bounds->SetLane(lane, box);
+        }
+        return true;
+    }
+
+    const GmIso4 &LocationOf(std::size_t laneIndex) const {
+        return nodeLocations_[laneNodes_[laneIndex]];
+    }
+
+    OptimizedCpuPreparedEllipsoidMeshPacket prepared;
+    OptimizedCpuNearLanes lanes;
+
+private:
+    // The lanes left over are the first one again.
+    static std::size_t SourceOf(
+            std::size_t lane,
+            const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        return lane < movingPlan.LaneCount() ? lane : 0u;
+    }
+
+    const GmIso4 &ParentLocationOf(
+            const OptimizedCpuMovingEllipsoidPacketPlan::Node &node) const {
+        return node.parentNodeIndex ==
+                        OptimizedCpuMovingEllipsoidPacketPlan::NoParent
+                ? movingIso_
+                : nodeLocations_[node.parentNodeIndex];
+    }
+
+    // False if a shape is not of the kind and the size that the plan and the
+    // search allow for: a map can give the car another size on the track.
+    bool Place(const GmIso4 &movingIso,
+               const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        movingIso_ = movingIso;
+        const auto *planNodes = movingPlan.NodeData();
+        for (std::size_t index = 0u; index < movingPlan.NodeCount(); ++index) {
+            const auto &node = planNodes[index];
+            const GmIso4 &parentLocation = ParentLocationOf(node);
+            if (node.usesLocalTransform) {
+                nodeLocations_.ConstructAt(index, node.tree->LocalIso())
+                        .Mult(parentLocation);
+            } else {
+                nodeLocations_.ConstructAt(index, parentLocation);
+            }
+        }
+        const auto *planLanes = movingPlan.LaneData();
+        for (std::size_t lane = 0u; lane < EllipsoidPacketWidth; ++lane) {
+            const auto &planLane = planLanes[SourceOf(lane, movingPlan)];
+            const GmSurf *geometry = planLane.surface->Geometry();
+            if (geometry == nullptr ||
+                typeid(*geometry) != (planLane.isSphere
+                                              ? typeid(GmSurfSphere)
+                                              : typeid(GmSurfEllipsoid))) {
+                return false;
+            }
+            GmVec3 radii;
+            if (planLane.isSphere) {
+                // It touches the end of an edge from as far as the square of
+                // its radius.
+                const float radius =
+                        static_cast<const GmSurfSphere &>(*geometry).radius;
+                const float reach = std::max(radius, radius * radius);
+                radii = {reach, reach, reach};
+            } else {
+                radii = static_cast<const GmSurfEllipsoid &>(*geometry).radii;
+            }
+            constexpr float Largest = 8.0f;
+            const auto allowed = [](float value) {
+                return 0.0f < value && value <= Largest;
+            };
+            if (!allowed(radii.x) || !allowed(radii.y) || !allowed(radii.z)) {
+                return false;
+            }
+            laneNodes_[lane] = planLane.nodeIndex;
+            PopulateCertifiedPacketLane(
+                    prepared, lane, nodeLocations_[planLane.nodeIndex], radii);
+        }
+        prepared.laneCount = EllipsoidPacketWidth;
+        prepared.preparedMask = 0xffu;
+        LanesInUse = (1u << movingPlan.LaneCount()) - 1u;
+        SphereLanes = movingPlan.SphereLanes();
+        return true;
+    }
+
+    // The box of a tree also holds those of the trees below it.
+    bool MeasureBoxes(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        const auto *planNodes = movingPlan.NodeData();
+        const auto *planLanes = movingPlan.LaneData();
+        const GmIso4 *measured = nullptr;
+        double farthestSquared = 0.0;
+        for (std::size_t lane = 0u; lane < movingPlan.LaneCount(); ++lane) {
+            const auto &node = planNodes[planLanes[lane].nodeIndex];
+            const GmIso4 &parentLocation = ParentLocationOf(node);
+            // What a box reaches in its parent's space holds in the world's.
+            if (&parentLocation != measured) {
+                constexpr float Tolerance = 1.0e-3f;
+                if (!(OptimizedCpuRotationSkew(parentLocation.rotation) <
+                      Tolerance)) {
+                    return false;
+                }
+                measured = &parentLocation;
+            }
+            const GmBoxAligned &box = node.tree->Box();
+            const GmVec3 center = node.usesLocalTransform
+                    ? node.tree->LocalIso().translation
+                    : GmVec3{0.0f, 0.0f, 0.0f};
+            const double x = std::fabs(static_cast<double>(
+                                     box.center.x - center.x)) +
+                    box.halfExtents.x;
+            const double y = std::fabs(static_cast<double>(
+                                     box.center.y - center.y)) +
+                    box.halfExtents.y;
+            const double z = std::fabs(static_cast<double>(
+                                     box.center.z - center.z)) +
+                    box.halfExtents.z;
+            farthestSquared = std::max(
+                    farthestSquared, (x * x + y * y) + z * z);
+        }
+        constexpr double Farthest = 100.0;
+        if (!(farthestSquared < Farthest * Farthest)) {
+            return false;
+        }
+        lanes.boxReach =
+                static_cast<float>(std::sqrt(farthestSquared) * 1.01);
+        return true;
+    }
+
+    enum class State { Unprepared, Prepared, Unavailable };
+    State state_ = State::Unprepared;
+    GmIso4 movingIso_;
+    UninitializedObjectArray<
+            GmIso4,
+            OptimizedCpuMovingEllipsoidPacketPlan::MaxNodeCount>
+            nodeLocations_;
+    std::array<std::uint8_t, EllipsoidPacketWidth> laneNodes_;
 };
 
 // The lanes that meet the boxes of a record and of all those around it.
@@ -486,20 +667,20 @@ std::uint32_t LanesReaching(
     }
 }
 
-// The car's eight ellipsoids against the triangles around it that they can
-// touch. False, before any contact, where that does not hold for sure or a
-// surface that only the ordinary collision handles is among them.
+// The car's shapes against the triangles around it that they can touch. False,
+// before any contact, where that does not hold for sure or a surface that only
+// the ordinary collision handles is among them.
+template <typename Pass>
 __attribute__((hot, noinline))
-bool DetectDirectLaneStarAgainstNearTriangles(
+bool DetectAgainstNearTriangles(
         CHmsCollisionManagerSZone &zone,
         const GmIso4 &movingIso,
         const CPlugTree &movingTree,
         const OptimizedCpuMovingEllipsoidPacketPlan *movingPlan,
         const OptimizedCpuStaticSurfaceTransformGroup &transforms,
         GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees,
-        DirectLaneStarPass &pass) {
-    if (movingPlan == nullptr || !movingPlan->IsDirectLaneStar() ||
-        movingPlan->LaneCount() != EllipsoidPacketWidth ||
+        Pass &pass) {
+    if (movingPlan == nullptr || !Pass::Takes(*movingPlan) ||
         !OptimizedCpuEllipsoidMeshPacketAvailable()) {
         return false;
     }
@@ -535,8 +716,7 @@ bool DetectDirectLaneStarAgainstNearTriangles(
     }
     OptimizedCpuPreparedEllipsoidMeshPacket &prepared = pass.prepared;
     forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8 laneBounds;
-    if (!DirectLaneStarBoundsPacked(
-                pass.rootLocation, *movingPlan, &laneBounds)) {
+    if (!pass.Bounds(*movingPlan, &laneBounds)) {
         return false;
     }
 
@@ -555,6 +735,7 @@ bool DetectDirectLaneStarAgainstNearTriangles(
              ++last) {
             activeMask |= contacts.data[last].laneMask;
         }
+        activeMask &= pass.LanesInUse;
         CHmsCollisionManagerSColOctreeCell *record = &staticTrees[recordIndex];
         const std::uint32_t sureMask = forevervalidator::simulation::
                 OptimizedCpuStaticBoundsOverlapPacket8(
@@ -586,16 +767,44 @@ bool DetectDirectLaneStarAgainstNearTriangles(
         owners.staticCorpus = surface.corpus;
         owners.staticTree = surface.tree;
         owners.staticSurface = surface.surface;
-        std::uint32_t hitMask = 0u;
-        GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-                prepared,
-                activeMask,
-                *transforms.CertifiedMeshPacketAt(recordIndex),
-                contacts.data + first,
-                last - first,
-                owners,
-                &hitMask);
-        collidedMask |= hitMask;
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh =
+                *transforms.CertifiedMeshPacketAt(recordIndex);
+        if ((activeMask & ~pass.SphereLanes) != 0u) {
+            std::uint32_t hitMask = 0u;
+            GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+                    prepared,
+                    activeMask & ~pass.SphereLanes,
+                    mesh,
+                    contacts.data + first,
+                    last - first,
+                    owners,
+                    &hitMask);
+            collidedMask |= hitMask;
+        }
+        for (std::uint32_t lanes = activeMask & pass.SphereLanes; lanes != 0u;
+             lanes &= lanes - 1u) {
+            const std::size_t laneIndex =
+                    static_cast<std::size_t>(__builtin_ctz(lanes));
+            const OptimizedCpuMovingEllipsoidPacketPlan::Lane &lane =
+                    planLanes[laneIndex];
+            SHmsSphereBufferContact &buffer = *owners.buffers[laneIndex];
+            const u32 firstNew = buffer.PhysicalCollisionCount();
+            if (GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+                        pass.LocationOf(laneIndex),
+                        static_cast<const GmSurfSphere &>(
+                                *lane.surface->Geometry()),
+                        mesh,
+                        contacts.data + first,
+                        last - first,
+                        1u << laneIndex,
+                        buffer)) {
+                CompletePacketCollisionMaterials(
+                        buffer, firstNew, *lane.surface, *surface.surface);
+                zone.TagNewStaticCollisions(
+                        &buffer, firstNew, lane.tree, record);
+                collidedMask |= 1u << laneIndex;
+            }
+        }
     }
     for (std::uint32_t lanes = collidedMask; lanes != 0u;
          lanes &= lanes - 1u) {
@@ -729,13 +938,12 @@ bool DetectEllipsoidPacketAgainstStaticGroup(
         };
         if (certifiedFullPacket) {
             packedLaneBounds.SetLane(laneIndex, lane.bounds);
+            const GmSurfEllipsoid &ellipsoid =
+                    static_cast<const GmSurfEllipsoid &>(*lane.located.surf);
             PopulateCertifiedPacketLane(
-                    preparedPacket,
-                    laneIndex,
-                    lane.location,
-                    static_cast<const GmSurfEllipsoid &>(
-                            *lane.located.surf),
-                    lane.buffer);
+                    preparedPacket, laneIndex, lane.location, ellipsoid.radii);
+            preparedPacket.materials[laneIndex] = ellipsoid.material;
+            preparedPacket.buffers[laneIndex] = lane.buffer;
         } else {
             packetLanes[laneIndex] = {&lane.located, lane.buffer};
         }
@@ -1295,6 +1503,9 @@ void CHmsCollisionManager::SZone::DetectCollisionsCorpusOptimizedCpuCached(
         CHmsCollisionBuffer &collisionBuffer,
         CHmsCorpus *corpus,
         const OptimizedCpuStaticSurfaceTransformCache &transforms) {
+#if FV_DIRECT_LANE_PACKET
+    MovingShapesPass shapesPass;
+#endif
     activeCollisionBuffer = &collisionBuffer;
 
     const u32 groupIndex = corpus->Item()->CollisionGroup();
@@ -1323,6 +1534,19 @@ void CHmsCollisionManager::SZone::DetectCollisionsCorpusOptimizedCpuCached(
                         *corpus->LocationIso(),
                         *corpus->CollisionTree());
             } else {
+#if FV_DIRECT_LANE_PACKET
+                if (DetectAgainstNearTriangles(
+                            *this,
+                            *corpus->LocationIso(),
+                            *corpus->CollisionTree(),
+                            transforms.MovingShapesPlanFor(
+                                    *corpus->CollisionTree()),
+                            *groupTransforms,
+                            against->targetGroup->staticTrees,
+                            shapesPass)) {
+                    continue;
+                }
+#endif
                 u32 nextTemporalSlotOrdinal = 0u;
                 DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuCached(
                         *corpus->LocationIso(),
@@ -1450,6 +1674,7 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
         const OptimizedCpuStaticSurfaceTransformCache &transforms) {
 #if FV_DIRECT_LANE_PACKET
     DirectLaneStarPass nearPass;
+    MovingShapesPass shapesPass;
 #endif
     activeCollisionBuffer = &collisionBuffer;
 
@@ -1481,15 +1706,28 @@ DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                         *corpus->CollisionTree());
             } else {
 #if FV_DIRECT_LANE_PACKET
-                if (DetectDirectLaneStarAgainstNearTriangles(
-                            *this,
-                            *corpus->LocationIso(),
-                            *corpus->CollisionTree(),
-                            transforms.MovingEllipsoidPacketPlanFor(
-                                    *corpus->CollisionTree()),
-                            *groupTransforms,
-                            against->targetGroup->staticTrees,
-                            nearPass)) {
+                const OptimizedCpuMovingEllipsoidPacketPlan *const shapes =
+                        transforms.MovingShapesPlanFor(
+                                *corpus->CollisionTree());
+                const bool isStar = shapes != nullptr &&
+                        DirectLaneStarPass::Takes(*shapes);
+                if (isStar
+                            ? DetectAgainstNearTriangles(
+                                      *this,
+                                      *corpus->LocationIso(),
+                                      *corpus->CollisionTree(),
+                                      shapes,
+                                      *groupTransforms,
+                                      against->targetGroup->staticTrees,
+                                      nearPass)
+                            : DetectAgainstNearTriangles(
+                                      *this,
+                                      *corpus->LocationIso(),
+                                      *corpus->CollisionTree(),
+                                      shapes,
+                                      *groupTransforms,
+                                      against->targetGroup->staticTrees,
+                                      shapesPass)) {
                     continue;
                 }
 #endif

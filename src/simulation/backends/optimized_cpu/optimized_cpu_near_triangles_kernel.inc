@@ -141,6 +141,7 @@ FV_PACKET_TARGET bool PrepareNearLanes(
     }
     lanes->minimumOfAll = {lowest[0u], lowest[1u], lowest[2u]};
     lanes->maximumOfAll = {highest[0u], highest[1u], highest[2u]};
+    lanes->boxReach = 0.0f;
     return true;
 }
 

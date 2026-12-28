@@ -110,6 +110,10 @@ struct alignas(32) OptimizedCpuNearLanes {
     // The box around all of them.
     GmVec3 minimumOfAll;
     GmVec3 maximumOfAll;
+    // How far any box that the ordinary collision takes of a lane reaches from
+    // the lane's center, however the car is turned; 0 if all of them are the
+    // lanes' own boxes, which OptimizedCpuNearRecordLooseness allows for.
+    float boxReach;
 };
 
 // False if a lane's rotation is none, which the margins do not allow for.

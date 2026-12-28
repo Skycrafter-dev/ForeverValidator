@@ -83,7 +83,7 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryBuild(
     u32 nextTemporalSlotOrdinal = 0u;
     if (!candidate.TryAppendTree(
                 root, NoParent, &nextTemporalSlotOrdinal) ||
-        candidate.laneCount_ < 2u) {
+        candidate.laneCount_ == 0u) {
         Clear();
         return false;
     }
@@ -94,7 +94,7 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryBuild(
 
 bool OptimizedCpuMovingEllipsoidPacketPlan::
 HasDirectLaneStarTopology(void) const noexcept {
-    if (sourceRoot_ == nullptr || laneCount_ < 2u ||
+    if (sourceRoot_ == nullptr || laneCount_ < 2u || sphereLanes_ != 0u ||
         nodeCount_ != laneCount_ + 1u ||
         operationCount_ != laneCount_ * 2u + 1u ||
         nodes_[0u].tree != sourceRoot_ ||
@@ -168,18 +168,23 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
     }
     const GmSurf *geometry = surface->Geometry();
     if (geometry == nullptr ||
-        typeid(*geometry) != typeid(GmSurfEllipsoid) ||
         !surface->UsesSphereContactBuffer() ||
         laneCount_ >= lanes_.size() ||
         operationCount_ >= operations_.size()) {
         return false;
     }
-    const GmVec3 radii =
-            static_cast<const GmSurfEllipsoid &>(*geometry).radii;
-    if (!(0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z) ||
-        !std::isfinite(radii.x) || !std::isfinite(radii.y) ||
-        !std::isfinite(radii.z)) {
-        return false;
+    const bool isSphere = typeid(*geometry) == typeid(GmSurfSphere);
+    if (!isSphere) {
+        if (typeid(*geometry) != typeid(GmSurfEllipsoid)) {
+            return false;
+        }
+        const GmVec3 radii =
+                static_cast<const GmSurfEllipsoid &>(*geometry).radii;
+        if (!(0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z) ||
+            !std::isfinite(radii.x) || !std::isfinite(radii.y) ||
+            !std::isfinite(radii.z)) {
+            return false;
+        }
     }
 
     const std::uint8_t laneIndex =
@@ -189,7 +194,9 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
         surface,
         nodeIndex,
         temporalSlotOrdinal,
+        isSphere,
     };
+    sphereLanes_ |= (isSphere ? 1u : 0u) << laneIndex;
     operations_[operationCount_++] = {
         OperationKind::EmitLane,
         laneIndex,
@@ -202,12 +209,13 @@ void OptimizedCpuMovingEllipsoidPacketPlan::Clear(void) noexcept {
     nodeCount_ = 0u;
     laneCount_ = 0u;
     operationCount_ = 0u;
+    sphereLanes_ = 0u;
     directLaneStar_ = false;
 }
 
 bool OptimizedCpuMovingEllipsoidPacketPlan::IsFor(
         const CPlugTree &root) const noexcept {
-    return sourceRoot_ == &root && laneCount_ >= 2u;
+    return sourceRoot_ == &root && laneCount_ != 0u;
 }
 
 bool OptimizedCpuStaticSurfaceTransformGroup::
@@ -398,7 +406,9 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
 }
 
 void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
-        const GmVec3 &packetMinimum, const GmVec3 &packetMaximum) const {
+        const GmVec3 &packetMinimum,
+        const GmVec3 &packetMaximum,
+        float boxReach) const {
     // Room for the passes to come: a little on every side, and more where the
     // car goes, as fast as since the last pass.
     constexpr float Margin = 0.35f;
@@ -434,9 +444,11 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
          (maximum.z - minimum.z) * 0.5f + 0.01f},
     };
     // The records that the ordinary collision's boxes may meet from there.
-    const auto roomAlong = [](float center, float halfExtent) {
+    const auto roomAlong = [boxReach](float center, float halfExtent) {
         constexpr float Roundings = 32.0f;
-        return 0.01f + OptimizedCpuNearRecordLooseness * halfExtent +
+        return 0.01f +
+               std::max(OptimizedCpuNearRecordLooseness * halfExtent,
+                        boxReach) +
                Roundings * std::numeric_limits<float>::epsilon() *
                        (std::fabs(center) + halfExtent);
     };
@@ -454,10 +466,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         const OptimizedCpuCertifiedStaticMeshPacket &mesh =
                 certifiedMeshPackets_[recordIndex];
         OptimizedCpuNearMargins margins;
-        if (mesh.IsAvailable() &&
-            mesh.hierarchy.maximumTraversalDepth <=
-                    OptimizedCpuPreparedEllipsoidMeshPacket::
-                            TraversalCapacity) {
+        if (mesh.IsAvailable()) {
             margins = OptimizedCpuNearMarginsFor(
                     mesh.meshIso, minimum, maximum);
         }
@@ -495,7 +504,8 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
         NearContacts *result) const noexcept {
-    if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll)) {
+    if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll) ||
+        !(lanes.boxReach <= nearBoxReach_)) {
         // The largest maps end at about 8 km. Farther out than this, the
         // rounding may be larger than the margins of the tests.
         constexpr float Farthest = 65536.0f;
@@ -509,7 +519,10 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
             return false;
         }
         try {
-            CollectNearTriangles(lanes.minimumOfAll, lanes.maximumOfAll);
+            // The suspension moves the shapes a little against each other.
+            nearBoxReach_ = lanes.boxReach + 0.1f;
+            CollectNearTriangles(
+                    lanes.minimumOfAll, lanes.maximumOfAll, nearBoxReach_);
             nearIndices_.resize(nearTriangles_.Size() + 8u);
             nearContacts_.resize(nearTriangles_.Size());
         } catch (const std::bad_alloc &) {
@@ -957,6 +970,16 @@ void OptimizedCpuStaticSurfaceTransformCache::ClearTemporalCandidates(
 
 const OptimizedCpuMovingEllipsoidPacketPlan *
 OptimizedCpuStaticSurfaceTransformCache::MovingEllipsoidPacketPlanFor(
+        const CPlugTree &movingTree) const noexcept {
+    return movingEllipsoidPacketPlan_.IsFor(movingTree) &&
+                    movingEllipsoidPacketPlan_.LaneCount() >= 2u &&
+                    movingEllipsoidPacketPlan_.SphereLanes() == 0u
+            ? &movingEllipsoidPacketPlan_
+            : nullptr;
+}
+
+const OptimizedCpuMovingEllipsoidPacketPlan *
+OptimizedCpuStaticSurfaceTransformCache::MovingShapesPlanFor(
         const CPlugTree &movingTree) const noexcept {
     return movingEllipsoidPacketPlan_.IsFor(movingTree)
             ? &movingEllipsoidPacketPlan_

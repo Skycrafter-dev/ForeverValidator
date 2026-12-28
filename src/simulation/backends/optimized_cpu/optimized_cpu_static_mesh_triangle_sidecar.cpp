@@ -538,9 +538,10 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         first.x * second.y - first.y * second.x,
     };
     const double area = std::sqrt(cross.SquaredLength());
-    const double longest = std::sqrt(std::max(
+    const auto [shortestSquared, longestSquared] = std::minmax(
             {first.SquaredLength(), second.SquaredLength(),
-             edge(1u, 2u).SquaredLength()}));
+             edge(1u, 2u).SquaredLength()});
+    const double longest = std::sqrt(longestSquared);
     // No car reaches farther from a triangle that it touches.
     constexpr double Reach = 8.0;
     constexpr double Unlimited = 1.0e8;
@@ -552,6 +553,34 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
                         static_cast<float>(cross.z / area)};
         plane.slack = static_cast<float>(std::min(
                 Unlimited, 1.0 + (longest + Reach) * longest / area));
+        // A sphere takes the mesh's own normal instead, and the edges' normals
+        // across it, but an edge shorter than this has none. What the normal
+        // is off by moves its contacts away from the triangle, the more the
+        // narrower it is.
+        const double off = Edge{
+                triangle.normal.x - cross.x / area,
+                triangle.normal.y - cross.y / area,
+                triangle.normal.z - cross.z / area}.SquaredLength();
+        const double moved = 4.0 * std::sqrt(off) * (longest + Reach) *
+                std::max(1.0, longestSquared / area);
+        constexpr double Unnoticed = 0.00025;
+        constexpr double Largest = 0.01;
+        constexpr double ShortestSquared = 4.0 *
+                static_cast<double>(
+                        PhysicsTolerance::SurfaceDirectionLengthSquared);
+        if (!(moved < Largest * (longest + Reach)) ||
+            shortestSquared < ShortestSquared) {
+            plane.slack = static_cast<float>(Unlimited);
+        } else if (moved > Unnoticed) {
+            // Queries reach a metre or more, and the margins allow for 16
+            // roundings per metre.
+            plane.slack = static_cast<float>(std::min(
+                    Unlimited,
+                    plane.slack +
+                            moved / (16.0 *
+                                     std::numeric_limits<float>::epsilon() *
+                                     (1.0 + longest))));
+        }
     }
     return plane;
 }

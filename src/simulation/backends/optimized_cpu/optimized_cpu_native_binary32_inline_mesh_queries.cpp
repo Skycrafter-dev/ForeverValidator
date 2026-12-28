@@ -23,6 +23,7 @@
 #include "engine/physics/geometry/physics_tolerances.h"
 #include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
 
@@ -765,6 +766,60 @@ int RunInlineSphereMeshQuery(
     return hit;
 }
 
+bool RunInlineSphereTriangles(
+        const GmIso4 &sphereIso,
+        const GmSurfSphere &sphere,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *candidates,
+        std::size_t candidateCount,
+        std::uint32_t laneMask,
+        CGmCollisionBuffer &collisionBuffer) {
+    const float radius = sphere.radius;
+    const GmIso4 sphereToMesh = Compose(sphereIso, mesh.meshInverse);
+    const GmBoxAligned sphereBox = TransformBox(
+            {{0.0f, 0.0f, 0.0f}, {radius, radius, radius}}, sphereToMesh);
+    const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy =
+            mesh.hierarchy;
+    const u32 firstNew = collisionBuffer.GetCurrentCount();
+    bool hit = false;
+    for (std::size_t index = 0u; index < candidateCount; ++index) {
+        if ((candidates[index].laneMask & laneMask) == 0u) {
+            continue;
+        }
+        u32 cellIndex = candidates[index].cellIndex;
+        const u32 triangleIndex =
+                hierarchy.packetCells[cellIndex].triangleIndex;
+        bool meets = BoundsIntersect(
+                sphereBox, hierarchy.packetCells[cellIndex].bounds);
+        while (meets && hierarchy.parents[cellIndex] != cellIndex) {
+            cellIndex = hierarchy.parents[cellIndex];
+            meets = BoundsIntersect(
+                    sphereBox, hierarchy.packetCells[cellIndex].bounds);
+        }
+        if (!meets) {
+            continue;
+        }
+        const OptimizedCpuStaticMeshTriangleData &triangle =
+                mesh.triangles->TriangleAt(triangleIndex);
+        SInlineSphereMeshCollide triangleCollide = {
+            &collisionBuffer,
+            sphereToMesh.translation,
+            radius,
+            sphere.material,
+            triangle.normal,
+            triangle.material,
+        };
+        if (triangleCollide.CollideTriangle(triangle)) {
+            hit = true;
+        }
+    }
+    if (hit) {
+        TransformSphereCollisionsToWorld(
+                collisionBuffer, firstNew, mesh.meshIso);
+    }
+    return hit;
+}
+
 int RunInlineEllipsoidMeshQuery(
         const LocatedGmSurf &ellipsoid,
         const LocatedGmSurf &meshLocated,
@@ -922,6 +977,19 @@ int GmCollision_Sphere_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
             meshLocated,
             &meshInverse,
             usableTriangles,
+            collisionBuffer);
+}
+
+bool GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+        const GmIso4 &sphereIso,
+        const GmSurfSphere &sphere,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        std::uint32_t laneMask,
+        CGmCollisionBuffer &collisionBuffer) {
+    return RunInlineSphereTriangles(
+            sphereIso, sphere, mesh, triangles, triangleCount, laneMask,
             collisionBuffer);
 }
 

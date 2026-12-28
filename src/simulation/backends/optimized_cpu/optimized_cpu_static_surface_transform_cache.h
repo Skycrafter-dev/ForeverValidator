@@ -37,6 +37,7 @@ public:
         CPlugSurface *surface = nullptr;
         std::uint8_t nodeIndex = 0u;
         u32 temporalSlotOrdinal = 0u;
+        bool isSphere = false;
     };
 
     enum class OperationKind : std::uint8_t {
@@ -77,6 +78,11 @@ public:
         return operationCount_;
     }
 
+    // One bit for each lane that is a sphere and not an ellipsoid.
+    std::uint32_t SphereLanes(void) const noexcept {
+        return sphereLanes_;
+    }
+
     bool IsDirectLaneStar(void) const noexcept {
         return directLaneStar_;
     }
@@ -94,6 +100,7 @@ private:
     std::size_t nodeCount_ = 0u;
     std::size_t laneCount_ = 0u;
     std::size_t operationCount_ = 0u;
+    std::uint32_t sphereLanes_ = 0u;
     bool directLaneStar_ = false;
 };
 
@@ -196,7 +203,9 @@ private:
     void CollectSurfaceRecords(
             const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
     void CollectNearTriangles(
-            const GmVec3 &packetMinimum, const GmVec3 &packetMaximum) const;
+            const GmVec3 &packetMinimum,
+            const GmVec3 &packetMaximum,
+            float boxReach) const;
 
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
@@ -223,6 +232,8 @@ private:
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
     // The triangles around the car and on its way, which every pass searches.
     mutable OptimizedCpuNearTriangleSet nearTriangles_;
+    // The largest OptimizedCpuNearLanes::boxReach that they are for.
+    mutable float nearBoxReach_ = 0.0f;
     mutable GmVec3 lastPacketCorner_{};
     mutable std::vector<u32> nearIndices_;
     mutable std::vector<OptimizedCpuPacketTriangle> nearContacts_;
@@ -284,7 +295,11 @@ public:
             const CHmsCollisionManagerSGroup &group) const noexcept;
     std::optional<OptimizedCpuStaticSceneFingerprint>
             CaptureSourceFingerprintForTesting(void) const noexcept;
+    // For the collision packets: two ellipsoids or more and nothing else.
     const OptimizedCpuMovingEllipsoidPacketPlan *MovingEllipsoidPacketPlanFor(
+            const CPlugTree &movingTree) const noexcept;
+    // One to eight ellipsoids and spheres.
+    const OptimizedCpuMovingEllipsoidPacketPlan *MovingShapesPlanFor(
             const CPlugTree &movingTree) const noexcept;
 
 private:
