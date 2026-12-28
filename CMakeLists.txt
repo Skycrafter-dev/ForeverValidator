@@ -6,7 +6,7 @@ option(FOREVERVALIDATOR_BUILD_CLI "Build the ForeverValidator CLI"
        ${PROJECT_IS_TOP_LEVEL})
 option(FOREVERVALIDATOR_BUILD_TESTS "Build ForeverValidator public tests" OFF)
 option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
-       "Enable supported GCC interprocedural optimization in Release builds"
+       "Enable interprocedural optimization (GCC LTO, Clang ThinLTO) in Release builds"
        ON)
 option(FOREVERVALIDATOR_ENABLE_CUDA
        "Build the optional NVIDIA CUDA simulation backend" OFF)
@@ -70,7 +70,9 @@ find_package(ZLIB REQUIRED)
 
 set(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE OFF)
 if(FOREVERVALIDATOR_ENABLE_RELEASE_IPO AND
-   CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    # Clang's objects are bitcode then: whatever links the library needs a
+    # linker that reads it (lld-link for clang-cl). The check links a program.
     include(CheckIPOSupported)
     check_ipo_supported(
         RESULT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE
@@ -78,12 +80,12 @@ if(FOREVERVALIDATOR_ENABLE_RELEASE_IPO AND
         LANGUAGES CXX)
     if(NOT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
         message(WARNING
-            "GCC Release IPO is unavailable; using the portable non-IPO "
+            "Release IPO is unavailable; using the portable non-IPO "
             "build: ${FOREVERVALIDATOR_RELEASE_IPO_ERROR}")
     endif()
 elseif(FOREVERVALIDATOR_ENABLE_RELEASE_IPO)
     message(STATUS
-        "Release IPO is currently enabled only for GCC; using the portable "
+        "Release IPO is enabled only for GCC and Clang; using the portable "
         "non-IPO build")
 endif()
 
@@ -480,10 +482,16 @@ endif()
 if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
     set_property(TARGET forevervalidator_core PROPERTY
         INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    target_compile_definitions(forevervalidator_core PRIVATE
-        "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    if(MSVC)
+        # Only the C++ files use it: the graphics card files compile as without.
+        target_compile_definitions(forevervalidator_core PRIVATE
+            "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    else()
+        target_compile_definitions(forevervalidator_core PRIVATE
+            "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    endif()
     # Keep Reference routing and its observable mesh boundary as ordinary
-    # externally visible code while the OptimizedCpu hot graph uses GCC IPA.
+    # externally visible code while the OptimizedCpu hot graph is optimized across files.
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/reference/reference_backend.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/physics/geometry/mesh_collision_queries.cpp"
