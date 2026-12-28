@@ -674,6 +674,7 @@ void ReplaySimulationRuntime::State::BeforeCollisionSubstep(
         &corpus != &body.Corpus()) {
         return;
     }
+    optimizedCpuVehicleForces.FinishWheels();
     Snapshot snapshot;
     snapshot.runtime.world = world.CaptureRuntimeClone();
     snapshot.runtime.body = body.CaptureRuntimeClone();

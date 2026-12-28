@@ -103,6 +103,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuNativeBinary32(
                      remainingSplitCount != 0;
                      remainingSplitCount--) {
                     NotifyBeforeCollisionSubstep(*corpus, splitDt);
+                    vehicleForceContext.SetStepsFollow(true);
                     ComputeCorpusForcesOptimizedCpuVehicle(
                             corpus, splitDt, vehicleForceContext);
                     dyna->DoPreCollisionDynamic(splitDt);
@@ -118,6 +119,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuNativeBinary32(
             }
 
             NotifyBeforeCollisionSubstep(*corpus, remainingDt);
+            vehicleForceContext.SetStepsFollow(false);
             ComputeCorpusForcesOptimizedCpuVehicle(
                     corpus, remainingDt, vehicleForceContext);
             dyna->DoPreCollisionDynamic(remainingDt);

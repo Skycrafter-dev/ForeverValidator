@@ -8,6 +8,7 @@
 #include "engine/physics/world/hms_zone.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 
 namespace {
 
@@ -51,8 +52,10 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
         }
     };
     const auto computeForces =
-            [this, vehicleForceContext](CHmsCorpus *corpus, float dt) {
+            [this, vehicleForceContext](
+                    CHmsCorpus *corpus, float dt, bool stepsFollow) {
         if (vehicleForceContext != nullptr) {
+            vehicleForceContext->SetStepsFollow(stepsFollow);
             ComputeCorpusForcesOptimizedCpuVehicle(
                     corpus, dt, *vehicleForceContext);
         } else {
@@ -65,7 +68,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
     for (u32 corpusIndex = 0; corpusIndex < corpusCount; corpusIndex++) {
         CHmsCorpus *corpus = dynamicCorpuses_[corpusIndex];
         if (!corpus->IsExcludedFromInitialForcePass()) {
-            computeForces(corpus, dt);
+            computeForces(corpus, dt, false);
             corpus->Dynamics()->DoPreCollisionDynamicOptimizedCpu(dt);
         }
     }
@@ -120,14 +123,14 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
 
             OptimizedCpuCarStep car;
             car.Begin(*corpus);
-            const auto runSubstep = [&](float substepDt) {
+            const auto runSubstep = [&](float substepDt, bool stepsFollow) {
                 NotifyBeforeCollisionSubstep(*corpus, substepDt);
                 if (car.Direct()) {
                     car.TurnEarly(substepDt);
-                    computeForces(corpus, substepDt);
+                    computeForces(corpus, substepDt, stepsFollow);
                     car.Integrate(substepDt);
                 } else {
-                    computeForces(corpus, substepDt);
+                    computeForces(corpus, substepDt, stepsFollow);
                     dyna->DoPreCollisionDynamicOptimizedCpu(substepDt);
                 }
                 collisionBuffer_.Clear();
@@ -150,12 +153,12 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                 for (u32 remainingSplitCount = substeps - 1;
                      remainingSplitCount != 0;
                      remainingSplitCount--) {
-                    runSubstep(splitDt);
+                    runSubstep(splitDt, true);
                     remainingDt = ((remainingDt) - (splitDt));
                 }
             }
 
-            runSubstep(remainingDt);
+            runSubstep(remainingDt, false);
             dyna->CopyTempToState();
         }
     }

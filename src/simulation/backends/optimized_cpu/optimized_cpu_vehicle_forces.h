@@ -17,6 +17,34 @@ namespace forevervalidator::simulation {
 
 struct OptimizedCpuCompiledVehicleTuning;
 
+// What a step does to the wheels that only the end of the tick shows: the next
+// step would do it again. The last step of a tick does it for all of them.
+struct OptimizedCpuVehicleLateWheels {
+    // The last directions of the ground under each wheel, one bit for each
+    // wheel that has touched it.
+    float normalX[4]{};
+    float normalY[4]{};
+    float normalZ[4]{};
+    int touching = 0;
+    // How far the front wheels are turned.
+    float steering = 0.0f;
+    float yawDenominator = 0.0f;
+    bool turned = false;
+    // Whether the observer of the wheel surfaces has news to hear, and whether
+    // it can wait for them.
+    bool surfacesMoved = false;
+    bool surfacesMayWait = false;
+
+    bool IsClear(void) const noexcept {
+        return !turned && touching == 0 && !surfacesMoved;
+    }
+    void Clear(void) noexcept {
+        touching = 0;
+        turned = false;
+        surfacesMoved = false;
+    }
+};
+
 // Per-runtime routing state for exact native vehicle-force specializations.
 // It never replaces the item's callback: a mismatch therefore falls through to
 // the authoritative callback before any vehicle-owned state is changed.
@@ -41,6 +69,14 @@ public:
             const CHmsItem *item) const noexcept;
     bool TryComputeOwnerForces(CHmsCorpus *corpus, float dt);
 
+    // Whether more steps of the same tick follow the next one. It may leave
+    // some work to them then.
+    void SetStepsFollow(bool stepsFollow) noexcept {
+        stepsFollow_ = stepsFollow;
+    }
+    // Does the work that is left now.
+    void FinishWheels(void);
+
 private:
     bool CompileTuning(CSceneVehicleCar &car,
                        const CSceneVehicleCarTuning &tuning) noexcept;
@@ -60,6 +96,8 @@ private:
     bool wheelSurfaceObserverPreservesDynamics_ = true;
     bool stableEligible_ = false;
     bool tickEligible_ = false;
+    bool stepsFollow_ = false;
+    OptimizedCpuVehicleLateWheels lateWheels_;
 };
 
 }  // namespace forevervalidator::simulation
