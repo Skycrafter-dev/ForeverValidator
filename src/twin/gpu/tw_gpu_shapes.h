@@ -15,12 +15,12 @@ namespace tw::gpu {
 
 TW_HD inline void ShapesOf(const collide::CarShapes &car, CarShapesG &out) {
     out.hanging = car.hanging;
-    static_assert(CarShapesG::kMayHang == collide::CarShapes::kMayHang);
+    for (int k = 0; k < 6; ++k) out.base[k][0] = out.base[k][1] = out.base[k][2] = 0.0f;
     for (int k = 0; k < 8; ++k) {   // CcCollision::Init's lane constants
         const collide::CarShape &sh = car.shape[k];
         float base[3];
         const collide::Iso local = car.OnParent(k, base);
-        for (int a = 0; a < 3 && k < CarShapesG::kMayHang; ++a) out.base[k][a] = base[a];
+        for (int a = 0; a < 3 && CarShapesG::MayHang(k); ++a) out.base[k][a] = base[a];
         const float touch = car.sphere[k] > 1.0f ? car.sphere[k] : 1.0f;   // CarShapes::Touch
         for (int j = 0; j < 9; ++j) out.lr[k][j] = local.r[j];
         for (int a = 0; a < 3; ++a) {

@@ -69,8 +69,8 @@ struct CarShapes {
     // Shape k hangs on another body shape (bit k of `hanging`; the cars of the other six environments): FV puts that shape into
     // the world first and this one into it, which rounds its centre twice. parent: the other's centre in the car's axes;
     // onParent: this one's centre from there. (bodyPose stays the whole way to the car.)
-    // A game's car makes them before the one they hang on: only the first kMayHang shapes can, which the GPU code relies on.
-    static constexpr int kMayHang = 3;
+    // In the game's seven cars these are among shapes 0 to 2 (body first) or 4 and 5 (wheels first); the GPU code relies on it.
+    TW_HD static constexpr bool MayHang(int k) { return k < 6 && k != 3; }
     std::uint32_t hanging = 0u;
     float parent[8][3] = {};
     float onParent[8][3] = {};

@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "tw_math_config.h"
+
 namespace tw::world {
 struct WorldPackView;
 }
@@ -98,8 +100,8 @@ struct CarShapesG {
                         // phase 2's front test (BoxPlaneMask)
     std::int32_t wheel[8];   // canonical wheel of a wheel shape (absorb index), -1 for a body shape
     float sphere[8];         // collide::CarShapes::sphere: read by DetectSized only
-    static constexpr int kMayHang = 3;   // collide::CarShapes::kMayHang
-    float base[kMayHang][3];             // collide::CarShapes::OnParent of the first kMayHang shapes (DetectSized only)
+    TW_HD static constexpr bool MayHang(int k) { return k < 6 && k != 3; }   // collide::CarShapes::MayHang
+    float base[6][3];        // collide::CarShapes::OnParent of the shapes that may hang, 0 for shape 3 (DetectSized only)
     std::uint32_t hanging;   // collide::CarShapes::hanging
 };
 

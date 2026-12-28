@@ -925,7 +925,7 @@ bool SearchEngine::Init(const model::CarForceConsts &car, const model::WaterZone
         d->timerPerMs = static_cast<double>(rate);
     }
 #endif
-    bool spheres = false;   // or shapes that hang on others: DetectSized
+    bool spheres = shapes.HasSpheres() || shapes.hanging != 0u;   // or shapes that hang on others: DetectSized (the map's own car, and those of its clips)
     for (std::uint32_t i = 0; clips != nullptr && clips->shapes != nullptr && i < clips->carCount; ++i) spheres |= clips->shapes[i].HasSpheres() || clips->shapes[i].hanging != 0u;
     if (!d->car.Upload(car, water, race, error, clips) ||
         !(d->car.dev()->c == nullptr ? LanesKernel<kMapPlain>(&d->lanes, error)

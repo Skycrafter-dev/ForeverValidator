@@ -294,8 +294,8 @@ __device__ __forceinline__ I3 ShapePose(const CarShapesG &car, const I3 &carIso,
                            V3{car.lr[k][6], car.lr[k][7], car.lr[k][8]}}},
              V3{car.lt[k][0], car.lt[k][1], car.lt[k][2]}};
     if (car.wheel[k] >= 0) local.t.y += -absorb[car.wheel[k]];
-    // Only the first shapes hang, and base 0 changes no bit: no look at which do (that cost up to 6% of such a car's search on an RTX 5060).
-    if (kHanging && k < CarShapesG::kMayHang)
+    // Base 0 changes no bit: no look at which do hang (that cost up to 6% of such a car's search on an RTX 5060).
+    if (kHanging && CarShapesG::MayHang(k))
         return L::SetMult(local, I3{carIso.r, L::TPoint(carIso, V3{car.base[k][0], car.base[k][1], car.base[k][2]})});
     return L::SetMult(local, carIso);
 }

@@ -216,11 +216,14 @@ void TestSpheres() {
 // One wheel contact far from the map's origin: the change of the angular velocity against the game's operations
 // (AddVehicleImpulse: world point minus world centre of mass, both rounded), and against the unrounded lever, which must differ.
 // The SnowCar's body: two shapes on a third, then the wheels.
-void TestHanging() {
+// wheelsFirst: the order of the shapes, as in two of the game's cars (else the bodies come first)
+void TestHanging(bool wheelsFirst) {
     using forevervalidator::simulation::CudaVehicleCollisionShape;
     const float centres[7][3] = {{0.0f, 0.702f, -0.401549f}, {0.002096f, -0.202838f, 1.60845f}, {0.002097f, -0.134363f, -1.11676f},
                                  {-0.793f, 0.329765f, 1.32764f}, {0.788812f, 0.329765f, 1.32764f}, {0.789f, 0.33f, -1.4f}, {-0.793f, 0.33f, -1.4f}};
-    const std::uint32_t order[7] = {2u, 0u, 1u, 3u, 4u, 5u, 6u}, wheel[7] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u, 0u, 3u, 2u};
+    const std::uint32_t bodies[7] = {2u, 0u, 1u, 3u, 4u, 5u, 6u}, wheels4[7] = {6u, 4u, 5u, 0u, 1u, 2u, 3u};
+    const std::uint32_t *const order = wheelsFirst ? wheels4 : bodies;
+    const std::uint32_t wheel[7] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u, 0u, 3u, 2u};
     CudaVehicleCollisionShape shapes[7]{};
     struct { GmIso4 restSurfacePose; } wheels[4]{};
     for (std::uint32_t i = 0u; i < 7u; ++i) {
@@ -238,7 +241,7 @@ void TestHanging() {
     }
     tw::collide::CarShapes car;
     Check(tw::fv::TakeShapes(shapes, 7u, wheels, car) == nullptr, "a car whose shapes hang on others is taken", 0);
-    Check(car.hanging == 3u, "which shapes hang on others", 0);
+    Check(car.hanging == (wheelsFirst ? 0x30u : 3u), "which shapes hang on others", 0);
     std::mt19937 random(19u);
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f), place(0.0f, 2000.0f);
     int twoSteps = 0;
@@ -366,7 +369,8 @@ int main() {
     TestSort();
     TestPayload();
     TestSpheres();
-    TestHanging();
+    TestHanging(false);
+    TestHanging(true);
     TestLevers();
     TestTurning();
     if (failures != 0) {

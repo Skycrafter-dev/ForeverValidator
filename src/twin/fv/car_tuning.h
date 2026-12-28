@@ -333,12 +333,12 @@ TW_HD inline const char *TakeShapes(const CudaVehicleCollisionShape *shapes, std
         seen |= 1u << sh.traversalOrder;
         tw::collide::CarShape &o = k.shape[sh.traversalOrder];
         TakeIso(sh.bodyPose, &o.bodyPose);
-        // The game's cars hang their first shapes on one that stands on the car itself, not turned. (Any other way would only round once.)
+        // The game's cars hang shapes (CarShapes::MayHang) on one that stands on the car itself, not turned. (Any other way would only round once.)
         if (sh.parentShapeIndex < count && shapes[sh.parentShapeIndex].parentShapeIndex == UINT32_MAX) {
             tw::collide::Iso on, own;
             TakeIso(shapes[sh.parentShapeIndex].bodyPose, &on);
             TakeIso(sh.localPose, &own);
-            bool turned = shapes[sh.parentShapeIndex].wheelIndex != UINT32_MAX || sh.traversalOrder >= tw::collide::CarShapes::kMayHang;
+            bool turned = shapes[sh.parentShapeIndex].wheelIndex != UINT32_MAX || !tw::collide::CarShapes::MayHang(static_cast<int>(sh.traversalOrder));
             for (int j = 0; j < 9; ++j) turned |= on.r[j] != (j % 4 == 0 ? 1.0f : 0.0f);
             for (int a = 0; a < 3 && !turned; ++a) {
                 k.hanging |= 1u << sh.traversalOrder;
