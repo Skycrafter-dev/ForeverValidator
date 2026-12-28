@@ -1081,6 +1081,71 @@ FV_PACKET_INLINE void LoadVertices(
     };
 }
 
+FV_PACKET_INLINE V8F SumOfSizes(const Vec3x8 &value) {
+    return V8_add_ps(V8_add_ps(Abs(value.x), Abs(value.y)), Abs(value.z));
+}
+
+// Most lanes are well inside of all edges, or farther outside of one than they
+// reach, which takes no root and no division. If that holds for each of them,
+// leaves those inside; else says so and leaves the lanes as they are.
+//
+// The edges' distances here are times the edge's length. What they and those
+// of the collision can be off by is a few roundings of the way to the edge
+// times its length, and the sum below is no less than either.
+FV_PACKET_INLINE bool DecideEdges(
+        const Vec3x8 (&vertices)[3u],
+        const Vec3x8 &triangleNormal,
+        V8F planeDistance,
+        const Vec3x8 &projectedPoint,
+        V8F *remaining) {
+    constexpr float Roundings = 64.0f;
+    constexpr float ReachTolerance = 1.0001f;
+    const V8F zero = V8_setzero_ps();
+    const V8F one = V8_set1_ps(1.0f);
+    const V8F size = V8_add_ps(
+            V8_add_ps(SumOfSizes(vertices[0u]), SumOfSizes(vertices[1u])),
+            V8_add_ps(SumOfSizes(vertices[2u]), one));
+    const V8F margin = V8_mul_ps(
+            V8_mul_ps(size, size),
+            V8_set1_ps(Roundings * std::numeric_limits<float>::epsilon()));
+    const V8F lowest = V8_sub_ps(zero, margin);
+    const V8F squaredReach = V8_mul_ps(
+            V8_sub_ps(one, V8_mul_ps(planeDistance, planeDistance)),
+            V8_set1_ps(ReachTolerance));
+    V8F insideAll = *remaining;
+    V8F undecided = zero;
+    for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
+        const Vec3x8 &edgeStart = vertices[edgeIndex];
+        const Vec3x8 edge = Subtract(
+                vertices[edgeIndex == 2u ? 0u : edgeIndex + 1u], edgeStart);
+        const V8F distance = Dot(
+                Subtract(projectedPoint, edgeStart),
+                Cross(edge, triangleNormal));
+        const V8F lengthSquared = Dot(edge, edge);
+        const V8F inside = V8_cmp_ps(distance, lowest, _CMP_LT_OQ);
+        const V8F outside = V8_sub_ps(distance, margin);
+        // The collision takes shorter edges as they are.
+        const V8F hasDirection = V8_cmp_ps(
+                V8_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared),
+                lengthSquared,
+                _CMP_LT_OQ);
+        const V8F beyondReach = And(
+                And(hasDirection, V8_cmp_ps(zero, outside, _CMP_LT_OQ)),
+                V8_cmp_ps(V8_mul_ps(squaredReach, lengthSquared),
+                          V8_mul_ps(outside, outside),
+                          _CMP_LT_OQ));
+        // The first edge that a lane is not inside of settles it.
+        undecided = Or(
+                undecided, AndNot(Or(inside, beyondReach), insideAll));
+        insideAll = And(insideAll, inside);
+    }
+    if (Bits(undecided) != 0u) {
+        return false;
+    }
+    *remaining = insideAll;
+    return true;
+}
+
 // PacketExecution::CollideTriangle with another triangle in every lane. A
 // lane makes at most one contact with a triangle, so the cases are told apart
 // first and what they have in common is computed once.
@@ -1147,110 +1212,113 @@ FV_PACKET_TARGET void CollidePairs(
     if (Bits(remaining) == 0u) {
         return;
     }
-    const V8F edgeReach = V8_sqrt_ps(Select(
-            remaining,
-            V8_sub_ps(one, V8_mul_ps(planeDistance, planeDistance)),
-            zero));
     const Vec3x8 projectedPoint = Add(
             ZeroVector(),
             Scale(triangleNormal,
                   V8_xor_ps(planeDistance, V8_set1_ps(-0.0f))));
 
-    V8F startFeature = zero;
-    V8F edgeFeature = zero;
-    V8F endFeature = zero;
     Vec3x8 contactPoint = projectedPoint;
-    // The edges do not wait for one another's roots: a lane that an edge has
-    // settled takes no notice of the next.
-    const V8F inReach = remaining;
-    for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
-        const Vec3x8 &edgeStart = vertices[edgeIndex];
-        const Vec3x8 &edgeEnd =
-                vertices[edgeIndex == 2u ? 0u : edgeIndex + 1u];
-        const Vec3x8 edgeDirection =
-                Normalize(Subtract(edgeEnd, edgeStart), inReach);
-        const Vec3x8 edgeNormal = Cross(edgeDirection, triangleNormal);
-        const Vec3x8 fromStart = Subtract(projectedPoint, edgeStart);
-        const V8F edgeDistance = Dot(fromStart, edgeNormal);
-        remaining = AndNot(
-                V8_cmp_ps(edgeReach, edgeDistance, _CMP_LT_OQ), remaining);
-        // Whether a lane is outside of an edge is hard to foresee, so there is
-        // no jump.
-        const V8F outside = And(
-                remaining, V8_cmp_ps(zero, edgeDistance, _CMP_LT_OQ));
-        remaining = AndNot(outside, remaining);
+    Vec3x8 normalUnit = triangleNormal;
+    V8F separationAlongNormal = V8_sub_ps(planeDistance, one);
+    V8F feature = zero;
+    if (!DecideEdges(vertices, triangleNormal, planeDistance, projectedPoint,
+                     &remaining)) {
+        const V8F edgeReach = V8_sqrt_ps(Select(
+                remaining,
+                V8_sub_ps(one, V8_mul_ps(planeDistance, planeDistance)),
+                zero));
+        V8F startFeature = zero;
+        V8F edgeFeature = zero;
+        V8F endFeature = zero;
+        // The edges do not wait for one another's roots: a lane that an edge
+        // has settled takes no notice of the next.
+        const V8F inReach = remaining;
+        for (std::size_t edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
+            const Vec3x8 &edgeStart = vertices[edgeIndex];
+            const Vec3x8 &edgeEnd =
+                    vertices[edgeIndex == 2u ? 0u : edgeIndex + 1u];
+            const Vec3x8 edgeDirection =
+                    Normalize(Subtract(edgeEnd, edgeStart), inReach);
+            const Vec3x8 edgeNormal = Cross(edgeDirection, triangleNormal);
+            const Vec3x8 fromStart = Subtract(projectedPoint, edgeStart);
+            const V8F edgeDistance = Dot(fromStart, edgeNormal);
+            remaining = AndNot(
+                    V8_cmp_ps(edgeReach, edgeDistance, _CMP_LT_OQ), remaining);
+            // Whether a lane is outside of an edge is hard to foresee, so there
+            // is no jump.
+            const V8F outside = And(
+                    remaining, V8_cmp_ps(zero, edgeDistance, _CMP_LT_OQ));
+            remaining = AndNot(outside, remaining);
 
-        const V8F beforeStart = And(
-                outside,
-                V8_cmp_ps(Dot(fromStart, edgeDirection), zero, _CMP_LT_OQ));
-        const V8F afterStart = AndNot(beforeStart, outside);
-        const V8F beforeEnd = And(
-                afterStart,
-                V8_cmp_ps(
-                        zero,
-                        Dot(Subtract(projectedPoint, edgeEnd), edgeDirection),
-                        _CMP_NLT_UQ));
-        const V8F afterEnd = AndNot(beforeEnd, afterStart);
-        startFeature = Or(startFeature, beforeStart);
-        edgeFeature = Or(edgeFeature, beforeEnd);
-        endFeature = Or(endFeature, afterEnd);
-        contactPoint = Select(beforeStart, edgeStart, contactPoint);
-        contactPoint = Select(
-                beforeEnd,
-                Add(projectedPoint,
-                    Scale(edgeNormal,
-                          V8_xor_ps(edgeDistance, V8_set1_ps(-0.0f)))),
-                contactPoint);
-        contactPoint = Select(afterEnd, edgeEnd, contactPoint);
+            const V8F beforeStart = And(
+                    outside,
+                    V8_cmp_ps(Dot(fromStart, edgeDirection), zero, _CMP_LT_OQ));
+            const V8F afterStart = AndNot(beforeStart, outside);
+            const V8F beforeEnd = And(
+                    afterStart,
+                    V8_cmp_ps(
+                            zero,
+                            Dot(Subtract(projectedPoint, edgeEnd), edgeDirection),
+                            _CMP_NLT_UQ));
+            const V8F afterEnd = AndNot(beforeEnd, afterStart);
+            startFeature = Or(startFeature, beforeStart);
+            edgeFeature = Or(edgeFeature, beforeEnd);
+            endFeature = Or(endFeature, afterEnd);
+            contactPoint = Select(beforeStart, edgeStart, contactPoint);
+            contactPoint = Select(
+                    beforeEnd,
+                    Add(projectedPoint,
+                        Scale(edgeNormal,
+                              V8_xor_ps(edgeDistance, V8_set1_ps(-0.0f)))),
+                    contactPoint);
+            contactPoint = Select(afterEnd, edgeEnd, contactPoint);
+        }
+        // The start and the end of an edge and the edge itself accept different
+        // distances, and the end takes a second root.
+        feature = Or(Or(startFeature, edgeFeature), endFeature);
+        if (Bits(feature) != 0u) {
+            const Vec3x8 featureToCenter =
+                    Subtract(ZeroVector(), contactPoint);
+            const V8F distanceSquared = Dot(featureToCenter, featureToCenter);
+            const V8F startInvalid = Or(
+                    V8_cmp_ps(
+                            V8_set1_ps(PhysicsTolerance::
+                                               SurfaceDirectionLengthSquared),
+                            distanceSquared,
+                            _CMP_NLT_UQ),
+                    V8_cmp_ps(one, distanceSquared, _CMP_LT_OQ));
+            const V8F edgeInvalid = V8_cmp_ps(
+                    V8_set1_ps(PhysicsTolerance::CollisionDistance),
+                    distanceSquared,
+                    _CMP_NLT_UQ);
+            V8F distance = V8_sqrt_ps(Select(feature, distanceSquared, one));
+            const V8F endInvalid = Or(
+                    V8_cmp_ps(one, distance, _CMP_LT_OQ),
+                    V8_cmp_ps(
+                            V8_set1_ps(PhysicsTolerance::
+                                               SurfaceDirectionLengthSquared),
+                            distance,
+                            _CMP_NLT_UQ));
+            endFeature = AndNot(endInvalid, endFeature);
+            feature = Or(Or(AndNot(startInvalid, startFeature),
+                            AndNot(edgeInvalid, edgeFeature)),
+                         endFeature);
+            distance = Select(feature, distance, one);
+            distance = Select(endFeature, V8_sqrt_ps(distance), distance);
+            const V8F inverseDistance = V8_div_ps(one, distance);
+            const Vec3x8 penetration = Scale(
+                    featureToCenter,
+                    V8_mul_ps(V8_sub_ps(distance, one), inverseDistance));
+            normalUnit = Select(
+                    feature, Scale(featureToCenter, inverseDistance), normalUnit);
+            separationAlongNormal = Select(
+                    feature,
+                    Dot(penetration, triangleNormal),
+                    separationAlongNormal);
+        }
     }
     const V8F face = And(
             remaining, V8_cmp_ps(zero, planeDistance, _CMP_LT_OQ));
-
-    // The start and the end of an edge and the edge itself accept different
-    // distances, and the end takes a second root.
-    V8F feature = Or(Or(startFeature, edgeFeature), endFeature);
-    Vec3x8 normalUnit = triangleNormal;
-    V8F separationAlongNormal = V8_sub_ps(planeDistance, one);
-    if (Bits(feature) != 0u) {
-        const Vec3x8 featureToCenter =
-                Subtract(ZeroVector(), contactPoint);
-        const V8F distanceSquared = Dot(featureToCenter, featureToCenter);
-        const V8F startInvalid = Or(
-                V8_cmp_ps(
-                        V8_set1_ps(PhysicsTolerance::
-                                           SurfaceDirectionLengthSquared),
-                        distanceSquared,
-                        _CMP_NLT_UQ),
-                V8_cmp_ps(one, distanceSquared, _CMP_LT_OQ));
-        const V8F edgeInvalid = V8_cmp_ps(
-                V8_set1_ps(PhysicsTolerance::CollisionDistance),
-                distanceSquared,
-                _CMP_NLT_UQ);
-        V8F distance = V8_sqrt_ps(Select(feature, distanceSquared, one));
-        const V8F endInvalid = Or(
-                V8_cmp_ps(one, distance, _CMP_LT_OQ),
-                V8_cmp_ps(
-                        V8_set1_ps(PhysicsTolerance::
-                                           SurfaceDirectionLengthSquared),
-                        distance,
-                        _CMP_NLT_UQ));
-        endFeature = AndNot(endInvalid, endFeature);
-        feature = Or(Or(AndNot(startInvalid, startFeature),
-                        AndNot(edgeInvalid, edgeFeature)),
-                     endFeature);
-        distance = Select(feature, distance, one);
-        distance = Select(endFeature, V8_sqrt_ps(distance), distance);
-        const V8F inverseDistance = V8_div_ps(one, distance);
-        const Vec3x8 penetration = Scale(
-                featureToCenter,
-                V8_mul_ps(V8_sub_ps(distance, one), inverseDistance));
-        normalUnit = Select(
-                feature, Scale(featureToCenter, inverseDistance), normalUnit);
-        separationAlongNormal = Select(
-                feature,
-                Dot(penetration, triangleNormal),
-                separationAlongNormal);
-    }
     const V8F hits = Or(feature, face);
     const std::uint32_t hitBits = Bits(hits);
     if (hitBits == 0u) {
