@@ -8,6 +8,9 @@ option(FOREVERVALIDATOR_BUILD_TESTS "Build ForeverValidator public tests" OFF)
 option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
        "Enable supported GCC interprocedural optimization in Release builds"
        ON)
+option(FOREVERVALIDATOR_ENABLE_CLANG_RELEASE_IPO
+       "Enable ThinLTO in Release builds with clang and clang-cl; whatever links the libraries needs lld"
+       OFF)
 option(FOREVERVALIDATOR_ENABLE_CUDA
        "Build the optional NVIDIA CUDA simulation backend" OFF)
 option(FOREVERVALIDATOR_ENABLE_HIP
@@ -80,6 +83,18 @@ if(FOREVERVALIDATOR_ENABLE_RELEASE_IPO AND
         message(WARNING
             "GCC Release IPO is unavailable; using the portable non-IPO "
             "build: ${FOREVERVALIDATOR_RELEASE_IPO_ERROR}")
+    endif()
+elseif(FOREVERVALIDATOR_ENABLE_CLANG_RELEASE_IPO AND
+       CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    include(CheckIPOSupported)
+    check_ipo_supported(
+        RESULT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE
+        OUTPUT FOREVERVALIDATOR_RELEASE_IPO_ERROR
+        LANGUAGES CXX)
+    if(NOT FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
+        message(WARNING
+            "Clang ThinLTO is unavailable (it needs lld); using the portable "
+            "non-IPO build: ${FOREVERVALIDATOR_RELEASE_IPO_ERROR}")
     endif()
 elseif(FOREVERVALIDATOR_ENABLE_RELEASE_IPO)
     message(STATUS
@@ -441,10 +456,12 @@ endif()
 if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
     set_property(TARGET forevervalidator_core PROPERTY
         INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    target_compile_definitions(forevervalidator_core PRIVATE
-        "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_definitions(forevervalidator_core PRIVATE
+            "$<$<CONFIG:Release>:FOREVERVALIDATOR_RELEASE_IPO_BUILD=1>")
+    endif()
     # Keep Reference routing and its observable mesh boundary as ordinary
-    # externally visible code while the OptimizedCpu hot graph uses GCC IPA.
+    # externally visible code while the OptimizedCpu hot graph uses IPA.
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/reference/reference_backend.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/physics/geometry/mesh_collision_queries.cpp"
