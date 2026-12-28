@@ -92,8 +92,8 @@ constexpr Replay Replays[] = {
         {"tmunlimiter-20-script-air.Replay.Gbx"},
         {"tmunlimiter-20-script-finish.Replay.Gbx", 92600u},
         // One gives up when the car has stood still for too long.
-        {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 33300u, 3000u,
-         32590u},
+        {"tmunlimiter-20-script-give-up.Replay.Gbx", 0u, 0u, 32800u, 3000u,
+         32590u, 1100u},
         // Scripts with classes, a script that writes curves, and one that puts
         // the start elsewhere. (The first and last do so much in each frame
         // that a thread of a card runs some 25 ticks a second.)
