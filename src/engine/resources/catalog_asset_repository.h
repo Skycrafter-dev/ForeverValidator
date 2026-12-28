@@ -67,6 +67,8 @@ struct CatalogCollectionDefinition {
 
 struct CatalogDecorationSizeDefinition {
     GmNat3 mapSize{};
+    // The size in the decoration's own file. The game gives it to every map.
+    GmNat3 gameMapSize{};
     u32 defaultZoneHeight = 0u;
     bool decorationSizeEmbedded = false;
     std::string selectedDecorationPath;

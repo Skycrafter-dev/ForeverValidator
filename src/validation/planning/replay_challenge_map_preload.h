@@ -44,6 +44,8 @@ public:
     // Whether a unit of a block lies outside the map, going by how the map
     // stores the block: on the ground or in the air.
     bool BlockOutsideMap(void) const;
+    // False when the game ends while it builds the map.
+    bool GameOpensMap() const { return gameOpensMap; }
     // The size of the collection's grid cells, zero before the map is loaded.
     GmVec3 CellSize(void) const;
 
@@ -56,6 +58,7 @@ private:
     bool sceneDefinitionReady = false;
     bool worldsDiffer = false;
     bool blockOutsideMap = false;
+    bool gameOpensMap = true;
     std::optional<ReplayWaterDefinition> waterDefinition;
 
     ReplayChallengePreloadResult PreloadMapInput(

@@ -98,6 +98,7 @@ CGameCtnReplayChallengeMapPreload::PreloadChallengeConstruction() {
         CGameCtnChallenge *challenge = load.construction.Challenge();
         worldsDiffer = challenge->WorldsDiffer();
         blockOutsideMap = FindBlockOutsideMap();
+        gameOpensMap = !load.construction.RemovesFirstBlock();
         ReplaySceneBlockPlacements placements;
         placements.PopulateFromChallenge(*challenge);
         placements.SetRetainedLogicalStartPlacements(

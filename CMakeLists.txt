@@ -660,10 +660,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     foreach(part reference-1 reference-2 reference-3 reference-4
                  reference-5 reference-6 reference-7 reference-8
+                 reference-9 reference-10 reference-11 reference-12
                  optimized-cpu-1 optimized-cpu-2 optimized-cpu-3 optimized-cpu-4
                  optimized-cpu-5 optimized-cpu-6 optimized-cpu-7 optimized-cpu-8
+                 optimized-cpu-9 optimized-cpu-10 optimized-cpu-11 optimized-cpu-12
                  sandbox-1 sandbox-2 sandbox-3 sandbox-4
                  sandbox-5 sandbox-6 sandbox-7 sandbox-8
+                 sandbox-9 sandbox-10 sandbox-11 sandbox-12
                  maps invalid)
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests

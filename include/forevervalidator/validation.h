@@ -468,6 +468,9 @@ enum class MapWorld : std::uint8_t {
     TMUnlimiter13,
     // As its version 2.0 runs a map of an older one.
     TMUnlimiter20,
+    // The game's own rules, but in the size that the map says: the game gives
+    // every map the size of its decoration, only TMUnlimiter keeps another.
+    GameInMapSize,
 };
 
 // What TMUnlimiter can put into a map beyond the game's own content.
