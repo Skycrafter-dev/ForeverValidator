@@ -446,6 +446,72 @@ float ParentMarginOf(
                     std::numeric_limits<float>::epsilon());
 }
 
+std::vector<OptimizedCpuStaticMeshSiblingGroup> BuildSiblingGroups(
+        const std::vector<GmMeshOctreeCell> &cells,
+        const std::vector<std::uint8_t> &holdsNeedle) {
+    using Group = OptimizedCpuStaticMeshSiblingGroup;
+    constexpr float Infinity = std::numeric_limits<float>::infinity();
+    std::vector<Group> groups;
+    // Where the number of each inner cell's first group belongs.
+    std::vector<std::pair<std::size_t, std::size_t>> places(cells.size());
+    for (std::size_t parent = 0u; parent < cells.size(); ++parent) {
+        if (cells[parent].ContainsTriangle()) {
+            continue;
+        }
+        if (parent != 0u) {
+            const auto [group, lane] = places[parent];
+            groups[group].indices[lane] = static_cast<u32>(groups.size());
+        }
+        const std::size_t end = parent + cells[parent].SubtreeEntryCount();
+        std::size_t lane = Group::Width;
+        for (std::size_t child = parent + 1u; child < end;
+             child += cells[child].SubtreeEntryCount()) {
+            const bool last =
+                    child + cells[child].SubtreeEntryCount() == end;
+            if (lane == Group::Width || (lane == Group::Width - 1u && !last)) {
+                if (lane != Group::Width) {
+                    Group &full = groups.back();
+                    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                        full.centers[axis][lane] = 0.0f;
+                        full.halfExtents[axis][lane] = Infinity;
+                    }
+                    full.triangleIndices[lane] = Group::Inner;
+                    full.indices[lane] = static_cast<u32>(groups.size());
+                }
+                Group empty;
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    empty.centers[axis].fill(0.0f);
+                    empty.halfExtents[axis].fill(-Infinity);
+                }
+                empty.triangleIndices.fill(Group::Inner);
+                empty.indices.fill(0u);
+                empty.needleLanes = 0u;
+                groups.push_back(empty);
+                lane = 0u;
+            }
+            Group &group = groups.back();
+            const GmBoxAligned &bounds = cells[child].Bounds();
+            group.centers[0u][lane] = bounds.center.x;
+            group.centers[1u][lane] = bounds.center.y;
+            group.centers[2u][lane] = bounds.center.z;
+            group.halfExtents[0u][lane] = bounds.halfExtents.x;
+            group.halfExtents[1u][lane] = bounds.halfExtents.y;
+            group.halfExtents[2u][lane] = bounds.halfExtents.z;
+            if (cells[child].ContainsTriangle()) {
+                group.triangleIndices[lane] = cells[child].TriangleIndex();
+                group.indices[lane] = static_cast<u32>(child);
+            } else {
+                places[child] = {groups.size() - 1u, lane};
+            }
+            if (holdsNeedle[child] != 0u) {
+                group.needleLanes |= 1u << lane;
+            }
+            ++lane;
+        }
+    }
+    return groups;
+}
+
 OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         const OptimizedCpuStaticMeshTriangleData &triangle) noexcept {
     struct Edge {
@@ -685,19 +751,19 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             }
         }
 
+        std::vector<std::uint8_t> holdsNeedle(cells.size());
         for (std::size_t cellIndex = cells.size(); cellIndex-- > 1u;) {
-            OptimizedCpuStaticMeshPacketCell &cell =
-                    rebuilt.packetCells_[cellIndex];
+            const GmMeshOctreeCell &cell = cells[cellIndex];
             if (cell.ContainsTriangle() &&
-                rebuilt.planes_[cell.triangleIndex].slack >
+                rebuilt.planes_[cell.TriangleIndex()].slack >
                         OptimizedCpuOrdinarySlack) {
-                cell.holdsNeedle = 1u;
+                holdsNeedle[cellIndex] = 1u;
             }
-            if (cell.holdsNeedle != 0u) {
-                rebuilt.packetCells_[rebuilt.parentCells_[cellIndex]]
-                        .holdsNeedle = 1u;
+            if (holdsNeedle[cellIndex] != 0u) {
+                holdsNeedle[rebuilt.parentCells_[cellIndex]] = 1u;
             }
         }
+        rebuilt.siblingGroups_ = BuildSiblingGroups(cells, holdsNeedle);
 
         *this = std::move(rebuilt);
         if (!floatingEnvironment.Restore()) {
@@ -726,6 +792,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     parentCells_.clear();
     packetCells_.clear();
     packetGroups_.clear();
+    siblingGroups_.clear();
     triangles_.clear();
     planes_.clear();
     directTrianglePostings_.clear();

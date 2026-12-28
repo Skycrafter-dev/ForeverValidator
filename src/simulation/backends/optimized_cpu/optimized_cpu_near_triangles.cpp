@@ -230,14 +230,7 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     const auto loaded = [](const GmVec3 &value) {
         return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
     };
-    // The fourth lane is another field, which may not be a normal number.
-    const __m128 threeLanes = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
     const __m128 sign = _mm_set1_ps(-0.0f);
-    const __m128 queryCenter = loaded(query.center);
-    const __m128 queryHalves[2u] = {
-        loaded(query.halfExtents),
-        loaded(needleQueryHalf),
-    };
     const __m128 regionMinimum = loaded(minimum_);
     const __m128 regionMaximum = loaded(maximum_);
     const __m128 axisX = loaded(mesh.meshIso.rotation.basisX);
@@ -261,14 +254,11 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         return GmVec3{values[0u], values[1u], values[2u]};
     };
 
-    const OptimizedCpuStaticMeshPacketCell *const cells =
-            mesh.hierarchy.packetCells;
-    const auto addTriangle = [&](u32 cellIndex) {
-        const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
+    const auto addTriangle = [&](u32 cellIndex, u32 triangleIndex) {
         const std::array<GmVec3, 3u> &vertices =
-                mesh.triangles->TriangleAt(cell.triangleIndex).vertices;
+                mesh.triangles->TriangleAt(triangleIndex).vertices;
         const OptimizedCpuStaticMeshTrianglePlane &plane =
-                mesh.triangles->PlaneAt(cell.triangleIndex);
+                mesh.triangles->PlaneAt(triangleIndex);
         const __m128 first = _mm_add_ps(rotated(vertices[0u]), origin);
         const __m128 second = _mm_add_ps(rotated(vertices[1u]), origin);
         const __m128 third = _mm_add_ps(rotated(vertices[2u]), origin);
@@ -303,45 +293,104 @@ void OptimizedCpuNearTriangleSet::AddMesh(
     };
     // The triangles are seldom in the cache yet: a few cells ahead of their
     // turn, all of them are on their way.
-    std::array<u32, 32u> waiting;
+    struct WaitingTriangle {
+        u32 cellIndex;
+        u32 triangleIndex;
+    };
+    std::array<WaitingTriangle, 32u> waiting;
     std::size_t waitingCount = 0u;
-    static_assert(sizeof(GmBoxAligned) == 6u * sizeof(float));
-    for (std::size_t cellIndex = 0u; cellIndex < mesh.hierarchy.count;) {
-        const OptimizedCpuStaticMeshPacketCell &cell = cells[cellIndex];
-        const float *const bounds =
-                reinterpret_cast<const float *>(&cell.bounds);
-        const __m128 distance = _mm_andnot_ps(
-                sign,
-                _mm_sub_ps(_mm_and_ps(_mm_loadu_ps(bounds), threeLanes),
-                           queryCenter));
-        const __m128 reach = _mm_add_ps(
-                _mm_and_ps(_mm_loadu_ps(bounds + 3), threeLanes),
-                queryHalves[cell.holdsNeedle]);
-        if (_mm_movemask_ps(_mm_cmplt_ps(reach, distance)) != 0) {
-            cellIndex += cell.subtreeEntryCount;
+    // Depth first, so the triangles come in the order of their cells. Each
+    // step down leaves at most one group behind.
+    using Group = OptimizedCpuStaticMeshSiblingGroup;
+    struct OpenGroup {
+        const Group *group;
+        std::uint32_t lanes;
+    };
+    std::array<OpenGroup,
+               OptimizedCpuPreparedEllipsoidMeshPacket::TraversalCapacity + 1u>
+            open;
+    std::size_t openCount = 0u;
+    const Group *const groups = mesh.hierarchy.siblingGroups;
+    const __m128 queryCenters[3u] = {
+        _mm_set1_ps(query.center.x),
+        _mm_set1_ps(query.center.y),
+        _mm_set1_ps(query.center.z),
+    };
+    struct Halves {
+        __m128 axes[3u];
+    };
+    const auto everyAxis = [](const GmVec3 &half) {
+        return Halves{{_mm_set1_ps(half.x),
+                       _mm_set1_ps(half.y),
+                       _mm_set1_ps(half.z)}};
+    };
+    const Halves queryHalves = everyAxis(query.halfExtents);
+    const Halves needleHalves = everyAxis(needleQueryHalf);
+    const auto lanesMeeting = [&](const Group &group,
+                                  const Halves &halves,
+                                  std::size_t first) {
+        __m128 meets = _mm_castsi128_ps(_mm_set1_epi32(-1));
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const __m128 distance = _mm_andnot_ps(
+                    sign,
+                    _mm_sub_ps(_mm_load_ps(group.centers[axis].data() + first),
+                               queryCenters[axis]));
+            const __m128 reach = _mm_add_ps(
+                    _mm_load_ps(group.halfExtents[axis].data() + first),
+                    halves.axes[axis]);
+            meets = _mm_and_ps(meets, _mm_cmpnlt_ps(reach, distance));
+        }
+        return static_cast<std::uint32_t>(_mm_movemask_ps(meets));
+    };
+    const auto opened = [&](const Group *group) {
+        std::uint32_t lanes = lanesMeeting(*group, queryHalves, 0u) |
+                lanesMeeting(*group, queryHalves, 4u) << 4u;
+        if (group->needleLanes != 0u) {
+            lanes |= (lanesMeeting(*group, needleHalves, 0u) |
+                      lanesMeeting(*group, needleHalves, 4u) << 4u) &
+                    group->needleLanes;
+        }
+        return OpenGroup{group, lanes};
+    };
+    OpenGroup current = opened(groups);
+    for (;;) {
+        if (current.lanes == 0u) {
+            if (openCount == 0u) {
+                break;
+            }
+            current = open[--openCount];
             continue;
         }
-        if (cell.ContainsTriangle()) {
-            _mm_prefetch(
-                    reinterpret_cast<const char *>(
-                            &mesh.triangles->TriangleAt(cell.triangleIndex)),
-                    _MM_HINT_T0);
-            _mm_prefetch(
-                    reinterpret_cast<const char *>(
-                            &mesh.triangles->PlaneAt(cell.triangleIndex)),
-                    _MM_HINT_T0);
-            waiting[waitingCount++] = static_cast<u32>(cellIndex);
-            if (waitingCount == waiting.size()) {
-                for (const u32 index : waiting) {
-                    addTriangle(index);
-                }
-                waitingCount = 0u;
+        const std::size_t lane =
+                static_cast<std::size_t>(__builtin_ctz(current.lanes));
+        current.lanes &= current.lanes - 1u;
+        const u32 triangleIndex = current.group->triangleIndices[lane];
+        const u32 index = current.group->indices[lane];
+        if (triangleIndex == Group::Inner) {
+            if (current.lanes != 0u) {
+                open[openCount++] = current;
             }
+            current = opened(groups + index);
+            continue;
         }
-        ++cellIndex;
+        _mm_prefetch(
+                reinterpret_cast<const char *>(
+                        &mesh.triangles->TriangleAt(triangleIndex)),
+                _MM_HINT_T0);
+        _mm_prefetch(
+                reinterpret_cast<const char *>(
+                        &mesh.triangles->PlaneAt(triangleIndex)),
+                _MM_HINT_T0);
+        waiting[waitingCount++] = {index, triangleIndex};
+        if (waitingCount == waiting.size()) {
+            for (const WaitingTriangle &next : waiting) {
+                addTriangle(next.cellIndex, next.triangleIndex);
+            }
+            waitingCount = 0u;
+        }
     }
     for (std::size_t index = 0u; index < waitingCount; ++index) {
-        addTriangle(waiting[index]);
+        addTriangle(waiting[index].cellIndex, waiting[index].triangleIndex);
     }
 #else
     (void)recordIndex;

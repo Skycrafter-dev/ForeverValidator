@@ -62,15 +62,10 @@ struct OptimizedCpuStaticMeshPacketCell {
     u32 subtreeEntryCount = 0u;
     u32 triangleIndex = 0u;
     std::uint8_t depth = 0u;
-    std::uint8_t containsTriangle : 1;
-    // Whether a triangle in it has more than the ordinary slack.
-    std::uint8_t holdsNeedle : 1;
+    std::uint8_t containsTriangle = 0u;
     // One-based index into the optional depth-two sibling-group stream.
     // Zero preserves the ordinary per-cell traversal.
     std::uint16_t packetGroupOrdinal = 0u;
-
-    OptimizedCpuStaticMeshPacketCell(void) noexcept
-        : containsTriangle(0u), holdsNeedle(0u) {}
 
     bool ContainsTriangle(void) const noexcept {
         return containsTriangle != 0u;
@@ -88,6 +83,25 @@ struct OptimizedCpuStaticMeshPacketGroup {
     u32 subtreeEntryCount = 0u;
 };
 
+// Up to eight cells with the same parent, in order, to compare their boxes
+// with one query at once. The lanes left over have boxes that nothing meets. A
+// parent with more children goes on in the group of a last lane whose box
+// everything meets.
+struct alignas(32) OptimizedCpuStaticMeshSiblingGroup {
+    static constexpr std::size_t Width = 8u;
+    static constexpr u32 Inner = 0xffffffffu;
+
+    // By axis.
+    std::array<std::array<float, Width>, 3u> centers;
+    std::array<std::array<float, Width>, 3u> halfExtents;
+    // Inner for a cell without a triangle of its own.
+    std::array<u32, Width> triangleIndices;
+    // The cell of a triangle, or the group of an inner cell's first children.
+    std::array<u32, Width> indices;
+    // The lanes where a triangle in the cell has more than the ordinary slack.
+    std::uint32_t needleLanes;
+};
+
 struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const GmMeshOctreeCell *cells = nullptr;
     const std::uint8_t *depths = nullptr;
@@ -95,6 +109,8 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const u32 *parents = nullptr;
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
     const OptimizedCpuStaticMeshPacketGroup *packetGroups = nullptr;
+    // The first one is that of the root's children.
+    const OptimizedCpuStaticMeshSiblingGroup *siblingGroups = nullptr;
     std::size_t count = 0u;
     std::size_t packetGroupCount = 0u;
     std::size_t maximumTraversalDepth = 0u;
@@ -166,6 +182,7 @@ public:
         result->packetGroups = packetGroups_.empty()
                 ? nullptr
                 : packetGroups_.data();
+        result->siblingGroups = siblingGroups_.data();
         result->count = sourceCellCount_;
         result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
@@ -225,6 +242,7 @@ private:
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
+    std::vector<OptimizedCpuStaticMeshSiblingGroup> siblingGroups_;
     std::vector<OptimizedCpuStaticMeshTriangleData> triangles_;
     std::vector<OptimizedCpuStaticMeshTrianglePlane> planes_;
     std::vector<OptimizedCpuStaticMeshDirectTrianglePosting>
