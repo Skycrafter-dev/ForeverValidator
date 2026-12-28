@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -416,6 +417,53 @@ void CheckGivingUp(PhysicsSandbox box, const Replay &replay,
     }
 }
 
+// A best of Twin's made again on the exact engine, as an app does with it. `best`
+// is where its own inputs bring the exact car: Twin's is as far from there as
+// from the new run, by what the two are said to be apart.
+void CheckExactRebuild(PhysicsSandbox &cpu, const PhysicsSandboxState &raceStart,
+                       PhysicsSandbox &branch, const PhysicsSandboxState &from,
+                       std::uint32_t fromMs,
+                       const std::vector<PhysicsSandboxInputEvent> &inputs,
+                       const PhysicsSandboxStateView &best) {
+#if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
+    const auto at = Require(branch.RestoreState(from));
+    if (at.mapEnvironment != MapEnvironment::Stadium ||
+        at.vehicleModel != VehicleModel::StadiumCar || best.timeMs <= fromMs) {
+        return;
+    }
+    const auto bridge = Require(twin::CreateTwinBridge(branch));
+    twin::TwinBridgeOptions options;
+    options.threads = 2u;
+    options.lookTicks = 10u;   // (the default takes ten times as long)
+    const std::uint32_t ticks = (best.timeMs - fromMs) / 10u;
+    const auto made = Require(bridge->Run(inputs, ticks, options));
+    auto state = Require(cpu.RestoreState(raceStart));
+    static_cast<void>(Require(cpu.ReplaceInputs(made.inputs)));
+    while (state.timeMs < best.timeMs) state = Require(cpu.AdvanceTicks(1u));
+    const double apart = std::hypot(
+            double(state.car.position.x) - double(best.car.position.x),
+            double(state.car.position.y) - double(best.car.position.y),
+            double(state.car.position.z) - double(best.car.position.z));
+    std::cout << "  rebuilt over " << made.ticks << " ticks: "
+              << made.finalDriftMeters * 1000.0 << " mm apart at the end, "
+              << made.maxDriftMeters * 1000.0 << " mm at most ("
+              << made.passOneMaxDriftMeters * 1000.0 << " mm as it was"
+              << (made.solved ? ")" : ", kept)") << std::endl;
+    if (made.ticks != ticks || made.maxDriftMeters > made.passOneMaxDriftMeters ||
+        apart > (made.solved ? made.finalDriftMeters + made.passOneMaxDriftMeters
+                             : 0.0) + 1.0e-6) {
+        throw std::runtime_error(
+                "the best's exact run of " + std::to_string(made.ticks) + " of " +
+                std::to_string(ticks) + " ticks ends " + std::to_string(apart) +
+                " m from that of its own inputs");
+    }
+#else
+    static_cast<void>(cpu), static_cast<void>(raceStart), static_cast<void>(branch);
+    static_cast<void>(from), static_cast<void>(fromMs), static_cast<void>(inputs);
+    static_cast<void>(best);
+#endif
+}
+
 // The number of bests compared; throws on the first that differs.
 std::uint32_t Check(const std::string &packs,
                     const std::string &bytes,
@@ -458,6 +506,8 @@ std::uint32_t Check(const std::string &packs,
                     static_cast<std::int64_t>(startTicks) * 10 + 10;
             auto search = Require(CreatePhysicsSandboxCudaSearchSession(
                     box, Configuration(engine, replay, fromMs, round)));
+            std::optional<std::pair<std::vector<PhysicsSandboxInputEvent>,
+                                    PhysicsSandboxStateView>> last;
             for (std::uint32_t batch = 0u; batch <= Batches; ++batch) {
                 const auto result = Require(
                         batch == 0u ? search.EvaluateBaseline()
@@ -465,6 +515,9 @@ std::uint32_t Check(const std::string &packs,
                                               1u + (batch - 1u) * BatchSize,
                                               BatchSize));
                 if (!result.bestChanged) continue;
+                if (result.bestIsMutation) {
+                    last.emplace(result.bestInputs, result.bestState);
+                }
                 auto state = Require(cpu.RestoreState(start));
                 static_cast<void>(
                         Require(cpu.ReplaceInputs(result.bestInputs)));
@@ -537,6 +590,10 @@ std::uint32_t Check(const std::string &packs,
                 }
                 ++compared;
                 mutations += result.bestIsMutation ? 1u : 0u;
+            }
+            if (engine.twin && last) {
+                CheckExactRebuild(cpu, start, box, from, startTicks * 10u,
+                                  last->first, last->second);
             }
         }
     }

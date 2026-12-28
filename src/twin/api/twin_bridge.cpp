@@ -7,7 +7,9 @@
 // `lookTicks` ticks (the rms position gap to the twin's path, the rest of the controls as they are). An edit is kept
 // when it beats no edit by `margin` (a pedal shift: by `pedalMargin` over the best steer move); among the near-best
 // (within 5%) the smallest. The closer of the two passes is returned as input events, replayed through FV's own
-// input path first: its plan's controls and states must be the solved ones bit for bit.
+// input path first: its plan's controls and states must be the solved ones bit for bit. On a map with scripts a script may
+// hear the solved inputs otherwise than the twin's (they are other events, for the same controls); the twin's own inputs
+// are the result then.
 #include <forevervalidator/experimental/twin.h>
 
 #include <algorithm>
@@ -19,8 +21,11 @@
 #include <vector>
 
 #include "twin_api_internal.h"
+#include "twin_script_physics.h"
 #include "twin_world_build.h"
+#include "twin_world_packs.h"
 #include "simulation/backends/run_on_threads.h"
+#include "simulation/control/replay_control_timeline.h"
 #include "validation/api/physics_sandbox_twin_test_access.h"
 
 namespace forevervalidator::experimental::twin {
@@ -103,10 +108,10 @@ std::vector<PhysicsSandboxInputEvent> WindowEvents(const std::vector<Controls> &
 
 class Bridge final : public TwinBridge {
 public:
-    Bridge(PhysicsSandbox box, std::shared_ptr<const TwinWorld> world, PhysicsSandboxState branch, TwinState start, std::int64_t branchMs,
-           std::vector<PhysicsSandboxInputEvent> past, bool stunts)
-        : box_(std::move(box)), world_(std::move(world)), branch_(std::move(branch)), start_(start), branchMs_(branchMs),
-          past_(std::move(past)), stunts_(stunts) {
+    Bridge(PhysicsSandbox box, std::shared_ptr<const TwinWorld> world, PhysicsSandboxState branch, TwinState start,
+           std::shared_ptr<const tw::fv::ScriptStart> scripts, std::int64_t branchMs, std::vector<PhysicsSandboxInputEvent> past, bool stunts)
+        : box_(std::move(box)), world_(std::move(world)), branch_(std::move(branch)), start_(start),
+          scripts_(std::move(scripts)), branchMs_(branchMs), past_(std::move(past)), stunts_(stunts) {
         for (const auto &e : past_)
             if (e.timeMs == branchMs_) atBranch_.push_back(e);
     }
@@ -128,7 +133,7 @@ public:
         try {
             auto box = ClonePhysicsSandbox(loaded);
             if (!box) return R::Failure(std::move(box).Error());
-            return R::Success(std::make_unique<Bridge>(std::move(box).Value(), world_, branch_, start_, branchMs_, past_, stunts_));
+            return R::Success(std::make_unique<Bridge>(std::move(box).Value(), world_, branch_, start_, scripts_, branchMs_, past_, stunts_));
         } catch (const std::bad_alloc &) {
             return R::Failure(BridgeError("allocation failed"));
         } catch (...) {
@@ -152,11 +157,14 @@ private:
         if (!planned) return R::Failure(BridgeError("capturing the branch"));
         const PhysicsSandboxState start = std::move(planned).Value();
         // the twin's path (the target) and controls, from the same state
-        auto stream = TwinControlsFromEvents(*world_, inputs, internal::ToModel(start_).tickMs + 10u, ticks);
-        if (!stream) return R::Failure(BridgeError(stream.Error().diagnostic));
         std::vector<Body> target;
         std::vector<Controls> twinCtl;
-        {
+        if (scripts_ != nullptr) {
+            std::string why;
+            if (!FollowScripts(start, ticks, options, &target, &twinCtl, &why)) return R::Failure(BridgeError(why));
+        } else {
+            auto stream = TwinControlsFromEvents(*world_, inputs, internal::ToModel(start_).tickMs + 10u, ticks);
+            if (!stream) return R::Failure(BridgeError(stream.Error().diagnostic));
             TwinState s = start_;
             for (std::uint32_t t = 0; t < ticks && t < stream.Value().ticks.size(); ++t) {
                 TwinEvents ev;
@@ -218,6 +226,19 @@ private:
         }
         result.maxDriftMeters = result.solved ? maxGap2 : result.passOneMaxDriftMeters;
         result.finalDriftMeters = result.solved ? finalGap2 : finalGap1;
+        // (a map with scripts) the twin's inputs as they are, whose run pass 1 was
+        const auto unsolved = [&]() {
+            result.solved = false;
+            result.steerEdits = result.steerShifts = result.pedalShifts = 0u;
+            result.maxDriftMeters = result.passOneMaxDriftMeters;
+            result.finalDriftMeters = finalGap1;
+            if (!box_.RestoreState(start)) return R::Failure(BridgeError("restoring"));
+            auto own = box_.ReadInputs();
+            if (!own) return R::Failure(BridgeError("reading the twin's inputs"));
+            result.inputs = std::move(own).Value();
+            return R::Success(std::move(result));
+        };
+        if (scripts_ != nullptr && !result.solved) return unsolved();
         // the chosen controls as events, replayed through FV's input path: the same controls and states bit for bit
         const std::int64_t solvedEndMs = branchMs_ + 10 * static_cast<std::int64_t>(n);
         auto events = WindowEvents(chosen, branchMs_, inputs, atBranch_);
@@ -233,11 +254,34 @@ private:
             auto view = box_.AdvanceTicks(1u);
             if (!view) return R::Failure(BridgeError("replaying the solved inputs"));
             const auto &a = view.Value().car, &b = solved[t];
-            if (std::memcmp(&a.position, &b.position, sizeof a.position) != 0 || std::memcmp(&a.linearSpeed, &b.linearSpeed, sizeof a.linearSpeed) != 0)
+            if (std::memcmp(&a.position, &b.position, sizeof a.position) != 0 || std::memcmp(&a.linearSpeed, &b.linearSpeed, sizeof a.linearSpeed) != 0) {
+                if (scripts_ != nullptr) return unsolved();
                 return R::Failure(BridgeError("the solved inputs' states differ at tick " + std::to_string(t + 1u)));
+            }
         }
         result.inputs = std::move(written).Value();
         return R::Success(std::move(result));
+    }
+
+    // A map with scripts: the twin's path and controls from the branch, `start` with the winner's inputs (their events are what
+    // the scripts hear).
+    bool FollowScripts(const PhysicsSandboxState &start, std::uint32_t ticks, const TwinBridgeOptions &options, std::vector<Body> *target,
+                       std::vector<Controls> *controls, std::string *why) {
+        tw::fv::ScriptPhysics physics(*world_->Internal().packs);
+        if (!physics.Begin(*scripts_)) return *why = "the state of the map's scripts could not be restored", false;
+        if (!box_.RestoreState(start)) return *why = "restoring", false;
+        for (std::uint32_t t = 0; t < ticks; ++t) {
+            if (options.cancelled && options.cancelled()) return *why = "cancelled", false;
+            ReplayControlTick tick;
+            if (!Access::NextTick(box_, &tick)) break;
+            if (!physics.Step(tick) || physics.State().tickMs != tick.timeMs) break;
+            const float *const pos = physics.State().pos;
+            target->push_back(Body{{pos[0], pos[1], pos[2]}});
+            controls->push_back(Controls{tick.controls.lowSpeedGateA, tick.controls.lowSpeedGateB, tick.controls.steering});
+            if (physics.Events().finished) break;
+            if (!box_.AdvanceTicks(1u)) return *why = "reading the winner's controls", false;   // (only its cursor is needed)
+        }
+        return true;
     }
 
     // The receding horizon (see the file comment). Candidates are scored on `threads` sandbox clones.
@@ -375,6 +419,7 @@ private:
     std::shared_ptr<const TwinWorld> world_;
     PhysicsSandboxState branch_;
     TwinState start_;
+    std::shared_ptr<const tw::fv::ScriptStart> scripts_;   // a map with scripts: where the twin starts, in place of start_
     std::int64_t branchMs_;
     std::vector<PhysicsSandboxInputEvent> past_;       // the branch's own events up to the branch time
     std::vector<PhysicsSandboxInputEvent> atBranch_;   // those at the branch time (the tick ending there read them)
@@ -416,8 +461,19 @@ PhysicsSandboxResult<std::unique_ptr<TwinBridge>> CreateTwinBridge(const Physics
         }
         auto branch = loaded.CaptureState();
         if (!branch) return R::Failure(std::move(branch).Error());
-        auto start = TwinImportState(*world, branch.Value());
-        if (!start) return R::Failure(std::move(start).Error());
+        TwinState start{};
+        std::shared_ptr<tw::fv::ScriptStart> scripts;
+        if (world->Internal().packs->scripts != nullptr) {
+            const auto state = Access::RuntimeClone(branch.Value());
+            if (state == nullptr) return R::Failure(BridgeError("the branch has no runtime clone"));
+            scripts = std::make_shared<tw::fv::ScriptStart>();
+            std::string diagnostic;
+            if (!tw::fv::ImportScriptStart(*state, scripts.get(), &diagnostic)) return R::Failure(BridgeError(diagnostic));
+        } else {
+            auto imported = TwinImportState(*world, branch.Value());
+            if (!imported) return R::Failure(std::move(imported).Error());
+            start = std::move(imported).Value();
+        }
         auto inputs = loaded.ReadInputs();
         if (!inputs) return R::Failure(std::move(inputs).Error());
         const std::int64_t branchMs = static_cast<std::int64_t>(view.Value().timeMs);
@@ -425,7 +481,7 @@ PhysicsSandboxResult<std::unique_ptr<TwinBridge>> CreateTwinBridge(const Physics
         for (const auto &e : inputs.Value())
             if (e.timeMs <= branchMs) past.push_back(e);
         return R::Success(std::make_unique<Bridge>(std::move(clone).Value(), std::move(world), std::move(branch).Value(),
-                                                   start.Value(), branchMs, std::move(past), stunts));
+                                                   start, std::move(scripts), branchMs, std::move(past), stunts));
     } catch (const std::bad_alloc &) {
         return R::Failure(BridgeError("allocation failed"));
     } catch (...) {
