@@ -376,9 +376,12 @@ std::vector<Triangle> RandomPoints(Random &random) {
     const Vector middle = RandomVector(random, 16.0, 4.0, 16.0);
     for (int number = 0; number < 24; ++number) {
         const Vector first = middle + RandomVector(random, 3.0, 1.0, 3.0);
-        const Vector second = first + RandomDirection(random) * random.Magnitude(1e-9, 1e-4);
-        const Vector third = first + RandomDirection(random) * random.Magnitude(1e-9, 1e-4);
-        triangles.push_back({first, second, third});
+        Triangle triangle{first, first, first};
+        for (std::size_t corner = 1u; corner < 3u; ++corner) {
+            const double length = random.Magnitude(1e-9, 1e-4);
+            triangle[corner] = first + RandomDirection(random) * length;
+        }
+        triangles.push_back(triangle);
     }
     return triangles;
 }
