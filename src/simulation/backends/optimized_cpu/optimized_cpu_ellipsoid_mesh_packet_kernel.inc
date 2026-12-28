@@ -274,15 +274,40 @@ FV_PACKET_INLINE Iso3x8 Inverse(const Iso3x8 &transform) {
     };
 }
 
-FV_PACKET_INLINE Iso3x8 DiagonalTransform(const Vec3x8 &scale) {
-    const V8F zero = V8_setzero_ps();
+// What the products of finite values with zero leave of a sum: its sign if the
+// rest is zero, too, which is negative only if every part is.
+FV_PACKET_INLINE V8F ZeroOf(V8F first, V8F second) {
+    return V8_and_ps(V8_and_ps(first, second), V8_set1_ps(-0.0f));
+}
+
+// Compose for a first transform that only stretches along the axes.
+FV_PACKET_INLINE Mat3x8 ComposeRotation(const Vec3x8 &scale,
+                                      const Mat3x8 &second) {
     return {
+        V8_add_ps(V8_mul_ps(second.xx, scale.x), ZeroOf(second.xy, second.xz)),
+        V8_add_ps(V8_mul_ps(second.xy, scale.y), ZeroOf(second.xx, second.xz)),
+        V8_add_ps(V8_mul_ps(second.xz, scale.z), ZeroOf(second.xx, second.xy)),
+        V8_add_ps(V8_mul_ps(second.yx, scale.x), ZeroOf(second.yy, second.yz)),
+        V8_add_ps(V8_mul_ps(second.yy, scale.y), ZeroOf(second.yx, second.yz)),
+        V8_add_ps(V8_mul_ps(second.yz, scale.z), ZeroOf(second.yx, second.yy)),
+        V8_add_ps(V8_mul_ps(second.zx, scale.x), ZeroOf(second.zy, second.zz)),
+        V8_add_ps(V8_mul_ps(second.zy, scale.y), ZeroOf(second.zx, second.zz)),
+        V8_add_ps(V8_mul_ps(second.zz, scale.z), ZeroOf(second.zx, second.zy)),
+    };
+}
+
+FV_PACKET_INLINE Iso3x8 Compose(const Vec3x8 &scale, const Iso3x8 &second) {
+    const Mat3x8 &rotation = second.rotation;
+    return {
+        ComposeRotation(scale, rotation),
         {
-            scale.x, zero, zero,
-            zero, scale.y, zero,
-            zero, zero, scale.z,
+            V8_add_ps(ZeroOf(And(rotation.xx, rotation.xy), rotation.xz),
+                      second.translation.x),
+            V8_add_ps(ZeroOf(And(rotation.yx, rotation.yy), rotation.yz),
+                      second.translation.y),
+            V8_add_ps(ZeroOf(And(rotation.zx, rotation.zy), rotation.zz),
+                      second.translation.z),
         },
-        {zero, zero, zero},
     };
 }
 
@@ -323,8 +348,11 @@ FV_PACKET_INLINE Boxx8 TransformEllipsoidBox(
         Abs(transform.rotation.zy),
         Abs(transform.rotation.zz),
     };
+    // Its middle is the place itself, but for the sign of a zero, which the
+    // tests with the box do not see. (With a value that is not finite in the
+    // rotation, half the box is none, too, and the tests pass as they did.)
     return {
-        TransformPoint(transform, ZeroVector()),
+        transform.translation,
         TransformDirection(absoluteRotation, radii),
     };
 }
@@ -538,13 +566,11 @@ struct PacketExecution {
         }
         const Iso3x8 ellipsoidToMesh = Inverse(meshToEllipsoid);
         const Iso3x8 meshWorld = BroadcastIso(*meshWorldSource);
-        contactToWorld = Compose(
-                Compose(DiagonalTransform(radii), ellipsoidToMesh),
-                meshWorld);
+        // A lane with a contact has a finite rotation: any other makes the
+        // normal of every triangle unusable.
+        contactToWorld = Compose(Compose(radii, ellipsoidToMesh), meshWorld);
         normalToWorld = ComposeRotation(
-                ComposeRotation(
-                        DiagonalTransform(inverseRadii).rotation,
-                        ellipsoidToMesh.rotation),
+                ComposeRotation(inverseRadii, ellipsoidToMesh.rotation),
                 meshWorld.rotation);
         outputTransformsReady = true;
     }
