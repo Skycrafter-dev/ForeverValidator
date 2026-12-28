@@ -9,6 +9,11 @@
 //   (no arguments)       scenes that failed once, then some with new seeds
 //   FIRST_SEED SCENES    that many scenes from there
 //
+// Every eighth new seed also makes a scene of triangles hardly larger than
+// points, with normals of their own as an archived mesh has them. A sphere
+// touches the plane of one from wherever its box meets the triangle's, far
+// from the sphere itself.
+//
 // FOREVERVALIDATOR_CPU chooses the instruction set, once for a process.
 
 #include <algorithm>
@@ -44,12 +49,16 @@ using Zone = CHmsCollisionManager::SZone;
 
 constexpr int PlacesPerScene = 200;
 
+enum class Triangles { Any, Points };
+
 // Scenes in which the two engines once differed.
 constexpr std::uint64_t KnownSeeds[] = {
         10000011u, 10000042u, 10000069u, 10000689u, 10000698u, 10000933u,
         10001799u, 10002346u, 10002462u, 10003113u, 10007689u, 10013035u,
         40000002u, 40000005u, 40000147u, 40000705u,
 };
+// Scenes of points that show whether the search looks far enough for them.
+constexpr std::uint64_t PointSeeds[] = {433u, 465u, 100408u, 777136u};
 
 // The same numbers with every compiler: only operations that IEEE 754 defines,
 // and one draw for each full expression or element of a braced list.
@@ -300,6 +309,8 @@ using Triangle = std::array<Vector, 3u>;
 
 struct Map {
     std::vector<Triangle> triangles;
+    // How the mesh of each of them is turned.
+    std::vector<GmMat3> turns;
     Body body;
 };
 
@@ -360,9 +371,21 @@ std::vector<Triangle> RandomTriangles(Random &random) {
     return triangles;
 }
 
+std::vector<Triangle> RandomPoints(Random &random) {
+    std::vector<Triangle> triangles;
+    const Vector middle = RandomVector(random, 16.0, 4.0, 16.0);
+    for (int number = 0; number < 24; ++number) {
+        const Vector first = middle + RandomVector(random, 3.0, 1.0, 3.0);
+        const Vector second = first + RandomDirection(random) * random.Magnitude(1e-9, 1e-4);
+        const Vector third = first + RandomDirection(random) * random.Magnitude(1e-9, 1e-4);
+        triangles.push_back({first, second, third});
+    }
+    return triangles;
+}
+
 // Boxes that are off by as much as the loader of archived ones takes, or more
 // levels than the packets that walk a mesh have room for.
-bool ChangeTree(Random &random, GmSurfMesh &mesh, bool deep) {
+bool ChangeTree(Random &random, GmSurfMesh &mesh, bool deep, Triangles kind) {
     std::vector<GmVec3> vertices;
     std::vector<GmSurfMeshTriangle> triangles;
     std::vector<GmMeshOctreeCell> cells;
@@ -371,6 +394,9 @@ bool ChangeTree(Random &random, GmSurfMesh &mesh, bool deep) {
     }
     for (u32 index = 0u; index < mesh.TriangleCount(); ++index) {
         triangles.push_back(mesh.Triangle(index));
+        if (kind == Triangles::Points) {
+            triangles.back().normal = ToGame(RandomDirection(random));
+        }
     }
     const u32 count = mesh.OctreeCellCount();
     const u32 levels = deep ? 1u + random.Below(60u) : 0u;
@@ -395,10 +421,11 @@ bool ChangeTree(Random &random, GmSurfMesh &mesh, bool deep) {
                             GmSurfMesh::PlaneSource::Archived);
 }
 
-std::unique_ptr<GmSurfMesh> MakeMesh(Random &random, std::uint32_t treeKind) {
+std::unique_ptr<GmSurfMesh> MakeMesh(Random &random, std::uint32_t treeKind, Triangles kind) {
     std::vector<GmVec3> vertices;
     std::vector<GmSurfMeshTriangle> triangles;
-    for (const Triangle &source : RandomTriangles(random)) {
+    for (const Triangle &source :
+         kind == Triangles::Points ? RandomPoints(random) : RandomTriangles(random)) {
         const u32 first = static_cast<u32>(vertices.size());
         for (const Vector &vertex : source) {
             vertices.push_back(ToGame(vertex));
@@ -417,7 +444,7 @@ std::unique_ptr<GmSurfMesh> MakeMesh(Random &random, std::uint32_t treeKind) {
         return nullptr;
     }
     if (treeKind < 3u) {
-        if (!ChangeTree(random, *mesh, treeKind == 2u)) {
+        if (!ChangeTree(random, *mesh, treeKind == 2u, kind)) {
             return nullptr;
         }
     } else if (treeKind == 3u) {
@@ -429,19 +456,19 @@ std::unique_ptr<GmSurfMesh> MakeMesh(Random &random, std::uint32_t treeKind) {
     return mesh;
 }
 
-bool MakeMap(Random &random, Map &map) {
+bool MakeMap(Random &random, Triangles kind, Map &map) {
     // Most meshes lie where maps do, some as far out as custom maps can go.
     constexpr double Ranges[] = {1024.0, 1024.0, 1024.0, 4096.0, 2e4, 2e5, 5e6, 1e9};
     const double range = Ranges[random.Below(8u)];
     const Vector middle{random.Between(-range, range), random.Between(0.0, std::min(range, 300.0)),
                         random.Between(-range, range)};
-    const std::uint32_t treeKind = random.Below(6u);
+    const std::uint32_t treeKind = random.Below(kind == Triangles::Points ? 2u : 6u);
     const Turn turn = RandomTurnKind(random);
     auto root = std::make_unique<CPlugTree>();
     // The reference cannot divide several meshes that far out into boxes.
     const std::uint32_t count = range > 1e6 ? 1u : 1u + random.Below(5u);
     for (std::uint32_t number = 0u; number < count; ++number) {
-        std::unique_ptr<GmSurfMesh> mesh = MakeMesh(random, treeKind);
+        std::unique_ptr<GmSurfMesh> mesh = MakeMesh(random, treeKind, kind);
         if (mesh == nullptr) {
             return false;
         }
@@ -462,6 +489,7 @@ bool MakeMap(Random &random, Map &map) {
                                    FromGame(location.translation);
             }
             map.triangles.push_back(triangle);
+            map.turns.push_back(location.rotation);
         }
         CMwNodRef<CPlugSurfaceGeom> geom(new CPlugSurfaceGeom());
         geom->SetGmSurf(std::move(mesh));
@@ -536,6 +564,32 @@ GmIso4 TouchingPlace(Random &random, const Map &map, const Car &car) {
     for (float GmVec3::*axis : {&GmVec3::x, &GmVec3::y, &GmVec3::z}) {
         MoveByUlps(place.translation.*axis, static_cast<int>(random.Below(7u)) - 3);
     }
+    return place;
+}
+
+// A place in which a corner of the box that a mesh gives a shape just meets a
+// triangle, or nearly so.
+GmIso4 BoxTouchingPlace(Random &random, const Map &map, const Car &car) {
+    GmIso4 place;
+    place.rotation = RandomTurn(random, RandomTurnKind(random));
+    place.translation = {0.0f, 0.0f, 0.0f};
+    const Shape &shape = car.shapes[random.Below(static_cast<std::uint32_t>(car.shapes.size()))];
+    const GmIso4 within = shape.LocationIn(place);
+    const std::uint32_t number = random.Below(static_cast<std::uint32_t>(map.triangles.size()));
+    const GmMat3 &turn = map.turns[number];
+    Vector middle = map.triangles[number][0];
+    const std::uint32_t looseAxis = random.Below(3u);
+    std::uint32_t axisNumber = 0u;
+    for (GmVec3 GmMat3::*basis : {&GmMat3::basisX, &GmMat3::basisY, &GmMat3::basisZ}) {
+        const Vector axis = FromGame(turn.*basis);
+        const double half = std::fabs(Dot(FromGame(within.rotation.basisX), axis)) * shape.radii.x +
+                            std::fabs(Dot(FromGame(within.rotation.basisY), axis)) * shape.radii.y +
+                            std::fabs(Dot(FromGame(within.rotation.basisZ), axis)) * shape.radii.z;
+        const double share = axisNumber++ == looseAxis ? random.Between(0.0, 1.0)
+                                                       : random.Between(0.7, 1.001);
+        middle = middle + axis * (random.OneIn(2u) ? -half * share : half * share);
+    }
+    place.translation = ToGame(middle - FromGame(within.translation));
     return place;
 }
 
@@ -626,15 +680,16 @@ struct Totals {
     std::uint64_t different = 0u;
 };
 
-bool RunScene(std::uint64_t seed, Totals &totals) {
+bool RunScene(std::uint64_t seed, Triangles kind, Totals &totals) {
     Random random(seed);
     Map map;
     Car car;
-    if (!MakeMap(random, map)) {
+    if (!MakeMap(random, kind, map)) {
         std::cerr << "seed " << seed << ": no map\n";
         return false;
     }
-    const bool stadium = random.OneIn(2u);
+    // Stadium's car has no spheres.
+    const bool stadium = kind == Triangles::Any && random.OneIn(2u);
     MakeCar(random, stadium, car);
     Zone zone(0u, nullptr);
     zone.AddCorpus(&map.body.corpus);
@@ -689,6 +744,15 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
                        FromGame(shape.tree->LocalIso().translation));
             carTree.UpdateBoundingBox(0);
         }
+        if (kind == Triangles::Points) {
+            // From far off, so that the engine keeps no more than it needs there.
+            const GmIso4 place = BoxTouchingPlace(random, map, car);
+            GmIso4 away = place;
+            away.translation.x += 300.0f;
+            compare(away, number);
+            compare(place, number);
+            continue;
+        }
         const GmIso4 place = TouchingPlace(random, map, car);
         compare(place, number);
         if (ways.OneIn(2u)) {
@@ -723,10 +787,18 @@ int main(int argc, char **argv) {
     Totals totals;
     bool complete = true;
     for (const std::uint64_t seed : seeds) {
-        complete = RunScene(seed, totals) && complete;
+        complete = RunScene(seed, Triangles::Any, totals) && complete;
+    }
+    if (!seeds.empty()) {
+        for (const std::uint64_t seed : PointSeeds) {
+            complete = RunScene(seed, Triangles::Points, totals) && complete;
+        }
     }
     for (std::uint64_t number = 0u; number < scenes; ++number) {
-        complete = RunScene(first + number, totals) && complete;
+        complete = RunScene(first + number, Triangles::Any, totals) && complete;
+        if (number % 8u == 0u) {
+            complete = RunScene(first + number, Triangles::Points, totals) && complete;
+        }
     }
     std::cout << totals.places << " places, " << totals.touching << " with contacts, "
               << totals.different << " with other contacts than the reference\n";
