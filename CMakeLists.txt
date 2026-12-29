@@ -757,20 +757,22 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
         forevervalidator_native
-        forevervalidator_core)
+        forevervalidator_core
+        Threads::Threads)
     forevervalidator_configure_target(forevervalidator-search-race-clips-tests)
     foreach(engine cuda hip)
-        foreach(part RANGE 1 32)   # one search each: the CPU's repeat of it takes most of the time
+        # one of the test's Pieces each, so that none takes a card a minute
+        foreach(part RANGE 1 42)
             add_test(NAME forevervalidator-search-race-clips-${engine}-${part}
                      COMMAND forevervalidator-search-race-clips-tests
-                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/32)
+                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" ${engine} part=${part}/42)
             set_tests_properties(forevervalidator-search-race-clips-${engine}-${part} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
     endforeach()
-    foreach(part RANGE 1 24)
+    foreach(part RANGE 1 32)
         add_test(NAME forevervalidator-search-race-clips-twin-${part}
                  COMMAND forevervalidator-search-race-clips-tests
-                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/24)
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays" twin part=${part}/32)
         set_tests_properties(forevervalidator-search-race-clips-twin-${part} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 

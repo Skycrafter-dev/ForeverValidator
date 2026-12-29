@@ -4,7 +4,7 @@
 // the same distance to a finish that moves (Twin's: by Twin's own car).
 // Searched from the start of the race and from a tick in the middle of it.
 // <replays folder> [cuda|hip|twin|twin-gpu ...] [part=1/3] (no engine: what the
-// build has, but for the last; a part: every third of the searches)
+// build has, but for the last; a part: every third of the Pieces)
 // FOREVERVALIDATOR_TEST_PACKS=<Packs folder>; without it nothing runs (77).
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -128,6 +129,21 @@ bool InTwinTest(const Replay &replay) {
            replay.untilMs != 0u;
 }
 
+// The searches of one test: a replay's, or, where these would take a graphics
+// card most of a minute, one of them or one batch of one.
+enum class Cut { None, Searches, Batches };
+
+Cut CutOf(const Replay &replay) {
+    if (std::strstr(replay.name, "20-script-first-format") != nullptr) {
+        return Cut::Batches;
+    }
+    return std::strstr(replay.name, "11-clip-frames") != nullptr ||
+                   std::strstr(replay.name, "20-early-other-car") != nullptr ||
+                   std::strstr(replay.name, "20-script-give-up") != nullptr
+            ? Cut::Searches
+            : Cut::None;
+}
+
 struct Engine {
     const char *name;
     SimulationBackend backend;
@@ -161,6 +177,63 @@ std::uint32_t LongestMs(const Replay &replay) {
                                          : RaceMs;
 }
 
+struct Search {
+    std::uint32_t startTicks;
+    std::uint32_t round;
+};
+
+std::vector<Search> Searches(const Engine &engine, const Replay &replay) {
+    if (LongestMs(replay) == RaceMs) {
+        // (Twin takes longer: one search from each start)
+        if (engine.twin) return {{0u, 0u}, {400u, 1u}};
+        return {{0u, 0u}, {0u, 1u}, {400u, 0u}, {400u, 1u}};
+    }
+    // (a finish: changes near it, or hardly any candidate still gets there)
+    const std::uint32_t start = (LongestMs(replay) - replay.changesMs) / 10u;
+    if (engine.twin && replay.largeMap) return {{start, 1u}};
+    return {{start, 0u}, {start, 1u}};
+}
+
+struct Piece {
+    const Replay *replay;
+    std::vector<Search> searches;
+    // The only batch, from 1, after the replay's own inputs; 0: all of them.
+    // (What a candidate changes comes from its number, not from the batches
+    // before it.)
+    std::uint32_t batch;
+    bool first;         // of its replay
+    std::string name;   // among its replay's
+};
+
+std::vector<Piece> Pieces(const Engine &engine) {
+    std::vector<Piece> pieces;
+    for (const Replay &replay : Replays) {
+        // (Twin has its own clip test on every tick of a race:
+        // twin_race_clips_tests)
+        if (engine.twin && !InTwinTest(replay)) continue;
+        const auto searches = Searches(engine, replay);
+        const Cut cut = CutOf(replay);
+        if (cut == Cut::None) {
+            pieces.push_back({&replay, searches, 0u, true, ""});
+            continue;
+        }
+        bool first = true;
+        for (std::size_t search = 0u; search < searches.size(); ++search) {
+            const std::string name = " search " + std::to_string(search + 1u);
+            const std::uint32_t batches = cut == Cut::Batches ? Batches : 1u;
+            for (std::uint32_t batch = 1u; batch <= batches; ++batch) {
+                const bool one = cut == Cut::Batches;
+                pieces.push_back({&replay, {searches[search]}, one ? batch : 0u,
+                                  first,
+                                  one ? name + " batch " + std::to_string(batch)
+                                      : name});
+                first = false;
+            }
+        }
+    }
+    return pieces;
+}
+
 PhysicsSandbox Load(const std::string &packs,
                     const std::string &bytes,
                     const Replay &replay,
@@ -184,11 +257,11 @@ PhysicsSandbox Load(const std::string &packs,
     return box;
 }
 
-// What the replay's driver did, for the time that is searched. `start`: the
-// inputs of the race that they are for, which begin with its start.
+// What the replay's driver did, for the time that is searched.
 std::vector<PhysicsSandboxInputEvent> RecordedInputs(
         const std::string &packs, const std::string &bytes,
-        const Replay &replay, std::vector<PhysicsSandboxInputEvent> start) {
+        const Replay &replay) {
+    std::vector<PhysicsSandboxInputEvent> inputs;
     const auto box = Load(packs, bytes, replay, SimulationBackend::Reference,
                           PhysicsSandboxTimelineMode::RecordedReplay);
     const auto longest = static_cast<std::int64_t>(
@@ -208,9 +281,9 @@ std::vector<PhysicsSandboxInputEvent> RecordedInputs(
         }
         // (A key held in the countdown is down when the race starts.)
         input.timeMs = std::max(input.timeMs, 0);
-        start.push_back(input);
+        inputs.push_back(input);
     }
-    return start;
+    return inputs;
 }
 
 bool Same(float left, float right) {
@@ -469,15 +542,21 @@ void CheckExactRebuild(PhysicsSandbox &cpu, const PhysicsSandboxState &raceStart
 // The number of bests compared; throws on the first that differs.
 std::uint32_t Check(const std::string &packs,
                     const std::string &bytes,
-                    const Replay &replay,
+                    const Piece &piece,
                     const Engine &engine) {
+    const Replay &replay = *piece.replay;
     std::uint32_t compared = 0u, mutations = 0u;
+    // (Side by side: a load drives the whole recording, some several times.)
+    auto driven = std::async(std::launch::async, [&] {
+        return RecordedInputs(packs, bytes, replay);
+    });
     auto cpu = Load(packs, bytes, replay, SimulationBackend::Reference);
     const auto start = Require(cpu.CaptureState());
     const auto scene = Require(cpu.ReadScene());
-    const auto recorded = RecordedInputs(
-            packs, bytes, replay, Require(cpu.ReadInputs()));
-    if (replay.givesUpAtMs != 0u) {
+    // The race's own inputs, which begin with its start, then the driver's.
+    auto recorded = Require(cpu.ReadInputs());
+    for (const auto &input : driven.get()) recorded.push_back(input);
+    if (replay.givesUpAtMs != 0u && piece.first) {
         CheckGivingUp(Load(packs, bytes, replay, SimulationBackend::Reference),
                       replay, recorded);
         // (the race alone, on one thread of a card, takes over a minute)
@@ -486,125 +565,115 @@ std::uint32_t Check(const std::string &packs,
                           recorded);
         }
     }
-    // (a finish: changes near it, or hardly any candidate still gets there)
-    const std::vector<std::uint32_t> starts =
-            LongestMs(replay) != RaceMs
-            ? std::vector<std::uint32_t>{(LongestMs(replay) - replay.changesMs) / 10u}
-            : std::vector<std::uint32_t>{0u, 400u};
-    for (const std::uint32_t startTicks : starts) {
-        for (std::uint32_t round = 0u; round < 2u; ++round) {
-            // (Twin takes longer: one search from each start)
-            if (engine.twin && starts.size() > 1u &&
-                (startTicks == 0u) != (round == 0u)) {
+    for (const auto &[startTicks, round] : piece.searches) {
+        auto box = Load(packs, bytes, replay, engine.backend);
+        static_cast<void>(Require(box.ReplaceInputs(recorded)));
+        if (startTicks != 0u) {
+            static_cast<void>(Require(box.AdvanceTicks(startTicks)));
+        }
+        const auto from = Require(box.CaptureState());
+        const std::int64_t fromMs =
+                static_cast<std::int64_t>(startTicks) * 10 + 10;
+        auto search = Require(CreatePhysicsSandboxCudaSearchSession(
+                box, Configuration(engine, replay, fromMs, round)));
+        std::optional<std::pair<std::vector<PhysicsSandboxInputEvent>,
+                                PhysicsSandboxStateView>> last;
+        for (std::uint32_t batch = 0u; batch <= Batches; ++batch) {
+            if (piece.batch != 0u && batch != 0u && batch != piece.batch) {
                 continue;
             }
-            if (engine.twin && replay.largeMap && round == 0u) continue;
-            auto box = Load(packs, bytes, replay, engine.backend);
-            static_cast<void>(Require(box.ReplaceInputs(recorded)));
-            if (startTicks != 0u) {
-                static_cast<void>(Require(box.AdvanceTicks(startTicks)));
+            const auto result = Require(
+                    batch == 0u ? search.EvaluateBaseline()
+                                : search.RunBatch(
+                                          1u + (batch - 1u) * BatchSize,
+                                          BatchSize));
+            if (!result.bestChanged) continue;
+            if (result.bestIsMutation) {
+                last.emplace(result.bestInputs, result.bestState);
             }
-            const auto from = Require(box.CaptureState());
-            const std::int64_t fromMs =
-                    static_cast<std::int64_t>(startTicks) * 10 + 10;
-            auto search = Require(CreatePhysicsSandboxCudaSearchSession(
-                    box, Configuration(engine, replay, fromMs, round)));
-            std::optional<std::pair<std::vector<PhysicsSandboxInputEvent>,
-                                    PhysicsSandboxStateView>> last;
-            for (std::uint32_t batch = 0u; batch <= Batches; ++batch) {
-                const auto result = Require(
-                        batch == 0u ? search.EvaluateBaseline()
-                                    : search.RunBatch(
-                                              1u + (batch - 1u) * BatchSize,
-                                              BatchSize));
-                if (!result.bestChanged) continue;
-                if (result.bestIsMutation) {
-                    last.emplace(result.bestInputs, result.bestState);
-                }
-                auto state = Require(cpu.RestoreState(start));
-                static_cast<void>(
-                        Require(cpu.ReplaceInputs(result.bestInputs)));
-                while (state.timeMs < result.bestState.timeMs) {
+            auto state = Require(cpu.RestoreState(start));
+            static_cast<void>(
+                    Require(cpu.ReplaceInputs(result.bestInputs)));
+            while (state.timeMs < result.bestState.timeMs) {
+                state = Require(cpu.AdvanceTicks(1u));
+            }
+            if (replay.finishesBeforeMs != 0u) {
+                while (!state.raceCompleted &&
+                       state.timeMs < replay.finishesBeforeMs) {
                     state = Require(cpu.AdvanceTicks(1u));
                 }
-                if (replay.finishesBeforeMs != 0u) {
-                    while (!state.raceCompleted &&
-                           state.timeMs < replay.finishesBeforeMs) {
-                        state = Require(cpu.AdvanceTicks(1u));
-                    }
-                    const double cpuMs =
-                            state.finishTime.has_value()
-                            ? static_cast<double>(
-                                      state.finishTime->estimatedNs) /
-                                      1000000.0
-                            : 0.0;
-                    // (Twin's own time: its car drifts a little after a change)
-                    const double allowedMs = engine.twin ? 1.0 : 0.0000005;
-                    if (std::abs(result.bestTimeMs - cpuMs) > allowedMs) {
-                        throw std::runtime_error(
-                                "best of batch " + std::to_string(batch) +
-                                " finishes at " +
-                                std::to_string(result.bestTimeMs) +
-                                " ms, on the CPU at " +
-                                std::to_string(cpuMs));
-                    }
-                    ++compared;
-                    mutations += result.bestIsMutation ? 1u : 0u;
-                    continue;
-                }
-                if (replay.nearFinishAtMs != 0u) {
-                    const double distance =
-                            engine.twin
-                            ? TwinDistanceToFinish(scene, state, box, from,
-                                                   startTicks * 10u,
-                                                   result.bestInputs)
-                            : DistanceToFinish(scene, state, false);
-                    if (!(distance < 4.0) ||
-                        std::abs(result.bestDetail0 - distance) > 1.0e-6) {
-                        throw std::runtime_error(
-                                "best of batch " + std::to_string(batch) +
-                                " is " + std::to_string(result.bestDetail0) +
-                                " m from the finish, driven alone " +
-                                std::to_string(distance) + " m (" +
-                                std::to_string(state.timeMs) + " ms)");
-                    }
-                }
-                const auto &best = result.bestState;
-                if (state.raceGivenUp || best.raceGivenUp) {
+                const double cpuMs =
+                        state.finishTime.has_value()
+                        ? static_cast<double>(
+                                  state.finishTime->estimatedNs) /
+                                  1000000.0
+                        : 0.0;
+                // (Twin's own time: its car drifts a little after a change)
+                const double allowedMs = engine.twin ? 1.0 : 0.0000005;
+                if (std::abs(result.bestTimeMs - cpuMs) > allowedMs) {
                     throw std::runtime_error(
                             "best of batch " + std::to_string(batch) +
-                            " is after its race was given up (" +
-                            std::to_string(best.timeMs) + " ms)");
-                }
-                if (state.timeMs != best.timeMs ||
-                    !Same(state.car, best.car)) {
-                    throw std::runtime_error(
-                            "best of batch " + std::to_string(batch) +
-                            " searched from tick " +
-                            std::to_string(startTicks) + " is at " +
-                            std::to_string(best.car.position.x) + " " +
-                            std::to_string(best.car.position.y) + " " +
-                            std::to_string(best.car.position.z) +
-                            ", the CPU's at " +
-                            std::to_string(state.car.position.x) + " " +
-                            std::to_string(state.car.position.y) + " " +
-                            std::to_string(state.car.position.z) + " (" +
-                            std::to_string(best.timeMs) + " ms)");
+                            " finishes at " +
+                            std::to_string(result.bestTimeMs) +
+                            " ms, on the CPU at " +
+                            std::to_string(cpuMs));
                 }
                 ++compared;
                 mutations += result.bestIsMutation ? 1u : 0u;
+                continue;
             }
-            if (engine.twin && last) {
-                CheckExactRebuild(cpu, start, box, from, startTicks * 10u,
-                                  last->first, last->second);
+            if (replay.nearFinishAtMs != 0u) {
+                const double distance =
+                        engine.twin
+                        ? TwinDistanceToFinish(scene, state, box, from,
+                                               startTicks * 10u,
+                                               result.bestInputs)
+                        : DistanceToFinish(scene, state, false);
+                if (!(distance < 4.0) ||
+                    std::abs(result.bestDetail0 - distance) > 1.0e-6) {
+                    throw std::runtime_error(
+                            "best of batch " + std::to_string(batch) +
+                            " is " + std::to_string(result.bestDetail0) +
+                            " m from the finish, driven alone " +
+                            std::to_string(distance) + " m (" +
+                            std::to_string(state.timeMs) + " ms)");
+                }
             }
+            const auto &best = result.bestState;
+            if (state.raceGivenUp || best.raceGivenUp) {
+                throw std::runtime_error(
+                        "best of batch " + std::to_string(batch) +
+                        " is after its race was given up (" +
+                        std::to_string(best.timeMs) + " ms)");
+            }
+            if (state.timeMs != best.timeMs ||
+                !Same(state.car, best.car)) {
+                throw std::runtime_error(
+                        "best of batch " + std::to_string(batch) +
+                        " searched from tick " +
+                        std::to_string(startTicks) + " is at " +
+                        std::to_string(best.car.position.x) + " " +
+                        std::to_string(best.car.position.y) + " " +
+                        std::to_string(best.car.position.z) +
+                        ", the CPU's at " +
+                        std::to_string(state.car.position.x) + " " +
+                        std::to_string(state.car.position.y) + " " +
+                        std::to_string(state.car.position.z) + " (" +
+                        std::to_string(best.timeMs) + " ms)");
+            }
+            ++compared;
+            mutations += result.bestIsMutation ? 1u : 0u;
+        }
+        if (engine.twin && last) {
+            CheckExactRebuild(cpu, start, box, from, startTicks * 10u,
+                              last->first, last->second);
         }
     }
     if (compared == 0u) throw std::runtime_error("no best");
     // (The line comes to the car, so a change hardly ever finishes earlier:
     // the replay's own inputs are compared then.)
     if (mutations == 0u &&
-        (starts.size() > 1u || replay.untilMs != 0u)) {
+        (LongestMs(replay) == RaceMs || replay.untilMs != 0u)) {
         throw std::runtime_error("no candidate was better");
     }
     return compared;
@@ -650,25 +719,24 @@ int RunTests(int argc, char **argv) {
         if (argc > 2 && !named) continue;
         if (!Compiled(engine) && !(engine.twinGpu && named)) continue;
         unsigned index = 0u;
-        for (const Replay &replay : Replays) {
-            // (Twin has its own clip test on every tick of a race:
-            // twin_race_clips_tests)
-            if (engine.twin && !InTwinTest(replay)) continue;
+        for (const Piece &piece : Pieces(engine)) {
+            const Replay &replay = *piece.replay;
             if (index++ % parts != part - 1u) continue;
             ++ran;
             try {
                 const std::string bytes =
                         ReadFile(std::string(argv[1]) + "/" + replay.name);
                 if (bytes.empty()) throw std::runtime_error("cannot read it");
-                const std::uint32_t bests = Check(packs, bytes, replay, engine);
+                const std::uint32_t bests = Check(packs, bytes, piece, engine);
                 std::cout << engine.name << ' ' << replay.name
                           << (replay.finishesBeforeMs != 0u ? " finish"
                               : replay.nearFinishAtMs != 0u ? " near the finish"
                                                             : "")
-                          << ": " << bests << " bests the same on the CPU"
+                          << piece.name << ": " << bests << " bests the same on the CPU"
                           << std::endl;
             } catch (const std::exception &error) {
-                std::cerr << engine.name << ' ' << replay.name << ": "
+                std::cerr << engine.name << ' ' << replay.name << piece.name
+                          << ": "
                           << error.what() << '\n';
                 okay = false;
             }
