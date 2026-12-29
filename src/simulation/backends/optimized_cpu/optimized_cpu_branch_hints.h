@@ -21,7 +21,10 @@
 // through: Windows calls that part by itself, expecting its own convention, and
 // the compiler does not see to it there. FV_TICK_CALL_APART goes before what has
 // such a part and is called from them; it is not to be inlined there.
-#if defined(_WIN32) && defined(__x86_64__) && defined(__clang__)
+//
+// The CMake option FOREVERVALIDATOR_WINDOWS_TICK_CALL=OFF leaves all this out.
+#if defined(_WIN32) && defined(__x86_64__) && defined(__clang__) && \
+    !defined(FOREVERVALIDATOR_NO_WINDOWS_TICK_CALL)
 #define FV_TICK_CALL __attribute__((sysv_abi))
 #define FV_TICK_CALL_APART __attribute__((noinline))
 #else

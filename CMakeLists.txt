@@ -11,6 +11,9 @@ option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
 option(FOREVERVALIDATOR_CLANG_CL_PRECISE_FP
        "clang-cl: /fp:precise without contraction, the float rules of the Linux builds, instead of /fp:strict"
        OFF)
+option(FOREVERVALIDATOR_WINDOWS_TICK_CALL
+       "Windows with clang or clang-cl: the functions of a tick call each other the way the other systems do, without saving ten vector registers each time"
+       ON)
 set(FOREVERVALIDATOR_PROFILE "OFF" CACHE STRING
     "Profile feedback in Release builds: GENERATE builds a binary that records what it runs, USE optimizes for that record")
 set_property(CACHE FOREVERVALIDATOR_PROFILE PROPERTY STRINGS OFF GENERATE USE)
@@ -178,6 +181,11 @@ target_include_directories(forevervalidator_core
 target_link_libraries(forevervalidator_core
     PUBLIC OpenSSL::Crypto ZLIB::ZLIB)
 forevervalidator_configure_target(forevervalidator_core)
+if(WIN32 AND NOT FOREVERVALIDATOR_WINDOWS_TICK_CALL)
+    # Whatever includes the internal headers has to call the same way.
+    target_compile_definitions(forevervalidator_core PUBLIC
+        FOREVERVALIDATOR_NO_WINDOWS_TICK_CALL)
+endif()
 target_sources(forevervalidator_core PRIVATE
     src/simulation/backends/hip/generated/hip_backend.cpp)
 if(FOREVERVALIDATOR_ENABLE_HIP)

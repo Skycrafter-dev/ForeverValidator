@@ -334,6 +334,12 @@ This builds static OpenSSL 3.5.7 and zlib 1.3.2 from checksum-verified
 sources and writes `build/windows/forevervalidator.exe`, with no MinGW DLLs
 needed at run time.
 
+Built with clang or clang-cl, the optimized CPU backend's functions call each
+other in the convention of the other systems, which saves fewer registers. If
+such a build gives wrong results or stops, try the CMake option
+`-DFOREVERVALIDATOR_WINDOWS_TICK_CALL=OFF`: the ordinary convention, 1 to 2%
+slower.
+
 ### Docker
 
 ```sh
