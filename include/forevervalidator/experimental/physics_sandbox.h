@@ -1127,7 +1127,7 @@ struct PhysicsSandboxCudaSearchMetrics {
     // How residentDeviceBytes grows with the session's batch capacity (exact
     // physics on CUDA and HIP; else 0, not told): so much for each candidate,
     // and scratch memory for each lane. A session has as many lanes as
-    // candidates, but no more than mostLanes.
+    // candidates (in whole blocks), but no more than mostLanes.
     std::uint64_t bytesPerCandidate = 0u;
     std::uint64_t bytesPerLane = 0u;
     std::uint32_t lanes = 0u;

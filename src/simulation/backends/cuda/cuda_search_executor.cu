@@ -203,11 +203,11 @@ std::size_t CardFreeMemory(std::size_t available) {
 #if !defined(FOREVERVALIDATOR_SEARCH_REUSES_MEMORY)
 #define FOREVERVALIDATOR_SEARCH_REUSES_MEMORY 1
 #endif
-// Whether a session that starts from a known best records its baseline's
-// snapshots before its first large batch (0: its candidates all begin at the
-// branch).
+// A session that starts from a known best records its baseline's snapshots
+// before its first batch of at least so many candidates (0: never, and they
+// all begin at the branch).
 #if !defined(FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS)
-#define FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS 1
+#define FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS 256
 #endif
 
 // The device memory of a closed session, for the allocations of the one made
@@ -7549,10 +7549,11 @@ struct CudaSearchExecutor::Impl {
             return cancelled;
         };
         snapshotsFromThisBatch = false;
-        constexpr std::uint32_t LeastRecordingBatch = 256u;
+        constexpr std::uint32_t LeastRecordingBatch =
+                FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS;
         if (baseline) {
             snapshotsTried = true;
-        } else if (FOREVERVALIDATOR_SEARCH_LATE_SNAPSHOTS != 0 &&
+        } else if (LeastRecordingBatch != 0u &&
                    !snapshotsTried && !cancelled &&
                    candidateCount >= LeastRecordingBatch) {
             snapshotsTried = true;

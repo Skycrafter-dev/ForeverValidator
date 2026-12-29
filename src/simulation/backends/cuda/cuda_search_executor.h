@@ -504,8 +504,8 @@ struct CudaSearchBatchExecution {
     std::uint64_t reservationBytesPerCandidate = 0u;
     // How residentDeviceBytes grows with the session's batch size (0: not
     // told): so much for each candidate of its capacity, and scratch memory
-    // for each lane, which it has as many of as candidates, but no more than
-    // mostLanes (those the GPU runs at once).
+    // for each lane, which it has as many of as candidates (in whole blocks),
+    // but no more than mostLanes (those the GPU runs at once).
     std::uint64_t bytesPerCandidate = 0u;
     std::uint64_t bytesPerLane = 0u;
     std::uint32_t lanes = 0u;
