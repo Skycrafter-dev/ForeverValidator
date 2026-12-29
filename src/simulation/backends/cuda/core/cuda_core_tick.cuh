@@ -64,7 +64,7 @@ struct Lane {
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
         search.Publish(mine, pose, wheelY);
         __syncthreads();
-        search.First(mine, turn, lower, upper);
+        search.Run(mine, turn, pose, wheelY, lower, upper);
         bool strict = false;
 #pragma unroll
         for (std::uint32_t i = 0u; i < 4u; ++i) strict = strict || nl::cresp::TurnsOnTurbo(static_cast<std::uint32_t>(w[i].realTime.contactMaterial));

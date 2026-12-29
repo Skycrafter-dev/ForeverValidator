@@ -18,7 +18,9 @@ struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], h
 static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
-struct Car { Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+// The shapes for the sieve: the four wheels in the wheels' order, then the others.
+struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6]; std::uint32_t shape[8]; };
+struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
 struct Ground;
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
@@ -146,6 +148,16 @@ inline bool MakeCar(const void *configuration, Car &car) {
         }
         o.material = s.wheelIndex != UINT32_MAX && h.tuning.contactResponse.singleMaterial < EPlugSurfaceMaterialId_Count ? static_cast<std::uint32_t>(h.tuning.contactResponse.singleMaterial) : s.surfaceMaterial;
     }
+    std::uint32_t others = 4u, wheels = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        const Shape &s = car.shape[i];
+        const std::uint32_t at = s.wheel < 4u ? s.wheel : others++;
+        if (at >= 8u) return false;
+        if (s.wheel < 4u) wheels |= 1u << s.wheel;
+        car.hot.x[at] = s.center[0]; car.hot.y[at] = s.center[1]; car.hot.z[at] = s.center[2]; car.hot.shape[at] = i;
+        for (int k = 0; k < 6; ++k) car.hot.support[at][k] = s.support[k];
+    }
+    if (wheels != 15u || others != 8u) return false;
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
     return true;
 }
