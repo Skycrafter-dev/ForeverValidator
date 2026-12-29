@@ -2495,6 +2495,15 @@ void FillCudaEvaluator(const PhysicsSandboxCudaEvaluator &source,
                     result.values[1] = evaluator.origin.y;
                     result.values[2] = evaluator.origin.z;
                     result.values[3] = evaluator.depth;
+                    if (evaluator.turned) {
+                        result.optionFlags |= simulation::CudaSearchTurnedVolume;
+                        double *axes = result.values + simulation::CudaSearchTurnedVolumeAxes;
+                        for (const PhysicsSandboxCudaVector3 &axis : evaluator.axes) {
+                            *axes++ = axis.x;
+                            *axes++ = axis.y;
+                            *axes++ = axis.z;
+                        }
+                    }
                     result.customVolumeVertexCount = static_cast<std::uint32_t>(evaluator.polygon.size());
                     for (std::size_t i = 0u; i < evaluator.polygon.size(); ++i) {
                         result.customVolumeVertices[i][0] = evaluator.polygon[i].x;
@@ -2609,6 +2618,16 @@ PhysicsSandboxInputEvent PublicInput(
     return result;
 }
 
+
+bool OrthogonalUnitAxes(const std::array<PhysicsSandboxCudaVector3, 3> &axes) {
+    for (std::size_t i = 0u; i < 3u; ++i) {
+        for (std::size_t j = i; j < 3u; ++j) {
+            const double dot = axes[i].x * axes[j].x + axes[i].y * axes[j].y + axes[i].z * axes[j].z;
+            if (!(std::abs(dot - (i == j ? 1.0 : 0.0)) <= 1e-6)) return false;
+        }
+    }
+    return true;
+}
 
 PhysicsSandboxError SearchError(
         PhysicsSandboxErrorCode code,
@@ -4320,10 +4339,11 @@ PromotePhysicsSandboxCudaSearchSession(
                 std::any_of(volume->polygon.begin(), volume->polygon.end(),
                             [](const auto &point) {
                                 return !std::isfinite(point.x) || !std::isfinite(point.y);
-                            })) {
+                            }) ||
+                (volume->turned && !OrthogonalUnitAxes(volume->axes))) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                    "custom volume requires CUDA or HIP and 3 to 256 finite vertices, a valid plane, finite origin and positive depth"));
+                                    "custom volume requires CUDA or HIP and 3 to 256 finite vertices, a valid plane, finite origin, positive depth and, turned, orthogonal unit axes"));
             }
         }
         if (const auto *scripted = std::get_if<
