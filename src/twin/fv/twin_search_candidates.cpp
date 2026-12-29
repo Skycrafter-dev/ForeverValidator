@@ -322,7 +322,8 @@ void CandidateGenerator::Generate(std::uint64_t candidateId, bool baseline, Gene
             normalized = true;
         }
     }
-    out->mutationCount = baseline ? 0u : extracted::EffectiveChangeCount(base, baseCount, events, eventCount);
+    extracted::FirstChange firstChange;   // (the exact search's; the Twin finds its own)
+    out->mutationCount = baseline ? 0u : extracted::EffectiveChangeCount(base, baseCount, events, eventCount, &firstChange);
     if (!baseline && eventCount != baseCount) {
         out->mutationCount += static_cast<std::uint32_t>(p.immutableTail.size());
     }

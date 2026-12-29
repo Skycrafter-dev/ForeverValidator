@@ -338,6 +338,29 @@ struct CudaCandidateState : CudaCandidatePhysicsState {
             collisionReplacementOverflow{};
 };
 
+// The state of a stunt search's candidate, and of the winner driven again: a
+// GPU keeps room for it in every thread that it can hold (CudaCandidateState:
+// 0.7 GB on a card with 2 GB). Neither reads the stunt events, so a search only
+// counts them (their number has a limit), and the winner's go straight to where
+// its CudaCandidateState is made.
+struct CudaSearchStuntState : CudaCandidatePhysicsState {
+    struct EventCount {
+        std::uint32_t count = 0u;
+    };
+    CudaStuntState stunts{};
+    EventCount stuntEvents{};
+};
+
+struct CudaCaptureState : CudaCandidatePhysicsState {
+    struct EventsElsewhere {
+        std::uint32_t count = 0u;
+        ReplayStuntEvent *values = nullptr;
+    };
+    CudaVehiclePassthroughState vehiclePassthrough{};
+    CudaStuntState stunts{};
+    EventsElsewhere stuntEvents{};
+};
+
 static_assert(std::is_standard_layout_v<CudaCandidatePhysicsState>);
 static_assert(std::is_trivially_copyable_v<CudaCandidatePhysicsState>);
 static_assert(sizeof(CudaCandidatePhysicsState) < 8u * 1024u);
