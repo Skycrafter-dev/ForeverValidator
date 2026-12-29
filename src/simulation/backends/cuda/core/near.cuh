@@ -15,10 +15,7 @@ namespace cd = forevervalidator::simulation::cuda::collision::detail;
 #define NEAR_AHEAD 6.0f  // ticks that a list is meant to last
 #endif
 #ifndef NEAR_STACK
-#define NEAR_STACK 384
-#endif
-#ifndef NEAR_BOXES
-#define NEAR_BOXES 0  // of the lists' boxes, how many are in shared memory: from the first-level cache they come as fast, and more warps have room
+#define NEAR_STACK 344
 #endif
 #ifdef CORE_TIMES
 #define NEAR_CLOCK(n) times->Clock(n)
@@ -33,8 +30,8 @@ inline long long rounds[16];
 #else
 #define NEAR_ROUND(n, v)
 #endif
-constexpr std::uint32_t BoxesInShared = NEAR_BOXES, MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0xffffffffu;
-constexpr std::uint32_t ItemCapacity = 64u, PairCapacity = 288u, PoolCapacity = 64u;  // (less than a round is left, and one comes to it)
+constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0xffffffffu;
+constexpr std::uint32_t HitsAndItems = 96u, PairsAndPool = 128u;  // (less than a round is left, and one comes to it)
 constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
 // A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
 template <typename T>
@@ -65,7 +62,7 @@ static_assert(sizeof(Record) == 48u);
 struct Back {
     Record record[MostRecords];
     std::uint32_t hit[2][MostRecords];
-    Box box[MostRecords];  // those that have no room in shared memory
+    Box box[MostRecords + 32u];
     Touch touch[MostContacts];
     // The cars' contacts: the first value, and the place * 16 + the shape * 2 + a face's own; after ordering the place alone.
     struct Tag { float first; std::uint32_t what; } tag[ContactsOfCar][32];
@@ -75,35 +72,24 @@ constexpr std::uint32_t BackWords = sizeof(Back) / 4u;
 // What a warp has in shared memory. The parts of a union are never in use together.
 struct Block {
     union {
-        std::uint32_t stack[2][StackItems];
-        struct { std::uint32_t item[ItemCapacity], pair[PairCapacity], pool[PoolCapacity]; };  // (lane * 4096 + record) * 256 + shapes; (lane * 4096 + record) * 8 + shape; Pooled
-        std::uint16_t touch[ContactsInShared][32];  // from the ordering to the end of the substep
+        struct { std::uint32_t stack[2][StackItems], top, hits, failed; };
+        // The cars: their boxes with where their lists begin (its low and its high bits in the last bytes), their first part of 32 << 16 | the list's length, the shapes' boxes. Then two pools each in one array, one
+        // from its start and one from its end: hits (lane * 4096 + record) and items (hit * 256 + shapes); pairs ((lane * 4096 + record) * 8 + shape) and what is left for the exact collision (Pooled).
+        struct { uint4 shapes[32][3]; Box its[32]; std::uint32_t range[32], hit[HitsAndItems], pair[PairsAndPool]; };
+        std::uint16_t touch[ContactsInShared][32];  // Back::tag, from the ordering to the end of the substep
     };
-    Box box[BoxesInShared != 0u ? BoxesInShared : 1u];
     union {
         float4 pose[32][4];  // the cars: the rotation's rows and where the region's center is from the car; the wheels' heights
-        struct { float site[6][32], bounds[6][32]; std::uint32_t count[32], start[32], next[32]; };  // while lists are made: the regions, the lists' lengths and where they are
+        struct { float site[6][32]; std::uint32_t count[32], start[32], next[32]; };  // while lists are made: the regions, the lists' lengths and where they are
     };
     struct alignas(16) { float x, y, z; std::uint32_t touches; } place[32];  // ... and how many contacts the cars have
-    std::uint32_t top, hits, failed;
 };
+static_assert(sizeof(Block) <= 5376u);  // (16 warps on a multiprocessor of an RTX card)
 // What a car keeps of it from tick to tick.
 struct Mine {
     GmVec3 lower{1.0f, 1.0f, 1.0f}, upper{-1.0f, -1.0f, -1.0f};  // the region that the list is good for
     std::uint32_t first = 0u, count = NoList;
 };
-__device__ __forceinline__ Box BoxAt(const Block &b, const Back *back, std::uint32_t at) {
-    Box box;
-    if (BoxesInShared != 0u && at < BoxesInShared) {
-        box = b.box[at];
-    } else {
-        box = back->box[at];
-#ifdef __CUDA_ARCH__
-        if constexpr (BoxesInShared != 0u) asm volatile("" : "+r"(box.least));   // (or the compiler makes one load of both, which has to ask where the address lies)
-#endif
-    }
-    return box;
-}
 // A byte of a word, four times.
 template <std::uint32_t Byte> __device__ __forceinline__ std::uint32_t Splat(std::uint32_t word) {
 #ifdef __CUDA_ARCH__
@@ -174,7 +160,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
     NEAR_ROUND(10, 1);
     // Who shares with whom. (the records are not needed any more)
-    float (*const boxes)[32] = b.bounds;
+    float (*boxes)[32] = reinterpret_cast<float (*)[32]>(b.stack[0] + 32u);   // (behind the roots, which are written while others still read)
+    static_assert(StackItems >= 7u * 32u);
     const float farthest = fmaxf(fmaxf(fmaxf(fabsf(lower.x), fabsf(upper.x)), fmaxf(fabsf(lower.y), fabsf(upper.y))), fmaxf(fabsf(lower.z), fabsf(upper.z)));
     const bool good = alive && farthest < 60000.0f && lower.x < upper.x && lower.y < upper.y && lower.z < upper.z;
     boxes[0][lane] = lower.x; boxes[1][lane] = lower.y; boxes[2][lane] = lower.z; boxes[3][lane] = upper.x; boxes[4][lane] = upper.y; boxes[5][lane] = upper.z;
@@ -293,7 +280,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         axis(record.corners[0].z, record.corners[1].z, record.corners[2].z, b.site[2][at], b.site[5][at], 16u);
         if (!near) { least = 0x7f7f7fu; most = 0u; }
         const Box its = {least, most | 0x808080u};
-        if (BoxesInShared != 0u && rank < BoxesInShared) b.box[rank] = its; else back->box[rank] = its;
+        back->box[rank] = its;
     }
     __syncthreads();
     if (members != 0u) { mine.first = b.start[site]; mine.count = b.count[site]; }
@@ -333,7 +320,7 @@ struct Search {
     const Ground *ground;
     Block &b;
     Back *back;
-    std::uint32_t lane, before, items = 0u, pairs = 0u, pooled = 0u, touches = 0u;
+    std::uint32_t lane, before, hits = 0u, items = 0u, pairs = 0u, pooled = 0u, touches = 0u;
     bool room = true;
 #ifdef CORE_TIMES
     col::CudaCollisionSearchScratch *times = nullptr;
@@ -368,7 +355,7 @@ struct Search {
         Touch touch;
         std::uint32_t whose = 0u, s = 0u;
         if (from + lane < pooled) {
-            const std::uint32_t it = b.pool[from + lane];
+            const std::uint32_t it = b.pair[PairsAndPool - 1u - from - lane];
             whose = it >> 27u; s = it >> 24u & 7u;
             const Record *const record = back->record + (it & 0xffffffu);
             const std::uint32_t cell = record->cell, surface = record->surface;
@@ -442,7 +429,7 @@ struct Search {
             what = Pooled(pair >> 15u, s, pair >> 3u & 4095u);
         }
         const std::uint32_t who = __ballot_sync(0xffffffffu, found);
-        if (found) b.pool[pooled + __popc(who & before)] = what;
+        if (found) b.pair[PairsAndPool - 1u - pooled - __popc(who & before)] = what;
         pooled += __popc(who);
         NEAR_ROUND(4, pairs - from); NEAR_ROUND(5, 1);
         pairs = from;
@@ -453,7 +440,7 @@ struct Search {
         const std::uint32_t from = items > 32u ? items - 32u : 0u;
         std::uint32_t meets = 0u, item = 0u;
         if (from + lane < items) {
-            item = b.item[from + lane];
+            item = b.hit[HitsAndItems - 1u - from - lane];
             const float4 *const p = b.pose[item >> 20u];
             const float4 r0 = p[0], r1 = p[1], r2 = p[2], w = p[3];
             const Record t = ReadBack(back->record + (item >> 8u & 4095u));
@@ -474,97 +461,132 @@ struct Search {
             }
             meets &= item;
         }
+        NEAR_ROUND(2, items - from); NEAR_ROUND(3, 1);
+        items = from;
         for (;;) {
             const std::uint32_t who = __ballot_sync(0xffffffffu, meets != 0u);
             if (who == 0u) break;
+            if (pairs + pooled + __popc(who) > PairsAndPool) {  // (no room: back to the items with what is left)
+                if (meets != 0u) b.hit[HitsAndItems - 1u - items - __popc(who & before)] = (item & ~255u) | meets;
+                items += __popc(who);
+                break;
+            }
             if (meets != 0u) b.pair[pairs + __popc(who & before)] = (item >> 8u) << 3u | cd::LowestBit(meets);
             meets &= meets - 1u;
             pairs += __popc(who);
         }
-        NEAR_ROUND(2, items - from); NEAR_ROUND(3, 1);
-        items = from;
     }
 
-    // 1. The triangles' boxes against the car's, then against its shapes'.
+    // 1. A box that meets the car's against its shapes'.
+    __device__ __forceinline__ void Shapes() {
+        const std::uint32_t from = hits > 32u ? hits - 32u : 0u;
+        std::uint32_t meets = 0u, hit = 0u;
+        if (from + lane < hits) {
+            hit = b.hit[from + lane];
+            const uint4 x = b.shapes[hit >> 12u][0], y = b.shapes[hit >> 12u][1], z = b.shapes[hit >> 12u][2];  // (least of shapes 0-3 and 4-7, most of them)
+            const Box box = back->box[hit & 4095u];
+            const std::uint32_t lx = Splat<0>(box.least), ly = Splat<1>(box.least), lz = Splat<2>(box.least), hx = Splat<0>(box.most), hy = Splat<1>(box.most), hz = Splat<2>(box.most);
+            const std::uint32_t one = (hx - x.x) & (hy - y.x) & (hz - z.x) & (x.z - lx) & (y.z - ly) & (z.z - lz) & 0x80808080u;
+            const std::uint32_t two = (hx - x.y) & (hy - y.y) & (hz - z.y) & (x.w - lx) & (y.w - ly) & (z.w - lz) & 0x80808080u;
+            meets = ((one >> 7u) * 0x01020408u) >> 24u & 15u | (((two >> 7u) * 0x01020408u) >> 20u & 0xf0u);
+        }
+        const std::uint32_t who = __ballot_sync(0xffffffffu, meets != 0u);
+        if (meets != 0u) b.hit[HitsAndItems - 1u - items - __popc(who & before)] = hit << 8u | meets;
+        items += __popc(who);
+        NEAR_ROUND(14, 1);
+        hits = from;
+    }
+
+    // The whole of it. The lists are looked through in parts of 32 boxes, whichever car's: a thread with a short list takes over parts of a long one.
     __device__ __forceinline__ void Run(const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
         const auto steps = [](float low, float high) { return BoxSteps / (high - low); };
         const GmVec3 scale = {steps(mine.lower.x, mine.upper.x), steps(mine.lower.y, mine.upper.y), steps(mine.lower.z, mine.upper.z)};
         const std::uint32_t least = Down((lower.x - mine.lower.x) * scale.x) | Down((lower.y - mine.lower.y) * scale.y) << 8u | Down((lower.z - mine.lower.z) * scale.z) << 16u;
         const std::uint32_t most = Up((upper.x - mine.lower.x) * scale.x) | Up((upper.y - mine.lower.y) * scale.y) << 8u | Up((upper.z - mine.lower.z) * scale.z) << 16u | 0x808080u;
-        std::uint32_t low[3][2] = {}, high[3][2] = {{0x80808080u, 0x80808080u}, {0x80808080u, 0x80808080u}, {0x80808080u, 0x80808080u}};  // the shapes' boxes, a byte each
-        {
+        {   // The shapes' boxes, a byte each. One copy of the code for the three axes: it goes through the multiprocessor's instruction cache in every substep.
             const Hot &hot = car.hot;
             const GmMat3 &r = pose.rotation;
-            const auto axis = [&](std::uint32_t a, float x, float y, float z, float from, float scaled) {
-                const float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, zx = z * x;
+            float x[3] = {r.basisX.x, r.basisX.y, r.basisX.z}, y[3] = {r.basisY.x, r.basisY.y, r.basisY.z}, z[3] = {r.basisZ.x, r.basisZ.y, r.basisZ.z};
+            float from[3] = {pose.translation.x - mine.lower.x, pose.translation.y - mine.lower.y, pose.translation.z - mine.lower.z}, per[3] = {scale.x, scale.y, scale.z};
+            uint4 *to = b.shapes[lane];
+#pragma unroll 1
+            for (std::uint32_t a = 0u; a < 3u; ++a) {
+                const float xx = x[0] * x[0], yy = y[0] * y[0], zz = z[0] * z[0], xy = x[0] * y[0], yz = y[0] * z[0], zx = z[0] * x[0];
+                std::uint32_t low[2] = {0u, 0u}, high[2] = {0x80808080u, 0x80808080u};
 #pragma unroll
                 for (std::uint32_t h = 0u; h < 8u; ++h) {
-                    const float center = fmaf(z, hot.z[h], fmaf(y, h < 4u ? wheelY[h & 3u] : hot.y[h], fmaf(x, hot.x[h], from)));
+                    const float center = fmaf(z[0], hot.z[h], fmaf(y[0], h < 4u ? wheelY[h & 3u] : hot.y[h], fmaf(x[0], hot.x[h], from[0])));
                     const float square = fmaf(zx, hot.support[h][5], fmaf(yz, hot.support[h][4], fmaf(xy, hot.support[h][3], fmaf(zz, hot.support[h][2], fmaf(yy, hot.support[h][1], xx * hot.support[h][0])))));
                     const float half = fmaf(square, rsqrtf(square) * 1.0002f, 0.001f);
-                    low[a][h >> 2u] |= Down((center - half) * scaled) << (8u * (h & 3u));
-                    high[a][h >> 2u] |= Up((center + half) * scaled) << (8u * (h & 3u));
+                    low[h >> 2u] |= Down((center - half) * per[0]) << (8u * (h & 3u));
+                    high[h >> 2u] |= Up((center + half) * per[0]) << (8u * (h & 3u));
                 }
-            };
-            axis(0u, r.basisX.x, r.basisY.x, r.basisZ.x, pose.translation.x - mine.lower.x, scale.x);
-            axis(1u, r.basisX.y, r.basisY.y, r.basisZ.y, pose.translation.y - mine.lower.y, scale.y);
-            axis(2u, r.basisX.z, r.basisY.z, r.basisZ.z, pose.translation.z - mine.lower.z, scale.z);
+                *to++ = {low[0], low[1], high[0], high[1]};
+                const auto next = [](float (&v)[3]) { v[0] = v[1]; v[1] = v[2]; };
+                next(x); next(y); next(z); next(from); next(per);
+            }
         }
-        const std::uint32_t length = turn && mine.count != NoList ? mine.count : 0u, longest = MostOf(length);
-        NEAR_ROUND(0, 1); NEAR_ROUND(1, longest);
-        std::uint32_t from = 0u, mask = 0u;  // the next records, and which of the last 32 meet the car
+        const std::uint32_t length = turn && mine.count != NoList ? mine.count : 0u;
+        std::uint32_t parts = (length + 31u) >> 5u, upTo = parts;  // of all threads up to this one
+#pragma unroll
+        for (std::uint32_t k = 1u; k < 32u; k <<= 1u) { const std::uint32_t other = __shfl_up_sync(0xffffffffu, upTo, k); if (lane >= k) upTo += other; }
+        b.its[lane] = {least | mine.first << 24u, most | mine.first >> 8u << 24u};
+        b.range[lane] = (upTo - parts) << 16u | length;
+        parts = __shfl_sync(0xffffffffu, upTo, 31u);
+        NEAR_ROUND(0, 1); NEAR_ROUND(1, parts);
+        std::uint32_t next = 0u, mask = 0u, at = 0u;  // the next part; which of this thread's part meet the car, and where the part is
+        bool open = false;  // whether any thread has such
         for (;;) {
-            const bool nothing = __ballot_sync(0xffffffffu, mask != 0u) == 0u, listDone = nothing && from >= longest;
-            if (pooled >= 32u || (pooled != 0u && listDone && items == 0u && pairs == 0u)) {
-                __syncthreads();
+            __syncthreads();
+            const bool looked = !open && next >= parts;
+            if (pooled >= 32u || (pooled != 0u && looked && hits == 0u && items == 0u && pairs == 0u)) {
                 NEAR_CLOCK(12); NEAR_COUNT(3);
                 Exact();
-                __syncthreads();
-            } else if (pairs >= 32u || (pairs != 0u && listDone && items == 0u)) {
-                __syncthreads();
+            } else if (pairs >= 32u || (pairs != 0u && looked && hits == 0u && items == 0u)) {
                 NEAR_CLOCK(15); NEAR_COUNT(5);
                 Third();
-                __syncthreads();
-            } else if (items >= 32u || (items != 0u && listDone)) {
-                __syncthreads();
+            } else if (items >= 32u || (items != 0u && looked && hits == 0u)) {
                 NEAR_CLOCK(11); NEAR_COUNT(6);
                 Second();
-                __syncthreads();
-            } else if (!nothing) {
+            } else if (hits >= 32u || (hits != 0u && looked)) {
                 NEAR_CLOCK(10); NEAR_COUNT(7);
-                // (a record of each car in a turn)
-                while (items < 32u) {
-                    std::uint32_t meets = 0u, at = 0u;
-                    if (mask != 0u) {
-                        at = mine.first + from - 32u + cd::LowestBit(mask);
-                        mask &= mask - 1u;
-                        const Box box = BoxAt(b, back, at);
-                        const std::uint32_t lx = Splat<0>(box.least), ly = Splat<1>(box.least), lz = Splat<2>(box.least), hx = Splat<0>(box.most), hy = Splat<1>(box.most), hz = Splat<2>(box.most);
-                        const auto four = [&](std::uint32_t k) {
-                            const std::uint32_t all = (hx - low[0][k]) & (hy - low[1][k]) & (hz - low[2][k]) & (high[0][k] - lx) & (high[1][k] - ly) & (high[2][k] - lz) & 0x80808080u;
-                            return ((all >> 7u) * 0x01020408u) >> 24u & 15u;
-                        };
-                        meets = four(0u) | four(1u) << 4u;
-                    }
-                    const std::uint32_t who = __ballot_sync(0xffffffffu, meets != 0u);
-                    if (meets != 0u) b.item[items + __popc(who & before)] = lane << 20u | at << 8u | meets;
-                    items += __popc(who);
-                    if (__ballot_sync(0xffffffffu, mask != 0u) == 0u) break;
+                Shapes();
+            } else if (open) {
+                NEAR_CLOCK(3);
+                while (open && hits < 32u) {
+                    const std::uint32_t who = __ballot_sync(0xffffffffu, mask != 0u);
+                    if (mask != 0u) b.hit[hits + __popc(who & before)] = at + cd::LowestBit(mask);
+                    mask &= mask - 1u;
+                    hits += __popc(who);
+                    open = who != 0u;
+                    NEAR_ROUND(15, 1);
                 }
-            } else if (from < longest) {
+            } else if (next < parts) {
                 NEAR_CLOCK(0);
-                const std::uint32_t at = mine.first + from, left = length > from ? length - from : 0u;
-                if (left != 0u) {
-                    const auto test = [&](const Box &box, std::uint32_t k) { return (((box.most - least) & (most - box.least) & 0x808080u) == 0x808080u ? 1u : 0u) << k; };
-                    if (BoxesInShared != 0u && at + 32u <= BoxesInShared) {
+                const std::uint32_t part = next + lane;
+                if (part < parts) {
+                    std::uint32_t whose = 0u;  // the last car whose first part is not behind it (of cars without any the one after them)
 #pragma unroll
-                        for (std::uint32_t k = 0u; k < 32u; ++k) mask |= test(b.box[at + k], k);
-                    } else {
-                        for (std::uint32_t k = 0u; k < 32u && k < left; ++k) mask |= test(BoxAt(b, back, at + k), k);
+                    for (std::uint32_t k = 16u; k != 0u; k >>= 1u) if (b.range[whose + k] >> 16u <= part) whose += k;
+                    const Box its = b.its[whose];
+                    const std::uint32_t range = b.range[whose];
+                    const std::uint32_t skip = (part - (range >> 16u)) << 5u, left = (range & 0xffffu) - skip, first = (its.least >> 24u | its.most >> 24u << 8u) + skip;
+                    const Box *box = back->box + first + 32u;
+#pragma unroll 1
+                    for (std::uint32_t k = 0u; k < 4u; ++k) {   // (eight at a time, the last first: short code, as above)
+                        box -= 8;
+                        mask <<= 8u;
+#pragma unroll
+                        for (std::uint32_t i = 0u; i < 8u; ++i) {
+                            const Box one = box[i];
+                            mask |= (((one.most - its.least) & (its.most - one.least) & 0x808080u) == 0x808080u ? 1u : 0u) << i;
+                        }
                     }
                     if (left < 32u) mask &= (1u << left) - 1u;
+                    at = whose << 12u | first;
                 }
-                from += 32u;
+                next += 32u;
+                open = true;
             } else break;
         }
     }
