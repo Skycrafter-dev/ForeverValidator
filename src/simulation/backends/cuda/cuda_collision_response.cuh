@@ -253,9 +253,7 @@ __device__ inline void AddPointImpulse(
             state.angularSpeed.z * state.angularSpeed.z;
     if (angularLength > maximum * maximum) {
         const float length = exact::Sqrt(angularLength);
-        const float clamp = exact::FromDouble(
-                static_cast<double>(maximum) /
-                static_cast<double>(length));
+        const float clamp = exact::DivideRounded(maximum, length);
         state.angularSpeed.x *= clamp;
         state.angularSpeed.y *= clamp;
         state.angularSpeed.z *= clamp;
@@ -678,7 +676,7 @@ __device__ inline void AbsorbWheel(
     CudaWheelState &wheel =
             candidate.vehicle.wheels.values[contact.wheelIndex];
     const float maximumNormalX =
-            exact::Sin(3.1415927f * 0.25f);
+            0.70710677f;  // exact::Sin(3.1415927f * 0.25f)
     wheel.realTime.contactPresent =
             fabsf(contact.localNormal.x) < maximumNormalX;
     if (!wheel.realTime.contactPresent) {

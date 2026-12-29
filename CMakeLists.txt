@@ -760,6 +760,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-clip-plan
              COMMAND forevervalidator-race-clip-plan-tests)
 
+    add_executable(forevervalidator-cuda-exact-math-pair-tests
+        tests/cuda_exact_math_pair_tests.cpp)
+    forevervalidator_configure_target(forevervalidator-cuda-exact-math-pair-tests)
+    target_include_directories(forevervalidator-cuda-exact-math-pair-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-cuda-exact-math-pair
+             COMMAND forevervalidator-cuda-exact-math-pair-tests)
+
     add_executable(forevervalidator-thin-triangle-contact-tests
         tests/thin_triangle_contact_tests.cpp)
     target_link_libraries(forevervalidator-thin-triangle-contact-tests PRIVATE

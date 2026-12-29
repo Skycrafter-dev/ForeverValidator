@@ -818,11 +818,9 @@ __device__ inline void ClampLinearSpeed(
             localSpeed.z * localSpeed.z + xy;
     if (capSquared < speedSquared &&
         capSquared > VectorEpsilonSquared) {
-        const float scale = exact::FromDouble(
-                static_cast<double>(
-                        candidate.vehicle.linearSpeedCap) /
-                static_cast<double>(
-                        exact::Sqrt(speedSquared)));
+        const float scale = exact::DivideRounded(
+                candidate.vehicle.linearSpeedCap,
+                exact::Sqrt(speedSquared));
         localSpeed.x = scale * localSpeed.x;
         localSpeed.y = localSpeed.y * scale;
         localSpeed.z = scale * localSpeed.z;
@@ -876,7 +874,7 @@ __device__ inline float SlopeBlend(
     const float angle =
             exact::Divide(
                     value - minimum, maximum - minimum) *
-            static_cast<double>(Pi) * 0.5;
+            HalfPi;
     return 1.0f - exact::Cos(angle);
 }
 
@@ -890,9 +888,8 @@ __device__ inline void SlopeAdherence(
             normal.x * normal.x +
             normal.z * normal.z;
     if (!(VectorEpsilonSquared < lengthSquared)) return;
-    const float slope = fabsf(exact::FromDouble(
-            static_cast<double>(normal.y) /
-            static_cast<double>(exact::Sqrt(lengthSquared))));
+    const float slope = fabsf(exact::DivideRounded(
+            normal.y, exact::Sqrt(lengthSquared)));
     first = SlopeBlend(
             slope,
             cuda::facts::Tuning(configuration).bodyAirResponse.
@@ -2872,13 +2869,13 @@ __device__ inline void ApplyCircularBurnout(
         wheel.realTime.slipping = false;
     }
 
-    const float lateralSpeed = exact::FromDouble(
-            static_cast<double>(tuning::Evaluate(
+    const float lateralSpeed = exact::DivideRounded(
+            tuning::Evaluate(
                     configuration,
                     CudaTuningCurveId::
                             BurnoutLateralSpeedFromRadius,
-                    radius)) /
-            static_cast<double>(3.6f));
+                    radius),
+            3.6f);
     const float lateralScale =
             cuda::facts::Tuning(configuration).gearedDrive.burnout.
                     lateralCorrectionScale *
@@ -2894,8 +2891,7 @@ __device__ inline void ApplyCircularBurnout(
     const float angle =
             SignedAngle(forwardAxis, radialDirection);
     const double pi = static_cast<double>(Pi);
-    const float angleNorm = exact::FromDouble(
-            static_cast<double>(angle) / pi);
+    const float angleNorm = exact::DivideRounded(angle, Pi);
     const double signedAngle =
             static_cast<double>(drive.burnoutDirection) *
             static_cast<double>(angleNorm) * pi;
