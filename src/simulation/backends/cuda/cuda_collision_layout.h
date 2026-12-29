@@ -12,12 +12,13 @@ constexpr std::uint32_t ShapeCollisionCapacity = 256u;
 constexpr std::uint32_t SurfaceHitCapacity = 128u;
 constexpr std::uint32_t MeshCellHitCapacity = 1024u;
 constexpr std::uint32_t ContactBlockCapacity = 16u;
-// Of the search's near list: a box and what the box holds, two words each.
+// Of the search's near list: the triangle in 12 words, its box in two and its
+// plane in one.
 #ifndef FOREVERVALIDATOR_NEAR_CELLS
 #define FOREVERVALIDATOR_NEAR_CELLS 512u
 #endif
 constexpr std::uint32_t NearCellCapacity = FOREVERVALIDATOR_NEAR_CELLS;
-constexpr std::uint32_t NearCellStorageWords = 4u * NearCellCapacity;
+constexpr std::uint32_t NearCellStorageWords = 15u * NearCellCapacity;
 static_assert(MeshCellHitCapacity <= 65535u);
 static_assert(CollisionCapacity <= MeshCellHitCapacity);
 
@@ -61,7 +62,7 @@ struct CudaCollision {
 
 struct CudaCollisionSurfaceHit {
     std::uint32_t surfaceIndex = UINT32_MAX;
-    std::uint32_t contactRank = 0u;  // (CudaSceneSurfacePlace)
+    std::uint32_t shapeMask = 0u;
 };
 
 // The box of a cell with a triangle (or of a whole surface) in the steps of the
@@ -72,14 +73,17 @@ struct alignas(8) CudaNearCellBox {
     std::uint32_t z = 0u;
 };
 
-// The cell: its number in the scene, or that it is a whole surface, and which of
-// the found surfaces it belongs to; and the plane of its triangle, in the world
-// from the grid's center: the normal's axes with 7 bits each, then the distance
-// with 11, or 0 if the shapes have to be tried without.
-struct alignas(8) CudaNearCell {
+// What a cell of the near list holds: the triangle in the world from the grid's
+// center, and where it comes from.
+struct alignas(16) CudaNearTriangle {
+    GmVec3 corners[3]{};
+    // The number of the cell in the scene, or that it is all of the surface.
     std::uint32_t cell = 0u;
-    std::uint32_t plane = 0u;
+    std::uint32_t surfaceIndex = 0u;
+    // By how much, in meters, the exact collision may have it elsewhere.
+    float room = 0.0f;
 };
+static_assert(sizeof(CudaNearTriangle) == 48u);
 
 struct CudaCollisionMeshRange {
     std::uint16_t first = 0u;
@@ -236,6 +240,9 @@ struct CudaCollisionSearchScratch {
     // all shapes are within the grid (DetectNearCells). surfaceCacheValid says
     // whether there is one.
     std::uint32_t nearCellCount = 0u;
+    // Which of the contacts that are not merged yet (shapeCollisionCount) is the
+    // first of the shape at hand.
+    std::uint32_t shapeCollisionStart = 0u;
     GmVec3 nearLower{};
     GmVec3 nearSteps{};
     // No shape's box may be larger, on any axis.
