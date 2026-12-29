@@ -12,6 +12,9 @@ constexpr std::uint32_t ShapeCollisionCapacity = 256u;
 constexpr std::uint32_t SurfaceHitCapacity = 128u;
 constexpr std::uint32_t MeshCellHitCapacity = 1024u;
 constexpr std::uint32_t ContactBlockCapacity = 16u;
+// Of the search's near list: a box in two words and a word for each cell.
+constexpr std::uint32_t NearCellCapacity = 512u;
+constexpr std::uint32_t NearCellStorageWords = 3u * NearCellCapacity;
 static_assert(MeshCellHitCapacity <= 65535u);
 static_assert(CollisionCapacity <= MeshCellHitCapacity);
 
@@ -56,6 +59,14 @@ struct CudaCollision {
 struct CudaCollisionSurfaceHit {
     std::uint32_t surfaceIndex = UINT32_MAX;
     std::uint32_t shapeMask = 0u;
+};
+
+// The box of a cell with a triangle (or of a whole surface) in the steps of the
+// near list's grid, 0 to 127, rounded outward: x and y in the first word, z in
+// the second, the lower end first and the upper one with its highest bit set.
+struct alignas(8) CudaNearCellBox {
+    std::uint32_t xy = 0u;
+    std::uint32_t z = 0u;
 };
 
 struct CudaCollisionMeshRange {
@@ -206,6 +217,17 @@ struct CudaCollisionSearchScratch {
     float replacementSumZ = 0.0f;
     std::uint16_t *responseOrderStorage = nullptr;
     CudaContactBlocks contactBlocks{};
+    // How many places of this pass's contacts are taken: those merged so far,
+    // and those that merging left out.
+    std::uint32_t placedCollisionCount = 0u;
+    // The near list: the cells with a triangle around the car, complete while
+    // all shapes are within the grid (DetectNearCells). surfaceCacheValid says
+    // whether there is one.
+    std::uint32_t nearCellCount = 0u;
+    GmVec3 nearLower{};
+    GmVec3 nearSteps{};
+    // No shape's box may be larger, on any axis.
+    float nearReach = 0.0f;
 };
 
 }  // namespace forevervalidator::simulation::cuda::collision

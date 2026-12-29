@@ -97,6 +97,22 @@ struct CudaSceneOctreeCell {
     std::uint32_t triangleIndex = 0u;
 };
 
+// What the collision with a cell's triangle takes, in one read: made from the
+// other tables when a scene is packed, for each cell (nothing in those without a
+// triangle).
+struct alignas(16) CudaSceneMeshLeaf {
+    GmVec3 vertices[3]{};
+    std::uint32_t material = 0u;  // of the surface's
+    GmBoxAligned bounds{};
+};
+static_assert(sizeof(CudaSceneMeshLeaf) == 64u);
+
+// The rest of it for a sphere.
+struct alignas(16) CudaSceneMeshLeafNormal {
+    GmVec3 normal{};
+    std::uint32_t unused = 0u;
+};
+
 struct CudaSceneAccelerationCell {
     GmBoxAligned bounds{};
     std::uint32_t subtreeEntryCount = 1u;

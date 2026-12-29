@@ -41,6 +41,8 @@ struct CudaPackedSceneHeader {
     CudaSceneSection actorBlocks{};
     CudaSceneSection surfaceNames{};
     CudaSceneSection names{};
+    CudaSceneSection meshLeaves{};
+    CudaSceneSection meshLeafNormals{};
 };
 
 struct CudaSceneTransferMetrics {

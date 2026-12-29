@@ -35,18 +35,9 @@ __device__ inline const CudaCollision &CollisionAt(
     return scratch.collisions[index];
 }
 
-__device__ inline CudaCollisionSearchReference CollisionAt(
-        CudaCollisionSearchScratch &scratch,
-        std::uint32_t index) {
-    const std::uint32_t tileStride =
-            (scratch.stride + CudaCollisionSearchTileWidth - 1u) /
-            CudaCollisionSearchTileWidth;
-    CudaCollisionSearchTile &tile =
-            scratch.collisionStorage[
-                    static_cast<std::uint64_t>(index) * tileStride +
-                    scratch.slot / CudaCollisionSearchTileWidth];
-    const std::uint32_t lane =
-            scratch.slot % CudaCollisionSearchTileWidth;
+__device__ inline CudaCollisionSearchReference CollisionInTile(
+        CudaCollisionSearchTile &tile,
+        std::uint32_t lane) {
     return {
             {tile.separationX[lane], tile.separationY[lane],
              tile.separationZ[lane]},
@@ -63,6 +54,38 @@ __device__ inline CudaCollisionSearchReference CollisionAt(
             tile.staticSurfaceIndex[lane],
             tile.staticActorIndex[lane],
     };
+}
+
+__device__ inline std::uint64_t CollisionTileIndex(
+        const CudaCollisionSearchScratch &scratch,
+        std::uint32_t index) {
+    const std::uint32_t tileStride =
+            (scratch.stride + CudaCollisionSearchTileWidth - 1u) /
+            CudaCollisionSearchTileWidth;
+    return static_cast<std::uint64_t>(index) * tileStride +
+            scratch.slot / CudaCollisionSearchTileWidth;
+}
+
+__device__ inline CudaCollisionSearchReference CollisionAt(
+        CudaCollisionSearchScratch &scratch,
+        std::uint32_t index) {
+    return CollisionInTile(
+            scratch.collisionStorage[CollisionTileIndex(scratch, index)],
+            scratch.slot % CudaCollisionSearchTileWidth);
+}
+
+// The places of a pass: those of the list, then those of a shape's own.
+__device__ inline CudaCollisionSearchReference PlacedCollisionAt(
+        CudaCollisionSearchScratch &scratch,
+        std::uint32_t index) {
+    const bool listed = index < CollisionCapacity;
+    CudaCollisionSearchTile *const storage =
+            listed ? scratch.collisionStorage
+                   : scratch.shapeCollisionStorage;
+    return CollisionInTile(
+            storage[CollisionTileIndex(
+                    scratch, listed ? index : index - CollisionCapacity)],
+            scratch.slot % CudaCollisionSearchTileWidth);
 }
 
 __device__ inline CudaCollisionSearchConstReference CollisionAt(
@@ -110,32 +133,9 @@ __device__ inline const CudaCollision &ShapeCollisionAt(
 __device__ inline CudaCollisionSearchReference ShapeCollisionAt(
         CudaCollisionSearchScratch &scratch,
         std::uint32_t index) {
-    const std::uint32_t tileStride =
-            (scratch.stride +
-             CudaCollisionSearchTileWidth - 1u) /
-            CudaCollisionSearchTileWidth;
-    CudaCollisionSearchTile &tile =
-            scratch.shapeCollisionStorage[
-                    static_cast<std::uint64_t>(index) * tileStride +
-                    scratch.slot / CudaCollisionSearchTileWidth];
-    const std::uint32_t lane =
-            scratch.slot % CudaCollisionSearchTileWidth;
-    return {
-            {tile.separationX[lane], tile.separationY[lane],
-             tile.separationZ[lane]},
-            {tile.impulseNormalX[lane], tile.impulseNormalY[lane],
-             tile.impulseNormalZ[lane]},
-            {tile.contactPointX[lane], tile.contactPointY[lane],
-             tile.contactPointZ[lane]},
-            tile.materialA[lane],
-            tile.materialB[lane],
-            tile.sphereMergePrimary[lane],
-            {tile.extraNegatedX[lane], tile.extraNegatedY[lane],
-             tile.extraNegatedZ[lane]},
-            tile.movingShapeIndex[lane],
-            tile.staticSurfaceIndex[lane],
-            tile.staticActorIndex[lane],
-    };
+    return CollisionInTile(
+            scratch.shapeCollisionStorage[CollisionTileIndex(scratch, index)],
+            scratch.slot % CudaCollisionSearchTileWidth);
 }
 
 __device__ inline CudaCollisionSearchConstReference ShapeCollisionAt(
@@ -231,57 +231,21 @@ __device__ inline void CaptureReplacementOverflow(
     }
 }
 
-__device__ inline GmIso4 &ShapeWorldAt(
+// The near list (CudaCollisionSearchScratch::nearCellCount).
+__device__ inline std::uint32_t &NearCellWordAt(
         CudaCollisionSearchScratch &scratch,
-        std::uint32_t traversal) {
-    return scratch.shapeWorldStorage[
-            static_cast<std::uint64_t>(traversal) *
+        std::uint32_t index) {
+    return scratch.meshCellStorage[
+            static_cast<std::uint64_t>(2u * NearCellCapacity + index) *
                     scratch.stride +
             scratch.slot];
 }
 
-__device__ inline const GmIso4 &ShapeWorldAt(
-        const CudaCollisionSearchScratch &scratch,
-        std::uint32_t traversal) {
-    return scratch.shapeWorldStorage[
-            static_cast<std::uint64_t>(traversal) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-// The unified moving bounds occupy the first shape pose slot: the cached
-// broad phase recomputes shape poses instead of storing them.
-__device__ inline GmBoxAligned UnifiedMovingBoundsAt(
-        const CudaCollisionSearchScratch &scratch) {
-    GmBoxAligned result;
-    memory::CopyBytes<sizeof(result)>(
-            &result,
-            &scratch.shapeWorldStorage[scratch.slot]);
-    return result;
-}
-
-__device__ inline void StoreUnifiedMovingBounds(
+__device__ inline CudaNearCellBox &NearCellBoxAt(
         CudaCollisionSearchScratch &scratch,
-        const GmBoxAligned &value) {
-    memory::CopyBytes<sizeof(value)>(
-            &scratch.shapeWorldStorage[scratch.slot],
-            &value);
-}
-
-__device__ inline GmBoxAligned &MovingBoundsAt(
-        CudaCollisionSearchScratch &scratch,
-        std::uint32_t traversal) {
-    return scratch.movingBoundsStorage[
-            static_cast<std::uint64_t>(traversal) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-__device__ inline const GmBoxAligned &MovingBoundsAt(
-        const CudaCollisionSearchScratch &scratch,
-        std::uint32_t traversal) {
-    return scratch.movingBoundsStorage[
-            static_cast<std::uint64_t>(traversal) *
+        std::uint32_t index) {
+    return reinterpret_cast<CudaNearCellBox *>(scratch.meshCellStorage)[
+            static_cast<std::uint64_t>(index) *
                     scratch.stride +
             scratch.slot];
 }
@@ -290,42 +254,6 @@ __device__ inline CudaCollisionSurfaceHit &SurfaceHitAt(
         CudaCollisionSearchScratch &scratch,
         std::uint32_t index) {
     return scratch.surfaceHitStorage[
-            static_cast<std::uint64_t>(index) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-__device__ inline CudaCollisionMeshRange &MeshRangeAt(
-        CudaCollisionSearchScratch &scratch,
-        std::uint32_t index) {
-    return scratch.meshRangeStorage[
-            static_cast<std::uint64_t>(index) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-__device__ inline const CudaCollisionMeshRange &MeshRangeAt(
-        const CudaCollisionSearchScratch &scratch,
-        std::uint32_t index) {
-    return scratch.meshRangeStorage[
-            static_cast<std::uint64_t>(index) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-__device__ inline std::uint32_t &MeshCellAt(
-        CudaCollisionSearchScratch &scratch,
-        std::uint32_t index) {
-    return scratch.meshCellStorage[
-            static_cast<std::uint64_t>(index) *
-                    scratch.stride +
-            scratch.slot];
-}
-
-__device__ inline const std::uint32_t &MeshCellAt(
-        const CudaCollisionSearchScratch &scratch,
-        std::uint32_t index) {
-    return scratch.meshCellStorage[
             static_cast<std::uint64_t>(index) *
                     scratch.stride +
             scratch.slot];
@@ -359,16 +287,17 @@ __device__ inline auto OrderedCollisionAt(
 __device__ inline void InitializeResponseOrder(
         CudaCollisionScratch &) {}
 
+// (MergeShapeContacts has written it)
 __device__ inline void InitializeResponseOrder(
-        CudaCollisionSearchScratch &scratch) {
-    for (std::uint32_t index = 0u;
-         index < scratch.collisionCount; ++index) {
-        scratch.responseOrderStorage[
-                static_cast<std::uint64_t>(index) *
-                        scratch.stride +
-                scratch.slot] =
-                static_cast<std::uint16_t>(index);
-    }
+        CudaCollisionSearchScratch &) {}
+
+__device__ inline std::uint16_t &ResponseOrderAt(
+        CudaCollisionSearchScratch &scratch,
+        std::uint32_t position) {
+    return scratch.responseOrderStorage[
+            static_cast<std::uint64_t>(position) *
+                    scratch.stride +
+            scratch.slot];
 }
 
 __device__ inline void SwapOrdered(
@@ -401,10 +330,17 @@ __device__ inline void SwapOrdered(
     rightIndex = temporary;
 }
 
+__device__ inline void ClearPlaces(CudaCollisionScratch &) {}
+
+__device__ inline void ClearPlaces(CudaCollisionSearchScratch &scratch) {
+    scratch.placedCollisionCount = 0u;
+}
+
 template <bool TrackDiagnostics, typename Scratch>
 __device__ inline void Clear(Scratch &scratch) {
     scratch.collisionCount = 0u;
     scratch.shapeCollisionCount = 0u;
+    ClearPlaces(scratch);
     if constexpr (TrackDiagnostics) {
         scratch.accelerationCellVisits = 0u;
         scratch.accelerationSurfaceVisits = 0u;
@@ -421,19 +357,43 @@ __device__ inline void Clear(Scratch &scratch) {
     scratch.contactBlocks.count = 0u;
 }
 
+// Where the contacts of the shape at hand are, until they are merged.
+__device__ inline CudaCollision &RawCollisionAt(
+        CudaCollisionScratch &scratch,
+        std::uint32_t index) {
+    return ShapeCollisionAt(scratch, index);
+}
+
+__device__ inline CudaCollisionSearchReference RawCollisionAt(
+        CudaCollisionSearchScratch &scratch,
+        std::uint32_t index) {
+    return PlacedCollisionAt(scratch, scratch.placedCollisionCount + index);
+}
+
+// A contact as it is written, once, in the world's space.
 template <typename Scratch>
-__device__ inline std::uint32_t AddShape(
-        Scratch &scratch) {
+__device__ inline void AddShapeContact(
+        Scratch &scratch,
+        const CudaCollision &contact) {
     if (scratch.shapeCollisionCount >=
         ShapeCollisionCapacity) {
         scratch.overflow = true;
         scratch.overflowReason =
                 OverflowReason::ShapeCollisionCapacity;
-        return UINT32_MAX;
+        return;
     }
-    const std::uint32_t result = scratch.shapeCollisionCount++;
-    ShapeCollisionAt(scratch, result).sphereMergePrimary = false;
-    return result;
+    decltype(auto) place =
+            RawCollisionAt(scratch, scratch.shapeCollisionCount++);
+    place.separation = contact.separation;
+    place.impulseNormal = contact.impulseNormal;
+    place.contactPoint = contact.contactPoint;
+    place.materialA = contact.materialA;
+    place.materialB = contact.materialB;
+    place.sphereMergePrimary = contact.sphereMergePrimary;
+    place.extraNegated = contact.extraNegated;
+    place.movingShapeIndex = contact.movingShapeIndex;
+    place.staticSurfaceIndex = contact.staticSurfaceIndex;
+    place.staticActorIndex = contact.staticActorIndex;
 }
 
 template <typename Scratch, typename Collision>
@@ -774,81 +734,74 @@ __device__ inline GmVec3 TransformEllipsoidNormal(
     };
 }
 
-template <typename Scratch>
+// The contact of a triangle with a sphere, in the sphere's space.
+struct SphereContact {
+    GmVec3 normal;
+    GmVec3 separation;
+    GmVec3 point;
+    bool primary;
+};
+
 struct UnitSphereTriangleQuery {
-    Scratch &scratch;
     GmVec3 center{};
     float radius = 1.0f;
     GmVec3 triangleNormal{};
 
-    __device__ std::uint32_t AddCollision(void) {
-        const std::uint32_t index = AddShape(scratch);
-        if (index == UINT32_MAX) return UINT32_MAX;
-        return index;
-    }
-
-    __device__ int EmitFeature(
+    __device__ bool EmitFeature(
             const GmVec3 &point,
             float minimumDistanceSquared,
-            bool requireContainment) {
+            bool requireContainment,
+            SphereContact &contact) const {
         const GmVec3 toCenter = Subtract(center, point);
         const float distanceSquared = Dot(toCenter, toCenter);
         if ((requireContainment &&
              radius * radius < distanceSquared) ||
             !(minimumDistanceSquared < distanceSquared)) {
-            return 0;
+            return false;
         }
         const float distance = exact::Sqrt(distanceSquared);
-        const float inverse = exact::Divide(1.0f, distance);
-        const GmVec3 normal = Scale(toCenter, inverse);
-        const GmVec3 penetration = Scale(
-                toCenter, (distance - radius) * inverse);
-        const std::uint32_t collisionIndex = AddCollision();
-        if (collisionIndex == UINT32_MAX) return 0;
-        decltype(auto) collision =
-                ShapeCollisionAt(scratch, collisionIndex);
-        collision.impulseNormal = normal;
-        collision.separation = Scale(
-                triangleNormal,
-                Dot(penetration, triangleNormal));
-        collision.contactPoint = point;
-        collision.extraNegated = triangleNormal;
-        return 1;
+        Emit(point, toCenter, distance, contact);
+        return true;
     }
 
-    __device__ int EmitEndpointB(
-            const GmVec3 &point, float minimumDistance) {
+    __device__ bool EmitEndpointB(
+            const GmVec3 &point,
+            float minimumDistance,
+            SphereContact &contact) const {
         const GmVec3 toCenter = Subtract(center, point);
         const float distanceSquared = Dot(toCenter, toCenter);
         const float distance = exact::Sqrt(distanceSquared);
         if (radius * radius < distance ||
             !(minimumDistance < distance)) {
-            return 0;
+            return false;
         }
-        const float endpointDistance = exact::Sqrt(distance);
-        const float inverse = exact::Divide(1.0f, endpointDistance);
-        const GmVec3 normal = Scale(toCenter, inverse);
-        const GmVec3 penetration = Scale(
-                toCenter,
-                (endpointDistance - radius) * inverse);
-        const std::uint32_t collisionIndex = AddCollision();
-        if (collisionIndex == UINT32_MAX) return 0;
-        decltype(auto) collision =
-                ShapeCollisionAt(scratch, collisionIndex);
-        collision.impulseNormal = normal;
-        collision.separation = Scale(
-                triangleNormal,
-                Dot(penetration, triangleNormal));
-        collision.contactPoint = point;
-        collision.extraNegated = triangleNormal;
-        return 1;
+        Emit(point, toCenter, exact::Sqrt(distance), contact);
+        return true;
     }
 
-    __device__ int Collide(const GmVec3 vertices[3]) {
+    __device__ void Emit(
+            const GmVec3 &point,
+            const GmVec3 &toCenter,
+            float distance,
+            SphereContact &contact) const {
+        const float inverse = exact::Divide(1.0f, distance);
+        const GmVec3 penetration = Scale(
+                toCenter, (distance - radius) * inverse);
+        contact.normal = Scale(toCenter, inverse);
+        contact.separation = Scale(
+                triangleNormal,
+                Dot(penetration, triangleNormal));
+        contact.point = point;
+        contact.primary = false;
+    }
+
+    __device__ bool Collide(
+            const GmVec3 vertices[3],
+            SphereContact &contact) const {
         const float planeDistance = Dot(
                 Subtract(center, vertices[0]), triangleNormal);
         if (radius < planeDistance || planeDistance < 0.0f) {
-            return 0;
+            return false;
         }
         const float edgeReach = exact::Sqrt(
                 radius * radius -
@@ -868,13 +821,13 @@ struct UnitSphereTriangleQuery {
                     Cross(direction, triangleNormal);
             const float edgeDistance = Dot(
                     Subtract(projected, start), edgeNormal);
-            if (edgeReach < edgeDistance) return 0;
+            if (edgeReach < edgeDistance) return false;
             if (edgeDistance > 0.0f) {
                 const float fromStart = Dot(
                         Subtract(projected, start), direction);
                 if (fromStart < 0.0f) {
                     return EmitFeature(
-                            start, DirectionEpsilonSquared, true);
+                            start, DirectionEpsilonSquared, true, contact);
                 }
                 const float fromEnd = Dot(
                         Subtract(projected, end), direction);
@@ -882,325 +835,86 @@ struct UnitSphereTriangleQuery {
                     return EmitFeature(
                             Add(projected,
                                 Scale(edgeNormal, -edgeDistance)),
-                            CollisionDistance, false);
+                            CollisionDistance, false, contact);
                 }
                 return EmitEndpointB(
-                        end, DirectionEpsilonSquared);
+                        end, DirectionEpsilonSquared, contact);
             }
         }
         if (planeDistance > 0.0f) {
-            const std::uint32_t collisionIndex = AddCollision();
-            if (collisionIndex == UINT32_MAX) return 0;
-            decltype(auto) collision =
-                    ShapeCollisionAt(scratch, collisionIndex);
-            collision.impulseNormal = triangleNormal;
-            collision.separation = Scale(
+            contact.normal = triangleNormal;
+            contact.separation = Scale(
                     triangleNormal, planeDistance - radius);
-            collision.contactPoint = projected;
-            collision.sphereMergePrimary = true;
-            collision.extraNegated = triangleNormal;
-            return 1;
+            contact.point = projected;
+            contact.primary = true;
+            return true;
         }
-        return 0;
+        return false;
     }
 };
 
-template <typename Scratch>
-__device__ inline void TransformNewCollisions(
-        Scratch &scratch,
-        std::uint32_t firstNew,
-        const GmIso4 &contactToWorld,
-        const GmIso4 &normalToWorld,
-        std::uint32_t materialA,
-        std::uint32_t materialB,
-        std::uint32_t movingShapeIndex,
-        std::uint32_t staticSurfaceIndex,
-        std::uint32_t staticActorIndex) {
-    for (std::uint32_t index = firstNew;
-         index < scratch.shapeCollisionCount; ++index) {
-        decltype(auto) collision =
-                ShapeCollisionAt(scratch, index);
-        collision.materialA = materialA;
-        collision.materialB = materialB;
-        collision.movingShapeIndex = movingShapeIndex;
-        collision.staticSurfaceIndex = staticSurfaceIndex;
-        collision.staticActorIndex = staticActorIndex;
-        collision.contactPoint = TransformPoint(
-                contactToWorld, collision.contactPoint);
-        collision.impulseNormal = Normalize(
-                TransformEllipsoidNormal(
-                        collision.impulseNormal,
-                        normalToWorld.rotation),
-                DirectionEpsilonSquared);
-        collision.separation = TransformDirection(
-                contactToWorld.rotation, collision.separation);
+// A shape of the car against the triangles of a surface: what all of them take.
+struct ShapeOnMesh {
+    // The shape's place in the mesh's space, and the box around it.
+    GmIso4 toMesh;
+    GmBoxAligned box;
+    // Into the space where the ellipsoid is the unit sphere (not for a sphere).
+    GmIso4 meshToUnit;
+};
+
+template <bool Sphere>
+__device__ inline ShapeOnMesh PlaceShapeOnMesh(
+        const GmIso4 &worldToLocal,
+        const GmVec3 &radii,
+        const GmVec3 &inverseRadii,
+        const GmIso4 &shapeWorld) {
+    ShapeOnMesh result;
+    result.toMesh = Compose(shapeWorld, worldToLocal);
+    result.box = TransformBox(
+            {{0.0f, 0.0f, 0.0f}, radii}, result.toMesh);
+    if constexpr (!Sphere) {
+        result.meshToUnit = Inverse(result.toMesh);
+        ScaleRows(result.meshToUnit, inverseRadii);
     }
+    return result;
 }
 
-template <
-        bool TrackDiagnostics,
-        bool UseMeshCellCache = false,
-        typename Scratch>
-__device__ inline int SphereMesh(
-        const CudaPackedSceneHeader *scene,
-        const CudaPackedStaticConfigurationHeader *configuration,
-        const CudaSceneSurface &surface,
-        std::uint32_t surfaceIndex,
-        std::uint32_t actorIndex,
-        const CudaVehicleCollisionShape &shape,
-        std::uint32_t shapeIndex,
-        const GmIso4 &shapeWorld,
-        Scratch &scratch,
-        std::uint32_t cachedCellFirst = 0u,
-        std::uint32_t cachedCellCount = 0u) {
-    const float radius = shape.localBounds.halfExtents.y;
-    const GmIso4 sphereToMesh =
-            Compose(shapeWorld, surface.worldToLocal);
-    const GmBoxAligned sphereBox = TransformBox(
-            {{0.0f, 0.0f, 0.0f}, {radius, radius, radius}},
-            sphereToMesh);
-    const GmVec3 sphereCenterMesh = sphereToMesh.translation;
-    if constexpr (TrackDiagnostics) {
-        if (scratch.firstVisitedSurface == UINT32_MAX) {
-            scratch.firstVisitedShape = shape.archiveOrder;
-            scratch.firstVisitedSurface = surfaceIndex;
-            scratch.firstShapeWorld = shapeWorld;
-            scratch.firstEllipsoidBox = sphereBox;
-            scratch.firstSurfaceWorldBounds = surface.worldBounds;
-        }
-    }
-    const GmVec3 *vertices =
-            SceneSection<GmVec3>(scene, scene->vertices);
-    const CudaSceneTriangle *triangles =
-            SceneSection<CudaSceneTriangle>(
-                    scene, scene->triangles);
-    const CudaSceneOctreeCell *cells =
-            SceneSection<CudaSceneOctreeCell>(
-                    scene, scene->octreeCells);
-    int hit = 0;
-    std::uint32_t cell = 0u;
-    std::uint32_t cachedCell = 0u;
-    while (UseMeshCellCache
-                   ? cachedCell < cachedCellCount
-                   : cell < surface.octreeCellCount) {
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshCellVisits;
-        }
-        std::uint32_t cellIndex = cell;
-        if constexpr (UseMeshCellCache) {
-            cellIndex = MeshCellAt(
-                    scratch, cachedCellFirst + cachedCell);
-            ++cachedCell;
-        }
-        const CudaSceneOctreeCell &entry =
-                cells[surface.firstOctreeCell + cellIndex];
-        if (!BoundsIntersect(sphereBox, entry.bounds)) {
-            if constexpr (!UseMeshCellCache) {
-                cell += entry.subtreeEntryCount;
-            }
-            continue;
-        }
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshCellIntersections;
-        }
-        if constexpr (!UseMeshCellCache) {
-            ++cell;
-            if (!entry.containsTriangle ||
-                entry.triangleIndex >= surface.triangleCount) {
-                continue;
-            }
-        }
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshTriangleCells;
-            ++scratch.triangleTests;
-        }
-        const CudaSceneTriangle &triangle =
-                triangles[surface.firstTriangle +
-                          entry.triangleIndex];
-        const GmVec3 triangleVertices[3] = {
-                vertices[surface.firstVertex +
-                         triangle.vertexIndices[0]],
-                vertices[surface.firstVertex +
-                         triangle.vertexIndices[1]],
-                vertices[surface.firstVertex +
-                         triangle.vertexIndices[2]],
-        };
-        const std::uint32_t firstNew =
-                scratch.shapeCollisionCount;
-        UnitSphereTriangleQuery<Scratch> query{
-                scratch,
-                sphereCenterMesh,
-                radius,
-                triangle.normal,
-        };
-        if (query.Collide(triangleVertices)) {
-            if constexpr (TrackDiagnostics) {
-                ++scratch.triangleHits;
-            }
-            const std::uint32_t materialA =
-                    shape.wheelIndex != UINT32_MAX &&
-                                    configuration->tuning.
-                                                    contactResponse.
-                                            singleMaterial <
-                                            EPlugSurfaceMaterialId_Count
-                    ? static_cast<std::uint32_t>(
-                              configuration->tuning.
-                                      contactResponse.
-                                      singleMaterial)
-                    : shape.surfaceMaterial;
-            const std::uint32_t materialB =
-                    SurfaceMaterial(
-                            scene, surface,
-                            triangle.material);
-            for (std::uint32_t index = firstNew;
-                 index < scratch.shapeCollisionCount; ++index) {
-                decltype(auto) collision =
-                        ShapeCollisionAt(scratch, index);
-                collision.materialA = materialA;
-                collision.materialB = materialB;
-                collision.movingShapeIndex = shapeIndex;
-                collision.staticSurfaceIndex = surfaceIndex;
-                collision.staticActorIndex = actorIndex;
-                collision.impulseNormal = TransformDirection(
-                        surface.localToWorld.rotation,
-                        collision.impulseNormal);
-                collision.separation = TransformDirection(
-                        surface.localToWorld.rotation,
-                        collision.separation);
-                collision.contactPoint = TransformPoint(
-                        surface.localToWorld,
-                        collision.contactPoint);
-            }
-            hit = 1;
-        }
-        if (scratch.overflow) return hit;
-    }
-    return hit;
-}
-
-template <
-        bool TrackDiagnostics,
-        bool UseMeshCellCache = false,
-        typename Scratch>
-__device__ inline int EllipsoidMesh(
-        const CudaPackedSceneHeader *scene,
-        const CudaPackedStaticConfigurationHeader *configuration,
-        const CudaSceneSurface &surface,
-        std::uint32_t surfaceIndex,
-        std::uint32_t actorIndex,
-        const CudaVehicleCollisionShape &shape,
-        std::uint32_t shapeIndex,
-        const GmIso4 &shapeWorld,
-        Scratch &scratch,
-        std::uint32_t cachedCellFirst = 0u,
-        std::uint32_t cachedCellCount = 0u) {
+__device__ inline GmVec3 ShapeRadii(
+        const CudaVehicleCollisionShape &shape, bool sphere) {
     const GmVec3 radii = shape.localBounds.halfExtents;
-    const GmVec3 inverseRadii = {
+    return sphere ? GmVec3{radii.y, radii.y, radii.y} : radii;
+}
+
+__device__ inline GmVec3 InverseRadii(const GmVec3 &radii) {
+    return {
             exact::Divide(1.0f, radii.x),
             exact::Divide(1.0f, radii.y),
             exact::Divide(1.0f, radii.z),
     };
-    const GmIso4 ellipsoidToMesh =
-            Compose(shapeWorld, surface.worldToLocal);
-    const GmBoxAligned ellipsoidBox = TransformBox(
-            {{0.0f, 0.0f, 0.0f}, radii},
-            ellipsoidToMesh);
-    if constexpr (TrackDiagnostics) {
-        if (scratch.firstVisitedSurface == UINT32_MAX) {
-            scratch.firstVisitedShape = shape.archiveOrder;
-            scratch.firstVisitedSurface = surfaceIndex;
-            scratch.firstShapeWorld = shapeWorld;
-            scratch.firstEllipsoidBox = ellipsoidBox;
-            scratch.firstSurfaceWorldBounds = surface.worldBounds;
-        }
-    }
-    const GmIso4 meshToEllipsoid = Inverse(ellipsoidToMesh);
-    GmIso4 meshToUnit = meshToEllipsoid;
-    ScaleRows(meshToUnit, inverseRadii);
-    GmIso4 contactToWorld = DiagonalTransform(
-            radii, {0.0f, 0.0f, 0.0f});
-    contactToWorld =
-            MultInverse(contactToWorld, meshToEllipsoid);
-    contactToWorld =
-            Compose(contactToWorld, surface.localToWorld);
-    GmIso4 normalToWorld = DiagonalTransform(
-            inverseRadii, {0.0f, 0.0f, 0.0f});
-    normalToWorld =
-            MultInverse(normalToWorld, meshToEllipsoid);
-    normalToWorld =
-            Compose(normalToWorld, surface.localToWorld);
-    const GmVec3 *vertices =
-            SceneSection<GmVec3>(scene, scene->vertices);
-    const CudaSceneTriangle *triangles =
-            SceneSection<CudaSceneTriangle>(
-                    scene, scene->triangles);
-    const CudaSceneOctreeCell *cells =
-            SceneSection<CudaSceneOctreeCell>(
-                    scene, scene->octreeCells);
-    if constexpr (TrackDiagnostics) {
-        if (scratch.firstVisitedSurface == surfaceIndex &&
-            surface.octreeCellCount != 0u) {
-            scratch.firstMeshRootBounds =
-                    cells[surface.firstOctreeCell].bounds;
-        }
-    }
-    std::uint32_t cell = 0u;
-    std::uint32_t cachedCell = 0u;
-    int hit = 0;
-    while (UseMeshCellCache
-                   ? cachedCell < cachedCellCount
-                   : cell < surface.octreeCellCount) {
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshCellVisits;
-        }
-        std::uint32_t cellIndex = cell;
-        if constexpr (UseMeshCellCache) {
-            cellIndex = MeshCellAt(
-                    scratch, cachedCellFirst + cachedCell);
-            ++cachedCell;
-        }
-        const CudaSceneOctreeCell &entry =
-                cells[surface.firstOctreeCell + cellIndex];
-        if (!BoundsIntersect(ellipsoidBox, entry.bounds)) {
-            if constexpr (!UseMeshCellCache) {
-                cell += entry.subtreeEntryCount;
-            }
-            continue;
-        }
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshCellIntersections;
-        }
-        if constexpr (!UseMeshCellCache) {
-            ++cell;
-        }
-        if constexpr (!UseMeshCellCache) {
-            if (!entry.containsTriangle ||
-                entry.triangleIndex >= surface.triangleCount) {
-                continue;
-            }
-        }
-        if constexpr (TrackDiagnostics) {
-            ++scratch.meshTriangleCells;
-        }
-        const CudaSceneTriangle &triangle =
-                triangles[surface.firstTriangle +
-                          entry.triangleIndex];
-        if constexpr (TrackDiagnostics) {
-            ++scratch.triangleTests;
-        }
+}
+
+// The contact in the mesh's space for a sphere, in the unit sphere's for an
+// ellipsoid. The triangle's normal is the mesh's own for a sphere, and is made
+// for an ellipsoid.
+template <bool Sphere>
+__device__ inline bool CollideLeaf(
+        const ShapeOnMesh &placed,
+        float radius,
+        const GmVec3 (&vertices)[3],
+        GmVec3 &triangleNormal,
+        SphereContact &contact) {
+    if constexpr (Sphere) {
+        const UnitSphereTriangleQuery query{
+                placed.toMesh.translation,
+                radius,
+                triangleNormal,
+        };
+        return query.Collide(vertices, contact);
+    } else {
         const GmVec3 unitVertices[3] = {
-                TransformPoint(
-                        meshToUnit,
-                        vertices[surface.firstVertex +
-                                 triangle.vertexIndices[0]]),
-                TransformPoint(
-                        meshToUnit,
-                        vertices[surface.firstVertex +
-                                 triangle.vertexIndices[1]]),
-                TransformPoint(
-                        meshToUnit,
-                        vertices[surface.firstVertex +
-                                 triangle.vertexIndices[2]]),
+                TransformPoint(placed.meshToUnit, vertices[0]),
+                TransformPoint(placed.meshToUnit, vertices[1]),
+                TransformPoint(placed.meshToUnit, vertices[2]),
         };
         const GmVec3 edge01 =
                 Subtract(unitVertices[1], unitVertices[0]);
@@ -1217,189 +931,129 @@ __device__ inline int EllipsoidMesh(
                 normalZ * normalZ;
         if (!(normalLengthSquared >
               DirectionEpsilonSquared)) {
-            continue;
+            return false;
+        }
+        // Most triangles end here: the center is behind the plane, or farther
+        // before it than 1. That is what the query finds first, with a root
+        // and a division. Its distance is this one through the normal's
+        // length, and both are off by a few roundings (2^-24 each) of the
+        // three products' sizes; the tests give way by 16.
+        const float x = unitVertices[0].x * normalX;
+        const float y = unitVertices[0].y * normalY;
+        const float z = unitVertices[0].z * normalZ;
+        const float before = -((x + y) + z);
+        const float room =
+                1.0e-6f * ((fabsf(x) + fabsf(y)) + fabsf(z)) + 1.0e-20f;
+        if (before < -room) return false;
+        const float beyond = before - room;
+        if (beyond > 0.0f &&
+            beyond * beyond > normalLengthSquared * 1.00001f) {
+            return false;
         }
         const float normalLength =
                 exact::Sqrt(normalLengthSquared);
         const float inverseNormalLength =
                 exact::Divide(1.0f, normalLength);
-        const GmVec3 triangleNormal = {
+        triangleNormal = {
                 normalX * inverseNormalLength,
                 normalY * inverseNormalLength,
                 inverseNormalLength * normalZ,
         };
-        const std::uint32_t firstNew =
-                scratch.shapeCollisionCount;
-        UnitSphereTriangleQuery<Scratch> query{
-                scratch,
+        const UnitSphereTriangleQuery query{
                 {},
                 1.0f,
                 triangleNormal,
         };
-        if (query.Collide(unitVertices)) {
-            if constexpr (TrackDiagnostics) {
-                ++scratch.triangleHits;
-            }
-            TransformNewCollisions(
-                    scratch, firstNew,
-                    contactToWorld, normalToWorld,
-                    shape.wheelIndex != UINT32_MAX &&
-                                    configuration->tuning.
-                                                    contactResponse.
-                                            singleMaterial <
-                                            EPlugSurfaceMaterialId_Count
-                    ? static_cast<std::uint32_t>(
-                              configuration->tuning.
-                                      contactResponse.
-                                      singleMaterial)
-                    : shape.surfaceMaterial,
-                    SurfaceMaterial(
-                            scene, surface,
-                            triangle.material),
-                    shapeIndex,
-                    surfaceIndex,
-                    actorIndex);
-            hit = 1;
-        }
-        if (scratch.overflow) return hit;
+        return query.Collide(unitVertices, contact);
     }
-    return hit;
 }
 
-#if 0
-struct EllipsoidMeshContext {
-    GmBoxAligned bounds;
-    GmIso4 meshToUnit;
-    GmIso4 contactToWorld;
-    GmIso4 normalToWorld;
-};
-
-__device__ inline EllipsoidMeshContext PrepareEllipsoidMeshContext(
-        const CudaSceneSurface &surface,
-        const CudaVehicleCollisionShape &shape,
-        const GmIso4 &shapeWorld) {
-    const GmVec3 radii = shape.localBounds.halfExtents;
-    const GmVec3 inverseRadii = {
-            exact::Divide(1.0f, radii.x),
-            exact::Divide(1.0f, radii.y),
-            exact::Divide(1.0f, radii.z),
-    };
-    const GmIso4 ellipsoidToMesh =
-            Compose(shapeWorld, surface.worldToLocal);
-    const GmBoxAligned bounds = TransformBox(
-            {{0.0f, 0.0f, 0.0f}, radii},
-            ellipsoidToMesh);
-    const GmIso4 meshToEllipsoid = Inverse(ellipsoidToMesh);
-    GmIso4 meshToUnit = meshToEllipsoid;
-    ScaleRows(meshToUnit, inverseRadii);
-    GmIso4 contactToWorld = DiagonalTransform(
-            radii, {0.0f, 0.0f, 0.0f});
-    contactToWorld =
-            MultInverse(contactToWorld, meshToEllipsoid);
-    contactToWorld =
-            Compose(contactToWorld, surface.localToWorld);
-    GmIso4 normalToWorld = DiagonalTransform(
-            inverseRadii, {0.0f, 0.0f, 0.0f});
-    normalToWorld =
-            MultInverse(normalToWorld, meshToEllipsoid);
-    normalToWorld =
-            Compose(normalToWorld, surface.localToWorld);
-    return {
-            bounds,
-            meshToUnit,
-            contactToWorld,
-            normalToWorld,
-    };
-}
-
-template<typename Scratch>
-__device__ inline bool TestEllipsoidMeshTriangle(
-        const EllipsoidMeshContext &context,
-        const GmVec3 (&meshVertices)[3],
-        std::uint32_t materialA,
-        std::uint32_t materialB,
-        std::uint32_t shapeIndex,
-        std::uint32_t surfaceIndex,
-        std::uint32_t actorIndex,
-        Scratch &scratch) {
-    const GmVec3 unitVertices[3] = {
-            TransformPoint(context.meshToUnit, meshVertices[0]),
-            TransformPoint(context.meshToUnit, meshVertices[1]),
-            TransformPoint(context.meshToUnit, meshVertices[2]),
-    };
-    const GmVec3 edge01 =
-            Subtract(unitVertices[1], unitVertices[0]);
-    const GmVec3 edge02 =
-            Subtract(unitVertices[2], unitVertices[0]);
-    const float normalX =
-            edge02.z * edge01.y - edge02.y * edge01.z;
-    const float normalY =
-            edge01.z * edge02.x - edge02.z * edge01.x;
-    const float normalZ =
-            edge01.x * edge02.y - edge02.x * edge01.y;
-    const float normalLengthSquared =
-            (normalY * normalY + normalX * normalX) +
-            normalZ * normalZ;
-    if (!(normalLengthSquared > DirectionEpsilonSquared)) {
-        return false;
-    }
-    const float normalLength =
-            exact::Sqrt(normalLengthSquared);
-    const float inverseNormalLength =
-            exact::Divide(1.0f, normalLength);
-    const GmVec3 triangleNormal = {
-            normalX * inverseNormalLength,
-            normalY * inverseNormalLength,
-            inverseNormalLength * normalZ,
-    };
-    const std::uint32_t firstNew =
-            scratch.shapeCollisionCount;
-    UnitSphereTriangleQuery<Scratch> query{
-            scratch,
-            {},
-            1.0f,
-            triangleNormal,
-    };
-    if (!query.Collide(unitVertices)) {
-        return false;
-    }
-    TransformNewCollisions(
-            scratch,
-            firstNew,
-            context.contactToWorld,
-            context.normalToWorld,
-            materialA,
-            materialB,
-            shapeIndex,
-            surfaceIndex,
-            actorIndex);
-    return true;
-}
-
-__device__ inline void EllipsoidMeshPairCached(
+// Into the world's space, and into the shape's contacts.
+template <bool Sphere, typename Scratch>
+__device__ inline void AddLeafContact(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaSceneSurface &surface,
         std::uint32_t surfaceIndex,
         std::uint32_t actorIndex,
-        const CudaVehicleCollisionShape &firstShape,
-        std::uint32_t firstShapeIndex,
-        const GmIso4 &firstShapeWorld,
-        const CudaVehicleCollisionShape &secondShape,
-        std::uint32_t secondShapeIndex,
-        const GmIso4 &secondShapeWorld,
-        CudaCollisionSearchTile *primaryStorage,
-        CudaCollisionSearchTile *secondaryStorage,
-        std::uint32_t *secondCollisionCount,
-        CudaCollisionSearchScratch &scratch,
-        std::uint32_t cachedCellFirst,
-        std::uint32_t cachedCellCount) {
-    const EllipsoidMeshContext first =
-            PrepareEllipsoidMeshContext(
-                    surface, firstShape, firstShapeWorld);
-    const EllipsoidMeshContext second =
-            PrepareEllipsoidMeshContext(
-                    surface, secondShape, secondShapeWorld);
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmVec3 &radii,
+        const GmVec3 &inverseRadii,
+        const ShapeOnMesh &placed,
+        GmLocalMaterialIndex material,
+        const GmVec3 &triangleNormal,
+        const SphereContact &contact,
+        Scratch &scratch) {
+    CudaCollision result;
+    if constexpr (Sphere) {
+        result.impulseNormal = TransformDirection(
+                surface.localToWorld.rotation, contact.normal);
+        result.separation = TransformDirection(
+                surface.localToWorld.rotation, contact.separation);
+        result.contactPoint = TransformPoint(
+                surface.localToWorld, contact.point);
+    } else {
+        const GmIso4 meshToEllipsoid = Inverse(placed.toMesh);
+        GmIso4 contactToWorld = DiagonalTransform(
+                radii, {0.0f, 0.0f, 0.0f});
+        contactToWorld =
+                MultInverse(contactToWorld, meshToEllipsoid);
+        contactToWorld =
+                Compose(contactToWorld, surface.localToWorld);
+        GmIso4 normalToWorld = DiagonalTransform(
+                inverseRadii, {0.0f, 0.0f, 0.0f});
+        normalToWorld =
+                MultInverse(normalToWorld, meshToEllipsoid);
+        normalToWorld =
+                Compose(normalToWorld, surface.localToWorld);
+        result.contactPoint = TransformPoint(
+                contactToWorld, contact.point);
+        result.impulseNormal = Normalize(
+                TransformEllipsoidNormal(
+                        contact.normal, normalToWorld.rotation),
+                DirectionEpsilonSquared);
+        result.separation = TransformDirection(
+                contactToWorld.rotation, contact.separation);
+    }
+    result.extraNegated = triangleNormal;
+    result.sphereMergePrimary = contact.primary;
+    result.materialA =
+            shape.wheelIndex != UINT32_MAX &&
+                            configuration->tuning.contactResponse.
+                                            singleMaterial <
+                                    EPlugSurfaceMaterialId_Count
+                    ? static_cast<std::uint32_t>(
+                              configuration->tuning.contactResponse.
+                                      singleMaterial)
+                    : shape.surfaceMaterial;
+    result.materialB = SurfaceMaterial(scene, surface, material);
+    result.movingShapeIndex = shapeIndex;
+    result.staticSurfaceIndex = surfaceIndex;
+    result.staticActorIndex = actorIndex;
+    AddShapeContact(scratch, result);
+}
+
+// A shape against a whole surface.
+template <
+        bool TrackDiagnostics,
+        bool Sphere,
+        typename Scratch>
+__device__ inline void ShapeMesh(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaSceneSurface &surface,
+        std::uint32_t surfaceIndex,
+        std::uint32_t actorIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        Scratch &scratch) {
+    const GmVec3 radii = ShapeRadii(shape, Sphere);
+    const GmVec3 inverseRadii =
+            Sphere ? GmVec3{} : InverseRadii(radii);
+    const ShapeOnMesh placed = PlaceShapeOnMesh<Sphere>(
+            surface.worldToLocal, radii, inverseRadii, shapeWorld);
     const GmVec3 *vertices =
             SceneSection<GmVec3>(scene, scene->vertices);
     const CudaSceneTriangle *triangles =
@@ -1408,46 +1062,48 @@ __device__ inline void EllipsoidMeshPairCached(
     const CudaSceneOctreeCell *cells =
             SceneSection<CudaSceneOctreeCell>(
                     scene, scene->octreeCells);
-    const std::uint32_t firstMaterial =
-            firstShape.wheelIndex != UINT32_MAX &&
-                            configuration->tuning.
-                                            contactResponse.
-                                    singleMaterial <
-                                    EPlugSurfaceMaterialId_Count
-                    ? static_cast<std::uint32_t>(
-                              configuration->tuning.
-                                      contactResponse.
-                                      singleMaterial)
-                    : firstShape.surfaceMaterial;
-    const std::uint32_t secondMaterial =
-            secondShape.wheelIndex != UINT32_MAX &&
-                            configuration->tuning.
-                                            contactResponse.
-                                    singleMaterial <
-                                    EPlugSurfaceMaterialId_Count
-                    ? static_cast<std::uint32_t>(
-                              configuration->tuning.
-                                      contactResponse.
-                                      singleMaterial)
-                    : secondShape.surfaceMaterial;
-    for (std::uint32_t cachedCell = 0u;
-         cachedCell < cachedCellCount;
-         ++cachedCell) {
-        const std::uint32_t cellIndex = MeshCellAt(
-                scratch, cachedCellFirst + cachedCell);
+    if constexpr (TrackDiagnostics) {
+        if (scratch.firstVisitedSurface == UINT32_MAX) {
+            scratch.firstVisitedShape = shape.archiveOrder;
+            scratch.firstVisitedSurface = surfaceIndex;
+            scratch.firstShapeWorld = shapeWorld;
+            scratch.firstEllipsoidBox = placed.box;
+            scratch.firstSurfaceWorldBounds = surface.worldBounds;
+        }
+        if (!Sphere &&
+            scratch.firstVisitedSurface == surfaceIndex &&
+            surface.octreeCellCount != 0u) {
+            scratch.firstMeshRootBounds =
+                    cells[surface.firstOctreeCell].bounds;
+        }
+    }
+    std::uint32_t cell = 0u;
+    while (cell < surface.octreeCellCount) {
+        if constexpr (TrackDiagnostics) {
+            ++scratch.meshCellVisits;
+        }
         const CudaSceneOctreeCell &entry =
-                cells[surface.firstOctreeCell + cellIndex];
-        const bool firstIntersects =
-                BoundsIntersect(first.bounds, entry.bounds);
-        const bool secondIntersects =
-                BoundsIntersect(second.bounds, entry.bounds);
-        if (!firstIntersects && !secondIntersects) {
+                cells[surface.firstOctreeCell + cell];
+        if (!BoundsIntersect(placed.box, entry.bounds)) {
+            cell += entry.subtreeEntryCount;
             continue;
+        }
+        if constexpr (TrackDiagnostics) {
+            ++scratch.meshCellIntersections;
+        }
+        ++cell;
+        if (!entry.containsTriangle ||
+            entry.triangleIndex >= surface.triangleCount) {
+            continue;
+        }
+        if constexpr (TrackDiagnostics) {
+            ++scratch.meshTriangleCells;
+            ++scratch.triangleTests;
         }
         const CudaSceneTriangle &triangle =
                 triangles[surface.firstTriangle +
                           entry.triangleIndex];
-        const GmVec3 meshVertices[3] = {
+        const GmVec3 triangleVertices[3] = {
                 vertices[surface.firstVertex +
                          triangle.vertexIndices[0]],
                 vertices[surface.firstVertex +
@@ -1455,51 +1111,56 @@ __device__ inline void EllipsoidMeshPairCached(
                 vertices[surface.firstVertex +
                          triangle.vertexIndices[2]],
         };
-        const std::uint32_t materialB =
-                SurfaceMaterial(
-                        scene, surface, triangle.material);
-        if (firstIntersects) {
-            TestEllipsoidMeshTriangle(
-                    first,
-                    meshVertices,
-                    firstMaterial,
-                    materialB,
-                    firstShapeIndex,
-                    surfaceIndex,
-                    actorIndex,
+        GmVec3 triangleNormal = triangle.normal;
+        SphereContact contact;
+        if (CollideLeaf<Sphere>(
+                    placed, radii.y, triangleVertices,
+                    triangleNormal, contact)) {
+            if constexpr (TrackDiagnostics) {
+                ++scratch.triangleHits;
+            }
+            AddLeafContact<Sphere>(
+                    scene, configuration, surface, surfaceIndex,
+                    actorIndex, shape, shapeIndex, radii, inverseRadii,
+                    placed, triangle.material, triangleNormal, contact,
                     scratch);
-        }
-        if (secondIntersects) {
-            const std::uint32_t firstCollisionCount =
-                    scratch.shapeCollisionCount;
-            scratch.shapeCollisionStorage = secondaryStorage;
-            scratch.shapeCollisionCount =
-                    *secondCollisionCount;
-            TestEllipsoidMeshTriangle(
-                    second,
-                    meshVertices,
-                    secondMaterial,
-                    materialB,
-                    secondShapeIndex,
-                    surfaceIndex,
-                    actorIndex,
-                    scratch);
-            *secondCollisionCount =
-                    scratch.shapeCollisionCount;
-            scratch.shapeCollisionStorage = primaryStorage;
-            scratch.shapeCollisionCount =
-                    firstCollisionCount;
-        }
-        if (scratch.overflow) {
-            return;
+            if (scratch.overflow) return;
         }
     }
 }
-#endif
 
-// Preserve octree preorder while caching only triangle leaves. Each live
-// shape still applies the authoritative bounds and triangle tests, so its
-// contacts remain an ordered subset of this conservative union query.
+template <bool TrackDiagnostics, typename Scratch>
+__device__ inline void SphereMesh(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaSceneSurface &surface,
+        std::uint32_t surfaceIndex,
+        std::uint32_t actorIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        Scratch &scratch) {
+    ShapeMesh<TrackDiagnostics, true>(
+            scene, configuration, surface, surfaceIndex, actorIndex,
+            shape, shapeIndex, shapeWorld, scratch);
+}
+
+template <bool TrackDiagnostics, typename Scratch>
+__device__ inline void EllipsoidMesh(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaSceneSurface &surface,
+        std::uint32_t surfaceIndex,
+        std::uint32_t actorIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        Scratch &scratch) {
+    ShapeMesh<TrackDiagnostics, false>(
+            scene, configuration, surface, surfaceIndex, actorIndex,
+            shape, shapeIndex, shapeWorld, scratch);
+}
+
 struct MotionMath {
     __device__ static float Sin(float value) { return exact::Sin(value); }
     __device__ static float Cos(float value) { return exact::Cos(value); }
@@ -1644,65 +1305,6 @@ __device__ __noinline__ Status PlacedSurfaceContacts(
             location, scratch);
 }
 
-__device__ inline void BuildMeshCellCache(
-        const CudaPackedSceneHeader *scene,
-        const CudaSceneSurface *surfaces,
-        CudaCollisionSearchScratch &scratch) {
-    const CudaSceneOctreeCell *cells =
-            SceneSection<CudaSceneOctreeCell>(
-                    scene, scene->octreeCells);
-    scratch.meshCellCount = 0u;
-    scratch.meshCacheValid = true;
-    for (std::uint32_t hitIndex = 0u;
-         hitIndex < scratch.surfaceHitCount;
-         ++hitIndex) {
-        CudaCollisionMeshRange &range =
-                MeshRangeAt(scratch, hitIndex);
-        range = {
-                static_cast<std::uint16_t>(
-                        scratch.meshCellCount),
-                0u};
-        const CudaCollisionSurfaceHit hit =
-                SurfaceHitAt(scratch, hitIndex);
-        const CudaSceneSurface &surface =
-                surfaces[hit.surfaceIndex];
-        if (surface.type != static_cast<std::uint32_t>(
-                    GmSurf::EGmSurfType::Mesh) ||
-            Moves(scene, hit.surfaceIndex)) {
-            scratch.meshCacheValid = false;
-            return;
-        }
-        GmBoxAligned localBounds =
-                TransformBox(UnifiedMovingBoundsAt(scratch),
-                             surface.worldToLocal);
-        ExpandBoundsForRounding(localBounds);
-        std::uint32_t cell = 0u;
-        while (cell < surface.octreeCellCount) {
-            const std::uint32_t cellIndex = cell;
-            const CudaSceneOctreeCell &entry =
-                    cells[surface.firstOctreeCell + cellIndex];
-            if (!BoundsIntersect(localBounds, entry.bounds)) {
-                cell += entry.subtreeEntryCount;
-                continue;
-            }
-            ++cell;
-            if (!entry.containsTriangle ||
-                entry.triangleIndex >= surface.triangleCount) {
-                continue;
-            }
-            if (scratch.meshCellCount >=
-                MeshCellHitCapacity) {
-                scratch.meshCellCount = 0u;
-                scratch.meshCacheValid = false;
-                return;
-            }
-            MeshCellAt(scratch, scratch.meshCellCount++) =
-                    cellIndex;
-            ++range.count;
-        }
-    }
-}
-
 __device__ inline bool NearlyEqual(
         float value, float reference) {
     const float tolerance = fabsf(reference) * 1.0e-5f;
@@ -1717,9 +1319,34 @@ __device__ inline bool NearlyEqual(
            NearlyEqual(left.z, right.z);
 }
 
-template <typename Scratch>
+__device__ inline void AddContactBlock(
+        CudaContactBlocks &blocks,
+        std::uint32_t firstActor,
+        std::uint32_t end,
+        bool &overflow,
+        OverflowReason &reason) {
+    if (blocks.count >= ContactBlockCapacity) {
+        overflow = true;
+        reason = OverflowReason::ContactBlockCapacity;
+        return;
+    }
+    blocks.end[blocks.count] = static_cast<std::uint16_t>(end);
+    blocks.firstActor[blocks.count] = firstActor;
+    ++blocks.count;
+}
+
+// Whether a contact that is not a face's own is one of a face among these.
+template <typename Collision, typename Primary>
+__device__ inline bool BelongsTo(
+        const Collision &collision,
+        const Primary &primary) {
+    return NearlyEqual(collision.extraNegated, primary.extraNegated) ||
+            SphereNormalAlignment <
+                    Dot(collision.impulseNormal, primary.impulseNormal);
+}
+
 __device__ inline void MergeShapeContacts(
-        Scratch &scratch) {
+        CudaCollisionScratch &scratch) {
     if (scratch.shapeCollisionCount == 0u) return;
     // Detection runs group by group, so the first contact names the group
     // the shape first collided in.
@@ -1738,38 +1365,128 @@ __device__ inline void MergeShapeContacts(
             scratch.collisionCount;
     for (std::uint32_t index = 0u;
          index < scratch.shapeCollisionCount; ++index) {
-        decltype(auto) collision =
+        const CudaCollision &collision =
                 ShapeCollisionAt(scratch, index);
         if (collision.sphereMergePrimary) continue;
         std::uint32_t target = firstTarget;
-        for (; target < targetAfterPrimaries; ++target) {
-            decltype(auto) primary =
-                    CollisionAt(scratch, target);
-            if (NearlyEqual(
-                        collision.extraNegated,
-                        primary.extraNegated) ||
-                SphereNormalAlignment <
-                        Dot(collision.impulseNormal,
-                            primary.impulseNormal)) {
-                break;
-            }
+        while (target < targetAfterPrimaries &&
+               !BelongsTo(collision, CollisionAt(scratch, target))) {
+            ++target;
         }
         if (target == targetAfterPrimaries) {
             AddMain(scratch, collision);
         }
     }
     scratch.shapeCollisionCount = 0u;
-    CudaContactBlocks &blocks = scratch.contactBlocks;
-    if (blocks.count >= ContactBlockCapacity) {
-        scratch.overflow = true;
-        scratch.overflowReason = OverflowReason::ContactBlockCapacity;
-        return;
-    }
-    blocks.end[blocks.count] =
-            static_cast<std::uint16_t>(scratch.collisionCount);
-    blocks.firstActor[blocks.count] = firstActor;
-    ++blocks.count;
+    AddContactBlock(scratch.contactBlocks, firstActor,
+                    scratch.collisionCount, scratch.overflow,
+                    scratch.overflowReason);
 }
+
+__device__ inline void FinishMerging(CudaCollisionScratch &) {}
+
+// Puts the merged contacts into the first places, in order.
+__device__ __noinline__ void PackMergedContacts(
+        CudaCollisionSearchScratch &scratch) {
+    const std::uint32_t count = scratch.collisionCount;
+    for (std::uint32_t position = 0u; position < count; ++position) {
+        const std::uint32_t from = ResponseOrderAt(scratch, position);
+        if (from == position) continue;
+        const auto target = PlacedCollisionAt(scratch, position);
+        const auto source = PlacedCollisionAt(scratch, from);
+        const CudaCollision displaced{
+                target.separation, target.impulseNormal,
+                target.contactPoint, target.materialA, target.materialB,
+                target.sphereMergePrimary, target.extraNegated,
+                target.movingShapeIndex, target.staticSurfaceIndex,
+                target.staticActorIndex};
+        const auto copy = [](const auto &to, const auto &value) {
+            // (references: what they refer to is written)
+            auto place = to;
+            place.separation = value.separation;
+            place.impulseNormal = value.impulseNormal;
+            place.contactPoint = value.contactPoint;
+            place.materialA = value.materialA;
+            place.materialB = value.materialB;
+            place.sphereMergePrimary = value.sphereMergePrimary;
+            place.extraNegated = value.extraNegated;
+            place.movingShapeIndex = value.movingShapeIndex;
+            place.staticSurfaceIndex = value.staticSurfaceIndex;
+            place.staticActorIndex = value.staticActorIndex;
+        };
+        copy(target, source);
+        copy(source, displaced);
+        ResponseOrderAt(scratch, position) =
+                static_cast<std::uint16_t>(position);
+        // Whoever was here is there now.
+        for (std::uint32_t later = position + 1u; later < count; ++later) {
+            if (ResponseOrderAt(scratch, later) == position) {
+                ResponseOrderAt(scratch, later) =
+                        static_cast<std::uint16_t>(from);
+                break;
+            }
+        }
+    }
+    scratch.placedCollisionCount = count;
+}
+
+// The same in the search's memory: the contacts stay where they were written,
+// and only their order is made.
+__device__ inline void MergeShapeContacts(
+        CudaCollisionSearchScratch &scratch) {
+    const std::uint32_t count = scratch.shapeCollisionCount;
+    if (count == 0u) return;
+    const std::uint32_t firstPlace = scratch.placedCollisionCount;
+    const std::uint32_t firstTarget = scratch.collisionCount;
+    std::uint32_t end = firstTarget;
+    const auto add = [&](std::uint32_t place) {
+        if (end >= CollisionCapacity) {
+            scratch.overflow = true;
+            scratch.overflowReason = OverflowReason::CollisionCapacity;
+            return;
+        }
+        ResponseOrderAt(scratch, end++) =
+                static_cast<std::uint16_t>(place);
+    };
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        if (PlacedCollisionAt(
+                    scratch, firstPlace + index).sphereMergePrimary) {
+            add(firstPlace + index);
+        }
+    }
+    const std::uint32_t afterPrimaries = end;
+    if (afterPrimaries - firstTarget != count) {
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            const auto collision =
+                    PlacedCollisionAt(scratch, firstPlace + index);
+            if (collision.sphereMergePrimary) continue;
+            std::uint32_t target = firstTarget;
+            while (target < afterPrimaries &&
+                   !BelongsTo(
+                           collision,
+                           PlacedCollisionAt(
+                                   scratch,
+                                   ResponseOrderAt(scratch, target)))) {
+                ++target;
+            }
+            if (target == afterPrimaries) add(firstPlace + index);
+        }
+    }
+    const std::uint32_t firstActor =
+            PlacedCollisionAt(scratch, firstPlace).staticActorIndex;
+    scratch.shapeCollisionCount = 0u;
+    scratch.collisionCount = end;
+    scratch.placedCollisionCount = firstPlace + count;
+    AddContactBlock(scratch.contactBlocks, firstActor, end,
+                    scratch.overflow, scratch.overflowReason);
+    // The next shape has to have room for all of its contacts.
+    if (scratch.placedCollisionCount > CollisionCapacity) {
+        PackMergedContacts(scratch);
+    }
+}
+
+// The answer reads the list's own places only, and uses the others.
+__device__ inline void FinishMerging(CudaCollisionSearchScratch &) {}
 
 // The CPU queues each moving shape's merged contacts when the shape first
 // collides and appends them after detection: by target group (1, 3, 4), in a
@@ -1915,34 +1632,24 @@ template <typename Left, typename Right>
 __device__ inline int CompareForResponse(
         const Left &left,
         const Right &right) {
-    const float leftValues[] = {
-            left.contactPoint.x,
-            left.contactPoint.y,
-            left.contactPoint.z,
-            left.impulseNormal.x,
-            left.impulseNormal.y,
-            left.impulseNormal.z,
-            left.separation.x,
-            left.separation.y,
-            left.separation.z,
-    };
-    const float rightValues[] = {
-            right.contactPoint.x,
-            right.contactPoint.y,
-            right.contactPoint.z,
-            right.impulseNormal.x,
-            right.impulseNormal.y,
-            right.impulseNormal.z,
-            right.separation.x,
-            right.separation.y,
-            right.separation.z,
-    };
-    for (std::uint32_t index = 0u; index < 9u; ++index) {
-        const float leftValue = leftValues[index];
-        const float rightValue = rightValues[index];
-        if (!(rightValue <= leftValue)) return 1;
-        if (rightValue < leftValue) return -1;
+    // (one value after the other: the first nearly always tells)
+#define FOREVERVALIDATOR_COMPARE_CONTACTS(value)          \
+    {                                                     \
+        const float leftValue = left.value;               \
+        const float rightValue = right.value;             \
+        if (!(rightValue <= leftValue)) return 1;         \
+        if (rightValue < leftValue) return -1;            \
     }
+    FOREVERVALIDATOR_COMPARE_CONTACTS(contactPoint.x)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(contactPoint.y)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(contactPoint.z)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(impulseNormal.x)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(impulseNormal.y)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(impulseNormal.z)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(separation.x)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(separation.y)
+    FOREVERVALIDATOR_COMPARE_CONTACTS(separation.z)
+#undef FOREVERVALIDATOR_COMPARE_CONTACTS
     if (!left.sphereMergePrimary &&
         right.sphereMergePrimary) {
         return -1;
@@ -2111,6 +1818,607 @@ __device__ inline void SortForResponse(
     }
 }
 
+// True in every thread that asks if it is in any: they then make their near
+// lists together, and rarely, instead of each while the others wait.
+__device__ inline bool InAnyThread(bool value) {
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    return value;
+#elif defined(__HIP_PLATFORM_AMD__)
+    return __any(value ? 1 : 0) != 0;
+#else
+    return __any_sync(__activemask(), value ? 1 : 0) != 0;
+#endif
+}
+
+__device__ inline std::uint32_t LowestBit(std::uint32_t bits) {
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    return static_cast<std::uint32_t>(__builtin_ctz(bits));
+#else
+    return static_cast<std::uint32_t>(__ffs(static_cast<int>(bits)) - 1);
+#endif
+}
+
+// The near list: cells with a triangle around the car, each with a box in the
+// steps of a grid that holds the car and what it moves in the next ticks. While
+// all shapes' boxes are in the grid, every cell that one of them meets is in the
+// list, in the order of the walk through everything. The collision itself looks
+// at the cell's own box again, so the list and the boxes only have to hold
+// enough, never the same in two threads or versions.
+//
+// Boxes are compared in whole steps, four shapes at once: 0 to 127 in a byte,
+// whose highest bit tells whether a difference is negative.
+constexpr float NearGridSteps = 126.0f;
+// By how much a box is larger than it has to be, in steps, for the rounding on
+// the way into the grid.
+constexpr float NearGridRoom = 0.0625f;
+constexpr std::uint32_t NearWholeSurface = 0x1ffffffu;
+constexpr std::uint32_t NearCellBits = 25u;
+static_assert(SurfaceHitCapacity <= 1u << (32u - NearCellBits));
+
+// The shapes' boxes in the grid: the shape's byte in each value.
+struct NearShapeBoxes {
+    std::uint32_t least[3][2];
+    std::uint32_t most[3][2];  // each with its highest bit set
+    GmVec3 lower;              // of all, in the world
+    GmVec3 upper;
+};
+
+// For how many ticks the car may go on as it does within its grid, and how far
+// it may stray from that.
+#ifndef FOREVERVALIDATOR_NEAR_TICKS
+#define FOREVERVALIDATOR_NEAR_TICKS 3.0f
+#define FOREVERVALIDATOR_NEAR_MARGIN 0.1f
+#endif
+constexpr float NearHorizonTicks = FOREVERVALIDATOR_NEAR_TICKS;
+constexpr float NearMargin = FOREVERVALIDATOR_NEAR_MARGIN;
+
+// False if one is not in the grid (or no number).
+template <bool EightOrderedEllipsoids>
+__device__ inline bool PlaceNearShapes(
+        const CudaVehicleCollisionShape *shapes,
+        std::uint32_t shapeCount,
+        const CudaCandidatePhysicsState &candidate,
+        const GmIso4 &bodyPose,
+        const GmVec3 &gridLower,
+        const GmVec3 &gridSteps,
+        float reach,
+        NearShapeBoxes &boxes) {
+    std::uint64_t least[3] = {0u, 0u, 0u};
+    std::uint64_t most[3] = {0u, 0u, 0u};
+    bool within = true;
+    const auto take = [&within](float distance, float steps, float room) {
+        const float value = distance * steps + room;
+        within = within && value >= 0.0f && value <= NearGridSteps;
+        return static_cast<std::uint32_t>(
+                fminf(fmaxf(value, 0.0f), NearGridSteps));
+    };
+    // (the last shape's byte ends up highest)
+    const auto push = [](std::uint64_t &bytes, std::uint32_t value) {
+        bytes = (bytes >> 8u) |
+                (static_cast<std::uint64_t>(value) << 56u);
+    };
+    for (std::uint32_t shapeIndex = 0u; shapeIndex < shapeCount;
+         ++shapeIndex) {
+        const GmBoxAligned box = TransformBox(
+                shapes[shapeIndex].localBounds,
+                ShapeWorldPose(shapeIndex, shapes, candidate, bodyPose));
+        within = within &&
+                fmaxf(fmaxf(box.halfExtents.x, box.halfExtents.y),
+                      box.halfExtents.z) <= reach;
+        const GmVec3 lower = Subtract(box.center, box.halfExtents);
+        const GmVec3 upper = Add(box.center, box.halfExtents);
+        if (shapeIndex == 0u) {
+            boxes.lower = lower;
+            boxes.upper = upper;
+        } else {
+            boxes.lower = {fminf(boxes.lower.x, lower.x),
+                           fminf(boxes.lower.y, lower.y),
+                           fminf(boxes.lower.z, lower.z)};
+            boxes.upper = {fmaxf(boxes.upper.x, upper.x),
+                           fmaxf(boxes.upper.y, upper.y),
+                           fmaxf(boxes.upper.z, upper.z)};
+        }
+        push(least[0], take(lower.x - gridLower.x, gridSteps.x, -NearGridRoom));
+        push(least[1], take(lower.y - gridLower.y, gridSteps.y, -NearGridRoom));
+        push(least[2], take(lower.z - gridLower.z, gridSteps.z, -NearGridRoom));
+        push(most[0], (take(upper.x - gridLower.x, gridSteps.x, NearGridRoom) +
+                       1u) | 0x80u);
+        push(most[1], (take(upper.y - gridLower.y, gridSteps.y, NearGridRoom) +
+                       1u) | 0x80u);
+        push(most[2], (take(upper.z - gridLower.z, gridSteps.z, NearGridRoom) +
+                       1u) | 0x80u);
+    }
+    const std::uint32_t unused = 8u * (8u - shapeCount);
+    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+        if constexpr (!EightOrderedEllipsoids) {
+            least[axis] >>= unused;
+            most[axis] >>= unused;
+        }
+        boxes.least[axis][0] = static_cast<std::uint32_t>(least[axis]);
+        boxes.least[axis][1] = static_cast<std::uint32_t>(least[axis] >> 32u);
+        boxes.most[axis][0] = static_cast<std::uint32_t>(most[axis]);
+        boxes.most[axis][1] = static_cast<std::uint32_t>(most[axis] >> 32u);
+    }
+    return within;
+}
+
+// A box of the world in the grid's steps, larger by the room on all sides; false
+// if it is beyond the grid.
+__device__ inline bool PlaceNearCellBox(
+        const GmBoxAligned &box,
+        const GmVec3 &room,
+        const CudaCollisionSearchScratch &scratch,
+        CudaNearCellBox &result) {
+    std::uint32_t words[3];
+    bool meets = true;
+    const auto along = [&](float center, float half, float room, float lower,
+                           float steps) {
+        const float least =
+                ((center - lower) - (half + room)) * steps - NearGridRoom;
+        const float most =
+                ((center - lower) + (half + room)) * steps + NearGridRoom;
+        if (most < 0.0f || least > NearGridSteps) meets = false;
+        return static_cast<std::uint32_t>(
+                       fminf(fmaxf(least, 0.0f), NearGridSteps)) |
+                ((static_cast<std::uint32_t>(
+                          fminf(fmaxf(most, 0.0f), NearGridSteps)) +
+                  1u) |
+                 0x80u)
+                        << 8u;
+    };
+    words[0] = along(box.center.x, box.halfExtents.x, room.x,
+                     scratch.nearLower.x, scratch.nearSteps.x);
+    words[1] = along(box.center.y, box.halfExtents.y, room.y,
+                     scratch.nearLower.y, scratch.nearSteps.y);
+    words[2] = along(box.center.z, box.halfExtents.z, room.z,
+                     scratch.nearLower.z, scratch.nearSteps.z);
+    result.xy = words[0] | words[1] << 16u;
+    result.z = words[2];
+    return meets;
+}
+
+// Makes the grid and the list. False if the list has no room for all, or the
+// car is nowhere.
+__device__ __noinline__ bool CollectNearCells(
+        const CudaPackedSceneHeader *scene,
+        const CudaVehicleCollisionShape *shapes,
+        std::uint32_t shapeCount,
+        const GmVec3 &carLower,
+        const GmVec3 &carUpper,
+        const GmVec3 &travel,
+        CudaCollisionSearchScratch &scratch) {
+    constexpr float FloatEpsilon = 1.1920928955078125e-7f;
+    scratch.nearCellCount = 0u;
+    scratch.surfaceHitCount = 0u;
+    scratch.surfaceCacheValid = false;
+    const GmVec3 lower = {
+            carLower.x + fminf(travel.x, 0.0f) - NearMargin,
+            carLower.y + fminf(travel.y, 0.0f) - NearMargin,
+            carLower.z + fminf(travel.z, 0.0f) - NearMargin,
+    };
+    const GmVec3 upper = {
+            carUpper.x + fmaxf(travel.x, 0.0f) + NearMargin,
+            carUpper.y + fmaxf(travel.y, 0.0f) + NearMargin,
+            carUpper.z + fmaxf(travel.z, 0.0f) + NearMargin,
+    };
+    // (no grid farther out than that: its steps would drown in the rounding)
+    const float farthest =
+            fmaxf(fmaxf(fmaxf(fabsf(lower.x), fabsf(upper.x)),
+                        fmaxf(fabsf(lower.y), fabsf(upper.y))),
+                  fmaxf(fabsf(lower.z), fabsf(upper.z)));
+    if (!(farthest < 60000.0f) || !(lower.x < upper.x) ||
+        !(lower.y < upper.y) || !(lower.z < upper.z)) {
+        return false;
+    }
+    scratch.nearLower = lower;
+    // (a step less than there are, for the shapes' room)
+    scratch.nearSteps = {
+            (NearGridSteps - 1.0f) / (upper.x - lower.x),
+            (NearGridSteps - 1.0f) / (upper.y - lower.y),
+            (NearGridSteps - 1.0f) / (upper.z - lower.z),
+    };
+    // What any box of a shape reaches from its center, however it is turned.
+    float reach = 0.0f;
+    for (std::uint32_t index = 0u; index < shapeCount; ++index) {
+        const GmVec3 half = shapes[index].localBounds.halfExtents;
+        reach = fmaxf(reach, exact::Sqrt(Dot(half, half)));
+    }
+    scratch.nearReach = reach * 1.0001f;
+    GmBoxAligned region = {
+            Scale(Add(lower, upper), 0.5f),
+            Scale(Subtract(upper, lower), 0.5f),
+    };
+    ExpandBoundsForRounding(region);
+
+    const CudaSceneSurface *surfaces =
+            SceneSection<CudaSceneSurface>(scene, scene->surfaces);
+    const CudaSceneAccelerationCell *acceleration =
+            SceneSection<CudaSceneAccelerationCell>(
+                    scene, scene->accelerationCells);
+    const CudaSceneOctreeCell *cells =
+            SceneSection<CudaSceneOctreeCell>(scene, scene->octreeCells);
+    const auto add = [&](const CudaNearCellBox &box, std::uint32_t cell,
+                         bool firstOfSurface, std::uint32_t surfaceIndex) {
+        if (firstOfSurface) {
+            if (scratch.surfaceHitCount >= SurfaceHitCapacity) return false;
+            SurfaceHitAt(scratch, scratch.surfaceHitCount++) = {
+                    surfaceIndex, 0u};
+        }
+        if (scratch.nearCellCount >= NearCellCapacity) return false;
+        NearCellBoxAt(scratch, scratch.nearCellCount) = box;
+        NearCellWordAt(scratch, scratch.nearCellCount) =
+                (scratch.surfaceHitCount - 1u) << NearCellBits | cell;
+        ++scratch.nearCellCount;
+        return true;
+    };
+    constexpr std::uint32_t TargetGroups[] = {1u, 3u, 4u};
+    for (std::uint32_t groupIndex = 0u; groupIndex < 3u; ++groupIndex) {
+        const CudaSceneAccelerationRange range =
+                scene->accelerationGroups[TargetGroups[groupIndex] - 1u];
+        if (range.cellCount <= 1u) continue;
+        std::uint32_t index = 0u;
+        for (;;) {
+            // To the next surface that meets the region.
+            std::uint32_t surfaceIndex = UINT32_MAX;
+            GmBoxAligned surfaceBounds;
+            while (index < range.cellCount) {
+                const CudaSceneAccelerationCell &cell =
+                        acceleration[range.firstCell + index];
+                surfaceBounds = cell.bounds;
+                if (!BoundsIntersect(region, surfaceBounds)) {
+                    index += cell.subtreeEntryCount;
+                    continue;
+                }
+                ++index;
+                if (cell.surfaceIndex < scene->surfaces.count) {
+                    surfaceIndex = cell.surfaceIndex;
+                    break;
+                }
+            }
+            if (surfaceIndex == UINT32_MAX) break;
+            const CudaSceneSurface &surface = surfaces[surfaceIndex];
+            CudaNearCellBox box;
+            // How a box of the world grows on the way into the mesh's space and
+            // back: by what the product of both turns' sizes has beyond 1.
+            const GmMat3 toWorld = surface.localToWorld.rotation;
+            const GmMat3 toMesh = surface.worldToLocal.rotation;
+            const GmMat3 there = Compose(toMesh, toWorld);
+            const auto absolute = [](const GmMat3 &matrix) {
+                const auto of = [](const GmVec3 &value) {
+                    return GmVec3{fabsf(value.x), fabsf(value.y),
+                                  fabsf(value.z)};
+                };
+                return GmMat3{of(matrix.basisX), of(matrix.basisY),
+                              of(matrix.basisZ)};
+            };
+            const GmVec3 grown = TransformDirection(
+                    absolute(toWorld),
+                    TransformDirection(absolute(toMesh), {1.0f, 1.0f, 1.0f}));
+            const float skew = fmaxf(
+                    fmaxf(fmaxf(fabsf(there.basisX.x - 1.0f),
+                                fabsf(there.basisY.y - 1.0f)),
+                          fmaxf(fabsf(there.basisZ.z - 1.0f),
+                                fabsf(there.basisX.y) +
+                                        fabsf(there.basisX.z))),
+                    fmaxf(fabsf(there.basisY.x) + fabsf(there.basisY.z),
+                          fabsf(there.basisZ.x) + fabsf(there.basisZ.y)));
+            const float rounding = 64.0f * FloatEpsilon *
+                    (1.0f + farthest +
+                     fabsf(surface.localToWorld.translation.x) +
+                     fabsf(surface.localToWorld.translation.y) +
+                     fabsf(surface.localToWorld.translation.z));
+            // A surface that moves, or whose place is no rigid motion, is
+            // looked at as a whole.
+            if (surface.type != static_cast<std::uint32_t>(
+                                        GmSurf::EGmSurfType::Mesh) ||
+                Moves(scene, surfaceIndex) ||
+                !(skew < 16.0f * FloatEpsilon)) {
+                if (PlaceNearCellBox(
+                            surfaceBounds, {rounding, rounding, rounding},
+                            scratch, box) &&
+                    !add(box, NearWholeSurface, true, surfaceIndex)) {
+                    return false;
+                }
+                continue;
+            }
+            const GmVec3 room = {
+                    fmaxf(grown.x - 1.0f, 0.0f) * reach + rounding,
+                    fmaxf(grown.y - 1.0f, 0.0f) * reach + rounding,
+                    fmaxf(grown.z - 1.0f, 0.0f) * reach + rounding,
+            };
+            GmBoxAligned localRegion =
+                    TransformBox(region, surface.worldToLocal);
+            ExpandBoundsForRounding(localRegion);
+            bool first = true;
+            std::uint32_t cell = 0u;
+            while (cell < surface.octreeCellCount) {
+                const std::uint32_t cellIndex =
+                        surface.firstOctreeCell + cell;
+                const CudaSceneOctreeCell &entry = cells[cellIndex];
+                const GmBoxAligned bounds = entry.bounds;
+                if (!BoundsIntersect(localRegion, bounds)) {
+                    cell += entry.subtreeEntryCount;
+                    continue;
+                }
+                ++cell;
+                if (!entry.containsTriangle ||
+                    entry.triangleIndex >= surface.triangleCount) {
+                    continue;
+                }
+                if (!PlaceNearCellBox(
+                            TransformBox(bounds, surface.localToWorld), room,
+                            scratch, box)) {
+                    continue;
+                }
+                if (!add(box, cellIndex, first, surfaceIndex)) return false;
+                first = false;
+            }
+        }
+    }
+    scratch.surfaceCacheValid = true;
+    return true;
+}
+
+// The contacts of a shape with a surface that the near list has as a whole.
+template <typename Scripts>
+__device__ __noinline__ Status WholeSurfaceContacts(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaCandidatePhysicsState &candidate,
+        std::uint32_t surfaceIndex,
+        const CudaVehicleCollisionShape &shape,
+        std::uint32_t shapeIndex,
+        const GmIso4 &shapeWorld,
+        bool sphere,
+        CudaCollisionSearchScratch &scratch,
+        const Scripts &scripts) {
+    const CudaSceneSurface &surface =
+            SceneSection<CudaSceneSurface>(
+                    scene, scene->surfaces)[surfaceIndex];
+    const bool moves = Moves(scene, surfaceIndex);
+    if constexpr (Scripts::Runs) {
+        typename Scripts::BlockPlace place;
+        if (moves && scripts.FindBlock(surface.actorIndex, place) &&
+            place.moved) {
+            return PlacedSurfaceContacts<false>(
+                    scene, configuration, surfaceIndex, shape, shapeIndex,
+                    shapeWorld, place.location, scratch);
+        }
+    }
+    if (moves) {
+        return MeetsMover(scene, surface, candidate)
+                ? MovingSurfaceContacts<false>(
+                          scene, configuration, surfaceIndex, shape,
+                          shapeIndex, shapeWorld,
+                          candidate.raceClips.blockClockMs, scratch)
+                : Status::Success;
+    }
+    if (surface.type != static_cast<std::uint32_t>(
+                                GmSurf::EGmSurfType::Mesh)) {
+        return Status::UnsupportedGeometry;
+    }
+    if (sphere) {
+        SphereMesh<false>(
+                scene, configuration, surface, surfaceIndex,
+                surface.actorIndex, shape, shapeIndex, shapeWorld, scratch);
+    } else {
+        EllipsoidMesh<false>(
+                scene, configuration, surface, surfaceIndex,
+                surface.actorIndex, shape, shapeIndex, shapeWorld, scratch);
+    }
+    return scratch.overflow ? Status::Overflow : Status::Success;
+}
+
+// All contacts of the car, from the near list. False if there is none for it.
+template <bool EightOrderedEllipsoids, typename Scripts>
+__device__ inline bool DetectNearCells(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaCandidatePhysicsState &candidate,
+        const GmIso4 &bodyPose,
+        CudaCollisionSearchScratch &scratch,
+        const Scripts &scripts,
+        Status &status) {
+    const CudaVehicleCollisionShape *shapes =
+            tuning::Section<CudaVehicleCollisionShape>(
+                    configuration, configuration->collisionShapes);
+    const std::uint32_t shapeCount =
+            EightOrderedEllipsoids
+            ? 8u
+            : configuration->collisionShapes.count;
+    if (!scratch.surfaceCacheEnabled ||
+        (!EightOrderedEllipsoids &&
+         (shapeCount == 0u || shapeCount > 8u))) {
+        return false;
+    }
+    NearShapeBoxes boxes;
+    bool within = PlaceNearShapes<EightOrderedEllipsoids>(
+            shapes, shapeCount, candidate, bodyPose,
+            scratch.nearLower, scratch.nearSteps, scratch.nearReach,
+                        boxes);
+    if (InAnyThread(!within || !scratch.surfaceCacheValid)) {
+        const float horizon =
+                __int2float_rn(static_cast<std::int32_t>(
+                        candidate.world.schemePeriodMs)) *
+                (0.001f * NearHorizonTicks);
+        within = CollectNearCells(
+                         scene, shapes, shapeCount, boxes.lower, boxes.upper,
+                         Scale(candidate.body.current.linearSpeed, horizon),
+                         scratch) &&
+                PlaceNearShapes<EightOrderedEllipsoids>(
+                        shapes, shapeCount, candidate, bodyPose,
+                        scratch.nearLower, scratch.nearSteps, scratch.nearReach,
+                        boxes);
+        if (!within) return false;
+    }
+
+    // Which shapes meet which cells: for eight cells at a time a byte for each
+    // shape.
+    std::uint32_t found[NearCellCapacity / 8u][2];
+    std::uint32_t anyFound[2] = {0u, 0u};
+    const std::uint32_t cellCount = scratch.nearCellCount;
+    for (std::uint32_t first = 0u; first < cellCount; first += 8u) {
+        std::uint32_t meets[2] = {0u, 0u};
+        for (std::uint32_t bit = 0u; bit < 8u && first + bit < cellCount;
+             ++bit) {
+            const CudaNearCellBox cell = NearCellBoxAt(scratch, first + bit);
+            const std::uint32_t leastX = (cell.xy & 0xffu) * 0x01010101u;
+            const std::uint32_t mostX = (cell.xy >> 8u & 0xffu) * 0x01010101u;
+            const std::uint32_t leastY = (cell.xy >> 16u & 0xffu) * 0x01010101u;
+            const std::uint32_t mostY = (cell.xy >> 24u) * 0x01010101u;
+            const std::uint32_t leastZ = (cell.z & 0xffu) * 0x01010101u;
+            const std::uint32_t mostZ = (cell.z >> 8u) * 0x01010101u;
+            const auto meet = [&](std::uint32_t half) {
+                const std::uint32_t apart =
+                        (mostX - boxes.least[0][half]) &
+                        (boxes.most[0][half] - leastX) &
+                        (mostY - boxes.least[1][half]) &
+                        (boxes.most[1][half] - leastY) &
+                        (mostZ - boxes.least[2][half]) &
+                        (boxes.most[2][half] - leastZ);
+                return (apart >> 7u & 0x01010101u) << bit;
+            };
+            meets[0] |= meet(0u);
+            meets[1] |= meet(1u);
+        }
+        found[first / 8u][0] = meets[0];
+        found[first / 8u][1] = meets[1];
+        anyFound[0] |= meets[0];
+        anyFound[1] |= meets[1];
+    }
+
+    const CudaSceneSurface *surfaces =
+            SceneSection<CudaSceneSurface>(scene, scene->surfaces);
+    const CudaSceneMeshLeaf *leaves =
+            SceneSection<CudaSceneMeshLeaf>(scene, scene->meshLeaves);
+    status = Status::Overflow;
+    for (std::uint32_t shapeIndex = 0u; shapeIndex < shapeCount;
+         ++shapeIndex) {
+        const std::uint32_t half = shapeIndex >> 2u;
+        const std::uint32_t shift = (shapeIndex & 3u) * 8u;
+        if ((anyFound[half] >> shift & 0xffu) == 0u) continue;
+        const CudaVehicleCollisionShape &shape = shapes[shapeIndex];
+        const GmIso4 shapeWorld = ShapeWorldPose(
+                shapeIndex, shapes, candidate, bodyPose);
+        const bool sphere =
+                !EightOrderedEllipsoids &&
+                shape.surfaceType ==
+                        static_cast<std::uint32_t>(
+                                GmSurf::EGmSurfType::Sphere);
+        const GmVec3 radii = ShapeRadii(shape, sphere);
+        const GmVec3 inverseRadii =
+                sphere ? GmVec3{} : InverseRadii(radii);
+        std::uint32_t hitIndex = UINT32_MAX;
+        std::uint32_t surfaceIndex = 0u;
+        bool collides = true;
+        ShapeOnMesh placed;
+        std::uint32_t first = 0u;
+        std::uint32_t bits = found[0][half] >> shift & 0xffu;
+        for (;;) {
+            // To the next contact, whichever cell makes it, so that threads
+            // that have one work it out together.
+            std::uint32_t cell = 0u;
+            bool whole = false;
+            bool hit = false;
+            GmVec3 triangleNormal;
+            SphereContact contact;
+            std::uint32_t material = 0u;
+            for (;;) {
+                while (bits == 0u) {
+                    first += 8u;
+                    if (first >= cellCount) break;
+                    bits = found[first / 8u][half] >> shift & 0xffu;
+                }
+                if (bits == 0u) break;
+                const std::uint32_t word = NearCellWordAt(
+                        scratch, first + LowestBit(bits));
+                bits &= bits - 1u;
+                cell = word & NearWholeSurface;
+                if (word >> NearCellBits != hitIndex) {
+                    hitIndex = word >> NearCellBits;
+                    surfaceIndex =
+                            SurfaceHitAt(scratch, hitIndex).surfaceIndex;
+                    if constexpr (Scripts::Runs) {
+                        typename Scripts::BlockPlace place;
+                        collides = !scripts.FindBlock(
+                                           surfaces[surfaceIndex].actorIndex,
+                                           place) ||
+                                place.collides;
+                    }
+                    if (cell != NearWholeSurface) {
+                        const GmIso4 worldToLocal =
+                                surfaces[surfaceIndex].worldToLocal;
+                        placed = sphere
+                                ? PlaceShapeOnMesh<true>(
+                                          worldToLocal, radii, inverseRadii,
+                                          shapeWorld)
+                                : PlaceShapeOnMesh<false>(
+                                          worldToLocal, radii, inverseRadii,
+                                          shapeWorld);
+                    }
+                }
+                if (!collides) continue;
+                if (cell == NearWholeSurface) {
+                    whole = true;
+                    break;
+                }
+                const CudaSceneMeshLeaf leaf = leaves[cell];
+                if (!BoundsIntersect(placed.box, leaf.bounds)) continue;
+                if (sphere) {
+                    triangleNormal = SceneSection<CudaSceneMeshLeafNormal>(
+                            scene, scene->meshLeafNormals)[cell].normal;
+                    hit = CollideLeaf<true>(
+                            placed, radii.y, leaf.vertices, triangleNormal,
+                            contact);
+                } else {
+                    hit = CollideLeaf<false>(
+                            placed, radii.y, leaf.vertices, triangleNormal,
+                            contact);
+                }
+                if (hit) {
+                    material = leaf.material;
+                    break;
+                }
+            }
+            if (!hit && !whole) break;
+            const CudaSceneSurface &surface = surfaces[surfaceIndex];
+            if (whole) {
+                const Status wholeStatus = WholeSurfaceContacts(
+                        scene, configuration, candidate, surfaceIndex, shape,
+                        shapeIndex, shapeWorld, sphere, scratch, scripts);
+                if (wholeStatus != Status::Success) {
+                    status = wholeStatus;
+                    return true;
+                }
+                continue;
+            }
+            const GmLocalMaterialIndex local =
+                    GmLocalMaterialIndex::FromIndex(
+                            static_cast<std::uint16_t>(material));
+            if (sphere) {
+                AddLeafContact<true>(
+                        scene, configuration, surface, surfaceIndex,
+                        surface.actorIndex, shape, shapeIndex, radii,
+                        inverseRadii, placed, local, triangleNormal, contact,
+                        scratch);
+            } else {
+                AddLeafContact<false>(
+                        scene, configuration, surface, surfaceIndex,
+                        surface.actorIndex, shape, shapeIndex, radii,
+                        inverseRadii, placed, local, triangleNormal, contact,
+                        scratch);
+            }
+            if (scratch.overflow) return true;
+        }
+        MergeShapeContacts(scratch);
+        if (scratch.overflow) return true;
+    }
+    FinishMerging(scratch);
+    SortForResponse(scratch, scene);
+    if (!scratch.overflow) status = Status::Success;
+    return true;
+}
+
 }  // namespace detail
 
 template <
@@ -2148,533 +2456,15 @@ __device__ inline Status Detect(
                     configuration->collisionShapes);
     const GmIso4 bodyPose = detail::BodyPose(candidate.body);
 
-    if constexpr (!TrackDiagnostics) {
-        // A contained live bound can only visit an ordered subset of the
-        // cached broad-phase query, so reusing its hits preserves exact
-        // contact discovery and response ordering.
-        constexpr std::uint32_t CachedShapeCount = 8u;
-        constexpr float SurfaceCacheMargin = 0.0625f;
-        constexpr float SurfaceCacheHorizonTicks = 1.0f;
-        const std::uint32_t collisionShapeCount =
-                EightOrderedEllipsoids
-                ? 8u
-                : configuration->collisionShapes.count;
-        const float surfaceCacheHorizon =
-                __int2float_rn(static_cast<std::int32_t>(
-                        candidate.world.schemePeriodMs)) *
-                (0.001f * SurfaceCacheHorizonTicks);
-        const GmVec3 surfaceCacheTravel = detail::Scale(
-                candidate.body.current.linearSpeed,
-                surfaceCacheHorizon);
-        bool useSurfaceCache =
-                !TriggerOnly &&
-                scratch.surfaceCacheEnabled &&
-                (EightOrderedEllipsoids ||
-                 collisionShapeCount <= CachedShapeCount) &&
-                scratch.shapeCapacity >= collisionShapeCount;
-        bool refreshSurfaceCache = !scratch.surfaceCacheValid;
-        if (useSurfaceCache) {
-            for (std::uint32_t traversal = 0u;
-                 traversal < collisionShapeCount;
-                 ++traversal) {
-                const std::uint32_t shapeIndex = traversal;
-                if constexpr (!EightOrderedEllipsoids && !TrustedInputs) {
-                    if (shapes[shapeIndex].traversalOrder != traversal ||
-                        (shapes[shapeIndex].surfaceType !=
-                                 static_cast<std::uint32_t>(
-                                         GmSurf::EGmSurfType::
-                                                 Ellipsoid) &&
-                         shapes[shapeIndex].surfaceType !=
-                                 static_cast<std::uint32_t>(
-                                         GmSurf::EGmSurfType::
-                                                 Sphere))) {
-                        useSurfaceCache = false;
-                        break;
-                    }
-                }
-                GmIso4 shapeWorld;
-                if constexpr (EightOrderedEllipsoids) {
-                    const CudaVehicleCollisionShape &shape =
-                            shapes[shapeIndex];
-                    shapeWorld =
-                            shape.wheelIndex == UINT32_MAX &&
-                                    shape.parentShapeIndex < shapeIndex &&
-                                    shapes[shape.parentShapeIndex].
-                                                    traversalOrder ==
-                                            shape.parentShapeIndex
-                            ? detail::Compose(
-                                      shape.localPose,
-                                      detail::ShapeWorldAt(
-                                              scratch,
-                                              shape.parentShapeIndex))
-                            : detail::ShapeWorldPose(
-                                      shapeIndex, shapes,
-                                      candidate, bodyPose);
-                } else {
-                    shapeWorld =
-                            detail::ShapeWorldPose(
-                                    shapeIndex, shapes,
-                                    candidate, bodyPose);
-                }
-                const GmBoxAligned movingBounds =
-                        detail::TransformBox(
-                                shapes[shapeIndex].localBounds,
-                                shapeWorld);
-                if (!refreshSurfaceCache &&
-                    !detail::BoundsContain(
-                            detail::MovingBoundsAt(
-                                    scratch, traversal),
-                            movingBounds)) {
-                    refreshSurfaceCache = true;
-                }
-            }
-            if (refreshSurfaceCache) {
-                bool hasUnifiedMovingBounds = false;
-                GmVec3 unifiedLower;
-                GmVec3 unifiedUpper;
-                for (std::uint32_t traversal = 0u;
-                     traversal < collisionShapeCount;
-                     ++traversal) {
-                    GmIso4 shapeWorld;
-                    shapeWorld =
-                            detail::ShapeWorldPose(
-                                    traversal, shapes,
-                                    candidate, bodyPose);
-                    const GmBoxAligned movingBounds =
-                            detail::TransformBox(
-                                    shapes[traversal].localBounds,
-                                    shapeWorld);
-                    GmBoxAligned cachedBounds =
-                            detail::ExpandBoundsAlong(
-                                    movingBounds,
-                                    surfaceCacheTravel,
-                                    SurfaceCacheMargin);
-                    detail::ExpandBoundsForRounding(
-                            cachedBounds);
-                    detail::MovingBoundsAt(
-                            scratch, traversal) = cachedBounds;
-                    const GmVec3 lower = {
-                            cachedBounds.center.x -
-                                    cachedBounds.halfExtents.x,
-                            cachedBounds.center.y -
-                                    cachedBounds.halfExtents.y,
-                            cachedBounds.center.z -
-                                    cachedBounds.halfExtents.z,
-                    };
-                    const GmVec3 upper = {
-                            cachedBounds.center.x +
-                                    cachedBounds.halfExtents.x,
-                            cachedBounds.center.y +
-                                    cachedBounds.halfExtents.y,
-                            cachedBounds.center.z +
-                                    cachedBounds.halfExtents.z,
-                    };
-                    if (hasUnifiedMovingBounds) {
-                        unifiedLower = {
-                                fminf(unifiedLower.x, lower.x),
-                                fminf(unifiedLower.y, lower.y),
-                                fminf(unifiedLower.z, lower.z),
-                        };
-                        unifiedUpper = {
-                                fmaxf(unifiedUpper.x, upper.x),
-                                fmaxf(unifiedUpper.y, upper.y),
-                                fmaxf(unifiedUpper.z, upper.z),
-                        };
-                    } else {
-                        unifiedLower = lower;
-                        unifiedUpper = upper;
-                        hasUnifiedMovingBounds = true;
-                    }
-                }
-                GmBoxAligned unifiedMovingBounds = {
-                        detail::Scale(
-                                detail::Add(
-                                        unifiedLower,
-                                        unifiedUpper),
-                                0.5f),
-                        detail::Scale(
-                                detail::Subtract(
-                                        unifiedUpper,
-                                        unifiedLower),
-                                0.5f),
-                };
-                detail::ExpandBoundsForRounding(
-                        unifiedMovingBounds);
-                detail::StoreUnifiedMovingBounds(
-                        scratch, unifiedMovingBounds);
-            }
+    if constexpr (!TrackDiagnostics && !TriggerOnly &&
+                  (TrustedInputs || EightOrderedEllipsoids)) {
+        Status status = Status::Success;
+        if (detail::DetectNearCells<EightOrderedEllipsoids>(
+                    scene, configuration, candidate, bodyPose, scratch,
+                    scripts, status)) {
+            return status;
         }
-        if (useSurfaceCache && refreshSurfaceCache) {
-            scratch.meshCacheValid = false;
-            scratch.surfaceHitCount = 0u;
-            constexpr std::uint32_t TargetGroups[] = {1u, 3u, 4u};
-            const std::uint32_t targetGroupCount =
-                    TriggerOnly ? 1u : 3u;
-            for (std::uint32_t groupIndex = 0u;
-                 groupIndex < targetGroupCount; ++groupIndex) {
-                const std::uint32_t group = TargetGroups[groupIndex];
-                const CudaSceneAccelerationRange range =
-                        scene->accelerationGroups[group - 1u];
-                if (range.cellCount <= 1u) continue;
-                std::uint32_t cursor = 0u;
-                for (;;) {
-                    std::uint32_t index = cursor;
-#if __CUDA_ARCH__ >= 800
-                    if constexpr (WarpCoherentAcceleration) {
-                        index = __reduce_min_sync(
-                                __activemask(), index);
-                    }
-#endif
-                    if (index >= range.cellCount) break;
-                    std::uint32_t shapeMask = 0u;
-                    if (cursor == index) {
-                        const CudaSceneAccelerationCell &cell =
-                                acceleration[
-                                        range.firstCell + index];
-                        const bool intersects =
-                                detail::BoundsIntersect(
-                                        detail::
-                                                UnifiedMovingBoundsAt(
-                                                        scratch),
-                                        cell.bounds);
-                        cursor = index +
-                                (intersects
-                                         ? 1u
-                                         : cell.subtreeEntryCount);
-                        if (intersects &&
-                            cell.surfaceIndex != UINT32_MAX &&
-                            cell.surfaceIndex <
-                                    scene->surfaces.count) {
-                            for (std::uint32_t traversal = 0u;
-                                 traversal <
-                                         collisionShapeCount;
-                                 ++traversal) {
-                                if (detail::BoundsIntersect(
-                                            detail::
-                                                    MovingBoundsAt(
-                                                            scratch,
-                                                            traversal),
-                                            cell.bounds)) {
-                                    shapeMask |=
-                                            1u << traversal;
-                                }
-                            }
-                        }
-                        if (shapeMask != 0u) {
-                            if (scratch.surfaceHitCount >=
-                                SurfaceHitCapacity) {
-                                useSurfaceCache = false;
-                            } else {
-                                detail::SurfaceHitAt(
-                                        scratch,
-                                        scratch.
-                                                surfaceHitCount++) = {
-                                        cell.surfaceIndex,
-                                        shapeMask};
-                            }
-                        }
-                    }
-                    if (!useSurfaceCache) break;
-                }
-                if (!useSurfaceCache) break;
-            }
-            scratch.surfaceCacheValid = useSurfaceCache;
-            if (scratch.surfaceCacheValid) {
-                detail::BuildMeshCellCache(
-                        scene, surfaces, scratch);
-            }
-        }
-        if (useSurfaceCache) {
-#if 0
-            if constexpr (EightOrderedEllipsoids) {
-                const std::uint32_t tileStride =
-                        (scratch.stride +
-                         CudaCollisionSearchTileWidth - 1u) /
-                        CudaCollisionSearchTileWidth;
-                CudaCollisionSearchTile *const
-                        primaryShapeCollisionStorage =
-                                scratch.shapeCollisionStorage;
-                CudaCollisionSearchTile *const
-                        secondaryShapeCollisionStorage =
-                                primaryShapeCollisionStorage +
-                        static_cast<std::uint64_t>(
-                                ShapeCollisionCapacity) *
-                        tileStride;
-                for (std::uint32_t firstTraversal = 0u;
-                     firstTraversal < collisionShapeCount;
-                     firstTraversal += 2u) {
-                    std::uint32_t secondShapeCollisionCount = 0u;
-                    const std::uint32_t secondTraversal =
-                            firstTraversal + 1u;
-                    const CudaVehicleCollisionShape &firstShape =
-                            shapes[firstTraversal];
-                    const CudaVehicleCollisionShape &secondShape =
-                            shapes[secondTraversal];
-                    const GmIso4 firstShapeWorld =
-                            detail::ShapeWorldPose(
-                                    firstTraversal,
-                                    shapes,
-                                    candidate,
-                                    bodyPose);
-                    const GmIso4 secondShapeWorld =
-                            detail::ShapeWorldPose(
-                                    secondTraversal,
-                                    shapes,
-                                    candidate,
-                                    bodyPose);
-                    for (std::uint32_t hitIndex = 0u;
-                         hitIndex < scratch.surfaceHitCount;
-                         ++hitIndex) {
-                        const CudaCollisionSurfaceHit hit =
-                                detail::SurfaceHitAt(
-                                        scratch, hitIndex);
-                        if ((hit.shapeMask &
-                             ((1u << firstTraversal) |
-                              (1u << secondTraversal))) == 0u) {
-                            continue;
-                        }
-                        const CudaSceneSurface &surface =
-                                surfaces[hit.surfaceIndex];
-                        const CudaCollisionMeshRange range =
-                                detail::MeshRangeAt(
-                                        scratch, hitIndex);
-                        const bool firstEnabled =
-                                (hit.shapeMask &
-                                 (1u << firstTraversal)) != 0u;
-                        const bool secondEnabled =
-                                (hit.shapeMask &
-                                 (1u << secondTraversal)) != 0u;
-                        if (scratch.meshCacheValid &&
-                            firstEnabled &&
-                            secondEnabled) {
-                            detail::EllipsoidMeshPairCached(
-                                    scene,
-                                    configuration,
-                                    surface,
-                                    hit.surfaceIndex,
-                                    surface.actorIndex,
-                                    firstShape,
-                                    firstTraversal,
-                                    firstShapeWorld,
-                                    secondShape,
-                                    secondTraversal,
-                                    secondShapeWorld,
-                                    primaryShapeCollisionStorage,
-                                    secondaryShapeCollisionStorage,
-                                    &secondShapeCollisionCount,
-                                    scratch,
-                                    range.first,
-                                    range.count);
-                            if (scratch.overflow) {
-                                return Status::Overflow;
-                            }
-                            continue;
-                        }
-                        if (firstEnabled) {
-                            if (scratch.meshCacheValid) {
-                                detail::EllipsoidMesh<false, true>(
-                                        scene,
-                                        configuration,
-                                        surface,
-                                        hit.surfaceIndex,
-                                        surface.actorIndex,
-                                        firstShape,
-                                        firstTraversal,
-                                        firstShapeWorld,
-                                        scratch,
-                                        range.first,
-                                        range.count);
-                            } else {
-                                detail::EllipsoidMesh<false>(
-                                        scene,
-                                        configuration,
-                                        surface,
-                                        hit.surfaceIndex,
-                                        surface.actorIndex,
-                                        firstShape,
-                                        firstTraversal,
-                                        firstShapeWorld,
-                                        scratch);
-                            }
-                        }
-                        if (secondEnabled) {
-                            const std::uint32_t
-                                    firstShapeCollisionCount =
-                                            scratch.
-                                                    shapeCollisionCount;
-                            scratch.shapeCollisionStorage =
-                                    secondaryShapeCollisionStorage;
-                            scratch.shapeCollisionCount =
-                                    secondShapeCollisionCount;
-                            if (scratch.meshCacheValid) {
-                                detail::EllipsoidMesh<false, true>(
-                                        scene,
-                                        configuration,
-                                        surface,
-                                        hit.surfaceIndex,
-                                        surface.actorIndex,
-                                        secondShape,
-                                        secondTraversal,
-                                        secondShapeWorld,
-                                        scratch,
-                                        range.first,
-                                        range.count);
-                            } else {
-                                detail::EllipsoidMesh<false>(
-                                        scene,
-                                        configuration,
-                                        surface,
-                                        hit.surfaceIndex,
-                                        surface.actorIndex,
-                                        secondShape,
-                                        secondTraversal,
-                                        secondShapeWorld,
-                                        scratch);
-                            }
-                            secondShapeCollisionCount =
-                                    scratch.shapeCollisionCount;
-                            scratch.shapeCollisionStorage =
-                                    primaryShapeCollisionStorage;
-                            scratch.shapeCollisionCount =
-                                    firstShapeCollisionCount;
-                        }
-                        if (scratch.overflow) {
-                            return Status::Overflow;
-                        }
-                    }
-                    detail::MergeShapeContacts(scratch);
-                    scratch.shapeCollisionStorage =
-                            secondaryShapeCollisionStorage;
-                    scratch.shapeCollisionCount =
-                            secondShapeCollisionCount;
-                    detail::MergeShapeContacts(scratch);
-                    scratch.shapeCollisionStorage =
-                            primaryShapeCollisionStorage;
-                    if (scratch.overflow) {
-                        return Status::Overflow;
-                    }
-                }
-                detail::SortForResponse(scratch, scene);
-                return Status::Success;
-            }
-#endif
-            for (std::uint32_t traversal = 0u;
-                 traversal < collisionShapeCount;
-                 ++traversal) {
-                const std::uint32_t shapeIndex = traversal;
-                const CudaVehicleCollisionShape &shape =
-                        shapes[shapeIndex];
-                const GmIso4 shapeWorld = detail::ShapeWorldPose(
-                        shapeIndex, shapes,
-                        candidate, bodyPose);
-                for (std::uint32_t hitIndex = 0u;
-                     hitIndex < scratch.surfaceHitCount;
-                     ++hitIndex) {
-                    const CudaCollisionSurfaceHit hit =
-                            detail::SurfaceHitAt(
-                                    scratch, hitIndex);
-                    if ((hit.shapeMask &
-                         (1u << traversal)) == 0u) {
-                        continue;
-                    }
-                    const CudaSceneSurface &surface =
-                            surfaces[hit.surfaceIndex];
-                    if constexpr (Scripts::Runs) {
-                        typename Scripts::BlockPlace place;
-                        if (scripts.FindBlock(surface.actorIndex, place)) {
-                            if (!place.collides) continue;
-                            if (place.moved &&
-                                detail::Moves(scene, hit.surfaceIndex)) {
-                                const Status status =
-                                        detail::PlacedSurfaceContacts<false>(
-                                                scene, configuration,
-                                                hit.surfaceIndex, shape,
-                                                shapeIndex, shapeWorld,
-                                                place.location, scratch);
-                                if (status != Status::Success) return status;
-                                continue;
-                            }
-                        }
-                    }
-                    if (detail::Moves(scene, hit.surfaceIndex)) {
-                        if (!detail::MeetsMover(
-                                    scene, surface, candidate)) {
-                            continue;
-                        }
-                        const Status status =
-                                detail::MovingSurfaceContacts<false>(
-                                        scene, configuration,
-                                        hit.surfaceIndex, shape,
-                                        shapeIndex, shapeWorld,
-                                        candidate.raceClips.blockClockMs,
-                                        scratch);
-                        if (status != Status::Success) return status;
-                        continue;
-                    }
-                    if (surface.type !=
-                        static_cast<std::uint32_t>(
-                                GmSurf::EGmSurfType::Mesh)) {
-                        return Status::UnsupportedGeometry;
-                    }
-                    const bool sphere =
-                            !EightOrderedEllipsoids &&
-                            shape.surfaceType ==
-                                    static_cast<std::uint32_t>(
-                                            GmSurf::EGmSurfType::Sphere);
-                    if (scratch.meshCacheValid) {
-                        const CudaCollisionMeshRange range =
-                                detail::MeshRangeAt(
-                                        scratch, hitIndex);
-                        if (sphere) {
-                            detail::SphereMesh<false, true>(
-                                    scene, configuration, surface,
-                                    hit.surfaceIndex,
-                                    surface.actorIndex,
-                                    shape, shapeIndex,
-                                    shapeWorld,
-                                    scratch, range.first,
-                                    range.count);
-                        } else {
-                            detail::EllipsoidMesh<false, true>(
-                                    scene, configuration, surface,
-                                    hit.surfaceIndex,
-                                    surface.actorIndex,
-                                    shape, shapeIndex,
-                                    shapeWorld,
-                                    scratch, range.first,
-                                    range.count);
-                        }
-                    } else if (sphere) {
-                        detail::SphereMesh<false>(
-                                scene, configuration, surface,
-                                hit.surfaceIndex,
-                                surface.actorIndex,
-                                shape, shapeIndex,
-                                shapeWorld,
-                                scratch);
-                    } else {
-                        detail::EllipsoidMesh<false>(
-                                scene, configuration, surface,
-                                hit.surfaceIndex,
-                                surface.actorIndex,
-                                shape, shapeIndex,
-                                shapeWorld,
-                                scratch);
-                    }
-                    if (scratch.overflow) {
-                        return Status::Overflow;
-                    }
-                }
-                detail::MergeShapeContacts(scratch);
-                if (scratch.overflow) {
-                    return Status::Overflow;
-                }
-            }
-            detail::SortForResponse(scratch, scene);
-            return scratch.overflow
-                    ? Status::Overflow
-                    : Status::Success;
-        }
+        detail::Clear<false>(scratch);
     }
 
     const std::uint32_t collisionShapeCount =
@@ -2801,6 +2591,7 @@ __device__ inline Status Detect(
         detail::MergeShapeContacts(scratch);
         if (scratch.overflow) return Status::Overflow;
     }
+    detail::FinishMerging(scratch);
     detail::SortForResponse(scratch, scene);
     if (scratch.overflow) return Status::Overflow;
     return Status::Success;
