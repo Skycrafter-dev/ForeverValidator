@@ -1416,6 +1416,9 @@ void ReplaySimulationRuntime::RecordTick(ReplayTickRecorder &recorder) {
     tick.carScale = CarScale();
     tick.carNumber = CarNumber();
     tick.respawnCount = recorder.respawnCount;
+    if (recorder.keepsConditions) {
+        recorder.conditions[index] = {CurrentConditionState(), StuntsScore()};
+    }
     for (const ReplayAcceptedCheckpointEvent &event :
          state.race.AcceptedCheckpointEvents()) {
         recorder.events.push_back({index, event});
@@ -1503,7 +1506,8 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         state.world.SetSimulationTimeOfCurrent(tick);
         // Clips look at the car's body after every tick.
         const bool isSeen = count - done <= SeenTicks ||
-                            stuntFrames.has_value() || hasClips;
+                            stuntFrames.has_value() || hasClips ||
+                            (recorder != nullptr && recorder->keepsConditions);
         bool goesOn = state.world.Zone().PhysicsStep2OptimizedCpuPlain(
                 *state.optimizedCpuStaticTransforms,
                 state.optimizedCpuVehicleForces,

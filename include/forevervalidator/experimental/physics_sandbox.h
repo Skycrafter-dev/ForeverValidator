@@ -1183,6 +1183,12 @@ public:
     ~PhysicsSandboxTicks();
 
     std::size_t Size() const noexcept;
+    // Whether the ticks to come keep the car's condition, too (a little
+    // slower). Read then also puts these into a state: the car's freeWheeling,
+    // lateralContact, sliding, gear, rpm, turningRate, turboType,
+    // turboBoostFactor, burnoutPhase, wheelContact, wheelSliding and
+    // wheelSurface, and stuntsScore.
+    void KeepCarCondition(bool keeps);
     // Puts into a state what the tick has of it: tick, timeMs, the car's
     // position, rotation, linearSpeed, angularSpeed, force, torque and
     // localSpeed, body, accelerate, brake, steering, checkpointsCollected,

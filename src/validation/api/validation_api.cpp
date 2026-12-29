@@ -3161,6 +3161,21 @@ void WriteDrive(PhysicsSandboxStateView &view, const ReplayDynaFrameState &frame
                  ToPublicVector(frame.rotation.basisZ), ToPublicVector(frame.position)};
 }
 
+void WriteCondition(PhysicsSandboxStateView &view, const CSceneVehicleCar::SConditionState &condition) {
+    view.car.freeWheeling = condition.freeWheeling;
+    view.car.lateralContact = condition.lateralContact;
+    view.car.sliding = condition.sliding;
+    view.car.gear = condition.gear;
+    view.car.rpm = condition.rpm;
+    view.car.turningRate = condition.turningRate;
+    view.car.turboType = condition.turboType;
+    view.car.turboBoostFactor = condition.turboBoostFactor;
+    view.car.burnoutPhase = condition.burnoutPhase;
+    view.car.wheelContact = condition.wheelGroundContact;
+    view.car.wheelSliding = condition.wheelSliding;
+    view.car.wheelSurface = condition.wheelSurface;
+}
+
 PhysicsSandboxAcceptedCheckpointEvent ToPublicEvent(
         const ReplayAcceptedCheckpointEvent &event, std::uint64_t tick, std::uint64_t timeMs) {
     return {event.checkpointSlot, event.checkpointIndex, event.lap, event.eventIndex, tick, timeMs, event.finish};
@@ -5445,6 +5460,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
 
 struct PhysicsSandboxTicks::Impl {
     ReplayTickRecorder recorder;
+    bool keepsConditions = false;
     // Before the first of the ticks.
     std::uint64_t tick = 0u;
     std::uint32_t tickDurationMs = 0u;
@@ -5478,12 +5494,24 @@ void PhysicsSandboxTicks::Read(std::size_t index, PhysicsSandboxStateView &state
         state.finishTime.reset();
         state.finishTimeMs.reset();
     }
+    if (recorder.keepsConditions) {
+        const ReplayTickRecorder::Condition &condition = recorder.conditions[index];
+        WriteCondition(state, condition.car);
+        state.stuntsScore = condition.stuntsScore;
+    }
     state.acceptedCheckpointEvents.clear();
     for (const ReplayTickRecorder::Event &event : recorder.events) {
         if (event.tick == index) {
             state.acceptedCheckpointEvents.push_back(ToPublicEvent(event.event, state.tick, state.timeMs));
         }
     }
+}
+
+void PhysicsSandboxTicks::KeepCarCondition(bool keeps) {
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+    }
+    impl_->keepsConditions = keeps;
 }
 
 bool PhysicsSandboxTicks::ReadCar(std::size_t index, Vector3 &position,
@@ -5515,6 +5543,7 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
             ticks.impl_ = std::make_unique<PhysicsSandboxTicks::Impl>();
         }
         PhysicsSandboxTicks::Impl &kept = *ticks.impl_;
+        kept.recorder.keepsConditions = kept.keepsConditions;
         kept.recorder.Begin(count);
         kept.tick = impl_->cursor - impl_->prestartTicks;
         kept.tickDurationMs = impl_->options.tickDurationMs;

@@ -2,6 +2,7 @@
 #define TMNF_VALIDATOR_REPLAY_TICK_RECORDER_H
 
 #include "engine/game/trackmania_race.h"
+#include "engine/scene/scene_vehicle_car.h"
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_dyna_frame_state.h"
 
@@ -33,6 +34,9 @@ struct ReplayTickRecorder {
         if (ticks.size() < count) {
             ticks.resize(count);
         }
+        if (keepsConditions && conditions.size() < count) {
+            conditions.resize(count);
+        }
         size = 0u;
         events.clear();
         finishTimeMs.reset();
@@ -43,6 +47,13 @@ struct ReplayTickRecorder {
     std::vector<Tick> ticks;
     std::size_t size = 0u;
     std::vector<Event> events;
+    // What the ticks leave of the car but its drive, one for each, if wanted.
+    struct Condition {
+        CSceneVehicleCar::SConditionState car{};
+        std::optional<std::uint32_t> stuntsScore;
+    };
+    bool keepsConditions = false;
+    std::vector<Condition> conditions;
     // Until now, for the ticks to come.
     std::uint32_t respawnCount = 0u;
     // Of the first tick that has the race completed.
