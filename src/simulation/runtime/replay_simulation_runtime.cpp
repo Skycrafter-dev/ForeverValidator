@@ -930,8 +930,13 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     for (const CHmsCorpus *const finish : state.finishBodies) {
         // One without shapes meets nothing.
         if (const auto *const tree = finish->CollisionTree()) {
+            // Where the zone puts the shapes of a block with a size of its own.
+            const std::optional<ScaledCorpusLocation> &scaled =
+                    finish->ScaledLocation();
             tree->GetTransformedCollisionBox(
-                    *finish->LocationIso(), state.finishBoxes.emplace_back());
+                    scaled.has_value() ? scaled->location
+                                       : *finish->LocationIso(),
+                    state.finishBoxes.emplace_back());
         }
     }
 
