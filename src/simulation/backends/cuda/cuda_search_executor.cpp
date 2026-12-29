@@ -33,7 +33,8 @@ CudaSearchExecutor &CudaSearchExecutor::operator=(
 
 std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         const CudaSearchExecutorConfiguration &,
-        std::string *diagnostic) noexcept {
+        std::string *diagnostic,
+        std::unique_ptr<CudaSearchExecutor>) noexcept {
     if (diagnostic != nullptr) {
         *diagnostic =
                 "CUDA search is unavailable in a CPU-only build";

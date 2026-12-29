@@ -1124,6 +1124,14 @@ struct PhysicsSandboxCudaSearchMetrics {
     // Conservative reservation bound, excluding fixed shared scene buffers.
     // Zero means the backend requires measured capacity-growth estimates.
     std::uint64_t reservationBytesPerCandidate = 0u;
+    // How residentDeviceBytes grows with the session's batch capacity (exact
+    // physics on CUDA and HIP; else 0, not told): so much for each candidate,
+    // and scratch memory for each lane. A session has as many lanes as
+    // candidates, but no more than mostLanes.
+    std::uint64_t bytesPerCandidate = 0u;
+    std::uint64_t bytesPerLane = 0u;
+    std::uint32_t lanes = 0u;
+    std::uint32_t mostLanes = 0u;
     // Twin CPU search only (zero on GPU backends): thread-summed host time
     // per stage, simulated ticks, and the FV re-check of a new best.
     double hostGenerationMilliseconds = 0.0;
@@ -1358,7 +1366,8 @@ CreatePhysicsSandboxCudaSearchSession(
 // A search whose best became its baseline: the session
 // CreatePhysicsSandboxCudaSearchSession makes for the sandbox (its inputs now
 // the promoted best's), made from `previous`. An approximate (twin) session
-// keeps its compiled world, threads and device buffers; any other is closed,
+// keeps its compiled world, threads and device buffers; an exact one on CUDA
+// or HIP leaves its device memory to the new one; any other is closed,
 // then made anew.
 PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
 PromotePhysicsSandboxCudaSearchSession(

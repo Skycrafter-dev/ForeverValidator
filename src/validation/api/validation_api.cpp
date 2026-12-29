@@ -6027,6 +6027,10 @@ PhysicsSandboxCudaSearchSession::Impl::Convert(
     result.metrics.residentDeviceBytes =
             execution.residentDeviceBytes;
     result.metrics.reservationBytesPerCandidate = execution.reservationBytesPerCandidate;
+    result.metrics.bytesPerCandidate = execution.bytesPerCandidate;
+    result.metrics.bytesPerLane = execution.bytesPerLane;
+    result.metrics.lanes = execution.lanes;
+    result.metrics.mostLanes = execution.mostLanes;
     result.metrics.mutationDeviceBytes =
             execution.mutationDeviceBytes;
     result.metrics.candidateInputDeviceBytes =
@@ -6416,9 +6420,12 @@ PromotePhysicsSandboxCudaSearchSession(
     try {
         const bool useTwin = configuration.twin.has_value();
         PhysicsSandboxCudaSearchSession previousSession(std::move(previous));
-        // only a twin session carries over; any other is closed before one is made
+        // a twin session carries over; of an exact one on CUDA or HIP its device memory does
+        // (closed as the new one is made); any other is closed before one is made
         const bool keepPrevious = useTwin && previousSession.impl_ && previousSession.impl_->twinExecutor;
-        if (!keepPrevious) previousSession.impl_.reset();
+        const bool sameBackend = !useTwin && previousSession.impl_ && sandbox.impl_ &&
+                previousSession.impl_->backend == sandbox.impl_->options.backend;
+        if (!keepPrevious && !sameBackend) previousSession.impl_.reset();
         if (!sandbox.impl_ || !sandbox.impl_->loaded ||
             !sandbox.impl_->session ||
             (!useTwin &&
@@ -7092,18 +7099,21 @@ PromotePhysicsSandboxCudaSearchSession(
                         std::move(internal), std::move(twinSource), &diagnostic);
             }
         } else if (useVulkan) {
+            previousSession.impl_.reset();
             vulkanExecutor = source.session->CreateVulkanSearchExecutor(
                     std::move(internal), source.cursor, &diagnostic);
         } else if (useHip) {
 #if FOREVERVALIDATOR_HAS_HIP
             hipExecutor = source.session->CreateHipSearchExecutor(
-                    std::move(internal), source.cursor, &diagnostic);
+                    std::move(internal), source.cursor, &diagnostic,
+                    previousSession.impl_ ? std::move(previousSession.impl_->hipExecutor) : nullptr);
 #else
             diagnostic = "HIP support is not compiled into this build";
 #endif
         } else {
             executor = source.session->CreateCudaSearchExecutor(
-                    std::move(internal), source.cursor, &diagnostic);
+                    std::move(internal), source.cursor, &diagnostic,
+                    previousSession.impl_ ? std::move(previousSession.impl_->executor) : nullptr);
         }
         if (!executor && !vulkanExecutor && !twinExecutor
 #if FOREVERVALIDATOR_HAS_HIP

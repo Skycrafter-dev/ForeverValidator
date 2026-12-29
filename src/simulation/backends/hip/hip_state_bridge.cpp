@@ -194,6 +194,10 @@ CudaSearchBatchExecution ToCudaResult(
             source.simulationActiveBlocksPerMultiprocessor;
     result.simulationTheoreticalOccupancy =
             source.simulationTheoreticalOccupancy;
+    result.bytesPerCandidate = source.bytesPerCandidate;
+    result.bytesPerLane = source.bytesPerLane;
+    result.lanes = source.lanes;
+    result.mostLanes = source.mostLanes;
     result.diagnostic = source.diagnostic;
     return result;
 }
