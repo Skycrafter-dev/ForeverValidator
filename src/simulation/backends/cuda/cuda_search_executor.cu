@@ -6354,9 +6354,13 @@ struct CudaSearchExecutor::Impl {
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
         if (FOREVERVALIDATOR_SEARCH_POOL == 0) return candidates;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                candidates, static_cast<std::uint64_t>(ResidentBlocks()) *
-                                    SimulationBlockSize));
+        // (whole blocks: the last one, too, takes blocks full of candidates)
+        const std::uint64_t blocks = (static_cast<std::uint64_t>(candidates) +
+                                      SimulationBlockSize - 1u) /
+                SimulationBlockSize;
+        return static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(blocks, ResidentBlocks()) *
+                SimulationBlockSize);
     }
 
     // How many times the GPU's fill of blocks a launch of so many is.
