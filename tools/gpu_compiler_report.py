@@ -483,7 +483,7 @@ class Hip:
         for block in re.split(r"\n  - \.a", text[at:])[1:]:
             get = lambda key: (re.search(r"\n    \." + key + r":\s*'?([^\s']+)", "\n" + block) or [None, "0"])[1]
             name = get("name")
-            if name == "0" or not self.o.wants(engine, name.replace("Hip", "Cuda")):
+            if name == "0" or "rocprim" in name or not self.o.wants(engine, name.replace("Hip", "Cuda")):
                 continue
             size = re.search(r"\.size\s+" + re.escape(name) + r",", text)
             code = re.search(re.escape(name) + r"\.codeLenInByte|codeLenInByte = (\d+)", text[text.find("\n" + name + ":"):])
