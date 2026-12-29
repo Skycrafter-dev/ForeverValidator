@@ -1073,7 +1073,8 @@ __device__ std::uint32_t GenerateOne(const GenParams &P, std::uint64_t candidate
             normalized = true;
         }
     }
-    std::uint32_t mutations = P.baseline ? 0u : device_extract::EffectiveChangeCount(base, baseCount, events, eventCount);
+    device_extract::FirstChange firstChange;   // (the exact search's; the Twin finds its own)
+    std::uint32_t mutations = P.baseline ? 0u : device_extract::EffectiveChangeCount(base, baseCount, events, eventCount, &firstChange);
     if (!P.baseline && eventCount != baseCount) mutations += P.tailCount;
     *mutationCount = mutations;
     return eventCount;

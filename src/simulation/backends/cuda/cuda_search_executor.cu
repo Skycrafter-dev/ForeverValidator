@@ -4467,10 +4467,7 @@ constexpr std::uint32_t ResumeWords() {
     return static_cast<std::uint32_t>((sizeof(T) + 3u) / 4u);
 }
 
-// The parts of a candidate's state its later ticks read: all of it but the
-// entries of its stunt events and replacement overflow (a search only appends
-// stunt events and keeps no candidate's state; the overflow is the winner
-// capture's).
+// A candidate's state, all of it.
 template <typename Record>
 __device__ void TransferSearchState(
         Record &record, CudaCandidatePhysicsState &state) {
@@ -4479,20 +4476,17 @@ __device__ void TransferSearchState(
 
 template <typename Record>
 __device__ void TransferSearchState(
-        Record &record, CudaCandidateState &state) {
+        Record &record, CudaSearchStuntState &state) {
     record.Transfer(static_cast<CudaCandidatePhysicsState &>(state));
-    record.Transfer(state.vehiclePassthrough);
     record.Transfer(state.stunts);
     record.Transfer(state.stuntEvents.count);
-    record.Transfer(state.collisionReplacementOverflow.count);
 }
 
 template <typename State>
 constexpr std::uint32_t SearchStateResumeWords() {
-    if constexpr (std::is_same_v<State, CudaCandidateState>) {
+    if constexpr (std::is_same_v<State, CudaSearchStuntState>) {
         return ResumeWords<CudaCandidatePhysicsState>() +
-                ResumeWords<CudaVehiclePassthroughState>() +
-                ResumeWords<CudaStuntState>() + 2u;
+                ResumeWords<CudaStuntState>() + 1u;
     } else {
         return ResumeWords<State>();
     }
@@ -4575,8 +4569,7 @@ __device__ void TransferCaptureLoop(
 }
 
 // A candidate's state before it is made: from the branch, or for a resumed
-// candidate from its record alone (not copying the branch's first: with
-// stunts, its 48 KB of stunt events).
+// candidate from its record alone (not copying the branch's first).
 template <typename State>
 union SearchStateStorage {
     __device__ SearchStateStorage() {}
@@ -4587,11 +4580,31 @@ template <typename State, bool SimulateStunts>
 __device__ State LoadSearchState(
         const CudaCandidateState *branchState) {
     if constexpr (SimulateStunts) {
-        return *branchState;
+        return State{static_cast<const CudaCandidatePhysicsState &>(
+                             *branchState),
+                     branchState->stunts,
+                     {branchState->stuntEvents.count}};
     } else {
         return static_cast<const CudaCandidatePhysicsState &>(
                 *branchState);
     }
+}
+
+// Between the winner's state while it is driven and the captured one, which
+// has the stunt events from the start.
+__device__ CudaCaptureState LoadCaptureState(CudaCandidateState &captured) {
+    return CudaCaptureState{
+            static_cast<const CudaCandidatePhysicsState &>(captured),
+            captured.vehiclePassthrough, captured.stunts,
+            {captured.stuntEvents.count, captured.stuntEvents.values}};
+}
+
+__device__ void StoreCaptureState(
+        const CudaCaptureState &state, CudaCandidateState &captured) {
+    static_cast<CudaCandidatePhysicsState &>(captured) = state;
+    captured.vehiclePassthrough = state.vehiclePassthrough;
+    captured.stunts = state.stunts;
+    captured.stuntEvents.count = state.stuntEvents.count;
 }
 
 // The blocks of a batch's candidates, taken one after the other by the
@@ -4698,6 +4711,10 @@ __global__ __launch_bounds__(
     // candidate's inputs and results.
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ std::uint32_t block;
+    __shared__ std::uint32_t paused;
+    // (a candidate of this block's ran in this launch)
+    __shared__ std::uint32_t worked;
     const auto simulate = [&](const std::uint32_t lane) -> bool {
     const std::uint32_t slot =
             snapshots.count == 0u ? lane : snapshots.order[lane];
@@ -4712,6 +4729,7 @@ __global__ __launch_bounds__(
         if (progress == ResumeOver) return false;
         resumed = progress == ResumePaused;
     }
+    worked = 1u;
     const std::uint64_t candidateId = firstCandidateId + slot;
     const CudaSearchInputEvent *events =
             candidateEvents == nullptr
@@ -5249,18 +5267,19 @@ __global__ __launch_bounds__(
     return false;
     };
 
-    __shared__ std::uint32_t block;
-    __shared__ std::uint32_t paused;
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
+            if (first) worked = 0u;
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
             } else if (!first &&
                        (paused != 0u ||
-                        (limits.time != 0u &&
+                        (limits.time != 0u && worked != 0u &&
                          SliceTimer() - started >= limits.time))) {
-                // (others may be left that no block has taken)
+                // (others may be left that no block has taken. One that has
+                // only seen finished candidates goes on: so a launch with
+                // none left sees them all and says so)
                 if (paused != 0u ||
                     *reinterpret_cast<volatile std::uint32_t *>(pool.taken) -
                                     *pool.takenBefore < pool.blocks) {
@@ -5718,10 +5737,10 @@ __global__ void CaptureSearchWinnerStateKernel(
             shapeCapacity};
     candidateScratch.responseOrderStorage =
             responseOrderScratch;
-    // (one copy: a conditional of the two states copies one more)
-    const CudaCandidateState *startState =
-            resumed ? capturedWinnerState : branchState;
-    CudaCandidateState state = *startState;
+    if (!resumed) {
+        *capturedWinnerState = *branchState;
+    }
+    CudaCaptureState state = LoadCaptureState(*capturedWinnerState);
     state.candidateId =
             static_cast<std::uint32_t>(winner.candidateId);
     DeviceControlState controlState = *mutableBoundaryControls;
@@ -5744,7 +5763,7 @@ __global__ void CaptureSearchWinnerStateKernel(
             (ran >= limits.ticks ||
              (limits.time != 0u &&
               SliceTimer() - started >= limits.time))) {
-            *capturedWinnerState = state;
+            StoreCaptureState(state, *capturedWinnerState);
             ResumeRecord<true> record(resumeWords, 1u, 0u);
             TransferCaptureLoop(
                     record, tickIndex, candidateScratch, inputCursor,
@@ -5850,7 +5869,7 @@ __global__ void CaptureSearchWinnerStateKernel(
     }
     cuda::collision::detail::CaptureReplacementOverflow(
             candidateScratch,
-            state.collisionReplacementOverflow);
+            capturedWinnerState->collisionReplacementOverflow);
     if (finishRefinements != nullptr &&
         finishRefinements[slot].present) {
         const forevervalidator::FinishTimeEstimate &finishTime =
@@ -5861,7 +5880,7 @@ __global__ void CaptureSearchWinnerStateKernel(
                 finishTime.upperBoundNs,
                 finishTime.estimatedNs};
     }
-    *capturedWinnerState = state;
+    StoreCaptureState(state, *capturedWinnerState);
     for (std::uint32_t i = 0u; i < scoringFieldCount; ++i) {
         const auto source = scoringFields[i];
         // The API admits only current car fields, so no search-clock or
@@ -6009,11 +6028,11 @@ const void *CudaScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
         return eightOrderedEllipsoids
                 ? reinterpret_cast<const void *>(
                           SimulateSearchCandidatesKernel<
-                                  CudaCandidateState, true, Handling, true,
+                                  CudaSearchStuntState, true, Handling, true,
                                   true>)
                 : reinterpret_cast<const void *>(
                           SimulateSearchCandidatesKernel<
-                                  CudaCandidateState, true, Handling, false,
+                                  CudaSearchStuntState, true, Handling, false,
                                   true>);
     }
     return eightOrderedEllipsoids
@@ -6476,7 +6495,7 @@ struct CudaSearchExecutor::Impl {
                         configuration.maximumEventCount)};
     }
 
-    // The candidates' states carry stunts (CudaCandidateState).
+    // The candidates' states carry stunts (CudaSearchStuntState).
     bool SimulatesStunts() const {
         if (!configuration.branchState.stuntsEnabled) return false;
         if (configuration.evaluator.kind != CudaSearchEvaluatorKind::FinishTime) return true;
@@ -6542,7 +6561,7 @@ struct CudaSearchExecutor::Impl {
         }
         return candidates *
                 (SimulatesStunts()
-                         ? SimulationResumeWords<CudaCandidateState>()
+                         ? SimulationResumeWords<CudaSearchStuntState>()
                          : SimulationResumeWords<CudaCandidatePhysicsState>());
     }
 
@@ -6559,7 +6578,7 @@ struct CudaSearchExecutor::Impl {
         if (SimulatesStunts()) {
             return reinterpret_cast<const void *>(
                     SimulateSearchCandidatesKernel<
-                            CudaCandidateState,
+                            CudaSearchStuntState,
                             true,
                             Handling,
                             EightOrderedEllipsoids,
@@ -7209,7 +7228,7 @@ struct CudaSearchExecutor::Impl {
 
     std::uint32_t SimulationRecordWords() const {
         return SimulatesStunts()
-                ? SimulationResumeWords<CudaCandidateState>()
+                ? SimulationResumeWords<CudaSearchStuntState>()
                 : SimulationResumeWords<CudaCandidatePhysicsState>();
     }
 

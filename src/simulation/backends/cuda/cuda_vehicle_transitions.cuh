@@ -157,28 +157,33 @@ __device__ inline void ResetWheelSnapshot(State &state) {
     state.visualRotation = IdentityMatrix();
 }
 
-__device__ inline void ResetPassthroughFrames(
-        CudaCandidatePhysicsState &) {}
+// (only some of the states have the passthrough's)
+template <typename Candidate, typename = void>
+struct HasPassthrough : std::false_type {};
+template <typename Candidate>
+struct HasPassthrough<Candidate, std::void_t<decltype(std::declval<Candidate &>().vehiclePassthrough)>>
+    : std::true_type {};
 
-__device__ inline void ResetPassthroughFrames(
-        CudaCandidateState &candidate) {
-    ResetFrame(candidate.vehiclePassthrough.asyncCurrent);
-    ResetFrame(candidate.vehiclePassthrough.asyncPrevious);
+template <typename Candidate>
+__device__ inline void ResetPassthroughFrames(Candidate &candidate) {
+    if constexpr (HasPassthrough<Candidate>::value) {
+        ResetFrame(candidate.vehiclePassthrough.asyncCurrent);
+        ResetFrame(candidate.vehiclePassthrough.asyncPrevious);
+    }
 }
 
-__device__ inline void ResetPassthroughWheels(
-        CudaCandidatePhysicsState &) {}
-
-__device__ inline void ResetPassthroughWheels(
-        CudaCandidateState &candidate) {
-    for (std::uint32_t index = 0u;
-         index < facts::WheelCount(candidate.vehicle); ++index) {
-        ResetWheelSnapshot(
-                candidate.vehiclePassthrough.
-                        wheels[index].previousAsync);
-        ResetWheelSnapshot(
-                candidate.vehiclePassthrough.
-                        wheels[index].currentAsync);
+template <typename Candidate>
+__device__ inline void ResetPassthroughWheels(Candidate &candidate) {
+    if constexpr (HasPassthrough<Candidate>::value) {
+        for (std::uint32_t index = 0u;
+             index < facts::WheelCount(candidate.vehicle); ++index) {
+            ResetWheelSnapshot(
+                    candidate.vehiclePassthrough.
+                            wheels[index].previousAsync);
+            ResetWheelSnapshot(
+                    candidate.vehiclePassthrough.
+                            wheels[index].currentAsync);
+        }
     }
 }
 
