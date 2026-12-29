@@ -376,8 +376,10 @@ __device__ __forceinline__ bool Round(const Pair &value, float *result) {
 }
 
 // angle = quarters * pi/2 + the pair. Not for angles beyond LargestAngle nor
-// for those next to a multiple of pi/2 (but 0).
-constexpr float LargestAngle = 64.0f;
+// for those next to a multiple of pi/2 (but 0). Every float was tried: up to 32
+// all sines, cosines and arcsines are those of the binary64 way (of the angles
+// from there to 64, +-49.4946 is not).
+constexpr float LargestAngle = 32.0f;
 constexpr float NextToQuarter = 0.00390625f;
 
 __device__ __forceinline__ bool Reduce(

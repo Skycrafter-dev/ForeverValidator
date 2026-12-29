@@ -68,6 +68,7 @@ template <
         CudaHandlingSpecialization Handling =
                 CudaHandlingSpecialization::Generic,
         bool Seen = true,
+        bool CountsContacts = Seen,
         typename Scratch = collision::CudaCollisionScratch,
         typename ContactCheckObserver = NoContactCheckObserver,
         typename Scripts = const race_scripts::NoRaceScripts>
@@ -109,7 +110,8 @@ __device__ inline Status CollisionSubstep(
                         TrackCollisionDiagnostics,
                         TrustedInputs,
                         CompactReplacements,
-                        Seen>(
+                        Seen,
+                        CountsContacts>(
                         scene, configuration, candidate, scratch, scripts);
     }
     if (collisionStatus != collision::Status::Success) {
@@ -123,6 +125,8 @@ __device__ inline Status CollisionSubstep(
     return Status::Success;
 }
 
+// CountsStunts: the stunts follow each tick. Without output snapshots they get
+// what they read of them, and no more.
 template <
         bool TrackCollisionDiagnostics = true,
         bool ReuseWheelPassInvariants = false,
@@ -133,6 +137,7 @@ template <
         bool WriteOutputSnapshots = true,
         CudaHandlingSpecialization Handling =
                 CudaHandlingSpecialization::Generic,
+        bool CountsStunts = false,
         typename Scratch = collision::CudaCollisionScratch,
         typename ContactCheckObserver = NoContactCheckObserver,
         typename Scripts = const race_scripts::NoRaceScripts>
@@ -142,7 +147,10 @@ __device__ inline Status Step(
         CudaCandidatePhysicsState &candidate,
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        bool keepsTickStart = true) {
+    // keepsTickStart: whether somebody reads body.temporary, the state that the
+    // tick began with.
     constexpr bool Seen = !FOREVERVALIDATOR_GPU_SEARCH_UNSEEN ||
             WriteOutputSnapshots || Scripts::Runs;
     const float dt =
@@ -164,7 +172,8 @@ __device__ inline Status Step(
     if (candidate.body.dynamicActive) {
         if constexpr (Seen) {
             candidate.body.temporary = candidate.body.current;
-        } else {
+        } else if (CountsStunts || keepsTickStart ||
+                   configuration->raceClips.setupCount != 0u) {
             CopyMotion(candidate.body.current, candidate.body.temporary);
         }
         const GmVec3 &linear =
@@ -200,7 +209,8 @@ __device__ inline Status Step(
                                 EightOrderedEllipsoids,
                                 WarpCoherentAcceleration,
                                 Handling,
-                                Seen>(
+                                Seen,
+                                Seen || CountsStunts>(
                                 scene, configuration, candidate,
                                 split, scratch, observer, scripts,
                                 count == substeps - 1u);
@@ -217,7 +227,8 @@ __device__ inline Status Step(
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration,
                         Handling,
-                        Seen>(
+                        Seen,
+                        Seen || CountsStunts>(
                         scene, configuration, candidate,
                         remaining, scratch, observer, scripts,
                         substeps == 1u);
@@ -227,8 +238,9 @@ __device__ inline Status Step(
         if constexpr (Seen) {
             candidate.body.write = candidate.body.temporary;
         } else {
-            // (magnets and a change of the car read it)
-            if (configuration->raceClips.setupCount != 0u) {
+            // (magnets, a change of the car and the stunts read it)
+            if (CountsStunts ||
+                configuration->raceClips.setupCount != 0u) {
                 CopyPlace(candidate.body.temporary, candidate.body.write);
             }
         }
@@ -236,6 +248,8 @@ __device__ inline Status Step(
     if (candidate.vehicle.mobil.physicsUpdatesEnabled) {
         if constexpr (WriteOutputSnapshots) {
             vehicle::AfterContacts(candidate, configuration);
+        } else if constexpr (CountsStunts && !Seen) {
+            vehicle::AfterContactsForStunts(candidate);
         } else {
             vehicle::AfterContactsWithoutSnapshots<Seen>(
                     candidate, configuration);

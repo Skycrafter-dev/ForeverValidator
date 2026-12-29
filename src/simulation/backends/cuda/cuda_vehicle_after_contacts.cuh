@@ -316,6 +316,26 @@ __device__ inline void AfterContactsWithoutSnapshots(
     contacts.bodyContactNormalSum = {};
 }
 
+// What the stunts read of AfterContacts (cuda::stunts::Update).
+__device__ inline void AfterContactsForStunts(
+        CudaCandidatePhysicsState &candidate) {
+    auto &vehicle = candidate.vehicle;
+    auto &frame = vehicle.frameHistory.physicsCurrent;
+    vehicle.frameHistory.physicsPrevious.forwardSpeed = frame.forwardSpeed;
+    const auto &current = candidate.body.current;
+    frame.forwardSpeed = collision::detail::Dot(
+            current.rotation.basisZ, current.linearSpeed);
+    frame.sideSpeed = collision::detail::Dot(
+            current.rotation.basisX, current.linearSpeed);
+    after_detail::UpdateBodyContactSnapshot(candidate);
+    frame.hasWheelContact = vehicle.contacts.wheelContactCount != 0u;
+    frame.noGroundFrictionGuard = vehicle.controls.noGroundFrictionGuard;
+    vehicle.contacts.wheelContactCount = 0u;
+    vehicle.contacts.bodyContactCount = 0u;
+    vehicle.contacts.bodyContactPointSum = {};
+    vehicle.contacts.bodyContactNormalSum = {};
+}
+
 }  // namespace forevervalidator::simulation::cuda::vehicle
 
 #endif

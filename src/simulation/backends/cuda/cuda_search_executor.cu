@@ -4577,6 +4577,12 @@ __global__ __launch_bounds__(
                                      configurationData, state, scripts),
                              &slotsBeforeStep, &checkDistance, &checks};
         }
+        // (as the respawn's repair of body.temporary below)
+        const bool programsReadTickStart = Scripted ||
+                conditionInstructionCount != 0u ||
+                configuredEvaluator.conditionWindowCount != 0u ||
+                configuredEvaluator.kind == CudaSearchEvaluatorKind::Scripted ||
+                history != nullptr;
         const cuda::physics::Status physicsStatus =
                 cuda::physics::Step<
                         false,
@@ -4585,13 +4591,15 @@ __global__ __launch_bounds__(
                         true,
                         EightOrderedEllipsoids,
                         true,
-                        SimulateStunts,
-                        Handling>(
+                        SimulateStunts && !FOREVERVALIDATOR_GPU_SEARCH_UNSEEN,
+                        Handling,
+                        SimulateStunts>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
                         cuda::race_scripts::CarConfiguration(
                                 configurationData, state, scripts),
-                        state, candidateScratch, checkObserver, scripts);
+                        state, candidateScratch, checkObserver, scripts,
+                        programsReadTickStart);
         if (Scripted || tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
             // respawn moved the car after it)

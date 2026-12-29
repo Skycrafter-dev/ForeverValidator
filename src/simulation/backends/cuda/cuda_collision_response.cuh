@@ -816,7 +816,8 @@ __device__ inline void AbsorbWheel(
     }
 }
 
-template <bool Seen = true, typename Candidate>
+// CountsContacts: whether the stunts ask what the car touched in the tick.
+template <bool Seen = true, bool CountsContacts = Seen, typename Candidate>
 __device__ inline void AbsorbVehicle(
         Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -860,6 +861,8 @@ __device__ inline void AbsorbVehicle(
             candidate.vehicle.contacts.lastWheelContactMaterial =
                     static_cast<EPlugSurfaceMaterialId>(
                             contact.peerMaterial);
+        }
+        if constexpr (CountsContacts) {
             ++candidate.vehicle.contacts.wheelContactCount;
         }
         AbsorbWheel<Seen>(candidate, configuration, contact);
@@ -880,12 +883,14 @@ __device__ inline void AbsorbVehicle(
         };
     }
     candidate.vehicle.contacts.bodyContactPresent = true;
-    if constexpr (Seen) {
-        Accumulate(candidate.vehicle.contacts.bodyContactPointSum,
-                   contact.localPoint);
+    if constexpr (CountsContacts) {
         Accumulate(candidate.vehicle.contacts.bodyContactNormalSum,
                    contact.localNormal);
         ++candidate.vehicle.contacts.bodyContactCount;
+    }
+    if constexpr (Seen) {
+        Accumulate(candidate.vehicle.contacts.bodyContactPointSum,
+                   contact.localPoint);
         candidate.vehicle.contacts.lastBodyContactMaterial =
                 static_cast<EPlugSurfaceMaterialId>(
                         contact.peerMaterial);
@@ -906,6 +911,7 @@ template <
         bool TrustedInputs = false,
         bool CompactReplacements = false,
         bool Seen = true,
+        bool CountsContacts = Seen,
         typename Scratch = CudaCollisionScratch,
         typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline Status Respond(
@@ -1021,7 +1027,7 @@ __device__ inline Status Respond(
                             collision.staticSurfaceIndex);
         }
         if (absorbs) {
-            response_detail::AbsorbVehicle<Seen>(
+            response_detail::AbsorbVehicle<Seen, CountsContacts>(
                     working, configuration, contact);
         }
         if constexpr (TrackDiagnostics) {
