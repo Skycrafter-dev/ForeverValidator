@@ -525,6 +525,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     enum class Scenery : std::uint8_t { Still, OnlyClips, Moving };
     Scenery scenery = Scenery::Moving;
     bool recordContactChecks = false;
+    std::optional<std::uint64_t> latestFinishNs;
     // What RunPlainTicks has found out for its ticks. Holds until something
     // else than they changes the race.
     struct PlainTicks {
@@ -787,6 +788,20 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         stuntsEnabled = clone.stuntsEnabled;
         finishTime = clone.finishTime;
         phase = Phase::Idle;
+    }
+
+    // Whether a finish in this tick is not too late to be worked out.
+    bool SeeksFinishTime(const ReplayControlTick &tick) const noexcept {
+        return !latestFinishNs.has_value() ||
+               std::uint64_t{tick.timeMs} * 1000000u <= *latestFinishNs;
+    }
+
+    // Whether a finish in this tick may turn out to be too late. One in a tick
+    // before is a rare find, which can cost more.
+    bool MayFinishTooLate(const ReplayControlTick &tick) const noexcept {
+        return !latestFinishNs.has_value() ||
+               (std::uint64_t{tick.timeMs} + tick.periodMs) * 1000000u >
+                       *latestFinishNs;
     }
 
     // Whether nothing but the finish is left of the race.
@@ -1348,11 +1363,12 @@ void ReplaySimulationRuntime::RunNextPlainTick(const ReplayControlTick &tick) {
     PlainTicksGuard guard{state};
     state.race.ClearAcceptedCheckpointEvents();
     const bool wasCompleted = progress.raceCompleted;
-    if (!wasCompleted) {
+    const bool seeksFinish = !wasCompleted && state.SeeksFinishTime(tick);
+    if (seeksFinish) {
         const std::size_t kept = state.finishTicks.size();
         if (kept == 0u || kept >= FinishKeepTicks ||
             (kept >= FinishNearKeepTicks && state.FinishIsNext() &&
-             state.IsNearFinish())) {
+             state.MayFinishTooLate(tick) && state.IsNearFinish())) {
             CaptureFinishTickSnapshot();
         }
     }
@@ -1371,14 +1387,15 @@ void ReplaySimulationRuntime::RunNextPlainTick(const ReplayControlTick &tick) {
         goesOn = false;
     }
     state.phase = Phase::Idle;
-    if (!wasCompleted) {
+    if (seeksFinish) {
         state.finishTicks.push_back(tick);
     }
     if (!goesOn) {
         // Anything may be otherwise now.
         state.EndPlainTicks();
         if (!wasCompleted && progress.raceCompleted) {
-            if (!state.finishTickSnapshot.race.progress.raceCompleted) {
+            if (seeksFinish &&
+                !state.finishTickSnapshot.race.progress.raceCompleted) {
                 EstimateFinishTimeAfter(tick);
             }
         } else if (BeginPlainTicks()) {
@@ -1467,11 +1484,12 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         const ReplayControlTick &tick = ticks[done];
         state.race.ClearAcceptedCheckpointEvents();
         const bool wasCompleted = progress.raceCompleted;
-        if (!wasCompleted) {
+        const bool seeksFinish = !wasCompleted && state.SeeksFinishTime(tick);
+        if (seeksFinish) {
             const std::size_t kept =
                     state.finishTicks.size() + (done - firstUnkept);
             if (kept == 0u || kept >= FinishKeepTicks ||
-                (finishIsNext &&
+                (finishIsNext && state.MayFinishTooLate(tick) &&
                  kept >= (stuntFrames.has_value() ? 1u : FinishNearKeepTicks) &&
                  state.IsNearFinish())) {
                 CaptureFinishTickSnapshot();
@@ -1512,7 +1530,8 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         state.EndPlainTicks();
         if (!wasCompleted && progress.raceCompleted) {
             keepTicks(done);
-            if (!state.finishTickSnapshot.race.progress.raceCompleted) {
+            if (seeksFinish &&
+                !state.finishTickSnapshot.race.progress.raceCompleted) {
                 EstimateFinishTimeAfter(tick);
             }
             if (recorder != nullptr) {
@@ -1552,14 +1571,15 @@ void ReplaySimulationRuntime::ShowPlainTick(
 // Keeps what the finish time's estimate needs of the state before this tick.
 bool ReplaySimulationRuntime::KeepFinishTick(const ReplayControlTick &tick) {
     State &state = *state_;
-    if (state.repeatingFinishTicks) {
+    if (state.repeatingFinishTicks || !state.SeeksFinishTime(tick)) {
         return false;
     }
     // A state that is gone back to has the speed limit of the car's setup, not
     // one that a script gave it.
     if (state.finishTicks.empty() || state.vehicle.HasScripts() ||
         state.finishTicks.size() >= FinishKeepTicks ||
-        (state.FinishIsNext() && state.IsNearFinish())) {
+        (state.FinishIsNext() && state.MayFinishTooLate(tick) &&
+         state.IsNearFinish())) {
         if (!CaptureFinishTickSnapshot()) {
             return false;
         }
@@ -1806,7 +1826,8 @@ void ReplaySimulationRuntime::EstimateFinishTimeFromHere(
                     }
                     state.ReturnTo(exactPreSubstep.runtime);
                     return ProbeFinishSubstep(partialDt, physicsPath);
-                });
+                },
+                state.latestFinishNs);
     }
 
     if (!state.race.PrepareRuntimeCloneRestore(final.race) ||
@@ -1873,6 +1894,16 @@ void ReplaySimulationRuntime::SetRecordContactChecks(bool record) {
     state_->recordContactChecks = record;
     state_->contactCheckShapes.clear();
     state_->contactCheckBodies.clear();
+}
+
+void ReplaySimulationRuntime::SetLatestFinishTime(
+        std::optional<std::uint64_t> latestNs) {
+    if (state_->latestFinishNs == latestNs) {
+        return;
+    }
+    state_->latestFinishNs = latestNs;
+    // (ticks may be missing there)
+    state_->finishTicks.clear();
 }
 
 const std::vector<ReplaySimulationRuntime::ContactCheckBody> &

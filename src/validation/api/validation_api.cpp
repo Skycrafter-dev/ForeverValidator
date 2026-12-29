@@ -5537,6 +5537,20 @@ void PhysicsSandbox::SetRecordContactChecks(bool record) noexcept {
     if (impl_->session) impl_->session->SetRecordContactChecks(record);
 }
 
+void PhysicsSandbox::SetLatestFinishTimeNs(
+        std::optional<std::uint64_t> latestNs) noexcept {
+    if (!impl_ || !impl_->session) return;
+    // (the session's time starts with the ticks before the race)
+    const std::uint64_t prestartNs =
+            std::uint64_t{impl_->options.prestartDurationMs} * 1000000u;
+    if (latestNs.has_value()) {
+        *latestNs = *latestNs > std::numeric_limits<std::uint64_t>::max() - prestartNs
+                ? std::numeric_limits<std::uint64_t>::max()
+                : *latestNs + prestartNs;
+    }
+    impl_->session->SetLatestFinishTime(latestNs);
+}
+
 PhysicsSandboxResult<PhysicsSandboxStateView>
 PhysicsSandbox::SetSimulationHorizonMs(
         std::uint32_t simulationHorizonMs) noexcept {

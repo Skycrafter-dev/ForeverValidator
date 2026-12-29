@@ -228,6 +228,7 @@ public:
     GmVec3 RecordedPosition() const;
     // Each tick's contact check poses in CurrentState (CPU backends).
     void SetRecordContactChecks(bool record);
+    void SetLatestFinishTime(std::optional<std::uint64_t> latestNs);
     std::optional<float> IntersectStaticSegment(
             const GmVec3 &start, const GmVec3 &delta) const;
     std::optional<OptimizedCpuStaticSceneFingerprint>

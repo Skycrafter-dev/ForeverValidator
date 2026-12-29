@@ -16,9 +16,12 @@ struct ReplayFinishSubstep {
 
 using ReplayFinishProbe = std::function<bool(float)>;
 
+// None as soon as it is known to be later than latestNs.
 std::optional<forevervalidator::FinishTimeEstimate>
-RefineReplayFinishTime(const ReplayFinishSubstep &substep,
-                       const ReplayFinishProbe &probe);
+RefineReplayFinishTime(
+        const ReplayFinishSubstep &substep,
+        const ReplayFinishProbe &probe,
+        std::optional<std::uint64_t> latestNs = std::nullopt);
 
 // The race was over before the tick's first substep: a finish that moves had
 // come to the car.

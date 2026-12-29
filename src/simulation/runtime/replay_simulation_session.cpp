@@ -1025,6 +1025,7 @@ struct ReplaySimulationSession::Impl {
     OptimizedCpuMeshSidecars meshSidecars;
     ReplaySimulationInstance instance;
     bool recordContactChecks = false;
+    std::optional<std::uint64_t> latestFinishNs;
     std::shared_ptr<const std::vector<ReplayStaticCollisionTriangle>>
             staticCollisionTriangles;
     std::shared_ptr<const std::vector<ReplayCheckpointTriggerSurface>>
@@ -2001,6 +2002,7 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
             impl->instance.race, impl->backend);
     impl->instance.runtime->SetRecordContactChecks(impl->recordContactChecks);
+    impl->instance.runtime->SetLatestFinishTime(impl->latestFinishNs);
     result.result = impl->instance.runtime->Start(
             simulationDefinition,
             impl->mapScene,
@@ -2179,6 +2181,7 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
     impl->instance.runtime = std::make_unique<ReplaySimulationRuntime>(
             impl->instance.race, impl->backend);
     impl->instance.runtime->SetRecordContactChecks(impl->recordContactChecks);
+    impl->instance.runtime->SetLatestFinishTime(impl->latestFinishNs);
     const ReplaySimulationRunResult result = impl->instance.runtime->Start(
             simulationDefinition,
             impl->mapScene,
@@ -2369,6 +2372,12 @@ std::optional<float> ReplaySimulationSession::IntersectStaticSegment(
 void ReplaySimulationSession::SetRecordContactChecks(bool record) {
     impl->recordContactChecks = record;
     if (impl->instance.runtime) impl->instance.runtime->SetRecordContactChecks(record);
+}
+
+void ReplaySimulationSession::SetLatestFinishTime(
+        std::optional<std::uint64_t> latestNs) {
+    impl->latestFinishNs = latestNs;
+    if (impl->instance.runtime) impl->instance.runtime->SetLatestFinishTime(latestNs);
 }
 
 GmVec3 ReplaySimulationSession::RecordedPosition() const {

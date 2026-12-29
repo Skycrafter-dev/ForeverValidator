@@ -1229,6 +1229,12 @@ public:
     // PhysicsSandboxOptions::recordContactChecks, from the next tick on
     // (copies made with Clone inherit it).
     void SetRecordContactChecks(bool record) noexcept;
+    // Working out PhysicsSandboxStateView::finishTime takes many times as long
+    // as a tick. A finish known to be later than this (as finishTime's upper
+    // bound) goes without from the next tick on: finishTime is missing, and
+    // finishTimeMs is the tick's. None works out every one, as at first (also
+    // in copies made with Clone).
+    void SetLatestFinishTimeNs(std::optional<std::uint64_t> latestNs) noexcept;
     // The same into a view that may hold an earlier state, whose memory is
     // used again. Gives its race time; after a failure the view is anything.
     PhysicsSandboxResult<std::uint64_t> AdvanceTicks(

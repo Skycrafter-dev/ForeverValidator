@@ -126,6 +126,8 @@ public:
     // the world pose of each of the car's collision shapes (the collision
     // model's archive order), ContactCheckShapeCount a check; while asked.
     void SetRecordContactChecks(bool record);
+    // A finish later than this has no FinishTime (none: every one has).
+    void SetLatestFinishTime(std::optional<std::uint64_t> latestNs);
     const std::vector<GmIso4> &ContactCheckShapes() const;
     // The car's body at each of those checks (its dynamics' pose).
     struct ContactCheckBody {

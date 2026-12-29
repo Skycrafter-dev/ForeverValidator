@@ -12,7 +12,8 @@ constexpr std::uint64_t NanosecondsPerMillisecond = 1000000u;
 
 std::optional<forevervalidator::FinishTimeEstimate>
 RefineReplayFinishTime(const ReplayFinishSubstep &substep,
-                       const ReplayFinishProbe &probe) {
+                       const ReplayFinishProbe &probe,
+                       std::optional<std::uint64_t> latestNs) {
     if (!probe || !std::isfinite(substep.substepStartSeconds) ||
         substep.substepStartSeconds < 0.0 ||
         !std::isfinite(substep.substepDurationSeconds) ||
@@ -34,12 +35,19 @@ RefineReplayFinishTime(const ReplayFinishSubstep &substep,
                         std::numeric_limits<std::uint64_t>::max() - 1u)) {
         return std::nullopt;
     }
-    if (!probe(substep.substepDurationSeconds)) {
+    // The finish comes after lower.
+    const auto isTooLate = [&]() {
+        return latestNs.has_value() && lower >= static_cast<double>(*latestNs);
+    };
+    if (isTooLate() || !probe(substep.substepDurationSeconds)) {
         return std::nullopt;
     }
 
     const double substepStartNs = lower;
     for (;;) {
+        if (isTooLate()) {
+            return std::nullopt;
+        }
         const std::uint64_t firstInteriorNs =
                 static_cast<std::uint64_t>(std::floor(lower)) + 1u;
         const std::uint64_t upperCeilingNs =

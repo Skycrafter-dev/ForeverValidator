@@ -116,6 +116,55 @@ bool TestBoundaryAndRepeatedRuns() {
     return true;
 }
 
+// With a latest time: the same estimate up to it, none after it. The probe is
+// one that does not answer in order around the transition.
+bool TestLatestTime() {
+    std::uint32_t random = 1u;
+    const auto next = [&random]() {
+        random = random * 1664525u + 1013904223u;
+        return random >> 8u;
+    };
+    for (int run = 0; run < 20000; ++run) {
+        const ReplayFinishSubstep substep{
+                1000u, 10u, 0.0001 * (next() % 90u),
+                0.0001f * static_cast<float>(1u + next() % 50u)};
+        const float transition = substep.substepDurationSeconds *
+                static_cast<float>(next() % 1000u) / 1000.0f;
+        const std::uint32_t salt = next();
+        const auto probe = [&](float dt) {
+            const float off = dt - transition;
+            if (dt < substep.substepDurationSeconds && std::fabs(off) < 2.0e-7f) {
+                const auto step = static_cast<std::uint32_t>(
+                        (off + 1.0e-3f) * 1.0e9f);
+                return ((step * 2654435761u + salt) >> 13u) % 2u == 0u;
+            }
+            return off >= 0.0f;
+        };
+        const auto whole = RefineReplayFinishTime(substep, probe);
+        if (!whole.has_value()) {
+            return false;
+        }
+        const std::uint64_t spread = std::uint64_t{1u} << (next() % 23u);
+        const std::uint64_t latest =
+                whole->upperBoundNs + next() % (2u * spread) - spread;
+        const auto limited = RefineReplayFinishTime(substep, probe, latest);
+        if (whole->upperBoundNs <= latest ? limited != whole
+                                          : limited.has_value() && limited != whole) {
+            return false;
+        }
+    }
+    const ReplayFinishSubstep substep{1000u, 10u, 0.0, 0.01f};
+    int probes = 0;
+    const auto count = [&probes](float dt) {
+        ++probes;
+        return dt >= 0.005f;
+    };
+    return !RefineReplayFinishTime(substep, count, 1000000000u).has_value() &&
+           probes == 0 &&
+           !RefineReplayFinishTime(substep, count, 1001000000u).has_value() &&
+           probes <= 4;
+}
+
 bool TestSerialization() {
     forevervalidator::ValidationReport report;
     report.replay.name = "finish-time";
@@ -159,6 +208,10 @@ int main() {
     }
     if (!TestBoundaryAndRepeatedRuns()) {
         std::cerr << "boundary or repeated-run determinism failed\n";
+        return 1;
+    }
+    if (!TestLatestTime()) {
+        std::cerr << "a latest time changed an estimate up to it\n";
         return 1;
     }
     if (!TestSerialization()) {
