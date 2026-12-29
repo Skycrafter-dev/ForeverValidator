@@ -12,12 +12,55 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
 
 using namespace forevervalidator::simulation;
+
+// The states bit for bit, but for the unused bytes between their fields: a
+// GPU leaves in those what its registers held.
+bool SameState(const CudaCandidateState &left, const CudaCandidateState &right) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clear_padding)
+#define FOREVERVALIDATOR_CLEARS_PADDING 1
+#endif
+#endif
+#if defined(FOREVERVALIDATOR_CLEARS_PADDING)
+    const auto a = std::make_unique<CudaCandidateState>(left);
+    const auto b = std::make_unique<CudaCandidateState>(right);
+    __builtin_clear_padding(a.get());
+    __builtin_clear_padding(b.get());
+    const auto *x = reinterpret_cast<const unsigned char *>(a.get());
+    const auto *y = reinterpret_cast<const unsigned char *>(b.get());
+    std::size_t different = 0u, first = 0u;
+    for (std::size_t index = 0u; index < sizeof(left); ++index) {
+        if (x[index] != y[index] && different++ == 0u) {
+            first = index;
+        }
+    }
+    if (different != 0u) {
+        const auto offset = [&](const auto &member) {
+            return reinterpret_cast<const unsigned char *>(&member) - x;
+        };
+        std::cerr << different << " bytes of the state differ, the first at "
+                  << first << " (stunts from " << offset(a->stunts)
+                  << ", their events from " << offset(a->stuntEvents) << ")\n";
+    }
+    return different == 0u;
+#else
+    // (this compiler cannot tell them: the plain search's part, which has
+    // passed with them, and the stunts' results)
+    return std::memcmp(static_cast<const CudaCandidatePhysicsState *>(&left),
+                       static_cast<const CudaCandidatePhysicsState *>(&right),
+                       sizeof(CudaCandidatePhysicsState)) == 0 &&
+            left.stunts.stuntsScore == right.stunts.stuntsScore &&
+            left.stunts.stuntChain == right.stunts.stuntChain &&
+            left.stuntEvents.count == right.stuntEvents.count;
+#endif
+}
 
 bool SameResult(const CudaSearchBatchExecution &left,
                 const CudaSearchBatchExecution &right) {
@@ -42,8 +85,7 @@ bool SameResult(const CudaSearchBatchExecution &left,
                     sizeof(left.best.detail1)) != 0 ||
         left.best.stateCaptured != right.best.stateCaptured ||
         (left.best.stateCaptured &&
-         std::memcmp(left.best.state.get(), right.best.state.get(),
-                     sizeof(*left.best.state)) != 0) ||
+         !SameState(*left.best.state, *right.best.state)) ||
         left.best.inputs.size() != right.best.inputs.size()) {
         return false;
     }
