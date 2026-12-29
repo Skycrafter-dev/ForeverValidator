@@ -4725,11 +4725,11 @@ __global__ __launch_bounds__(
             localBest.mutation = !baseline;
         }
     }
-    if (sliced && *reinterpret_cast<volatile const std::uint32_t *>(
-                          cancellation) != 0u) {
+    if (*reinterpret_cast<volatile const std::uint32_t *>(
+                cancellation) != 0u) {
         statuses[slot] = DeviceCandidateStatus::Cancelled;
         candidateBestSamples[slot + 1u] = localBest;
-        resumeWords[lane] = ResumeOver;
+        if (sliced) resumeWords[lane] = ResumeOver;
         return false;
     }
     if (!resumed && finishCheckpointTicks != nullptr) {
