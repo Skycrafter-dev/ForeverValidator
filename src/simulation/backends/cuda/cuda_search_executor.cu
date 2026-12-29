@@ -6673,7 +6673,7 @@ struct CudaSearchExecutor::Impl {
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||
-            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !coreCold.Allocate(CoreLanes() + 4u) ||
+            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !coreCold.Allocate(CoreLanes() + 4u + CoreWhys) ||
             !coreRecords.Allocate(CoreLanes() * (CoreRecordWords() + 1u)) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7783,13 +7783,14 @@ struct CudaSearchExecutor::Impl {
         a.resumeWords = coreRecords.Get();
         a.who = coreRecords.Get() + a.lanes * CoreRecordWords();
         a.taken = coreCold.Get() + CoreLanes() + 3u;
+        a.whys = a.taken + 1u;
         a.snapshots = launch.snapshots;
         a.cold = coreCold.Get();
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
         cudaError_t error = cudaMemsetAsync(coreCold.Get(), 0, sizeof(std::uint32_t));
         if (error == cudaSuccess) error = cudaMemsetAsync(coldCounts, 0, 2u * sizeof(std::uint32_t));
         if (!resumed) {
-            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (1u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
         }
         std::tuple<CoreArguments> arguments(a);
@@ -8283,6 +8284,15 @@ struct CudaSearchExecutor::Impl {
             return result;
         }
         cudaEventRecord(simulationFinished.Get());
+#if FOREVERVALIDATOR_SEARCH_CORE
+        if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+            std::uint32_t whys[CoreWhys]{};
+            if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 4u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                std::fprintf(stderr, "search core: %u attempts, ticks left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
+                             candidateCount, whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+            }
+        }
+#endif
 #if defined(CORE_SAYS_SAMPLES)
         if (std::getenv("FOREVERVALIDATOR_CORE_SAMPLES")) for (std::uint32_t i = 0u; i <= candidateCount; ++i) {
             const DeviceSample &x = candidateBestSamples.Get()[i];

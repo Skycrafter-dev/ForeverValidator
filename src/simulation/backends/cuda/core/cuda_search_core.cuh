@@ -157,9 +157,14 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
 #define FOREVERVALIDATOR_CORE_REFILL 1
 #endif
+// How many cars have to be ready for their next tick before they begin it while others still have substeps to go. 32: all begin
+// together. (What a tick does once, at its begin and in its first substep, costs the warp a round's time for one car as for 32.)
+#if !defined(FOREVERVALIDATOR_CORE_START)
+#define FOREVERVALIDATOR_CORE_START 32
+#endif
 
-// The cars of a warp go through the loop together, one substep a round. Each has its own attempt and its own tick: a car whose
-// tick has fewer substeps than its neighbour's begins the next one, and one whose attempt is over takes the next of the batch.
+// The cars of a warp go through the loop together, one substep a round. Each has its own attempt and its own tick; one whose
+// attempt is over takes the next of the batch.
 // When the time is up the ticks that have begun are finished, and the cars wait in their records for the next launch.
 __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
     constexpr std::uint32_t Everyone = 0xffffffffu;
@@ -223,6 +228,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 #if defined(CORE_SAYS_SAMPLES)
         ++coreCounts.why[car.why & 15u];
 #endif
+        atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
         a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
         a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
         *a.running = 1u;
@@ -261,6 +267,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
+        car.why = 0u;
         kept = CudaCarKept{};   // (another car's)
         has = true;
         if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive))) leaves();
@@ -303,7 +310,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             if (has && car.left == 0u && tickIndex >= a.timelineTickCount) ends(localBest);
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
             if (has && car.left == 0u && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
-            if (has && car.left == 0u) {
+            const bool ready = has && car.left == 0u;
+            const std::uint32_t cars = __popc(__ballot_sync(Everyone, ready));
+            const bool begins = cars >= FOREVERVALIDATOR_CORE_START || !__any_sync(Everyone, has && car.left != 0u);
+            if (ready && begins) {
                 const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
                 while (hasNextEvent && nextEventTimeMs <= suffixTime) {
                     ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);

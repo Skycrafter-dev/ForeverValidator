@@ -7,6 +7,7 @@ constexpr std::uint32_t ResumeColdUntil = ResumeCold - 1u;
 constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) == ResumeCold; }
 
 constexpr std::uint32_t CoreBlockSize = 32u;
+constexpr std::uint32_t CoreWhys = 8u;
 // Behind a car's record: the region that its list of triangles is good for, and where the list is (nearlist::Mine).
 constexpr std::uint32_t CoreMineWords = sizeof(nearlist::Mine) / 4u;
 
@@ -66,5 +67,6 @@ struct CoreArguments {
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
+    std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)
 };
 static_assert(sizeof(CoreArguments) <= 4096u);
