@@ -110,6 +110,10 @@ public:
     // materials that they write stay in place while their numbers change, so
     // nobody could tell when.
     bool ScriptsLeaveStepsAlone() const;
+    // Whether RestoreRuntimeClone of the present state would lead to just that:
+    // it gives the car the speed limit of its setup, not one that a script wrote,
+    // and at once the numbers that a script wrote and the car still lacks.
+    bool RestoreKeepsState() const;
     // Another one for each tuning with numbers that they wrote.
     std::uint32_t ScriptTuningNumber() const {
         return scripts_ != nullptr ? scriptTuningNumber_ : 0u;

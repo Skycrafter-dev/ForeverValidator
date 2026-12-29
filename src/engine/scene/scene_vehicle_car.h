@@ -349,6 +349,7 @@ public:
     return frameHistory.physicsCurrent;
   }
   void SetLinearSpeedCap(float speed) { linearSpeedCap = speed; }
+  float LinearSpeedCap() const { return linearSpeedCap; }
   // The race's clock when tick 0 is (ReplaySimulationDefinition::raceClockMs).
   void SetRaceClock(u32 timeMs) { raceClockMs = timeMs; }
   // What a car that takes another one's place in the race keeps of it.

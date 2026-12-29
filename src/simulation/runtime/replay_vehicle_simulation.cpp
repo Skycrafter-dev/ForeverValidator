@@ -606,6 +606,13 @@ bool ReplayVehicleSimulation::ScriptsLeaveStepsAlone() const {
           !ScriptsRunInStep());
 }
 
+bool ReplayVehicleSimulation::RestoreKeepsState() const {
+  return scripts_ == nullptr ||
+         (!scripts_->NumbersMayWait() &&
+          Binary32::HaveSameEncoding(vehicle_->car.LinearSpeedCap(),
+                                     CurrentSetup().linearSpeedCap));
+}
+
 bool ReplayVehicleSimulation::HearsInputs() const {
   return scripts_ != nullptr && !race_.IsOver() &&
          raceStartTimeMs_.has_value();

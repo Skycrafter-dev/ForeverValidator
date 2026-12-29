@@ -779,6 +779,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     // The state before the first of finishTicks, and the ticks since then.
     Snapshot finishTickSnapshot;
     std::uint32_t finishTickRandomState = 0u;
+    bool finishTicksRepeat = false;
     std::vector<ReplayControlTick> finishTicks;
     std::vector<const CHmsCorpus *> finishBodies;
     std::vector<GmBoxAligned> finishBoxes;
@@ -1756,9 +1757,10 @@ bool ReplaySimulationRuntime::KeepFinishTick(const ReplayControlTick &tick) {
     if (state.repeatingFinishTicks || !state.SeeksFinishTime(tick)) {
         return false;
     }
-    // A state that is gone back to has the speed limit of the car's setup, not
-    // one that a script gave it.
-    if (state.finishTicks.empty() || state.vehicle.HasScripts() ||
+    // The ticks since the snapshot come again as they were, and lead to what a
+    // snapshot of now would, only if going back to either changes nothing.
+    if (state.finishTicks.empty() || !state.finishTicksRepeat ||
+        !state.vehicle.RestoreKeepsState() ||
         state.finishTicks.size() >= FinishKeepTicks ||
         (state.FinishIsNext() && state.MayFinishTooLate(tick) &&
          state.IsNearFinish())) {
@@ -1780,6 +1782,7 @@ bool ReplaySimulationRuntime::CaptureFinishTickSnapshot() {
     }
     state.race.CaptureFinishTickClone(state.finishTickSnapshot.race);
     state.finishTickRandomState = tmnf::simulation::CaptureGameRandomState();
+    state.finishTicksRepeat = state.vehicle.RestoreKeepsState();
     return true;
 }
 
