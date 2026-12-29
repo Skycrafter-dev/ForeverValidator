@@ -44,6 +44,9 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *words, std::uint32_
 }
 
 #if defined(CORE_SAYS_SAMPLES)
+// How many ticks the core made, and why it left others to the present kernel.
+struct CoreCounts { std::atomic<unsigned long long> ticks{0}, why[16]{}; ~CoreCounts() { std::fprintf(stderr, "CORE ticks %llu, left:", ticks.load()); for (auto &w : why) std::fprintf(stderr, " %llu", w.load()); std::fprintf(stderr, "\n"); } };
+inline CoreCounts coreCounts;
 // Members that a tick changes and that are not written back.
 inline void SayUnsaved(const std::uint32_t *words, std::uint32_t stride, const CudaCandidatePhysicsState &s) {
     static std::map<std::string, int> said;
@@ -248,6 +251,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             runs = false;
         };
         const auto leaves = [&]() {   // to the present kernel, up to the end of this tick
+#if defined(CORE_SAYS_SAMPLES)
+            ++coreCounts.why[car.why & 15u];
+#endif
             a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
             a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
             *a.running = 1u;
@@ -291,6 +297,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 #if defined(CORE_SAYS_SAMPLES)
             if (runs) SayCoreTick("core", slot, tickIndex, state);
             if (runs) SayUnsaved(words, stride, state);
+            if (runs) ++coreCounts.ticks;
 #endif
             if (runs) {
                 if (publicTime >= a.evaluationStartTimeMs) {

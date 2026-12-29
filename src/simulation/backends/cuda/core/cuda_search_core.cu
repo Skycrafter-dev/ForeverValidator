@@ -28,8 +28,8 @@
 #include <vector>
 
 #define FOREVERVALIDATOR_CUDA_CORE_KERNEL 1
-// (a function that is called costs the core its registers: what is not marked __noinline__ goes in)
-#if defined(__CUDACC__)
+// FOREVERVALIDATOR_CORE_ALL_INLINE: whatever is not marked __noinline__ goes into the kernel.
+#if defined(__CUDACC__) && defined(FOREVERVALIDATOR_CORE_ALL_INLINE)
 #define inline __forceinline__
 #endif
 #include "simulation/backends/cuda/cuda_search_executor.cu"

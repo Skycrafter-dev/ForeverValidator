@@ -109,6 +109,26 @@ struct Lane {
             const std::uint32_t found = Contacts(scene, itsCar, memory, block, runs, left != 0u, static_cast<float>(tick.periodMs));
             if (left != 0u && found == nl::NoList) { left = 0u; runs = false; }
             nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+#if defined(CORE_CHECK_CONTACTS)
+            if (left != 0u) {
+                auto its = std::make_unique<collision::CudaCollisionScratch>();
+                its->collisionCount = 0u;
+                auto old = std::make_unique<CudaCandidatePhysicsState>(state), now = std::make_unique<CudaCandidatePhysicsState>(state);
+                collision::detail::DetectByWalk<false, true, true, false>(scene, configuration, state, *its, scripts);
+                std::vector<collision::CudaCollision> before(its->collisions, its->collisions + its->collisionCount);
+                collision::Respond<false, true, false, false, false>(scene, configuration, *old, *its, scripts);
+                nl::Touches copy = touches;
+                collision::Respond<false, true, true, false, false>(scene, configuration, *now, copy, scripts);
+                static std::atomic<int> said{0};
+                if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
+                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", tick.timeMs, threadIdx.x, before.size(), found);
+                    for (std::size_t i = 0; i < before.size(); ++i) { const auto &c = before[i]; std::fprintf(stderr, "  found shape %u mat %u at %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.separation.x, c.separation.y, c.separation.z); }
+                    for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][threadIdx.x] : touches.back->order[i][threadIdx.x]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
+                    for (std::size_t i = 0; i < its->collisionCount; ++i) { const auto &c = its->collisions[i]; std::fprintf(stderr, "  old shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
+                    for (std::uint32_t i = 0; i < found; ++i) { const auto c = touches.Ordered(i); std::fprintf(stderr, "  new shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
+                }
+            }
+#endif
             __syncwarp();
             if (left != 0u) {
                 if (collision::Respond<false, true, true, false, false>(scene, configuration, state, touches, scripts) != collision::Status::Success) { left = 0u; runs = false; why = ResponseLeaves; }

@@ -528,6 +528,10 @@ __device__ __noinline__ static std::uint32_t Before(const Touch *left, const Tou
     // The same in all: as they were found (MergeShapeContacts: a face's own first, then the walk through the scene).
     if (((left->what ^ right->what) >> 9u & 7u) != 0u) return 2u;
     if (((left->what ^ right->what) >> 8u & 1u) != 0u) return left->what >> 8u & 1u;
+    // (the game's sort keeps no order among equals: only where the answer can't see it does any do)
+    std::uint32_t other = (left->what ^ right->what) | (left->surface ^ right->surface) | (left->actor ^ right->actor);
+    for (std::uint32_t k = 0u; k < 9u; ++k) other |= __float_as_uint(l[k]) ^ __float_as_uint(r[k]);
+    if (other != 0u) return 2u;
     return left->record < right->record ? 1u : 0u;
 }
 
