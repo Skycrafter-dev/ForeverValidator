@@ -172,6 +172,7 @@ ReplayVehicleScripts::ReplayVehicleScripts(const RaceClipPlan &plan,
 template <class Action>
 void ReplayVehicleScripts::Run(ReplayVehicleBody &body, Action action) {
     if (stopped_ || vehicle_.HasGivenUp()) return;
+    numbersMayWait_ = true;
     Race race(*this, vehicle_, body);
     RaceScripts<Race> run(program_, plan_.scripts->facts,
                           plan_.scripts->groups.data(), tables_,
@@ -185,6 +186,7 @@ void ReplayVehicleScripts::Initialise(ReplayVehicleBody &body,
                                       std::uint32_t timeMs) {
     respawnCount_ = 0u;
     stopped_ = false;
+    numbersMayWait_ = true;
     if (blocksChanged_) {
         std::fill(memory_.begin(), memory_.end(), 0u);
         PlaceBlocks();
@@ -314,6 +316,7 @@ void ReplayVehicleScripts::Stepped(ReplayVehicleBody &body) {
 
 void ReplayVehicleScripts::Respawn(ReplayVehicleBody &body) {
     ++respawnCount_;
+    numbersMayWait_ = true;
     Race race(*this, vehicle_, body);
     RaceScripts<Race>(program_, plan_.scripts->facts,
                       plan_.scripts->groups.data(), tables_, memory_.data(),
@@ -441,6 +444,7 @@ void ReplayVehicleScripts::Capture(RuntimeClone &clone) const {
 
 void ReplayVehicleScripts::Restore(const RuntimeClone &clone) {
     std::copy(clone.memory.begin(), clone.memory.end(), memory_.begin());
+    numbersMayWait_ = true;
     respawnCount_ = clone.respawnCount;
     ownRespawns_ = 0u;
     stopped_ = clone.stopped;

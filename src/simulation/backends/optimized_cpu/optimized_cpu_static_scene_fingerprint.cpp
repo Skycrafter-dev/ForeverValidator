@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 
 #include <cstdint>

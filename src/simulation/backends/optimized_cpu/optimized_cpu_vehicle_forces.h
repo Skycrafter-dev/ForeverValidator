@@ -85,8 +85,12 @@ public:
         // then: the car may be another one.
         const std::uint32_t *calls = nullptr;
         bool readWheels = false;
+        // Another one when the car's tuning is a new object, which may lie where
+        // an older one was.
+        std::uint32_t tuningNumber = 0u;
     };
-    void SetScripts(const Scripts &scripts) noexcept { scripts_ = scripts; }
+    // Between ticks, with nothing left of the car's view.
+    void SetScripts(const Scripts &scripts) noexcept;
     // Whether the car's shapes can have another size in each tick.
     void SetSizeMayChange(bool mayChange) noexcept {
         lateWheels_.sizeMayChange = mayChange;

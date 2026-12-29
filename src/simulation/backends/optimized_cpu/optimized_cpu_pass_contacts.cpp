@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_pass_contacts.h"
 
 #include <cstddef>
@@ -17,6 +18,11 @@ inline std::size_t LowestBit(std::uint32_t bits) {
 
 using Owners = OptimizedCpuPacketContactOwners;
 using Packet = OptimizedCpuPassContacts::Packet;
+
+inline __m128 One(const float &value) { return _mm_load_ss(&value); }
+inline __m128 Four(__m128 a, __m128 b, __m128 c, __m128 d) {
+    return _mm_movelh_ps(_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
+}
 
 // In fours: a copy of what has just been written value by value would wait.
 inline void Add(const Packet &packet,
@@ -41,10 +47,6 @@ inline void Add(const Packet &packet,
                   offsetof(GmCollision, sphereMergePrimary) == 42u &&
                   offsetof(GmCollision, extraNegated) == 44u &&
                   sizeof(GmCollision) <= 64u && alignof(GmCollision) <= 16u);
-    const auto four = [](__m128 a, __m128 b, __m128 c, __m128 d) {
-        return _mm_movelh_ps(_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
-    };
-    const auto one = [](const float &value) { return _mm_load_ss(&value); };
     const auto bits = [](std::uint32_t value) {
         return _mm_castsi128_ps(_mm_cvtsi32_si128(static_cast<int>(value)));
     };
@@ -52,20 +54,20 @@ inline void Add(const Packet &packet,
     const auto store = [&bytes](std::size_t place, __m128 values) {
         _mm_store_ps(reinterpret_cast<float *>(bytes + place), values);
     };
-    store(0u, four(one(packet.separation[0u][pair]),
-                   one(packet.separation[1u][pair]),
-                   one(packet.separation[2u][pair]),
-                   one(packet.impulseNormal[0u][pair])));
-    store(16u, four(one(packet.impulseNormal[1u][pair]),
-                    one(packet.impulseNormal[2u][pair]),
-                    one(packet.contactPoint[0u][pair]),
-                    one(packet.contactPoint[1u][pair])));
-    store(32u, four(one(packet.contactPoint[2u][pair]),
+    store(0u, Four(One(packet.separation[0u][pair]),
+                   One(packet.separation[1u][pair]),
+                   One(packet.separation[2u][pair]),
+                   One(packet.impulseNormal[0u][pair])));
+    store(16u, Four(One(packet.impulseNormal[1u][pair]),
+                    One(packet.impulseNormal[2u][pair]),
+                    One(packet.contactPoint[0u][pair]),
+                    One(packet.contactPoint[1u][pair])));
+    store(32u, Four(One(packet.contactPoint[2u][pair]),
                     bits(packet.localMaterials[pair]),
                     bits(packet.surfaceMaterials[pair]),
-                    one(packet.extraNegated[0u][pair])));
-    store(48u, _mm_unpacklo_ps(one(packet.extraNegated[1u][pair]),
-                               one(packet.extraNegated[2u][pair])));
+                    One(packet.extraNegated[0u][pair])));
+    store(48u, _mm_unpacklo_ps(One(packet.extraNegated[1u][pair]),
+                               One(packet.extraNegated[2u][pair])));
     target.AddPhysicalCollision(
                   *std::launder(reinterpret_cast<const GmCollision *>(bytes)),
                   owners.movingCorpus, owners.trees[lane], packet.staticCorpus,
@@ -101,13 +103,67 @@ inline GmVec3 ImpulseNormalOf(const Packet &packet, std::size_t pair) {
 }
 
 // Whether merging leaves the contact of an edge out for that of a face.
-inline bool IsNear(const Packet &packet, std::size_t pair,
+inline bool IsNear(const GmVec3 &extraNegated, const GmVec3 &impulseNormal,
                    const Packet &ofFace, std::size_t face) {
-    return ExtraNegatedOf(packet, pair).IsNearlyEqual(
-                   ExtraNegatedOf(ofFace, face)) != 0u ||
+    return extraNegated.IsNearlyEqual(ExtraNegatedOf(ofFace, face)) != 0u ||
            PhysicsTolerance::SphereContactNormalAlignment <
-                   ImpulseNormalOf(packet, pair).Dot(
-                           ImpulseNormalOf(ofFace, face));
+                   impulseNormal.Dot(ImpulseNormalOf(ofFace, face));
+}
+
+// Those of a packet's pairs for whose contacts merging leaves the contact of an
+// edge out, were they the lane's and of faces: a bit is worth something only
+// where there is such a contact. As IsNear, with GmMath::NearlyEqual's
+// operations in its order; its comparisons are false for a NaN, as here.
+inline std::uint32_t PairsNear(const Packet &packet, std::size_t edge,
+                               const Packet &ofFaces) {
+    const GmVec3 extraNegated = ExtraNegatedOf(packet, edge);
+    const GmVec3 impulseNormal = ImpulseNormalOf(packet, edge);
+    if (ofFaces.isInRows) {
+        std::uint32_t pairs = 0u;
+        for (std::uint32_t left = HitsOf(ofFaces, packet.lanes[edge]) &
+                                  ofFaces.faces;
+             left != 0u; left &= left - 1u) {
+            const std::size_t face = LowestBit(left);
+            pairs |= (IsNear(extraNegated, impulseNormal, ofFaces, face)
+                              ? 1u : 0u) << face;
+        }
+        return pairs;
+    }
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    const __m128 relative = _mm_set1_ps(1.0e-5f);
+    const __m128 alignment =
+            _mm_set1_ps(PhysicsTolerance::SphereContactNormalAlignment);
+    const auto equal = [&](float value, const float *references) {
+        const __m128 own = _mm_set1_ps(value);
+        const __m128 reference = _mm_load_ps(references);
+        const __m128 tolerance =
+                _mm_mul_ps(_mm_andnot_ps(sign, reference), relative);
+        return _mm_and_ps(
+                _mm_cmple_ps(_mm_sub_ps(reference, tolerance), own),
+                _mm_cmple_ps(own, _mm_add_ps(reference, tolerance)));
+    };
+    std::uint32_t pairs = 0u;
+    for (std::size_t from = 0u; from < 8u; from += 4u) {
+        const __m128 isEqual = _mm_and_ps(
+                _mm_and_ps(
+                        equal(extraNegated.x, ofFaces.extraNegated[0u] + from),
+                        equal(extraNegated.y, ofFaces.extraNegated[1u] + from)),
+                equal(extraNegated.z, ofFaces.extraNegated[2u] + from));
+        const auto product = [&](float value, const float *others) {
+            return _mm_mul_ps(_mm_set1_ps(value), _mm_load_ps(others));
+        };
+        const __m128 dot = _mm_add_ps(
+                _mm_add_ps(
+                        product(impulseNormal.x,
+                                ofFaces.impulseNormal[0u] + from),
+                        product(impulseNormal.y,
+                                ofFaces.impulseNormal[1u] + from)),
+                product(impulseNormal.z, ofFaces.impulseNormal[2u] + from));
+        pairs |= static_cast<std::uint32_t>(_mm_movemask_ps(
+                         _mm_or_ps(isEqual, _mm_cmplt_ps(alignment, dot))))
+                 << from;
+    }
+    return pairs;
 }
 
 // Whether merging leaves this contact out for one of the target's primaries.
@@ -201,76 +257,96 @@ SHmsPhysicalCollision OptimizedCpuPassContacts::Packet::CollisionOf(
     return collision;
 }
 
+// Each edge's contact is compared with all of a packet's pairs at once.
 __attribute__((noinline))
-void OptimizedCpuPassContacts::LeaveOutEdgesNearFaces(List *list) noexcept {
-    const auto isFace = [](const Entry &entry) {
-        return ((entry.packet->faces >> entry.pair) & 1u) != 0u;
-    };
-    const List all = *list;
-    std::size_t count = 0u;
-    for (std::size_t index = 0u; index < all.count; ++index) {
-        const Entry &entry = all.entries[index];
-        bool stays = true;
-        for (std::size_t other = 0u;
-             other < all.count && !isFace(entry) && stays; ++other) {
-            const Entry &face = all.entries[other];
-            stays = face.lane != entry.lane || !isFace(face) ||
-                    !IsNear(*entry.packet, entry.pair, *face.packet,
-                            face.pair);
+std::uint32_t OptimizedCpuPassContacts::HitsLeft(
+        std::size_t index) const noexcept {
+    const Packet &packet = packets_[index];
+    std::uint32_t hits = packet.hits;
+    for (std::uint32_t edges = hits & ~packet.faces; edges != 0u;
+         edges &= edges - 1u) {
+        const std::size_t edge = LowestBit(edges);
+        std::uint32_t near = 0u;
+        for (std::size_t other = 0u; other < count_; ++other) {
+            const Packet &ofFaces = packets_[other];
+            near |= HitsOf(ofFaces, packet.lanes[edge]) & ofFaces.faces &
+                    PairsNear(packet, edge, ofFaces);
         }
-        if (stays) {
-            list->entries[count++] = entry;
-        }
+        hits &= ~((near != 0u ? 1u : 0u) << edge);
     }
-    list->count = count;
+    return hits;
 }
 
 __attribute__((noinline))
 const unsigned char *OptimizedCpuPassContacts::OrderOf(
         const List &list, Order &order) noexcept {
     struct Keys {
-        std::array<GmVec3, 3u> values;
+        __m128 first;
+        __m128 second;
+        __m128 third;
     };
     std::array<Keys, MaximumListed> keys;
     for (std::size_t index = 0u; index < list.count; ++index) {
         const Entry &entry = list.entries[index];
         const Packet &packet = *entry.packet;
         const std::size_t pair = entry.pair;
-        keys[index].values = {
-            packet.isInRows ? packet.RowOf(pair).contactPoint
-                            : packet.ContactPointOf(pair),
-            ImpulseNormalOf(packet, pair),
-            packet.isInRows ? packet.RowOf(pair).separation
-                            : packet.SeparationOf(pair)};
-    }
-    // The larger one goes first, at the first value that differs.
-    const auto compare = [](const Keys &left, const Keys &right) {
-        for (std::size_t vector = 0u; vector < 3u; ++vector) {
-            for (float GmVec3::*axis : {&GmVec3::x, &GmVec3::y, &GmVec3::z}) {
-                const float a = left.values[vector].*axis;
-                const float b = right.values[vector].*axis;
-                if (a != b) {
-                    return b < a ? -1 : 1;
-                }
-            }
+        if (packet.isInRows) {
+            const GmCollision &row = packet.RowOf(pair);
+            keys[index] = {
+                Four(One(row.contactPoint.x), One(row.contactPoint.y),
+                     One(row.contactPoint.z), One(row.impulseNormal.x)),
+                Four(One(row.impulseNormal.y), One(row.impulseNormal.z),
+                     One(row.separation.x), One(row.separation.y)),
+                One(row.separation.z)};
+        } else {
+            keys[index] = {
+                Four(One(packet.contactPoint[0u][pair]),
+                     One(packet.contactPoint[1u][pair]),
+                     One(packet.contactPoint[2u][pair]),
+                     One(packet.impulseNormal[0u][pair])),
+                Four(One(packet.impulseNormal[1u][pair]),
+                     One(packet.impulseNormal[2u][pair]),
+                     One(packet.separation[0u][pair]),
+                     One(packet.separation[1u][pair])),
+                One(packet.separation[2u][pair])};
         }
-        return 0;
-    };
+    }
+    // The larger one goes first, at the first value that differs. Which one that
+    // is follows from nothing before, so there is no branch for it.
+    std::array<std::uint32_t, MaximumListed> places{};
+    std::uint32_t areDifferent = 1u;
+    for (std::size_t index = 1u; index < list.count; ++index) {
+        const Keys &own = keys[index];
+        for (std::size_t before = 0u; before < index; ++before) {
+            const Keys &other = keys[before];
+            const auto bits = [](__m128 first, __m128 second, __m128 third) {
+                return static_cast<std::uint32_t>(
+                        _mm_movemask_ps(first) | _mm_movemask_ps(second) << 4 |
+                        _mm_movemask_ps(third) << 8);
+            };
+            const std::uint32_t larger =
+                    bits(_mm_cmplt_ps(other.first, own.first),
+                         _mm_cmplt_ps(other.second, own.second),
+                         _mm_cmplt_ss(other.third, own.third));
+            const std::uint32_t different =
+                    bits(_mm_cmpneq_ps(other.first, own.first),
+                         _mm_cmpneq_ps(other.second, own.second),
+                         _mm_cmpneq_ss(other.third, own.third));
+            const std::uint32_t isBefore =
+                    (larger & different & (0u - different)) != 0u ? 1u : 0u;
+            places[before] += isBefore;
+            places[index] += 1u - isBefore;
+            areDifferent &= different != 0u ? 1u : 0u;
+        }
+    }
+    // With a NaN the places may not be each other's.
+    std::uint32_t taken = 0u;
     for (std::size_t index = 0u; index < list.count; ++index) {
-        std::size_t place = 0u;
-        for (std::size_t other = 0u; other < list.count; ++other) {
-            if (other == index) {
-                continue;
-            }
-            const int which = compare(keys[index], keys[other]);
-            if (which == 0) {
-                return nullptr;
-            }
-            place += which > 0 ? 1u : 0u;
-        }
-        order[place] = static_cast<unsigned char>(index);
+        order[places[index]] = static_cast<unsigned char>(index);
+        taken |= 1u << places[index];
     }
-    return order.data();
+    return areDifferent != 0u && taken == (1u << list.count) - 1u
+            ? order.data() : nullptr;
 }
 
 void OptimizedCpuPassContacts::Move(const Owners &owners) {

@@ -88,19 +88,10 @@ constexpr FallingOrders FallingOrderTable;
 // The pairs that count, for one to four numbers.
 constexpr std::array<u32, 5u> PairsOfCount = {0u, 0u, 1u, 19u, 63u};
 
-// The places of up to four collisions with different first coordinates in the
-// order of the response. Null when some are the same. firstOf(index) refers to
-// the first coordinate.
-template <typename FirstOf>
-GM_INLINE const unsigned char *QuickSortOrder(
-        const FirstOf &firstOf, u32 count) {
-    const __m128 none = _mm_set_ss(-std::numeric_limits<float>::infinity());
-    const auto lane = [&](u32 index) {
-        return index < count ? _mm_load_ss(&firstOf(index))
-                             : none;
-    };
-    const __m128 own = _mm_movelh_ps(_mm_unpacklo_ps(lane(0u), lane(1u)),
-                                     _mm_unpacklo_ps(lane(2u), lane(3u)));
+// The places of up to four collisions with different first coordinates, own, in
+// the order of the response. Null when some are the same. Where there are fewer
+// the others are minus infinity.
+GM_INLINE const unsigned char *QuickSortOrderOf(__m128 own, u32 count) {
     const __m128 next = _mm_shuffle_ps(own, own, _MM_SHUFFLE(0, 3, 2, 1));
     const __m128 opposite = _mm_shuffle_ps(own, own, _MM_SHUFFLE(1, 0, 3, 2));
     const u32 smaller = static_cast<u32>(
@@ -112,6 +103,21 @@ GM_INLINE const unsigned char *QuickSortOrder(
     return (~(smaller | larger) & PairsOfCount[count]) != 0u
             ? nullptr
             : FallingOrderTable.places[smaller].data();
+}
+
+// The same where firstOf(index) refers to the first coordinate.
+template <typename FirstOf>
+GM_INLINE const unsigned char *QuickSortOrder(
+        const FirstOf &firstOf, u32 count) {
+    const __m128 none = _mm_set_ss(-std::numeric_limits<float>::infinity());
+    const auto lane = [&](u32 index) {
+        return index < count ? _mm_load_ss(&firstOf(index))
+                             : none;
+    };
+    return QuickSortOrderOf(
+            _mm_movelh_ps(_mm_unpacklo_ps(lane(0u), lane(1u)),
+                          _mm_unpacklo_ps(lane(2u), lane(3u))),
+            count);
 }
 #endif
 

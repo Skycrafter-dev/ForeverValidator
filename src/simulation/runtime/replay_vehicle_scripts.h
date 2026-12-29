@@ -80,6 +80,10 @@ public:
     // What they wrote over the materials of the car, vehicle_material::Words
     // for each, null when they wrote nothing.
     const std::uint32_t *Materials() const;
+    // Whether the car may lack some of these numbers: something could change
+    // them since ReplayVehicleSimulation::InstallScriptTuning.
+    bool NumbersMayWait() const { return numbersMayWait_; }
+    void SetNumbersMayWait(bool mayWait) { numbersMayWait_ = mayWait; }
 
     void Capture(RuntimeClone &clone) const;
     void Restore(const RuntimeClone &clone);
@@ -118,6 +122,7 @@ private:
     std::vector<std::uint32_t> tuningOf_;  // the setup and what scripts wrote
     std::vector<std::uint32_t> nextTuningOf_;
     std::uint32_t tuningNumber_ = 0u;
+    bool numbersMayWait_ = true;
 };
 
 #endif

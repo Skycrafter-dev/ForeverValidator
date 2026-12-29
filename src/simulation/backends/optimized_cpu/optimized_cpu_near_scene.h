@@ -81,12 +81,14 @@ void WalkOptimizedCpuNearMeshes(
 
 class OptimizedCpuNearScene {
 public:
+    // Of the records whose entry in the second list is not zero.
     template <typename Records>
     void Build(const Records &records,
+               const std::vector<unsigned char> &collides,
                const std::vector<OptimizedCpuCertifiedStaticMeshPacket> &meshes) {
         std::vector<Surface> surfaces;
         for (std::size_t index = 0u; index < records.size(); ++index) {
-            if (records[index].ContainsSurface()) {
+            if (collides[index] != 0u) {
                 surfaces.push_back({static_cast<u32>(index),
                                     records[index].Bounds()});
             }

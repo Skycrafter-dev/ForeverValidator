@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu-only native-binary32 sphere and ellipsoid mesh queries.
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_native_binary32_collision.h"

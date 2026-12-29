@@ -37,8 +37,7 @@ GmVec3 Rounded(Vector v) {
 
 struct Record {
     GmBoxAligned bounds;
-    bool hasSurface;
-    bool ContainsSurface(void) const { return hasSurface; }
+    bool collides;
     const GmBoxAligned &Bounds(void) const { return bounds; }
 };
 
@@ -162,11 +161,16 @@ int main(int argc, char **argv) {
             inverse.SetInverse(iso);
             GmBoxAligned bounds;
             bounds.SetMult(mesh.hierarchy.packetCells->bounds, iso);
-            records.push_back({bounds, true});
+            // Some have a surface that does not collide.
+            records.push_back({bounds, random() % 12u != 0u});
             packets.back() = {&mesh.mesh, iso, inverse, &mesh.sidecar, mesh.hierarchy, {}};
         }
         OptimizedCpuNearScene tested;
-        tested.Build(records, packets);
+        std::vector<unsigned char> collides;
+        for (const Record &record : records) {
+            collides.push_back(record.collides ? 1u : 0u);
+        }
+        tested.Build(records, collides, packets);
         for (int query = 0; query < 12; ++query) {
             const Vector center = place + around(spread);
             // One larger than the boxes are made for is collected by its records.
@@ -194,7 +198,7 @@ int main(int argc, char **argv) {
             former.Reset(minimum, maximum);
             std::vector<u32> inReach;
             for (std::size_t index = 0u; index < records.size(); ++index) {
-                if (!records[index].hasSurface ||
+                if (!records[index].collides ||
                     !forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(wideRegion, records[index].bounds)) {
                     continue;
                 }

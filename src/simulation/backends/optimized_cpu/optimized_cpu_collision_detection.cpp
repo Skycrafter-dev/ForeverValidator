@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu-only static collision traversal.
 
 #include "engine/physics/collision/gm_collision_buffer.h"

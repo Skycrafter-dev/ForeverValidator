@@ -62,6 +62,26 @@ inline bool OptimizedCpuIsBoundedBroadPhasePlace(
         const forevervalidator::simulation::OptimizedCpuVector3
                 &translation) noexcept {
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    // Mostly nothing is zero. Twice the bits have no sign, and what is below the
+    // smallest wraps around to the largest numbers; compared as signed ones.
+    const auto isFarOff = [](__m128 values) noexcept {
+        const __m128i bits = _mm_castps_si128(values);
+        return _mm_cmpgt_epi32(
+                _mm_add_epi32(_mm_add_epi32(bits, bits),
+                              _mm_set1_epi32(0x3d000000)),
+                _mm_set1_epi32(-0x07000001));
+    };
+    static_assert(0x80000000u - (67u << 24u) == 0x3d000000u &&
+                  ((188u - 67u) << 24u) - 1u - 0x80000000u ==
+                          static_cast<std::uint32_t>(-0x07000001));
+    const __m128i farOff = _mm_or_si128(
+            _mm_or_si128(isFarOff(rotation.x.lanes),
+                         isFarOff(rotation.y.lanes)),
+            _mm_or_si128(isFarOff(rotation.z.lanes),
+                         isFarOff(translation.lanes)));
+    if ((_mm_movemask_ps(_mm_castsi128_ps(farOff)) & 7) == 0) {
+        return true;
+    }
     const auto isOutside = [](__m128 values) noexcept {
         const __m128i zero = _mm_setzero_si128();
         const __m128i magnitude = _mm_and_si128(

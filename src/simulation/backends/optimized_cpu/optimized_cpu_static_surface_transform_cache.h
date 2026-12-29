@@ -130,6 +130,12 @@ public:
         return packet.IsAvailable() ? &packet : nullptr;
     }
 
+    // Of a record with near triangles: only such are collected.
+    const OptimizedCpuCertifiedStaticMeshPacket &NearMeshPacketAt(
+            u32 staticTreeIndex) const noexcept {
+        return certifiedMeshPackets_[staticTreeIndex];
+    }
+
     // The game walks down a hierarchy of boxes to a record's, so a box that
     // only just meets the record's own may miss one of those around it by a
     // rounding. One that meets these smaller bounds meets all of them.
@@ -140,6 +146,11 @@ public:
     // this one's: the box is not well inside of it. Itself if there is none.
     u32 ParentToAskOf(u32 recordIndex) const noexcept {
         return recordParents_[recordIndex].parentToAsk;
+    }
+    // Whether it has a surface and that collides: a block without collision is
+    // among the records, too.
+    bool CollidesAt(u32 recordIndex) const noexcept {
+        return collides_[recordIndex] != 0u;
     }
     // For a box that meets the record's own.
     bool IsReachedBy(const GmBoxAligned &movingBounds,
@@ -238,6 +249,7 @@ private:
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
     std::size_t sourceRecordCount_ = 0u;
     std::vector<RecordParent> recordParents_;
+    std::vector<unsigned char> collides_;
     std::vector<GmIso4> inverses_;
     std::vector<const OptimizedCpuStaticMeshTriangleSidecar *>
             triangleSidecars_;

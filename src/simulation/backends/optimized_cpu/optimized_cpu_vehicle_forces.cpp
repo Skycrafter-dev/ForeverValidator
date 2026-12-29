@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 
 #include <array>
@@ -1516,6 +1517,14 @@ OptimizedCpuVehicleForceContext::OptimizedCpuVehicleForceContext(void)
 
 OptimizedCpuVehicleForceContext::~OptimizedCpuVehicleForceContext(void) =
         default;
+
+void OptimizedCpuVehicleForceContext::SetScripts(
+        const Scripts &scripts) noexcept {
+    if (scripts.tuningNumber != scripts_.tuningNumber) {
+        flatCar_->Forget();
+    }
+    scripts_ = scripts;
+}
 
 void OptimizedCpuVehicleForceContext::BeginTick(
         CSceneVehicleCar &car,

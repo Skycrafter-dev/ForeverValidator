@@ -104,6 +104,16 @@ public:
     // Whether the map's scripts hear contacts or checkpoints, so that they run
     // in the middle of a step, and whether they can change the car's size.
     bool ScriptsRunInStep() const;
+    // Whether nothing of theirs can change the car until they run again: they
+    // hear nothing of the steps, and the car has the numbers that they wrote,
+    // so that putting those in once more at a checkpoint changes nothing. The
+    // materials that they write stay in place while their numbers change, so
+    // nobody could tell when.
+    bool ScriptsLeaveStepsAlone() const;
+    // Another one for each tuning with numbers that they wrote.
+    std::uint32_t ScriptTuningNumber() const {
+        return scripts_ != nullptr ? scriptTuningNumber_ : 0u;
+    }
     bool ChangesSize() const {
         return raceClips_ != nullptr && raceClips_->changesScale;
     }

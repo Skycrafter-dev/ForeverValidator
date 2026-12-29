@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu physics step using immutable static-transform sidecars.
 
 #include <typeinfo>
@@ -140,7 +141,7 @@ GM_INLINE FlatStep StepFlatCar(
         bool isSeen,
         const OptimizedCpuPassContacts *&contacts) {
     contacts = nullptr;
-    if (FV_UNLIKELY(!flat.Step(dt))) {
+    if (FV_UNLIKELY(!flat.Step(dt)) && !flat.StepOrBurnOut(dt)) {
         return FlatStep::IsNotMade;
     }
 #if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS

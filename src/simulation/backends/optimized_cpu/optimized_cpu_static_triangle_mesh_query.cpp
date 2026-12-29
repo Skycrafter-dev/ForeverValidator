@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu sphere-mesh query using immutable static-triangle data.
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_cell_walk.h"

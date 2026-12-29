@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // The collision response and the body's integration of OptimizedCpu: the same
 // operations in the same order as collision_response.cpp, solve_impulse.cpp and
 // dyna_core.cpp, without copies of the collisions and of the body's state.

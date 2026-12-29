@@ -288,6 +288,9 @@ void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
                                                      : scripts_->Materials());
   const ReplayVehicleTuningDefinition *written =
       scripts_ == nullptr ? nullptr : scripts_->Tuning(setup);
+  if (scripts_ != nullptr) {
+    scripts_->SetNumbersMayWait(setup != raceClipProgress_.setup);
+  }
   if (written == nullptr) {
     vehicle_->tuningContainer.SetActiveTuning(TuningOf(setup));
     return;
@@ -407,6 +410,9 @@ void ReplayVehicleSimulation::InstallSetup(std::size_t number) noexcept {
   vehicle_->tuningContainer.SetActiveTuning(TuningOf(number));
   vehicle_->car.SetLinearSpeedCap(setup.linearSpeedCap);
   installedSetup_ = number;
+  if (scripts_ != nullptr) {
+    scripts_->SetNumbersMayWait(true);
+  }
   InstallScale();
 }
 
@@ -592,6 +598,12 @@ bool ReplayVehicleSimulation::ScriptsRunInStep() const {
   return plan.Handles(ScriptEvent::VehicleCollision) ||
          plan.Handles(ScriptEvent::CheckPoint) ||
          plan.Handles(ScriptEvent::Lap) || plan.Handles(ScriptEvent::Finish);
+}
+
+bool ReplayVehicleSimulation::ScriptsLeaveStepsAlone() const {
+  return scripts_ == nullptr ||
+         (!scripts_->NumbersMayWait() && scripts_->Materials() == nullptr &&
+          !ScriptsRunInStep());
 }
 
 bool ReplayVehicleSimulation::HearsInputs() const {

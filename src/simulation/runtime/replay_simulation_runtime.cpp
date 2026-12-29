@@ -683,6 +683,17 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         }
     }
 
+    // What the coming steps have to know of the map's scripts.
+    void TellForcesOfScripts(void) noexcept {
+        const bool mayInterrupt = !vehicle.ScriptsLeaveStepsAlone();
+        optimizedCpuVehicleForces.SetScripts(
+                {mayInterrupt ? &vehicle.ScriptCallsInStep() : nullptr,
+                 mayInterrupt && vehicle.ScriptsRunInStep(),
+                 vehicle.ScriptTuningNumber()});
+        optimizedCpuVehicleForces.SetSizeMayChange(
+                vehicle.ScriptsChangeSize());
+    }
+
     // The game draws after a frame's ticks, and moves the blocks then: at the
     // time the next tick begins.
     void MoveBlocks(const ReplayControlTick &tick) noexcept {
@@ -911,12 +922,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
                 : State::Scenery::Still;
     }
     state.plain.beforeClips.reset();
-    state.optimizedCpuVehicleForces.SetScripts(
-            {state.vehicle.HasScripts() ? &state.vehicle.ScriptCallsInStep()
-                                        : nullptr,
-             state.vehicle.ScriptsRunInStep()});
-    state.optimizedCpuVehicleForces.SetSizeMayChange(
-            state.vehicle.ScriptsChangeSize());
+    state.TellForcesOfScripts();
     // Clips without sizes put in other cars and tunings, which BeginTick sees,
     // and move the car between ticks.
     state.optimizedCpuVehicleForces.SetCarStaysTheSame(
@@ -1186,8 +1192,7 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.Respawn(tick, tick.actions.respawnAtCheckpointCount, execution);
     } else {
         state.BeforePhysics(tick, execution);
-        state.optimizedCpuVehicleForces.SetSizeMayChange(
-                state.vehicle.ScriptsChangeSize());
+        state.TellForcesOfScripts();
     }
 
     // Another car may have come since.
@@ -1641,6 +1646,7 @@ bool ReplaySimulationRuntime::ProbeFinishSubstep(
         state.optimizedCpuStaticTransforms != nullptr) {
         state.world.InstallSimulationTimeAsCurrent();
         state.phase = Phase::Stepping;
+        state.TellForcesOfScripts();
         state.optimizedCpuVehicleForces.BeginTick(
                 car,
                 forevervalidator::simulation::

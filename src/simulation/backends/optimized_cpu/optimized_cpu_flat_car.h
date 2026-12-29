@@ -76,6 +76,9 @@ struct OptimizedCpuFlatCar {
     // Up to the search for contacts. False, with nothing changed, when this
     // step is not an ordinary one.
     bool Step(float dt);
+    // The same for a step that Step has just refused, if all that is unusual
+    // about it is a burnout.
+    bool StepOrBurnOut(float dt);
     // After it.
     void Respond(CHmsCollisionBuffer &collisions, bool stepsFollow);
     // The same for the contacts of a pass that are still in its packets. False,
@@ -181,6 +184,7 @@ private:
         GearedAvx512,
         GearedAvx2,
         GearedSse2,
+        LateralAvx512,
         LateralAvx2,
         LateralSse2,
     };
@@ -196,6 +200,8 @@ private:
         MaterialKind_NotDirt = 2u,
         MaterialKind_NotRamp = 4u,
         MaterialKind_Boost = 8u,
+        // Not for a plain step.
+        MaterialKind_NotPlain = 16u,
     };
     // The picture of a bumpy ground.
     struct Bumps {
@@ -208,6 +214,13 @@ private:
         float periodZ;
         float speedScale;
         float depthMax;
+        // One over the periods, a trace too large (see QuotientsWithin).
+        double perPeriodX;
+        double perPeriodZ;
+        // toNextX and toNextY in the halves of a number.
+        std::int32_t steps;
+        // Whether these do for this ground.
+        bool areSmall;
     };
     struct Material {
         // The four values of the first wheel's ground, by how many wheels are
@@ -291,6 +304,8 @@ private:
             Marks_EndsTick = 1u << 7u,
             Marks_HasFrame = 1u << 8u,
             Marks_RefreshMemory = 1u << 9u,
+            // Behind the materials: wheels on ground turn as in a burnout.
+            Marks_BurnsOut = 1u << 28u,
         };
         // Each material takes six bits: the last ones of the wheels and of the
         // body before the step, and that of the wheels after the tick.
@@ -393,13 +408,33 @@ private:
         bool zerosCount;
     };
 
-    template <bool IsLateral, bool IsWide>
+    // How far the engine gets in a step, and whether the gear stays.
+    struct EngineStep {
+        float rpmScale;
+        float target;
+        float memory;
+        std::uint32_t shifts;
+        bool stays;
+    };
+    EngineStep FollowEngine(float dt, bool active, u32 gear) const;
+    bool IsCalm(std::uint32_t kinds, bool isInAir) const;
+    bool MayBePlain(std::uint32_t kinds) const;
+    bool AlwaysPlain(void) const;
+    // MayBurnOut is a form of the step beside those of its own cars: it also
+    // knows burnouts, those in a circle apart, and driving backwards with gas.
+    template <bool IsLateral, bool IsWide, bool IsPlain = false,
+              bool MayBurnOut = false>
     bool DoStep(float dt);
+    bool PlainStepWithAvx2(float dt);
+    bool PlainStepWithAvx512(float dt);
+    bool BurnOutWithSse2(float dt);
+    bool BurnOutWithAvx2(float dt);
     bool StepWithSse2(float dt);
     bool StepWithAvx2(float dt);
     bool StepWithAvx512(float dt);
     bool LateralStepWithSse2(float dt);
     bool LateralStepWithAvx2(float dt);
+    bool LateralStepWithAvx512(float dt);
     bool StepAnotherWay(float dt);
     float DriveLateral(const LateralGround &ground, Vector &force,
                        Vector &torque, Vector &feedback);
@@ -435,7 +470,12 @@ private:
     void StoreContact(std::size_t index);
     void ShowWheels(CSceneVehicleCar &car);
     bool MayDrive(float speedZ) const;
-    bool HitBumps(bool mayBurnOut);
+    bool StaysOutOfCircle(float speedZ) const;
+    // What a step on a bumpy ground has to know about burnouts.
+    enum class Burnouts : std::uint8_t { DoNotExist, MayNotCome, MayBe };
+    bool HitBumps(Burnouts burnouts);
+    bool AdvanceBurnout(void);
+    void IntegrateBurnoutEngine(float input, float dt, bool airborne);
     bool HitBumpsTogether(std::uint32_t touching);
     void MeasureBumpMasses(void);
     void CapSpeed(Vector &speed, float squared);
@@ -551,6 +591,10 @@ private:
                        const OptimizedCpuPacketContactOwners &owners,
                        bool stepsFollow);
     template <typename AnyContact, typename List>
+    void RespondInOrder(const List &list, const unsigned char *places,
+                        const OptimizedCpuPacketContactOwners &owners,
+                        bool stepsFollow);
+    template <typename AnyContact, typename List>
     void RespondToRestOfList(const List &list, const unsigned char *places,
                              u32 from,
                              const OptimizedCpuPacketContactOwners &owners);
@@ -559,6 +603,18 @@ private:
     bool RespondToListWithRows(const List &list,
                                const OptimizedCpuPacketContactOwners &owners,
                                bool stepsFollow);
+    template <typename List>
+    bool RespondToListWithRowsWithSse2(
+            const List &list, const OptimizedCpuPacketContactOwners &owners,
+            bool stepsFollow);
+    template <typename List>
+    bool RespondToListWithRowsWithAvx2(
+            const List &list, const OptimizedCpuPacketContactOwners &owners,
+            bool stepsFollow);
+    template <typename List>
+    bool RespondToListWithRowsWithAvx512(
+            const List &list, const OptimizedCpuPacketContactOwners &owners,
+            bool stepsFollow);
     void RespondToRest(CHmsCollisionBuffer &collisions,
                        const unsigned char *places, u32 from, u32 count);
 
@@ -624,6 +680,7 @@ private:
     bool inertiaIsDiagonal_ = false;
     StepForm stepForm_ = StepForm::GearedSse2;
     bool hasAvx512_ = false;
+    bool hasAvx2_ = false;
 
     // The linear speed while the wheels' contacts are answered. The lanes are z,
     // x and y.
@@ -699,6 +756,10 @@ private:
     std::uint32_t waitingFrameCount_ = 0u;
 
     Shape shape_;
+    // Whether the last step says that the next may be a plain one.
+    bool tryPlain_ = false;
+    // Whether a wheel may have got a normal elsewhere than in a pass.
+    bool hasOddNormals_ = false;
     Curves4 speedCurves_;
     // Where one look tells that all four may be read.
     Range speedRange_ = {1.0f, 0.0f};

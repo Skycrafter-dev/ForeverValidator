@@ -1074,6 +1074,23 @@ bool IsListOf(const OptimizedCpuPassContacts::List &list,
     return true;
 }
 
+// Whether the list of up to four contacts of one packet is the other one.
+bool IsSameList(const OptimizedCpuPassContacts::ShortList &few,
+                const OptimizedCpuPassContacts::List &list) {
+    if (few.count != list.count) {
+        return false;
+    }
+    for (std::size_t index = 0u; index < few.count; ++index) {
+        const OptimizedCpuPassContacts::Entry one = few.At(index);
+        const OptimizedCpuPassContacts::Entry other = list.At(index);
+        if (one.packet != other.packet || one.pair != other.pair ||
+            one.lane != other.lane) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Whether the list's order, if it knows one, is that of the response.
 bool IsInOrder(const OptimizedCpuPassContacts::List &list,
                const OptimizedCpuPacketContactOwners &owners,
@@ -1301,6 +1318,12 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
                      !IsInOrder(list, tick.shapes.owners, expected))) {
                     tell(number, "listed", expected.PhysicalCollisionCount(),
                          static_cast<u32>(list.count));
+                }
+                OptimizedCpuPassContacts::ShortList few;
+                if (plain->ListInto(&few) && !IsSameList(few, list)) {
+                    tell(number, "listed as few",
+                         static_cast<u32>(list.count),
+                         static_cast<u32>(few.count));
                 }
                 tick.shapes.contacts.MergeInto(tick.shapes.owners, found);
             }

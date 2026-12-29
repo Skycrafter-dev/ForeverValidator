@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu static collision traversal with immutable transform sidecars.
 
 #include <algorithm>
@@ -1545,7 +1546,7 @@ GM_INLINE bool CollideWithNearTriangles(
         owners.staticTree = surface.tree;
         owners.staticSurface = surface.surface;
         const OptimizedCpuCertifiedStaticMeshPacket &mesh =
-                *transforms.CertifiedMeshPacketAt(recordIndex);
+                transforms.NearMeshPacketAt(recordIndex);
         std::uint32_t hitMask = 0u;
         if ((nearMask & ~pass.SphereLanes) != 0u) {
             hitMask = GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
@@ -1911,7 +1912,7 @@ void DetectNativeBinary32CachedColdFallback(
                 &staticTrees[staticTreeIndex];
         if (!OptimizedCpuStaticBoundsOverlap(
                     movingBox, record->Bounds()) ||
-            !record->ContainsSurface()) {
+            !transforms.CollidesAt(staticTreeIndex)) {
             return;
         }
 
@@ -2071,7 +2072,7 @@ DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuCached(
         if (!OptimizedCpuStaticBoundsOverlap(movingBox, record->Bounds()) ||
             (surfaceIsKnown
                      ? !transforms.IsReachedBy(movingBox, staticTreeIndex)
-                     : !record->ContainsSurface())) {
+                     : !transforms.CollidesAt(staticTreeIndex))) {
             return;
         }
 

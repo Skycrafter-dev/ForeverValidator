@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu physics step routed to native-binary32 collision kernels.
 
 #include "engine/core/binary32_math.h"

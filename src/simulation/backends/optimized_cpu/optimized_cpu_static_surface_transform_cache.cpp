@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 
 #include <algorithm>
@@ -24,6 +25,14 @@ bool IsFiniteTransform(const GmIso4 &transform) noexcept {
         }
     }
     return true;
+}
+
+// A block without collision keeps its records, and no script turns it on again
+// while this cache is there.
+bool Collides(const CHmsCollisionManagerSColOctreeCell &record) noexcept {
+    return record.ContainsSurface() &&
+           record.SurfaceData().tree != nullptr &&
+           record.SurfaceData().tree->AllowsSurfaceCollision();
 }
 
 bool ContainsMesh(const std::vector<const GmSurfMesh *> &meshes,
@@ -381,7 +390,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
             sourceIndex += record.SubtreeEntryCount();
             continue;
         }
-        if (record.ContainsSurface()) {
+        if (CollidesAt(sourceIndex)) {
             recordIndices->push_back(sourceIndex);
         }
         ++sourceIndex;
@@ -737,6 +746,7 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
                 }
             }
             cachedGroup.CollectRecordParents();
+            cachedGroup.collides_.assign(records.size(), 0u);
             cachedGroup.inverses_.resize(records.size());
             cachedGroup.triangleSidecars_.resize(records.size(), nullptr);
             cachedGroup.certifiedMeshPackets_.resize(records.size());
@@ -745,9 +755,10 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
             for (std::size_t recordIndex = 0u;
                  recordIndex < records.size();
                  ++recordIndex) {
-                if (!records[recordIndex].ContainsSurface()) {
+                if (!Collides(records[recordIndex])) {
                     continue;
                 }
+                cachedGroup.collides_[recordIndex] = 1u;
                 surfaceEntries.push_back({
                     static_cast<u32>(recordIndex),
                     records[recordIndex].Bounds(),
@@ -813,7 +824,9 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
             cachedGroup.surfaceBvh_.TryBuild(
                     surfaceEntries, records.size());
             cachedGroup.nearScene_.Build(
-                    records, cachedGroup.certifiedMeshPackets_);
+                    records,
+                    cachedGroup.collides_,
+                    cachedGroup.certifiedMeshPackets_);
         }
         *this = std::move(rebuilt);
         return true;
@@ -838,6 +851,7 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
         group.boundedMovingTrees_.fill(nullptr);
         group.boundedMovingTreeCount_ = 0u;
         group.recordParents_.clear();
+        group.collides_.clear();
         group.inverses_.clear();
         group.triangleSidecars_.clear();
         group.certifiedMeshPackets_.clear();
@@ -877,6 +891,7 @@ bool OptimizedCpuStaticSurfaceTransformCache::CertifyForAdvance(
         const auto &records = group->staticTrees.Entries();
         if (cachedGroup.sourceRecords_ != records.data() ||
             cachedGroup.sourceRecordCount_ != records.size() ||
+            cachedGroup.collides_.size() != records.size() ||
             cachedGroup.inverses_.size() != records.size() ||
             cachedGroup.triangleSidecars_.size() != records.size() ||
             cachedGroup.certifiedMeshPackets_.size() != records.size()) {
@@ -888,10 +903,12 @@ bool OptimizedCpuStaticSurfaceTransformCache::CertifyForAdvance(
             const CHmsCollisionManagerSColOctreeCell &record =
                     records[recordIndex];
             // Static tree flags remain immutable during the synchronous
-            // advance, so cached record loops can omit this dependent load.
-            if (record.ContainsSurface() &&
-                (record.SurfaceData().tree == nullptr ||
-                 !record.SurfaceData().tree->AllowsSurfaceCollision())) {
+            // advance, so cached record loops can omit this dependent load:
+            // they do not know the surfaces that do not collide.
+            if ((record.ContainsSurface() &&
+                 record.SurfaceData().tree == nullptr) ||
+                Collides(record) != cachedGroup.CollidesAt(
+                        static_cast<u32>(recordIndex))) {
                 return false;
             }
             const OptimizedCpuStaticMeshTriangleSidecar *sidecar =

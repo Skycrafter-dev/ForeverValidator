@@ -128,6 +128,25 @@ public:
         std::size_t count = 0u;
         // Of any of their packets.
         bool hasRows = false;
+
+        Entry At(std::size_t index) const { return entries[index]; }
+    };
+    // The first pairs of a packet that has up to four hits, and how many. The
+    // places after them name a pair that there is not.
+    struct FewPairs {
+        std::array<std::uint8_t, 7u> pairs;
+        std::uint8_t count;
+    };
+    // The same for a pass whose contacts are up to four of one packet.
+    struct ShortList {
+        const Packet *packet;
+        FewPairs few;
+        std::size_t count;
+
+        Entry At(std::size_t index) const {
+            const std::uint8_t pair = few.pairs[index];
+            return {packet, pair, packet->lanes[pair]};
+        }
     };
 
     OptimizedCpuPassContacts(void) noexcept {}
@@ -165,6 +184,8 @@ public:
     // False if there are more than a list holds, or some are in the lanes'
     // buffers. The packets stay as they are.
     bool ListInto(List *list) const noexcept;
+    // False if they are not up to four of one packet and in its columns.
+    bool ListInto(ShortList *list) const noexcept;
 
     // The places of a list's contacts in the order of the response, by all that
     // SHmsPhysicalCollision::CompareForCollisionResponseSort looks at. Null
@@ -179,7 +200,8 @@ public:
 
 private:
     void Move(const OptimizedCpuPacketContactOwners &owners);
-    static void LeaveOutEdgesNearFaces(List *list) noexcept;
+    // The hits of a packet that merging leaves.
+    std::uint32_t HitsLeft(std::size_t index) const noexcept;
 
     std::size_t count_ = 0u;
     std::uint32_t movedLanes_ = 0u;
@@ -195,19 +217,19 @@ inline bool OptimizedCpuPassContacts::ListInto(List *list) const noexcept {
         return false;
     }
     std::size_t count = 0u;
-    std::uint32_t lanes = 0u;
     bool hasRows = false;
     for (std::size_t index = 0u; index < count_; ++index) {
         const Packet &packet = packets_[index];
         hasRows |= packet.isInRows;
-        for (std::uint32_t left = packet.hits; left != 0u; left &= left - 1u) {
+        std::uint32_t left = packet.hits;
+        if ((left & ~packet.faces) != 0u) {
+            left = HitsLeft(index);
+        }
+        for (; left != 0u; left &= left - 1u) {
             const std::size_t pair =
                     static_cast<std::size_t>(__builtin_ctz(left));
-            const std::uint8_t lane = packet.lanes[pair];
             list->entries[count++] = {
-                &packet, static_cast<std::uint8_t>(pair), lane};
-            // Those with edges, and from bit 8 on those with faces.
-            lanes |= 1u << (lane + 8u * ((packet.faces >> pair) & 1u));
+                &packet, static_cast<std::uint8_t>(pair), packet.lanes[pair]};
         }
         if (count > MaximumListed) {
             return false;
@@ -215,10 +237,50 @@ inline bool OptimizedCpuPassContacts::ListInto(List *list) const noexcept {
     }
     list->count = count;
     list->hasRows = hasRows;
-    if ((lanes & (lanes >> 8u)) != 0u) {
-        LeaveOutEdgesNearFaces(list);
-    }
     return true;
+}
+
+namespace forevervalidator::simulation {
+
+// By the bits of a packet's hits. More than four are counted only.
+struct FewPairsTable {
+    std::array<OptimizedCpuPassContacts::FewPairs, 256u> of{};
+
+    constexpr FewPairsTable(void) {
+        for (std::uint32_t hits = 0u; hits < 256u; ++hits) {
+            OptimizedCpuPassContacts::FewPairs few{};
+            for (std::size_t place = 0u; place < few.pairs.size(); ++place) {
+                few.pairs[place] = 8u;
+            }
+            for (std::uint32_t pair = 0u; pair < 8u; ++pair) {
+                if (((hits >> pair) & 1u) != 0u) {
+                    if (few.count < 4u) {
+                        few.pairs[few.count] = static_cast<std::uint8_t>(pair);
+                    }
+                    ++few.count;
+                }
+            }
+            of[hits] = few;
+        }
+    }
+};
+inline constexpr FewPairsTable PairsOfHits;
+
+}  // namespace forevervalidator::simulation
+
+inline bool OptimizedCpuPassContacts::ListInto(
+        ShortList *list) const noexcept {
+    if (movedLanes_ != 0u || count_ != 1u || packets_[0u].isInRows) {
+        return false;
+    }
+    std::uint32_t hits = packets_[0u].hits;
+    if ((hits & ~packets_[0u].faces) != 0u) {
+        hits = HitsLeft(0u);
+    }
+    list->packet = &packets_[0u];
+    list->few = forevervalidator::simulation::PairsOfHits.of[hits];
+    list->count = list->few.count;
+    return list->count <= 4u;
 }
 #endif
 

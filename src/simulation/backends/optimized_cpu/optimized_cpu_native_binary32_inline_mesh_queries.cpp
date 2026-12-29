@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu native-binary32 mesh queries with exact scalar geometry kept in
 // this translation unit so the compiler can inline it without changing
 // authoritative helpers or the selected square-root policy.

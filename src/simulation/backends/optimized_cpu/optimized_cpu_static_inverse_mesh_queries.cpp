@@ -1,3 +1,4 @@
+#include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu mesh queries using an immutable static-surface inverse.
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_inverse_mesh_queries.h"
