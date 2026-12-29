@@ -2586,6 +2586,7 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     bool zerosCount = false;
     float opposingForce = 0.0f;
     bool slips = false;
+    bool standsFlat = true;
     if constexpr (MayBurnOut) {
         slips = AdvanceBurnout();
     }
@@ -2604,6 +2605,7 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
             if constexpr (IsPlain) {
                 return false;
             }
+            standsFlat = false;
             // Numbers of their own, so that the others need no memory.
             float first = 1.0f;
             float second = 1.0f;
@@ -3373,7 +3375,8 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     TurnInertia();
     poseWaits_ = true;
     if constexpr (!IsPlain && !IsLateral) {
-        tryPlain_ = IsCalm(kinds, touchCount == 0u);
+        // On a slope a plain step gives up when it is half done.
+        tryPlain_ = standsFlat && IsCalm(kinds, touchCount == 0u);
     }
     if constexpr (IsLateral) {
         // Most of these cars allow a square of a speed to grow by 100 only, so
