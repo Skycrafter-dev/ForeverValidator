@@ -5,6 +5,20 @@
 
 #include "engine/core/gm_types.h"
 
+namespace forevervalidator::simulation {
+
+// What the car's forces keep from one step to the next, while one launch runs a
+// candidate. Any value of the first is right.
+struct CudaCarKept {
+    // cuda::tuning::CurveKeys: where the car's curves were looked up last
+    std::uint32_t curveKeys[2] = {0u, 0u};
+    // The body's constants are the same in CudaDynamicBodyState's parameters
+    // and physicalParameters.
+    bool bodyConstants = false;
+};
+
+}  // namespace forevervalidator::simulation
+
 namespace forevervalidator::simulation::cuda::collision {
 
 constexpr std::uint32_t CollisionCapacity = 512u;
@@ -197,6 +211,7 @@ struct CudaCollisionSearchScratch {
     std::uint32_t stride;
     std::uint32_t shapeCapacity;
     OverflowReason overflowReason = OverflowReason::None;
+    CudaCarKept carKept{};
     bool surfaceCacheValid = false;
     std::uint32_t meshCellCount = 0u;
     bool meshCacheValid = false;

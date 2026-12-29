@@ -313,7 +313,8 @@ __global__ void ExecuteTimelineKernel(
         result.status = CudaTimelineStatus::InvalidArgument;
         return;
     }
-    if (state.schemaVersion != CudaCandidateState::SchemaVersion) {
+    if (state.schemaVersion != CudaCandidateState::SchemaVersion ||
+        state.vehicle.wheels.count != cuda::facts::WheelCount(state.vehicle)) {
         result.status = CudaTimelineStatus::SchemaMismatch;
         return;
     }

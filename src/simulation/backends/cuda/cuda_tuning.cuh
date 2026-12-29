@@ -17,11 +17,22 @@ __device__ inline const T *Section(
     return reinterpret_cast<const T *>(base + section.offset);
 }
 
-__device__ inline float Evaluate(
+// The keys that some curves were looked up between, four bits a curve. The next
+// lookup starts there: a car's speed hardly changes from one substep to the
+// next. Any value is right.
+struct CurveKeys {
+    std::uint32_t words[2] = {0u, 0u};
+};
+
+namespace detail {
+
+// Any curve and any input.
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float EvaluateAny(
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaTuningCurveId id,
         float input,
-        bool forceConstant = false) {
+        bool forceConstant) {
     const auto *curves =
             reinterpret_cast<const CudaTuningCurve *>(
                     &configuration->tuning.curves);
@@ -122,6 +133,108 @@ __device__ inline float Evaluate(
            blend * nextValue;
 }
 
+// Where CurveKeys holds a curve, 16 for the curves it does not hold.
+__device__ constexpr std::uint32_t KeptPlace(CudaTuningCurveId id) {
+    switch (id) {
+    case CudaTuningCurveId::MaxSideFrictionFromSpeed: return 0u;
+    case CudaTuningCurveId::SteeringDriveTorqueFromSpeed: return 1u;
+    case CudaTuningCurveId::SteerSlowDownFromSpeed: return 2u;
+    case CudaTuningCurveId::SuspensionDamperAbsorbModulation: return 3u;
+    case CudaTuningCurveId::SlipResponseAccelFromSpeed: return 4u;
+    case CudaTuningCurveId::SlipResponseSlippingAccelFromSpeed: return 5u;
+    case CudaTuningCurveId::ReverseGearAccelFromSpeed: return 6u;
+    case CudaTuningCurveId::BurnoutRolloverLateralFromSpeedRatio: return 7u;
+    case CudaTuningCurveId::BurnoutRolloverFromSpeed: return 8u;
+    case CudaTuningCurveId::LateralContactSlowDownFromSpeed: return 9u;
+    case CudaTuningCurveId::RolloverLateralFromSpeed: return 10u;
+    case CudaTuningCurveId::RolloverLateralCoefficientFromAngle: return 11u;
+    case CudaTuningCurveId::AirControlZScale: return 12u;
+    case CudaTuningCurveId::WaterFrictionFromSpeed: return 13u;
+    default: return 16u;
+    }
+}
+
+}  // namespace detail
+
+__device__ inline float Evaluate(
+        const CudaPackedStaticConfigurationHeader *configuration,
+        CudaTuningCurveId id,
+        float input,
+        bool forceConstant = false,
+        CurveKeys *kept = nullptr) {
+#if !FOREVERVALIDATOR_GPU_KEPT_CURVES
+    return detail::EvaluateAny<>(configuration, id, input, forceConstant);
+#else
+    const CudaTuningCurve &curve =
+            reinterpret_cast<const CudaTuningCurve *>(
+                    &configuration->tuning.curves)[
+                    static_cast<std::uint32_t>(id)];
+    const std::uint32_t count = curve.keyCount;
+    const CudaTuningCurveKey *keys =
+            Section<CudaTuningCurveKey>(
+                    configuration, configuration->curveKeys) +
+            curve.firstKey;
+    if (count == 1u) {
+        return keys[0].value;
+    }
+    if (count - 2u > 14u ||
+        (curve.reserved & CudaTuningCurvePositionsNondecreasing) == 0u ||
+        isnan(input)) {
+        return detail::EvaluateAny<>(configuration, id, input, forceConstant);
+    }
+    constexpr float KeyEpsilon = 1.0e-5f;
+    // The first key above the input, as EvaluateAny finds it, from where it
+    // was the time before.
+    const std::uint32_t place = detail::KeptPlace(id);
+    const bool keeps = kept != nullptr && place < 16u;
+    const std::uint32_t shift = (place & 7u) * 4u;
+    std::uint32_t index = 0u;
+    if (keeps) {
+        index = (kept->words[place >> 3u & 1u] >> shift) & 15u;
+        if (index > count - 2u) index = count - 2u;
+    }
+    const std::uint32_t before = index;
+    CudaTuningCurveKey first = keys[index];
+    CudaTuningCurveKey next = keys[index + 1u];
+    bool above = false;
+    while (true) {
+        if (!(input <= next.position + KeyEpsilon)) {
+            if (index + 2u == count) {
+                above = true;
+                break;
+            }
+            ++index;
+            first = next;
+            next = keys[index + 1u];
+        } else if (index != 0u && input <= first.position + KeyEpsilon) {
+            --index;
+            next = first;
+            first = keys[index];
+        } else {
+            break;
+        }
+    }
+    if (keeps && index != before) {
+        kept->words[place >> 3u & 1u] ^= (index ^ before) << shift;
+    }
+    if (above) {
+        return next.value;
+    }
+    if ((index == 0u && input < first.position - KeyEpsilon) ||
+        forceConstant ||
+        curve.interpolation ==
+                static_cast<std::uint32_t>(
+                        ReplayTuningCurveInterpolation::Constant)) {
+        return first.value;
+    }
+    const float span = next.position - first.position;
+    const float blend = fabsf(span) >= KeyEpsilon
+            ? exact::Divide(input - first.position, span)
+            : 0.0f;
+    return (1.0f - blend) * first.value + blend * next.value;
+#endif
+}
+
 __device__ inline float SpeedInput(float speed) {
     return speed * 3.6f;
 }
@@ -130,10 +243,11 @@ __device__ inline float EvaluateSpeed(
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaTuningCurveId id,
         float speed,
-        bool forceConstant = false) {
+        bool forceConstant = false,
+        CurveKeys *kept = nullptr) {
     return Evaluate(
             configuration, id, SpeedInput(speed),
-            forceConstant);
+            forceConstant, kept);
 }
 
 __device__ inline const float *TransmissionValues(

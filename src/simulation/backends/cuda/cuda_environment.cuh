@@ -47,11 +47,17 @@ __device__ inline bool ForceFieldValue(
     return true;
 }
 
+template <bool Seen = true>
 __device__ inline void BeginForcePass(
         CudaDynamicBodyState &body,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &magnetGravity) {
-    body.write = body.current;
+    if constexpr (Seen) {
+        body.write = body.current;
+    } else {
+        // (only a car on a turbo asks how it was turned: MakeVehicleContact)
+        body.write.rotation = body.current.rotation;
+    }
     GmVec3 accumulatedForce{};
     const float fieldScale =
             body.parameters.forceScale * body.parameters.mass;

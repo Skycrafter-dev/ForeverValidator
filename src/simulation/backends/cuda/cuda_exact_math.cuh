@@ -7,6 +7,41 @@
 
 #include <cstdint>
 
+// Switches of the car's step on graphics cards, each on unless it is defined as
+// 0. None of them changes a result.
+//
+// sines and cosines in pairs of floats instead of binary64
+#ifndef FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+#define FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY 1
+#endif
+// long ways that are almost never taken stand out of line
+#ifndef FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE
+#define FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE 1
+#endif
+// searches leave out what only a view of the car shows
+#ifndef FOREVERVALIDATOR_GPU_SEARCH_UNSEEN
+#define FOREVERVALIDATOR_GPU_SEARCH_UNSEEN 1
+#endif
+// a curve is looked up from the keys of the time before
+#ifndef FOREVERVALIDATOR_GPU_KEPT_CURVES
+#define FOREVERVALIDATOR_GPU_KEPT_CURVES 1
+#endif
+// the body's place, speeds and forces are in registers while the forces and
+// the contacts are worked through
+#ifndef FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS
+#define FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS 1
+#endif
+// what is the same for all wheels, contacts or substeps is worked out once
+#ifndef FOREVERVALIDATOR_GPU_WORK_ONCE
+#define FOREVERVALIDATOR_GPU_WORK_ONCE 1
+#endif
+
+#if FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE
+#define FOREVERVALIDATOR_GPU_RARE __noinline__
+#else
+#define FOREVERVALIDATOR_GPU_RARE inline
+#endif
+
 namespace forevervalidator::simulation::cuda::exact {
 namespace detail {
 
@@ -293,6 +328,191 @@ __device__ inline ReducedAngle ReduceAngle(float input) {
 
 }  // namespace detail
 
+// The same functions in pairs of binary32 values, for the angles and ratios
+// that a car has. Most graphics cards for players work out binary64 at a 32nd
+// (some at a 64th) of the speed of binary32. A pair holds about 40 bits here;
+// where they do not settle the rounding (about one value in ten thousand) the
+// binary64 way decides. For Sin, Cos, SinCos and Asin every binary32
+// input was compared with the binary64 way: tests/cuda_exact_math_pair_tests.cpp.
+namespace pair {
+
+struct Pair {
+    float high;
+    float low;
+};
+
+// left + right, exactly, for |left| >= |right| or left == 0.
+__device__ __forceinline__ Pair SumOrdered(float left, float right) {
+    const float sum = left + right;
+    return {sum, right - (sum - left)};
+}
+
+__device__ __forceinline__ Pair Sum(float left, float right) {
+    const float sum = left + right;
+    const float taken = sum - left;
+    return {sum, (left - (sum - taken)) + (right - taken)};
+}
+
+__device__ __forceinline__ Pair Product(float left, float right) {
+    const float product = left * right;
+    return {product, fmaf(left, right, -product)};
+}
+
+__device__ __forceinline__ Pair Product(const Pair &left, const Pair &right) {
+    const float product = left.high * right.high;
+    return {product,
+            fmaf(left.high, right.low,
+                 fmaf(left.low, right.high,
+                      fmaf(left.high, right.high, -product)))};
+}
+
+// The value rounded to binary32, if an error of 2^-34 of it leaves no doubt.
+__device__ __forceinline__ bool Round(const Pair &value, float *result) {
+    const float doubt = value.high * 5.8207661e-11f;
+    const float first = value.high + (value.low - doubt);
+    const float second = value.high + (value.low + doubt);
+    *result = first;
+    return first == second;
+}
+
+// angle = quarters * pi/2 + the pair. Not for angles beyond LargestAngle nor
+// for those next to a multiple of pi/2 (but 0). Every float was tried: up to 32
+// all sines, cosines and arcsines are those of the binary64 way (of the angles
+// from there to 64, +-49.4946 is not).
+constexpr float LargestAngle = 32.0f;
+constexpr float NextToQuarter = 0.00390625f;
+
+__device__ __forceinline__ bool Reduce(
+        float angle, Pair *reduced, unsigned *quarters) {
+#if !FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+    return false;
+#endif
+    if (!(fabsf(angle) <= LargestAngle)) return false;
+    const float count = rintf(angle * 0.63661977f);
+    const float high = fmaf(count, -1.5707963705062866f, angle);
+    *quarters = static_cast<unsigned>(static_cast<int>(count)) & 3u;
+    *reduced = SumOrdered(high, count * 4.371138828673793e-08f);
+    return count == 0.0f || fabsf(high) >= NextToQuarter;
+}
+
+__device__ __forceinline__ Pair Square(const Pair &value) {
+    const float square = value.high * value.high;
+    return {square,
+            fmaf(value.high + value.high, value.low,
+                 fmaf(value.high, value.high, -square))};
+}
+
+// first + square * (second + square * rest), first and second as pairs
+__device__ __forceinline__ Pair Series(
+        const Pair &square, const Pair &first, const Pair &second,
+        float rest) {
+    Pair inner = SumOrdered(second.high, square.high * rest);
+    inner.low += second.low;
+    const Pair product = Product(square, inner);
+    Pair outer = SumOrdered(first.high, product.high);
+    outer.low += product.low + first.low;
+    return outer;
+}
+
+__device__ __forceinline__ Pair Sine(const Pair &angle, const Pair &square) {
+    float rest = 1.6059044372074283e-10f;
+    rest = fmaf(square.high, rest, -2.5052107943679403e-08f);
+    rest = fmaf(square.high, rest, 2.7557318844628753e-06f);
+    rest = fmaf(square.high, rest, -0.00019841270113829523f);
+    const Pair factor = Product(
+            square,
+            Series(square,
+                   {-0.1666666716337204f, 4.967053879312289e-09f},
+                   {0.008333333767950535f, -4.34617203337595e-10f}, rest));
+    const Pair change = Product(angle, factor);
+    Pair result = SumOrdered(angle.high, change.high);
+    result.low += change.low + angle.low;
+    return result;
+}
+
+__device__ __forceinline__ Pair Cosine(const Pair &square) {
+    float rest = -1.147074536050896e-11f;
+    rest = fmaf(square.high, rest, 2.0876755879584152e-09f);
+    rest = fmaf(square.high, rest, -2.755731998149713e-07f);
+    rest = fmaf(square.high, rest, 2.4801587642286904e-05f);
+    rest = fmaf(square.high, rest, -0.0013888889225199819f);
+    const Pair change = Product(
+            square,
+            Series(square, {-0.5f, 0.0f},
+                   {0.0416666679084301f, -1.2417634698280722e-09f}, rest));
+    Pair result = SumOrdered(1.0f, change.high);
+    result.low += change.low;
+    return result;
+}
+
+// atan2(y, x) for x > 0 and a y that is neither next to 0 nor next to
+// infinity against it.
+__device__ __forceinline__ bool Arctangent(float y, float x, float *result) {
+#if !FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+    return false;
+#endif
+    const float absoluteY = fabsf(y);
+    const bool steep = absoluteY > x;
+    const float small = steep ? x : absoluteY;
+    const float large = steep ? absoluteY : x;
+    if (!(small >= 1.0e-10f && large <= 4.0f)) return false;
+    // The angle whose tangent is the nearest quarter, and what is left.
+    float tangent = 0.0f;
+    Pair known{0.0f, 0.0f};
+    if (small > large * 0.125f) {
+        tangent = 0.25f;
+        known = {0.244978666305542f, -3.1786777654474463e-09f};
+    }
+    if (small > large * 0.375f) {
+        tangent = 0.5f;
+        known = {0.46364760398864746f, 5.01215868808913e-09f};
+    }
+    if (small > large * 0.625f) {
+        tangent = 0.75f;
+        known = {0.6435011029243469f, 5.868937336117597e-09f};
+    }
+    if (small > large * 0.875f) {
+        tangent = 1.0f;
+        known = {0.7853981852531433f, -2.1855694143368964e-08f};
+    }
+    const Pair taken = Product(tangent, large);
+    Pair above = Sum(small, -taken.high);
+    above.low -= taken.low;
+    const Pair added = Product(tangent, small);
+    Pair below = SumOrdered(large, added.high);
+    below.low += added.low;
+    const float inverse = 1.0f / below.high;
+    const float quotient = above.high * inverse;
+    const Pair left{
+            quotient,
+            (fmaf(-quotient, below.high, above.high) +
+             fmaf(-quotient, below.low, above.low)) *
+                    inverse};
+    const Pair square = Square(left);
+    float rest = 0.07692307692307693f;
+    rest = fmaf(square.high, rest, -0.09090909090909091f);
+    rest = fmaf(square.high, rest, 0.1111111111111111f);
+    rest = fmaf(square.high, rest, -0.14285714285714285f);
+    rest = fmaf(square.high, rest, 0.2f);
+    Pair factor = SumOrdered(-0.3333333432674408f, square.high * rest);
+    factor.low += 9.934107758624577e-09f;
+    const Pair change = Product(left, Product(square, factor));
+    Pair angle = SumOrdered(left.high, change.high);
+    angle.low += change.low + left.low;
+    Pair sum = SumOrdered(known.high, angle.high);
+    sum.low += angle.low + known.low;
+    if (steep) {
+        const Pair rest90 = SumOrdered(1.5707963705062866f, -sum.high);
+        sum = {rest90.high,
+               rest90.low + (-4.371138828673793e-08f - sum.low)};
+    }
+    if (!Round(sum, result)) return false;
+    *result = copysignf(*result, y);
+    return true;
+}
+
+}  // namespace pair
+
 __device__ inline float FromDouble(double value) {
     if (isnan(value)) {
         return detail::QuietNaN(signbit(value));
@@ -308,24 +528,54 @@ __device__ inline float Divide(float numerator, float denominator) {
     return numerator / denominator;
 }
 
+// fmod(trunc(|value|), 2^32), with the sign; 0 from 2^64 on
 __device__ inline std::uint32_t TruncateToUint32Modulo(float value) {
-    if (!isfinite(value) ||
-        fabsf(value) >= 18446744073709551616.0) {
+    const std::uint32_t bits = __float_as_uint(value);
+    const std::uint32_t exponent = (bits >> 23u) & 0xffu;
+    if (exponent < 127u || exponent >= 127u + 64u) {
         return 0u;
     }
-    const double truncated = trunc(static_cast<double>(value));
-    const double wrapped = fmod(fabs(truncated), 4294967296.0);
-    const std::uint32_t magnitude =
-            static_cast<std::uint32_t>(wrapped);
-    return signbit(value) ? 0u - magnitude : magnitude;
+    const std::uint32_t significand = (bits & 0x7fffffu) | 0x800000u;
+    const std::uint32_t magnitude = exponent <= 150u
+            ? significand >> (150u - exponent)
+            : (exponent < 150u + 32u ? significand << (exponent - 150u) : 0u);
+    return (bits >> 31u) != 0u ? 0u - magnitude : magnitude;
 }
+
+namespace detail {
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float SqrtWide(float value) {
+    return FromDouble(sqrt(static_cast<double>(value)));
+}
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float DivideWide(float left, float right) {
+    return FromDouble(static_cast<double>(left) /
+                      static_cast<double>(right));
+}
+
+}  // namespace detail
 
 __device__ inline float Sqrt(float value) {
     if (value >= 0.0f) {
         return sqrtf(value);
     }
-    return FromDouble(sqrt(static_cast<double>(value)));
+    return detail::SqrtWide<>(value);
 }
+
+// left / right in binary64, rounded to binary32. That is the binary32 quotient:
+// a quotient of two binary32 values that is not halfway between two binary32
+// values is farther than 2^-50 of itself from there, also where the result is
+// subnormal. (The binary64 way stays for the sign of a NaN.)
+__device__ inline float DivideRounded(float left, float right) {
+    const float quotient = left / right;
+    if (isnan(quotient)) {
+        return detail::DivideWide<>(left, right);
+    }
+    return quotient;
+}
+
 
 __device__ inline float Atan2(float y, float x) {
     if (isnan(x) || isnan(y)) {
@@ -347,7 +597,11 @@ __device__ inline float Atan2(float y, float x) {
             static_cast<double>(y), static_cast<double>(x)));
 }
 
-__device__ inline float Acos(float value) {
+// (Acos and Exp: only for the burnout in a circle)
+namespace detail {
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float AcosWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -356,7 +610,16 @@ __device__ inline float Acos(float value) {
     return Atan2(Sqrt(positive * negative), value);
 }
 
-__device__ inline float Asin(float value) {
+}  // namespace detail
+
+__device__ inline float Acos(float value) {
+    return detail::AcosWide<>(value);
+}
+
+namespace detail {
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float AsinWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -365,7 +628,26 @@ __device__ inline float Asin(float value) {
     return Atan2(value, Sqrt(positive * negative));
 }
 
-__device__ inline float Sin(float value) {
+}  // namespace detail
+
+__device__ inline float Asin(float value) {
+    if (fabsf(value) < 1.0f) {
+        float result;
+        if (pair::Arctangent(
+                    value, sqrtf((1.0f + value) * (1.0f - value)),
+                    &result)) {
+            return result;
+        }
+    }
+    return detail::AsinWide<>(value);
+}
+
+namespace detail {
+
+// The binary64 ways are out of line (templates so that several sources may
+// hold them): almost never taken, and long.
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float SinWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -380,7 +662,8 @@ __device__ inline float Sin(float value) {
     return FromDouble(result);
 }
 
-__device__ inline float Cos(float value) {
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float CosWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -395,12 +678,17 @@ __device__ inline float Cos(float value) {
     return FromDouble(result);
 }
 
+}  // namespace detail
+
 struct SinCosResult {
     float sine;
     float cosine;
 };
 
-__device__ inline SinCosResult SinCos(float value) {
+namespace detail {
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE SinCosResult SinCosWide(float value) {
     if (!isfinite(value)) {
         const float nan = detail::QuietNaN();
         return {nan, nan};
@@ -429,6 +717,59 @@ __device__ inline SinCosResult SinCos(float value) {
     return {FromDouble(sine), FromDouble(cosine)};
 }
 
+}  // namespace detail
+
+__device__ inline float Sin(float value) {
+    pair::Pair angle;
+    unsigned quarters;
+    if (pair::Reduce(value, &angle, &quarters)) {
+        const pair::Pair square = pair::Square(angle);
+        float result;
+        if (pair::Round((quarters & 1u) == 0u
+                                ? pair::Sine(angle, square)
+                                : pair::Cosine(square),
+                        &result)) {
+            return (quarters & 2u) == 0u ? result : -result;
+        }
+    }
+    return detail::SinWide<>(value);
+}
+
+__device__ inline float Cos(float value) {
+    pair::Pair angle;
+    unsigned quarters;
+    if (pair::Reduce(value, &angle, &quarters)) {
+        const pair::Pair square = pair::Square(angle);
+        float result;
+        if (pair::Round((quarters & 1u) == 0u
+                                ? pair::Cosine(square)
+                                : pair::Sine(angle, square),
+                        &result)) {
+            return ((quarters + 1u) & 2u) == 0u ? result : -result;
+        }
+    }
+    return detail::CosWide<>(value);
+}
+
+__device__ inline SinCosResult SinCos(float value) {
+    pair::Pair angle;
+    unsigned quarters;
+    if (pair::Reduce(value, &angle, &quarters)) {
+        const pair::Pair square = pair::Square(angle);
+        float sine;
+        float cosine;
+        const bool sineIsSure = pair::Round(pair::Sine(angle, square), &sine);
+        if (pair::Round(pair::Cosine(square), &cosine) && sineIsSure) {
+            const bool odd = (quarters & 1u) != 0u;
+            const float first = odd ? cosine : sine;
+            const float second = odd ? sine : cosine;
+            return {(quarters & 2u) == 0u ? first : -first,
+                    ((quarters + 1u) & 2u) == 0u ? second : -second};
+        }
+    }
+    return detail::SinCosWide<>(value);
+}
+
 __device__ inline float Tan(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
@@ -441,7 +782,10 @@ __device__ inline float Tan(float value) {
             : -cosine / sine);
 }
 
-__device__ inline float Exp(float value) {
+namespace detail {
+
+template <typename = void>
+__device__ FOREVERVALIDATOR_GPU_RARE float ExpWide(float value) {
     if (isnan(value)) {
         return value;
     }
@@ -478,6 +822,12 @@ __device__ inline float Exp(float value) {
     const double polynomial =
             1.0 + reduced * (1.0 + reduced * tail);
     return FromDouble(polynomial * detail::PowerOfTwo(exponent));
+}
+
+}  // namespace detail
+
+__device__ inline float Exp(float value) {
+    return detail::ExpWide<>(value);
 }
 
 __device__ inline float Fmod(float value, float modulus) {
