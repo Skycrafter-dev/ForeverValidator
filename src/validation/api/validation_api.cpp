@@ -3244,30 +3244,24 @@ struct PhysicsSandbox::Impl {
     // What AdvanceTicks last made a view of; its memory is used again.
     ReplaySimulationStateValues advancedState;
 
-    static std::optional<ReplayInputEvent> TimelineEvent(
-            const PhysicsSandboxInputEvent &event) {
-        const std::int64_t absoluteTime =
-                static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
-                event.timeMs;
-        if (absoluteTime < 0 || absoluteTime >
-                std::numeric_limits<std::uint32_t>::max() ||
-            (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
-             !IsAnalogInputStateValid(event.value.analog))) {
-            return std::nullopt;
-        }
-        return ReplayInputEvent{
-                static_cast<std::uint32_t>(absoluteTime),
-                FromSandboxAction(event.action),
-                FromSandboxValue(event.value)};
-    }
-
     static bool AppendTimelineEvents(
             SandboxInputSpan source, std::vector<ReplayInputEvent> *out) {
         for (const PhysicsSandboxInputEvent &event : source) {
-            const std::optional<ReplayInputEvent> converted =
-                    TimelineEvent(event);
-            if (!converted) return false;
-            out->push_back(*converted);
+            const std::int64_t absoluteTime =
+                    static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
+                    event.timeMs;
+            if (absoluteTime < 0 || absoluteTime >
+                    std::numeric_limits<std::uint32_t>::max() ||
+                (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
+                 !IsAnalogInputStateValid(event.value.analog))) {
+                return false;
+            }
+            // Made in its place: a copy of one just made waits for its parts.
+            out->emplace_back();
+            ReplayInputEvent &converted = out->back();
+            converted.timeMs = static_cast<std::uint32_t>(absoluteTime);
+            converted.action = FromSandboxAction(event.action);
+            converted.value = FromSandboxValue(event.value);
         }
         return true;
     }

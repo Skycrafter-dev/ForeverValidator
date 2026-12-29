@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -462,11 +463,21 @@ void AppendReplayControlTicks(
         held.actions.resetAtRaceStart = false;
         held.actions.finishRace = false;
         held.actions.respawnAtCheckpointCount = 0u;
-        for (; timeMs <= lastTickMs &&
-               (next == last || next->timeMs > InputSampleTime(timeline, timeMs));
-             timeMs += periodMs) {
-            held.timeMs = timeMs;
-            out->push_back(held);
+        u32 heldCount = 0u;
+        if (timeMs <= lastTickMs) {
+            heldCount = (lastTickMs - timeMs) / periodMs + 1u;
+            if (next != last) {
+                const u32 firstSampleTime = InputSampleTime(timeline, timeMs);
+                const u32 untilEvent = next->timeMs <= firstSampleTime
+                        ? 0u
+                        : (next->timeMs - firstSampleTime - 1u) / periodMs + 1u;
+                heldCount = std::min(heldCount, untilEvent);
+            }
+        }
+        const std::size_t firstHeld = out->size();
+        out->insert(out->end(), heldCount, held);
+        for (u32 index = 0u; index < heldCount; ++index, timeMs += periodMs) {
+            (*out)[firstHeld + index].timeMs = timeMs;
         }
     }
     out->back().observe = true;
