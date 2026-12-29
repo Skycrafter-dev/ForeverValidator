@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -437,7 +438,7 @@ ReplayControlPlanState ReplayControlPlanStateBefore(
     return state;
 }
 
-void AppendReplayControlTicks(
+void WriteReplayControlTicks(
         const ReplayControlPlanRequest &request,
         ReplayControlPlanState state,
         const ReplayInputEvent *next,
@@ -445,19 +446,25 @@ void AppendReplayControlTicks(
         std::uint32_t firstTickMs,
         std::uint32_t lastTickMs,
         std::vector<ReplayControlTick> *out) {
-    if (firstTickMs > lastTickMs) return;
+    static_assert(std::is_trivially_copyable<ReplayControlTick>::value,
+                  "many ticks are copied at a time");
+    if (firstTickMs > lastTickMs) {
+        out->clear();
+        return;
+    }
     const ReplayControlTimeline timeline = TimelineOf(request);
     const u32 periodMs = timeline.controlTickMs;
-    out->reserve(out->size() + (lastTickMs - firstTickMs) / periodMs + 1u);
+    out->resize((lastTickMs - firstTickMs) / periodMs + 1u);
+    ReplayControlTick *tick = out->data();
     for (u32 timeMs = firstTickMs; timeMs <= lastTickMs;) {
-        out->push_back(TakeTick(timeline, timeMs, state, next, last));
+        *tick++ = TakeTick(timeline, timeMs, state, next, last);
         const bool steady = state.raceSpawnEstablished &&
                 AtOrAfter(static_cast<s32>(timeMs),
                           timeline.enableRaceSimulationAfterMs);
         timeMs += periodMs;
         if (!steady) continue;
         // Until the next event the ticks differ in their time alone.
-        ReplayControlTick held = out->back();
+        ReplayControlTick held = tick[-1];
         held.scriptInputs = {};
         held.actions.establishRaceSpawn = false;
         held.actions.resetAtRaceStart = false;
@@ -474,11 +481,17 @@ void AppendReplayControlTicks(
                 heldCount = std::min(heldCount, untilEvent);
             }
         }
-        const std::size_t firstHeld = out->size();
-        out->insert(out->end(), heldCount, held);
-        for (u32 index = 0u; index < heldCount; ++index, timeMs += periodMs) {
-            (*out)[firstHeld + index].timeMs = timeMs;
+        if (heldCount == 0u) continue;
+        *tick = held;
+        for (u32 count = 1u; count < heldCount;) {
+            const u32 more = std::min(count, heldCount - count);
+            std::copy(tick, tick + more, tick + count);
+            count += more;
         }
+        for (u32 index = 0u; index < heldCount; ++index, timeMs += periodMs) {
+            tick[index].timeMs = timeMs;
+        }
+        tick += heldCount;
     }
     out->back().observe = true;
 }

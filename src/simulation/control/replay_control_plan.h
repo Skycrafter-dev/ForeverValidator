@@ -83,11 +83,11 @@ ReplayControlPlanState ReplayControlPlanStateBefore(
         const ReplayInputEvent *&next,
         const ReplayInputEvent *last);
 
-// Appends the ticks from firstTickMs through lastTickMs of the request's plan
-// to `out`, as BuildReplayControlPlan makes them for an input-only
-// validation that ends at lastTickMs. `state` is the plan's before
+// Makes `out` the ticks from firstTickMs through lastTickMs of the request's
+// plan, as BuildReplayControlPlan makes them for an input-only validation
+// that ends at lastTickMs. `state` is the plan's before
 // firstTickMs, and the events are those no earlier tick took.
-void AppendReplayControlTicks(
+void WriteReplayControlTicks(
         const ReplayControlPlanRequest &request,
         ReplayControlPlanState state,
         const ReplayInputEvent *next,

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -3241,6 +3242,19 @@ struct PhysicsSandbox::Impl {
         std::vector<ReplayInputEvent> pending;
     };
     ControlWindowStart windowStart;
+
+    // The plan that the last window made. Once neither the sandbox nor a state
+    // has it any more, the next one's ticks take the place of its own.
+    std::shared_ptr<SandboxControlPlanStorage> lastReplacement;
+
+    std::vector<ReplayControlTick> TakeUnusedReplacement() {
+        if (lastReplacement == nullptr || lastReplacement.use_count() != 1) {
+            return {};
+        }
+        // (whoever let go of it last may have been another thread)
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return std::move(lastReplacement->replacement);
+    }
     // What AdvanceTicks last made a view of; its memory is used again.
     ReplaySimulationStateValues advancedState;
 
@@ -3349,14 +3363,14 @@ struct PhysicsSandbox::Impl {
     // current inputs from minimumTimeMs through maximumTimeMs are windowEvents,
     // as BuildControlPlan makes them for a race of lastTimeMs. Only what the
     // window changes is worked out again.
-    PhysicsSandboxResult<std::vector<ReplayControlTick>> BuildControlWindow(
+    std::optional<PhysicsSandboxError> BuildControlWindow(
             std::int64_t minimumTimeMs,
             std::int64_t maximumTimeMs,
             std::int64_t lastTimeMs,
-            const std::vector<PhysicsSandboxInputEvent> &windowEvents) {
-        using Result = PhysicsSandboxResult<std::vector<ReplayControlTick>>;
+            const std::vector<PhysicsSandboxInputEvent> &windowEvents,
+            std::vector<ReplayControlTick> *ticks) {
         const auto invalid = [](const char *diagnostic) {
-            return Result::Failure(SandboxError(
+            return std::optional<PhysicsSandboxError>(SandboxError(
                     PhysicsSandboxErrorCode::InvalidRequest, diagnostic));
         };
         const std::int64_t tickMs = options.tickDurationMs;
@@ -3412,13 +3426,12 @@ struct PhysicsSandbox::Impl {
             return invalid("sandbox input timeline is invalid");
         }
 
-        std::vector<ReplayControlTick> ticks;
         const ReplayInputEvent *const next = timeline.Events().data();
-        AppendReplayControlTicks(
+        WriteReplayControlTicks(
                 request, windowStart.state, next, next + timeline.EventCount(),
                 static_cast<std::uint32_t>(firstTickMs),
-                static_cast<std::uint32_t>(lastTickMs), &ticks);
-        return Result::Success(std::move(ticks));
+                static_cast<std::uint32_t>(lastTickMs), ticks);
+        return std::nullopt;
     }
 
     ReplaySimulationRunResult AdvanceControlPlan(
@@ -5295,15 +5308,16 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
                  impl_->options.tickDurationMs) *
                 impl_->options.tickDurationMs;
 
-        PhysicsSandboxResult<std::vector<ReplayControlTick>> built =
-                impl_->BuildControlWindow(
-                        minimumTimeMs, maximumTimeMs, replacementEndTimeMs,
-                        events);
-        if (!built) {
+        // (a search replaces the same window again and again)
+        std::vector<ReplayControlTick> ticks =
+                impl_->TakeUnusedReplacement();
+        if (std::optional<PhysicsSandboxError> error =
+                    impl_->BuildControlWindow(
+                            minimumTimeMs, maximumTimeMs, replacementEndTimeMs,
+                            events, &ticks)) {
             return PhysicsSandboxResult<std::size_t>::Failure(
-                    std::move(built).Error());
+                    std::move(*error));
         }
-        std::vector<ReplayControlTick> ticks = std::move(built).Value();
         const SandboxControlPlanStorage &previousPlan = *impl_->controlPlan;
         const std::size_t ticksBegin = ticks.empty()
                 ? 0u
@@ -5371,6 +5385,7 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
             controlStorage->replacementBegin = begin;
         }
         impl_->inputs = std::move(inputStorage);
+        impl_->lastReplacement = controlStorage;
         impl_->controlPlan = std::move(controlStorage);
         return PhysicsSandboxResult<std::size_t>::Success(
                 impl_->inputs->Size());
