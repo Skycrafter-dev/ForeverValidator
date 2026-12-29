@@ -5460,6 +5460,9 @@ void PhysicsSandboxTicks::Read(std::size_t index, PhysicsSandboxStateView &state
     state.tick = impl_->tick + index + 1u;
     state.timeMs = state.tick * impl_->tickDurationMs;
     WriteDrive(state, tick.frame, tick.controls, tick.race);
+    state.carScale = ToPublicVector(tick.carScale);
+    state.carNumber = tick.carNumber;
+    state.respawnCount = tick.respawnCount;
     if (tick.race.raceCompleted) {
         WriteFinishTime(state, recorder.finishTime, recorder.finishTimeMs, impl_->prestartDurationMs);
     } else {

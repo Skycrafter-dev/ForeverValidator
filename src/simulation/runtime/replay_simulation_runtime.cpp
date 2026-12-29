@@ -1387,6 +1387,9 @@ void ReplaySimulationRuntime::RecordTick(ReplayTickRecorder &recorder) {
     tick.frame = CurrentFrame();
     tick.controls = CurrentControls();
     tick.race = state.race.Progress();
+    tick.carScale = CarScale();
+    tick.carNumber = CarNumber();
+    tick.respawnCount = recorder.respawnCount;
     for (const ReplayAcceptedCheckpointEvent &event :
          state.race.AcceptedCheckpointEvents()) {
         recorder.events.push_back({index, event});

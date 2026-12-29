@@ -2226,9 +2226,13 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
     }
     const auto record = [&] {
         if (recorder != nullptr) {
+            recorder->respawnCount = impl->instance.incrementalRespawnCount;
             impl->instance.runtime->RecordTick(*recorder);
         }
     };
+    if (recorder != nullptr) {
+        recorder->respawnCount = impl->instance.incrementalRespawnCount;
+    }
     if (impl->backend == forevervalidator::SimulationBackend::OptimizedCpu) {
         impl->instance.runtime->
                 CertifyOptimizedCpuStaticTransformsForAdvance();

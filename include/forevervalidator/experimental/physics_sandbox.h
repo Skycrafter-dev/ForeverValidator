@@ -1187,8 +1187,8 @@ public:
     // position, rotation, linearSpeed, angularSpeed, force, torque and
     // localSpeed, body, accelerate, brake, steering, checkpointsCollected,
     // checkpointsTotal, currentLapCheckpoints, completedLaps, totalLaps,
-    // raceCompleted, raceGivenUp, finishTimeMs, finishTime and
-    // acceptedCheckpointEvents. The rest of the state stays as it is.
+    // raceCompleted, raceGivenUp, finishTimeMs, finishTime, respawnCount,
+    // carNumber, carScale and acceptedCheckpointEvents. The rest of the state stays as it is.
     void Read(std::size_t index, PhysicsSandboxStateView &state) const;
 
 private:

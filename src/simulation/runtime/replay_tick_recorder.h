@@ -20,6 +20,9 @@ struct ReplayTickRecorder {
         ReplayDynaFrameState frame{};
         ReplayVehicleControlState controls{};
         ReplayRaceProgress race{};
+        GmVec3 carScale{1.0f, 1.0f, 1.0f};
+        std::uint32_t carNumber = 0u;
+        std::uint32_t respawnCount = 0u;
     };
     struct Event {
         std::size_t tick = 0u;
@@ -40,6 +43,8 @@ struct ReplayTickRecorder {
     std::vector<Tick> ticks;
     std::size_t size = 0u;
     std::vector<Event> events;
+    // Until now, for the ticks to come.
+    std::uint32_t respawnCount = 0u;
     // Of the first tick that has the race completed.
     std::optional<std::uint32_t> finishTimeMs;
     std::optional<forevervalidator::FinishTimeEstimate> finishTime;
