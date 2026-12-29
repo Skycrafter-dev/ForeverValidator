@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "engine/core/gm_types.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 
 struct CPlugSurface;
 struct CPlugSurfaceGeom;
@@ -66,7 +67,7 @@ private:
     struct Child;
 
     bool TryCollectChildren(CPlugTree &root) noexcept;
-    void RefreshUnchecked(void) const noexcept;
+    FV_TICK_CALL void RefreshUnchecked(void) const noexcept;
     const GmBoxAligned &BoxWithLeaves(const Child &child) const noexcept;
 
     struct Child {

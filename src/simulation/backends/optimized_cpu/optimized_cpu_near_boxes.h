@@ -7,6 +7,15 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
+
+// Makes a list of a search longer, by a call of its own: it may run out of memory.
+template <typename List>
+FV_TICK_CALL_APART
+void MakeOptimizedCpuNearListLonger(List *list,
+                                                       std::size_t size) {
+    list->resize(size);
+}
 
 // Up to eight boxes that follow one another, to compare with one query at once:
 // boxes of the tree itself, or those around as many groups.

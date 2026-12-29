@@ -4485,6 +4485,7 @@ struct OptimizedCpuFlatCar::PassContact {
                packet.localMaterials[entry.pair] >> 16u ==
                        guess.localMaterial;
     }
+    FV_TICK_CALL
     FV_E019_NOINLINE bool GuessAgain(OptimizedCpuFlatCar &car) const {
         const u32 place = Place();
         if (!car.IsWheel(owners.trees[place]) ||
@@ -4545,6 +4546,7 @@ struct OptimizedCpuFlatCar::PassContactAnywhere {
                packet.staticSurface == guess.surface &&
                LocalMaterial() == guess.localMaterial;
     }
+    FV_TICK_CALL
     FV_E019_NOINLINE bool GuessAgain(OptimizedCpuFlatCar &car) const {
         const u32 place = Place();
         if (!car.IsWheel(owners.trees[place]) ||

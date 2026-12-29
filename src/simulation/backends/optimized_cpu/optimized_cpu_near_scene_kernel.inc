@@ -135,7 +135,7 @@ FV_PACKET_TARGET void WalkNearMeshes(
     std::size_t used = 0u;
     const auto makeRoomFor = [&](std::size_t more) {
         if (numbers->size() < used + more) {
-            numbers->resize(2u * (used + more));
+            MakeOptimizedCpuNearListLonger(numbers, 2u * (used + more));
         }
     };
     for (std::size_t index = 0u; index < count; ++index) {

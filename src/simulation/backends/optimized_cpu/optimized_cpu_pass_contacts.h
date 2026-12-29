@@ -8,6 +8,7 @@
 
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/geometry/plug_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 
 // Whether there are packets that make any.
 #if (defined(__i386__) || defined(__x86_64__)) && \
@@ -184,9 +185,9 @@ public:
 
     // False if there are more than a list holds, or some are in the lanes'
     // buffers. The packets stay as they are.
-    bool ListInto(List *list) const noexcept;
+    FV_TICK_CALL bool ListInto(List *list) const noexcept;
     // False if they are not up to four of one packet and in its columns.
-    bool ListInto(ShortList *list) const noexcept;
+    FV_TICK_CALL bool ListInto(ShortList *list) const noexcept;
 
     // The places of a list's contacts in the order of the response, by all that
     // SHmsPhysicalCollision::CompareForCollisionResponseSort looks at. Where
@@ -212,7 +213,7 @@ private:
     void TurnsOf(const List &list,
                  std::array<std::uint32_t, MaximumListed> &turns) const noexcept;
     // The hits of a packet that merging leaves.
-    std::uint32_t HitsLeft(std::size_t index) const noexcept;
+    FV_TICK_CALL std::uint32_t HitsLeft(std::size_t index) const noexcept;
 
     std::size_t count_ = 0u;
     std::uint32_t movedLanes_ = 0u;

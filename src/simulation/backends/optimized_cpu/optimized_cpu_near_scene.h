@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_boxes.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 
@@ -59,7 +60,7 @@ struct alignas(16) OptimizedCpuNearWalk {
 //
 // Eight-lane packet code, as the next: there are none where
 // PrepareOptimizedCpuNearLanes says that it is not available.
-std::size_t FindOptimizedCpuNearBoxes(
+FV_TICK_CALL std::size_t FindOptimizedCpuNearBoxes(
         const OptimizedCpuNearBoxTree &tree,
         const GmBoxAligned &query,
         const GmVec3 &needleHalfExtents,
@@ -69,7 +70,7 @@ std::size_t FindOptimizedCpuNearBoxes(
 
 // Walks these meshes for the triangles that meet the region. Of a mesh without a
 // tree the walk says that there are none.
-void WalkOptimizedCpuNearMeshes(
+FV_TICK_CALL void WalkOptimizedCpuNearMeshes(
         const OptimizedCpuNearSceneMesh *meshes,
         const u32 *meshNumbers,
         std::size_t count,
@@ -136,10 +137,12 @@ private:
                const std::vector<OptimizedCpuCertifiedStaticMeshPacket> &meshes);
     // These put the numbers of the meshes and records to add in order in the
     // list, and return how many they are.
+    FV_TICK_CALL
     std::size_t Find(const GmBoxAligned &region, const GmVec3 &room) const;
     std::size_t NumbersOf(const std::vector<u32> &recordIndices) const;
 
     template <typename Records>
+    FV_TICK_CALL
     void Add(std::size_t count,
              const GmVec3 &minimum,
              const GmVec3 &maximum,
@@ -148,7 +151,7 @@ private:
              const Records &records,
              OptimizedCpuNearTriangleSet *set) const {
         if (walks_.size() < count) {
-            walks_.resize(count);
+            MakeOptimizedCpuNearListLonger(&walks_, count);
         }
         WalkOptimizedCpuNearMeshes(meshes_.data(), numbers_.data(), count,
                                    minimum, maximum, region, walks_.data(),

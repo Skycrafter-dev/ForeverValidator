@@ -8,6 +8,7 @@
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/physics/geometry/plug_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_native_binary32_collision.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_pass_contacts.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
@@ -102,6 +103,7 @@ struct alignas(16) OptimizedCpuPacketTriangle {
 // The packet against these triangles only, in the order of their cells: what
 // the whole mesh gives if no lane touches any other triangle. Adds to the
 // contacts, and returns the lanes that have some.
+FV_TICK_CALL
 std::uint32_t GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         std::uint32_t activeMask,

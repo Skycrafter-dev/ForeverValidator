@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 
 // The triangles of the static scene around the car, in the world's space, to
@@ -117,7 +118,7 @@ public:
     const GmVec3 &Minimum(void) const noexcept { return minimum_; }
     const GmVec3 &Maximum(void) const noexcept { return maximum_; }
     // Those of these triangles of a mesh that meet the region.
-    void AddTriangles(
+    FV_TICK_CALL void AddTriangles(
             u32 recordIndex,
             const GmIso4 &meshIso,
             const OptimizedCpuStaticMeshNearTriangle *triangles,
@@ -130,7 +131,7 @@ public:
     const OptimizedCpuNearFaces &Faces(void) const noexcept { return found_; }
 
 private:
-    void MakeRoomFor(std::size_t count);
+    FV_TICK_CALL_APART void MakeRoomFor(std::size_t count);
     // After the last triangle.
     void Close(void) noexcept;
 
@@ -165,7 +166,7 @@ struct alignas(32) OptimizedCpuNearLanes {
 };
 
 // False if a lane's rotation is none, which the margins do not allow for.
-bool PrepareOptimizedCpuNearLanes(
+FV_TICK_CALL bool PrepareOptimizedCpuNearLanes(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         OptimizedCpuNearLanes *lanes) noexcept;
 
@@ -229,11 +230,11 @@ struct OptimizedCpuNearStarPlace {
 
 // The leaves' places in the world, bit for bit as the ordinary collision makes
 // them, and all of the lanes. False as above.
-bool PlaceOptimizedCpuNearStar(
+FV_TICK_CALL bool PlaceOptimizedCpuNearStar(
         OptimizedCpuNearStar *star,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
         OptimizedCpuNearLanes *lanes) noexcept;
-bool PlaceOptimizedCpuNearStar(
+FV_TICK_CALL bool PlaceOptimizedCpuNearStar(
         OptimizedCpuNearStar *star,
         const OptimizedCpuNearStarPlace &place,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
@@ -262,7 +263,7 @@ struct alignas(32) OptimizedCpuNearBody {
 // them, and all of the lanes. False if a shape is turned or one of the body's has
 // moved in it, which it does not ask if it is given the heights, and where it
 // takes all products to tell.
-bool PlaceOptimizedCpuNearBody(
+FV_TICK_CALL bool PlaceOptimizedCpuNearBody(
         OptimizedCpuNearBody *body,
         const OptimizedCpuNearStarPlace &place,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
@@ -271,7 +272,7 @@ bool PlaceOptimizedCpuNearBody(
 // The triangles that a lane of the packet can touch, in order; returns how
 // many. The lanes are within the set's region, and the output has room for one
 // more than Size().
-std::size_t FindOptimizedCpuNearContacts(
+FV_TICK_CALL std::size_t FindOptimizedCpuNearContacts(
         const OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,

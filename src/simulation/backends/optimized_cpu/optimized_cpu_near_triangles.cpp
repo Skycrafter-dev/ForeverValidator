@@ -41,7 +41,7 @@ namespace near_avx2 {
 #define FV_PACKET_WIDENS_BYTES
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt")))
 #define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
@@ -60,7 +60,7 @@ namespace near_avx512 {
 #define FV_PACKET_WIDENS_BYTES
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
@@ -77,7 +77,7 @@ namespace near_avx512 {
 namespace near_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
 #define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx")))
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
@@ -93,7 +93,7 @@ namespace near_avx {
 namespace near_sse2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
 #define FV_PACKET_LAMBDA __attribute__((always_inline, target("sse2")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("sse2")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("sse2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
@@ -144,7 +144,7 @@ std::size_t FindOptimizedCpuNearBoxes(
 #if FV_NEAR_HAS_X86_PACKET
     const std::size_t room = tree.MostInLevel() + 8u;
     if (numbers->size() < 2u * room) {
-        numbers->resize(2u * room);
+        MakeOptimizedCpuNearListLonger(numbers, 2u * room);
     }
     return FV_NEAR_FOR_SET_IN_USE(FindNearBoxes)(
             tree.Levels(), room, query, needleHalfExtents, targets, targetSize,

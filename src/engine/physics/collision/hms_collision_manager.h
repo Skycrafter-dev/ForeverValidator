@@ -13,6 +13,7 @@
 #include "engine/physics/collision/hms_collision.h"
 #include "engine/physics/collision/hms_collision_types.h"
 #include "engine/scene/scene_vehicle_water_zone.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 struct CHmsCorpus;
 struct StaticTreePath;
 struct CHmsZoneDynamic;
@@ -168,6 +169,7 @@ struct CHmsCollisionManager {
                 const GmBoxAligned &boxB);
         int ComputeCollision(
                 const SPlugTreeLocatedPair &pair);
+        FV_TICK_CALL_APART
         SHmsSphereBufferContact *EnsureTreeSphereContact(CPlugTree *tree);
         // The same with a cache entry of the caller's choice, so that trees
         // that are asked for together don't push one another out.
@@ -261,7 +263,7 @@ struct CHmsCollisionManager {
         friend class OptimizedCpuCarTick;
 
         // The same in a tick that has been planned for the corpus.
-        void DetectCollisionsOfCarOptimizedCpu(
+        FV_TICK_CALL void DetectCollisionsOfCarOptimizedCpu(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus &car,
                 OptimizedCpuCarTick &tick);

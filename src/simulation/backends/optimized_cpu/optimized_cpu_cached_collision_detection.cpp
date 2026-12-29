@@ -185,9 +185,9 @@ SphereLaneHit CollideSphereLane(
 namespace direct_lane_avx2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,bmi,bmi2,popcnt")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,bmi,bmi2,popcnt")))
 #else
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2,bmi,bmi2,popcnt")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx2,bmi,bmi2,popcnt")))
 #endif
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
@@ -202,9 +202,9 @@ namespace direct_lane_avx2 {
 namespace direct_lane_avx512 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,avx512vl,avx512dq")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,avx512vl,avx512dq")))
 #else
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2,avx512vl,avx512dq")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx2,avx512vl,avx512dq")))
 #endif
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_sphere_lane_kernel.inc"
@@ -216,9 +216,9 @@ namespace direct_lane_avx512 {
 namespace direct_lane_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx")))
 #else
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("avx")))
 #endif
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
@@ -236,9 +236,9 @@ namespace direct_lane_avx {
 namespace direct_lane_sse2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("sse2")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("sse2")))
 #else
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("sse2")))
+#define FV_DIRECT_LANE_TARGET FV_TICK_CALL __attribute__((hot, noinline, target("sse2")))
 #endif
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
@@ -286,7 +286,7 @@ bool BodyLaneBoundsPacked(
     return direct_lane_sse2::BodyLaneBoundsPacked(parents, layout, bounds);
 }
 
-std::uint32_t CollideSphereLanesPacked(
+FV_TICK_CALL std::uint32_t CollideSphereLanesPacked(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuPacketFloatLanes &sphereRadii,
         std::uint32_t activeMask,
@@ -671,7 +671,7 @@ struct PlaceVectors {
 };
 
 // PlanRootLocation of a car there.
-PlaceVectors RootPlace(
+FV_TICK_CALL PlaceVectors RootPlace(
         const OptimizedCpuColumns3 &rotation,
         const OptimizedCpuVector3 &position,
         const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
@@ -696,7 +696,7 @@ bool IsNoMove(const GmIso4 &place) {
 // the one that the ordinary collision takes of it, up to a dozen roundings of
 // the places. The sure bounds have room for 32 of them, more than both that and
 // the test need.
-std::uint32_t LanesSurelyMeeting(
+FV_TICK_CALL std::uint32_t LanesSurelyMeeting(
         const OptimizedCpuPacketFloatLanes (&lowestOf)[3u],
         const OptimizedCpuPacketFloatLanes (&highestOf)[3u],
         const GmBoxAligned &bounds) {
@@ -729,7 +729,7 @@ bool IsOfKind(const GmSurf &geometry, const std::type_info &expected) {
 }
 
 // The same for shapes some of which reach farther in the search by this much.
-std::uint32_t LooseLanesSurelyMeeting(
+FV_TICK_CALL std::uint32_t LooseLanesSurelyMeeting(
         const OptimizedCpuNearLanes &lanes,
         const std::array<float, EllipsoidPacketWidth> &looseness,
         const GmBoxAligned &bounds) {
@@ -835,6 +835,7 @@ public:
     }
 
     // False if the search among the near triangles does not allow for them.
+    FV_TICK_CALL
     bool Prepare(const GmIso4 &movingIso,
                  const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         if (state_ == State::Unprepared) {
@@ -909,6 +910,7 @@ public:
         return PlaceOptimizedCpuNearStar(&star, place, &prepared, &lanes);
     }
 
+    FV_TICK_CALL
     bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
                 const OptimizedCpuCarTick &tick,
                 forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
@@ -927,6 +929,7 @@ public:
         return prepared;
     }
 
+    FV_TICK_CALL
     std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
         return ::LanesSurelyMeeting(lanes.minimum, lanes.maximum, bounds);
     }
@@ -983,6 +986,7 @@ public:
         root_.Store(shapes_.rootLocation);
     }
 
+    FV_TICK_CALL
     bool Prepare(const GmIso4 &,
                  const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         if (state_ == State::Unprepared) {
@@ -1033,6 +1037,7 @@ public:
         return true;
     }
 
+    FV_TICK_CALL
     bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
                 const OptimizedCpuCarTick &tick,
                 forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
@@ -1069,6 +1074,7 @@ public:
                                                    : prepared;
     }
 
+    FV_TICK_CALL
     std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
         return shapes_.layout.hasLooseLanes
                 ? LooseLanesSurelyMeeting(lanes, shapes_.layout.looseness, bounds)
@@ -1118,6 +1124,7 @@ private:
         return true;
     }
 
+    FV_TICK_CALL
     bool Place(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         if (!tick_.shapesAreFilled) {
             shapes_.isAvailable = FillCarShapes(zone_, movingPlan, &shapes_);
@@ -1267,6 +1274,7 @@ public:
         return true;
     }
 
+    FV_TICK_CALL
     bool Prepare(const GmIso4 &movingIso,
                  const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         if (state_ == State::Unprepared) {
@@ -1279,6 +1287,7 @@ public:
         return state_ == State::Prepared;
     }
 
+    FV_TICK_CALL
     bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
                 const OptimizedCpuCarTick &tick,
                 forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
@@ -1304,6 +1313,7 @@ public:
         return prepared;
     }
 
+    FV_TICK_CALL
     std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
         return LooseLanesSurelyMeeting(lanes, looseness_, bounds);
     }
@@ -1597,7 +1607,7 @@ GM_INLINE bool CollideWithNearTriangles(
 // those for them.
 template <bool IsWithin = false, typename Pass>
 __attribute__((hot, noinline))
-bool DetectAgainstNearTriangles(
+FV_TICK_CALL bool DetectAgainstNearTriangles(
         CHmsCollisionManagerSZone &zone,
         const GmIso4 &movingIso,
         const OptimizedCpuMovingEllipsoidPacketPlan *movingPlan,

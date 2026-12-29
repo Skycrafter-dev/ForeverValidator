@@ -64,7 +64,7 @@ struct PacketPairs {
 // The packet once per instruction set (the processor picks one:
 // OptimizedCpuPacketIsaInUse).
 namespace packet_avx2 {
-#define FV_PACKET_TARGET __attribute__((target("avx2,bmi,bmi2,popcnt")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((target("avx2,bmi,bmi2,popcnt")))
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
@@ -74,7 +74,7 @@ namespace packet_avx2 {
 }  // namespace packet_avx2
 
 namespace packet_avx512 {
-#define FV_PACKET_TARGET __attribute__((target("avx2,bmi,bmi2,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((target("avx2,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
@@ -84,7 +84,7 @@ namespace packet_avx512 {
 }  // namespace packet_avx512
 
 namespace packet_avx {
-#define FV_PACKET_TARGET __attribute__((target("avx")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((target("avx")))
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
@@ -96,7 +96,7 @@ namespace packet_avx {
 }  // namespace packet_avx
 
 namespace packet_sse2 {
-#define FV_PACKET_TARGET __attribute__((target("sse2")))
+#define FV_PACKET_TARGET FV_TICK_CALL __attribute__((target("sse2")))
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"

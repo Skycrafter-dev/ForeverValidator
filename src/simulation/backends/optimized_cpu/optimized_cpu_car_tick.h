@@ -10,6 +10,7 @@
 
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_item.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
@@ -152,6 +153,7 @@ public:
     // PrepareCollisions. False,
     // and everything goes the general way, if the car is not the only body that
     // has speeds or its group is not as expected.
+    FV_TICK_CALL
     bool Plan(CHmsCollisionManagerSZone &zone,
               CHmsCorpus &car,
               const OptimizedCpuStaticSurfaceTransformCache &transforms,
@@ -169,7 +171,7 @@ public:
         return isPlanned_ && car_ == &corpus;
     }
     // The boxes of the car's tree are up to date afterwards.
-    void MakeBoxes(void) const noexcept;
+    FV_TICK_CALL void MakeBoxes(void) const noexcept;
 
     // Another body of a group that the car's is against.
     struct Other {
@@ -204,6 +206,7 @@ public:
     // Whether no other body's box can meet one of the car's, whose shapes are
     // these. It mostly takes a look at how far the car has come since the
     // distance to all of them was measured.
+    FV_TICK_CALL
     bool OthersAreFar(const OptimizedCpuCarShapes &shapes) noexcept;
 
     // Whether the shapes are in a part of the world where no other body is and
@@ -239,18 +242,19 @@ public:
     }
     // After a pass that has asked OthersAreFar and found them so, and searched
     // the near triangles of all groups.
+    FV_TICK_CALL
     void LearnSurroundings(const OptimizedCpuNearLanes &lanes) noexcept;
     // For a plain pass outside of the surroundings, with the shapes and their
     // root placed: learns the new ones, as the general way does. False where
     // that pass has to take the general way.
-    bool LookAround(void) noexcept;
+    FV_TICK_CALL bool LookAround(void) noexcept;
     // The contacts of a pass that needs nothing but a search and the packets: a
     // car within its surroundings, of which one group has triangles, and not
     // where it was in the last pass. It is Stadium's or one whose shapes hang at
     // its body and at the root. They stay in the packets, with
     // shapes.owners, until the next pass. Null, and nothing has happened, for
     // every other pass.
-    const OptimizedCpuPassContacts *FindContactsOfPlainCar(
+    FV_TICK_CALL const OptimizedCpuPassContacts *FindContactsOfPlainCar(
             CHmsCollisionManagerSZone &zone,
             CHmsCorpus &car,
             const OptimizedCpuCarRest::Columns &rotation,
@@ -275,6 +279,7 @@ private:
             const OptimizedCpuCarRest::Columns &rotation,
             const OptimizedCpuCarRest::Vector &position,
             Pass &pass);
+    FV_TICK_CALL
     void PlanAnew(CHmsCollisionManagerSZone &zone,
                   CHmsCorpus &car,
                   const OptimizedCpuStaticSurfaceTransformCache &transforms,
@@ -282,6 +287,7 @@ private:
     bool Collect(CHmsCollisionManagerSZone &zone,
                  CHmsCorpus &car,
                  const OptimizedCpuStaticSurfaceTransformCache &transforms);
+    FV_TICK_CALL
     void MeasureOthers(const OptimizedCpuCarShapes &shapes) noexcept;
     void LeaveSurroundings(void) noexcept;
 
@@ -355,7 +361,7 @@ private:
         bool isKnown = false;
     };
     // The places are the shapes' root's.
-    bool IsWithinEmptySpace(
+    FV_TICK_CALL bool IsWithinEmptySpace(
             const OptimizedCpuCarRest::Columns &rotation,
             const OptimizedCpuCarRest::Vector &position,
             forevervalidator::simulation::OptimizedCpuFlatCar &flat) noexcept;
@@ -363,7 +369,7 @@ private:
             const forevervalidator::simulation::OptimizedCpuFlatCar &flat)
             const noexcept;
     // After a pass within the surroundings that found no pair.
-    void MakeEmptySpace(
+    FV_TICK_CALL void MakeEmptySpace(
             const OptimizedCpuCarRest::Columns &rotation,
             const OptimizedCpuCarRest::Vector &position,
             forevervalidator::simulation::OptimizedCpuFlatCar &flat) noexcept;

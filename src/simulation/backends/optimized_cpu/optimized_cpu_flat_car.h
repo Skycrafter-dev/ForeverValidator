@@ -10,6 +10,7 @@
 #include "engine/core/engine_types.h"
 #include "engine/core/gm_types.h"
 #include "engine/game/surface_material.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_compiled_tuning_curve.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
@@ -75,14 +76,16 @@ struct OptimizedCpuFlatCar {
     bool IsOn(void) const noexcept { return on_; }
     // Up to the search for contacts. False, with nothing changed, when this
     // step is not an ordinary one.
-    bool Step(float dt);
+    FV_TICK_CALL bool Step(float dt);
     // The same for a step that Step has just refused, if all that is unusual
     // about it is a burnout.
-    bool StepOrBurnOut(float dt);
+    FV_TICK_CALL bool StepOrBurnOut(float dt);
     // After it.
+    FV_TICK_CALL
     void Respond(CHmsCollisionBuffer &collisions, bool stepsFollow);
     // The same for the contacts of a pass that are still in its packets. False,
     // with nothing done, if they have to be merged into a buffer.
+    FV_TICK_CALL
     bool RespondToPass(const OptimizedCpuPassContacts &contacts,
                        const OptimizedCpuPacketContactOwners &owners,
                        bool stepsFollow);
@@ -108,7 +111,7 @@ struct OptimizedCpuFlatCar {
     void SetShapesStayInSpace(void) noexcept { shapesStayInSpace_ = true; }
     // Step leaves the car's place and that of the wheels' trees to itself. Who
     // reads them, and all after the last step of a tick, needs this first.
-    void PublishPose(void);
+    FV_TICK_CALL void PublishPose(void);
     void Leave(void);
     void Return(void);
     // After the steps of a tick that is seen: the car's objects have it all, and
@@ -425,17 +428,17 @@ private:
     template <bool IsLateral, bool IsWide, bool IsPlain = false,
               bool MayBurnOut = false>
     bool DoStep(float dt);
-    bool PlainStepWithAvx2(float dt);
-    bool PlainStepWithAvx512(float dt);
-    bool BurnOutWithSse2(float dt);
-    bool BurnOutWithAvx2(float dt);
-    bool StepWithSse2(float dt);
-    bool StepWithAvx2(float dt);
-    bool StepWithAvx512(float dt);
-    bool LateralStepWithSse2(float dt);
-    bool LateralStepWithAvx2(float dt);
-    bool LateralStepWithAvx512(float dt);
-    bool StepAnotherWay(float dt);
+    FV_TICK_CALL bool PlainStepWithAvx2(float dt);
+    FV_TICK_CALL bool PlainStepWithAvx512(float dt);
+    FV_TICK_CALL bool BurnOutWithSse2(float dt);
+    FV_TICK_CALL bool BurnOutWithAvx2(float dt);
+    FV_TICK_CALL bool StepWithSse2(float dt);
+    FV_TICK_CALL bool StepWithAvx2(float dt);
+    FV_TICK_CALL bool StepWithAvx512(float dt);
+    FV_TICK_CALL bool LateralStepWithSse2(float dt);
+    FV_TICK_CALL bool LateralStepWithAvx2(float dt);
+    FV_TICK_CALL bool LateralStepWithAvx512(float dt);
+    FV_TICK_CALL bool StepAnotherWay(float dt);
     float DriveLateral(const LateralGround &ground, Vector &force,
                        Vector &torque, Vector &feedback);
     struct ExactTorques {
@@ -445,20 +448,23 @@ private:
         Vector suspension[WheelCount];
         Vector tilt[WheelCount];
     };
+    FV_TICK_CALL
     void WorkOut(const OptimizedCpuWheels3 &lever, __m128 pressure,
                  Vector pushForce, std::uint32_t touching,
                  ExactTorques &out) const;
     bool DoRespondToPass(const OptimizedCpuPassContacts &contacts,
                          const OptimizedCpuPacketContactOwners &owners,
                          bool stepsFollow);
+    FV_TICK_CALL
     bool RespondToPassWithSse2(const OptimizedCpuPassContacts &contacts,
                                const OptimizedCpuPacketContactOwners &owners,
                                bool stepsFollow);
+    FV_TICK_CALL
     bool RespondToPassWithAvx512(const OptimizedCpuPassContacts &contacts,
                                  const OptimizedCpuPacketContactOwners &owners,
                                  bool stepsFollow);
     void TurnInertia(void);
-    void TurnAnyInertia(void);
+    FV_TICK_CALL void TurnAnyInertia(void);
     static float Evaluate(Curve &curve, float speed);
     bool BuildShape(void);
     void ReadWheelSizes(void);
@@ -473,11 +479,12 @@ private:
     bool StaysOutOfCircle(float speedZ) const;
     // What a step on a bumpy ground has to know about burnouts.
     enum class Burnouts : std::uint8_t { DoNotExist, MayNotCome, MayBe };
-    bool HitBumps(Burnouts burnouts);
+    FV_TICK_CALL bool HitBumps(Burnouts burnouts);
     bool AdvanceBurnout(void);
+    FV_TICK_CALL
     void IntegrateBurnoutEngine(float input, float dt, bool airborne);
     bool HitBumpsTogether(std::uint32_t touching);
-    void MeasureBumpMasses(void);
+    FV_TICK_CALL void MeasureBumpMasses(void);
     float ContactSlowdownAt(float speed) const;
     void CapSpeed(Vector &speed, float squared);
     void TakeBoost(void);
@@ -486,7 +493,8 @@ private:
     static __m128 Evaluate(Curves4 &curves, __m128 input);
     static __m128 Blend(const Curves4 &curves, __m128 input);
     __m128 EvaluateAtSpeed(float speed, float &outSpeedKmh);
-    __m128 RelocateAtSpeed(float speedKmh);
+    FV_TICK_CALL __m128 RelocateAtSpeed(float speedKmh);
+    FV_TICK_CALL
     static __m128 Relocate(Curves4 &curves, __m128 input, int here);
     Note &NextNote(void);
     void MakeRoomForNotes(void);
@@ -496,7 +504,7 @@ private:
     void StoreFrames(void);
     // Of the tick before the last one, with the last one's, or of the last one.
     void StoreFrame(const Frame &from, const Frame *next);
-    void SteerInAir(Vector spin, Vector &against, bool isLateral);
+    FV_TICK_CALL void SteerInAir(Vector spin, Vector &against, bool isLateral);
     static float FreeWheelSpeed(float speed, const Note &note);
     bool IsNearWater(void) const;
     bool StandsFlat(Vector weight) const;
@@ -575,10 +583,11 @@ private:
     };
     void ForgetGuesses(void);
     bool IsPlainPeer(const SHmsPhysicalCollision &collision);
+    FV_TICK_CALL
     bool GuessAgain(u32 place, const SHmsPhysicalCollision &collision);
     Moving LoadMoving(void);
     void StoreMoving(const Moving &moving);
-    void LimitSpeeds(const Vector &before, Speeds &after) const;
+    FV_TICK_CALL void LimitSpeeds(const Vector &before, Speeds &after) const;
     // A contact in the buffer, and one in a packet.
     struct RecordedContact;
     struct PassContact;
@@ -599,26 +608,29 @@ private:
                         const OptimizedCpuPacketContactOwners &owners,
                         bool stepsFollow);
     template <typename AnyContact, typename List>
+    FV_TICK_CALL
     void RespondToRestOfList(const List &list, const unsigned char *places,
                              u32 from,
                              const OptimizedCpuPacketContactOwners &owners);
     bool IsWheel(const CPlugTree *tree) const;
     template <typename List>
+    FV_TICK_CALL
     bool RespondToListWithRows(const List &list,
                                const OptimizedCpuPacketContactOwners &owners,
                                bool stepsFollow);
     template <typename List>
-    bool RespondToListWithRowsWithSse2(
+    FV_TICK_CALL bool RespondToListWithRowsWithSse2(
             const List &list, const OptimizedCpuPacketContactOwners &owners,
             bool stepsFollow);
     template <typename List>
-    bool RespondToListWithRowsWithAvx2(
+    FV_TICK_CALL bool RespondToListWithRowsWithAvx2(
             const List &list, const OptimizedCpuPacketContactOwners &owners,
             bool stepsFollow);
     template <typename List>
-    bool RespondToListWithRowsWithAvx512(
+    FV_TICK_CALL bool RespondToListWithRowsWithAvx512(
             const List &list, const OptimizedCpuPacketContactOwners &owners,
             bool stepsFollow);
+    FV_TICK_CALL
     void RespondToRest(CHmsCollisionBuffer &collisions,
                        const unsigned char *places, u32 from, u32 count);
 

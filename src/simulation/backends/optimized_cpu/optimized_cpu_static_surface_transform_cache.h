@@ -156,7 +156,7 @@ public:
     bool IsReachedBy(const GmBoxAligned &movingBounds,
                      u32 recordIndex) const noexcept;
 
-    bool TemporalCandidateSpanFor(
+    FV_TICK_CALL_APART bool TemporalCandidateSpanFor(
             const CPlugTree &movingTree,
             u32 temporalSlotOrdinal,
             const GmBoxAligned &movingBounds,
@@ -169,9 +169,9 @@ public:
     };
     // Whether the near triangles are those of a region around the lanes; collects
     // them where they are not. False if the lanes are too far out.
-    bool HasNearTrianglesFor(
+    FV_TICK_CALL_APART bool HasNearTrianglesFor(
             const OptimizedCpuNearLanes &lanes) const noexcept;
-    bool NearContactsFor(
+    FV_TICK_CALL bool NearContactsFor(
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
             const OptimizedCpuNearLanes &lanes,
             NearContacts *result) const noexcept;
@@ -185,7 +185,7 @@ public:
     float NearBoxReach(void) const noexcept {
         return nearRegions_[nearRegionInUse_].boxReach;
     }
-    void NearContactsWithin(
+    FV_TICK_CALL void NearContactsWithin(
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
             const OptimizedCpuNearLanes &lanes,
             NearContacts *result) const noexcept;
@@ -221,7 +221,7 @@ private:
     };
 
     void CollectRecordParents(void);
-    void CollectSurfaceRecords(
+    FV_TICK_CALL_APART void CollectSurfaceRecords(
             const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
     // The triangles of a region of the scene, and the largest
     // OptimizedCpuNearLanes::boxReach that they are for.

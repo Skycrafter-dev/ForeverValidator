@@ -8,6 +8,7 @@
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_corpus_registry.h"
 #include "engine/physics/dynamics/hms_force_field.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 struct CHmsCorpus;
 class CHmsCollisionSubstepObserver {
 public:
@@ -140,7 +141,7 @@ struct CHmsZoneDynamic : CHmsZone {
     // the wheels show and, if the car is in its block, its objects. A seen one
     // leaves in the objects what the state view reads, and with a watcher the
     // car's whole frame. False when Begin has to be asked again.
-    bool PhysicsStep2OptimizedCpuPlain(
+    FV_TICK_CALL bool PhysicsStep2OptimizedCpuPlain(
             const OptimizedCpuStaticSurfaceTransformCache &transforms,
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext &context,
@@ -179,7 +180,7 @@ private:
     // One step of a body with dynamics. FinishOptimizedCpuCachedStep does what
     // the straight way of a car leaves.
     template <typename Detect, typename ComputeForces>
-    void FinishOptimizedCpuCachedStep(
+    FV_TICK_CALL void FinishOptimizedCpuCachedStep(
             CHmsCorpus &corpus,
             float dt,
             const Detect &detectCollisions,
@@ -192,7 +193,7 @@ private:
             OptimizedCpuCarTick &carTick,
             const OptimizedCpuPassContacts *contacts);
     template <bool StepsFollow, typename Detect, typename ComputeForces>
-    void StepOptimizedCpuCachedBodyOnce(
+    FV_TICK_CALL void StepOptimizedCpuCachedBodyOnce(
             CHmsCorpus &corpus,
             float dt,
             const Detect &detectCollisions,
@@ -204,7 +205,7 @@ private:
 
     // One tick of a body with dynamics, in as many steps as its speed asks for.
     template <typename Detect, typename ComputeForces>
-    void StepOptimizedCpuCachedBody(
+    FV_TICK_CALL void StepOptimizedCpuCachedBody(
             CHmsCorpus &corpus,
             float dt,
             u32 substeps,

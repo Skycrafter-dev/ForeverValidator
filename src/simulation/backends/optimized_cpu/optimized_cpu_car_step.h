@@ -8,6 +8,7 @@
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/scene/scene_vehicle_car.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_body_turn.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
 struct CHmsCollisionBuffer;
@@ -56,11 +57,12 @@ struct OptimizedCpuCarStep {
     bool MetOther(void) const { return metOther; }
     void ForgetOther(void) { metOther = false; }
     // Before the forces of a substep.
-    void TurnEarly(float dt);
+    FV_TICK_CALL void TurnEarly(float dt);
     // After them.
-    void Integrate(float dt);
+    FV_TICK_CALL void Integrate(float dt);
     // After the contacts were found. Whether the replacements stay in the
     // body's list, which only the state after a tick shows.
+    FV_TICK_CALL
     void Respond(CHmsCollisionBuffer &collisions, bool keepReplacements);
     void Settle(void);
     // After somebody was called who can change the map or the car's numbers.
@@ -136,7 +138,7 @@ private:
     bool RespondToWheel(const SHmsPhysicalCollision &collision,
                         u32 place,
                         Moving &moving);
-    void RespondToRare(const SHmsPhysicalCollision &collision);
+    FV_TICK_CALL void RespondToRare(const SHmsPhysicalCollision &collision);
     void ListReplacements(void);
     static Vector SumWith(Vector replacement, Vector sum);
     void StoreSpeeds(void) const;
