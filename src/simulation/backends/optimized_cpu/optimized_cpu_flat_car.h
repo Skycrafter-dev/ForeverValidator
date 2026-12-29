@@ -665,6 +665,8 @@ private:
     void EndAnswer(bool stepsFollow);
     template <typename AnyContact>
     Answer RespondToWheel(const AnyContact &collision, Moving &moving);
+    template <typename Packet>
+    std::uint32_t PairsPushedAt(const Packet &packet) const;
     // Of wheels' contacts.
     template <typename ContactAt>
     u32 AnswerWheels(const ContactAt &contactAt, u32 from, u32 count);
@@ -674,6 +676,7 @@ private:
                        bool stepsFollow);
     template <typename AnyContact, typename List>
     void RespondInOrder(const List &list, const unsigned char *places,
+                        std::uint32_t pushed,
                         const OptimizedCpuPacketContactOwners &owners,
                         bool stepsFollow);
     template <typename AnyContact, typename List>

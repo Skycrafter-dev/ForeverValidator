@@ -57,6 +57,13 @@ using Vector = OptimizedCpuVector3;
 #else
 #define FV_FLAT_HAS_WIDE 0
 #endif
+// Whether the answer tells the processor's branch predictor beforehand which
+// contacts push.
+#if defined(__GNUC__) || defined(__clang__)
+#define FV_FLAT_FORETELLS 1
+#else
+#define FV_FLAT_FORETELLS 0
+#endif
 
 GM_INLINE std::uint32_t Encoding(float value) noexcept {
     std::uint32_t bits;
@@ -173,6 +180,44 @@ GM_INLINE Wheels3 Across(const Vector (&each)[4]) noexcept {
     _MM_TRANSPOSE4_PS(x, y, z, rest);
     return {x, y, z};
 }
+
+#if FV_FLAT_FORETELLS
+// A number for each pair of a packet, or for half of them.
+struct Pairs {
+    static constexpr std::size_t Count = FV_FLAT_HAS_WIDE != 0 ? 8u : 4u;
+    using Lanes = float __attribute__((vector_size(Count * sizeof(float))));
+    Lanes lanes;
+
+    static GM_INLINE Pairs Load(const float *numbers) noexcept {
+        Pairs pairs;
+        std::memcpy(&pairs.lanes, numbers, sizeof(pairs.lanes));
+        return pairs;
+    }
+    static GM_INLINE Pairs Repeat(float number) noexcept {
+        return {number - Lanes{}};
+    }
+    // The signs as bits, the first pair's in the lowest.
+    GM_INLINE std::uint32_t Signs(void) const noexcept {
+        __m128 fours[Count / 4u];
+        std::memcpy(fours, &lanes, sizeof(fours));
+        std::uint32_t signs = 0u;
+        for (std::size_t four = 0u; four < Count / 4u; ++four) {
+            signs |= static_cast<std::uint32_t>(_mm_movemask_ps(fours[four]))
+                    << (4u * four);
+        }
+        return signs;
+    }
+    friend GM_INLINE Pairs operator+(Pairs a, Pairs b) noexcept {
+        return {a.lanes + b.lanes};
+    }
+    friend GM_INLINE Pairs operator-(Pairs a, Pairs b) noexcept {
+        return {a.lanes - b.lanes};
+    }
+    friend GM_INLINE Pairs operator*(Pairs a, Pairs b) noexcept {
+        return {a.lanes * b.lanes};
+    }
+};
+#endif
 
 #if FV_FLAT_HAS_WIDE
 // A vector for each of the four wheels, one after the other.
@@ -4613,6 +4658,9 @@ struct OptimizedCpuFlatCar::RecordedContact {
     const SHmsPhysicalCollision &record;
     u32 place;
 
+    GM_INLINE bool Pushes(float speedAlongNormal) const {
+        return speedAlongNormal < 0.0f;
+    }
     GM_INLINE u32 Place(void) const { return place; }
     // Turned, and the way out of the other body with them.
     GM_INLINE Vector Normal(const Columns &turn) const {
@@ -4639,7 +4687,33 @@ struct OptimizedCpuFlatCar::RecordedContact {
 struct OptimizedCpuFlatCar::PassContact {
     OptimizedCpuPassContacts::Entry entry;
     const OptimizedCpuPacketContactOwners &owners;
+    // PairsPushedAt of its packet, or nothing.
+    std::uint32_t pushed = 0u;
 
+    // Whether the contact pushes is known for sure only after all those before
+    // it, and a coin toss for the processor. So first a jump asks what is known
+    // from the start, and behind each of its two sides stands a test of its own
+    // that nearly always goes the same way. The empty instructions keep the
+    // compiler from joining the two again.
+    GM_INLINE bool Pushes(float speedAlongNormal) const {
+#if FV_FLAT_FORETELLS
+        if (((pushed >> entry.pair) & 1u) != 0u) {
+            __asm__ volatile("" : : "r"(pushed));
+            if (FV_LIKELY(speedAlongNormal < 0.0f)) {
+                __asm__ volatile("");
+                return true;
+            }
+            return false;
+        }
+        if (FV_LIKELY(!(speedAlongNormal < 0.0f))) {
+            return false;
+        }
+        __asm__ volatile("" : : "r"(pushed));
+        return true;
+#else
+        return speedAlongNormal < 0.0f;
+#endif
+    }
     GM_INLINE u32 Place(void) const { return entry.lane; }
     GM_INLINE Vector Repeat(const float (&columns)[3u][8u],
                             std::size_t axis) const {
@@ -4694,6 +4768,9 @@ struct OptimizedCpuFlatCar::PassContactAnywhere {
     OptimizedCpuPassContacts::Entry entry;
     const OptimizedCpuPacketContactOwners &owners;
 
+    GM_INLINE bool Pushes(float speedAlongNormal) const {
+        return speedAlongNormal < 0.0f;
+    }
     GM_INLINE u32 Place(void) const { return entry.lane; }
     GM_INLINE bool IsInRows(void) const { return entry.packet->isInRows; }
     GM_INLINE const GmCollision &Row(void) const {
@@ -4919,7 +4996,7 @@ GM_INLINE OptimizedCpuFlatCar::Answer OptimizedCpuFlatCar::RespondToWheel(
     moving.replacementSum = SumWith(replacement, moving.replacementSum);
     pending_[moving.replacementCount++] = replacement;
 
-    if (!(speedAlongNormal.X() < 0.0f)) {
+    if (!collision.Pushes(speedAlongNormal.X())) {
         return Answer::IsGiven;
     }
     const Vector normalY = normal.RepeatY();
@@ -5109,13 +5186,52 @@ GM_INLINE bool OptimizedCpuFlatCar::RespondToList(
             }
         }
     }
-    RespondInOrder<AnyContact>(list, places, owners, stepsFollow);
+    RespondInOrder<AnyContact>(list, places, 0u, owners, stepsFollow);
     return true;
+}
+
+// By pair of a packet, whether the car as it moves before the answer goes
+// against the contact's normal. A guess of what RespondToWheel finds after the
+// contacts before it, right in 99 of 100: they change the speed, seldom its sign.
+template <typename Packet>
+GM_INLINE std::uint32_t OptimizedCpuFlatCar::PairsPushedAt(
+        const Packet &packet) const {
+    std::uint32_t pushed = 0u;
+#if FV_FLAT_FORETELLS
+    for (std::size_t first = 0u; first < 8u; first += Pairs::Count) {
+        const auto at = [first](const float (&columns)[3u][8u],
+                                std::size_t axis) {
+            return Pairs::Load(&columns[axis][first]);
+        };
+        const Pairs angularX = Pairs::Repeat(angular_.X());
+        const Pairs angularY = Pairs::Repeat(angular_.Y());
+        const Pairs angularZ = Pairs::Repeat(angular_.Z());
+        const Pairs armX =
+                at(packet.contactPoint, 0u) - Pairs::Repeat(worldCenter_.X());
+        const Pairs armY =
+                at(packet.contactPoint, 1u) - Pairs::Repeat(worldCenter_.Y());
+        const Pairs armZ =
+                at(packet.contactPoint, 2u) - Pairs::Repeat(worldCenter_.Z());
+        const Pairs x = Pairs::Repeat(linear_.X()) +
+                        (angularY * armZ - angularZ * armY);
+        const Pairs y = Pairs::Repeat(linear_.Y()) +
+                        (angularZ * armX - angularX * armZ);
+        const Pairs z = Pairs::Repeat(linear_.Z()) +
+                        (angularX * armY - angularY * armX);
+        const Pairs along = at(packet.impulseNormal, 0u) * x +
+                            at(packet.impulseNormal, 1u) * y +
+                            at(packet.impulseNormal, 2u) * z;
+        pushed |= along.Signs() << first;
+    }
+#else
+    (void)packet;
+#endif
+    return pushed;
 }
 
 template <typename AnyContact, typename List>
 GM_INLINE void OptimizedCpuFlatCar::RespondInOrder(
-        const List &list, const unsigned char *places,
+        const List &list, const unsigned char *places, std::uint32_t pushed,
         const OptimizedCpuPacketContactOwners &owners, bool stepsFollow) {
     const u32 count = static_cast<u32>(list.count);
     static_assert(OptimizedCpuPassContacts::MaximumListed <= MaximumPending);
@@ -5128,9 +5244,18 @@ GM_INLINE void OptimizedCpuFlatCar::RespondInOrder(
     const u32 answered =
             count == 0u ? 0u
                         : AnswerWheels(
-                                  [&list, &owners, places](u32 index) {
-                                      return AnyContact{
-                                              list.At(places[index]), owners};
+                                  [&](u32 index) {
+                                      if constexpr (std::is_same_v<
+                                                            AnyContact,
+                                                            PassContact>) {
+                                          return AnyContact{
+                                                  list.At(places[index]),
+                                                  owners, pushed};
+                                      } else {
+                                          return AnyContact{
+                                                  list.At(places[index]),
+                                                  owners};
+                                      }
                                   },
                                   0u, count);
     if (FV_UNLIKELY(answered != count)) {
@@ -5204,7 +5329,9 @@ GM_INLINE bool OptimizedCpuFlatCar::DoRespondToPass(
                               _mm_unpacklo_ps(lane(2u), lane(3u))),
                 static_cast<u32>(few.count));
         if (FV_LIKELY(places != nullptr)) {
-            RespondInOrder<PassContact>(few, places, owners, stepsFollow);
+            RespondInOrder<PassContact>(few, places,
+                                        PairsPushedAt(*few.packet), owners,
+                                        stepsFollow);
             return true;
         }
     }
