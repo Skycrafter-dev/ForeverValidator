@@ -14,6 +14,9 @@
 
 namespace {
 
+__constant__ __align__(16) unsigned char coreConstants[sizeof(CoreConstants)];
+__device__ __forceinline__ const CoreConstants &Constants() { return *reinterpret_cast<const CoreConstants *>(coreConstants); }
+
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
 template <bool Saving>
 __device__ __forceinline__ void MoveCoreState(std::uint32_t *words, std::uint32_t stride, CudaCandidatePhysicsState &s) {
@@ -99,7 +102,7 @@ __device__ __noinline__ void TransferCoreRest(
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot) {
-    if (!ValidPackedInputs(a.scene, a.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+    if (!ValidPackedInputs(a.scene, Constants().configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
         return false;
@@ -158,6 +161,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const std::uint32_t thread = threadIdx.x, stride = a.pool.resumeStride;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
+    const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
     const CudaSearchEvaluatorKind kind = a.evaluator->kind;
     const bool maximize = MaximizesScore(kind, a.evaluator->optionFlags);
     const bool holdVelocity = kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
@@ -288,11 +292,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             std::uint32_t checks = 0u;
             DistanceCheckObserver observer;
             if (runs && judged_ && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
-                observer = {a.evaluator, a.configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
+                observer = {a.evaluator, configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                             a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
             }
             const CoreLook look{observer, judged};
-            const bool made = car.Tick(scene, a.configuration, a.car, memory, near, tick, runs, look);
+            const bool made = car.Tick(scene, configuration, Constants().car, Constants().answer, memory, near, tick, runs, look);
             if (runs && !made) leaves();
 #if defined(CORE_SAYS_SAMPLES)
             if (runs) SayCoreTick("core", slot, tickIndex, state);
@@ -342,3 +346,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 }
 
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }
+
+cudaError_t SetCudaCoreConstants(const void *constants, std::size_t bytes) {
+    return cudaMemcpyToSymbolAsync(coreConstants, constants, bytes, 0u, cudaMemcpyHostToDevice, nullptr);
+}

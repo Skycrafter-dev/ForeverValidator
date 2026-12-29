@@ -29,6 +29,21 @@ inline long long rounds[16];
 constexpr std::uint32_t BoxesInShared = NEAR_BOXES, MostRecords = 2048u, StackItems = NEAR_STACK, MostSorted = 2u * StackItems, NoList = 0xffffffffu;
 constexpr std::uint32_t ItemCapacity = 512u, PairCapacity = 512u, PoolCapacity = 256u;
 constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
+// A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
+template <typename T>
+__device__ __forceinline__ T ReadBack(const T *from) {
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    return *from;
+#else
+    uint4 words[sizeof(T) / 16u];
+#pragma unroll
+    for (std::uint32_t k = 0u; k < sizeof(T) / 16u; ++k) words[k] = reinterpret_cast<const uint4 *>(from)[k];
+    T result;
+    __builtin_memcpy(&result, words, sizeof(T));
+    return result;
+#endif
+}
+
 // A contact, in the world. what: the other side's material, 1 << 8 a face's own, the shape << 9, 1 << 12 a trigger's.
 struct alignas(16) Touch { GmVec3 normal, point, separation, face; std::uint32_t what, surface, actor, record; };
 static_assert(sizeof(Touch) == 64u);
@@ -48,16 +63,6 @@ struct Back {
     struct Tag { float first; std::uint32_t what; } tag[ContactsOfCar][32];
     std::uint32_t order[ContactsOfCar][32];  // what has no room in Block::touch
 };
-// Back is written in the same launch: plain loads, not the __ldg of the scene.
-template <typename T> __device__ __forceinline__ T ReadBack(const T *from) {
-    static_assert(sizeof(T) % 16u == 0u);
-    uint4 w[sizeof(T) / 16u];
-#pragma unroll
-    for (std::uint32_t k = 0u; k < sizeof(T) / 16u; ++k) w[k] = reinterpret_cast<const uint4 *>(from)[k];
-    T to;
-    __builtin_memcpy(&to, w, sizeof to);
-    return to;
-}
 constexpr std::uint32_t BackWords = sizeof(Back) / 4u;
 // What a warp has in shared memory. The parts of a union are never in use together.
 struct Block {
@@ -528,10 +533,6 @@ __device__ __noinline__ static std::uint32_t Before(const Touch *left, const Tou
     // The same in all: as they were found (MergeShapeContacts: a face's own first, then the walk through the scene).
     if (((left->what ^ right->what) >> 9u & 7u) != 0u) return 2u;
     if (((left->what ^ right->what) >> 8u & 1u) != 0u) return left->what >> 8u & 1u;
-    // (the game's sort keeps no order among equals: only where the answer can't see it does any do)
-    std::uint32_t other = (left->what ^ right->what) | (left->surface ^ right->surface) | (left->actor ^ right->actor);
-    for (std::uint32_t k = 0u; k < 9u; ++k) other |= __float_as_uint(l[k]) ^ __float_as_uint(r[k]);
-    if (other != 0u) return 2u;
     return left->record < right->record ? 1u : 0u;
 }
 
@@ -544,81 +545,12 @@ struct Touches {
     float replacementSumX = 0.0f, replacementSumY = 0.0f, replacementSumZ = 0.0f;
     col::OverflowReason overflowReason = col::OverflowReason::None;
     struct One { GmVec3 separation, impulseNormal, contactPoint; std::uint32_t materialA, materialB, movingShapeIndex, staticSurfaceIndex, staticActorIndex; };
+    __device__ __forceinline__ const Touch *Place(std::uint32_t index) const { return back->touch + (index < ContactsInShared ? b->touch[index][threadIdx.x] : back->order[index][threadIdx.x]); }
     __device__ __forceinline__ One Ordered(std::uint32_t index) const {
-        const Touch t = ReadBack(back->touch + (index < ContactsInShared ? b->touch[index][threadIdx.x] : back->order[index][threadIdx.x]));
+        const Touch t = ReadBack(Place(index));
         const std::uint32_t s = t.what >> 9u & 7u;
         return {t.separation, t.normal, t.point, car->shape[s].material, t.what & 0xffu, s, t.surface, t.actor};
     }
 };
 
-// 5. A contact that is no face's own goes if it belongs to one of the same shape (MergeShapeContacts); the rest in the order of the answer. Returns how many; NoList: the present way.
-__device__ __forceinline__ std::uint32_t Order(Block &b, Back *back) {
-    constexpr std::uint32_t Gone = 1u << 31u;
-    const std::uint32_t lane = threadIdx.x, found = b.touches[lane], count = found <= ContactsOfCar ? found : 0u, longest = MostOf(count);
-    const auto firstAt = [&](std::uint32_t i) { if (i < ContactsInShared) return b.first[i][lane]; return back->tag[i][lane].first; };
-    std::uint32_t faces = 0u, others = 0u;  // the shapes that have such contacts
-    for (std::uint32_t i = 0u; i < longest; ++i) {
-        if (i < count) {
-            const Back::Tag tag = back->tag[i][lane];
-            if (i < ContactsInShared) b.first[i][lane] = tag.first;
-            const std::uint32_t shape = 1u << (tag.what >> 1u & 7u);
-            if ((tag.what & 1u) != 0u) faces |= shape; else others |= shape;
-        }
-    }
-    NEAR_ROUND(8, longest); NEAR_ROUND(9, longest * longest);
-    std::uint32_t kept = count;
-    if (__any_sync(0xffffffffu, (faces & others) != 0u)) {
-        for (std::uint32_t i = 0u; i < longest; ++i) {
-            const std::uint32_t t = i < count ? back->tag[i][lane].what : 1u;
-            if ((t & 1u) == 0u && (faces >> (t >> 1u & 7u) & 1u) != 0u) {
-                const Touch one = ReadBack(back->touch + (t >> 4u));
-                bool gone = false;
-                for (std::uint32_t j = 0u; j < count && !gone; ++j) {
-                    const std::uint32_t o = back->tag[j][lane].what;
-                    if ((o & 1u) != 0u && ((o ^ t) & 14u) == 0u) {
-                        const Touch other = ReadBack(back->touch + (o >> 4u));
-                        gone = cd::NearlyEqual(one.face, other.face) || cd::SphereNormalAlignment < cd::Dot(one.normal, other.normal);
-                    }
-                }
-                if (gone) {
-                    if (i < ContactsInShared) b.first[i][lane] = -INFINITY;
-                    back->tag[i][lane] = {-INFINITY, Gone | t};
-                    --kept;
-                }
-            }
-        }
-    }
-    bool unknown = found > ContactsOfCar;
-#ifdef NEAR_DEBUG
-    if (unknown) std::printf("%u contacts\n", found);
-#endif
-    for (std::uint32_t i = 0u; i < longest; ++i) {
-        const float x = i < count ? firstAt(i) : -INFINITY;
-        std::uint32_t rank = 0u, equal = 0u;
-        for (std::uint32_t j = 0u; j < longest; ++j) {
-            if (j < count) {
-                const float y = firstAt(j);
-                rank += y > x ? 1u : 0u;   // (the greatest first)
-                equal += y == x ? 1u : 0u;
-            }
-        }
-        if (x != -INFINITY) {
-            const std::uint32_t it = back->tag[i][lane].what >> 4u;
-            if (equal > 1u) {
-                for (std::uint32_t j = 0u; j < count; ++j) {
-                    if (j != i && firstAt(j) == x) {
-                        const std::uint32_t first = Before(back->touch + (back->tag[j][lane].what >> 4u), back->touch + it);
-                        if (first == 2u) unknown = true;
-#ifdef NEAR_DEBUG
-                        if (first == 2u) { const Touch &p = back->touch[back->tag[j][lane].what >> 4u], &q = back->touch[it]; static int n = 0; if (n++ < 6) std::printf("tie: %x %x, surfaces %u %u, actors %u %u, count %u, x %g y %g z %g, faces %g %g %g; %g %g %g\n", p.what, q.what, p.surface, q.surface, p.actor, q.actor, count, p.point.x, p.point.y, p.point.z, p.face.x, p.face.y, p.face.z, q.face.x, q.face.y, q.face.z); }
-#endif
-                        rank += first & 1u;
-                    }
-                }
-            }
-            if (rank < ContactsInShared) b.touch[rank][lane] = static_cast<std::uint16_t>(it); else back->order[rank][lane] = it;
-        }
-    }
-    return unknown ? NoList : kept;
-}
 }  // namespace nearlist

@@ -2,8 +2,10 @@
 // step's own (forces, dynamics, response) or the same operations in the same order (near.cuh: the contacts). What is not
 // covered here says so in 'why', and the car takes that tick on the present kernel, from a state kept before.
 #pragma once
-#include "simulation/backends/cuda/core/near.cuh"
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
+#include "simulation/backends/cuda/core/near.cuh"
+#include "simulation/backends/cuda/core/respond.cuh"
+#include "simulation/backends/cuda/core/order.cuh"
 
 namespace forevervalidator::simulation::cuda::core {
 
@@ -63,7 +65,10 @@ struct Lane {
         search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.First(mine, turn, lower, upper);
-        const std::uint32_t ordered = nl::Order(block, back);
+        bool strict = false;
+#pragma unroll
+        for (std::uint32_t i = 0u; i < 4u; ++i) strict = strict || nl::cresp::TurnsOnTurbo(static_cast<std::uint32_t>(w[i].realTime.contactMaterial));
+        const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && search.room ? ordered : nl::NoList;
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !search.room ? NoRoomHere : UnknownOrder;
         return count;
@@ -72,7 +77,7 @@ struct Lane {
     // All 32 threads of the block call it, those without a car or whose car waits with 'runs' false. Returns whether the car
     // has made the tick; if not, 'why' says why and the state is worth nothing.
     template <typename Look>
-    __device__ __forceinline__ bool Tick(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const NearMemory &memory, nl::Block &block,
+    __device__ __forceinline__ bool Tick(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const NearMemory &memory, nl::Block &block,
                                          const CudaControlTick &tick, bool runs, const Look &look) {
         const race_scripts::NoRaceScripts scripts{};
         auto &body = state.body;
@@ -118,7 +123,7 @@ struct Lane {
                 std::vector<collision::CudaCollision> before(its->collisions, its->collisions + its->collisionCount);
                 collision::Respond<false, true, false, false, false>(scene, configuration, *old, *its, scripts);
                 nl::Touches copy = touches;
-                collision::Respond<false, true, true, false, false>(scene, configuration, *now, copy, scripts);
+                nl::RespondTogether(scene, answer, *now, copy);
                 static std::atomic<int> said{0};
                 if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
                     std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", tick.timeMs, threadIdx.x, before.size(), found);
@@ -131,7 +136,7 @@ struct Lane {
 #endif
             __syncwarp();
             if (left != 0u) {
-                if (collision::Respond<false, true, true, false, false>(scene, configuration, state, touches, scripts) != collision::Status::Success) { left = 0u; runs = false; why = ResponseLeaves; }
+                if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; runs = false; why = ResponseLeaves; }
                 else if (state.race.player.eventPrepared) { left = 0u; runs = false; why = EventHere; }
             }
             __syncwarp();

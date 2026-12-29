@@ -23,6 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -6611,7 +6614,8 @@ struct CudaSearchExecutor::Impl {
     bool usesCore = false;
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics;
-    nearlist::Car coreCar{};
+    std::unique_ptr<CoreConstants> coreConstants;
+    std::uint64_t coreId = 0u;
     std::uint32_t coreRoot = 0u;
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
@@ -6648,9 +6652,15 @@ struct CudaSearchExecutor::Impl {
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
         if (cudaMemcpy(scene.data(), configuration.deviceScene, head.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
+        if (packed.totalSize > CoreConstants::Room) return refuse("a large configuration");
+        coreConstants = std::make_unique<CoreConstants>();
+        std::memcpy(coreConstants->configuration, car.data(), packed.totalSize);
+        coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
+        static std::atomic<std::uint64_t> searches{0u};
+        coreId = ++searches;
         const nearlist::Built built = nearlist::MakeScene(scene.data());
         std::string ignored;
-        if (!built.good || !nearlist::MakeCar(car.data(), coreCar) ||
+        if (!built.good || !nearlist::MakeCar(car.data(), coreConstants->car) ||
             !LoadSimulationKernelMetrics(CudaCoreSearchKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the car" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
@@ -7729,7 +7739,6 @@ struct CudaSearchExecutor::Impl {
     cudaError_t LaunchCore(SimulationLaunch launch, const SliceLimits &limits, std::uint32_t *running) {
         CoreArguments a{};
         a.scene = configuration.deviceScene;
-        a.configuration = static_cast<const CudaPackedStaticConfigurationHeader *>(configuration.deviceStaticConfiguration);
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
@@ -7769,13 +7778,23 @@ struct CudaSearchExecutor::Impl {
         a.pool = launch.pool;
         a.snapshots = launch.snapshots;
         a.cold = coreCold.Get();
-        a.car = coreCar;
         std::uint32_t *const coldCounts = coreCold.Get() + 1u + configuration.maximumBatchSize;
         cudaError_t error = cudaMemsetAsync(coreCold.Get(), 0, sizeof(std::uint32_t));
         if (error == cudaSuccess) error = cudaMemsetAsync(coldCounts, 0, 2u * sizeof(std::uint32_t));
         a.pool.blocks = (launch.candidateCount + CoreBlockSize - 1u) / CoreBlockSize;
         std::tuple<CoreArguments> arguments(a);
+        int device = 0;
+        if (error == cudaSuccess) error = cudaGetDevice(&device);
         if (error == cudaSuccess) {
+            static std::mutex mutex;
+            static std::map<int, std::uint64_t> owner;   // whose constants a GPU has
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (owner[device] != coreId) {
+                owner.erase(device);
+                error = SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
+                if (error != cudaSuccess) return error;
+                owner[device] = coreId;
+            }
             error = LaunchRuntimeKernelImpl(CudaCoreSearchKernel(), CoreBlocks(a.pool.blocks), CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{});
         }

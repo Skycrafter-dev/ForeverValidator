@@ -8,9 +8,18 @@ constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) 
 
 constexpr std::uint32_t CoreBlockSize = 32u;
 
+// What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
+// puts its own there first, if another's are there (LaunchCore).
+struct CoreConstants {
+    alignas(16) nearlist::Car car;
+    alignas(16) nearlist::Answer answer;
+    static constexpr std::size_t Room = 60u * 1024u;
+    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables
+};
+static_assert(sizeof(CoreConstants) <= 65536u);
+
 struct CoreArguments {
     const void *scene;
-    const CudaPackedStaticConfigurationHeader *configuration;
     nearlist::Scene nearScene;
     nearlist::Back *nearBack;
     const CudaCandidateState *branchState;
@@ -51,6 +60,5 @@ struct CoreArguments {
     BaselineSnapshots snapshots;
     // the candidates that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
-    nearlist::Car car;
 };
 static_assert(sizeof(CoreArguments) <= 4096u);
