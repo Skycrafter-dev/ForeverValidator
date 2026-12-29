@@ -210,8 +210,8 @@ public:
             std::size_t count,
             std::size_t firstTick);
     std::optional<ReplaySimulationStateView> CurrentState() const;
-    // The same into new ones, the checkpoints into zeros. False if there is no
-    // state.
+    // The same into ones that may hold an earlier state of this session, whose
+    // memory is used again. False if there is no state.
     bool ReadCurrentState(
             ReplaySimulationStateValues &result,
             std::array<std::uint32_t, 32> &passedCheckpointSlots) const;

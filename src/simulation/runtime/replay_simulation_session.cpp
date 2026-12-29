@@ -2380,6 +2380,7 @@ bool ReplaySimulationSession::ReadCurrentState(
     if (!impl->instance.runtime) {
         return false;
     }
+    passedCheckpointSlots.fill(0u);
     impl->instance.runtime->ReadCurrentFrame(result.frame);
     result.controls = impl->instance.runtime->CurrentControls();
     result.race = impl->instance.runtime->RaceProgress();
@@ -2397,6 +2398,10 @@ bool ReplaySimulationSession::ReadCurrentState(
         result.contactCheckShapes = impl->instance.runtime->ContactCheckShapes();
         result.contactCheckShapeCount = impl->instance.runtime->ContactCheckShapeCount();
         result.contactCheckBodies = impl->instance.runtime->ContactCheckBodies();
+    } else {
+        result.contactCheckShapes.clear();
+        result.contactCheckShapeCount = 0u;
+        result.contactCheckBodies.clear();
     }
     impl->instance.runtime->ReadFinishTimeMs(result.finishTimeMs);
     result.finishTime = impl->instance.runtime->FinishTime();

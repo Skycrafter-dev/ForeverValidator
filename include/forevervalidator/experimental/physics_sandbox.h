@@ -1204,6 +1204,10 @@ public:
     // PhysicsSandboxOptions::recordContactChecks, from the next tick on
     // (copies made with Clone inherit it).
     void SetRecordContactChecks(bool record) noexcept;
+    // The same into a view that may hold an earlier state, whose memory is
+    // used again. Gives its race time; after a failure the view is anything.
+    PhysicsSandboxResult<std::uint64_t> AdvanceTicks(
+            std::uint32_t count, PhysicsSandboxStateView &state) noexcept;
     PhysicsSandboxResult<PhysicsSandboxStateView> AdvanceTicks(
             std::uint32_t count) noexcept;
     PhysicsSandboxResult<PhysicsSandboxState> CaptureState() const noexcept;

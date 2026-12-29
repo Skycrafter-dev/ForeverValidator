@@ -3172,6 +3172,8 @@ struct PhysicsSandbox::Impl {
         std::vector<ReplayInputEvent> pending;
     };
     ControlWindowStart windowStart;
+    // What AdvanceTicks last made a view of; its memory is used again.
+    ReplaySimulationStateValues advancedState;
 
     static std::optional<ReplayInputEvent> TimelineEvent(
             const PhysicsSandboxInputEvent &event) {
@@ -3460,23 +3462,31 @@ struct PhysicsSandbox::Impl {
     }
 
     PhysicsSandboxResult<PhysicsSandboxStateView> ReadView() const {
-        if (!loaded || !session || cursor < prestartTicks) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
-                                 "sandbox has no loaded scenario"));
-        }
         // Made where it stays: whoever goes on tick by tick reads it each time.
         PhysicsSandboxResult<PhysicsSandboxStateView> result =
                 PhysicsSandboxResult<PhysicsSandboxStateView>::SuccessInPlace();
-        PhysicsSandboxStateView &view = result.Value();
         ReplaySimulationStateValues current;
-        const ReplaySimulationStateValues *const state = &current;
-        if (!session->ReadCurrentState(current, view.passedCheckpointSlots)) {
+        if (std::optional<PhysicsSandboxError> error =
+                    ReadView(result.Value(), current)) {
             result = PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
-                                 "sandbox simulation is not running"));
-            return result;
+                    std::move(*error));
         }
+        return result;
+    }
+
+    // Into ones that may hold an earlier state, whose memory is used again.
+    std::optional<PhysicsSandboxError> ReadView(
+            PhysicsSandboxStateView &view,
+            ReplaySimulationStateValues &current) const {
+        if (!loaded || !session || cursor < prestartTicks) {
+            return SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
+                                "sandbox has no loaded scenario");
+        }
+        if (!session->ReadCurrentState(current, view.passedCheckpointSlots)) {
+            return SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
+                                "sandbox simulation is not running");
+        }
+        const ReplaySimulationStateValues *const state = &current;
         view.tick = cursor - prestartTicks;
         view.timeMs = view.tick * options.tickDurationMs;
         view.durationMs = simulationHorizonMs;
@@ -3524,6 +3534,7 @@ struct PhysicsSandbox::Impl {
         view.totalLaps = state->race.requiredLapCount;
         view.raceCompleted = state->race.raceCompleted;
         view.raceGivenUp = state->race.raceGivenUp;
+        view.acceptedCheckpointEvents.clear();
         view.acceptedCheckpointEvents.reserve(state->acceptedCheckpointEvents.size());
         for (const auto &event : state->acceptedCheckpointEvents) {
             view.acceptedCheckpointEvents.push_back({event.checkpointSlot, event.checkpointIndex,
@@ -3541,7 +3552,7 @@ struct PhysicsSandbox::Impl {
                                             ToPublicVector(pose->translation)},
                                            ToPublicVector(radii)};
             } else {
-                view.wheelShapes[wheel].onBody = {{}, {}, {}, {}};
+                view.wheelShapes[wheel] = {{{}, {}, {}, {}}, {}};
             }
         }
         view.carScale = ToPublicVector(state->carScale);
@@ -3560,6 +3571,7 @@ struct PhysicsSandbox::Impl {
             out.carScale = ToPublicVector(placed.carScale);
             out.blockClockMs = placed.blockClockMs;
             out.carNumber = placed.car;
+            out.shapes.clear();
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
                  (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {
@@ -3570,6 +3582,8 @@ struct PhysicsSandbox::Impl {
                                       ToPublicVector(iso.translation)});
             }
         }
+        view.finishTime.reset();
+        view.finishTimeMs.reset();
         if (state->finishTime.has_value()) {
             const std::uint64_t prestartNs =
                     static_cast<std::uint64_t>(
@@ -3598,7 +3612,7 @@ struct PhysicsSandbox::Impl {
         }
         view.respawnCount = state->respawnCount;
         view.stuntsScore = state->stuntsScore;
-        return result;
+        return std::nullopt;
     }
 };
 
@@ -5357,20 +5371,20 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
     }
 }
 
-PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
-        std::uint32_t count) noexcept {
+PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
+        std::uint32_t count, PhysicsSandboxStateView &state) noexcept {
     try {
         if (!impl_ || !impl_->loaded || count == 0u ||
             !impl_->controlPlan ||
             impl_->cursor > impl_->controlPlan->Size() ||
             count > impl_->controlPlan->Size() - impl_->cursor) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "invalid sandbox tick advance"));
         }
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
         if (!deterministicScope.Established()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "deterministic execution mode is unavailable"));
         }
@@ -5378,21 +5392,39 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
                 impl_->AdvanceControlPlan(impl_->cursor, count);
         if (result != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "sandbox tick advance failed"));
         }
         impl_->cursor += count;
-        return impl_->ReadView();
+        if (std::optional<PhysicsSandboxError> error =
+                    impl_->ReadView(state, impl_->advancedState)) {
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
+                    std::move(*error));
+        }
+        return PhysicsSandboxResult<std::uint64_t>::Success(state.timeMs);
     } catch (const std::bad_alloc &) {
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
                              "allocation failed during sandbox advance"));
     } catch (...) {
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::UnexpectedFailure,
                              "unexpected sandbox advance failure"));
     }
+}
+
+PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
+        std::uint32_t count) noexcept {
+    PhysicsSandboxResult<PhysicsSandboxStateView> result =
+            PhysicsSandboxResult<PhysicsSandboxStateView>::SuccessInPlace();
+    PhysicsSandboxResult<std::uint64_t> advanced =
+            AdvanceTicks(count, result.Value());
+    if (!advanced) {
+        result = PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+                std::move(advanced).Error());
+    }
+    return result;
 }
 
 void PhysicsSandbox::SetRecordContactChecks(bool record) noexcept {
