@@ -107,9 +107,13 @@ private:
     static FV_CURVE_INLINE void RaiseInexact(bool raises) noexcept {
         if (raises) {
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
-            float sum = 1.0f;
-            const float lost = 1.0e-30f;
-            __asm__ volatile("addss %1, %0" : "+x"(sum) : "x"(lost));
+            // The compiler writes the sum itself, in the instructions of the
+            // function around it: an old one between AVX's costs hundreds of
+            // cycles while the upper halves of the registers are in use.
+            float lost = 1.0e-30f;
+            __asm__ volatile("" : "+x"(lost));
+            const float sum = 1.0f + lost;
+            __asm__ volatile("" : : "x"(sum));
 #else
             RaiseInexactStatus();
 #endif
