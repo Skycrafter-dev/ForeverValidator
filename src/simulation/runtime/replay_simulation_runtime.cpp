@@ -725,11 +725,15 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
                                       world.BlockClockMs(),
                                       static_cast<std::uint32_t>(
                                               vehicle.CarNumber())});
+        const CPlugTree *root = body.Corpus().CollisionTree();
+        if (vehicle.CollisionModel().AppendShapeLocations(
+                    root, *body.Corpus().LocationIso(), contactCheckShapes)) {
+            return;
+        }
         const std::size_t first = contactCheckShapes.size();
         GmIso4 identity;
         identity.SetIdentity();
         contactCheckShapes.resize(first + shapes.size(), identity);
-        const CPlugTree *root = body.Corpus().CollisionTree();
         if (root == nullptr) return;
         const auto visit = [&](const auto &self, const CPlugTree &tree, const GmIso4 &parent) -> void {
             GmIso4 iso;

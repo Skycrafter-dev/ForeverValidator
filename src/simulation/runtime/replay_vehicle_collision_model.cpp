@@ -75,7 +75,9 @@ bool ReplayVehicleCollisionModel::Build(
         const VehicleCollisionModelDefinition &definition) {
     tree.reset();
     shapes.fill(nullptr);
+    builtRoot = nullptr;
     archiveShapes.clear();
+    parentShapes.clear();
     sizes.clear();
     scale = {1.0f, 1.0f, 1.0f};
     if (!definition.IsComplete()) {
@@ -108,6 +110,7 @@ bool ReplayVehicleCollisionModel::Build(
                 root->AddOwnedChild(std::move(shape));
             }
             builtShapes[index] = shapePtr;
+            parentShapes.push_back(entry.parentShapeIndex);
             sizes.push_back({entry.shape.localBounds.halfExtents,
                              entry.shape.localPose.Translation(),
                              entry.wheelRole.has_value(),
@@ -120,12 +123,33 @@ bool ReplayVehicleCollisionModel::Build(
         }
         root->UpdateBoundingBox(0u);
         tree = std::move(root);
+        builtRoot = tree.get();
         archiveShapes = std::move(builtShapes);
     } catch (const std::bad_alloc &) {
         tree.reset();
         shapes.fill(nullptr);
         archiveShapes.clear();
         return false;
+    }
+    return true;
+}
+
+bool ReplayVehicleCollisionModel::AppendShapeLocations(
+        const CPlugTree *root, const GmIso4 &location,
+        std::vector<GmIso4> &locations) const {
+    if (root == nullptr || root != builtRoot) {
+        return false;
+    }
+    GmIso4 rootLocation;
+    root->ComposeCollisionIso(location, rootLocation);
+    const std::size_t first = locations.size();
+    const std::size_t count = archiveShapes.size();
+    locations.resize(first + count);
+    GmIso4 *const out = locations.data() + first;
+    for (std::size_t index = 0u; index < count; ++index) {
+        const std::optional<std::size_t> &parent = parentShapes[index];
+        archiveShapes[index]->ComposeCollisionIso(
+                parent.has_value() ? out[*parent] : rootLocation, out[index]);
     }
     return true;
 }
