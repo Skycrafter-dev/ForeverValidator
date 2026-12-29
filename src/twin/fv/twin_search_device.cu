@@ -967,7 +967,40 @@ struct GenParams {
     std::uint32_t *first;      // the first changed tick of a physics slot, UINT32_MAX for the others (the sort key)
     DeviceSlot *slots;
     std::uint32_t *counters;   // [0] physics slots, [1] jobs
+    // a map with scripts (else null): what its scripts hear, as ScriptRun::inputsAt and inputs: beside the controls, the first of
+    // the tick's inputs * 16 + their count; rows of `capacity` inputs
+    std::uint32_t *heardAt;
+    tw::gpu::ScriptInput *heard;
 };
+
+// cuda::race_scripts::AddInput into a tick's list of `count` inputs.
+__device__ __forceinline__ void AddHeard(tw::gpu::ScriptInput *list, std::uint32_t &count, const CudaSearchInputEvent &event) {
+    ReplayScriptInputKind kind;
+    std::int32_t value = cuda_search_detail::IsActiveSwitch(event) ? 1 : 0;
+    switch (event.action) {
+    case 1u: kind = ReplayScriptInputKind::Accelerate; break;
+    case 2u: kind = ReplayScriptInputKind::Gas, value = event.value; break;
+    case 3u: kind = ReplayScriptInputKind::Brake; break;
+    case 4u: kind = ReplayScriptInputKind::Steer, value = event.value; break;
+    case 5u: kind = ReplayScriptInputKind::SteerLeft; break;
+    case 6u: kind = ReplayScriptInputKind::SteerRight; break;
+    case 9u: kind = ReplayScriptInputKind::Respawn; break;
+    case 10u: kind = ReplayScriptInputKind::Horn; break;
+    case 11u: kind = ReplayScriptInputKind::TMUnlimiterKey1; break;
+    case 12u: kind = ReplayScriptInputKind::TMUnlimiterKey2; break;
+    default: return;
+    }
+    const tw::gpu::ScriptInput input{static_cast<std::uint32_t>(kind), value};
+    if (count < ReplayScriptInputs::Capacity) {
+        list[count++] = input;
+        return;
+    }
+    for (std::uint32_t i = ReplayScriptInputs::Capacity; i-- > 0u;) {
+        if (list[i].kind != input.kind) continue;
+        list[i] = input;
+        return;
+    }
+}
 
 // CandidateGenerator::Generate (twin_search_candidates.cpp) on the device: GenerateSearchCandidatesKernel's
 // materialized path over the window-local inputs, normalising after every pass. Returns the event count;
@@ -1090,11 +1123,15 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                 DeviceControlState control = P.boundary;
                 std::uint32_t next = 0u, first = 0u;
                 bool differ = false;
+                const std::size_t heardRow = static_cast<std::size_t>(s) * P.capacity;
+                std::uint32_t heardAll = 0u;
                 for (std::uint32_t t = 0u; t < P.ticks; ++t) {
+                    std::uint32_t heardNow = 0u;
                     const std::int64_t publicTime = P.branchTimeMs + static_cast<std::int64_t>(t + 1u) * P.tickDurationMs;
                     const std::int64_t suffixTime = publicTime - P.mutableFromTimeMs;
                     while (next < eventCount && events[next].timeMs <= suffixTime) {
                         cuda_search_detail::ApplyControlEvent(control, events[next], P.mutableFromTimeMs);
+                        if (P.heard != nullptr) AddHeard(P.heard + heardRow + heardAll, heardNow, events[next]);
                         ++next;
                     }
                     const auto c = cuda_search_detail::ControlsFromState(control);
@@ -1103,6 +1140,10 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                     if (c.lowSpeedGateB > 0.0f) word |= 1u << 19;
                     word |= P.actionBits[t];
                     row[t] = word;
+                    if (P.heard != nullptr) {
+                        P.heardAt[static_cast<std::size_t>(s) * P.ticks + t] = static_cast<std::uint32_t>(heardRow + heardAll) * 16u + heardNow;
+                        heardAll += heardNow;
+                    }
                     if (!differ) {
                         if (t < P.snapCount && word == P.snap[t]) first = t + 1u;
                         else differ = true;
@@ -1232,16 +1273,17 @@ __global__ void ScanAddKernel(std::uint32_t *out, const std::uint32_t *sums, std
     if (i < n) out[i] += sums[i >> 5];
 }
 
-// A physics slot equal to the one before it in the order (same first change, same controls) is a duplicate.
+// A physics slot equal to the one before it in the order (same first change, same controls) is a duplicate (!fold: none is,
+// scripts hear more than the controls).
 __global__ void HeadsKernel(const std::uint32_t *order, const std::uint32_t *first, const std::uint32_t *controls, std::uint32_t ticks,
-                            const std::uint32_t *counters, std::uint32_t n, std::uint32_t *head) {
+                            const std::uint32_t *counters, std::uint32_t n, std::uint32_t *head, bool fold) {
     const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n) return;
     const std::uint32_t physics = counters[0];
     std::uint32_t h = 0u;
     if (p < physics) {
         h = 1u;
-        if (p > 0u) {
+        if (fold && p > 0u) {
             const std::uint32_t a = order[p], b = order[p - 1u];
             if (first[a] == first[b]) {
                 const std::uint32_t *ra = controls + static_cast<std::size_t>(a) * ticks;
@@ -1599,10 +1641,12 @@ struct DeviceGeneration::Dev {
     GenParams params{};
     std::uint32_t gen = 0u;   // generator threads per set
     bool pose = false;        // Pose: the jobs' results to the host too
+    bool scripts = false;     // SetScripts
     struct Set {
         Buffer mt, events, temporary, passBaseline, eligible;
         Buffer controls, first, slots, counters, prefix;
         Buffer order, orderTmp, head, rank, jobs, sortTemp, scanTemp, sums;
+        Buffer heardAt, heard;
         HostBuffer hSlots, hResults, hCounters;
         cudaEvent_t g0 = nullptr, g1 = nullptr, g2 = nullptr;   // the generation's kernels, the outcomes copied (trace)
         std::size_t slotsCap = 0u;
@@ -1759,6 +1803,8 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
 
 void DeviceGeneration::SetSets(int sets) { dev_->used = std::max(2, std::min(sets, tw::gpu::SearchEngine::kMaxSets)); }
 
+void DeviceGeneration::SetScripts() { dev_->scripts = true; }
+
 bool DeviceGeneration::Rebase(const MutationProgram &program, std::int64_t branchTimeMs, const std::uint32_t *actionBits,
                               std::uint32_t ticks, const std::uint32_t *snap, std::uint32_t snapCount, const JudgeState &initial,
                               std::string *error) {
@@ -1806,9 +1852,13 @@ bool DeviceGeneration::Reserve(std::size_t slots, std::string *error) {
     const std::size_t cap = std::max<std::uint32_t>(d.params.capacity, 1u);
     const std::size_t gen = std::min<std::size_t>(d.gen, slots);
     const std::size_t ticks = std::max<std::uint32_t>(d.params.ticks, 1u);
+    if (d.scripts && slots * cap >= (std::size_t{1u} << 28u)) return *error = "twin search device: too many inputs for the scripts", false;
     for (int k = 0; k < d.used; ++k) {
         Dev::Set &s = d.sets[k];
         if (s.slotsCap >= slots) continue;
+        if (d.scripts && (!s.heardAt.Fit(sizeof(std::uint32_t) * ticks * slots, error) ||
+                          !s.heard.Fit(sizeof(tw::gpu::ScriptInput) * cap * slots, error)))
+            return false;
         std::size_t sortBytes = 0u, scanBytes = 0u;
         SlotOrder order{nullptr, nullptr, 0u, 1u};
         if (!Check(cub::DeviceMergeSort::SortKeys(nullptr, sortBytes, static_cast<std::uint32_t *>(nullptr),
@@ -1864,6 +1914,8 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
     P.first = s.first.As<std::uint32_t>();
     P.slots = s.slots.As<DeviceSlot>();
     P.counters = s.counters.As<std::uint32_t>();
+    P.heardAt = d.scripts ? s.heardAt.As<std::uint32_t>() : nullptr;
+    P.heard = d.scripts ? s.heard.As<tw::gpu::ScriptInput>() : nullptr;
     if (prefixCount > 0u && !Check(cudaMemcpyAsync(s.prefix.p, prefix, sizeof(JudgeState) * std::min(prefixCount, d.params.ticks),
                                                    cudaMemcpyHostToDevice, st),
                                    "prefix H2D", error))
@@ -1895,7 +1947,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER");
         return v != nullptr && std::strcmp(v, "first") == 0 ? 0u : 1u;
     }();
-    const SlotOrder order{P.first, P.controls, P.ticks, rows};
+    const SlotOrder order{P.first, P.controls, P.ticks, d.scripts ? 0u : rows};
     if (!Check(cudaGetLastError(), "generate launch", error)) return false;
     std::uint32_t *sorted = s.order.As<std::uint32_t>();
     if (own) {
@@ -1909,7 +1961,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         return false;
     }
     HeadsKernel<<<Blocks(n), kBlock, 0, st>>>(sorted, P.first, P.controls, P.ticks, P.counters, n,
-                                               s.head.As<std::uint32_t>());
+                                               s.head.As<std::uint32_t>(), !d.scripts);
     if (own) {
         ScanWarpsKernel<<<Blocks(n), kBlock, 0, st>>>(s.head.As<const std::uint32_t>(), s.rank.As<std::uint32_t>(),
                                                       s.sums.As<std::uint32_t>(), n);
@@ -1928,6 +1980,11 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
 
 const SearchJob *DeviceGeneration::Jobs(int set) const { return dev_->sets[set].jobs.As<SearchJob>(); }
 const std::uint32_t *DeviceGeneration::Controls(int set) const { return dev_->sets[set].controls.As<std::uint32_t>(); }
+tw::gpu::ScriptRun DeviceGeneration::Heard(int set) const {
+    tw::gpu::ScriptRun run;
+    if (dev_->scripts) run.inputsAt = dev_->sets[set].heardAt.As<std::uint32_t>(), run.inputs = dev_->sets[set].heard.As<tw::gpu::ScriptInput>();
+    return run;
+}
 const std::uint32_t *DeviceGeneration::JobCount(int set) const { return dev_->sets[set].counters.As<std::uint32_t>() + 1; }
 
 bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results, const unsigned long long *open, bool pose,
@@ -1969,7 +2026,7 @@ std::size_t DeviceGeneration::SetBytes() const {
     const Dev::Set &s = dev_->sets[0];
     return s.mt.bytes + s.events.bytes + s.temporary.bytes + s.passBaseline.bytes + s.eligible.bytes + s.controls.bytes + s.first.bytes +
            s.slots.bytes + s.counters.bytes + s.prefix.bytes + s.order.bytes + s.orderTmp.bytes + s.head.bytes + s.rank.bytes + s.jobs.bytes +
-           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes;
+           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes + s.heardAt.bytes + s.heard.bytes;
 }
 std::uint32_t DeviceGeneration::GeneratorThreads() const { return dev_->gen; }
 std::uint32_t DeviceGeneration::JobsRun(int set) const { return dev_->sets[set].hCounters.As<std::uint32_t>()[1]; }

@@ -2554,19 +2554,27 @@ private:
     // Pose's near-best ticks judged again on the host (the device's own judge; FV's evaluator there needs none)
     bool RejudgesPose() const { return config_.evaluator.kind == CudaSearchEvaluatorKind::Pose && !gpuTargets_; }
     // Whether the candidates of a search with FV's evaluator code on the device are made there too: not where a job needs more from
-    // the host than its controls and the shared prefix's judge (a map's scripts, stunts, scripted objectives, the latest ticks'
+    // the host than its controls and the shared prefix's judge (stunts, scripted objectives, the latest ticks'
     // history, programs that read the iteration) or a batch may have to run again with other tables (around walls).
     // TW_GPU_GEN_TARGETS=0 (at compile time) or FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS=0: on the host.
 #ifndef TW_GPU_GEN_TARGETS
 #define TW_GPU_GEN_TARGETS 1
 #endif
+    // ... and on a map with scripts, whose inputs are then made there too (their places have 28 bits).
+#ifndef TW_GPU_GEN_SCRIPTS
+#define TW_GPU_GEN_SCRIPTS 1
+#endif
+    bool GeneratesForScripts() const {
+        return TW_GPU_GEN_SCRIPTS != 0 && config_.scoringReadFields.empty() &&
+               static_cast<std::uint64_t>(config_.maximumBatchSize) * gpuGroup_ * program_.eventCapacity < (std::uint64_t{1u} << 26u);
+    }
     bool GeneratesTargets() const {
         static const bool on = [] {
             const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS");
             return TW_GPU_GEN_TARGETS != 0 && (v == nullptr || std::strcmp(v, "0") != 0);
         }();
-        return on && !stuntsBranch_ && !scriptStart_ && config_.evaluator.kind != CudaSearchEvaluatorKind::Scripted && TemporalWords() == 0u &&
-               !perCandidatePrefix_ && aroundWalls_ == nullptr;
+        return on && !stuntsBranch_ && (!scriptStart_ || GeneratesForScripts()) && config_.evaluator.kind != CudaSearchEvaluatorKind::Scripted &&
+               TemporalWords() == 0u && !perCandidatePrefix_ && aroundWalls_ == nullptr;
     }
     // The per-candidate work on the device for the current program, baseline and snapshots; engine: the GPU engine's job
     // sets and buffers too (at InitGpu; a promoted baseline keeps them).
@@ -2584,7 +2592,13 @@ private:
         view.wheelRestPoses = config_.evaluator.wheelShapeRestPoses;
         view.otherCars = config_.evaluator.otherCars;
         view.clips = Clips();
-        TwinPhysics::ReadState(twinBranch_, nullptr, &view);
+        if (scriptStart_) {
+            TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr);
+            if (!physics.Begin(error)) return false;
+            physics.Read(&view);
+        } else {
+            TwinPhysics::ReadState(twinBranch_, nullptr, &view);
+        }
         tw::gpu::JudgeState initial;
         fresh.Start(*view.state);
         fresh.Export(&initial);
@@ -2602,6 +2616,7 @@ private:
                 return false;
             }
             gpuGen_ = std::move(g);
+            if (scriptStart_) gpuGen_->SetScripts();
             if (engine && !gpu_->SetSets(sets, error)) return false;
             gpuGen_->SetSets(sets);
         }
@@ -3253,7 +3268,8 @@ private:
         void *stream = gpu_->Stream(set);
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
                                static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, &error) ||
-            !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after) ||
+            !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after,
+                                 gpuGen_->Heard(set)) ||
             !DevOutcomes(set, &error)) {
             throw std::runtime_error(error);
         }
@@ -3785,6 +3801,11 @@ private:
         for (const auto &list : reruns) {
             for (const std::uint32_t slot : list) {   // the CPU's run: generated again, the serial path
                 ++rerunCount;
+                if (OneByOne()) {
+                    slots[slot] = SlotResult{};
+                    RunSlot(w0, first, slot, false, incumbent, cancel, &slots[slot]);
+                    continue;
+                }
                 std::vector<SlotWork> work(1u);
                 PrepareSlot(w0, first, slot, false, incumbent, cancel, &slots[slot], &work[0]);
                 if (work[0].physics) {

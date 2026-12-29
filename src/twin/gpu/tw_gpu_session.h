@@ -239,8 +239,9 @@ public:
     // it instead of the set's lane kernel's end.
     void MarkPost(int set);
     std::size_t SetBytes() const;   // one set's lane rows and results (after ReserveJobs)
+    // heard: on a map with scripts, inputsAt (beside the controls) and inputs, on the device.
     bool SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls, const std::uint32_t *count,
-                    std::size_t maxJobs, std::string *error, int after = -1);
+                    std::size_t maxJobs, std::string *error, int after = -1, const ScriptRun &heard = {});
     const SearchResult *DeviceResults(int set) const;
     bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its lanes' stats
     // A launch of the lanes ends after about 200 ms (AMD on Windows: 100), whatever the jobs' ticks: a batch takes as many

@@ -1168,12 +1168,31 @@ double LaunchMs() {
 }
 }  // namespace
 
+// Lanes per multiprocessor (compute unit) on a map with scripts; 0: as many as the memory holds.
+#ifndef TW_GPU_SCRIPT_LANE_CAP
+#if defined(__HIPCC__)
+#define TW_GPU_SCRIPT_LANE_CAP 0
+#else
+#define TW_GPU_SCRIPT_LANE_CAP 128
+#endif
+#endif
+
 bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *error) {
     std::size_t most = 0u;   // lanes
     if (scripts != nullptr) {   // as many cars as fit: a third of what is free for each set
         std::size_t free = 0u, total = 0u;
         if (!Check(cudaMemGetInfo(&free, &total), "cudaMemGetInfo", error)) return false;
         most = std::max<std::size_t>((free + js.scriptLanes.bytes) / 3u / scripts->LaneBytes() / BlockThreads() * BlockThreads(), BlockThreads());
+#if TW_GPU_SCRIPT_LANE_CAP
+        // A car with scripts is tens of KB: with more of them than the card runs at once every tick reads its lanes' cars from
+        // memory again (T4: 12,300 attempts/s with 4,096 lanes, 6,600 with 32,768). The other candidates wait for a lane.
+        static const int units = [] {
+            int device = 0, count = 0;
+            return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
+                       ? count : 0;
+        }();
+        if (units > 0) most = std::min<std::size_t>(most, std::max<std::size_t>(static_cast<std::size_t>(units) * TW_GPU_SCRIPT_LANE_CAP / BlockThreads(), 1u) * BlockThreads());
+#endif
     }
     if (!js.space.Prepare(lanes, BlockThreads(), jobs, most, error)) return false;
     if (scripts != nullptr) {
@@ -1640,7 +1659,7 @@ static bool EndLanes(JobSet &js, std::string *error) {
 }
 
 bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls,
-                              const std::uint32_t *count, std::size_t maxJobs, std::string *error, int after) {
+                              const std::uint32_t *count, std::size_t maxJobs, std::string *error, int after, const ScriptRun &heard) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
     JobSet &js = d.sets[set];
@@ -1679,8 +1698,13 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         judged.distanceFast = d.targets[d.targetsAt].hasFast ? d.targets[d.targetsAt].fast.ptr : nullptr;
         judged.scripted = nullptr;
     }
+    if (d.scripts != nullptr) {
+        if (heard.inputsAt == nullptr || judged.targets == 0u) return *error = "SearchEngine: a map with scripts needs their inputs", false;
+        judged.scripts = ScriptRun{d.scripts->Now(), static_cast<unsigned char *>(js.scriptLanes.ptr), d.scripts->LaneBytes(), heard.inputsAt, heard.inputs};
+    }
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w, d.car.dev()->c, d.car.dev()->shapes};   // M: by value (__grid_constant__)
-    js.launch = LanesLaunch{blocks, packs, judged, jobs, static_cast<std::uint32_t>(maxJobs), d.Starts(), controls, count, Tail(js), 0u};
+    js.launch = LanesLaunch{blocks, packs, judged, jobs, static_cast<std::uint32_t>(maxJobs), d.Starts(), controls, count,
+                            d.scripts != nullptr ? TailRec{nullptr, nullptr, nullptr, nullptr} : Tail(js), 0u};
     cudaEventRecord(js.e0, js.stream);
     if (!d.Launch(js, d.planned, error)) return false;
     return EndLanes(js, error);
