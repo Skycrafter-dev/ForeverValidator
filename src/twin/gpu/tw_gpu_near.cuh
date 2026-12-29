@@ -371,9 +371,20 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
                 f.inst = 0xFFFFFFFFu;
             }
         }
-        const int at = __ffsll(cur) - 1;
-        cur &= cur - 1ull;
-        const uint4 *rp = reinterpret_cast<const uint4 *>(w.rankN + cand[at]);
+        // The next try whose plane the shape touches: PlaneMayTouch, as the walk has it. Not only for speed: for a sliver whose
+        // normal the narrow phase gets wrong it decides whether there is a contact.
+        int at;
+        const uint4 *rp;
+        bool may;
+#pragma unroll 1
+        do {
+            at = __ffsll(cur) - 1;
+            cur &= cur - 1ull;
+            rp = reinterpret_cast<const uint4 *>(w.rankN + cand[at]);
+            TW_NEAR_COUNT(9, 1);
+            may = second || PlaneMayTouch(__ldg(reinterpret_cast<const float4 *>(rp)), ell, car.rad[k]);
+        } while (!may && cur != 0ull);
+        if (!may) continue;
         const uint4 rb = __ldg(rp + 1), rc = __ldg(rp + 2), rd = __ldg(rp + 3);
         const std::uint32_t inst = rb.x, tri = rb.y;
         TW_NEAR_COUNT(5, 1);

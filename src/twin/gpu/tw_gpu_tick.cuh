@@ -132,6 +132,12 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
     }
     const long long t1 = now();
     if constexpr (!kInline) Rpost = race::TwBodyRot(*P.race, s);
+    const auto scaled = [&](const CarShapesG &car) {   // a map whose clips change the car, without spheres
+        if (TW_GPU_NEAR_KEPT != 0 && kept != nullptr)
+            DetectScaledKept(P.w, car, s.pos, Rpost, s.absorb, s.vel, *kept, contacts);
+        else
+            DetectScaled(P.w, car, s.pos, Rpost, s.absorb, contacts);
+    };
     if constexpr (kInline && TW_GPU_NEAR_KEPT != 0) {   // DetectAt: a car with spheres, the measurements, a list that does not fit
         if (P.w.normals != nullptr || P.w.stats != nullptr || P.w.repeat != 1 || kept == nullptr ||
             !DetectNear(P.w, P.w.car, pos, Rpost, absorb, vel, *kept, contacts))
@@ -145,17 +151,17 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
     } else if (kOnlySetups && P.w.stats == nullptr && P.w.repeat == 1) {
         // Not DetectAt: with the code for spheres and the measurements in it, such a map's search ran 21% slower on an RTX 5060.
         // (AMD keeps its call: its scratch sizes and speed were measured with it.)
-        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+        scaled(ShapesNow(P, s));
 #endif
     } else if (kOnlySetups && P.shapes != nullptr) {
-        DetectScaled(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
+        scaled(P.shapes[s.raceClips.setup]);
     } else if (kClips && !kOnlySetups && P.clips != nullptr && P.clips->blocks != nullptr &&
                DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, Rpost, contacts)) {
         // (with the blocks that move)
 #if !defined(__HIPCC__)
     } else if (kClips && !kOnlySetups && P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1) {
         // No car has spheres: the collision without them, as above (17% faster on a map with a moving block, RTX 5060).
-        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+        scaled(ShapesNow(P, s));
 #endif
     } else if (kClips && !kOnlySetups && P.shapes != nullptr) {
         DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
