@@ -734,10 +734,8 @@ FV_PACKET_INLINE bool PlacePlainNearStar(
     const __m128 ofX[2u] = {_mm_mul_ps(x, x), _mm_mul_ps(x, next(x))};
     const __m128 ofY[2u] = {_mm_mul_ps(y, y), _mm_mul_ps(y, nextY)};
     const __m128 ofZ[2u] = {_mm_mul_ps(z, z), _mm_mul_ps(z, nextZ)};
-    const __m128 yTimesZ = _mm_mul_ps(y, z);
-    const __m128 ofYz[2u] = {
-        _mm_add_ps(yTimesZ, yTimesZ),
-        _mm_add_ps(_mm_mul_ps(y, nextZ), _mm_mul_ps(nextY, z))};
+    const __m128 twoYz =
+            _mm_add_ps(_mm_mul_ps(y, nextZ), _mm_mul_ps(nextY, z));
     const __m128 lengths = _mm_sub_ps(
             _mm_add_ps(_mm_add_ps(ofX[0u], ofY[0u]), ofZ[0u]),
             _mm_set1_ps(1.0f));
@@ -756,13 +754,11 @@ FV_PACKET_INLINE bool PlacePlainNearStar(
     }
 
     // Written and read again: a load puts a value in all lanes for nothing.
-    alignas(16) float products[4u][2u][4u];
-    for (std::size_t part = 0u; part < 2u; ++part) {
-        _mm_store_ps(products[0u][part], ofX[part]);
-        _mm_store_ps(products[1u][part], ofY[part]);
-        _mm_store_ps(products[2u][part], ofZ[part]);
-        _mm_store_ps(products[3u][part], ofYz[part]);
-    }
+    alignas(16) float products[4u][4u];
+    _mm_store_ps(products[0u], ofX[1u]);
+    _mm_store_ps(products[1u], ofY[1u]);
+    _mm_store_ps(products[2u], ofZ[1u]);
+    _mm_store_ps(products[3u], twoYz);
     __asm__ volatile("" : : "m"(products) : "memory");
 
     OptimizedCpuPacketFloatLanes *const world[3u][3u] = {
@@ -784,7 +780,10 @@ FV_PACKET_INLINE bool PlacePlainNearStar(
                              NearLoad(star.squares[1u]),
                              NearLoad(star.squares[2u]),
                              NearLoad(star.squares[3u])};
+    const V8F twiceYz = V8_add_ps(squares[3u], squares[3u]);
     V8F centers[3u];
+    // The search waits for the boxes: their sizes come from the axes at once.
+    V8F sizes[3u];
     for (std::size_t axis = 0u; axis < 3u; ++axis) {
         const V8F alongX = NearEvery(rootX[axis]);
         const V8F alongY = NearEvery(rootY[axis]);
@@ -808,29 +807,32 @@ FV_PACKET_INLINE bool PlacePlainNearStar(
                                     V8_mul_ps(alongY, origins.y)),
                           V8_mul_ps(alongZ, origins.z)),
                 NearEvery(place.origin[axis]));
+        sizes[axis] = V8_fmadd_ps(
+                alongY,
+                V8_fmadd_ps(alongY, squares[1u], V8_mul_ps(alongZ, twiceYz)),
+                V8_fmadd_ps(alongZ, V8_mul_ps(alongZ, squares[2u]),
+                            V8_mul_ps(alongX, V8_mul_ps(alongX, squares[0u]))));
     }
     NearStore(centers[0u], &prepared->worldTx);
     NearStore(centers[1u], &prepared->worldTy);
     NearStore(centers[2u], &prepared->worldTz);
 
-    const auto turned = [&](std::size_t part, std::size_t place)
-            FV_PACKET_LAMBDA {
+    const auto mixed = [&](std::size_t place) FV_PACKET_LAMBDA {
         return V8_fmadd_ps(
-                NearEvery(products[3u][part][place]), squares[3u],
+                NearEvery(products[3u][place]), squares[3u],
                 V8_fmadd_ps(
-                        NearEvery(products[2u][part][place]), squares[2u],
+                        NearEvery(products[2u][place]), squares[2u],
                         V8_fmadd_ps(
-                                NearEvery(products[1u][part][place]),
-                                squares[1u],
-                                V8_mul_ps(NearEvery(products[0u][part][place]),
+                                NearEvery(products[1u][place]), squares[1u],
+                                V8_mul_ps(NearEvery(products[0u][place]),
                                           squares[0u]))));
     };
-    const NearVector extents = {turned(0u, 0u), turned(0u, 1u), turned(0u, 2u)};
+    const NearVector extents = {sizes[0u], sizes[1u], sizes[2u]};
     NearStore(V8_sub_ps(extents.x, extents.z), &lanes->shape[0u]);
     NearStore(V8_sub_ps(extents.y, extents.z), &lanes->shape[1u]);
-    NearStore(turned(1u, 0u), &lanes->shape[2u]);
-    NearStore(turned(1u, 2u), &lanes->shape[3u]);
-    NearStore(turned(1u, 1u), &lanes->shape[4u]);
+    NearStore(mixed(0u), &lanes->shape[2u]);
+    NearStore(mixed(2u), &lanes->shape[3u]);
+    NearStore(mixed(1u), &lanes->shape[4u]);
     NearStore(V8_add_ps(extents.z, NearLoad(star.shapeRoom)),
               &lanes->shape[5u]);
     NearStore(NearLoad(star.longestSquare), &lanes->longestSquare);
