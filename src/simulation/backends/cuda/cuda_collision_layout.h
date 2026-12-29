@@ -13,7 +13,10 @@ constexpr std::uint32_t SurfaceHitCapacity = 128u;
 constexpr std::uint32_t MeshCellHitCapacity = 1024u;
 constexpr std::uint32_t ContactBlockCapacity = 16u;
 // Of the search's near list: a box and what the box holds, two words each.
-constexpr std::uint32_t NearCellCapacity = 512u;
+#ifndef FOREVERVALIDATOR_NEAR_CELLS
+#define FOREVERVALIDATOR_NEAR_CELLS 512u
+#endif
+constexpr std::uint32_t NearCellCapacity = FOREVERVALIDATOR_NEAR_CELLS;
 constexpr std::uint32_t NearCellStorageWords = 4u * NearCellCapacity;
 static_assert(MeshCellHitCapacity <= 65535u);
 static_assert(CollisionCapacity <= MeshCellHitCapacity);

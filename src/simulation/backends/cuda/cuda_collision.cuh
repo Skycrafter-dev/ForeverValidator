@@ -2353,8 +2353,11 @@ __device__ inline bool ReachesPlane(
 #endif
 }
 
-// Makes the grid and the list. False if the list has no room for all, or the
-// car is nowhere.
+// What the count is where the list has no room for all.
+constexpr std::uint32_t NearCellsTooMany = UINT32_MAX;
+
+// Makes the grid and the list. False if the list has no room for all, or, with
+// no grid, if the car is nowhere.
 __device__ __noinline__ bool CollectNearCells(
         const CudaPackedSceneHeader *scene,
         const CudaVehicleCollisionShape *shapes,
@@ -2364,20 +2367,21 @@ __device__ __noinline__ bool CollectNearCells(
         const GmVec3 &carLower,
         const GmVec3 &carUpper,
         const GmVec3 &travel,
+        float margin,
         CudaCollisionSearchScratch &scratch) {
     constexpr float FloatEpsilon = 1.1920928955078125e-7f;
     scratch.nearCellCount = 0u;
     scratch.surfaceHitCount = 0u;
     scratch.surfaceCacheValid = false;
     const GmVec3 lower = {
-            carLower.x + fminf(travel.x, 0.0f) - NearMargin,
-            carLower.y + fminf(travel.y, 0.0f) - NearMargin,
-            carLower.z + fminf(travel.z, 0.0f) - NearMargin,
+            carLower.x + fminf(travel.x, 0.0f) - margin,
+            carLower.y + fminf(travel.y, 0.0f) - margin,
+            carLower.z + fminf(travel.z, 0.0f) - margin,
     };
     const GmVec3 upper = {
-            carUpper.x + fmaxf(travel.x, 0.0f) + NearMargin,
-            carUpper.y + fmaxf(travel.y, 0.0f) + NearMargin,
-            carUpper.z + fmaxf(travel.z, 0.0f) + NearMargin,
+            carUpper.x + fmaxf(travel.x, 0.0f) + margin,
+            carUpper.y + fmaxf(travel.y, 0.0f) + margin,
+            carUpper.z + fmaxf(travel.z, 0.0f) + margin,
     };
     // (no grid farther out than that: its steps would drown in the rounding)
     const float farthest =
@@ -2440,6 +2444,11 @@ __device__ __noinline__ bool CollectNearCells(
             SceneSection<CudaSceneSurfacePlace>(scene, scene->surfacePlaces);
     const CudaSceneMeshLeaf *leaves =
             SceneSection<CudaSceneMeshLeaf>(scene, scene->meshLeaves);
+    const auto tooMany = [&scratch] {
+        scratch.nearCellCount = NearCellsTooMany;
+        scratch.surfaceCacheValid = true;
+        return false;
+    };
     const auto add = [&](const CudaNearCellBox &box, std::uint32_t cell,
                          std::uint32_t plane, bool firstOfSurface,
                          std::uint32_t surfaceIndex, std::uint32_t rank) {
@@ -2524,7 +2533,7 @@ __device__ __noinline__ bool CollectNearCells(
                             scratch, box) &&
                     !add(box, NearWholeSurface, 0u, true, surfaceIndex,
                          place.contactRank)) {
-                    return false;
+                    return tooMany();
                 }
                 continue;
             }
@@ -2579,7 +2588,7 @@ __device__ __noinline__ bool CollectNearCells(
                 }
                 if (!add(box, cellIndex, plane, first, surfaceIndex,
                          place.contactRank)) {
-                    return false;
+                    return tooMany();
                 }
                 first = false;
             }
@@ -2671,17 +2680,32 @@ __device__ inline bool DetectNearCells(
                 __int2float_rn(static_cast<std::int32_t>(
                         candidate.world.schemePeriodMs)) *
                 (0.001f * NearHorizonTicks);
-        within = CollectNearCells(
-                         scene, shapes, shapeCount, candidate, bodyPose,
-                         boxes.lower, boxes.upper,
-                         Scale(candidate.body.current.linearSpeed, horizon),
-                         scratch) &&
+        const GmVec3 speed = candidate.body.current.linearSpeed;
+        bool made = CollectNearCells(
+                scene, shapes, shapeCount, candidate, bodyPose, boxes.lower,
+                boxes.upper, Scale(speed, horizon), NearMargin, scratch);
+        if (!made && scratch.surfaceCacheValid) {
+            // Where there is too much around the car, only what is next to it;
+            // and if that is too much, no list until it is out of the grid.
+            const GmVec3 lower = scratch.nearLower;
+            const GmVec3 steps = scratch.nearSteps;
+            made = CollectNearCells(
+                    scene, shapes, shapeCount, candidate, bodyPose,
+                    boxes.lower, boxes.upper, {0.0f, 0.0f, 0.0f},
+                    0.2f * NearMargin, scratch);
+            if (!made) {
+                scratch.nearLower = lower;
+                scratch.nearSteps = steps;
+            }
+        }
+        within = made &&
                 PlaceNearShapes<EightOrderedEllipsoids>(
                         shapes, shapeCount, candidate, bodyPose,
                         scratch.nearLower, scratch.nearSteps, scratch.nearReach,
                         boxes);
         if (!within) return false;
     }
+    if (scratch.nearCellCount == NearCellsTooMany) return false;
 
     // Which shapes meet which cells: for eight cells at a time a byte for each
     // shape.
