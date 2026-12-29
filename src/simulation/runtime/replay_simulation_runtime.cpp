@@ -1423,6 +1423,9 @@ void ReplaySimulationRuntime::RecordTick(ReplayTickRecorder &recorder) {
          state.race.AcceptedCheckpointEvents()) {
         recorder.events.push_back({index, event});
     }
+    if (tick.race.raceCompleted || tick.race.raceGivenUp) {
+        recorder.overAt = std::min(recorder.overAt, index);
+    }
     if (tick.race.raceCompleted && !recorder.finishTimeMs.has_value()) {
         recorder.finishTimeMs = FinishTimeMs();
         recorder.finishTime = FinishTime();

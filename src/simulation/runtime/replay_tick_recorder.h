@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -39,6 +40,7 @@ struct ReplayTickRecorder {
         }
         size = 0u;
         events.clear();
+        overAt = std::numeric_limits<std::size_t>::max();
         finishTimeMs.reset();
         finishTime.reset();
     }
@@ -47,6 +49,8 @@ struct ReplayTickRecorder {
     std::vector<Tick> ticks;
     std::size_t size = 0u;
     std::vector<Event> events;
+    // The first tick that has the race over, completed or given up.
+    std::size_t overAt = std::numeric_limits<std::size_t>::max();
     // What the ticks leave of the car but its drive, one for each, if wanted.
     struct Condition {
         CSceneVehicleCar::SConditionState car{};

@@ -5514,6 +5514,19 @@ void PhysicsSandboxTicks::KeepCarCondition(bool keeps) {
     impl_->keepsConditions = keeps;
 }
 
+std::size_t PhysicsSandboxTicks::QuietTicks(std::size_t first, std::size_t last) const noexcept {
+    if (!impl_) {
+        return 0u;
+    }
+    std::size_t end = std::min({last, Size(), impl_->recorder.overAt});
+    for (const ReplayTickRecorder::Event &event : impl_->recorder.events) {
+        if (event.tick >= first) {
+            end = std::min(end, event.tick);
+        }
+    }
+    return end > first ? end - first : 0u;
+}
+
 bool PhysicsSandboxTicks::ReadCar(std::size_t index, Vector3 &position,
                                   Vector3 &linearSpeed) const noexcept {
     if (index >= Size()) {
