@@ -61,8 +61,10 @@ constexpr std::uint32_t SimulationBlockSize = 32u;
 // build on full GPUs, and a third faster on small batches (warp-coherent
 // acceleration). Measured on Stadium, 4k-32k candidates.
 constexpr std::uint32_t SimulationKernelMinimumBlocksPerSm = 17u;
-// Keep the state immediately before the most recent unfinished tick. Exact
-// finish refinement then replays one tick instead of a long timeline suffix.
+// The state before one of the last unfinished ticks is kept, so that exact
+// finish refinement replays a few ticks instead of a long timeline suffix:
+// copying it takes longer than those ticks do for the few that finish.
+constexpr std::uint32_t FinishCheckpointInterval = 8u;
 constexpr std::uint32_t FinishCheckpointInvalidTick = UINT32_MAX;
 
 template<typename... Arguments, std::size_t... Indices>
@@ -1001,11 +1003,35 @@ __device__ std::uint32_t NormalizeEvents(
             mutableFromTimeMs, capacity);
 }
 
+// The earliest time from which a candidate's inputs may differ from the
+// baseline's, from the first entry of the two lists that does (INT32_MAX: no
+// entry). Both are worked off in order, so up to it they do the same.
+struct FirstChange {
+    std::int32_t timeMs = INT32_MAX;
+    bool found = false;
+
+    __device__ void At(std::int32_t time) {
+        if (!found) timeMs = time;
+        found = true;
+    }
+    __device__ void At(std::int32_t left, std::int32_t right) {
+        At(left < right ? left : right);
+    }
+    // The tick (from the branch) that first takes the changed input.
+    __device__ std::uint32_t Tick(std::uint32_t tickDurationMs) const {
+        return timeMs <= 0
+                ? 0u
+                : (static_cast<std::uint32_t>(timeMs) + tickDurationMs - 1u) /
+                          tickDurationMs;
+    }
+};
+
 __device__ std::uint32_t EffectiveChangeCount(
         const CudaSearchInputEvent *baseline,
         std::uint32_t baselineCount,
         const CudaSearchInputEvent *events,
-        std::uint32_t eventCount) {
+        std::uint32_t eventCount,
+        FirstChange *firstChange) {
     const std::uint32_t common =
             baselineCount < eventCount ? baselineCount : eventCount;
     std::uint32_t result = baselineCount > eventCount
@@ -1013,8 +1039,13 @@ __device__ std::uint32_t EffectiveChangeCount(
             : eventCount - baselineCount;
     for (std::uint32_t index = 0u; index < common; ++index) {
         if (!SameEvent(baseline[index], events[index])) {
+            firstChange->At(baseline[index].timeMs, events[index].timeMs);
             ++result;
         }
+    }
+    if (baselineCount != eventCount) {
+        firstChange->At(baselineCount > eventCount
+                ? baseline[common].timeMs : events[common].timeMs);
     }
     return result;
 }
@@ -1664,7 +1695,8 @@ __device__ void EraseSparseSelectedTail(
 __device__ std::uint32_t SparseEffectiveChangeCount(
         const CudaSearchInputEvent *baseline,
         std::uint32_t baselineCount,
-        const sparse_events::Candidate &candidate) {
+        const sparse_events::Candidate &candidate,
+        FirstChange *firstChange) {
     const std::uint32_t eventCount = candidate.Count();
     const std::uint32_t common =
             baselineCount < eventCount ? baselineCount : eventCount;
@@ -1672,9 +1704,16 @@ __device__ std::uint32_t SparseEffectiveChangeCount(
             ? baselineCount - eventCount
             : eventCount - baselineCount;
     for (std::uint32_t index = 0u; index < common; ++index) {
-        if (!SameEvent(baseline[index], candidate.EventAt(index))) {
+        const CudaSearchInputEvent event = candidate.EventAt(index);
+        if (!SameEvent(baseline[index], event)) {
+            firstChange->At(baseline[index].timeMs, event.timeMs);
             ++result;
         }
+    }
+    if (baselineCount != eventCount) {
+        firstChange->At(baselineCount > eventCount
+                ? baseline[common].timeMs
+                : candidate.EventAt(common).timeMs);
     }
     return result;
 }
@@ -3609,12 +3648,16 @@ __global__ void GenerateSearchCandidatesKernel(
         std::uint32_t *mutationCounts,
         DeviceCandidateStatus *statuses,
         bool *activeCandidates,
+        std::uint32_t *startTicks,
         const std::uint32_t *cancellation) {
     const std::uint32_t slot =
             blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) {
         return;
     }
+    // (0 as long as the pipeline does not tell)
+    startTicks[slot] = 0u;
+    FirstChange firstChange;
     const std::uint64_t candidateId = firstCandidateId + slot;
     CudaSearchInputEvent *events =
             candidateEvents == nullptr
@@ -3731,9 +3774,12 @@ __global__ void GenerateSearchCandidatesKernel(
                                     candidateCount +
                             slot] !=
                     baselineInputs[compactInputIndices[index]].value) {
+                    firstChange.At(baselineInputs[
+                            compactInputIndices[index]].timeMs);
                     ++mutationCount;
                 }
             }
+            startTicks[slot] = firstChange.Tick(tickDurationMs);
             eventCounts[slot] = baselineInputCount;
             mutationCounts[slot] = mutationCount;
             activeCandidates[slot] = mutationCount != 0u;
@@ -3813,7 +3859,8 @@ __global__ void GenerateSearchCandidatesKernel(
             std::uint32_t mutationCount =
                     SparseEffectiveChangeCount(
                             baselineInputs, baselineInputCount,
-                            sparseCandidate);
+                            sparseCandidate, &firstChange);
+            startTicks[slot] = firstChange.Tick(tickDurationMs);
             if (eventCount != baselineInputCount) {
                 mutationCount += immutableTailInputCount;
             }
@@ -4072,7 +4119,10 @@ __global__ void GenerateSearchCandidatesKernel(
     std::uint32_t mutationCount =
             baseline ? 0u
                      : EffectiveChangeCount(baselineInputs, baselineInputCount,
-                                            events, eventCount);
+                                            events, eventCount, &firstChange);
+    if (!baseline) {
+        startTicks[slot] = firstChange.Tick(tickDurationMs);
+    }
     if (!baseline && eventCount != baselineInputCount) {
         mutationCount += immutableTailInputCount;
     }
@@ -4313,6 +4363,29 @@ struct TemporalBuffers {
     }
 };
 
+// The baseline's tick loop (TransferSimulationLoop's record) every
+// \`interval\` ticks from the branch, one after the other: a candidate begins
+// at the last one before its first change. And the slot each lane runs:
+// neighbours in the order of their first changes, so that a warp's
+// candidates begin, and end, at about the same tick.
+struct BaselineSnapshots {
+    const std::uint32_t *words = nullptr;
+    std::uint32_t recordWords = 0u;
+    std::uint32_t interval = 0u;
+    std::uint32_t count = 0u;
+    // No candidate begins past this tick.
+    std::uint32_t lastTick = 0u;
+    const std::uint32_t *startTicks = nullptr;
+    const std::uint32_t *order = nullptr;
+
+    __device__ std::uint32_t At(std::uint32_t slot) const {
+        const std::uint32_t tick =
+                startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
+        const std::uint32_t index = tick / interval;
+        return index < count ? index : count - 1u;
+    }
+};
+
 template <
         typename State,
         bool SimulateStunts,
@@ -4381,18 +4454,26 @@ __global__ __launch_bounds__(
         std::uint32_t *__restrict__ running,
         std::uint32_t *__restrict__ resumeWords,
         TemporalBuffers temporal,
+        BaselineSnapshots snapshots,
         CudaRaceScriptLaunch scriptLaunch) {
     const std::uint64_t started = limits.time != 0u ? SliceTimer() : 0u;
-    const std::uint32_t slot =
+    // The lane has the scratch memory and the record between two slices, the
+    // slot the candidate's inputs and results.
+    const std::uint32_t lane =
             blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= candidateCount || !activeCandidates[slot]) {
+    if (lane >= candidateCount) {
+        return;
+    }
+    const std::uint32_t slot =
+            snapshots.count == 0u ? lane : snapshots.order[lane];
+    if (!activeCandidates[slot]) {
         return;
     }
     // a slice runs the candidate within its limits; one after the first
     // resumes it where the one before left it (and sets *running while it
     // is not over)
     const bool sliced = resumed || limits.Any();
-    if (resumed && resumeWords[slot] != 0u) {
+    if (resumed && resumeWords[lane] != 0u) {
         return;
     }
     const std::uint64_t candidateId = firstCandidateId + slot;
@@ -4402,12 +4483,15 @@ __global__ __launch_bounds__(
             : candidateEvents +
                       static_cast<std::uint64_t>(slot) * eventCapacity;
     const std::uint32_t eventCount = eventCounts[slot];
-    CandidateInputCursor inputCursor(
-            baselineInputs, baselineInputCount, events,
-            candidateInputValues, compactInputOffsets,
-            compactRandomSteeringPipeline, compactEditPipeline,
-            sparseMutationPipeline, candidateEdits,
-            sparseCandidateEvents, eventCount, slot, candidateCount);
+    const auto ownInputs = [&]() {
+        return CandidateInputCursor(
+                baselineInputs, baselineInputCount, events,
+                candidateInputValues, compactInputOffsets,
+                compactRandomSteeringPipeline, compactEditPipeline,
+                sparseMutationPipeline, candidateEdits,
+                sparseCandidateEvents, eventCount, slot, candidateCount);
+    };
+    CandidateInputCursor inputCursor = ownInputs();
     CudaSearchInputEvent nextEvent{};
     bool hasNextEvent = !resumed &&
             eventCount != 0u && inputCursor.Next(&nextEvent);
@@ -4422,36 +4506,43 @@ __global__ __launch_bounds__(
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
         if (sliced) {
-            resumeWords[slot] = 1u;
+            resumeWords[lane] = 1u;
         }
         return;
     }
 
     SearchStateStorage<State> stateStorage;
     State &state = stateStorage.value;
-    if (!resumed) {
+    // (0: the branch itself)
+    const std::uint32_t snapshot =
+            resumed || snapshots.count == 0u ? 0u : snapshots.At(slot);
+    if (!resumed && snapshot == 0u) {
         new (&state) State(
                 LoadSearchState<State, SimulateStunts>(branchState));
         state.candidateId = static_cast<std::uint32_t>(candidateId);
     }
-    cuda::collision::CudaCollisionSearchScratch candidateScratch{
-            0u,
-            0u,
-            0u,
-            false,
-            true,
-            collisionScratch,
-            shapeCollisionScratch,
-            shapeWorldScratch,
-            movingBoundsScratch,
-            surfaceHitScratch,
-            meshRangeScratch,
-            meshCellScratch,
-            slot,
-            scratchStride,
-            shapeCapacity};
-    candidateScratch.responseOrderStorage =
-            responseOrderScratch;
+    const auto emptyScratch = [&]() {
+        cuda::collision::CudaCollisionSearchScratch scratch{
+                0u,
+                0u,
+                0u,
+                false,
+                true,
+                collisionScratch,
+                shapeCollisionScratch,
+                shapeWorldScratch,
+                movingBoundsScratch,
+                surfaceHitScratch,
+                meshRangeScratch,
+                meshCellScratch,
+                lane,
+                scratchStride,
+                shapeCapacity};
+        scratch.responseOrderStorage = responseOrderScratch;
+        return scratch;
+    };
+    cuda::collision::CudaCollisionSearchScratch candidateScratch =
+            emptyScratch();
     DeviceControlState controlState = *mutableBoundaryControls;
     bool evaluatorReported = false;
     const bool maximize = MaximizesScore(configuredEvaluator.kind, configuredEvaluator.optionFlags);
@@ -4472,17 +4563,49 @@ __global__ __launch_bounds__(
             (configuredEvaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
     const std::int64_t evaluationEndTimeMs =
             evaluationStartTimeMs + static_cast<std::int64_t>(evaluationTickCount - 1u) * tickDurationMs;
-    if (resumed) {
-        ResumeRecord<false> record(resumeWords, scratchStride, slot);
+    if (resumed || snapshot != 0u) {
+        ResumeRecord<false> record(
+                resumed ? resumeWords
+                        : const_cast<std::uint32_t *>(snapshots.words) +
+                                  static_cast<std::size_t>(snapshot) *
+                                          snapshots.recordWords,
+                resumed ? scratchStride : 1u,
+                resumed ? lane : 0u);
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
                 evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
+    }
+    if (!resumed && snapshot != 0u) {
+        // What the record has of the baseline's own: the candidate, its
+        // inputs so far (the same ones) and what the scratch memory keeps.
+        state.candidateId = static_cast<std::uint32_t>(candidateId);
+        candidateScratch = emptyScratch();
+        inputCursor = ownInputs();
+        hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
+        const std::int64_t doneTime =
+                branchTimeMs +
+                static_cast<std::int64_t>(tickIndex) * tickDurationMs -
+                mutableFromTimeMs;
+        while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+            hasNextEvent = inputCursor.Next(&nextEvent);
+        }
+        if (localBest.valid) {
+            localBest.candidateId = candidateId;
+            localBest.candidateSlot = slot;
+            localBest.eventCount = eventCount;
+            localBest.logicalOrder = 1u +
+                    static_cast<std::uint64_t>(slot) * evaluationTickCount +
+                    localBest.evaluationTick;
+            localBest.mutation = !baseline;
+        }
+    }
+    if (resumed) {
         if (*reinterpret_cast<volatile const std::uint32_t *>(
                     cancellation) != 0u) {
             statuses[slot] = DeviceCandidateStatus::Cancelled;
             candidateBestSamples[slot + 1u] = localBest;
-            resumeWords[slot] = 1u;
+            resumeWords[lane] = 1u;
             return;
         }
     } else if (finishCheckpointTicks != nullptr) {
@@ -4492,7 +4615,7 @@ __global__ __launch_bounds__(
             state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
     if (sliced) {
-        resumeWords[slot] = 1u;
+        resumeWords[lane] = 1u;
     }
     bool paused = false;
     for (std::uint32_t ran = 0u; tickIndex < timelineTickCount;
@@ -4540,7 +4663,10 @@ __global__ __launch_bounds__(
         tick.stuntsInput =
                 StuntsFromState(controlState, prestartDurationMs);
         if constexpr (!SimulateStunts) {
+            // (with scripts, every tick: they are not driven again)
             if (finishCheckpointStates != nullptr &&
+                (Scripted || tickIndex % FinishCheckpointInterval == 0u ||
+                 finishCheckpointTicks[slot] == FinishCheckpointInvalidTick) &&
                 !state.race.progress.raceCompleted) {
                 finishCheckpointStates[slot] = state;
                 finishCheckpointTicks[slot] = tickIndex;
@@ -4861,12 +4987,12 @@ __global__ __launch_bounds__(
         }
     }
     if (paused) {
-        ResumeRecord<true> record(resumeWords, scratchStride, slot);
+        ResumeRecord<true> record(resumeWords, scratchStride, lane);
         TransferSimulationLoop(
                 record, tickIndex, state, candidateScratch, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
                 evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
-        resumeWords[slot] = 0u;
+        resumeWords[lane] = 0u;
         *running = 1u;
         return;
     }
