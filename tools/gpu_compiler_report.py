@@ -83,7 +83,8 @@ def run(command, log, cwd=None):
         out.flush()
         code = subprocess.run([str(c) for c in command], stdout=out, stderr=subprocess.STDOUT, cwd=cwd).returncode
     if code:
-        tail = pathlib.Path(log).read_text(errors="replace")[-3000:]
+        lines = pathlib.Path(log).read_text(errors="replace").split("\n")
+        tail = "\n".join([line[:400] for line in lines[1:] if re.search(r"\berror\b", line, re.I)][:6] or [line[:400] for line in lines[-6:]])
         raise RuntimeError("exit code %d, see %s\n%s" % (code, log, tail))
 
 
@@ -421,22 +422,22 @@ class Hip:
     def __init__(self, options):
         self.o = options
         self.repo = options.repo
-        self.checked = False
+        self.checked = set()
 
-    def tree(self):
-        """A copy of the sources with the HIP files made anew from the CUDA ones."""
-        copy = self.o.work / "hip-tree"
-        if not self.checked:
+    def tree(self, arch):
+        """A copy of the sources with the HIP files made anew from the CUDA ones (one a target: two reports may run at once)."""
+        copy = self.o.work / ("hip-tree-" + arch)
+        if arch not in self.checked:
             shutil.rmtree(copy, ignore_errors=True)
             for part in ("src", "include", "tools", "tests"):
                 shutil.copytree(self.repo / part, copy / part, symlinks=True,
                                 ignore=shutil.ignore_patterns("data") if part == "tests" else None)
-            run([sys.executable, copy / "tools/hipify_backend.py", "--hipify", self.o.hipify], self.o.work / "hipify.log")
-            self.checked = True
+            run([sys.executable, copy / "tools/hipify_backend.py", "--hipify", self.o.hipify], self.o.work / ("hipify-%s.log" % arch))
+            self.checked.add(arch)
         return copy
 
     def kernels(self, engine, arch, pool, cap=None):
-        tree = self.tree()
+        tree = self.tree(arch)
         generated, twin = tree / "src/simulation/backends/hip/generated", tree / "src/twin"
         folders = [tree / "include", tree / "src"]
         flags = ["-std=c++17", "-x", "hip", "--offload-arch=" + arch, "--offload-device-only", "-O3", "-DNDEBUG", "-w", "-ffp-contract=off",
@@ -570,7 +571,7 @@ def main():
                     try:
                         rows = (cuda if nvidia else hip).kernels(engine, target[3:] if nvidia else target, pool, cap)
                     except Exception as error:   # one kernel that does not compile must not hide the others
-                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)[:90] + " ... " + str(error)[-900:]))
+                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)))
                         continue
                     names = demangle({r["name"] for r in rows} | {n for r in rows for n in r["parts"]})
                     for r in rows:
