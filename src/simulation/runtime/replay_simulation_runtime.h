@@ -203,7 +203,9 @@ private:
     bool KeepFinishTick(const ReplayControlTick &tick);
     bool CaptureFinishTickSnapshot();
     void RepeatFinishTicks();
-    void EstimateFinishTimeAfter(const ReplayControlTick &tick);
+    void EstimateFinishTimeAfter(const ReplayControlTick &tick,
+                                 bool isAsStepsLeftIt);
+    bool FindFinishTimeOfLastTick(const ReplayControlTick &tick);
     bool BeginPlainTicks();
 
     struct State;
