@@ -12,6 +12,7 @@
 #ifndef TW_GPU_TICK_CUH
 #define TW_GPU_TICK_CUH
 
+#include <cstddef>
 #include <cstring>
 
 #include "car_force_consts.h"
@@ -20,6 +21,7 @@
 #include "race_clip_cars.h"
 #include "response.h"
 #include "tw_gpu_collide.cuh"
+#include "tw_gpu_near.cuh"
 #include "tw_gpu_stages.cuh"
 #include "tw_race.h"
 #include "tw_state.h"
@@ -52,6 +54,33 @@ __device__ inline void FinishAtTickStart(model::TwinState &s) {
     race::TwStoreFinish(s, static_cast<std::uint64_t>(s.tickMs) * 1000000u - 1u);
 }
 
+// The substep's forces and integration on a copy of the state that no pointer leaves, so that the compiler keeps it in registers:
+// the state's words come in once, 16 bytes at a time, and go back once (its fields are read and written again and again by
+// CarForcesT, whose every masked write is a read and a write, and a lane's share of the first-level cache is some hundred
+// bytes). TW_GPU_STATE_IN_REGISTERS 0: on the lane's state itself.
+#ifndef TW_GPU_STATE_IN_REGISTERS
+#define TW_GPU_STATE_IN_REGISTERS 1
+#endif
+// The 16-byte words of TwinState that forces and integration may write (bit w: word w): not the wheels' contacts' blocks, the
+// race's progress and the map's clips.
+constexpr std::uint32_t StateWords(std::size_t from, std::size_t to) { return ((2u << ((to - 1u) / 16u)) - 1u) & ~((1u << (from / 16u)) - 1u); }
+constexpr std::uint32_t kForcesWrite = StateWords(offsetof(model::TwinState, pos), offsetof(model::TwinState, peerAxisZ)) |
+                                       StateWords(offsetof(model::TwinState, steerCur), offsetof(model::TwinState, tickMs)) |
+                                       StateWords(offsetof(model::TwinState, contact), offsetof(model::TwinState, raceClips));
+__device__ __forceinline__ void LoadStateWords(model::TwinState &x, const model::TwinState &s) {
+    const uint4 *a = reinterpret_cast<const uint4 *>(&s);
+    uint4 *b = reinterpret_cast<uint4 *>(&x);
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(sizeof(model::TwinState) / 16u); ++i) b[i] = a[i];
+}
+__device__ __forceinline__ void StoreForcesWords(model::TwinState &s, const model::TwinState &x) {
+    const uint4 *a = reinterpret_cast<const uint4 *>(&x);
+    uint4 *b = reinterpret_cast<uint4 *>(&s);
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(sizeof(model::TwinState) / 16u); ++i)
+        if ((kForcesWrite >> i & 1u) != 0u) b[i] = a[i];
+}
+
 // Measurement (QueueStats::stageCycles, clk non-null): SM clock cycles summed per thread: [0] forces + integration,
 // [1] collision, [2] response (inside RunSubstep), [3] the tick start (race, inputs, substep count), [4] the finish
 // snapshot copies, [5] whole RunSubstep calls.
@@ -69,26 +98,51 @@ constexpr bool kInlineDetect = TW_GPU_INLINE_DETECT != 0;   // kInline: the coll
 template <bool kInline = false, bool kClips = false, bool kOnlySetups = false>
 __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarForceConsts &K, model::TwinState &s, const model::CarTickIn &in, float h,
                                          model::RespTick &respTick, race::TwRaceEvents &raceEv, GpuContacts &contacts, std::uint32_t *lost,
-                                         unsigned long long *clk) {
-    const long long t0 = clock64();
+                                         unsigned long long *clk, NearKept *kept = nullptr) {
+    const auto now = [&]() -> long long { return clk != nullptr ? clock64() : 0; };   // (reading the clock holds the instructions around it apart)
+    const long long t0 = now();
     model::CarForceOut f;
+    model::M3 Rpost;   // the body's rotation after the integration, made once for the collision and the response (neither turns the car)
+    float pos[3], vel[3], absorb[4];   // the collision's part of the state
     if constexpr (kInline) {
         // the texture from global memory (P.k: K's bytes)
-        model::CarForcesR(K, P.water, s, in, h, f, race::TwBodyRot(*P.race, s), P.k->fakeTextureRed, false);
-        model::M3 R;
-        std::memcpy(&R, f.poseRot, sizeof R);
-        const std::uint32_t placed = race::TwPlacedRotNext(s);
-        model::CarIntegrateR(K, s, f, h, R);
-        s.placedRot = placed;
+#if TW_GPU_STATE_IN_REGISTERS
+        model::TwinState x;
+        LoadStateWords(x, s);
+#else
+        model::TwinState &x = s;
+#endif
+        const model::M3 R = race::TwBodyRot(*P.race, x);
+        model::CarForcesR(K, P.water, x, in, h, f, R, P.k->fakeTextureRed, false);
+        const std::uint32_t placed = race::TwPlacedRotNext(x);
+        model::CarIntegrateR(K, x, f, h, R, &Rpost);   // (what TwBodyRot says after it: it is turned where placed is cleared)
+        x.placedRot = placed;
+        for (int a = 0; a < 3; ++a) {
+            pos[a] = x.pos[a];
+            vel[a] = x.vel[a];
+        }
+        for (int a = 0; a < 4; ++a) absorb[a] = x.absorb[a];
+#if TW_GPU_STATE_IN_REGISTERS
+        StoreForcesWords(s, x);
+#endif
     } else if constexpr (kOnlySetups) {
         ForcesIntegrateSetups(K, P.water, *P.race, s, in, h, f);
     } else {
         ForcesIntegrate(K, P.water, *P.race, s, in, h, f);
     }
-    const long long t1 = clock64();
-    // the body's rotation after the integration, made once for the collision and the response (neither turns the car)
-    const model::M3 Rpost = race::TwBodyRot(*P.race, s);
-    if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
+    const long long t1 = now();
+    if constexpr (!kInline) Rpost = race::TwBodyRot(*P.race, s);
+    const auto scaled = [&](const CarShapesG &car) {   // a map whose clips change the car, without spheres
+        if (TW_GPU_NEAR_KEPT != 0 && kept != nullptr)
+            DetectScaledKept(P.w, car, s.pos, Rpost, s.absorb, s.vel, *kept, contacts);
+        else
+            DetectScaled(P.w, car, s.pos, Rpost, s.absorb, contacts);
+    };
+    if constexpr (kInline && TW_GPU_NEAR_KEPT != 0) {   // DetectAt: a car with spheres, the measurements, a list that does not fit
+        if (P.w.normals != nullptr || P.w.stats != nullptr || P.w.repeat != 1 || kept == nullptr ||
+            !DetectNear(P.w, P.w.car, pos, Rpost, absorb, vel, *kept, contacts))
+            DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
+    } else if constexpr (kInline && kInlineDetect) {   // B2's DetectAt module for a car with spheres and its measurements (stats, repeat)
         if (P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1)
             Detect(P.w, s.pos, Rpost, s.absorb, contacts);
         else
@@ -97,24 +151,24 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
     } else if (kOnlySetups && P.w.stats == nullptr && P.w.repeat == 1) {
         // Not DetectAt: with the code for spheres and the measurements in it, such a map's search ran 21% slower on an RTX 5060.
         // (AMD keeps its call: its scratch sizes and speed were measured with it.)
-        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+        scaled(ShapesNow(P, s));
 #endif
     } else if (kOnlySetups && P.shapes != nullptr) {
-        DetectScaled(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
+        scaled(P.shapes[s.raceClips.setup]);
     } else if (kClips && !kOnlySetups && P.clips != nullptr && P.clips->blocks != nullptr &&
                DetectMoving(P.w, *P.clips->blocks, ShapesNow(P, s), s, Rpost, contacts)) {
         // (with the blocks that move)
 #if !defined(__HIPCC__)
     } else if (kClips && !kOnlySetups && P.w.normals == nullptr && P.w.stats == nullptr && P.w.repeat == 1) {
         // No car has spheres: the collision without them, as above (17% faster on a map with a moving block, RTX 5060).
-        DetectScaled(P.w, ShapesNow(P, s), s.pos, Rpost, s.absorb, contacts);
+        scaled(ShapesNow(P, s));
 #endif
     } else if (kClips && !kOnlySetups && P.shapes != nullptr) {
         DetectSized(P.w, P.shapes[s.raceClips.setup], s.pos, Rpost, s.absorb, contacts);
     } else {
         DetectAt(P.w, s.pos, Rpost, s.absorb, contacts);
     }
-    const long long t2 = clock64();
+    const long long t2 = now();
     *lost += contacts.rawLost;
     model::M3 Rw;   // the substep-start pose (CarForceOut::poseRot)
     std::memcpy(&Rw, f.poseRot, sizeof Rw);
@@ -123,7 +177,7 @@ __device__ __forceinline__ void RunSubstepK(const DevPacks &P, const model::CarF
         model::RespondR(K, s, Rpost, Rw, contacts.c, contacts.n, respTick, resp);
     else
         Respond(K, s, Rpost, Rw, contacts.c, contacts.n, respTick, resp);
-    const long long t3 = clock64();
+    const long long t3 = now();
     if (clk != nullptr) {
         clk[0] += static_cast<unsigned long long>(t1 - t0);
         clk[1] += static_cast<unsigned long long>(t2 - t1);
