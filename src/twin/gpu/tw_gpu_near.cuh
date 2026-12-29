@@ -17,7 +17,7 @@
 //   - the whole box is in front of the triangle's plane, or behind it, or beyond one of its edge planes by more than
 //     UnionFront's, BoxPlaneMask's and EdgeOut's margins (their comments; the ellipsoid, its centre with it, lies in the box).
 // What passes goes through the narrow phase in the same order (shape, then rank), and the merge sees the same contacts.
-// A list too long for the room (kNear ranks), or more than kTries of its ranks near at once: false, and DetectAt does it.
+// A list too long for the room (kKeptRanks ranks), or more than kKeptTries of its ranks near at once: false, and DetectAt does it.
 #ifndef TW_GPU_NEAR_CUH
 #define TW_GPU_NEAR_CUH
 
@@ -40,17 +40,17 @@
 
 namespace tw::gpu::dev {
 
-constexpr int kNear = 256;      // ranks kept (a multiple of 4)
-constexpr int kNearWide = 48;   // ... in a box of the full margin
-constexpr int kTries = 64;      // ranks that shapes may touch at once (bits of a mask)
-constexpr int kNearLeaves = 160;
+constexpr int kKeptRanks = 256;      // ranks kept (a multiple of 4)
+constexpr int kKeptWide = 48;   // ... in a box of the full margin
+constexpr int kKeptTries = 64;      // ranks that shapes may touch at once (bits of a mask)
+constexpr int kKeptLeaves = 160;
 
 // A lane's list. Valid for a car inside `box` in the world of `nodes`; nothing else of the lane's matters (another job, a respawn).
 struct NearKept {
     const NodeQ *nodes = nullptr;   // null: no list
     Box box;
-    std::int32_t n;                 // kNear + 1: too many
-    alignas(16) std::uint32_t rank[kNear];
+    std::int32_t n;                 // kKeptRanks + 1: too many
+    alignas(16) std::uint32_t rank[kKeptRanks];
 };
 
 __device__ __forceinline__ bool Inside(const Box &a, const Box &b) {
@@ -180,14 +180,14 @@ __device__ __forceinline__ OutRecG OutRecAt(const DevWorld &w, std::uint32_t tri
                    static_cast<std::uint8_t>(b >> 8 & 255u), {0u, 0u}};
 }
 
-// The ranks that can touch a car inside k.box, into k (n = kNear + 1: they do not fit).
+// The ranks that can touch a car inside k.box, into k (n = kKeptRanks + 1: they do not fit).
 __device__ __forceinline__ void CollectBox(const DevWorld &w, NearKept &k, int room) {
     const Box g = k.box;
-    uint2 rec[kNearLeaves];   // a leaf's first rank and hits, sorted by first rank
+    uint2 rec[kKeptLeaves];   // a leaf's first rank and hits, sorted by first rank
     std::uint32_t stack[kStack];
     int sp = 0, nl = 0;
     std::uint32_t node = w.root;
-    k.n = kNear + 1;
+    k.n = kKeptRanks + 1;
     for (;;) {
         std::uint32_t first;
         bool leaf;
@@ -200,7 +200,7 @@ __device__ __forceinline__ void CollectBox(const DevWorld &w, NearKept &k, int r
                 continue;
             }
         } else if (mk != 0u) {
-            if (nl == kNearLeaves) return;
+            if (nl == kKeptLeaves) return;
             int i = nl++;
             for (; i > 0 && rec[i - 1].x > first; --i) rec[i] = rec[i - 1];
             rec[i] = make_uint2(first, mk);
@@ -248,8 +248,8 @@ __device__ __forceinline__ void Collect(const DevWorld &w, const Box &u, const f
             k.box.hi[a] = u.hi[a] + m + fmaxf(ahead, 0.0f);
         }
         TW_NEAR_COUNT(2, 1);
-        CollectBox(w, k, go == 0 ? kNearWide : kNear);
-        if (k.n <= kNear) return;
+        CollectBox(w, k, go == 0 ? kKeptWide : kKeptRanks);
+        if (k.n <= kKeptRanks) return;
         grow = 0.25f;
     }
 }
@@ -274,8 +274,8 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
         }
     }
     const int nk = kept.n;
-    TW_NEAR_COUNT(7, nk > kNear);
-    if (nk > kNear) return false;
+    TW_NEAR_COUNT(7, nk > kKeptRanks);
+    if (nk > kKeptRanks) return false;
     out.n = 0;
     out.overflow = false;
     out.rawLost = 0u;
@@ -283,7 +283,7 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
 
     // A and B: the kept ranks near the car now (a mask of a window of 32, four looked at together), then these against the shapes
     const I3 carIso{L::M3<float>{{V3{R.c0.x, R.c0.y, R.c0.z}, V3{R.c1.x, R.c1.y, R.c1.z}, V3{R.c2.x, R.c2.y, R.c2.z}}}, V3{pos[0], pos[1], pos[2]}};
-    std::uint32_t cand[kTries];
+    std::uint32_t cand[kKeptTries];
     int nc = 0;
     alignas(16) unsigned long long tries[8];   // per shape the candidates to try
     unsigned shapes = 0u;
@@ -330,8 +330,8 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
                 const uint4 ea = __ldg(ep), eb = __ldg(ep + 1);
                 const unsigned sm = OverlapMask8(lo, hi, box) & BoxPlaneMask(pl, box, mBase, carIso, car) & ~EdgeOutMask8(Edges(ea, eb), box, carIso, car, mBase);
                 if (sm == 0u) continue;
-                TW_NEAR_COUNT(8, nc == kTries);
-                if (nc == kTries) return false;
+                TW_NEAR_COUNT(8, nc == kKeptTries);
+                if (nc == kKeptTries) return false;
                 shapes |= sm;
                 for (int k = 0; k < 8; ++k) mine[k] |= static_cast<unsigned long long>(sm >> k & 1u) << nc;
                 cand[nc++] = r;
@@ -343,7 +343,7 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
 
     // C: the tries (ShapesOut's loop body, one loop over all shapes)
     constexpr int kMax = model::kRespMaxContacts;
-    V3 primK[kTries];
+    V3 primK[kKeptTries];
     int n = 0, n0 = 0, np = 0;
     int k = 0;
     I3 ell{};
