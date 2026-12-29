@@ -1,6 +1,7 @@
 #ifndef TMNF_TRACKMANIA_RACE_H
 #define TMNF_TRACKMANIA_RACE_H
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +80,51 @@ struct ReplayStuntEvent {
     bool reverseLanding = false;
     bool masterJump = false;
     u32 chain = 0u;
+};
+
+// The last `Kept` of many entries, in order. A new one takes no other's place
+// until the room behind them is used up.
+template<typename Entry, std::size_t Kept>
+class ReplayStuntHistory {
+public:
+    using Window = std::array<Entry, Kept>;
+
+    std::size_t Size() const noexcept { return size_; }
+    const Entry &operator[](std::size_t index) const noexcept {
+        return entries_[first_ + index];
+    }
+    void Clear() noexcept { first_ = size_ = 0u; }
+    void Push(const Entry &entry) noexcept {
+        if (first_ + size_ == entries_.size()) {
+            std::copy_n(entries_.begin() +
+                                static_cast<std::ptrdiff_t>(first_ + 1u),
+                        Kept - 1u, entries_.begin());
+            first_ = 0u;
+            size_ = Kept - 1u;
+        }
+        entries_[first_ + size_] = entry;
+        if (size_ == Kept) {
+            ++first_;
+        } else {
+            ++size_;
+        }
+    }
+    void CopyTo(Window &window) const noexcept {
+        const auto end = std::copy_n(
+                entries_.begin() + static_cast<std::ptrdiff_t>(first_), size_,
+                window.begin());
+        std::fill(end, window.end(), Entry{});
+    }
+    void Set(const Window &window, std::size_t size) noexcept {
+        first_ = 0u;
+        size_ = size;
+        std::copy_n(window.begin(), size, entries_.begin());
+    }
+
+private:
+    std::array<Entry, Kept * 8u> entries_{};
+    std::size_t first_ = 0u;
+    std::size_t size_ = 0u;
 };
 
 enum class RaceWaypoint { Checkpoint, Lap, Finish };
@@ -239,6 +285,8 @@ public:
     }
     // A script passes a block, as if the car touched its trigger.
     void TriggerWaypoint(u32 raceBlockId);
+    // Where the map has blocks that finish a lap.
+    std::vector<GmVec3> FinishPlaces() const;
     // The body of the map that a contact is with, null for another.
     const ReplayStaticCorpus *FindBody(const CHmsCorpus *body) const;
     // The body of a block, null for one that has none.
@@ -256,10 +304,14 @@ public:
                              CHmsPhysicalContact &contact) override;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
+    // What a tick's finish estimate goes back to: all but the stunts' state of
+    // a race without stunts, which nothing reads.
+    void CaptureFinishTickClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
     void RestoreRuntimeClone(RuntimeClone clone) noexcept;
 
 private:
+    void CaptureStuntClone(RuntimeClone &clone) const;
     static constexpr std::size_t ReplayStuntInputHistoryCount = 32u;
     static constexpr std::size_t ReplayStuntLocationHistoryCount = 20u;
 
@@ -294,12 +346,10 @@ private:
     u32 replayStuntsTimeLimitMs_ = 0u;
     u32 replayStuntsRaceStartTimeMs_ = 0u;
     ReplayStuntSimulationState replayStuntState_{};
-    std::array<ReplayStuntInputSnapshot,
-               ReplayStuntInputHistoryCount> replayStuntInputHistory_{};
-    std::size_t replayStuntInputHistorySize_ = 0u;
-    std::array<GmIso4,
-               ReplayStuntLocationHistoryCount> replayStuntLocationHistory_{};
-    std::size_t replayStuntLocationHistorySize_ = 0u;
+    ReplayStuntHistory<ReplayStuntInputSnapshot,
+                       ReplayStuntInputHistoryCount> replayStuntInputHistory_;
+    ReplayStuntHistory<GmIso4, ReplayStuntLocationHistoryCount>
+            replayStuntLocationHistory_;
     GmIso4 replayStuntPreviousLocation_{};
     GmIso4 replayStuntTakeoffLocation_{};
     GmVec3 replayStuntRotation_{};

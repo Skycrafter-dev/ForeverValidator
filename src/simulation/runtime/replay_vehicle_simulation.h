@@ -58,6 +58,14 @@ public:
             bool staticSceneReady);
     void PrepareStep(const ReplayControlTick &tick,
                      ReplayVehicleBody &body);
+    // PrepareStep for a race without clips, for a tick that follows another one
+    // and only drives.
+    void PreparePlainStep(const ReplayControlTick &tick) {
+        ApplyControls(tick.controls);
+        if (tick.actions.enableRaceSimulation) {
+            vehicle_->car.BeginRaceSimulation();
+        }
+    }
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
@@ -78,6 +86,21 @@ public:
                           ReplayVehicleBody &body);
     bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
+    bool HasScripts() const { return scripts_ != nullptr; }
+    // Whether the map's scripts hear contacts or checkpoints, so that they run
+    // in the middle of a step, and whether they can change the car's size.
+    bool ScriptsRunInStep() const;
+    bool ChangesSize() const {
+        return raceClips_ != nullptr && raceClips_->changesScale;
+    }
+    bool ScriptsChangeSize() const {
+        return scripts_ != nullptr && raceClips_->changesScale;
+    }
+    // Counts what the map's scripts were told in the middle of steps, whether
+    // they listened or not: the car's tuning is installed again each time.
+    const std::uint32_t &ScriptCallsInStep() const {
+        return scriptCallsInStep_;
+    }
     // Of the setup the car drives with now.
     const RaceCarSetup &CurrentSetup() const {
         return raceClips_->setups[raceClipProgress_.setup];
@@ -130,6 +153,9 @@ public:
     std::size_t CarNumber() const;
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
     std::optional<u32> FinishTimeMs() const;
+    // The same into its place: returned in a register, it is stored in two
+    // pieces and loaded as one, which waits for both of them.
+    void ReadFinishTimeMs(std::optional<u32> &result) const;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
     bool CanRestoreRuntimeClone(const RuntimeClone &clone) const noexcept;
@@ -226,11 +252,13 @@ private:
     // What scripts need when the game calls them in the middle of a step.
     ReplayVehicleBody *scriptBody_ = nullptr;
     std::uint32_t scriptTimeMs_ = 0u;
+    std::uint32_t scriptCallsInStep_ = 0u;
     const CHmsPhysicalContact *scriptContact_ = nullptr;
     forevervalidator::scripts::ScriptWaypoint passed_ =
             forevervalidator::scripts::ScriptWaypoint::Nothing;
     // The car with the numbers that scripts wrote, once they did.
     std::unique_ptr<ClipTuning> scriptTuning_;
+    std::uint32_t scriptTuningNumber_ = 0u;  // ReplayVehicleScripts' of it
     GmVec3 gravity_{0.0f, -10.0f, 0.0f};
     std::optional<std::uint32_t> raceStartTimeMs_;
     bool missesControls_ = false;  // those of the next tick

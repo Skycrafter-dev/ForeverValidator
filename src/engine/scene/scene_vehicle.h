@@ -75,14 +75,15 @@ class CSceneVehicle : public CSceneMobil {
         void Init(const CPlugSolid &solid, const SSurfaceId &surfaceId);
         void Reset(void);
         void UpdateSurface(void);
-        GmMat3 RestRotation(void) const { return restIso.RotationMatrix(); }
-        GmVec3 RestPoint(void) const { return restIso.Translation(); }
-        GmMat3 CurrentRotation(void) const { return currentIso.RotationMatrix(); }
+        const GmMat3 &RestRotation(void) const { return restIso.RotationMatrix(); }
+        const GmVec3 &RestPoint(void) const { return restIso.Translation(); }
+        const GmMat3 &CurrentRotation(void) const { return currentIso.RotationMatrix(); }
         GmVec3 CurrentPoint(void) const { return currentIso.Translation(); }
         CPlugTree *Tree(void) const { return tree; }
         void BindTree(CPlugTree *newTree) { tree = newTree; }
         const GmIso4 &RestPose(void) const { return restIso; }
         const GmIso4 &CurrentPose(void) const { return currentIso; }
+        void SetCurrentHeight(float y) { currentIso.translation.y = y; }
         void SetRestPose(const GmMat3 &rotation, const GmVec3 &point) {
             restIso.Set(rotation, point);
         }
@@ -169,6 +170,7 @@ class CSceneVehicle : public CSceneMobil {
         float asyncPeriodSeconds = 0.0f;
     };
     RuntimeClone CaptureRuntimeClone(void) const noexcept;
+    void CaptureRuntimeClone(RuntimeClone &clone) const noexcept;
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:
@@ -183,3 +185,11 @@ private:
     std::optional<SStateSampleWindow> stateSampleWindow;
     float asyncPeriodSeconds = 0.0f;
 };
+
+inline CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) {
+    return materialRemap[materialId];
+}
+
+inline const CSceneVehicleMaterialRemapIndex &CSceneVehicle::MaterialRemapAt(u32 materialId) const {
+    return materialRemap[materialId];
+}

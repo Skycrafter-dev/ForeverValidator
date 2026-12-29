@@ -147,12 +147,6 @@ void CSceneVehicleCar::UpdateMaterialFeedback() {
 void CSceneVehicleCar::AfterContacts() {
   frameHistory.physicsPrevious.Set(frameHistory.physicsCurrent);
 
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    wheel->previousPhysicsState = wheel->currentPhysicsState;
-  }
-
   GmVec3 linearSpeed;
   HmsItem()->GetLinearSpeed(linearSpeed);
 
@@ -169,7 +163,8 @@ void CSceneVehicleCar::AfterContacts() {
       VehicleEventValue(CSceneVehicle::EVehicleEvent_None);
   frame->waterSplashEventCounter =
       VehicleEventValue(CSceneVehicle::EVehicleEvent_WaterSplash);
-  frame->localLinearSpeed = TransformDirection(frame->corpusIso, linearSpeed);
+  frame->localLinearSpeed =
+      TransformDirection(corpus->LocalLocation(), linearSpeed);
 
   frame->wheelSpeedOverrideActive = gearedDrive.wheelSpeedOverrideActive;
   frame->airControlRefreshMemory = airControl.refreshMemory;
@@ -189,12 +184,24 @@ void CSceneVehicleCar::AfterContacts() {
   frame->noGroundFrictionGuard = controls.noGroundFrictionGuard;
   ResetContactAccumulators();
 
-  wheelCount = WheelGetCount();
+  const u32 wheelCount = WheelGetCount();
   for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
     CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
     UpdateWheelSnapshot(*wheel);
   }
 
+  UpdateMaterialFeedback();
+}
+
+void CSceneVehicleCar::AfterUnseenContacts() {
+  GmVec3 linearSpeed;
+  HmsItem()->GetLinearSpeed(linearSpeed);
+  frameHistory.physicsCurrent.forwardSpeed = linearSpeed.z;
+  if (contacts.bodyContactCount != 0) {
+    // A tick without a body contact keeps bodyContactZPositive.
+    UpdateBodyContactSnapshot();
+  }
+  ResetContactAccumulators();
   UpdateMaterialFeedback();
 }
 
@@ -486,6 +493,12 @@ void CSceneVehicleCar::ApplyWaterSplashImpulse(const CSceneVehicleCarTuning &tun
 }
 
 int CSceneVehicleCar::ApplyWaterForces(const GmVec3 &forceToSubtract) {
+  const CHmsZone *zone = HmsItem()->GetZone(0ul);
+  const CSceneVehicleWaterZone *waterZone = zone->WaterZone();
+  if (waterZone == nullptr || !waterZone->IsEnabled()) {
+    return 0;
+  }
+
   CHmsCorpus *corpus = HmsItem()->CorpusAt(0u);
   const GmIso4 *iso = corpus->GetLocation();
 
@@ -496,10 +509,7 @@ int CSceneVehicleCar::ApplyWaterForces(const GmVec3 &forceToSubtract) {
   float lowerY = worldBox.center.y - halfY;
   float upperY = worldBox.center.y + halfY;
 
-  const CHmsZone *zone = HmsItem()->GetZone(0ul);
-  const CSceneVehicleWaterZone *waterZone = zone->WaterZone();
-  if (waterZone == nullptr ||
-      !waterZone->AcceptsRegion(sample, lowerY, upperY)) {
+  if (!waterZone->AcceptsRegion(sample, lowerY, upperY)) {
     return 0;
   }
 
@@ -592,21 +602,6 @@ void CSceneVehicleCar::UpdateDynaParamsForGroundContact(
   HmsItem()->RefreshCorpusesFromSolid();
 }
 
-void CSceneVehicleCar::ClampLinearSpeed(GmVec3 &linearSpeed) {
-  float capSq = linearSpeedCap * linearSpeedCap;
-  float speedXY = linearSpeed.y * linearSpeed.y + linearSpeed.x * linearSpeed.x;
-  float speedSq = linearSpeed.z * linearSpeed.z + speedXY;
-  if (capSq < speedSq && capSq > VectorEpsilonSquared) {
-    double capWide = static_cast<double>(linearSpeedCap);
-    float speedLen = CIsqrt(speedSq);
-    float linearSpeedCapScale = capWide / speedLen;
-    linearSpeed.x = linearSpeedCapScale * linearSpeed.x;
-    linearSpeed.y = linearSpeed.y * linearSpeedCapScale;
-    linearSpeed.z = linearSpeedCapScale * linearSpeed.z;
-    SetVehicleLinearSpeed(linearSpeed);
-  }
-}
-
 float CSceneVehicleCar::ComputeVisualSteerYaw(CSceneVehicleCarTuning *tuning,
                                               const GmVec3 &linearSpeed) {
   float absSpeedZ = std::fabs(linearSpeed.z);
@@ -674,28 +669,6 @@ int CSceneVehicleCar::ScanWheelSideSpeedKillContacts(
   return hasAnyContact;
 }
 
-void CSceneVehicleCar::UpdateLowSpeedFeedback(CSceneVehicleCarTuning *tuning,
-                                              int hasAnyContact) {
-  if (hasAnyContact != 0) {
-    float gateTerm = -controls.lowSpeedGateB * engine.lowSpeedFeedbackGateScale;
-    float frictionTerm = tuning->lowSpeedFrictionMagnitude *
-                         engine.lowSpeedFeedbackFrictionScale;
-    engine.lowSpeedFeedbackForce = gateTerm - frictionTerm;
-  }
-}
-
-void CSceneVehicleCar::KillSideSpeedForTaggedContact(
-    CSceneVehicleCarTuning *tuning, int hasSideSpeedKillContact,
-    GmVec3 &linearSpeed) {
-  if (hasSideSpeedKillContact != 0 &&
-      tuning->gearedDrive.lateralForceScale ==
-          tuning->gearedDrive.lateralForceScale &&
-      0.0f > tuning->gearedDrive.lateralForceScale) {
-    linearSpeed.x = 0.0f;
-    SetVehicleLinearSpeed(linearSpeed);
-  }
-}
-
 void CSceneVehicleCar::ApplySpecialContactResponse(
     CSceneVehicleCarTuning *tuning, const GmVec3 &currentForce, u32 tick,
     int isGroundContact) {
@@ -734,53 +707,6 @@ void CSceneVehicleCar::ApplySpecialContactResponse(
   }
 }
 
-static CSceneVehicleCarImpactState
-impact_severity(float bucket, float lowThreshold, float highThreshold,
-                CSceneVehicleCarImpactState current) {
-  if (!(lowThreshold < bucket)) {
-    return current;
-  }
-  if (highThreshold < bucket) {
-    return current < CSceneVehicleCarImpactState_High
-               ? CSceneVehicleCarImpactState_High
-               : current;
-  }
-  return current == CSceneVehicleCarImpactState_None
-             ? CSceneVehicleCarImpactState_Low
-             : current;
-}
-
-void CSceneVehicleCar::UpdateImpactStates(CSceneVehicleCarTuning *tuning) {
-  contacts.frontWheelImpactState =
-      impact_severity(contacts.frontWheelImpactBucket,
-                      tuning->contactResponse.wheelImpactFeedbackLowThreshold,
-                      tuning->contactResponse.wheelImpactFeedbackHighThreshold,
-                      contacts.frontWheelImpactState);
-  contacts.rearWheelImpactState =
-      impact_severity(contacts.rearWheelImpactBucket,
-                      tuning->contactResponse.wheelImpactFeedbackLowThreshold,
-                      tuning->contactResponse.wheelImpactFeedbackHighThreshold,
-                      contacts.rearWheelImpactState);
-  contacts.bodyImpactState =
-      impact_severity(contacts.bodyImpactBucket,
-                      tuning->contactResponse.bodyImpactFeedbackLowThreshold,
-                      tuning->contactResponse.bodyImpactFeedbackHighThreshold,
-                      contacts.bodyImpactState);
-
-  if (contacts.peakRearWheelImpactState < contacts.rearWheelImpactState) {
-    contacts.peakRearWheelImpactState = contacts.rearWheelImpactState;
-    contacts.peakWheelImpactMaterial = contacts.lastWheelContactMaterial;
-  }
-  if (contacts.peakFrontWheelImpactState < contacts.frontWheelImpactState) {
-    contacts.peakFrontWheelImpactState = contacts.frontWheelImpactState;
-    contacts.peakWheelImpactMaterial = contacts.lastWheelContactMaterial;
-  }
-  if (contacts.peakBodyImpactState < contacts.bodyImpactState) {
-    contacts.peakBodyImpactState = contacts.bodyImpactState;
-    contacts.peakBodyImpactMaterial = contacts.lastBodyContactMaterial;
-  }
-}
-
 void CSceneVehicleCar::ProcessTurboContacts(CSceneVehicleCarTuning *tuning,
                                             u32 tick) {
   GmVec3 peerAxis;
@@ -805,23 +731,6 @@ void CSceneVehicleCar::ProcessTurboContacts(CSceneVehicleCarTuning *tuning,
                         peerCorpusId) != 0) {
     controls.forcedLowSpeedFriction = 1;
   }
-}
-
-void CSceneVehicleCar::UpdateTurbo(unsigned long tick) {
-  const u32 tickValue = static_cast<u32>(tick);
-  if (turbo.type != ETurboType_Inactive) {
-    if (tickValue > turbo.endTick) {
-      turbo.type = ETurboType_Inactive;
-    }
-    if (turbo.type != ETurboType_Inactive) {
-      float elapsed = UnsignedTickDelta(tickValue, turbo.startTick);
-      float duration = UnsignedTickDelta(turbo.endTick, turbo.startTick);
-      turbo.progressRatio = elapsed / duration;
-      return;
-    }
-  }
-
-  turbo.progressRatio = 0.0f;
 }
 
 void CSceneVehicleCar::EnableTurbo(unsigned long tick, unsigned long duration,
@@ -856,26 +765,6 @@ void CSceneVehicleCar::EnableTurbo(unsigned long tick, unsigned long duration,
 
   turbo.endTick = tickValue + durationValue;
   turbo.type = nextTurboType;
-}
-
-void CSceneVehicleCar::UpdateFeedbackSpringAxis(GmSpring<float> &spring,
-                                                float dt, float savedForceAxis,
-                                                float savedImpulseAxis,
-                                                int invertDrive) {
-  // signed drive, then clamp drive, value, and velocity independently.
-  spring.Integrate(dt);
-
-  float unclampedSpringDrive = invertDrive != 0
-                                   ? (-savedForceAxis * dt - savedImpulseAxis)
-                                   : (savedForceAxis * dt + savedImpulseAxis);
-  float springDrive =
-      ClampSymmetric(unclampedSpringDrive, feedback.springDriveLimit);
-  float springDelta =
-      (springDrive / feedback.springDriveLimit) * feedback.springVelocityLimit;
-
-  spring.value = ClampSymmetric(spring.value, feedback.springValueLimit);
-  spring.velocity = ClampSymmetric((spring.velocity + springDelta),
-                                   feedback.springVelocityLimit);
 }
 
 void CSceneVehicleCar::UpdateFeedbackTail(CSceneVehicleCarTuning *tuning,
@@ -916,47 +805,6 @@ void CSceneVehicleCar::UpdateFeedbackTail(CSceneVehicleCarTuning *tuning,
   float ramp1 = FeedbackRamp1Curve().GetValue(curveInput, nullptr);
   feedback.ramp1 =
       ClampZeroOne(feedback.ramp1 + ramp1 * dt * contactRampDirection);
-}
-
-void CSceneVehicleCar::ClearWheelContactScratch() {
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    wheel->realTimeState.contactPresent = false;
-    wheel->realTimeState.contactNormalSampleCount = 0;
-    wheel->realTimeState.latestContactPoint = SceneVehicleMath::Zero();
-    wheel->realTimeState.accumulatedContactNormal = SceneVehicleMath::Zero();
-    wheel->ClearContactCarryStamp();
-    wheel->realTimeState.rejectedNormalContact = false;
-  }
-}
-
-void CSceneVehicleCar::ResetPerTickContactFeedback() {
-  contacts.frontWheelImpactBucket = 0.0f;
-  contacts.bodyContactPresent = false;
-  contacts.rearWheelImpactBucket = 0.0f;
-  airControl.refreshMemory = false;
-  contacts.bodyImpactBucket = 0.0f;
-  contacts.lateralSlowDownContactActive = false;
-}
-
-void CSceneVehicleCar::SaveAndClearAccumulatedFeedback(GmVec3 &savedForce,
-                                                       GmVec3 &savedImpulse) {
-  // Feedback consumes the completed force snapshot after the accumulators
-  // clear.
-  savedImpulse.x = forceAccumulators.impulse.x;
-  savedImpulse.y = forceAccumulators.impulse.y;
-  savedImpulse.z = forceAccumulators.impulse.z;
-  savedForce.x = forceAccumulators.force.x;
-  savedForce.y = forceAccumulators.force.y;
-  savedForce.z = forceAccumulators.force.z;
-
-  forceAccumulators.force.z = 0.0f;
-  forceAccumulators.force.y = 0.0f;
-  forceAccumulators.force.x = 0.0f;
-  forceAccumulators.impulse.z = 0.0f;
-  forceAccumulators.impulse.y = 0.0f;
-  forceAccumulators.impulse.x = 0.0f;
 }
 
 void CSceneVehicleCar::UpdateBodyFromTuning(bool asOnGround) {

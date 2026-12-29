@@ -135,28 +135,6 @@ int GmBoxAligned::SatAxisOverlapsForGmSurf(float distance, float radius) {
     return !(radius < surfCollisionAbsFloat(distance));
 }
 
-GmVec3 GmIso4::TranslationForGmSurf(void) const {
-    return translation;
-}
-
-GmVec3 GmIso4::TransformPointForGmSurf(const GmVec3 &pointRef) const {
-    GmVec3 point = pointRef;
-    point.Mult(*this);
-    return point;
-}
-
-GmVec3 GmIso4::SetMultPointForGmSurf(const GmVec3 &point) const {
-    GmVec3 out;
-    out.SetMult(point, *this);
-    return out;
-}
-
-GmVec3 GmIso4::InverseRotateTranslatedPointForGmSurf(const GmVec3 &point) const {
-    GmVec3 out = point.SubtractForCollision(TranslationForGmSurf());
-    out.MultTranspose(RotationMatrix());
-    return out;
-}
-
 float LocatedGmSurf::SphereRadius(void) const {
     return static_cast<const GmSurfSphere &>(Surface()).radius;
 }
@@ -236,19 +214,6 @@ void GmSurfMesh::RecomputeAllPlanes(void) {
     for (u32 triangleIndex = 0u; triangleIndex < TriangleCount(); triangleIndex++) {
         ComputePlane(triangleIndex);
     }
-}
-
-GmBoxAligned GmBoxAligned::FromCenterHalfExtents(const GmVec3 &center,
-                                                 const GmVec3 &halfExtents) {
-    return (GmBoxAligned){center, halfExtents};
-}
-
-GmVec3 GmBoxAligned::Center(void) const {
-    return center;
-}
-
-GmVec3 GmBoxAligned::HalfExtents(void) const {
-    return halfExtents;
 }
 
 int GmBoxAligned::OverlapsOrientedRelativeTo(const GmBoxAligned &rhs,

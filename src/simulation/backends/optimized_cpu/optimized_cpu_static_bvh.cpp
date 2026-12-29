@@ -353,9 +353,7 @@ u32 OptimizedCpuStaticBvh::BuildNode(u32 begin, u32 end, u32 depth) {
 }
 
 bool OptimizedCpuStaticBvh::CandidateSpanFor(
-        const GmBoxAligned &query,
-        Scratch &scratch,
-        OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
+        const GmBoxAligned &query, Scratch &scratch, Span *result) const
         noexcept {
     if (result == nullptr || nodes_.empty() || !IsUsableBounds(query)) {
         return false;
@@ -404,46 +402,3 @@ bool OptimizedCpuStaticBvh::CandidateSpanFor(
     }
 }
 
-bool OptimizedCpuStaticBvh::OverlapsAny(
-        const GmBoxAligned &query, Scratch &scratch) const noexcept {
-    if (nodes_.empty()) {
-        return false;
-    }
-    if (!IsUsableBounds(query)) {
-        return true;
-    }
-
-    try {
-        scratch.traversal.clear();
-        scratch.traversal.push_back(0u);
-        while (!scratch.traversal.empty()) {
-            const u32 nodeIndex = scratch.traversal.back();
-            scratch.traversal.pop_back();
-            const Node &node = nodes_[nodeIndex];
-            if (!forevervalidator::simulation::
-                        OptimizedCpuStaticBoundsOverlap(
-                                query, node.bounds)) {
-                continue;
-            }
-            if (node.count != 0u) {
-                for (u32 index = node.begin;
-                     index < node.begin + node.count;
-                     ++index) {
-                    if (forevervalidator::simulation::
-                                OptimizedCpuStaticBoundsOverlap(
-                                        query,
-                                        primitives_[index].bounds)) {
-                        return true;
-                    }
-                }
-                continue;
-            }
-            scratch.traversal.push_back(node.right);
-            scratch.traversal.push_back(node.left);
-        }
-        return false;
-    } catch (const std::bad_alloc &) {
-        scratch.traversal.clear();
-        return true;
-    }
-}

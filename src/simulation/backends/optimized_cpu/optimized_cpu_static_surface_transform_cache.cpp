@@ -1,12 +1,15 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <typeinfo>
 #include <utility>
 
 #include "engine/rendering/plug_tree.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_bounded_broad_phase.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bounds_overlap.h"
 
 namespace {
@@ -33,35 +36,11 @@ bool ContainsMesh(const std::vector<const GmSurfMesh *> &meshes,
     return false;
 }
 
-bool IsBoundedBroadPhaseFloat(float value) noexcept {
-    std::uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const std::uint32_t magnitude = bits & 0x7fffffffu;
-    if (magnitude == 0u) {
-        return true;
-    }
-    const std::uint32_t exponent = magnitude >> 23u;
-    return exponent >= 67u && exponent <= 187u;
-}
-
-bool IsBoundedBroadPhaseVector(const GmVec3 &value) noexcept {
-    return IsBoundedBroadPhaseFloat(value.x) &&
-           IsBoundedBroadPhaseFloat(value.y) &&
-           IsBoundedBroadPhaseFloat(value.z);
-}
-
-bool IsBoundedBroadPhaseIso(const GmIso4 &value) noexcept {
-    return IsBoundedBroadPhaseVector(value.rotation.basisX) &&
-           IsBoundedBroadPhaseVector(value.rotation.basisY) &&
-           IsBoundedBroadPhaseVector(value.rotation.basisZ) &&
-           IsBoundedBroadPhaseVector(value.translation);
-}
-
 bool IsBoundedMovingTree(const CPlugTree &tree) noexcept {
-    if (!IsBoundedBroadPhaseVector(tree.Box().center) ||
-        !IsBoundedBroadPhaseVector(tree.Box().halfExtents) ||
+    if (!OptimizedCpuIsBoundedBroadPhaseVector(tree.Box().center) ||
+        !OptimizedCpuIsBoundedBroadPhaseVector(tree.Box().halfExtents) ||
         (tree.HasLocalTransform() &&
-         !IsBoundedBroadPhaseIso(tree.LocalIso()))) {
+         !OptimizedCpuIsBoundedBroadPhaseIso(tree.LocalIso()))) {
         return false;
     }
     for (u32 childIndex = 0u; childIndex < tree.GetChildCount(); ++childIndex) {
@@ -81,24 +60,22 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryBuild(
     u32 nextTemporalSlotOrdinal = 0u;
     if (!candidate.TryAppendTree(
                 root, NoParent, &nextTemporalSlotOrdinal) ||
-        candidate.laneCount_ < 2u) {
+        candidate.laneCount_ == 0u) {
         Clear();
         return false;
     }
     candidate.directLaneStar_ = candidate.HasDirectLaneStarTopology();
+    candidate.FindBodyAndLeaves();
     *this = candidate;
     return true;
 }
 
 bool OptimizedCpuMovingEllipsoidPacketPlan::
 HasDirectLaneStarTopology(void) const noexcept {
-    if (sourceRoot_ == nullptr || laneCount_ < 2u ||
+    if (sourceRoot_ == nullptr || laneCount_ < 2u || sphereLanes_ != 0u ||
         nodeCount_ != laneCount_ + 1u ||
-        operationCount_ != laneCount_ * 2u + 1u ||
         nodes_[0u].tree != sourceRoot_ ||
-        nodes_[0u].parentNodeIndex != NoParent ||
-        operations_[0u].kind != OperationKind::ComposeNode ||
-        operations_[0u].index != 0u) {
+        nodes_[0u].parentNodeIndex != NoParent) {
         return false;
     }
     for (std::size_t laneIndex = 0u;
@@ -108,19 +85,37 @@ HasDirectLaneStarTopology(void) const noexcept {
                 laneIndex + 1u);
         const Node &node = nodes_[nodeIndex];
         const Lane &lane = lanes_[laneIndex];
-        const Operation &compose = operations_[laneIndex * 2u + 1u];
-        const Operation &emit = operations_[laneIndex * 2u + 2u];
         if (node.parentNodeIndex != 0u ||
             lane.nodeIndex != nodeIndex ||
-            lane.tree != node.tree ||
-            compose.kind != OperationKind::ComposeNode ||
-            compose.index != nodeIndex ||
-            emit.kind != OperationKind::EmitLane ||
-            emit.index != laneIndex) {
+            lane.tree != node.tree) {
             return false;
         }
     }
     return true;
+}
+
+void OptimizedCpuMovingEllipsoidPacketPlan::FindBodyAndLeaves(void) noexcept {
+    bodyAndLeaves_ = false;
+    bodyNode_ = 0u;
+    // Each node but the root is that of one lane.
+    if (nodeCount_ != laneCount_ + 1u) {
+        return;
+    }
+    for (std::size_t lane = 0u; lane < laneCount_; ++lane) {
+        const std::uint8_t nodeIndex = lanes_[lane].nodeIndex;
+        const std::uint8_t parent = nodes_[nodeIndex].parentNodeIndex;
+        if (nodeIndex == 0u || !nodes_[nodeIndex].usesLocalTransform) {
+            return;
+        }
+        if (parent != 0u) {
+            if ((bodyNode_ != 0u && bodyNode_ != parent) ||
+                nodes_[parent].parentNodeIndex != 0u) {
+                return;
+            }
+            bodyNode_ = parent;
+        }
+    }
+    bodyAndLeaves_ = true;
 }
 
 bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
@@ -131,8 +126,7 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
     if (!tree.HasWorldBox()) {
         return true;
     }
-    if (nodeCount_ >= nodes_.size() ||
-        operationCount_ >= operations_.size()) {
+    if (nodeCount_ >= nodes_.size()) {
         return false;
     }
 
@@ -142,10 +136,6 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
         &tree,
         parentNodeIndex,
         tree.HasLocalTransform() != 0,
-    };
-    operations_[operationCount_++] = {
-        OperationKind::ComposeNode,
-        nodeIndex,
     };
 
     const u32 childCount = tree.GetChildCount();
@@ -166,18 +156,22 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
     }
     const GmSurf *geometry = surface->Geometry();
     if (geometry == nullptr ||
-        typeid(*geometry) != typeid(GmSurfEllipsoid) ||
         !surface->UsesSphereContactBuffer() ||
-        laneCount_ >= lanes_.size() ||
-        operationCount_ >= operations_.size()) {
+        laneCount_ >= lanes_.size()) {
         return false;
     }
-    const GmVec3 radii =
-            static_cast<const GmSurfEllipsoid &>(*geometry).radii;
-    if (!(0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z) ||
-        !std::isfinite(radii.x) || !std::isfinite(radii.y) ||
-        !std::isfinite(radii.z)) {
-        return false;
+    const bool isSphere = typeid(*geometry) == typeid(GmSurfSphere);
+    if (!isSphere) {
+        if (typeid(*geometry) != typeid(GmSurfEllipsoid)) {
+            return false;
+        }
+        const GmVec3 radii =
+                static_cast<const GmSurfEllipsoid &>(*geometry).radii;
+        if (!(0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z) ||
+            !std::isfinite(radii.x) || !std::isfinite(radii.y) ||
+            !std::isfinite(radii.z)) {
+            return false;
+        }
     }
 
     const std::uint8_t laneIndex =
@@ -187,11 +181,9 @@ bool OptimizedCpuMovingEllipsoidPacketPlan::TryAppendTree(
         surface,
         nodeIndex,
         temporalSlotOrdinal,
+        isSphere,
     };
-    operations_[operationCount_++] = {
-        OperationKind::EmitLane,
-        laneIndex,
-    };
+    sphereLanes_ |= (isSphere ? 1u : 0u) << laneIndex;
     return true;
 }
 
@@ -199,49 +191,30 @@ void OptimizedCpuMovingEllipsoidPacketPlan::Clear(void) noexcept {
     sourceRoot_ = nullptr;
     nodeCount_ = 0u;
     laneCount_ = 0u;
-    operationCount_ = 0u;
+    sphereLanes_ = 0u;
     directLaneStar_ = false;
+    bodyAndLeaves_ = false;
+    bodyNode_ = 0u;
 }
 
 bool OptimizedCpuMovingEllipsoidPacketPlan::IsFor(
         const CPlugTree &root) const noexcept {
-    return sourceRoot_ == &root && laneCount_ >= 2u;
-}
-
-bool OptimizedCpuStaticSurfaceTransformGroup::
-WholeTreeBoundsOverlapAnySurface(
-        const GmBoxAligned &movingBounds) const noexcept {
-    if (sourceRecords_ == nullptr || sourceRecordCount_ == 0u) {
-        return true;
-    }
-
-    if (surfaceBvh_.IsAvailable()) {
-        return surfaceBvh_.OverlapsAny(movingBounds, surfaceScratch_);
-    }
-
-    u32 sourceIndex = 0u;
-    while (sourceIndex < sourceRecordCount_) {
-        const CHmsCollisionManagerSColOctreeCell &record =
-                sourceRecords_[sourceIndex];
-        if (!forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
-                    movingBounds, record.Bounds())) {
-            sourceIndex += record.SubtreeEntryCount();
-            continue;
-        }
-        if (record.ContainsSurface()) {
-            return true;
-        }
-        ++sourceIndex;
-    }
-    return false;
+    return sourceRoot_ == &root && laneCount_ != 0u;
 }
 
 bool OptimizedCpuStaticSurfaceTransformGroup::
 BroadPhaseArithmeticIsBoundedFor(
         const CPlugTree &movingTree,
         const GmIso4 &movingIso) const noexcept {
-    if (!staticBroadPhaseArithmeticIsBounded_ ||
-        !IsBoundedBroadPhaseIso(movingIso)) {
+    return staticBroadPhaseArithmeticIsBounded_ &&
+           OptimizedCpuIsBoundedBroadPhaseIso(movingIso) &&
+           BroadPhaseArithmeticIsBoundedFor(movingTree);
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::
+BroadPhaseArithmeticIsBoundedFor(
+        const CPlugTree &movingTree) const noexcept {
+    if (!staticBroadPhaseArithmeticIsBounded_) {
         return false;
     }
     for (std::size_t index = 0u;
@@ -259,40 +232,273 @@ BroadPhaseArithmeticIsBoundedFor(
     return true;
 }
 
-bool OptimizedCpuStaticSurfaceTransformGroup::
-ShouldRefreshWholePassPrediction(
-        const CPlugTree &movingTree) const noexcept {
-    WholePassPredictionEntry *freeEntry = nullptr;
-    for (WholePassPredictionEntry &entry : wholePassPredictions_) {
-        if (entry.movingTree == &movingTree) {
-            if (entry.predictedEmpty || entry.passesUntilRefresh == 0u) {
-                return true;
+void OptimizedCpuStaticSurfaceTransformGroup::CollectRecordParents(void) {
+    recordParents_.assign(sourceRecordCount_, {});
+    struct Box {
+        std::array<double, 3u> center;
+        std::array<double, 3u> half;
+        // Room for a few roundings of its coordinates in a test, by axis. A
+        // query that comes near takes only the size of the car from the other
+        // axes, when it is turned: where the car is comes in on each axis
+        // alone. Roads lie flat and the wheels press into them by less than
+        // what the roundings of the far larger ways along them are.
+        std::array<double, 3u> rounding;
+        // Its values are numbers and far from the largest ones.
+        bool isUsable;
+    };
+    const auto boxOf = [](const GmBoxAligned &bounds) {
+        Box box = {{bounds.center.x, bounds.center.y, bounds.center.z},
+                   {bounds.halfExtents.x, bounds.halfExtents.y,
+                    bounds.halfExtents.z},
+                   {},
+                   true};
+        constexpr double Roundings = 32.0;
+        constexpr double QueryReach = 64.0;
+        constexpr double Largest = 1.0e18;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double reach = std::fabs(box.center[axis]) + box.half[axis];
+            box.isUsable = box.isUsable && reach <= Largest &&
+                    std::fabs(box.half[axis]) <= Largest;
+            box.rounding[axis] = (reach + QueryReach) * Roundings *
+                    std::numeric_limits<float>::epsilon();
+        }
+        return box;
+    };
+    // What a box has in common with all those around it that it does not lie
+    // well inside of, each without its rounding: a query that meets this meets
+    // every one of them. Empty, so that no query is sure to, if one of them has
+    // values that no comparison can count on.
+    struct Common {
+        std::array<double, 3u> minimum;
+        std::array<double, 3u> maximum;
+    };
+    std::vector<Common> commons(sourceRecordCount_);
+    struct Holder {
+        std::size_t end;
+        u32 recordIndex;
+        Box box;
+    };
+    std::vector<Holder> holders;
+    for (std::size_t index = 0u; index < sourceRecordCount_; ++index) {
+        while (!holders.empty() && holders.back().end <= index) {
+            holders.pop_back();
+        }
+        const u32 recordIndex = static_cast<u32>(index);
+        const Box box = boxOf(sourceRecords_[index].Bounds());
+        Common &common = commons[index];
+        constexpr double Infinity = std::numeric_limits<double>::infinity();
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double half = box.half[axis] - box.rounding[axis];
+            common.minimum[axis] =
+                    box.isUsable ? box.center[axis] - half : Infinity;
+            common.maximum[axis] =
+                    box.isUsable ? box.center[axis] + half : -Infinity;
+        }
+
+        RecordParent &result = recordParents_[index];
+        result.parentToAsk = recordIndex;
+        for (std::size_t level = holders.size(); level-- > 0u;) {
+            const Holder &holder = holders[level];
+            const auto isInside = [&](std::size_t axis) {
+                return box.isUsable && holder.box.isUsable &&
+                       std::fabs(box.center[axis] - holder.box.center[axis]) +
+                                       box.half[axis] + box.rounding[axis] +
+                                       holder.box.rounding[axis] <
+                               holder.box.half[axis];
+            };
+            if (isInside(0u) && isInside(1u) && isInside(2u)) {
+                continue;
             }
-            --entry.passesUntilRefresh;
+            result.parentToAsk = holder.recordIndex;
+            const Common &around = commons[holder.recordIndex];
+            for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                common.minimum[axis] = std::max(
+                        common.minimum[axis], around.minimum[axis]);
+                common.maximum[axis] = std::min(
+                        common.maximum[axis], around.maximum[axis]);
+            }
+            break;
+        }
+
+        const auto sureCenter = [&](std::size_t axis) {
+            const double sum = common.minimum[axis] + common.maximum[axis];
+            return std::isfinite(sum) ? static_cast<float>(sum * 0.5) : 0.0f;
+        };
+        // Negative where only a query of some size is sure to meet them all.
+        const auto sureHalf = [&](std::size_t axis) {
+            return static_cast<float>(
+                    (common.maximum[axis] - common.minimum[axis]) * 0.5);
+        };
+        result.sureBounds = {
+            {sureCenter(0u), sureCenter(1u), sureCenter(2u)},
+            {sureHalf(0u), sureHalf(1u), sureHalf(2u)},
+        };
+        const std::size_t end =
+                index + sourceRecords_[index].SubtreeEntryCount();
+        if (end > index + 1u) {
+            holders.push_back({end, recordIndex, box});
+        }
+    }
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::IsReachedBy(
+        const GmBoxAligned &movingBounds, u32 recordIndex) const noexcept {
+    using forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap;
+    if (OptimizedCpuStaticBoundsOverlap(
+                movingBounds, SureBoundsAt(recordIndex))) {
+        return true;
+    }
+    for (u32 child = recordIndex, parent = ParentToAskOf(child);
+         parent != child; child = parent, parent = ParentToAskOf(child)) {
+        if (!OptimizedCpuStaticBoundsOverlap(
+                    movingBounds, sourceRecords_[parent].Bounds())) {
             return false;
         }
-        if (entry.movingTree == nullptr && freeEntry == nullptr) {
-            freeEntry = &entry;
-        }
     }
-    if (freeEntry == nullptr) {
-        return false;
-    }
-    freeEntry->movingTree = &movingTree;
     return true;
 }
 
-void OptimizedCpuStaticSurfaceTransformGroup::ObserveWholePassResult(
-        const CPlugTree &movingTree,
-        bool empty) const noexcept {
-    for (WholePassPredictionEntry &entry : wholePassPredictions_) {
-        if (entry.movingTree != &movingTree) {
-            continue;
+// The surfaces whose boxes meet these bounds, in order.
+void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
+        const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const {
+    recordIndices->clear();
+    OptimizedCpuStaticBvh::Span acceleratedSpan;
+    if (surfaceBvh_.CandidateSpanFor(
+                bounds, surfaceScratch_, &acceleratedSpan)) {
+        if (acceleratedSpan.size != 0u) {
+            recordIndices->assign(
+                    acceleratedSpan.data,
+                    acceleratedSpan.data + acceleratedSpan.size);
         }
-        entry.predictedEmpty = empty;
-        entry.passesUntilRefresh = empty ? 0u : 7u;
         return;
     }
+    u32 sourceIndex = 0u;
+    while (sourceIndex < sourceRecordCount_) {
+        const CHmsCollisionManagerSColOctreeCell &record =
+                sourceRecords_[sourceIndex];
+        if (!forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap(
+                    bounds, record.Bounds())) {
+            sourceIndex += record.SubtreeEntryCount();
+            continue;
+        }
+        if (record.ContainsSurface()) {
+            recordIndices->push_back(sourceIndex);
+        }
+        ++sourceIndex;
+    }
+}
+
+void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
+        const GmVec3 &packetMinimum,
+        const GmVec3 &packetMaximum,
+        float boxReach) const {
+    // Room for the passes to come: a little on every side, and more where the
+    // car goes, as fast as since the last pass.
+    constexpr float Margin = 0.2f;
+    constexpr float Passes = 30.0f;
+    constexpr float LongestWay = 24.0f;
+    constexpr float LongestStep = 1.0f;
+    const auto way = [&](float corner, float lastCorner) {
+        const float step = corner - lastCorner;
+        return std::fabs(step) <= LongestStep
+                ? std::clamp(step * Passes, -LongestWay, LongestWay)
+                : 0.0f;
+    };
+    const GmVec3 ahead = {way(packetMinimum.x, lastPacketCorner_.x),
+                          way(packetMinimum.y, lastPacketCorner_.y),
+                          way(packetMinimum.z, lastPacketCorner_.z)};
+    const GmVec3 minimum = {
+        packetMinimum.x - Margin + std::min(ahead.x, 0.0f),
+        packetMinimum.y - Margin + std::min(ahead.y, 0.0f),
+        packetMinimum.z - Margin + std::min(ahead.z, 0.0f),
+    };
+    const GmVec3 maximum = {
+        packetMaximum.x + Margin + std::max(ahead.x, 0.0f),
+        packetMaximum.y + Margin + std::max(ahead.y, 0.0f),
+        packetMaximum.z + Margin + std::max(ahead.z, 0.0f),
+    };
+    nearTriangles_.Reset(minimum, maximum);
+    const GmBoxAligned region = {
+        {(minimum.x + maximum.x) * 0.5f,
+         (minimum.y + maximum.y) * 0.5f,
+         (minimum.z + maximum.z) * 0.5f},
+        {(maximum.x - minimum.x) * 0.5f + 0.01f,
+         (maximum.y - minimum.y) * 0.5f + 0.01f,
+         (maximum.z - minimum.z) * 0.5f + 0.01f},
+    };
+    // The records that the ordinary collision's boxes may meet from there.
+    const auto roomAlong = [boxReach](float center, float halfExtent) {
+        constexpr float Roundings = 32.0f;
+        return 0.01f +
+               std::max(OptimizedCpuNearRecordLooseness * halfExtent,
+                        boxReach) +
+               Roundings * std::numeric_limits<float>::epsilon() *
+                       (std::fabs(center) + halfExtent);
+    };
+    const GmVec3 room = {
+        roomAlong(region.center.x, region.halfExtents.x),
+        roomAlong(region.center.y, region.halfExtents.y),
+        roomAlong(region.center.z, region.halfExtents.z),
+    };
+    if (OptimizedCpuNearScene::IsFor(region)) {
+        nearScene_.Collect(minimum, maximum, region, room, sourceRecords_,
+                           &nearTriangles_);
+        return;
+    }
+    GmBoxAligned wideRegion = region;
+    wideRegion.halfExtents.x += room.x;
+    wideRegion.halfExtents.y += room.y;
+    wideRegion.halfExtents.z += room.z;
+    CollectSurfaceRecords(wideRegion, &nearRecords_);
+    nearScene_.CollectFrom(nearRecords_, minimum, maximum, region, room,
+                           sourceRecords_, &nearTriangles_);
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const OptimizedCpuNearLanes &lanes,
+        NearContacts *result) const noexcept {
+    if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll) ||
+        !(lanes.boxReach <= nearBoxReach_)) {
+        // The largest maps end at about 8 km. Farther out than this, the
+        // rounding may be larger than the margins of the tests.
+        constexpr float Farthest = 65536.0f;
+        const auto near = [](const GmVec3 &corner) {
+            return std::fabs(corner.x) <= Farthest &&
+                   std::fabs(corner.y) <= Farthest &&
+                   std::fabs(corner.z) <= Farthest;
+        };
+        if (!near(lanes.minimumOfAll) || !near(lanes.maximumOfAll)) {
+            nearTriangles_.Clear();
+            return false;
+        }
+        try {
+            // The suspension moves the shapes a little against each other.
+            nearBoxReach_ = lanes.boxReach + 0.1f;
+            CollectNearTriangles(
+                    lanes.minimumOfAll, lanes.maximumOfAll, nearBoxReach_);
+            nearContacts_.resize(nearTriangles_.Size() + 1u);
+        } catch (const std::bad_alloc &) {
+            nearTriangles_.Clear();
+            return false;
+        }
+    }
+    lastPacketCorner_ = lanes.minimumOfAll;
+    if (nearTriangles_.Size() == 0u) {
+        *result = {};
+        return true;
+    }
+    NearContactsWithin(prepared, lanes, result);
+    return true;
+}
+
+void OptimizedCpuStaticSurfaceTransformGroup::NearContactsWithin(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const OptimizedCpuNearLanes &lanes,
+        NearContacts *result) const noexcept {
+    result->size = FindOptimizedCpuNearContacts(
+            nearTriangles_, prepared, lanes, nearContacts_.data());
+    result->data = nearContacts_.data();
 }
 
 bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
@@ -321,6 +527,7 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
                        outer.center.z + outer.halfExtents.z;
     };
 
+    hasTemporalCandidates_ = true;
     TemporalCandidateEntry *entry = nullptr;
     bool entryTagMatches = false;
     if (temporalSlotOrdinal < ordinalTemporalCandidates_.size()) {
@@ -355,35 +562,17 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
         entry->validityBounds.halfExtents.x += FatMargin;
         entry->validityBounds.halfExtents.y += FatMargin;
         entry->validityBounds.halfExtents.z += FatMargin;
-        entry->candidateRecordIndices.clear();
-        const GmBoxAligned searched =
-                OptimizedCpuBoxWithRoundingRoom(entry->validityBounds);
-
-        OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
-        if (surfaceBvh_.CandidateSpanFor(
-                    searched, surfaceScratch_, &acceleratedSpan)) {
-            if (acceleratedSpan.size != 0u) {
-                entry->candidateRecordIndices.assign(
-                        acceleratedSpan.data,
-                        acceleratedSpan.data + acceleratedSpan.size);
-            }
-        } else {
-            u32 sourceIndex = 0u;
-            while (sourceIndex < sourceRecordCount_) {
-                const CHmsCollisionManagerSColOctreeCell &record =
-                        sourceRecords_[sourceIndex];
-                if (!forevervalidator::simulation::
-                            OptimizedCpuStaticBoundsOverlap(
-                                    searched, record.Bounds())) {
-                    sourceIndex += record.SubtreeEntryCount();
-                    continue;
-                }
-                if (record.ContainsSurface()) {
-                    entry->candidateRecordIndices.push_back(sourceIndex);
-                }
-                ++sourceIndex;
-            }
-        }
+        // The boxes within these may meet others by a few roundings more.
+        GmBoxAligned searched = entry->validityBounds;
+        const auto grow = [](float center, float &halfExtent) {
+            constexpr float Roundings = 32.0f;
+            halfExtent += Roundings * std::numeric_limits<float>::epsilon() *
+                    (std::fabs(center) + halfExtent);
+        };
+        grow(searched.center.x, searched.halfExtents.x);
+        grow(searched.center.y, searched.halfExtents.y);
+        grow(searched.center.z, searched.halfExtents.z);
+        CollectSurfaceRecords(searched, &entry->candidateRecordIndices);
         result->size = entry->candidateRecordIndices.size();
         result->data = result->size == 0u
                 ? nullptr
@@ -432,10 +621,15 @@ OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateFallbackFor(
 
 void OptimizedCpuStaticSurfaceTransformGroup::ClearTemporalCandidates(
         void) const noexcept {
-    for (TemporalCandidateEntry &entry : ordinalTemporalCandidates_) {
-        entry = TemporalCandidateEntry{};
+    // Every return to a kept state comes here, and hardly any race has some.
+    if (hasTemporalCandidates_) {
+        for (TemporalCandidateEntry &entry : ordinalTemporalCandidates_) {
+            entry = TemporalCandidateEntry{};
+        }
+        temporalCandidates_.clear();
+        hasTemporalCandidates_ = false;
     }
-    temporalCandidates_.clear();
+    nearTriangles_.Clear();
 }
 
 OptimizedCpuStaticSurfaceTransformCache::
@@ -484,16 +678,16 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
             const auto &records = group->staticTrees.Entries();
             cachedGroup.sourceRecords_ = records.data();
             cachedGroup.sourceRecordCount_ = records.size();
-            cachedGroup.recordParents_.Build(records.data(), records.size());
             cachedGroup.staticBroadPhaseArithmeticIsBounded_ = true;
             for (const CHmsCollisionManagerSColOctreeCell &record : records) {
                 const GmBoxAligned &bounds = record.Bounds();
-                if (!IsBoundedBroadPhaseVector(bounds.center) ||
-                    !IsBoundedBroadPhaseVector(bounds.halfExtents)) {
+                if (!OptimizedCpuIsBoundedBroadPhaseVector(bounds.center) ||
+                    !OptimizedCpuIsBoundedBroadPhaseVector(bounds.halfExtents)) {
                     cachedGroup.staticBroadPhaseArithmeticIsBounded_ = false;
                     break;
                 }
             }
+            cachedGroup.CollectRecordParents();
             cachedGroup.inverses_.resize(records.size());
             cachedGroup.triangleSidecars_.resize(records.size(), nullptr);
             cachedGroup.certifiedMeshPackets_.resize(records.size());
@@ -561,11 +755,16 @@ bool OptimizedCpuStaticSurfaceTransformCache::TryRebuild(
                         cachedGroup.inverses_[recordIndex],
                         sidecar,
                         hierarchy,
+                        OptimizedCpuMeshTurnOf(
+                                surface.location,
+                                cachedGroup.inverses_[recordIndex]),
                     };
                 }
             }
             cachedGroup.surfaceBvh_.TryBuild(
                     surfaceEntries, records.size());
+            cachedGroup.nearScene_.Build(
+                    records, cachedGroup.certifiedMeshPackets_);
         }
         *this = std::move(rebuilt);
         return true;
@@ -580,20 +779,21 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
     certifiedZone_ = nullptr;
     certifiedMovingTree_ = nullptr;
     movingEllipsoidPacketPlan_.Clear();
+    carTick_.Forget();
     for (OptimizedCpuStaticSurfaceTransformGroup &group : groups_) {
         group.ClearTemporalCandidates();
         group.sourceGroup_ = nullptr;
         group.sourceRecords_ = nullptr;
         group.sourceRecordCount_ = 0u;
-        group.recordParents_.Clear();
         group.staticBroadPhaseArithmeticIsBounded_ = false;
         group.boundedMovingTrees_.fill(nullptr);
         group.boundedMovingTreeCount_ = 0u;
-        group.wholePassPredictions_.fill({});
+        group.recordParents_.clear();
         group.inverses_.clear();
         group.triangleSidecars_.clear();
         group.certifiedMeshPackets_.clear();
         group.surfaceBvh_.Clear();
+        group.nearScene_.Clear();
     }
     triangleSidecars_.Clear();
     unavailableTriangleSidecarMeshes_.clear();
@@ -605,6 +805,7 @@ bool OptimizedCpuStaticSurfaceTransformCache::CertifyForAdvance(
     certifiedZone_ = nullptr;
     certifiedMovingTree_ = nullptr;
     movingEllipsoidPacketPlan_.Clear();
+    carTick_.Forget();
     if (sourceZone_ != &zone) {
         return false;
     }
@@ -678,12 +879,8 @@ bool OptimizedCpuStaticSurfaceTransformCache::CertifyForAdvance(
                             sizeof(GmIso4)) != 0 ||
                 !sidecar->TriangleHierarchyView(&hierarchy) ||
                 packet.hierarchy.cells != hierarchy.cells ||
-                packet.hierarchy.depths != hierarchy.depths ||
                 packet.hierarchy.packetCells != hierarchy.packetCells ||
-                packet.hierarchy.packetGroups != hierarchy.packetGroups ||
                 packet.hierarchy.count != hierarchy.count ||
-                packet.hierarchy.packetGroupCount !=
-                        hierarchy.packetGroupCount ||
                 packet.hierarchy.maximumTraversalDepth !=
                         hierarchy.maximumTraversalDepth) {
                 return false;
@@ -733,17 +930,27 @@ void OptimizedCpuStaticSurfaceTransformCache::ClearTemporalCandidates(
     certifiedZone_ = nullptr;
     certifiedMovingTree_ = nullptr;
     movingEllipsoidPacketPlan_.Clear();
+    carTick_.Forget();
     for (OptimizedCpuStaticSurfaceTransformGroup &group : groups_) {
         group.ClearTemporalCandidates();
     }
 }
 
 const OptimizedCpuMovingEllipsoidPacketPlan *
-OptimizedCpuStaticSurfaceTransformCache::MovingEllipsoidPacketPlanFor(
+OptimizedCpuStaticSurfaceTransformCache::MovingShapesPlanFor(
         const CPlugTree &movingTree) const noexcept {
     return movingEllipsoidPacketPlan_.IsFor(movingTree)
             ? &movingEllipsoidPacketPlan_
             : nullptr;
+}
+
+const OptimizedCpuMovingEllipsoidPacketPlan *
+OptimizedCpuStaticSurfaceTransformCache::MakeMovingShapesPlanFor(
+        const CPlugTree &movingTree) const noexcept {
+    if (!movingEllipsoidPacketPlan_.IsFor(movingTree)) {
+        (void)movingEllipsoidPacketPlan_.TryBuild(movingTree);
+    }
+    return MovingShapesPlanFor(movingTree);
 }
 
 bool OptimizedCpuStaticSurfaceTransformCache::IsFor(

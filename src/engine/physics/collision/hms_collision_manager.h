@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -19,6 +20,7 @@ struct CPlugSurface;
 struct CPlugTree;
 class OptimizedCpuStaticSurfaceTransformCache;
 class OptimizedCpuStaticSurfaceTransformGroup;
+class OptimizedCpuCarTick;
 
 struct CHmsCollisionManager {
     struct SZone;
@@ -101,6 +103,7 @@ struct CHmsCollisionManager {
     private:
         friend struct SZone;
         friend class OptimizedCpuStaticSurfaceTransformCache;
+        friend class OptimizedCpuCarTick;
 
         std::vector<CHmsCorpus *> allCorpuses;
         struct MovingCorpusState {
@@ -151,6 +154,8 @@ struct CHmsCollisionManager {
         void RemoveCorpus(CHmsCorpus *corpus);
         void UpdateStaticCollisionTrees(void);
         void PrepareCollisions(void);
+        // The same for a zone that mostly has one body that moves.
+        void PrepareCollisionsOptimizedCpu(void);
         bool IntersectSegment3(CHmsItem::ECollisionGroup group,
                                const GmVec3 &start, const GmVec3 &delta,
                                float &ratio,
@@ -164,8 +169,21 @@ struct CHmsCollisionManager {
         int ComputeCollision(
                 const SPlugTreeLocatedPair &pair);
         SHmsSphereBufferContact *EnsureTreeSphereContact(CPlugTree *tree);
+        // The same with a cache entry of the caller's choice, so that trees
+        // that are asked for together don't push one another out.
+        SHmsSphereBufferContact *EnsureTreeSphereContact(CPlugTree *tree,
+                                                         std::size_t slot) {
+            TreeSphereContactCacheEntry &cached = sphereContactCache[slot];
+            if (tree == nullptr || cached.tree != tree) {
+                cached = {tree, EnsureTreeSphereContact(tree)};
+            }
+            return cached.contact;
+        }
         void AddSphereContactOnce(SHmsSphereBufferContact *sphereContact);
         void MergeQueuedSphereContacts(CHmsCollisionBuffer &collisionBuffer);
+        bool HasQueuedSphereContacts(void) const {
+            return !sphereBufferContacts.empty();
+        }
         void BeginReplayStaticCollisionPass(
                 CHmsCollisionBuffer *collisionBuffer,
                 CHmsCorpus *sourceCorpus);
@@ -208,6 +226,18 @@ struct CHmsCollisionManager {
                 u32 &nextTemporalSlotOrdinal,
                 const OptimizedCpuStaticSurfaceTransformGroup &transforms);
         void DetectCollisionBetween(CHmsCorpus *a, CHmsCorpus *b);
+        void SetActiveCorpusPair(CHmsCorpus *a, CHmsCorpus *b) {
+            activeCorpusA = a;
+            activeCorpusB = b;
+        }
+        // Changes when a body comes or goes, and when one without speeds of its
+        // own gets another place or other surfaces that collide.
+        u32 BodiesRevision(void) const { return bodiesRevision; }
+        void NoteBodiesChanged(void) { ++bodiesRevision; }
+        CHmsCorpus *ActiveCorpusA(void) const { return activeCorpusA; }
+        const CHmsItem::SHmsCollisionGroupPair *ActiveCollisionGroupPair(void) const {
+            return activeCollisionGroupPair;
+        }
         void DetectCollisionsCorpus(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus *corpus);
@@ -228,6 +258,18 @@ struct CHmsCollisionManager {
 
     private:
         friend struct CHmsZoneDynamic;
+        friend class OptimizedCpuCarTick;
+
+        // The same in a tick that has been planned for the corpus.
+        void DetectCollisionsOfCarOptimizedCpu(
+                CHmsCollisionBuffer &collisionBuffer,
+                CHmsCorpus &car,
+                OptimizedCpuCarTick &tick);
+        void DetectCollisionsOutsideOfPlan(
+                CHmsCollisionBuffer &collisionBuffer,
+                CHmsCorpus *corpus,
+                const OptimizedCpuStaticSurfaceTransformCache &transforms,
+                OptimizedCpuCarTick &tick);
 
         std::array<SGroup, CHmsCollisionManager_GroupCount> groups;
         const CHmsItem::SHmsCollisionGroupPair *activeCollisionGroupPair = nullptr;
@@ -239,6 +281,7 @@ struct CHmsCollisionManager {
         CHmsCollisionManager *manager = nullptr;
         std::vector<CHmsCorpus *> registeredCorpuses;
         u32 nextCorpusRegistrationOrder = 0u;
+        u32 bodiesRevision = 0u;
         std::vector<TreeSphereContact> ownedSphereContacts;
         std::array<TreeSphereContactCacheEntry,
                    TreeSphereContactCacheSize> sphereContactCache{};

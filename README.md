@@ -259,6 +259,31 @@ make -j"$(nproc)"
 
 Output: `build/native/forevervalidator` and the three libraries.
 
+### Profile feedback
+
+GCC, clang and clang-cl can record what the program runs most and arrange its
+code for that. On the optimized CPU backend a simulated tick gets a few percent
+faster; results stay the same. Four steps with CMake, in one build folder:
+
+```sh
+cmake -S . -B build/profile -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DFOREVERVALIDATOR_PROFILE=GENERATE \
+  -DFOREVERVALIDATOR_PROFILE_PACKS="/path/to/Packs" \
+  -DFOREVERVALIDATOR_PROFILE_REPLAYS="/path/to/stadium;/path/to/others"
+cmake --build build/profile
+cmake --build build/profile --target forevervalidator-profile-train
+cmake -B build/profile -DFOREVERVALIDATOR_PROFILE=USE && cmake --build build/profile
+```
+
+The training takes `FOREVERVALIDATOR_PROFILE_COUNT` replays (default 12) from
+each folder and runs them on every instruction set that the processor has: as
+recorded, one tick at a time as a search does, and with random inputs. It merges
+the counts so that loading does not drown the ticks. The profile lies in
+`FOREVERVALIDATOR_PROFILE_DIR` (default: `profile` in the build folder). It
+belongs to one compiler version, to the path of the sources and to the code it
+was made from: train again when one of them changes. Clang and clang-cl need their profile runtime and
+`llvm-profdata`; their ThinLTO, on by default, needs lld. MSVC's own compiler is not supported.
+
 ### GPU backends
 
 The GPU backends build with CMake and run Stadium/StadiumCar:

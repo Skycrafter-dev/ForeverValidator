@@ -255,12 +255,6 @@ CSceneMobil::~CSceneMobil(void) {
     }
 }
 
-CHmsItem *CSceneMobil::HmsItem(void) const {
-    return attachedPhysicsItem != nullptr
-            ? attachedPhysicsItem
-            : hmsItem.get();
-}
-
 void CSceneMobil::AttachPhysicsItem(CHmsItem &item) {
     if (attachedPhysicsItem == &item) {
         return;

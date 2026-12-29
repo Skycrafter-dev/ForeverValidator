@@ -2,6 +2,7 @@
 #define TMNF_REPLAY_SIMULATION_RUNTIME_H
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -87,6 +88,19 @@ public:
             const ReplayControlTick &tick);
     ReplaySimulationStepExecution StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick);
+    // The same into an execution that can be of an earlier tick.
+    void StepOptimizedCpuNativeBinary32(
+            const ReplayControlTick &tick,
+            ReplaySimulationStepExecution &execution);
+    // StepOptimizedCpuNativeBinary32 for as many of these ticks as possible,
+    // back to back: ticks that only drive, in a race with one car and still
+    // blocks, with nobody that looks before the last of them is done. Says how
+    // many it has done.
+    std::size_t RunPlainTicks(
+            const ReplayControlTick *ticks,
+            std::size_t count);
+    // What a step would tell of the last tick that RunPlainTicks has done.
+    void ShowPlainTick(ReplaySimulationStepExecution &execution) const;
     void PrepareOptimizedCpuStaticTransforms(
             OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
@@ -95,9 +109,12 @@ public:
                     const CHmsCollisionManagerSZone &expectedPersistentZone)
                     const noexcept;
     std::optional<std::uint32_t> FinishTimeMs() const;
+    void ReadFinishTimeMs(std::optional<std::uint32_t> &result) const;
     std::optional<forevervalidator::FinishTimeEstimate> FinishTime() const;
     std::optional<std::uint32_t> StuntsScore() const;
     ReplayDynaFrameState CurrentFrame() const;
+    // Into the caller's: a copy of what was just written waits for it.
+    void ReadCurrentFrame(ReplayDynaFrameState &frame) const;
     // Where the last tick started from, as a recording has it.
     GmVec3 RecordedPosition() const;
     // At each contact check of the last tick (each substep, once its
@@ -129,6 +146,10 @@ public:
         GmVec3 radii{};
     };
     std::array<WheelShape, 4> CurrentWheelShapes() const;
+    // One of them; false, with nothing said, for a wheel that the car lacks.
+    bool ReadCurrentWheelShape(std::size_t index,
+                               const GmIso4 *&pose,
+                               GmVec3 &radii) const;
     ReplayVehicleControlState CurrentControls() const;
     ReplayRaceCameraVehicleState CurrentRaceCameraState() const;
     // The fraction along start..start+delta of the first static collision
@@ -163,12 +184,20 @@ public:
     Phase CurrentPhase() const noexcept;
 
 private:
+    // CaptureRuntimeClone without what is only looked at, which can be old.
+    bool CapturePhysicsClone(RuntimeClone &clone) const;
+    std::optional<RuntimeClone> CapturePhysicsClone() const;
     void EstimateFinishTime(
             const ReplayControlTick &tick,
             std::uint8_t physicsPath,
             RuntimeClone preTickRuntime,
             CTrackManiaRace::RuntimeClone preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
+    bool KeepFinishTick(const ReplayControlTick &tick);
+    bool CaptureFinishTickSnapshot();
+    bool RepeatFinishTicks();
+    void EstimateFinishTimeAfter(const ReplayControlTick &tick);
+    bool BeginPlainTicks();
 
     struct State;
     std::unique_ptr<State> state_;

@@ -1009,6 +1009,11 @@ struct ReplaySimulationSession::Impl {
                         forevervalidator::SimulationBackend::Twin) {}
 
     forevervalidator::SimulationBackend backend;
+    bool RunsOnGpu(void) const noexcept {
+        return backend == forevervalidator::SimulationBackend::Cuda ||
+               backend == forevervalidator::SimulationBackend::Hip ||
+               backend == forevervalidator::SimulationBackend::Vulkan;
+    }
     // SimulationBackend::Twin: `backend` is OptimizedCpu (FV loads the map
     // and runs the prestart); the timeline goes through ExecuteTwinTimeline.
     bool twinRequested = false;
@@ -2026,21 +2031,39 @@ ReplaySimulationTimelineResult ReplaySimulationSession::SimulateTimeline(
                         SelectOptimizedCpuBinary32MathPathForActiveExecution();
         if (binary32MathPath == forevervalidator::simulation::
                                         OptimizedCpuBinary32MathPath::X86Sse2) {
-            for (const ReplayControlTick &tick : controlTicks) {
-                const ReplaySimulationStepExecution execution =
-                        impl->instance.runtime->
-                                StepOptimizedCpuNativeBinary32(tick);
-                if (execution.result != ReplaySimulationRunResult::Success) {
-                    result.result = execution.result;
-                    return result;
+            // The path was chosen for an environment that rounds as it does.
+            Binary32::NativeSqrtScope nativeSqrtScope;
+            ReplaySimulationStepExecution execution;
+            const std::size_t count = controlTicks.size();
+            // The first tick from index on that is observed.
+            std::size_t observed = 0u;
+            for (std::size_t index = 0u; index < count;) {
+                while (observed < count &&
+                       (observed < index || !controlTicks[observed].observe)) {
+                    ++observed;
                 }
-                result.executedRespawnCount +=
-                        execution.respawnExecutedCount;
-
-                if (tick.observe) {
+                const std::size_t ran = impl->instance.runtime->RunPlainTicks(
+                        controlTicks.data() + index,
+                        std::min(observed + 1u, count) - index);
+                index += ran;
+                if (ran == 0u) {
+                    impl->instance.runtime->StepOptimizedCpuNativeBinary32(
+                            controlTicks[index], execution);
+                    if (execution.result !=
+                        ReplaySimulationRunResult::Success) {
+                        result.result = execution.result;
+                        return result;
+                    }
+                    result.executedRespawnCount +=
+                            execution.respawnExecutedCount;
+                    ++index;
+                } else if (index == observed + 1u) {
+                    impl->instance.runtime->ShowPlainTick(execution);
+                }
+                if (index == observed + 1u) {
                     try {
-                        result.observations.push_back(
-                                ObserveReplayTrajectory(execution, tick));
+                        result.observations.push_back(ObserveReplayTrajectory(
+                                execution, controlTicks[observed]));
                     } catch (const std::bad_alloc &) {
                         result.result =
                                 ReplaySimulationRunResult::ObservationAllocationFailed;
@@ -2180,10 +2203,21 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
         const std::vector<ReplayControlTick> &controlTicks,
         std::size_t begin,
         std::size_t count) {
-    ReplaySimulationTimelineResult result;
-    if (!impl->instance.runtime || begin > controlTicks.size() ||
-        count > controlTicks.size() - begin) {
-        return result;
+    if (begin > controlTicks.size() || count > controlTicks.size() - begin) {
+        return {};
+    }
+    return AdvanceIncremental(controlTicks.data() + begin, count, begin);
+}
+
+ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
+        const ReplayControlTick *controlTicks,
+        std::size_t count,
+        std::size_t firstTick) {
+    if (!impl->instance.runtime) {
+        return ReplaySimulationRunResult::InvalidControlTimeline;
+    }
+    if (impl->RunsOnGpu()) {
+        return AdvanceIncremental(controlTicks, count, firstTick).result;
     }
     if (impl->backend == forevervalidator::SimulationBackend::OptimizedCpu) {
         impl->instance.runtime->
@@ -2193,39 +2227,83 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
                         SelectOptimizedCpuBinary32MathPathForActiveExecution();
         if (binary32MathPath == forevervalidator::simulation::
                                         OptimizedCpuBinary32MathPath::X86Sse2) {
-            for (std::size_t index = begin; index < begin + count; ++index) {
+            // The path was chosen for an environment that rounds as it does.
+            Binary32::NativeSqrtScope nativeSqrtScope;
+            std::optional<ReplaySimulationStepExecution> step;
+            for (std::size_t index = 0u; index < count; ++index) {
+                index += impl->instance.runtime->RunPlainTicks(
+                        controlTicks + index, count - index);
+                if (index == count) {
+                    break;
+                }
+                if (!step.has_value()) {
+                    step.emplace();
+                }
+                ReplaySimulationStepExecution &execution = *step;
                 const ReplayControlTick &tick = controlTicks[index];
-                const ReplaySimulationStepExecution execution =
-                        impl->instance.runtime->
-                                StepOptimizedCpuNativeBinary32(tick);
+                impl->instance.runtime->
+                        StepOptimizedCpuNativeBinary32(tick, execution);
                 if (execution.result != ReplaySimulationRunResult::Success) {
-                    result.result = execution.result;
-                    return result;
+                    return execution.result;
                 }
                 impl->instance.incrementalRespawnCount +=
                         execution.respawnExecutedCount;
             }
         } else {
-            for (std::size_t index = begin; index < begin + count; ++index) {
+            for (std::size_t index = 0u; index < count; ++index) {
                 const ReplayControlTick &tick = controlTicks[index];
                 const ReplaySimulationStepExecution execution =
                         impl->instance.runtime->StepOptimizedCpu(tick);
                 if (execution.result != ReplaySimulationRunResult::Success) {
-                    result.result = execution.result;
-                    return result;
+                    return execution.result;
                 }
                 impl->instance.incrementalRespawnCount +=
                         execution.respawnExecutedCount;
             }
         }
-    } else if (impl->backend == forevervalidator::SimulationBackend::Cuda ||
-               impl->backend == forevervalidator::SimulationBackend::Hip ||
-               impl->backend == forevervalidator::SimulationBackend::Vulkan) {
+    } else if (impl->backend ==
+               forevervalidator::SimulationBackend::SpeculativeTicking) {
+        forevervalidator::simulation::CertifySpeculativeTickingForAdvance(
+                *impl->instance.runtime);
+        for (std::size_t index = 0u; index < count; ++index) {
+            const ReplayControlTick &tick = controlTicks[index];
+            const ReplaySimulationStepExecution execution =
+                    forevervalidator::simulation::StepSpeculativeTicking(
+                            *impl->instance.runtime, tick);
+            if (execution.result != ReplaySimulationRunResult::Success) {
+                return execution.result;
+            }
+            impl->instance.incrementalRespawnCount +=
+                    execution.respawnExecutedCount;
+        }
+    } else {
+        for (std::size_t index = 0u; index < count; ++index) {
+            const ReplayControlTick &tick = controlTicks[index];
+            const ReplaySimulationStepExecution execution =
+                    impl->instance.runtime->Step(tick);
+            if (execution.result != ReplaySimulationRunResult::Success) {
+                return execution.result;
+            }
+            impl->instance.incrementalRespawnCount +=
+                    execution.respawnExecutedCount;
+        }
+    }
+    return ReplaySimulationRunResult::Success;
+}
+
+ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
+        const ReplayControlTick *controlTicks,
+        std::size_t count,
+        std::size_t firstTick) {
+    ReplaySimulationTimelineResult result;
+    if (!impl->instance.runtime) {
+        return result;
+    }
+    if (impl->RunsOnGpu()) {
         std::vector<ReplayControlTick> cudaTicks;
         try {
             cudaTicks.assign(
-                    controlTicks.begin() + begin,
-                    controlTicks.begin() + begin + count);
+                    controlTicks, controlTicks + count);
         } catch (const std::bad_alloc &) {
             result.result =
                     ReplaySimulationRunResult::
@@ -2244,42 +2322,17 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
             return impl->Finished(std::move(result));
         }
         return impl->ExecuteCudaTimeline(
-                cudaTicks, impl->incrementalValidationSeed, begin);
-    } else if (impl->backend ==
-               forevervalidator::SimulationBackend::SpeculativeTicking) {
-        forevervalidator::simulation::CertifySpeculativeTickingForAdvance(
-                *impl->instance.runtime);
-        for (std::size_t index = begin; index < begin + count; ++index) {
-            const ReplayControlTick &tick = controlTicks[index];
-            const ReplaySimulationStepExecution execution =
-                    forevervalidator::simulation::StepSpeculativeTicking(
-                            *impl->instance.runtime, tick);
-            if (execution.result != ReplaySimulationRunResult::Success) {
-                result.result = execution.result;
-                return result;
-            }
-            impl->instance.incrementalRespawnCount +=
-                    execution.respawnExecutedCount;
-        }
-    } else {
-        for (std::size_t index = begin; index < begin + count; ++index) {
-            const ReplayControlTick &tick = controlTicks[index];
-            const ReplaySimulationStepExecution execution =
-                    impl->instance.runtime->Step(tick);
-            if (execution.result != ReplaySimulationRunResult::Success) {
-                result.result = execution.result;
-                return result;
-            }
-            impl->instance.incrementalRespawnCount +=
-                    execution.respawnExecutedCount;
-        }
+                cudaTicks, impl->incrementalValidationSeed, firstTick);
+    }
+    result.result = AdvanceTicks(controlTicks, count, firstTick);
+    if (result.result != ReplaySimulationRunResult::Success) {
+        return result;
     }
     result.finishTimeMs = impl->instance.runtime->FinishTimeMs();
     result.finishTime = impl->instance.runtime->FinishTime();
     result.stuntsScore = impl->instance.runtime->StuntsScore();
     result.raceCompleted = result.finishTimeMs.has_value();
     result.executedRespawnCount = impl->instance.incrementalRespawnCount;
-    result.result = ReplaySimulationRunResult::Success;
     return result;
 }
 
@@ -2302,11 +2355,35 @@ GmVec3 ReplaySimulationSession::RecordedPosition() const {
 
 std::optional<ReplaySimulationStateView>
 ReplaySimulationSession::CurrentState() const {
-    if (!impl->instance.runtime) {
-        return std::nullopt;
+    std::optional<ReplaySimulationStateView> view(std::in_place);
+    if (!ReadCurrentState(*view, view->passedCheckpointSlots)) {
+        view.reset();
+        return view;
     }
-    ReplaySimulationStateView result;
-    result.frame = impl->instance.runtime->CurrentFrame();
+    for (std::size_t index = 0u; index < view->wheelShapes.size(); ++index) {
+        ReplaySimulationRuntime::WheelShape &shape = view->wheelShapes[index];
+        const GmIso4 *pose = nullptr;
+        if (ReadCurrentWheelShape(index, pose, shape.radii)) {
+            shape.pose = *pose;
+        }
+    }
+    return view;
+}
+
+bool ReplaySimulationSession::ReadCurrentWheelShape(
+        std::size_t index, const GmIso4 *&pose, GmVec3 &radii) const {
+    return impl->instance.runtime && !impl->RunsOnGpu() &&
+           impl->instance.runtime->ReadCurrentWheelShape(index, pose, radii);
+}
+
+bool ReplaySimulationSession::ReadCurrentState(
+        ReplaySimulationStateValues &result,
+        std::array<std::uint32_t, 32> &passedCheckpointSlots) const {
+    if (!impl->instance.runtime) {
+        return false;
+    }
+    passedCheckpointSlots.fill(0u);
+    impl->instance.runtime->ReadCurrentFrame(result.frame);
     result.controls = impl->instance.runtime->CurrentControls();
     result.race = impl->instance.runtime->RaceProgress();
     result.blockClockMs = impl->instance.runtime->BlockClockMs();
@@ -2315,9 +2392,7 @@ ReplaySimulationSession::CurrentState() const {
         impl->backend != forevervalidator::SimulationBackend::Vulkan) {
         result.acceptedCheckpointEvents = impl->instance.race.AcceptedCheckpointEvents();
         impl->instance.race.PassedCheckpointSlotBits(
-                result.passedCheckpointSlots.data(),
-                result.passedCheckpointSlots.size());
-        result.wheelShapes = impl->instance.runtime->CurrentWheelShapes();
+                passedCheckpointSlots.data(), passedCheckpointSlots.size());
         result.carScale = impl->instance.runtime->CarScale();
         result.car = impl->instance.runtime->CarNumber();
     }
@@ -2325,8 +2400,12 @@ ReplaySimulationSession::CurrentState() const {
         result.contactCheckShapes = impl->instance.runtime->ContactCheckShapes();
         result.contactCheckShapeCount = impl->instance.runtime->ContactCheckShapeCount();
         result.contactCheckBodies = impl->instance.runtime->ContactCheckBodies();
+    } else {
+        result.contactCheckShapes.clear();
+        result.contactCheckShapeCount = 0u;
+        result.contactCheckBodies.clear();
     }
-    result.finishTimeMs = impl->instance.runtime->FinishTimeMs();
+    impl->instance.runtime->ReadFinishTimeMs(result.finishTimeMs);
     result.finishTime = impl->instance.runtime->FinishTime();
     result.stuntsScore = impl->instance.runtime->StuntsScore();
     result.respawnCount = impl->instance.incrementalRespawnCount;
@@ -2364,7 +2443,7 @@ ReplaySimulationSession::CurrentState() const {
     result.wheelContact = condition.wheelGroundContact;
     result.wheelSliding = condition.wheelSliding;
     result.wheelSurface = condition.wheelSurface;
-    return result;
+    return true;
 }
 
 

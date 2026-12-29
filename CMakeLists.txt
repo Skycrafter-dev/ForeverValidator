@@ -8,6 +8,20 @@ option(FOREVERVALIDATOR_BUILD_TESTS "Build ForeverValidator public tests" OFF)
 option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
        "Enable interprocedural optimization (GCC LTO, Clang ThinLTO) in Release builds"
        ON)
+option(FOREVERVALIDATOR_CLANG_CL_PRECISE_FP
+       "clang-cl: /fp:precise without contraction, the float rules of the Linux builds, instead of /fp:strict"
+       OFF)
+set(FOREVERVALIDATOR_PROFILE "OFF" CACHE STRING
+    "Profile feedback in Release builds: GENERATE builds a binary that records what it runs, USE optimizes for that record")
+set_property(CACHE FOREVERVALIDATOR_PROFILE PROPERTY STRINGS OFF GENERATE USE)
+set(FOREVERVALIDATOR_PROFILE_DIR "${CMAKE_BINARY_DIR}/profile" CACHE PATH
+    "Folder of the recorded profile")
+set(FOREVERVALIDATOR_PROFILE_PACKS "" CACHE PATH
+    "Packs folder of the game for the target forevervalidator-profile-train")
+set(FOREVERVALIDATOR_PROFILE_REPLAYS "" CACHE STRING
+    "Folders or .Replay.Gbx files to train with, ; between them")
+set(FOREVERVALIDATOR_PROFILE_COUNT "12" CACHE STRING
+    "Replays taken from each training folder")
 option(FOREVERVALIDATOR_ENABLE_CUDA
        "Build the optional NVIDIA CUDA simulation backend" OFF)
 option(FOREVERVALIDATOR_ENABLE_HIP
@@ -89,6 +103,17 @@ elseif(FOREVERVALIDATOR_ENABLE_RELEASE_IPO)
         "non-IPO build")
 endif()
 
+set(FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS "")
+set(FOREVERVALIDATOR_PROFILE_LINK_OPTIONS "")
+if(FOREVERVALIDATOR_PROFILE STREQUAL "GENERATE" OR
+   FOREVERVALIDATOR_PROFILE STREQUAL "USE")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/profile_feedback.cmake")
+elseif(FOREVERVALIDATOR_PROFILE)
+    message(FATAL_ERROR
+        "FOREVERVALIDATOR_PROFILE must be OFF, GENERATE or USE, not "
+        "\"${FOREVERVALIDATOR_PROFILE}\"")
+endif()
+
 file(GLOB_RECURSE FOREVERVALIDATOR_CORE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/format/*.cpp"
@@ -115,8 +140,16 @@ function(forevervalidator_configure_target target)
     if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR MSVC)
         target_compile_options(${target} PRIVATE
             "$<$<COMPILE_LANGUAGE:CXX>:/W4>"
-            "$<$<COMPILE_LANGUAGE:CXX>:/wd4996>"
-            "$<$<COMPILE_LANGUAGE:CXX>:/fp:strict>")
+            "$<$<COMPILE_LANGUAGE:CXX>:/wd4996>")
+        if(FOREVERVALIDATOR_CLANG_CL_PRECISE_FP AND
+           CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(${target} PRIVATE
+                "$<$<COMPILE_LANGUAGE:CXX>:/fp:precise>"
+                "$<$<COMPILE_LANGUAGE:CXX>:/clang:-ffp-contract=off>")
+        else()
+            target_compile_options(${target} PRIVATE
+                "$<$<COMPILE_LANGUAGE:CXX>:/fp:strict>")
+        endif()
     else()
         target_compile_options(${target} PRIVATE
             "$<$<COMPILE_LANGUAGE:CXX>:-Wall>"
@@ -126,6 +159,15 @@ function(forevervalidator_configure_target target)
             "$<$<COMPILE_LANGUAGE:CXX>:-frandom-seed=forevervalidator>"
             "$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.>")
     endif()
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS)
+        target_compile_options(${target} PRIVATE
+            "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:${option}>")
+    endforeach()
+    # Whatever links the libraries needs these too.
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_LINK_OPTIONS)
+        target_link_options(${target} PUBLIC
+            "$<$<CONFIG:Release>:${option}>")
+    endforeach()
 endfunction()
 
 add_library(forevervalidator_core STATIC ${FOREVERVALIDATOR_CORE_SOURCES})
@@ -547,6 +589,35 @@ if(FOREVERVALIDATOR_BUILD_CLI)
     endif()
 endif()
 
+if(FOREVERVALIDATOR_PROFILE STREQUAL "GENERATE")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/profile_training_target.cmake")
+endif()
+
+option(FOREVERVALIDATOR_BUILD_SEARCH_BENCH
+       "Build forevervalidator-search-bench: the speed of the optimized CPU as a search uses it" OFF)
+if(FOREVERVALIDATOR_BUILD_SEARCH_BENCH)
+    find_package(Threads REQUIRED)
+    add_executable(forevervalidator-search-bench
+        tools/search_bench/search_bench.cpp)
+    target_link_libraries(forevervalidator-search-bench PRIVATE
+        forevervalidator_native
+        forevervalidator_core
+        Threads::Threads)
+    if(WIN32)
+        # What a static OpenSSL needs.
+        target_link_libraries(forevervalidator-search-bench PRIVATE
+            ws2_32 gdi32 crypt32)
+    endif()
+    if(MINGW)
+        target_link_options(forevervalidator-search-bench PRIVATE -static)
+    endif()
+    forevervalidator_configure_target(forevervalidator-search-bench)
+    if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
+        set_property(TARGET forevervalidator-search-bench PROPERTY
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
+endif()
+
 # Experimental twin engine (docs/twin/integration.md): twin libraries, the
 # "twin" backend in forevervalidator_core, experimental/twin.h, CTest tests.
 option(FOREVERVALIDATOR_BUILD_TWIN
@@ -769,6 +840,20 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
     set_tests_properties(forevervalidator-sandbox-copies PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-many-ticks-tests
+        tests/many_ticks_tests.cpp)
+    target_link_libraries(forevervalidator-many-ticks-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-many-ticks-tests)
+    target_include_directories(forevervalidator-many-ticks-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    foreach(replay recorded-countdown reloaded-state stunts-late-finish)
+        add_test(NAME forevervalidator-many-ticks-${replay}
+                 COMMAND forevervalidator-many-ticks-tests
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays/${replay}.Replay.Gbx")
+        set_tests_properties(forevervalidator-many-ticks-${replay} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
@@ -835,10 +920,73 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-optimized-cpu-contact-tests)
     # (the instruction set is chosen once for a process)
-    foreach(instructions avx2 avx sse2 scalar)
+    foreach(instructions avx512 avx2 avx sse2 scalar)
         add_test(NAME forevervalidator-optimized-cpu-contacts-${instructions}
                  COMMAND forevervalidator-optimized-cpu-contact-tests)
         set_tests_properties(forevervalidator-optimized-cpu-contacts-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
+    add_executable(forevervalidator-optimized-cpu-kernel-near-search-tests
+        tests/optimized_cpu_near_search_tests.cpp)
+    target_include_directories(
+        forevervalidator-optimized-cpu-kernel-near-search-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-optimized-cpu-kernel-near-search-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-optimized-cpu-kernel-near-search-tests)
+    foreach(instructions avx512 avx2 avx sse2)
+        add_test(NAME forevervalidator-optimized-cpu-near-search-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-kernel-near-search-tests)
+        set_tests_properties(
+            forevervalidator-optimized-cpu-near-search-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
+    add_executable(forevervalidator-optimized-cpu-kernel-near-scene-tests
+        tests/optimized_cpu_near_scene_tests.cpp)
+    target_include_directories(
+        forevervalidator-optimized-cpu-kernel-near-scene-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-optimized-cpu-kernel-near-scene-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-optimized-cpu-kernel-near-scene-tests)
+    foreach(instructions avx512 avx2 avx sse2)
+        add_test(NAME forevervalidator-optimized-cpu-near-scene-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-kernel-near-scene-tests)
+        set_tests_properties(
+            forevervalidator-optimized-cpu-near-scene-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
+    add_executable(forevervalidator-optimized-cpu-kernel-shape-places-tests
+        tests/optimized_cpu_shape_places_tests.cpp)
+    target_include_directories(
+        forevervalidator-optimized-cpu-kernel-shape-places-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-optimized-cpu-kernel-shape-places-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-optimized-cpu-kernel-shape-places-tests)
+    add_test(NAME forevervalidator-optimized-cpu-shape-places
+             COMMAND forevervalidator-optimized-cpu-kernel-shape-places-tests)
+
+    add_executable(forevervalidator-optimized-cpu-box-edge-tests
+        tests/optimized_cpu_box_edge_tests.cpp)
+    target_include_directories(forevervalidator-optimized-cpu-box-edge-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-optimized-cpu-box-edge-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-optimized-cpu-box-edge-tests)
+    foreach(instructions avx512 avx2 avx sse2 scalar)
+        add_test(NAME forevervalidator-optimized-cpu-box-edges-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-box-edge-tests)
+        set_tests_properties(forevervalidator-optimized-cpu-box-edges-${instructions}
             PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
     endforeach()
 

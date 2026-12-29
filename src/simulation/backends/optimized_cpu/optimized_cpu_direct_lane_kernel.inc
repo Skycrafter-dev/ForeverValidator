@@ -78,37 +78,55 @@ FV_PACKET_INLINE bool DirectLaneBoxValuesAreBounded(
     return V8_movemask_epi8(bounded) == -1;
 }
 
+// Four floats at each of eight places, by place.
+FV_PACKET_INLINE void DirectLaneTranspose(
+        const std::array<const float *, EllipsoidPacketWidth> &places,
+        V8F (&values)[4u]) noexcept {
+    const V8F a = V8_loadu2_ps(places[0u], places[4u]);
+    const V8F b = V8_loadu2_ps(places[1u], places[5u]);
+    const V8F c = V8_loadu2_ps(places[2u], places[6u]);
+    const V8F d = V8_loadu2_ps(places[3u], places[7u]);
+    const V8F lowAb = V8_unpacklo_ps(a, b);
+    const V8F lowCd = V8_unpacklo_ps(c, d);
+    const V8F highAb = V8_unpackhi_ps(a, b);
+    const V8F highCd = V8_unpackhi_ps(c, d);
+    values[0u] = V8_movelh_ps(lowAb, lowCd);
+    values[1u] = V8_movehl_ps(lowAb, lowCd);
+    values[2u] = V8_movelh_ps(highAb, highCd);
+    values[3u] = V8_movehl_ps(highAb, highCd);
+}
+
+// The boxes of the star's lanes in the world; false if the packed arithmetic
+// may leave another floating status than the ordinary one.
 FV_DIRECT_LANE_TARGET
-std::size_t CollectDirectLaneStarTraversalLanesPacked(
+bool DirectLaneStarBoundsPacked(
         const GmIso4 &rootLocation,
         const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
-        EllipsoidPacketTraversalLanes *lanes) {
-    const auto *planNodes = movingPlan.NodeData();
+        forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
+                *bounds) noexcept {
     const auto *planLanes = movingPlan.LaneData();
-    alignas(32) float sourceCenterX[EllipsoidPacketWidth];
-    alignas(32) float sourceCenterY[EllipsoidPacketWidth];
-    alignas(32) float sourceCenterZ[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfX[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfY[EllipsoidPacketWidth];
-    alignas(32) float sourceHalfZ[EllipsoidPacketWidth];
+    std::array<const float *, EllipsoidPacketWidth> places;
     for (std::size_t laneIndex = 0u;
          laneIndex < EllipsoidPacketWidth;
          ++laneIndex) {
-        const GmBoxAligned &source = planLanes[laneIndex].tree->Box();
-        sourceCenterX[laneIndex] = source.center.x;
-        sourceCenterY[laneIndex] = source.center.y;
-        sourceCenterZ[laneIndex] = source.center.z;
-        sourceHalfX[laneIndex] = source.halfExtents.x;
-        sourceHalfY[laneIndex] = source.halfExtents.y;
-        sourceHalfZ[laneIndex] = source.halfExtents.z;
+        places[laneIndex] = reinterpret_cast<const float *>(
+                &planLanes[laneIndex].tree->Box());
     }
-
-    const V8F centerX = V8_load_ps(sourceCenterX);
-    const V8F centerY = V8_load_ps(sourceCenterY);
-    const V8F centerZ = V8_load_ps(sourceCenterZ);
-    const V8F halfX = V8_load_ps(sourceHalfX);
-    const V8F halfY = V8_load_ps(sourceHalfY);
-    const V8F halfZ = V8_load_ps(sourceHalfZ);
+    // The center, then the half extents.
+    static_assert(sizeof(GmBoxAligned) == 6u * sizeof(float));
+    V8F first[4u];
+    V8F last[4u];
+    DirectLaneTranspose(places, first);
+    for (const float *&place : places) {
+        place += 2;
+    }
+    DirectLaneTranspose(places, last);
+    const V8F centerX = first[0u];
+    const V8F centerY = first[1u];
+    const V8F centerZ = first[2u];
+    const V8F halfX = first[3u];
+    const V8F halfY = last[2u];
+    const V8F halfZ = last[3u];
     if (!DirectLaneBoxValuesAreBounded(
                 centerX,
                 centerY,
@@ -116,7 +134,7 @@ std::size_t CollectDirectLaneStarTraversalLanesPacked(
                 halfX,
                 halfY,
                 halfZ)) {
-        return 0u;
+        return false;
     }
     const GmMat3 &rotation = rootLocation.rotation;
 
@@ -148,45 +166,11 @@ std::size_t CollectDirectLaneStarTraversalLanesPacked(
             halfX, halfY, halfZ,
             rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
 
-    V8_store_ps(sourceCenterX, transformedCenterX);
-    V8_store_ps(sourceCenterY, transformedCenterY);
-    V8_store_ps(sourceCenterZ, transformedCenterZ);
-    V8_store_ps(sourceHalfX, transformedHalfX);
-    V8_store_ps(sourceHalfY, transformedHalfY);
-    V8_store_ps(sourceHalfZ, transformedHalfZ);
-
-    for (std::size_t laneIndex = 0u;
-         laneIndex < EllipsoidPacketWidth;
-         ++laneIndex) {
-        const OptimizedCpuMovingEllipsoidPacketPlan::Lane &planLane =
-                planLanes[laneIndex];
-        const OptimizedCpuMovingEllipsoidPacketPlan::Node &node =
-                planNodes[laneIndex + 1u];
-        GmIso4 location = node.usesLocalTransform
-                ? node.tree->LocalIso()
-                : rootLocation;
-        if (node.usesLocalTransform) {
-            location.Mult(rootLocation);
-        }
-        const GmBoxAligned bounds = {
-            {
-                sourceCenterX[laneIndex],
-                sourceCenterY[laneIndex],
-                sourceCenterZ[laneIndex],
-            },
-            {
-                sourceHalfX[laneIndex],
-                sourceHalfY[laneIndex],
-                sourceHalfZ[laneIndex],
-            },
-        };
-        lanes->ConstructAt(
-                laneIndex,
-                planLane.tree,
-                planLane.surface,
-                location,
-                bounds,
-                planLane.temporalSlotOrdinal);
-    }
-    return EllipsoidPacketWidth;
+    V8_store_ps(bounds->centerX, transformedCenterX);
+    V8_store_ps(bounds->centerY, transformedCenterY);
+    V8_store_ps(bounds->centerZ, transformedCenterZ);
+    V8_store_ps(bounds->extentX, transformedHalfX);
+    V8_store_ps(bounds->extentY, transformedHalfY);
+    V8_store_ps(bounds->extentZ, transformedHalfZ);
+    return true;
 }

@@ -58,8 +58,8 @@ void CTrackManiaRace::ConfigureReplayStuntsSimulation(
     replayStuntsTimeLimitMs_ = timeLimitMs;
     replayStuntsRaceStartTimeMs_ = UINT32_MAX;
     replayStuntState_ = {};
-    replayStuntInputHistorySize_ = 0u;
-    replayStuntLocationHistorySize_ = 0u;
+    replayStuntInputHistory_.Clear();
+    replayStuntLocationHistory_.Clear();
     replayStuntPreviousLocation_.SetIdentity();
     replayStuntTakeoffLocation_.SetIdentity();
     replayStuntPreviousLandingTick_ = UINT32_MAX;
@@ -87,35 +87,11 @@ void CTrackManiaRace::PushReplayStuntInputSnapshot() {
     ReplayStuntInputSnapshot snapshot;
     snapshot.tickTimeMs = replayStuntState_.tickTimeMs;
     snapshot.lastChangeTimeMs = replayStuntState_.inputLastChangeTimeMs;
-    if (replayStuntInputHistorySize_ ==
-        replayStuntInputHistory_.size()) {
-        for (std::size_t index = 1u;
-             index < replayStuntInputHistory_.size();
-             ++index) {
-            replayStuntInputHistory_[index - 1u] =
-                    replayStuntInputHistory_[index];
-        }
-        replayStuntInputHistory_.back() = snapshot;
-    } else {
-        replayStuntInputHistory_[replayStuntInputHistorySize_++] = snapshot;
-    }
+    replayStuntInputHistory_.Push(snapshot);
 }
 
 void CTrackManiaRace::PushReplayStuntVehicleLocation() {
-    if (replayStuntLocationHistorySize_ ==
-        replayStuntLocationHistory_.size()) {
-        for (std::size_t index = 1u;
-             index < replayStuntLocationHistory_.size();
-             ++index) {
-            replayStuntLocationHistory_[index - 1u] =
-                    replayStuntLocationHistory_[index];
-        }
-        replayStuntLocationHistory_.back() =
-                replayStuntState_.vehicleLocation;
-    } else {
-        replayStuntLocationHistory_[replayStuntLocationHistorySize_++] =
-                replayStuntState_.vehicleLocation;
-    }
+    replayStuntLocationHistory_.Push(replayStuntState_.vehicleLocation);
 }
 
 int CTrackManiaRace::IsReverseLanding(void) {
@@ -192,7 +168,7 @@ int CTrackManiaRace::IsMasterJump(
             static_cast<u32>(endTimeMs) +
             replayStuntState_.inputQueryTimeOffsetMs;
     const ReplayStuntInputSnapshot *selected = nullptr;
-    for (std::size_t index = replayStuntInputHistorySize_;
+    for (std::size_t index = replayStuntInputHistory_.Size();
          index != 0u;
          --index) {
         const ReplayStuntInputSnapshot &candidate =
@@ -221,8 +197,8 @@ void CTrackManiaRace::ResetStunts(void) {
     replayStuntMasterJump_ = false;
     replayStuntBadLanding_ = false;
     replayStuntLandingDirection_ = 0.0f;
-    if (replayStuntLocationHistorySize_ != 0u) {
-        replayStuntPreviousLocation_ = replayStuntLocationHistory_.front();
+    if (replayStuntLocationHistory_.Size() != 0u) {
+        replayStuntPreviousLocation_ = replayStuntLocationHistory_[0u];
     } else if (replayStuntStateAvailable_) {
         replayStuntPreviousLocation_ = replayStuntState_.vehicleLocation;
     } else {

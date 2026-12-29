@@ -3,20 +3,13 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <new>
 #include <utility>
 
 #include "engine/core/binary32_math.h"
 #include "engine/core/func_keys_real.h"
-#include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
-
-#if (defined(__i386__) || defined(__x86_64__)) && \
-        (defined(__GNUC__) || defined(__clang__))
-#define FV_COMPILED_CURVE_X86_SSE2 1
-#include <emmintrin.h>
-#else
-#define FV_COMPILED_CURVE_X86_SSE2 0
-#endif
 
 namespace forevervalidator::simulation {
 namespace {
@@ -45,16 +38,6 @@ private:
     bool captured_ = false;
 };
 
-float ExactNativeFromDouble(double value) noexcept {
-    return OptimizedCpuBinary32FromDoubleX86Sse2(value);
-}
-
-std::uint32_t FloatBits(float value) noexcept {
-    std::uint32_t bits = 0u;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
-}
-
 struct CompiledBound {
     float value = 0.0f;
     bool raisesInexact = false;
@@ -74,31 +57,6 @@ CompiledBound BuildBound(float position, bool upper) noexcept {
     };
 }
 
-float ExactSpeedInput(float speed) noexcept {
-    const std::uint32_t magnitude = FloatBits(speed) & 0x7fffffffu;
-    const double converted =
-            static_cast<double>(speed) * static_cast<double>(3.6f);
-    if (magnitude != 0u && magnitude < 0x00800000u) {
-        return Binary32::FromDouble(converted);
-    }
-    return ExactNativeFromDouble(converted);
-}
-
-#if FV_COMPILED_CURVE_X86_SSE2
-__attribute__((target("sse2")))
-void RaiseInexactStatus(void) noexcept {
-    constexpr unsigned int InexactStatus = 0x20u;
-    const unsigned int current = _mm_getcsr();
-    if ((current & InexactStatus) == 0u) {
-        _mm_setcsr(current | InexactStatus);
-    }
-}
-#else
-void RaiseInexactStatus(void) noexcept {
-    std::feraiseexcept(FE_INEXACT);
-}
-#endif
-
 }  // namespace
 
 bool OptimizedCpuCompiledTuningCurve::TryBuild(
@@ -114,14 +72,10 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
         rebuilt.sourceStorageRevision_ = curve.StorageRevision();
         rebuilt.interpolation_ =
                 static_cast<unsigned>(curve.Interpolation());
+        const bool isConstant =
+                curve.Interpolation() == CFuncKeysReal::Constant;
         const std::size_t count = curve.KeyCount();
-        rebuilt.positions_.resize(count);
-        rebuilt.values_.resize(count);
-        rebuilt.lowerBounds_.resize(count);
-        rebuilt.upperBounds_.resize(count);
-        rebuilt.lowerRaisesInexact_.resize(count);
-        rebuilt.upperRaisesInexact_.resize(count);
-        rebuilt.orderedLookupRaisesInexact_.resize(count);
+        rebuilt.keyCount_ = count;
         rebuilt.positionsAreNondecreasing_ = true;
         for (std::size_t index = 0u; index < count; ++index) {
             const float position = curve.XAt(index);
@@ -129,36 +83,67 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
                 Clear();
                 return false;
             }
-            rebuilt.positions_[index] = position;
-            rebuilt.values_[index] = curve.ValueAt(index);
-            const CompiledBound lower = BuildBound(position, false);
-            const CompiledBound upper = BuildBound(position, true);
-            rebuilt.lowerBounds_[index] = lower.value;
-            rebuilt.upperBounds_[index] = upper.value;
-            rebuilt.lowerRaisesInexact_[index] = lower.raisesInexact;
-            rebuilt.upperRaisesInexact_[index] = upper.raisesInexact;
-            if (index != 0u &&
-                rebuilt.positions_[index - 1u] > position) {
+            if (index != 0u && curve.XAt(index - 1u) > position) {
                 rebuilt.positionsAreNondecreasing_ = false;
             }
         }
-        if (count >= 2u) {
-            rebuilt.lowerClampRaisesInexact_ =
-                    rebuilt.lowerRaisesInexact_.front() != 0u;
-            rebuilt.upperClampRaisesInexact_ =
-                    rebuilt.lowerClampRaisesInexact_ ||
-                    rebuilt.upperRaisesInexact_.back() != 0u;
-            bool raisesInexact = rebuilt.upperClampRaisesInexact_;
-            for (std::size_t index = 0u;
-                 index + 1u < count;
-                 ++index) {
-                raisesInexact = raisesInexact ||
-                        rebuilt.lowerRaisesInexact_[index] != 0u ||
-                        rebuilt.upperRaisesInexact_[index + 1u] != 0u;
-                rebuilt.orderedLookupRaisesInexact_[index] =
-                        raisesInexact ? 1u : 0u;
-            }
+        if (count != 0u) {
+            rebuilt.onlyValue_ = curve.ValueAt(0u);
         }
+        if (count >= 2u) {
+            const CompiledBound lowest = BuildBound(curve.XAt(0u), false);
+            const CompiledBound highest =
+                    BuildBound(curve.XAt(count - 1u), true);
+            constexpr float Infinity =
+                    std::numeric_limits<float>::infinity();
+            // The lowest bound itself belongs to the first key.
+            const float belowLowest = std::nextafter(lowest.value, -Infinity);
+            bool raisesInexact =
+                    lowest.raisesInexact || highest.raisesInexact;
+            rebuilt.intervals_.resize(count + 1u);
+            Interval &before = rebuilt.intervals_.front();
+            before.above = -Infinity;
+            before.upTo = belowLowest;
+            before.value = curve.ValueAt(0u);
+            before.raisesInexact = lowest.raisesInexact;
+            Interval &after = rebuilt.intervals_.back();
+            after.above = highest.value;
+            after.upTo = std::numeric_limits<float>::max();
+            after.value = curve.ValueAt(count - 1u);
+            after.raisesInexact = raisesInexact;
+            float above = belowLowest;
+            for (std::size_t index = 0u; index + 1u < count; ++index) {
+                const CompiledBound upper =
+                        BuildBound(curve.XAt(index + 1u), true);
+                raisesInexact = raisesInexact ||
+                        BuildBound(curve.XAt(index), false).raisesInexact ||
+                        upper.raisesInexact;
+                Interval &interval = rebuilt.intervals_[index + 1u];
+                interval.above = above;
+                interval.upTo = upper.value;
+                interval.position = curve.XAt(index);
+                interval.span = curve.XAt(index + 1u) - curve.XAt(index);
+                interval.value = curve.ValueAt(index);
+                interval.nextValue = curve.ValueAt(index + 1u);
+                interval.isFlat = isConstant ||
+                        !(std::fabs(interval.span) >= CurveKeyEpsilon);
+                if (interval.isFlat && !isConstant) {
+                    const float blend = 0.0f;
+                    interval.value = (1.0f - blend) * interval.value +
+                                     blend * interval.nextValue;
+                }
+                interval.raisesInexact = raisesInexact;
+                above = upper.value;
+            }
+            rebuilt.isSearchable_ = rebuilt.positionsAreNondecreasing_;
+        } else if (count == 1u) {
+            // A single key holds everywhere.
+            Interval &everywhere = rebuilt.current_;
+            everywhere.above = -std::numeric_limits<float>::infinity();
+            everywhere.upTo = std::numeric_limits<float>::max();
+            everywhere.value = rebuilt.onlyValue_;
+        }
+        rebuilt.isNeverNegative_ = rebuilt.HasNoNegativeValue();
         *this = std::move(rebuilt);
         return true;
     } catch (const std::bad_alloc &) {
@@ -168,19 +153,16 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
 }
 
 void OptimizedCpuCompiledTuningCurve::Clear(void) noexcept {
+    current_ = {};
     source_ = nullptr;
-    positions_.clear();
-    values_.clear();
-    lowerBounds_.clear();
-    upperBounds_.clear();
-    lowerRaisesInexact_.clear();
-    upperRaisesInexact_.clear();
-    orderedLookupRaisesInexact_.clear();
+    intervals_.clear();
     sourceStorageRevision_ = 0u;
+    keyCount_ = 0u;
     interpolation_ = 0u;
+    onlyValue_ = 0.0f;
+    isSearchable_ = false;
     positionsAreNondecreasing_ = false;
-    lowerClampRaisesInexact_ = false;
-    upperClampRaisesInexact_ = false;
+    isNeverNegative_ = false;
 }
 
 bool OptimizedCpuCompiledTuningCurve::IsFor(
@@ -190,108 +172,111 @@ bool OptimizedCpuCompiledTuningCurve::IsFor(
            interpolation_ == static_cast<unsigned>(curve.Interpolation());
 }
 
-OptimizedCpuCompiledTuningCurve::Lookup
-OptimizedCpuCompiledTuningCurve::LookupFor(float input) const
-        noexcept {
-    const std::size_t count = positions_.size();
-    if (count == 0u) {
-        return {};
+float OptimizedCpuCompiledTuningCurve::EvaluateElsewhere(
+        float input) const noexcept {
+    const std::uint32_t magnitude = Magnitude(input);
+    if (!isSearchable_ ||
+        (magnitude != 0u &&
+         (magnitude < SmallestNormal || magnitude >= InfinityBits))) {
+        return EvaluateUncommon(input);
     }
-
-    Lookup result;
-    if (count == 1u) {
-        result.clamped = true;
-        return result;
-    }
-    if (input < lowerBounds_.front()) {
-        result.raisesInexact = lowerClampRaisesInexact_;
-        result.clamped = true;
-        return result;
-    }
-    if (input > upperBounds_.back()) {
-        result.index = count - 1u;
-        result.raisesInexact = upperClampRaisesInexact_;
-        result.clamped = true;
-        return result;
-    }
-
-    std::size_t first = 1u;
-    std::size_t last = count;
+    // Every other input belongs to one interval.
+    std::size_t first = 0u;
+    std::size_t last = intervals_.size() - 1u;
     while (first < last) {
         const std::size_t middle = first + (last - first) / 2u;
-        if (input <= upperBounds_[middle]) {
+        if (input <= intervals_[middle].upTo) {
             last = middle;
         } else {
             first = middle + 1u;
         }
     }
-    result.index = first - 1u;
-    result.raisesInexact =
-            orderedLookupRaisesInexact_[result.index] != 0u;
+    current_ = intervals_[first];
+    return Evaluate(input);
+}
+
+float OptimizedCpuCompiledTuningCurve::Evaluate(
+        float input, Piece &piece) const noexcept {
+    const float result = Evaluate(input);
+    if (!(input > current_.above) || !(input <= current_.upTo)) {
+        piece = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        return result;
+    }
+    piece = {current_.above, current_.upTo,  current_.position,
+             current_.span,  current_.value, current_.nextValue};
+    if (current_.isFlat) {
+        // Whatever the input, b is zero and the value stays.
+        piece.position = -std::numeric_limits<float>::max();
+        piece.span = std::numeric_limits<float>::infinity();
+        piece.nextValue = -0.0f;
+    }
     return result;
 }
 
-void OptimizedCpuCompiledTuningCurve::PreserveStatus(
-        const Lookup &lookup) noexcept {
-    if (lookup.raisesInexact) {
-        RaiseInexactStatus();
+bool OptimizedCpuCompiledTuningCurve::HasNoNegativeValue(void) const noexcept {
+    const auto isPlain = [](float value) {
+        return std::isfinite(value) && !(value == 0.0f && std::signbit(value));
+    };
+    if (!isSearchable_) {
+        return keyCount_ == 1u && isPlain(onlyValue_) && onlyValue_ >= 0.0f;
     }
+    for (const Interval &interval : intervals_) {
+        if (!isPlain(interval.value) || !isPlain(interval.nextValue)) {
+            return false;
+        }
+        if (interval.upTo < 0.0f) {
+            continue;
+        }
+        if (interval.isFlat) {
+            if (!(interval.value >= 0.0f)) {
+                return false;
+            }
+            continue;
+        }
+        // On a line the ends tell it, which lie a little beyond the keys.
+        const float start = interval.above < 0.0f ? 0.0f : interval.above;
+        for (const float input : {start, interval.upTo}) {
+            const float blend = (input - interval.position) / interval.span;
+            if (!((1.0f - blend) * interval.value +
+                          blend * interval.nextValue >= 0.0f)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
-float OptimizedCpuCompiledTuningCurve::Evaluate(float input) const noexcept {
-    const std::uint32_t magnitude = FloatBits(input) & 0x7fffffffu;
+void OptimizedCpuCompiledTuningCurve::RaiseInexactStatus(void) noexcept {
+    std::feraiseexcept(FE_INEXACT);
+}
+
+float OptimizedCpuCompiledTuningCurve::ConvertSubnormal(
+        double converted) noexcept {
+    return Binary32::FromDouble(converted);
+}
+
+float OptimizedCpuCompiledTuningCurve::EvaluateUncommon(
+        float input) const noexcept {
+    const std::uint32_t magnitude = Magnitude(input);
     const bool orderedFastInput = positionsAreNondecreasing_ &&
             (magnitude == 0u ||
-             (magnitude >= 0x00800000u &&
-              magnitude < 0x7f800000u));
+             (magnitude >= SmallestNormal && magnitude < InfinityBits));
     if (source_ != nullptr && !orderedFastInput) {
         unsigned long keyIndex = 0ul;
-        return source_->GetValue(input, &keyIndex);
+        unsigned long nextKeyIndex = 1ul;
+        float blend = 0.0f;
+        float value = input;
+        source_->GetRealAt(
+                input,
+                value,
+                keyIndex,
+                nextKeyIndex,
+                blend,
+                source_->Interpolation(),
+                1);
+        return value;
     }
-    const std::size_t count = positions_.size();
-    if (count == 0u) {
-        return 0.0f;
-    }
-
-    const Lookup lookup = LookupFor(input);
-    PreserveStatus(lookup);
-    const std::size_t keyIndex = lookup.index;
-    const std::size_t nextKeyIndex = keyIndex + 1u < count
-            ? keyIndex + 1u
-            : 0u;
-    const std::size_t effectiveNext = lookup.clamped
-            ? keyIndex
-            : nextKeyIndex;
-
-    float blend = 0.0f;
-    if (keyIndex != effectiveNext) {
-        const float x0 = positions_[keyIndex];
-        const float span = positions_[effectiveNext] - x0;
-        blend = std::fabs(span) >= CurveKeyEpsilon
-                ? (input - x0) / span
-                : 0.0f;
-    }
-    if (keyIndex == effectiveNext ||
-        interpolation_ == static_cast<unsigned>(CFuncKeysReal::Constant)) {
-        return values_[keyIndex];
-    }
-
-    const float value0 = values_[keyIndex];
-    const float value1 = values_[effectiveNext];
-    return (1.0f - blend) * value0 + blend * value1;
-}
-
-float OptimizedCpuCompiledTuningCurve::ConvertSpeedToKmh(float speed)
-        noexcept {
-    return ExactSpeedInput(speed);
-}
-
-float OptimizedCpuCompiledTuningCurve::EvaluateSpeed(float speed) const
-        noexcept {
-    const float kilometersPerHour = ConvertSpeedToKmh(speed);
-    return Evaluate(kilometersPerHour);
+    return keyCount_ == 0u ? 0.0f : onlyValue_;
 }
 
 }  // namespace forevervalidator::simulation
-
-#undef FV_COMPILED_CURVE_X86_SSE2

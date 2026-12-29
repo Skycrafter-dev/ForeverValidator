@@ -3,30 +3,6 @@
 #include "engine/scene/scene_vehicle_car_internal.h"
 using namespace SceneVehicleCarDynamics;
 
-int CSceneVehicleCar::AreAllWheelsAirborne() {
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    if (wheel->realTimeState.contactPresent) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
-void CSceneVehicleCar::ClampEngineInput() {
-  float memory = engine.engineInputMemory;
-  float maxInput = engine.engineInputMax;
-  float clamped = 0.0f;
-  if (!(memory <= 0.0f)) {
-    clamped = memory;
-    if (!(maxInput > memory)) {
-      clamped = maxInput;
-    }
-  }
-  engine.engineInputMemory = clamped;
-}
-
 float CSceneVehicleCar::TransmissionWeightedSpeed() {
   float speedSq = gearedDrive.localSpeed.z * gearedDrive.localSpeed.z +
                   LegacyEngineWeightedSpeedXScale * gearedDrive.localSpeed.x *
@@ -340,32 +316,6 @@ void CSceneVehicleCar::UpdateWheelVisualState(
   wheel.realTimeState.targetVisualSteerAngle = wheelVisualSteerAngle;
   WheelUpdateSpeedFromVehicleSpeed(wheel, vehicleForwardSpeed, dt);
   wheel.realTimeState.Integrate(dt);
-}
-
-void CSceneVehicleCar::UpdateCurrentSteering(CSceneVehicleCarTuning *tuning,
-                                             float dt) {
-  if (tuning->steering.slewRate <= 0.0f) {
-    controls.currentSteering = controls.steeringControl;
-    return;
-  }
-
-  float direction = -1.0f;
-  if (controls.currentSteering - controls.steeringControl < 0.0f) {
-    direction = 1.0f;
-  }
-
-  float candidate =
-      tuning->steering.slewRate * direction * dt + controls.currentSteering;
-  float next = candidate;
-  if (controls.steeringControl <= controls.currentSteering) {
-    if (controls.steeringControl > candidate) {
-      next = controls.steeringControl;
-    }
-  } else if (controls.steeringControl < candidate) {
-    next = controls.steeringControl;
-  }
-
-  controls.currentSteering = next;
 }
 
 void CSceneVehicleCar::IntegrateVehicle(float dt) {

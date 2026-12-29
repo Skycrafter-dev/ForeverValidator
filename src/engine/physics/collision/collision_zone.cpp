@@ -168,18 +168,17 @@ bool CSceneVehicleWaterZone::AcceptsRegion(
         const GmVec2 &sample,
         float lowerY,
         float upperY) const {
-    if (!enabled) {
+    if (!enabled || !(surfaceHeight > lowerY)) {
         return false;
     }
 
     const bool isInside = waterMap.IsInside(sample);
     const unsigned char water =
             static_cast<unsigned char>(WaterOccupancy::Water);
-    if (!isInside && waterMap.OutsideValue() == water &&
-        surfaceHeight > lowerY) {
+    if (!isInside && waterMap.OutsideValue() == water) {
         return true;
     }
-    if (!(upperY > secondaryCullHeight) || !(surfaceHeight > lowerY)) {
+    if (!(upperY > secondaryCullHeight)) {
         return false;
     }
     return waterMap.GetValue(sample) == water;
@@ -248,6 +247,7 @@ void CHmsCollisionManager::SZone::Reset(void) {
     zoneId = 0u;
     manager = nullptr;
     nextCorpusRegistrationOrder = 0u;
+    NoteBodiesChanged();
     ownedSphereContacts.clear();
     sphereContactCache = {};
     sphereBufferContacts.clear();
@@ -358,6 +358,7 @@ void CHmsCollisionManager::SZone::AddCorpus(CHmsCorpus *corpus) {
     const CHmsCorpusId id = CHmsCorpusId::FromRegistrationOrder(
             nextCorpusRegistrationOrder++);
     registeredCorpuses.push_back(corpus);
+    NoteBodiesChanged();
     corpus->BindCollisionManagerRegistration(*this, group, id);
     if (group != nullptr) {
         group->AddCorpus(corpus);
@@ -373,6 +374,7 @@ void CHmsCollisionManager::SZone::RemoveCorpus(CHmsCorpus *corpus) {
     if (SGroup *group = corpus->RegisteredCollisionManagerGroup()) {
         group->RemoveCorpus(corpus);
     }
+    NoteBodiesChanged();
 
     if (activeCorpusA == corpus) {
         activeCorpusA = nullptr;
@@ -392,11 +394,24 @@ void CHmsCollisionManager::SZone::RemoveCorpus(CHmsCorpus *corpus) {
 
 
 void CHmsCollisionManager::SZone::UpdateStaticCollisionTrees() {
+    NoteBodiesChanged();
     for (u32 groupIndex = 0; groupIndex < 5; groupIndex++) {
         groups[groupIndex].UpdateStaticCollisionTrees(1);
     }
 }
 
+
+void CHmsCollisionManager::SZone::PrepareCollisionsOptimizedCpu() {
+    std::size_t moving = 0u;
+    for (const SGroup &group : groups) {
+        moving += group.movingCorpuses.size();
+    }
+    // What a single one may meet does not depend on its speed: never itself,
+    // and always what does not move.
+    if (moving > 1u) {
+        PrepareCollisions();
+    }
+}
 
 void CHmsCollisionManager::SZone::PrepareCollisions() {
     for (u32 groupIndex = 0; groupIndex < 5; groupIndex++) {

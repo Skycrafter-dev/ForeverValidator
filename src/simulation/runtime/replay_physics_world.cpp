@@ -24,8 +24,12 @@ void ReplayPhysicsWorld::InstallEnvironment(
         ReplayEnvironment &environment,
         const ReplayEnvironmentDefinition &definition,
         bool vehicleForceCallbacksEnabled) {
+    if (installedForceCallbacks_ == vehicleForceCallbacksEnabled) {
+        return;
+    }
     environment.InstallOnZone(
             zone_, definition, vehicleForceCallbacksEnabled);
+    installedForceCallbacks_ = vehicleForceCallbacksEnabled;
 }
 
 void ReplayPhysicsWorld::AddVehicleBody(CHmsCorpus &corpus) {

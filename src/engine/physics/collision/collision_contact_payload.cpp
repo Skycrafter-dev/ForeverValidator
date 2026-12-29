@@ -103,10 +103,6 @@ void CHmsPhysicalContact::InitForCollisionBResponse(const SHmsPhysicalCollision 
     peerMaterial = collision->materialA;
 }
 
-int CHmsCorpus::WantsAbsorbContactForCollisionResponse(void) const {
-    return item != nullptr ? item->WantsAbsorbContactCallback() : 0;
-}
-
 int CHmsCorpus::RunAbsorbContactForCollisionResponse(
         CHmsPhysicalContact *contact) const {
     return item != nullptr ? item->RunAbsorbContactCallback(contact) : 0;

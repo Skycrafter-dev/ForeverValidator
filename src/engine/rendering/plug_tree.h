@@ -102,6 +102,8 @@ struct CPlugTree : CPlug {
     void SetUseLocation(int useLocation);
     void SetLocation(const GmIso4 &location);
     void SetTranslation(const GmVec3 &translation);
+    // For a tree whose location was set before and changes a little.
+    GmIso4 &LocationToMove(void) { return localIso; }
     virtual CPlugTree *GetPlugFromId(const CMwId &id);
     virtual CPlugTree *GetPlugFromModelId(const CMwId &modelId);
     CPlugTree *GetChildFromId(const CMwId &id) const;
@@ -402,3 +404,44 @@ private:
     std::vector<MipLevel> mipLevels;
     std::optional<unsigned long> currentLevel;
 };
+
+inline void CPlugTree::SetLocation(const GmIso4 &location) {
+    this->localIso = location;
+    state_.locationDirty = true;
+}
+
+inline const CPlugTree::SFlags &CPlugTree::State(void) const {
+    return state_;
+}
+
+inline bool CPlugTree::UsesLocation(void) const {
+    return state_.usesLocation;
+}
+
+inline void CPlugTree::SetTreeBounds(const GmBoxAligned &bounds) {
+    box = bounds;
+}
+
+inline int CPlugTree::HasWorldBox(void) const {
+    return State().collisionEnabled;
+}
+
+inline int CPlugTree::AllowsSurfaceCollision(void) const {
+    return State().collisionEnabled;
+}
+
+inline int CPlugTree::HasLocalTransform(void) const {
+    return UsesLocation();
+}
+
+inline const GmBoxAligned &CPlugTree::Box(void) const {
+    return box;
+}
+
+inline const GmIso4 &CPlugTree::LocalIso(void) const {
+    return localIso;
+}
+
+inline CPlugSurface *CPlugTree::Surface(void) const {
+    return surface;
+}

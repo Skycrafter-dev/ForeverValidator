@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
@@ -41,6 +42,7 @@ double PowerOfTwo(int exponent) {
 }
 
 double AtanUnit(double value) {
+    constexpr double SumTolerance = 1.0 / (std::uint64_t{1} << 55u);
     bool aroundOne = value > 0.4142135623730950488;
     double reduced = aroundOne ? (value - 1.0) / (value + 1.0) : value;
     const double square = reduced * reduced;
@@ -48,7 +50,12 @@ double AtanUnit(double value) {
     double result = reduced;
     for (unsigned termIndex = 1u; termIndex <= 24u; termIndex++) {
         power *= -square;
-        result += power / static_cast<double>(termIndex * 2u + 1u);
+        const double term = power / static_cast<double>(termIndex * 2u + 1u);
+        // Neither it nor the smaller ones after it can change the sum.
+        if (std::fabs(term) < std::fabs(result) * SumTolerance) {
+            break;
+        }
+        result += term;
     }
     return aroundOne ? kQuarterPi + result : result;
 }
@@ -227,6 +234,12 @@ float FromDouble(double value) {
     if (std::isnan(value)) {
         return std::copysign(QuietNaN(), value);
     }
+#if TMNF_BINARY32_HAS_NATIVE_SQRT
+    // The scope's callers round to nearest even, as the steps below do.
+    if (nativeSqrtEnabled) {
+        return static_cast<float>(value);
+    }
+#endif
     if (std::isinf(value)) {
         return std::copysign(std::numeric_limits<float>::infinity(), value);
     }
@@ -267,6 +280,9 @@ float FromDouble(double value) {
 float FromUnsignedInteger(uint32_t value) { return FromDouble(static_cast<double>(value)); }
 
 uint32_t TruncateToUint32Modulo(float value) {
+    if (value > -2147483648.0f && value < 2147483648.0f) {
+        return static_cast<uint32_t>(static_cast<int32_t>(value));
+    }
     if (!std::isfinite(value) || std::fabs(value) >= 18446744073709551616.0) {
         return 0u;
     }

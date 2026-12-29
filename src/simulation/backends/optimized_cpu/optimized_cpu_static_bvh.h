@@ -4,13 +4,17 @@
 #include <vector>
 
 #include "engine/core/gm_types.h"
-#include "simulation/backends/optimized_cpu/optimized_cpu_static_uniform_grid.h"
 
 class OptimizedCpuStaticBvh {
 public:
     struct Entry {
         u32 sourceIndex = 0u;
         GmBoxAligned bounds{};
+    };
+
+    struct Span {
+        const u32 *data = nullptr;
+        std::size_t size = 0u;
     };
 
     // What a query writes: the caller's, so that threads can share the tree.
@@ -24,13 +28,9 @@ public:
     void Clear(void) noexcept;
 
     // The span is valid until the next query with the same scratch.
-    bool CandidateSpanFor(
-            const GmBoxAligned &query,
-            Scratch &scratch,
-            OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
-            noexcept;
-    bool OverlapsAny(const GmBoxAligned &query,
-                     Scratch &scratch) const noexcept;
+    bool CandidateSpanFor(const GmBoxAligned &query,
+                          Scratch &scratch,
+                          Span *result) const noexcept;
 
     bool IsAvailable(void) const noexcept {
         return !nodes_.empty();

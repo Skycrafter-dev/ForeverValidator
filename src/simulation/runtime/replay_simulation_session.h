@@ -37,7 +37,8 @@ struct ReplaySimulationTimelineResult {
     std::uint32_t executedRespawnCount = 0u;
 };
 
-struct ReplaySimulationStateView {
+// But for the parts that are read one by one where they go.
+struct ReplaySimulationStateValues {
     ReplayDynaFrameState frame{};
     ReplayVehicleControlState controls{};
     ReplayRaceProgress race{};
@@ -71,10 +72,13 @@ struct ReplaySimulationStateView {
     std::vector<GmIso4> contactCheckShapes;
     std::size_t contactCheckShapeCount = 0u;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
-    std::array<ReplaySimulationRuntime::WheelShape, 4> wheelShapes{};
     GmVec3 carScale{1.0f, 1.0f, 1.0f};
     std::uint32_t blockClockMs = 0u;
     std::uint32_t car = 0u;
+};
+
+struct ReplaySimulationStateView : ReplaySimulationStateValues {
+    std::array<ReplaySimulationRuntime::WheelShape, 4> wheelShapes{};
     std::array<std::uint32_t, 32> passedCheckpointSlots{};
 };
 
@@ -194,7 +198,27 @@ public:
             const std::vector<ReplayControlTick> &controlTicks,
             std::size_t begin,
             std::size_t count);
+    // The same for ticks that need not lie in a plan. firstTick is the number
+    // of the first one, which the GPU backends ask for.
+    ReplaySimulationTimelineResult AdvanceIncremental(
+            const ReplayControlTick *controlTicks,
+            std::size_t count,
+            std::size_t firstTick);
+    // The same without a look at the race afterwards.
+    ReplaySimulationRunResult AdvanceTicks(
+            const ReplayControlTick *controlTicks,
+            std::size_t count,
+            std::size_t firstTick);
     std::optional<ReplaySimulationStateView> CurrentState() const;
+    // The same into ones that may hold an earlier state of this session, whose
+    // memory is used again. False if there is no state.
+    bool ReadCurrentState(
+            ReplaySimulationStateValues &result,
+            std::array<std::uint32_t, 32> &passedCheckpointSlots) const;
+    // A wheel's shape. False if the backend or the car has none.
+    bool ReadCurrentWheelShape(std::size_t index,
+                               const GmIso4 *&pose,
+                               GmVec3 &radii) const;
     // Where the last tick started from, as a recording has it.
     GmVec3 RecordedPosition() const;
     // Each tick's contact check poses in CurrentState (CPU backends).

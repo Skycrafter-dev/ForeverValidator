@@ -301,6 +301,28 @@ void CTrackManiaRace::TellWaypoint(RaceWaypoint waypoint,
     }
 }
 
+std::vector<GmVec3> CTrackManiaRace::FinishPlaces() const {
+    std::vector<GmVec3> places;
+    const u32 count =
+            checkpointCourse != nullptr ? checkpointCourse->Count() : 0u;
+    for (u32 index = 0u; index < count; ++index) {
+        const ReplayStaticCorpus &corpus =
+                *static_cast<const ReplayStaticCorpusCollection *>(
+                         checkpointCourse)->CorpusAt(index);
+        if (corpus.TriggerBlock() == nullptr ||
+            corpus.TriggerBlock()->BlockInfoRef() == nullptr) {
+            continue;
+        }
+        const BlockRaceRole role =
+                corpus.TriggerBlock()->BlockInfoRef()->RaceRole();
+        if (role == BlockRaceRole::FinishLine ||
+            role == BlockRaceRole::StartFinishLine) {
+            places.push_back(corpus.Corpus().LocalLocation().translation);
+        }
+    }
+    return places;
+}
+
 const ReplayStaticCorpus *CTrackManiaRace::FindBody(
         const CHmsCorpus *body) const {
     return checkpointCourse != nullptr ? checkpointCourse->Find(body) : nullptr;
@@ -366,6 +388,13 @@ CTrackManiaRace::CaptureRuntimeClone() const {
 }
 
 void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
+    CaptureFinishTickClone(clone);
+    if (!replayStuntsEnabled_) {
+        CaptureStuntClone(clone);
+    }
+}
+
+void CTrackManiaRace::CaptureFinishTickClone(RuntimeClone &clone) const {
     clone.player = player;
     clone.checkpointSlotsPassed = checkpointSlotsPassed_;
     clone.playerSpawnLocation = playerSpawnLocation_;
@@ -376,14 +405,24 @@ void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
     clone.replayNbLaps = replayNbLaps_;
     clone.progress = progress_;
     clone.replayStuntsEnabled = replayStuntsEnabled_;
+    clone.stuntsScore = stuntsScore_;
+    clone.stuntEvents = stuntEvents_;
+    clone.acceptedCheckpointEvents = acceptedCheckpointEvents_;
+    clone.acceptedCheckpointEventCount = acceptedCheckpointEventCount_;
+    if (replayStuntsEnabled_) {
+        CaptureStuntClone(clone);
+    }
+}
+
+void CTrackManiaRace::CaptureStuntClone(RuntimeClone &clone) const {
     clone.replayStuntStateAvailable = replayStuntStateAvailable_;
     clone.replayStuntsTimeLimitMs = replayStuntsTimeLimitMs_;
     clone.replayStuntsRaceStartTimeMs = replayStuntsRaceStartTimeMs_;
     clone.replayStuntState = replayStuntState_;
-    clone.replayStuntInputHistory = replayStuntInputHistory_;
-    clone.replayStuntInputHistorySize = replayStuntInputHistorySize_;
-    clone.replayStuntLocationHistory = replayStuntLocationHistory_;
-    clone.replayStuntLocationHistorySize = replayStuntLocationHistorySize_;
+    replayStuntInputHistory_.CopyTo(clone.replayStuntInputHistory);
+    clone.replayStuntInputHistorySize = replayStuntInputHistory_.Size();
+    replayStuntLocationHistory_.CopyTo(clone.replayStuntLocationHistory);
+    clone.replayStuntLocationHistorySize = replayStuntLocationHistory_.Size();
     clone.replayStuntPreviousLocation = replayStuntPreviousLocation_;
     clone.replayStuntTakeoffLocation = replayStuntTakeoffLocation_;
     clone.replayStuntRotation = replayStuntRotation_;
@@ -398,10 +437,6 @@ void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
     clone.replayStuntBadLanding = replayStuntBadLanding_;
     clone.replayStuntScoreAtTimeLimit = replayStuntScoreAtTimeLimit_;
     clone.replayStuntFigureScores = replayStuntFigureScores_;
-    clone.stuntsScore = stuntsScore_;
-    clone.stuntEvents = stuntEvents_;
-    clone.acceptedCheckpointEvents = acceptedCheckpointEvents_;
-    clone.acceptedCheckpointEventCount = acceptedCheckpointEventCount_;
 }
 
 bool CTrackManiaRace::PrepareRuntimeCloneRestore(
@@ -415,9 +450,9 @@ bool CTrackManiaRace::PrepareRuntimeCloneRestore(
         stuntEvents_.reserve(clone.stuntEvents.size());
         acceptedCheckpointEvents_.reserve(clone.acceptedCheckpointEvents.size());
         return clone.replayStuntInputHistorySize <=
-                       replayStuntInputHistory_.size() &&
+                       ReplayStuntInputHistoryCount &&
                clone.replayStuntLocationHistorySize <=
-                       replayStuntLocationHistory_.size();
+                       ReplayStuntLocationHistoryCount;
     } catch (const std::bad_alloc &) {
         return false;
     }
@@ -440,10 +475,10 @@ void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
     replayStuntsTimeLimitMs_ = clone.replayStuntsTimeLimitMs;
     replayStuntsRaceStartTimeMs_ = clone.replayStuntsRaceStartTimeMs;
     replayStuntState_ = clone.replayStuntState;
-    replayStuntInputHistory_ = clone.replayStuntInputHistory;
-    replayStuntInputHistorySize_ = clone.replayStuntInputHistorySize;
-    replayStuntLocationHistory_ = clone.replayStuntLocationHistory;
-    replayStuntLocationHistorySize_ = clone.replayStuntLocationHistorySize;
+    replayStuntInputHistory_.Set(clone.replayStuntInputHistory,
+                                 clone.replayStuntInputHistorySize);
+    replayStuntLocationHistory_.Set(clone.replayStuntLocationHistory,
+                                    clone.replayStuntLocationHistorySize);
     replayStuntPreviousLocation_ = clone.replayStuntPreviousLocation;
     replayStuntTakeoffLocation_ = clone.replayStuntTakeoffLocation;
     replayStuntRotation_ = clone.replayStuntRotation;

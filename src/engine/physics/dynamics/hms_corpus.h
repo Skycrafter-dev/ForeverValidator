@@ -8,6 +8,7 @@
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/dynamics/hms_corpus_registry.h"
 #include "engine/physics/dynamics/hms_dyna.h"
+#include "engine/physics/dynamics/hms_item.h"
 struct CHmsItem;
 struct CHmsPhysicalContact;
 struct CHmsCorpus;
@@ -27,6 +28,9 @@ struct CHmsCorpus {
     const GmIso4 &LocalLocation(void) const { return localIso; }
     void RestoreLocalLocation(const GmIso4 &location) noexcept {
         localIso = location;
+        if (dyna == nullptr && collisionManagerZone != nullptr) {
+            collisionManagerZone->NoteBodiesChanged();
+        }
     }
     // How long the forward axis counts for a boost. Not part of the location.
     void SetForwardLength(float length) { forwardLength_ = length; }
@@ -50,6 +54,11 @@ struct CHmsCorpus {
     CHmsCollisionManagerSGroup *RegisteredCollisionManagerGroup(void) const;
     void Reset(void);
     virtual const GmIso4 *GetLocation(void) const;
+    // The rotation of GetLocation, without a copy.
+    const GmMat3 &LocationRotation(void) const {
+        return dyna != nullptr ? dyna->WriteState().rotation
+                               : localIso.rotation;
+    }
     void RefreshFromSolid(void);
     void SetLocation(
             const GmIso4 &location);
@@ -105,3 +114,17 @@ private:
 
     friend struct CHmsZone;
 };
+
+inline const GmIso4 *CHmsCorpus::LocationIso(void) const {
+    if (dyna != 0) {
+        queriedLocation.Set(
+                dyna->CurrentState().rotation,
+                dyna->CurrentState().position);
+        return &queriedLocation;
+    }
+    return &localIso;
+}
+
+inline int CHmsCorpus::WantsAbsorbContactForCollisionResponse(void) const {
+    return item != nullptr ? item->WantsAbsorbContactCallback() : 0;
+}

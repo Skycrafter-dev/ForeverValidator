@@ -31,24 +31,7 @@ struct ReplayControlTarget {
     std::optional<GmVec3> comparisonTarget;
 };
 
-struct ReplayControlState {
-    bool raceRunning = false;
-    bool accelerate = false;
-    bool brake = false;
-    bool steerRight = false;
-    bool steerLeft = false;
-    s32 steerLeftTime = 0;
-    s32 steerRightTime = 0;
-    s32 steerTime = 0;
-    forevervalidator::AnalogInputState steerValue = 0;
-    s32 accelerateTime = 0;
-    s32 brakeTime = 0;
-    s32 gasTime = 0;
-    forevervalidator::AnalogInputState gasValue = 0;
-    std::array<u32,
-               static_cast<std::size_t>(ReplayStuntInputAction::Count)>
-            stuntInputLastChangeTimeMs{};
-};
+using ReplayControlState = ReplayControlPlanState;
 
 std::optional<std::size_t> StuntInputIndex(
         ReplayInputActionKind action) {
@@ -232,6 +215,86 @@ bool TargetIsFinite(const ReplayControlTarget &target) {
            FiniteValues::IsFinite(*target.comparisonTarget);
 }
 
+std::optional<s32> RaceSpawnMs(const ReplayControlTimeline &timeline) {
+    return timeline.establishRaceSpawnAtMs.has_value()
+            ? timeline.establishRaceSpawnAtMs
+            : timeline.enableRaceSimulationAfterMs;
+}
+
+// The race time events are taken up to at a tick.
+u32 InputSampleTime(const ReplayControlTimeline &timeline, u32 tickMs) {
+    return timeline.inputTimeBaseMs - timeline.validationPrestartMs + tickMs;
+}
+
+// The plan's tick at timeMs: takes the events up to it off `next` and leaves
+// `state` as the next tick finds it. Observation is the caller's.
+ReplayControlTick TakeTick(const ReplayControlTimeline &timeline,
+                           u32 timeMs,
+                           ReplayControlState &state,
+                           const ReplayInputEvent *&next,
+                           const ReplayInputEvent *last) {
+    const u32 inputSampleTime = InputSampleTime(timeline, timeMs);
+    u32 respawnEventCount = 0u;
+    ReplayScriptInputs scriptInputs;
+    bool finishRace = false;
+    for (; next != last && next->timeMs <= inputSampleTime; ++next) {
+        const ReplayInputEvent &event = *next;
+        if (event.action == ReplayInputActionKind::Respawn &&
+            state.raceRunning && event.value.IsActive()) {
+            ++respawnEventCount;
+        }
+        if (event.action == ReplayInputActionKind::FinishLine &&
+            event.value.IsCanonicalPress()) {
+            finishRace = true;
+        }
+        ApplyEvent(state, event);
+        AddScriptInput(scriptInputs, event);
+    }
+
+    ReplayRaceTransitionActions actions = timeline.baseActions;
+    actions.finishRace = finishRace;
+    if (!state.raceSpawnEstablished &&
+        AtOrAfter(static_cast<s32>(timeMs), RaceSpawnMs(timeline))) {
+        actions.establishRaceSpawn = true;
+        state.raceSpawnEstablished = true;
+    }
+    if (AtOrAfter(static_cast<s32>(timeMs), timeline.enableRaceSimulationAfterMs)) {
+        actions.enableRaceSimulation = true;
+        actions.respawnAtCheckpointCount = respawnEventCount;
+        if (!state.raceStartResetDone &&
+            !state.previousRaceRunning &&
+            state.raceRunning) {
+            actions.resetAtRaceStart = true;
+            state.raceStartResetDone = true;
+        }
+    }
+    state.previousRaceRunning = state.raceRunning;
+
+    ReplayControlTick tick;
+    tick.periodMs = timeline.controlTickMs;
+    tick.timeMs = timeMs;
+    tick.actions = actions;
+    tick.controls = ControlsFromState(state);
+    tick.scriptInputs = scriptInputs;
+    tick.stuntsInput = StuntInputStateFromControlState(state, timeline);
+    return tick;
+}
+
+ReplayControlTimeline TimelineOf(const ReplayControlPlanRequest &request) {
+    ReplayControlTimeline timeline;
+    timeline.controlTickMs = request.controlTickMs;
+    timeline.inputTimeline = &request.inputTimeline;
+    timeline.validationDurationMs = request.validationDurationMs;
+    timeline.validationPrestartMs = request.validationPrestartMs;
+    timeline.inputTimeBaseMs = request.inputTimeBaseMs;
+    timeline.baseActions = request.baseActions;
+    timeline.enableRaceSimulationAfterMs = request.enableRaceSimulationAfterMs;
+    timeline.establishRaceSpawnAtMs = request.establishRaceSpawnAtMs;
+    timeline.appendUnobservedTrailingTick =
+            request.appendUnobservedTrailingTick;
+    return timeline;
+}
+
 ReplayControlPlanBuildResult BuildTimelinePlan(
         const ReplayControlTimeline &timeline,
         const std::vector<ReplayControlTarget> &targets,
@@ -243,11 +306,13 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
     out->comparisonTargetCount = 0u;
 
     ReplayControlState state;
-    std::size_t eventCursor = 0u;
+    const ReplayInputEvent *event = nullptr;
+    const ReplayInputEvent *lastEvent = nullptr;
+    if (timeline.inputTimeline != nullptr) {
+        event = timeline.inputTimeline->Events().data();
+        lastEvent = event + timeline.inputTimeline->EventCount();
+    }
     std::size_t endpointCursor = 0u;
-    bool previousRaceRunning = false;
-    bool raceStartResetDone = false;
-    bool raceSpawnEstablished = false;
     s32 finalTarget = targets.back().timeMs;
     std::optional<s32> finalObservationTickMs;
     if (timeline.validationDurationMs >= 0) {
@@ -259,10 +324,6 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
         }
     }
 
-    const std::optional<s32> raceSpawnMs =
-            timeline.establishRaceSpawnAtMs.has_value()
-                    ? timeline.establishRaceSpawnAtMs
-                    : timeline.enableRaceSimulationAfterMs;
     const u32 capacity =
             static_cast<u32>(finalTarget /
                              static_cast<s32>(timeline.controlTickMs)) +
@@ -276,33 +337,6 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
     for (s32 timeMs = static_cast<s32>(timeline.controlTickMs);
          timeMs <= finalTarget;
          timeMs += static_cast<s32>(timeline.controlTickMs)) {
-        const u32 inputSampleTime =
-                timeline.inputTimeBaseMs - timeline.validationPrestartMs +
-                static_cast<u32>(timeMs);
-        const std::vector<ReplayInputEvent> *events =
-                timeline.inputTimeline != nullptr
-                        ? &timeline.inputTimeline->Events()
-                        : nullptr;
-        u32 respawnEventCount = 0u;
-        ReplayScriptInputs scriptInputs;
-        bool finishRace = false;
-        while (events != nullptr &&
-               eventCursor < events->size() &&
-               (*events)[eventCursor].timeMs <= inputSampleTime) {
-            const ReplayInputEvent &event = (*events)[eventCursor];
-            if (event.action == ReplayInputActionKind::Respawn &&
-                state.raceRunning && event.value.IsActive()) {
-                ++respawnEventCount;
-            }
-            if (event.action == ReplayInputActionKind::FinishLine &&
-                event.value.IsCanonicalPress()) {
-                finishRace = true;
-            }
-            ApplyEvent(state, event);
-            AddScriptInput(scriptInputs, event);
-            ++eventCursor;
-        }
-
         while (endpointCursor + 1u < targets.size() &&
                targets[endpointCursor].timeMs < timeMs) {
             ++endpointCursor;
@@ -318,32 +352,8 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
                 finalObservationTickMs.has_value() &&
                 timeMs == *finalObservationTickMs;
 
-        ReplayRaceTransitionActions actions = timeline.baseActions;
-        actions.finishRace = finishRace;
-        if (!raceSpawnEstablished && AtOrAfter(timeMs, raceSpawnMs)) {
-            actions.establishRaceSpawn = true;
-            raceSpawnEstablished = true;
-        }
-        if (AtOrAfter(timeMs, timeline.enableRaceSimulationAfterMs)) {
-            actions.enableRaceSimulation = true;
-            actions.respawnAtCheckpointCount = respawnEventCount;
-            if (!raceStartResetDone &&
-                !previousRaceRunning &&
-                state.raceRunning) {
-                actions.resetAtRaceStart = true;
-                raceStartResetDone = true;
-            }
-        }
-        previousRaceRunning = state.raceRunning;
-
-        ReplayControlTick tick;
-        tick.periodMs = timeline.controlTickMs;
-        tick.timeMs = static_cast<u32>(timeMs);
+        ReplayControlTick tick = TakeTick(timeline, static_cast<u32>(timeMs), state, event, lastEvent);
         tick.observe = endpoint != nullptr || forceObservation;
-        tick.actions = actions;
-        tick.controls = ControlsFromState(state);
-        tick.scriptInputs = scriptInputs;
-        tick.stuntsInput = StuntInputStateFromControlState(state, timeline);
         if (endpoint != nullptr) {
             tick.comparisonTarget = endpoint->comparisonTarget;
             ++out->comparisonTargetCount;
@@ -389,6 +399,79 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
 
 }  // namespace
 
+ReplayControlPlanState ReplayControlPlanStateBefore(
+        const ReplayControlPlanRequest &request,
+        std::uint32_t firstTickMs,
+        const ReplayInputEvent *&next,
+        const ReplayInputEvent *last) {
+    const ReplayControlTimeline timeline = TimelineOf(request);
+    const u32 periodMs = timeline.controlTickMs;
+    ReplayControlPlanState state;
+    // Only a tick that takes events changes anything but the clock.
+    while (next != last) {
+        // the first tick whose sample time reaches the event
+        u32 tickMs = periodMs;
+        const u32 firstSampleTime = InputSampleTime(timeline, periodMs);
+        if (next->timeMs > firstSampleTime) {
+            const u32 periods =
+                    (next->timeMs - firstSampleTime + periodMs - 1u) / periodMs;
+            tickMs += periods * periodMs;
+        }
+        if (tickMs >= firstTickMs) break;
+        const bool wasRunning = state.raceRunning;
+        const u32 sampleTime = InputSampleTime(timeline, tickMs);
+        for (; next != last && next->timeMs <= sampleTime; ++next) {
+            ApplyEvent(state, *next);
+        }
+        if (!wasRunning && state.raceRunning &&
+            AtOrAfter(static_cast<s32>(tickMs),
+                      timeline.enableRaceSimulationAfterMs)) {
+            state.raceStartResetDone = true;
+        }
+    }
+    state.previousRaceRunning = state.raceRunning;
+    state.raceSpawnEstablished = firstTickMs > periodMs &&
+            AtOrAfter(static_cast<s32>(firstTickMs - periodMs),
+                      RaceSpawnMs(timeline));
+    return state;
+}
+
+void AppendReplayControlTicks(
+        const ReplayControlPlanRequest &request,
+        ReplayControlPlanState state,
+        const ReplayInputEvent *next,
+        const ReplayInputEvent *last,
+        std::uint32_t firstTickMs,
+        std::uint32_t lastTickMs,
+        std::vector<ReplayControlTick> *out) {
+    if (firstTickMs > lastTickMs) return;
+    const ReplayControlTimeline timeline = TimelineOf(request);
+    const u32 periodMs = timeline.controlTickMs;
+    out->reserve(out->size() + (lastTickMs - firstTickMs) / periodMs + 1u);
+    for (u32 timeMs = firstTickMs; timeMs <= lastTickMs;) {
+        out->push_back(TakeTick(timeline, timeMs, state, next, last));
+        const bool steady = state.raceSpawnEstablished &&
+                AtOrAfter(static_cast<s32>(timeMs),
+                          timeline.enableRaceSimulationAfterMs);
+        timeMs += periodMs;
+        if (!steady) continue;
+        // Until the next event the ticks differ in their time alone.
+        ReplayControlTick held = out->back();
+        held.scriptInputs = {};
+        held.actions.establishRaceSpawn = false;
+        held.actions.resetAtRaceStart = false;
+        held.actions.finishRace = false;
+        held.actions.respawnAtCheckpointCount = 0u;
+        for (; timeMs <= lastTickMs &&
+               (next == last || next->timeMs > InputSampleTime(timeline, timeMs));
+             timeMs += periodMs) {
+            held.timeMs = timeMs;
+            out->push_back(held);
+        }
+    }
+    out->back().observe = true;
+}
+
 ReplayControlPlanBuildResult BuildReplayControlPlan(
         const ReplayControlPlanRequest &request,
         ReplayControlPlan *out) {
@@ -406,18 +489,8 @@ ReplayControlPlanBuildResult BuildReplayControlPlan(
     const u32 targetCount =
             inputOnlyValidation ? 1u : request.requestedSamples;
 
-    ReplayControlTimeline timeline;
-    timeline.controlTickMs = request.controlTickMs;
+    ReplayControlTimeline timeline = TimelineOf(request);
     timeline.targetCount = targetCount;
-    timeline.inputTimeline = &request.inputTimeline;
-    timeline.validationDurationMs = request.validationDurationMs;
-    timeline.validationPrestartMs = request.validationPrestartMs;
-    timeline.inputTimeBaseMs = request.inputTimeBaseMs;
-    timeline.baseActions = request.baseActions;
-    timeline.enableRaceSimulationAfterMs = request.enableRaceSimulationAfterMs;
-    timeline.establishRaceSpawnAtMs = request.establishRaceSpawnAtMs;
-    timeline.appendUnobservedTrailingTick =
-            request.appendUnobservedTrailingTick;
 
     std::vector<ReplayControlTarget> targets;
     try {

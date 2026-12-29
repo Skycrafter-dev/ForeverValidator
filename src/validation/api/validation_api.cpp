@@ -1779,9 +1779,9 @@ std::optional<ReplaySimulationDefinitionBuildResult> SetMapOfRace(
                  std::move(otherCars), definition);
     SetBlockMotion(mapInput, definition);
     definition.optimizedCpuStadiumSpecializationsEnabled =
-            route.vehicleModel == ::ReplayVehicleModel::StadiumCar &&
             definition.otherCars.empty() &&
-            definition.vehicle.tunings == nullptr;
+            definition.vehicle.tunings == nullptr &&
+            route.vehicleModel == ::ReplayVehicleModel::StadiumCar;
     return std::nullopt;
 }
 
@@ -2967,6 +2967,33 @@ struct SandboxInputWindow {
     std::vector<PhysicsSandboxInputEvent> events;
 };
 
+// Time-ordered input events of one array.
+struct SandboxInputSpan {
+    const PhysicsSandboxInputEvent *first = nullptr;
+    const PhysicsSandboxInputEvent *last = nullptr;
+
+    const PhysicsSandboxInputEvent *begin() const noexcept { return first; }
+    const PhysicsSandboxInputEvent *end() const noexcept { return last; }
+
+    SandboxInputSpan Before(std::int64_t timeMs) const {
+        return {first, std::lower_bound(
+                first, last, timeMs,
+                [](const PhysicsSandboxInputEvent &event,
+                   std::int64_t limitMs) {
+                    return event.timeMs < limitMs;
+                })};
+    }
+
+    SandboxInputSpan After(std::int64_t timeMs) const {
+        return {std::upper_bound(
+                first, last, timeMs,
+                [](std::int64_t limitMs,
+                   const PhysicsSandboxInputEvent &event) {
+                    return limitMs < event.timeMs;
+                }), last};
+    }
+};
+
 struct SandboxInputStorage {
     std::shared_ptr<const std::vector<PhysicsSandboxInputEvent>> base;
     std::optional<SandboxInputWindow> window;
@@ -3022,42 +3049,20 @@ struct SandboxInputStorage {
         return result;
     }
 
-    std::vector<PhysicsSandboxInputEvent> MaterializeThrough(
-            std::int64_t maximumTimeMs) const {
-        std::vector<PhysicsSandboxInputEvent> result;
-        if (!base) return result;
-        const auto baseEnd = std::upper_bound(
-                base->begin(), base->end(), maximumTimeMs,
-                [](std::int64_t timeMs,
-                   const PhysicsSandboxInputEvent &event) {
-                    return timeMs < event.timeMs;
-                });
-        if (!window || window->minimumTimeMs > maximumTimeMs) {
-            result.assign(base->begin(), baseEnd);
-            return result;
+    // The events Materialize() joins: before, in and after the window.
+    std::array<SandboxInputSpan, 3> Spans() const {
+        std::array<SandboxInputSpan, 3> spans;
+        if (!base) return spans;
+        const SandboxInputSpan all{base->data(), base->data() + base->size()};
+        if (!window) {
+            spans[0] = all;
+            return spans;
         }
-        const auto first = std::lower_bound(
-                base->begin(), baseEnd, window->minimumTimeMs,
-                [](const PhysicsSandboxInputEvent &event,
-                   std::int64_t timeMs) {
-                    return event.timeMs < timeMs;
-                });
-        const auto last = std::upper_bound(
-                first, baseEnd,
-                std::min(window->maximumTimeMs, maximumTimeMs),
-                [](std::int64_t timeMs,
-                   const PhysicsSandboxInputEvent &event) {
-                    return timeMs < event.timeMs;
-                });
-        result.reserve(static_cast<std::size_t>(first - base->begin()) +
-                       window->events.size() +
-                       static_cast<std::size_t>(baseEnd - last));
-        result.insert(result.end(), base->begin(), first);
-        for (const PhysicsSandboxInputEvent &event : window->events) {
-            if (event.timeMs <= maximumTimeMs) result.push_back(event);
-        }
-        result.insert(result.end(), last, baseEnd);
-        return result;
+        spans[0] = all.Before(window->minimumTimeMs);
+        spans[1] = {window->events.data(),
+                    window->events.data() + window->events.size()};
+        spans[2] = all.After(window->maximumTimeMs);
+        return spans;
     }
 };
 
@@ -3157,6 +3162,67 @@ struct PhysicsSandbox::Impl {
     std::size_t prestartTicks = 0u;
     bool loaded = false;
 
+    // What a control plan holds where a window of it starts: a search
+    // replaces the same window of the same inputs again and again.
+    struct ControlWindowStart {
+        std::shared_ptr<const SandboxInputStorage> inputs;
+        std::int64_t minimumTimeMs = 0;
+        ReplayControlPlanState state;
+        // Events before the window that its first tick takes.
+        std::vector<ReplayInputEvent> pending;
+    };
+    ControlWindowStart windowStart;
+    // What AdvanceTicks last made a view of; its memory is used again.
+    ReplaySimulationStateValues advancedState;
+
+    static std::optional<ReplayInputEvent> TimelineEvent(
+            const PhysicsSandboxInputEvent &event) {
+        const std::int64_t absoluteTime =
+                static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
+                event.timeMs;
+        if (absoluteTime < 0 || absoluteTime >
+                std::numeric_limits<std::uint32_t>::max() ||
+            (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
+             !IsAnalogInputStateValid(event.value.analog))) {
+            return std::nullopt;
+        }
+        return ReplayInputEvent{
+                static_cast<std::uint32_t>(absoluteTime),
+                FromSandboxAction(event.action),
+                FromSandboxValue(event.value)};
+    }
+
+    static bool AppendTimelineEvents(
+            SandboxInputSpan source, std::vector<ReplayInputEvent> *out) {
+        for (const PhysicsSandboxInputEvent &event : source) {
+            const std::optional<ReplayInputEvent> converted =
+                    TimelineEvent(event);
+            if (!converted) return false;
+            out->push_back(*converted);
+        }
+        return true;
+    }
+
+    // Everything but the duration.
+    ReplayControlPlanRequest ControlPlanRequest(
+            const ReplayInputTimeline &timeline) const {
+        ReplayControlPlanRequest request(timeline);
+        request.controlTickMs = options.tickDurationMs;
+        request.validationPrestartMs = options.prestartDurationMs;
+        request.inputTimeBaseMs = SandboxInputTimeBaseMs;
+        request.enableRaceSimulationAfterMs =
+                static_cast<std::int32_t>(options.prestartDurationMs);
+        request.establishRaceSpawnAtMs = 0;
+        request.baseActions.enableStuntsSimulation =
+                route.validationMode == ReplayValidationMode::Stunts;
+        request.baseActions.stuntsTimeLimitMs =
+                request.baseActions.enableStuntsSimulation
+                        ? challengeMetadata.stuntsTimeLimitMs.value_or(
+                                  DefaultChallengeStuntsTimeLimitMs)
+                        : 0u;
+        return request;
+    }
+
     PhysicsSandboxResult<ReplayControlPlan> BuildControlPlan(
             const std::vector<PhysicsSandboxInputEvent> &source,
             std::optional<std::int64_t> durationOverrideMs =
@@ -3171,22 +3237,12 @@ struct PhysicsSandbox::Impl {
         }
         for (const std::vector<PhysicsSandboxInputEvent> *const part :
              {&countdownInputs, &source}) {
-            for (const PhysicsSandboxInputEvent &event : *part) {
-                const std::int64_t absoluteTime =
-                        static_cast<std::int64_t>(SandboxInputTimeBaseMs) +
-                        event.timeMs;
-                if (absoluteTime < 0 || absoluteTime >
-                        std::numeric_limits<std::uint32_t>::max() ||
-                    (event.value.kind == PhysicsSandboxInputValueKind::Analog &&
-                     !IsAnalogInputStateValid(event.value.analog))) {
-                    return PhysicsSandboxResult<ReplayControlPlan>::Failure(
-                            SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
-                                         "sandbox input is out of range"));
-                }
-                events.push_back({
-                        static_cast<std::uint32_t>(absoluteTime),
-                        FromSandboxAction(event.action),
-                        FromSandboxValue(event.value)});
+            if (!AppendTimelineEvents(
+                        {part->data(), part->data() + part->size()},
+                        &events)) {
+                return PhysicsSandboxResult<ReplayControlPlan>::Failure(
+                        SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
+                                     "sandbox input is out of range"));
             }
         }
 
@@ -3204,8 +3260,6 @@ struct PhysicsSandbox::Impl {
                                  "sandbox input timeline is invalid"));
         }
 
-        ReplayControlPlanRequest request(timeline);
-        request.controlTickMs = options.tickDurationMs;
         const std::int64_t durationMs = durationOverrideMs.value_or(
                 static_cast<std::int64_t>(simulationHorizonMs));
         if (durationMs < 0 ||
@@ -3214,20 +3268,9 @@ struct PhysicsSandbox::Impl {
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "sandbox control duration is out of range"));
         }
+        ReplayControlPlanRequest request = ControlPlanRequest(timeline);
         request.validationDurationMs =
                 static_cast<std::int32_t>(durationMs);
-        request.validationPrestartMs = options.prestartDurationMs;
-        request.inputTimeBaseMs = SandboxInputTimeBaseMs;
-        request.enableRaceSimulationAfterMs =
-                static_cast<std::int32_t>(options.prestartDurationMs);
-        request.establishRaceSpawnAtMs = 0;
-        request.baseActions.enableStuntsSimulation =
-                route.validationMode == ReplayValidationMode::Stunts;
-        request.baseActions.stuntsTimeLimitMs =
-                request.baseActions.enableStuntsSimulation
-                        ? challengeMetadata.stuntsTimeLimitMs.value_or(
-                                  DefaultChallengeStuntsTimeLimitMs)
-                        : 0u;
         ReplayControlPlan plan;
         if (BuildReplayControlPlan(request, &plan) !=
                 ReplayControlPlanBuildResult::Success || plan.ticks.empty()) {
@@ -3239,14 +3282,87 @@ struct PhysicsSandbox::Impl {
                 std::move(plan));
     }
 
-    ReplaySimulationTimelineResult AdvanceControlPlan(
+    // The control plan's ticks from minimumTimeMs through lastTimeMs once the
+    // current inputs from minimumTimeMs through maximumTimeMs are windowEvents,
+    // as BuildControlPlan makes them for a race of lastTimeMs. Only what the
+    // window changes is worked out again.
+    PhysicsSandboxResult<std::vector<ReplayControlTick>> BuildControlWindow(
+            std::int64_t minimumTimeMs,
+            std::int64_t maximumTimeMs,
+            std::int64_t lastTimeMs,
+            const std::vector<PhysicsSandboxInputEvent> &windowEvents) {
+        using Result = PhysicsSandboxResult<std::vector<ReplayControlTick>>;
+        const auto invalid = [](const char *diagnostic) {
+            return Result::Failure(SandboxError(
+                    PhysicsSandboxErrorCode::InvalidRequest, diagnostic));
+        };
+        const std::int64_t tickMs = options.tickDurationMs;
+        const std::int64_t prestartMs = options.prestartDurationMs;
+        const std::int64_t lastTickMs = prestartMs + lastTimeMs;
+        if (lastTickMs < tickMs || lastTickMs % tickMs != 0 ||
+            lastTickMs > std::numeric_limits<std::int32_t>::max()) {
+            return invalid("could not build sandbox control ticks");
+        }
+        const std::int64_t firstTickMs =
+                std::max(tickMs, prestartMs + minimumTimeMs);
+
+        const ReplayInputTimeline noTimeline;
+        const ReplayControlPlanRequest request = ControlPlanRequest(noTimeline);
+        const std::array<SandboxInputSpan, 3> spans = inputs->Spans();
+        if (windowStart.inputs != inputs ||
+            windowStart.minimumTimeMs != minimumTimeMs) {
+            std::vector<ReplayInputEvent> past;
+            bool inRange = AppendTimelineEvents(
+                    {countdownInputs.data(),
+                     countdownInputs.data() + countdownInputs.size()}, &past);
+            for (const SandboxInputSpan &span : spans) {
+                inRange = inRange && AppendTimelineEvents(
+                        span.Before(minimumTimeMs), &past);
+            }
+            if (!inRange) return invalid("sandbox input is out of range");
+            const ReplayInputEvent *next = past.data();
+            const ReplayInputEvent *const last = next + past.size();
+            windowStart.inputs.reset();
+            windowStart.state = ReplayControlPlanStateBefore(
+                    request, static_cast<std::uint32_t>(firstTickMs),
+                    next, last);
+            windowStart.pending.assign(next, last);
+            windowStart.minimumTimeMs = minimumTimeMs;
+            windowStart.inputs = inputs;
+        }
+
+        std::vector<ReplayInputEvent> events;
+        events.reserve(windowStart.pending.size() + windowEvents.size() + 16u);
+        events.assign(windowStart.pending.begin(), windowStart.pending.end());
+        bool inRange = AppendTimelineEvents(
+                {windowEvents.data(),
+                 windowEvents.data() + windowEvents.size()}, &events);
+        for (const SandboxInputSpan &span : spans) {
+            const SandboxInputSpan after = span.After(maximumTimeMs);
+            inRange = inRange && AppendTimelineEvents(
+                    after.Before(lastTimeMs + 1), &events);
+        }
+        if (!inRange) return invalid("sandbox input is out of range");
+        ReplayInputTimeline timeline;
+        if (ReplayInputTimeline::Create({}, {}, std::move(events), &timeline) !=
+                ReplayInputTimelineCreateResult::Success) {
+            return invalid("sandbox input timeline is invalid");
+        }
+
+        std::vector<ReplayControlTick> ticks;
+        const ReplayInputEvent *const next = timeline.Events().data();
+        AppendReplayControlTicks(
+                request, windowStart.state, next, next + timeline.EventCount(),
+                static_cast<std::uint32_t>(firstTickMs),
+                static_cast<std::uint32_t>(lastTickMs), &ticks);
+        return Result::Success(std::move(ticks));
+    }
+
+    ReplaySimulationRunResult AdvanceControlPlan(
             std::size_t begin, std::size_t count) {
-        ReplaySimulationTimelineResult aggregate;
-        aggregate.result = ReplaySimulationRunResult::Success;
         if (!controlPlan || !session || begin > controlPlan->Size() ||
             count > controlPlan->Size() - begin) {
-            aggregate.result = ReplaySimulationRunResult::InvalidControlTimeline;
-            return aggregate;
+            return ReplaySimulationRunResult::InvalidControlTimeline;
         }
         std::size_t cursor = begin;
         std::size_t remaining = count;
@@ -3275,16 +3391,15 @@ struct PhysicsSandbox::Impl {
                             controlPlan->replacementBegin - cursor);
                 }
             }
-            const ReplaySimulationTimelineResult advanced =
-                    session->AdvanceIncremental(*ticks, localBegin, chunk);
-            if (advanced.result != ReplaySimulationRunResult::Success) {
+            const ReplaySimulationRunResult advanced = session->AdvanceTicks(
+                    ticks->data() + localBegin, chunk, localBegin);
+            if (advanced != ReplaySimulationRunResult::Success) {
                 return advanced;
             }
-            aggregate = advanced;
             cursor += chunk;
             remaining -= chunk;
         }
-        return aggregate;
+        return ReplaySimulationRunResult::Success;
     }
 
     PhysicsSandboxResult<PhysicsSandboxStateView> Restart(
@@ -3334,9 +3449,9 @@ struct PhysicsSandbox::Impl {
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "sandbox simulation could not start"));
         }
-        const ReplaySimulationTimelineResult advanced =
+        const ReplaySimulationRunResult advanced =
                 AdvanceControlPlan(0u, targetCursor);
-        if (advanced.result != ReplaySimulationRunResult::Success ||
+        if (advanced != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
@@ -3347,19 +3462,31 @@ struct PhysicsSandbox::Impl {
     }
 
     PhysicsSandboxResult<PhysicsSandboxStateView> ReadView() const {
+        // Made where it stays: whoever goes on tick by tick reads it each time.
+        PhysicsSandboxResult<PhysicsSandboxStateView> result =
+                PhysicsSandboxResult<PhysicsSandboxStateView>::SuccessInPlace();
+        ReplaySimulationStateValues current;
+        if (std::optional<PhysicsSandboxError> error =
+                    ReadView(result.Value(), current)) {
+            result = PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+                    std::move(*error));
+        }
+        return result;
+    }
+
+    // Into ones that may hold an earlier state, whose memory is used again.
+    std::optional<PhysicsSandboxError> ReadView(
+            PhysicsSandboxStateView &view,
+            ReplaySimulationStateValues &current) const {
         if (!loaded || !session || cursor < prestartTicks) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
-                                 "sandbox has no loaded scenario"));
+            return SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
+                                "sandbox has no loaded scenario");
         }
-        const std::optional<ReplaySimulationStateView> state =
-                session->CurrentState();
-        if (!state.has_value()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
-                                 "sandbox simulation is not running"));
+        if (!session->ReadCurrentState(current, view.passedCheckpointSlots)) {
+            return SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
+                                "sandbox simulation is not running");
         }
-        PhysicsSandboxStateView view;
+        const ReplaySimulationStateValues *const state = &current;
         view.tick = cursor - prestartTicks;
         view.timeMs = view.tick * options.tickDurationMs;
         view.durationMs = simulationHorizonMs;
@@ -3403,11 +3530,11 @@ struct PhysicsSandbox::Impl {
         view.checkpointsCollected = state->race.checkpointCount;
         view.checkpointsTotal = state->race.requiredCheckpointCount;
         view.currentLapCheckpoints = state->race.currentLapCheckpointCount;
-        view.passedCheckpointSlots = state->passedCheckpointSlots;
         view.completedLaps = state->race.completedLapCount;
         view.totalLaps = state->race.requiredLapCount;
         view.raceCompleted = state->race.raceCompleted;
         view.raceGivenUp = state->race.raceGivenUp;
+        view.acceptedCheckpointEvents.clear();
         view.acceptedCheckpointEvents.reserve(state->acceptedCheckpointEvents.size());
         for (const auto &event : state->acceptedCheckpointEvents) {
             view.acceptedCheckpointEvents.push_back({event.checkpointSlot, event.checkpointIndex,
@@ -3416,12 +3543,17 @@ struct PhysicsSandbox::Impl {
         view.body = {ToPublicVector(state->frame.rotation.basisX), ToPublicVector(state->frame.rotation.basisY),
                      ToPublicVector(state->frame.rotation.basisZ), ToPublicVector(state->frame.position)};
         for (std::size_t wheel = 0u; wheel < view.wheelShapes.size(); ++wheel) {
-            const auto &shape = state->wheelShapes[wheel];
-            view.wheelShapes[wheel] = {{ToPublicVector(shape.pose.rotation.basisX),
-                                        ToPublicVector(shape.pose.rotation.basisY),
-                                        ToPublicVector(shape.pose.rotation.basisZ),
-                                        ToPublicVector(shape.pose.translation)},
-                                       ToPublicVector(shape.radii)};
+            const GmIso4 *pose = nullptr;
+            GmVec3 radii{};
+            if (session->ReadCurrentWheelShape(wheel, pose, radii)) {
+                view.wheelShapes[wheel] = {{ToPublicVector(pose->rotation.basisX),
+                                            ToPublicVector(pose->rotation.basisY),
+                                            ToPublicVector(pose->rotation.basisZ),
+                                            ToPublicVector(pose->translation)},
+                                           ToPublicVector(radii)};
+            } else {
+                view.wheelShapes[wheel] = {{{}, {}, {}, {}}, {}};
+            }
         }
         view.carScale = ToPublicVector(state->carScale);
         view.blockClockMs = state->blockClockMs;
@@ -3439,6 +3571,7 @@ struct PhysicsSandbox::Impl {
             out.carScale = ToPublicVector(placed.carScale);
             out.blockClockMs = placed.blockClockMs;
             out.carNumber = placed.car;
+            out.shapes.clear();
             out.shapes.reserve(shapeCount);
             for (std::size_t shape = 0u; shape < shapeCount &&
                  (check + 1u) * shapeCount <= state->contactCheckShapes.size(); ++shape) {
@@ -3449,6 +3582,8 @@ struct PhysicsSandbox::Impl {
                                       ToPublicVector(iso.translation)});
             }
         }
+        view.finishTime.reset();
+        view.finishTimeMs.reset();
         if (state->finishTime.has_value()) {
             const std::uint64_t prestartNs =
                     static_cast<std::uint64_t>(
@@ -3477,7 +3612,7 @@ struct PhysicsSandbox::Impl {
         }
         view.respawnCount = state->respawnCount;
         view.stuntsScore = state->stuntsScore;
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Success(view);
+        return std::nullopt;
     }
 };
 
@@ -5081,19 +5216,8 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
             previousTimeMs = event.timeMs;
         }
 
-        std::shared_ptr<const std::vector<PhysicsSandboxInputEvent>> baseInputs;
-        if (impl_->inputs->window) {
-            baseInputs = std::make_shared<const std::vector<
-                    PhysicsSandboxInputEvent>>(
-                    impl_->inputs->Materialize());
-        } else {
-            baseInputs = impl_->inputs->base;
-        }
-        if (!baseInputs) {
-            return PhysicsSandboxResult<std::size_t>::Failure(
-                    SandboxError(PhysicsSandboxErrorCode::InvalidSandbox,
-                                 "sandbox inputs are unavailable"));
-        }
+        const std::array<SandboxInputSpan, 3> current =
+                impl_->inputs->Spans();
 
         // The plan after the window is the base plan again only from where
         // each input the window changes gets its next event: until then that
@@ -5114,95 +5238,124 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
                 if (heldActions[index] == action) affected[index] = true;
             }
         };
-        const auto baselineFirst = std::lower_bound(
-                baseInputs->begin(), baseInputs->end(), minimumTimeMs,
-                [](const PhysicsSandboxInputEvent &event,
-                   std::int64_t timeMs) {
-                    return event.timeMs < timeMs;
-                });
-        const auto baselineLast = std::upper_bound(
-                baselineFirst, baseInputs->end(), maximumTimeMs,
-                [](std::int64_t timeMs,
-                   const PhysicsSandboxInputEvent &event) {
-                    return timeMs < event.timeMs;
-                });
-        for (auto it = baselineFirst; it != baselineLast; ++it) {
-            markAffected(it->action);
+        for (const SandboxInputSpan &span : current) {
+            const SandboxInputSpan replaced{
+                    span.Before(minimumTimeMs).last,
+                    span.After(maximumTimeMs).first};
+            for (const PhysicsSandboxInputEvent &event : replaced) {
+                markAffected(event.action);
+            }
         }
         for (const PhysicsSandboxInputEvent &event : events) {
             markAffected(event.action);
         }
 
         std::int64_t replacementEndTimeMs = maximumTimeMs;
-        for (std::size_t index = 0u; index < heldActions.size(); ++index) {
-            if (!affected[index]) continue;
-            const PhysicsSandboxInputAction action = heldActions[index];
-            const auto next = std::find_if(
-                    baselineLast, baseInputs->end(),
-                    [action](const PhysicsSandboxInputEvent &event) {
-                        return event.action == action;
-                    });
-            const std::int64_t horizonMs =
-                    static_cast<std::int64_t>(impl_->simulationHorizonMs);
-            replacementEndTimeMs = std::max(
-                    replacementEndTimeMs,
-                    next == baseInputs->end()
-                            ? horizonMs
-                            : std::min<std::int64_t>(next->timeMs, horizonMs));
+        const std::int64_t horizonMs =
+                static_cast<std::int64_t>(impl_->simulationHorizonMs);
+        std::size_t waiting = static_cast<std::size_t>(
+                std::count(affected.begin(), affected.end(), true));
+        for (const SandboxInputSpan &span : current) {
+            if (waiting == 0u) break;
+            for (const PhysicsSandboxInputEvent &event :
+                 span.After(maximumTimeMs)) {
+                if (waiting == 0u) break;
+                for (std::size_t index = 0u; index < heldActions.size();
+                     ++index) {
+                    if (!affected[index] || heldActions[index] != event.action) {
+                        continue;
+                    }
+                    affected[index] = false;
+                    --waiting;
+                    replacementEndTimeMs = std::max(
+                            replacementEndTimeMs,
+                            std::min<std::int64_t>(event.timeMs, horizonMs));
+                }
+            }
+        }
+        if (waiting != 0u) {
+            replacementEndTimeMs = std::max(replacementEndTimeMs, horizonMs);
         }
         replacementEndTimeMs =
                 (replacementEndTimeMs /
                  impl_->options.tickDurationMs) *
                 impl_->options.tickDurationMs;
 
-        auto inputStorage = std::make_shared<SandboxInputStorage>();
-        inputStorage->base = std::move(baseInputs);
-        inputStorage->window = SandboxInputWindow{
-                minimumTimeMs, maximumTimeMs, std::move(events)};
-        const std::vector<PhysicsSandboxInputEvent> controlInputs =
-                inputStorage->MaterializeThrough(replacementEndTimeMs);
-        PhysicsSandboxResult<ReplayControlPlan> partial =
-                impl_->BuildControlPlan(
-                        controlInputs, replacementEndTimeMs);
-        if (!partial) {
+        PhysicsSandboxResult<std::vector<ReplayControlTick>> built =
+                impl_->BuildControlWindow(
+                        minimumTimeMs, maximumTimeMs, replacementEndTimeMs,
+                        events);
+        if (!built) {
             return PhysicsSandboxResult<std::size_t>::Failure(
-                    std::move(partial).Error());
+                    std::move(built).Error());
         }
-
-        std::shared_ptr<const ReplayControlPlan> basePlan;
-        if (impl_->controlPlan->replacement.empty()) {
-            basePlan = impl_->controlPlan->base;
-        } else {
-            basePlan = std::make_shared<const ReplayControlPlan>(
-                    impl_->controlPlan->Materialize());
-        }
-        ReplayControlPlan partialPlan = std::move(partial).Value();
-        const std::uint64_t firstClockTimeMs =
-                static_cast<std::uint64_t>(
-                        impl_->options.prestartDurationMs) +
-                static_cast<std::uint64_t>(minimumTimeMs);
-        const auto firstTick = std::lower_bound(
-                partialPlan.ticks.begin(), partialPlan.ticks.end(),
-                firstClockTimeMs,
-                [](const ReplayControlTick &tick, std::uint64_t timeMs) {
-                    return tick.timeMs < timeMs;
-                });
-        const std::size_t replacementBegin =
-                static_cast<std::size_t>(
-                        firstTick - partialPlan.ticks.begin());
-        if (!basePlan || partialPlan.ticks.size() > basePlan->ticks.size() ||
-            replacementBegin > partialPlan.ticks.size()) {
+        std::vector<ReplayControlTick> ticks = std::move(built).Value();
+        const SandboxControlPlanStorage &previousPlan = *impl_->controlPlan;
+        const std::size_t ticksBegin = ticks.empty()
+                ? 0u
+                : ticks.front().timeMs / impl_->options.tickDurationMs - 1u;
+        if (ticks.empty() || ticksBegin + ticks.size() > previousPlan.Size()) {
             return PhysicsSandboxResult<std::size_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "sandbox input window exceeds the control plan"));
         }
 
+        // A sandbox has one window over its base inputs and one replacement
+        // over its base plan: where there is one already, it grows to cover
+        // both.
+        auto inputStorage = std::make_shared<SandboxInputStorage>();
+        inputStorage->base = impl_->inputs->base;
+        if (!impl_->inputs->window) {
+            inputStorage->window = SandboxInputWindow{
+                    minimumTimeMs, maximumTimeMs, std::move(events)};
+        } else {
+            SandboxInputWindow merged;
+            merged.minimumTimeMs = std::min(
+                    minimumTimeMs, impl_->inputs->window->minimumTimeMs);
+            merged.maximumTimeMs = std::max(
+                    maximumTimeMs, impl_->inputs->window->maximumTimeMs);
+            for (const SandboxInputSpan &span : current) {
+                merged.events.insert(
+                        merged.events.end(),
+                        span.Before(merged.minimumTimeMs).last,
+                        span.Before(minimumTimeMs).last);
+            }
+            merged.events.insert(
+                    merged.events.end(), events.begin(), events.end());
+            for (const SandboxInputSpan &span : current) {
+                merged.events.insert(
+                        merged.events.end(),
+                        span.After(maximumTimeMs).first,
+                        span.After(merged.maximumTimeMs).first);
+            }
+            inputStorage->window = std::move(merged);
+        }
+
         auto controlStorage =
                 std::make_shared<SandboxControlPlanStorage>();
-        controlStorage->base = std::move(basePlan);
-        controlStorage->replacementBegin = replacementBegin;
-        controlStorage->replacement.assign(
-                firstTick, partialPlan.ticks.end());
+        controlStorage->base = previousPlan.base;
+        controlStorage->replacementBegin = ticksBegin;
+        if (previousPlan.replacement.empty()) {
+            controlStorage->replacement = std::move(ticks);
+        } else {
+            const std::size_t ticksEnd = ticksBegin + ticks.size();
+            const std::size_t begin = std::min(
+                    ticksBegin, previousPlan.replacementBegin);
+            const std::size_t end = std::max(
+                    ticksEnd, previousPlan.replacementBegin +
+                            previousPlan.replacement.size());
+            std::vector<ReplayControlTick> &merged =
+                    controlStorage->replacement;
+            merged.reserve(end - begin);
+            for (std::size_t index = begin; index < ticksBegin; ++index) {
+                merged.push_back(previousPlan.Tick(index));
+            }
+            merged.insert(merged.end(), ticks.begin(), ticks.end());
+            for (std::size_t index = ticksEnd; index < end; ++index) {
+                merged.push_back(previousPlan.Tick(index));
+            }
+            controlStorage->replacementBegin = begin;
+        }
         impl_->inputs = std::move(inputStorage);
         impl_->controlPlan = std::move(controlStorage);
         return PhysicsSandboxResult<std::size_t>::Success(
@@ -5218,42 +5371,60 @@ PhysicsSandboxResult<std::size_t> PhysicsSandbox::ReplaceInputWindow(
     }
 }
 
-PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
-        std::uint32_t count) noexcept {
+PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
+        std::uint32_t count, PhysicsSandboxStateView &state) noexcept {
     try {
         if (!impl_ || !impl_->loaded || count == 0u ||
             !impl_->controlPlan ||
             impl_->cursor > impl_->controlPlan->Size() ||
             count > impl_->controlPlan->Size() - impl_->cursor) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "invalid sandbox tick advance"));
         }
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
         if (!deterministicScope.Established()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "deterministic execution mode is unavailable"));
         }
-        const ReplaySimulationTimelineResult result =
+        const ReplaySimulationRunResult result =
                 impl_->AdvanceControlPlan(impl_->cursor, count);
-        if (result.result != ReplaySimulationRunResult::Success ||
+        if (result != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
-            return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "sandbox tick advance failed"));
         }
         impl_->cursor += count;
-        return impl_->ReadView();
+        if (std::optional<PhysicsSandboxError> error =
+                    impl_->ReadView(state, impl_->advancedState)) {
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
+                    std::move(*error));
+        }
+        return PhysicsSandboxResult<std::uint64_t>::Success(state.timeMs);
     } catch (const std::bad_alloc &) {
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
                              "allocation failed during sandbox advance"));
     } catch (...) {
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::UnexpectedFailure,
                              "unexpected sandbox advance failure"));
     }
+}
+
+PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::AdvanceTicks(
+        std::uint32_t count) noexcept {
+    PhysicsSandboxResult<PhysicsSandboxStateView> result =
+            PhysicsSandboxResult<PhysicsSandboxStateView>::SuccessInPlace();
+    PhysicsSandboxResult<std::uint64_t> advanced =
+            AdvanceTicks(count, result.Value());
+    if (!advanced) {
+        result = PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
+                std::move(advanced).Error());
+    }
+    return result;
 }
 
 void PhysicsSandbox::SetRecordContactChecks(bool record) noexcept {
@@ -7138,19 +7309,19 @@ twin_test::PhysicsSandboxTwinTestAccess::AdvanceTickWithControls(
                     SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
                                  "invalid sandbox tick advance"));
         }
-        std::vector<ReplayControlTick> ticks{*planned};
-        ticks[0].controls.lowSpeedGateA = controls.gateA;
-        ticks[0].controls.lowSpeedGateB = controls.gateB;
-        ticks[0].controls.steering = controls.steering;
+        ReplayControlTick tick = *planned;
+        tick.controls.lowSpeedGateA = controls.gateA;
+        tick.controls.lowSpeedGateB = controls.gateB;
+        tick.controls.steering = controls.steering;
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
         if (!deterministicScope.Established()) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
                                  "deterministic execution mode is unavailable"));
         }
-        const ReplaySimulationTimelineResult result =
-                impl->session->AdvanceIncremental(ticks, 0u, 1u);
-        if (result.result != ReplaySimulationRunResult::Success ||
+        const ReplaySimulationRunResult result =
+                impl->session->AdvanceTicks(&tick, 1u, 0u);
+        if (result != ReplaySimulationRunResult::Success ||
             !deterministicScope.Restore()) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
                     SandboxError(PhysicsSandboxErrorCode::SimulationFailed,

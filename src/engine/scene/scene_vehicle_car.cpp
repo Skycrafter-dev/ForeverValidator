@@ -1,6 +1,8 @@
 // Vehicle lifecycle, state interpolation, and reset invariants.
 
 #include "engine/scene/scene_vehicle_car_internal.h"
+
+#include <type_traits>
 using namespace SceneVehicleCarDynamics;
 
 unsigned long CSceneVehicleCar::s_TurboRoulettePeriodMs = 1000ul;
@@ -39,10 +41,6 @@ void CSceneVehicleCar::SSimulationWheel::ResetSimulationState(void) {
   currentPhysicsState = {};
   previousAsyncState = {};
   asyncState = {};
-}
-
-void CSceneVehicleCar::SSimulationWheel::ClearContactCarryStamp() {
-  realTimeState.contactMaterial = EPlugSurfaceMaterialId_Concrete;
 }
 
 CSceneVehicleCar::SEngine::SEngine(void)
@@ -95,7 +93,9 @@ CSceneVehicleCar::CaptureRuntimeClone(void) const {
 }
 
 void CSceneVehicleCar::CaptureRuntimeClone(RuntimeClone &clone) const {
-  clone.vehicle = CSceneVehicle::CaptureRuntimeClone();
+  CSceneVehicle::CaptureRuntimeClone(clone.vehicle);
+  static_assert(std::is_trivially_copyable<SSimulationWheel>::value,
+                "The wheels are copied before every tick.");
   clone.wheels = wheels;
   for (SSimulationWheel &wheel : clone.wheels) {
     wheel.surfaceHandler.BindTree(nullptr);
@@ -168,15 +168,6 @@ void CSceneVehicleCar::SetWheelCount(u32 wheelCount) {
   wheels.resize(wheelCount);
 }
 
-CSceneVehicleCar::SSimulationWheel &CSceneVehicleCar::WheelAt(u32 wheelIndex) {
-  return wheels[wheelIndex];
-}
-
-const CSceneVehicleCar::SSimulationWheel &
-CSceneVehicleCar::WheelAt(u32 wheelIndex) const {
-  return wheels[wheelIndex];
-}
-
 void CSceneVehicleCar::BindTurboSound(CSceneSoundSource &source,
                                       CHmsSoundSource &sound) {
   source.AttachSound(sound);
@@ -190,6 +181,14 @@ void CSceneVehicleCar::BindWheelSurfaceObserver(
 
 void CSceneVehicleCar::ClearWheelSurfaceObserver(void) {
   wheelSurfaceObserver = nullptr;
+}
+
+void CSceneVehicleCarWheelSurfaceObserver::OnWheelSurfacesUpdated(
+    CSceneVehicleCar &car) {
+  const u32 wheelCount = car.WheelGetCount();
+  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
+    OnWheelSurfaceUpdated(car, car.WheelAt(wheelIndex));
+  }
 }
 
 bool CSceneVehicleCar::WheelSurfaceObserverPreservesDynamics(void) const
@@ -380,11 +379,6 @@ void CSceneVehicleCar::EstablishRaceSpawnFrame(const GmIso4 &spawnFrame) {
   slipMemory.active = false;
   slipMemory.lastTick = UINT32_MAX;
   slipMemory.startTick = UINT32_MAX;
-}
-
-CSceneVehicleCarTuning *CSceneVehicleCar::ActiveTuningOrNull(void) const {
-  CSceneVehicleTunings *container = Tunings();
-  return container != nullptr ? container->ActiveTuning() : nullptr;
 }
 
 void CSceneVehicleCar::OnEnterScene(void) {
@@ -642,5 +636,3 @@ void CSceneVehicleCar::ScaleAndAddPointImpulseAngularDelta(
 CSceneVehicleCar::SSimulationWheel::SSimulationWheel(void) {
   ResetSimulationState();
 }
-
-CSceneVehicleCar::SSimulationWheel::~SSimulationWheel(void) = default;

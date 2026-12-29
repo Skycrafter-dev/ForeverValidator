@@ -37,7 +37,8 @@ struct ReplaySimulationDefinition {
     std::uint32_t startLine = 0u;
     // Blocks move by the time of the race and not by its clock.
     bool blocksMoveFromRaceStart = false;
-    // Only Stadium's vehicle and stunt-sensitive kernels are certified exact.
+    // Whether the step without native kernels does stunts, too: it is only
+    // certified exact with one Stadium car.
     bool optimizedCpuStadiumSpecializationsEnabled = true;
 };
 

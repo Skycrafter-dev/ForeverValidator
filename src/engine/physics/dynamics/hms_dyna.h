@@ -6,6 +6,7 @@
 
 #include "engine/core/gm_types.h"
 struct SHmsPhysicalCollision;
+struct OptimizedCpuBodyPose;
 
 struct CHmsDynaParams {
     float mass; // inverse used by IntegrateStep/AddImpulse.
@@ -74,6 +75,12 @@ struct CHmsDyna {
     void ClearCollisionReplacements(void);
     void ValidateDynamicState(
             void);
+    // The part of it that the forces and the contacts read.
+    void KeepPlace(void) {
+        writeState.rotationQuat = currentState.rotationQuat;
+        writeState.rotation = currentState.rotation;
+        writeState.position = currentState.position;
+    }
     void CopyStateToTemp(
             void);
     void CopyTempToState(
@@ -115,6 +122,14 @@ struct CHmsDyna {
             float dt) const;
     void DoPreCollisionDynamic(
             float dt);
+    void DoPreCollisionDynamicOptimizedCpu(
+            float dt);
+    // The same, telling the new place. Takes a turn that was calculated
+    // before, if it still is the right one.
+    void DoPreCollisionDynamicOptimizedCpu(
+            float dt,
+            OptimizedCpuBodyPose &pose,
+            bool turnedEarly);
     void AddImpulse(
             const GmVec3 &impulse,
             const GmVec3 &point);
@@ -184,6 +199,7 @@ struct CHmsDyna {
         ~ContactCheckObserver() = default;
     };
     void SetContactCheckObserver(ContactCheckObserver *observer) { contactCheckObserver_ = observer; }
+    bool HasContactCheckObserver(void) const { return contactCheckObserver_ != nullptr; }
 
 private:
     ContactCheckObserver *contactCheckObserver_ = nullptr;
@@ -196,3 +212,5 @@ private:
     bool isDynamicActive = false;
     EDynamicType dynamicType = EDynamicType_LinearOnly;
 };
+
+#include "engine/physics/dynamics/hms_dyna_inline.h"

@@ -42,3 +42,8 @@ struct CSceneVehicleMaterialContainer : CMwNod {
     u32 MaterialCount(void) const;
     CSceneVehicleMaterial *MaterialAt(u32 index) const;
 };
+
+inline CSceneVehicleMaterial *CSceneVehicleMaterialContainer::MaterialAt(
+        u32 index) const {
+    return materials[index].get();
+}
