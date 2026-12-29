@@ -42,6 +42,23 @@ TW_HD inline void ShapesOf(const collide::CarShapes &car, CarShapesG &out) {
         out.wheel[k] = sh.wheel;
         out.sphere[k] = car.sphere[k];
     }
+    constexpr float kFar = 1e30f, kSpare = 0.02f;
+    for (int a = 0; a < 3; ++a) {
+        out.reachLo[a] = kFar;
+        out.reachHi[a] = -kFar;
+    }
+    out.wheelLo = kFar;
+    out.wheelHi = -kFar;
+    for (int k = 0; k < 8; ++k) {   // hc is 2.002 x the half extent, rounded up; a sphere reaches its radius (CarShapes::Touch) at most
+        const float touch = car.sphere[k] > 1.0f ? car.sphere[k] : 1.0f;
+        for (int a = 0; a < 3; ++a) {
+            const float half = out.hc[k][a] * 0.5f * touch + kSpare, lo = out.lt[k][a] - half, hi = out.lt[k][a] + half;
+            float &l = a == 1 && out.wheel[k] >= 0 ? out.wheelLo : out.reachLo[a];
+            float &h = a == 1 && out.wheel[k] >= 0 ? out.wheelHi : out.reachHi[a];
+            if (lo < l) l = lo;
+            if (hi > h) h = hi;
+        }
+    }
 }
 
 }  // namespace tw::gpu
