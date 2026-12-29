@@ -2561,8 +2561,7 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                             speed.Z() * speed.Z());
         if (1.0e-5f < length) {
             const Vector slowdown =
-                    speed * (1.0f / length) *
-                    -tuning.M5GetLateralContactSlowDownFromSpeed(length);
+                    speed * (1.0f / length) * -ContactSlowdownAt(length);
             force = force + rotation_.Transform(slowdown);
             feedback = feedback + slowdown;
         }
@@ -3869,6 +3868,16 @@ GM_INLINE bool OptimizedCpuFlatCar::HitBumpsTogether(std::uint32_t touching) {
                 point_[index]);
     }
     return true;
+}
+
+// CSceneVehicleCarTuning::M5GetLateralContactSlowDownFromSpeed.
+FV_E019_NOINLINE float OptimizedCpuFlatCar::ContactSlowdownAt(
+        float speed) const {
+    const OptimizedCpuCompiledTuningCurve &curve =
+            context_->compiledTuning_->contactSlowdown;
+    return FV_LIKELY(!curve.IsEmpty())
+            ? curve.EvaluateSpeed(speed)
+            : tuning_->M5GetLateralContactSlowDownFromSpeed(speed);
 }
 
 // CSceneVehicleCar::ClampLinearSpeed.

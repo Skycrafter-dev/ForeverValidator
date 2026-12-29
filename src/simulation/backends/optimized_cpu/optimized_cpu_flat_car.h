@@ -478,6 +478,7 @@ private:
     void IntegrateBurnoutEngine(float input, float dt, bool airborne);
     bool HitBumpsTogether(std::uint32_t touching);
     void MeasureBumpMasses(void);
+    float ContactSlowdownAt(float speed) const;
     void CapSpeed(Vector &speed, float squared);
     void TakeBoost(void);
     void IntegrateEngine(float input, float dt, bool airborne);

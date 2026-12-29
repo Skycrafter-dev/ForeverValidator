@@ -331,6 +331,17 @@ struct OptimizedCpuCompiledVehicleTuning {
     // Only cars that are not from Stadium read these.
     OptimizedCpuCompiledTuningCurve rolloverLateral;
     OptimizedCpuCompiledTuningCurve rolloverLateralCoef;
+    // Empty for the lateral model, which changes the curve while it runs, and
+    // for a curve that cannot be compiled: then the tuning's own is asked.
+    OptimizedCpuCompiledTuningCurve contactSlowdown;
+
+    static bool MayCompileContactSlowdown(
+            const CSceneVehicleCarTuning &tuning) noexcept {
+        return tuning.handlingModel != CSceneVehicleCarHandlingModel_Lateral &&
+               tuning.lateralContactSlowDownFromSpeedCurve.IsBound() &&
+               tuning.lateralContactSlowDownFromSpeedCurve.Value()
+                               .KeyCount() != 0u;
+    }
 
     template<class Compiled, class Visitor>
     static bool ForEachCurve(Compiled &compiled,
@@ -396,6 +407,11 @@ struct OptimizedCpuCompiledVehicleTuning {
                 }
             }
         }
+        if (!MayCompileContactSlowdown(tuning) ||
+            !contactSlowdown.TryBuild(
+                    tuning.lateralContactSlowDownFromSpeedCurve.Value())) {
+            contactSlowdown.Clear();
+        }
         source = &tuning;
         return true;
     }
@@ -412,7 +428,11 @@ struct OptimizedCpuCompiledVehicleTuning {
                                    ? compiled.IsFor(curve.Value())
                                    : compiled.IsEmpty();
                        }) &&
-               feedbackRamp0.IsFor(ramp0) && feedbackRamp1.IsFor(ramp1);
+               feedbackRamp0.IsFor(ramp0) && feedbackRamp1.IsFor(ramp1) &&
+               (contactSlowdown.IsEmpty() ||
+                (MayCompileContactSlowdown(tuning) &&
+                 contactSlowdown.IsFor(
+                         tuning.lateralContactSlowDownFromSpeedCurve.Value())));
     }
 };
 
