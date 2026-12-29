@@ -7,6 +7,11 @@
 #include <unordered_map>
 #include <utility>
 
+// Whether a scene is packed with each mesh once.
+#ifndef FOREVERVALIDATOR_SHARE_MESHES
+#define FOREVERVALIDATOR_SHARE_MESHES 1
+#endif
+
 namespace forevervalidator::simulation {
 
 #if FOREVERVALIDATOR_HAS_CUDA
@@ -125,7 +130,7 @@ SharedMeshes ShareMeshes(const CudaHostScene &source) {
                                  source.octreeCells, surface.firstOctreeCell,
                                  surface.octreeCellCount);
                 });
-        if (known != found.second) {
+        if (FOREVERVALIDATOR_SHARE_MESHES && known != found.second) {
             const CudaSceneSurface &other = shared.surfaces[known->second];
             surface.firstVertex = other.firstVertex;
             surface.firstTriangle = other.firstTriangle;
@@ -176,6 +181,27 @@ void MakeLeaves(const SharedMeshes &meshes,
     }
 }
 
+std::vector<CudaSceneSurfacePlace> MakePlaces(
+        const std::vector<CudaSceneSurface> &surfaces,
+        const std::vector<CudaSceneActor> &actors) {
+    std::vector<CudaSceneSurfacePlace> places(surfaces.size());
+    for (std::size_t index = 0u; index < surfaces.size(); ++index) {
+        const CudaSceneSurface &surface = surfaces[index];
+        CudaSceneSurfacePlace &place = places[index];
+        place.worldToLocal = surface.worldToLocal;
+        place.localToWorld = surface.localToWorld;
+        place.worldBounds = surface.worldBounds;
+        place.actorIndex = surface.actorIndex;
+        if (surface.actorIndex < actors.size()) {
+            const auto &item = actors[surface.actorIndex].itemProperties;
+            place.contactRank = CudaContactRank(
+                    static_cast<std::uint32_t>(item.collisionGroup),
+                    item.collisionStatic, surface.actorIndex);
+        }
+    }
+    return places;
+}
+
 }  // namespace
 
 bool PackCudaScene(
@@ -195,6 +221,8 @@ bool PackCudaScene(
         std::vector<CudaSceneMeshLeaf> leaves;
         std::vector<CudaSceneMeshLeafNormal> leafNormals;
         MakeLeaves(meshes, &leaves, &leafNormals);
+        const std::vector<CudaSceneSurfacePlace> places =
+                MakePlaces(meshes.surfaces, source.actors);
         std::vector<std::byte> bytes(sizeof(packed));
         if (!AppendSection(source.actors, bytes, packed.actors) ||
             !AppendSection(meshes.surfaces, bytes, packed.surfaces) ||
@@ -217,7 +245,8 @@ bool PackCudaScene(
                            packed.surfaceNames) ||
             !AppendSection(source.names, bytes, packed.names) ||
             !AppendSection(leaves, bytes, packed.meshLeaves, 64u) ||
-            !AppendSection(leafNormals, bytes, packed.meshLeafNormals)) {
+            !AppendSection(leafNormals, bytes, packed.meshLeafNormals) ||
+            !AppendSection(places, bytes, packed.surfacePlaces, 64u)) {
             return false;
         }
         packed.totalSize = bytes.size();

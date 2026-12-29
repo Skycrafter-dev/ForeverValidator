@@ -12,9 +12,65 @@
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 #include "simulation/backends/cuda/cuda_tuning.cuh"
 
+// What of the search's way to find contacts can be left out for a trial; the
+// results stay the same.
+//
+// The list of cells around the car; without it everything goes the way of
+// whatever has no room in it.
+#ifndef FOREVERVALIDATOR_NEAR_LIST
+#define FOREVERVALIDATOR_NEAR_LIST 1
+#endif
+// All threads of a group make their lists when one has to.
+#ifndef FOREVERVALIDATOR_NEAR_TOGETHER
+#define FOREVERVALIDATOR_NEAR_TOGETHER 1
+#endif
+// The triangles' planes in the list.
+#ifndef FOREVERVALIDATOR_NEAR_PLANES
+#define FOREVERVALIDATOR_NEAR_PLANES 1
+#endif
+// For how many ticks the car may go on as it does within its grid, and how far
+// it may stray from that.
+#ifndef FOREVERVALIDATOR_NEAR_TICKS
+#define FOREVERVALIDATOR_NEAR_TICKS 6.0f
+#endif
+#ifndef FOREVERVALIDATOR_NEAR_MARGIN
+#define FOREVERVALIDATOR_NEAR_MARGIN 0.1f
+#endif
+// Reads of the scene as of memory that never changes: the first Maxwell cards
+// keep only those in the cache next to the processors.
+#ifndef FOREVERVALIDATOR_SCENE_CONSTANT_READS
+#define FOREVERVALIDATOR_SCENE_CONSTANT_READS 1
+#endif
+
 namespace forevervalidator::simulation::cuda::collision {
 
 namespace detail {
+
+// A record of the scene that is a multiple of 16 bytes at a multiple of 16
+// bytes, read as that.
+template <typename T>
+__device__ __forceinline__ T ReadScene(const T *from) {
+    static_assert(sizeof(T) % 16u == 0u);
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    return *from;
+#else
+    struct Words {
+        uint4 values[sizeof(T) / 16u];
+    } words;
+    const uint4 *const source = reinterpret_cast<const uint4 *>(from);
+#pragma unroll
+    for (std::uint32_t index = 0u; index < sizeof(T) / 16u; ++index) {
+#if FOREVERVALIDATOR_SCENE_CONSTANT_READS
+        words.values[index] = __ldg(source + index);
+#else
+        words.values[index] = source[index];
+#endif
+    }
+    T result;
+    __builtin_memcpy(&result, &words, sizeof(T));
+    return result;
+#endif
+}
 
 constexpr float DirectionEpsilonSquared = 1.0e-10f;
 constexpr float CollisionDistance = 1.0e-5f;
@@ -232,11 +288,11 @@ __device__ inline void CaptureReplacementOverflow(
 }
 
 // The near list (CudaCollisionSearchScratch::nearCellCount).
-__device__ inline std::uint32_t &NearCellWordAt(
+__device__ inline CudaNearCell &NearCellAt(
         CudaCollisionSearchScratch &scratch,
         std::uint32_t index) {
-    return scratch.meshCellStorage[
-            static_cast<std::uint64_t>(2u * NearCellCapacity + index) *
+    return reinterpret_cast<CudaNearCell *>(scratch.meshCellStorage)[
+            static_cast<std::uint64_t>(NearCellCapacity + index) *
                     scratch.stride +
             scratch.slot];
 }
@@ -968,12 +1024,89 @@ __device__ inline bool CollideLeaf(
     }
 }
 
+// Whether a shape may touch a triangle, without a root or a division: false only
+// where CollideLeaf finds no contact. It goes the same way as that, plane first
+// and then edge by edge, and leaves everything that a rounding could decide, and
+// whatever comes after the first edge that the shape is beyond, to it.
+template <bool Sphere>
+__device__ inline bool MayTouchLeaf(
+        const ShapeOnMesh &placed,
+        float radius,
+        const GmVec3 (&vertices)[3],
+        const GmVec3 &meshNormal) {
+    const auto size = [](const GmVec3 &value) {
+        return (fabsf(value.x) + fabsf(value.y)) + fabsf(value.z);
+    };
+    // 32 roundings of the products that a distance is made of.
+    constexpr float Rounding = 2.0e-6f;
+    // From the shape's center; for an ellipsoid where it is the unit sphere.
+    GmVec3 corners[3];
+    GmVec3 normal;
+    float normalSquared = 1.0f;
+    float reachSquared = 1.0f;
+    // How large the numbers are that the exact way subtracts a corner from.
+    float origin = 0.0f;
+    if constexpr (Sphere) {
+        for (std::uint32_t corner = 0u; corner < 3u; ++corner) {
+            corners[corner] =
+                    Subtract(vertices[corner], placed.toMesh.translation);
+        }
+        normal = meshNormal;
+        reachSquared = radius * radius;
+        origin = size(placed.toMesh.translation);
+        // (the exact way takes the length for 1)
+        if (!(fabsf(Dot(normal, normal) - 1.0f) < 1.0e-5f)) return true;
+    } else {
+        for (std::uint32_t corner = 0u; corner < 3u; ++corner) {
+            corners[corner] =
+                    TransformPoint(placed.meshToUnit, vertices[corner]);
+        }
+        const GmVec3 edge01 = Subtract(corners[1], corners[0]);
+        const GmVec3 edge02 = Subtract(corners[2], corners[0]);
+        normal = {
+                edge02.z * edge01.y - edge02.y * edge01.z,
+                edge01.z * edge02.x - edge02.z * edge01.x,
+                edge01.x * edge02.y - edge02.x * edge01.y,
+        };
+        normalSquared = (normal.y * normal.y + normal.x * normal.x) +
+                normal.z * normal.z;
+        // (the exact way finds the same; the rest is for tiny numbers)
+        if (!(normalSquared > DirectionEpsilonSquared)) return false;
+    }
+    const float normalSize = size(normal);
+    const float before = -Dot(corners[0], normal);
+    const float beforeRoom = Rounding * size(corners[0]) * normalSize;
+    if (before < -beforeRoom) return false;
+    // How far the sphere reaches along the plane, squared, by the normal's length
+    // squared.
+    const float least = fmaxf(before - beforeRoom, 0.0f);
+    const float along = reachSquared * normalSquared * 1.00001f -
+            least * least * 0.99999f;
+    if (along < 0.0f) return false;
+    for (std::uint32_t corner = 0u; corner < 3u; ++corner) {
+        const GmVec3 start = corners[corner];
+        const GmVec3 edge =
+                Subtract(corners[corner == 2u ? 0u : corner + 1u], start);
+        const float edgeSquared = Dot(edge, edge);
+        if (!(edgeSquared > 2.0f * DirectionEpsilonSquared)) return true;
+        const float beyond = -Dot(start, Cross(edge, normal));
+        const float room = Rounding * (size(start) + origin) *
+                (size(edge) * normalSize);
+        if (beyond < -room) continue;
+        const float sure = beyond - room;
+        return !(sure > 0.0f &&
+                 sure * sure > edgeSquared * along * 1.0001f);
+    }
+    return true;
+}
+
 // Into the world's space, and into the shape's contacts.
 template <bool Sphere, typename Scratch>
 __device__ inline void AddLeafContact(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaSceneSurface &surface,
+        const GmIso4 &localToWorld,
         std::uint32_t surfaceIndex,
         std::uint32_t actorIndex,
         const CudaVehicleCollisionShape &shape,
@@ -988,11 +1121,11 @@ __device__ inline void AddLeafContact(
     CudaCollision result;
     if constexpr (Sphere) {
         result.impulseNormal = TransformDirection(
-                surface.localToWorld.rotation, contact.normal);
+                localToWorld.rotation, contact.normal);
         result.separation = TransformDirection(
-                surface.localToWorld.rotation, contact.separation);
+                localToWorld.rotation, contact.separation);
         result.contactPoint = TransformPoint(
-                surface.localToWorld, contact.point);
+                localToWorld, contact.point);
     } else {
         const GmIso4 meshToEllipsoid = Inverse(placed.toMesh);
         GmIso4 contactToWorld = DiagonalTransform(
@@ -1000,13 +1133,13 @@ __device__ inline void AddLeafContact(
         contactToWorld =
                 MultInverse(contactToWorld, meshToEllipsoid);
         contactToWorld =
-                Compose(contactToWorld, surface.localToWorld);
+                Compose(contactToWorld, localToWorld);
         GmIso4 normalToWorld = DiagonalTransform(
                 inverseRadii, {0.0f, 0.0f, 0.0f});
         normalToWorld =
                 MultInverse(normalToWorld, meshToEllipsoid);
         normalToWorld =
-                Compose(normalToWorld, surface.localToWorld);
+                Compose(normalToWorld, localToWorld);
         result.contactPoint = TransformPoint(
                 contactToWorld, contact.point);
         result.impulseNormal = Normalize(
@@ -1120,8 +1253,9 @@ __device__ inline void ShapeMesh(
                 ++scratch.triangleHits;
             }
             AddLeafContact<Sphere>(
-                    scene, configuration, surface, surfaceIndex,
-                    actorIndex, shape, shapeIndex, radii, inverseRadii,
+                    scene, configuration, surface, surface.localToWorld,
+                    surfaceIndex, actorIndex, shape, shapeIndex, radii,
+                    inverseRadii,
                     placed, triangle.material, triangleNormal, contact,
                     scratch);
             if (scratch.overflow) return;
@@ -1496,11 +1630,10 @@ __device__ inline void FinishMerging(CudaCollisionSearchScratch &) {}
 // that compare equal for the response sort (a wheel on two coplanar
 // surfaces) keep this order, and the last one names the wheel's material.
 template <typename Scratch>
-__device__ inline void OrderContactBlocks(
+__device__ __noinline__ void OrderContactBlocks(
         Scratch &scratch,
         const CudaPackedSceneHeader *scene) {
     const CudaContactBlocks &blocks = scratch.contactBlocks;
-    if (blocks.count < 2u) return;
     const CudaSceneActor *actors =
             SceneSection<CudaSceneActor>(scene, scene->actors);
     std::uint32_t rank[ContactBlockCapacity];
@@ -1509,15 +1642,9 @@ __device__ inline void OrderContactBlocks(
     for (std::uint32_t block = 0u; block < blocks.count; ++block) {
         const auto &item =
                 actors[blocks.firstActor[block]].itemProperties;
-        const std::uint32_t group =
-                static_cast<std::uint32_t>(item.collisionGroup);
-        // Bodies that are not static are looked at one after the other,
-        // then all static ones at once.
-        constexpr std::uint32_t StaticBodies = 1u << 28u;
-        rank[block] = ((group == 1u ? 0u : group == 3u ? 1u : 2u) << 29u) +
-                (item.collisionStatic
-                         ? StaticBodies
-                         : blocks.firstActor[block]);
+        rank[block] = CudaContactRank(
+                static_cast<std::uint32_t>(item.collisionGroup),
+                item.collisionStatic, blocks.firstActor[block]);
         length[block] = blocks.end[block] -
                 (block == 0u ? 0u : blocks.end[block - 1u]);
         if (block != 0u && rank[block - 1u] > rank[block]) {
@@ -1657,19 +1784,13 @@ __device__ inline int CompareForResponse(
     return 1;
 }
 
+// More than eight contacts.
 template <typename Scratch>
-__device__ inline void SortForResponse(
-        Scratch &scratch,
-        const CudaPackedSceneHeader *scene = nullptr) {
+__device__ __noinline__ void SortManyForResponse(Scratch &scratch) {
     constexpr std::uint32_t Cutoff = 8u;
     constexpr std::uint32_t StackSize = 30u;
-    InitializeResponseOrder(scratch);
-    if (scene != nullptr) {
-        OrderContactBlocks(scratch, scene);
-    }
-    if (scratch.collisionCount < 2u) return;
-    std::uint32_t lowStack[StackSize]{};
-    std::uint32_t highStack[StackSize]{};
+    std::uint32_t lowStack[StackSize];
+    std::uint32_t highStack[StackSize];
     std::uint32_t stackDepth = 0u;
     std::uint32_t low = 0u;
     std::uint32_t high = scratch.collisionCount - 1u;
@@ -1818,10 +1939,87 @@ __device__ inline void SortForResponse(
     }
 }
 
+// Up to eight: the search for the last one in what is left, again and again.
+template <typename Scratch>
+__device__ inline void SortFewForResponse(Scratch &scratch) {
+    for (std::uint32_t high = scratch.collisionCount - 1u; high != 0u;
+         --high) {
+        std::uint32_t selected = 0u;
+        for (std::uint32_t cursor = 1u; cursor <= high; ++cursor) {
+            if (CompareForResponse(
+                        OrderedCollisionAt(scratch, cursor),
+                        OrderedCollisionAt(scratch, selected)) > 0) {
+                selected = cursor;
+            }
+        }
+        if (selected != high) SwapOrdered(scratch, selected, high);
+    }
+}
+
+// The same in the search's memory, where the first value of each, which nearly
+// always tells, and the order are at hand.
+__device__ inline void SortFewForResponse(
+        CudaCollisionSearchScratch &scratch) {
+    const std::uint32_t count = scratch.collisionCount;
+    float first[8];
+    std::uint32_t place[8];
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        place[index] = ResponseOrderAt(scratch, index);
+        first[index] =
+                CollisionAt(scratch, place[index]).contactPoint.x;
+    }
+    for (std::uint32_t high = count - 1u; high != 0u; --high) {
+        std::uint32_t selected = 0u;
+        float selectedFirst = first[0];
+        for (std::uint32_t cursor = 1u; cursor <= high; ++cursor) {
+            const float cursorFirst = first[cursor];
+            if (selectedFirst < cursorFirst) continue;
+            if (selectedFirst == cursorFirst &&
+                CompareForResponse(
+                        CollisionAt(scratch, place[cursor]),
+                        CollisionAt(scratch, place[selected])) <= 0) {
+                continue;
+            }
+            selected = cursor;
+            selectedFirst = cursorFirst;
+        }
+        if (selected != high) {
+            const std::uint32_t swapped = place[selected];
+            place[selected] = place[high];
+            place[high] = swapped;
+            first[selected] = first[high];
+            // (what is at the end is not looked at again)
+        }
+    }
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        ResponseOrderAt(scratch, index) =
+                static_cast<std::uint16_t>(place[index]);
+    }
+}
+
+template <typename Scratch>
+__device__ inline void SortForResponse(
+        Scratch &scratch,
+        const CudaPackedSceneHeader *scene = nullptr) {
+    InitializeResponseOrder(scratch);
+    if (scene != nullptr) {
+        if (scratch.contactBlocks.count > 1u) {
+            OrderContactBlocks(scratch, scene);
+        }
+    }
+    if (scratch.collisionCount < 2u) return;
+    if (scratch.collisionCount <= 8u) {
+        SortFewForResponse(scratch);
+    } else {
+        SortManyForResponse(scratch);
+    }
+}
+
 // True in every thread that asks if it is in any: they then make their near
 // lists together, and rarely, instead of each while the others wait.
 __device__ inline bool InAnyThread(bool value) {
-#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || \
+        !FOREVERVALIDATOR_NEAR_TOGETHER
     return value;
 #elif defined(__HIP_PLATFORM_AMD__)
     return __any(value ? 1 : 0) != 0;
@@ -1863,12 +2061,6 @@ struct NearShapeBoxes {
     GmVec3 upper;
 };
 
-// For how many ticks the car may go on as it does within its grid, and how far
-// it may stray from that.
-#ifndef FOREVERVALIDATOR_NEAR_TICKS
-#define FOREVERVALIDATOR_NEAR_TICKS 3.0f
-#define FOREVERVALIDATOR_NEAR_MARGIN 0.1f
-#endif
 constexpr float NearHorizonTicks = FOREVERVALIDATOR_NEAR_TICKS;
 constexpr float NearMargin = FOREVERVALIDATOR_NEAR_MARGIN;
 
@@ -1977,12 +2169,198 @@ __device__ inline bool PlaceNearCellBox(
     return meets;
 }
 
+// The planes of the near list. A shape makes no contact with a triangle whose
+// plane its center is behind, or farther before than the shape reaches; all of
+// it is sure to a few millimeters here, and the exact collision decides beyond
+// that.
+constexpr float NearPlaneNormalSteps = 63.0f;
+constexpr float NearPlaneDistanceSteps = 1023.0f;
+// What a normal's axis may be off, a little more than half a step.
+constexpr float NearPlaneNormalError = 0.00797f;
+// What the roundings of the exact collision and of the way here may amount to:
+// where it could be more there is no plane. The room is a little larger, for the
+// roundings of the bounds themselves.
+constexpr float NearPlaneRoundings = 0.02f;
+constexpr float NearPlaneRoom = 0.022f;
+
+// The plane of a triangle; 0 if there is none good enough for all the shapes.
+// False if no shape in the region can touch it.
+__device__ inline bool NearPlaneOf(
+        const CudaSceneMeshLeaf &leaf,
+        const GmIso4 &toWorld,
+        const GmVec3 *normal,  // the mesh's own, where a sphere asks for it
+        const GmBoxAligned &region,
+        float farthest,
+        float reach,
+        float flatness,
+        float distanceStep,
+        std::uint32_t &plane) {
+    constexpr float FloatEpsilon = 1.1920928955078125e-7f;
+    plane = 0u;
+    const GmVec3 edge01 = TransformDirection(
+            toWorld.rotation, Subtract(leaf.vertices[1], leaf.vertices[0]));
+    const GmVec3 edge02 = TransformDirection(
+            toWorld.rotation, Subtract(leaf.vertices[2], leaf.vertices[0]));
+    const GmVec3 cross = Cross(edge01, edge02);
+    const auto length = [](const GmVec3 &value) {
+        return exact::Sqrt(Dot(value, value));
+    };
+    const auto size = [](const GmVec3 &value) {
+        return (fabsf(value.x) + fabsf(value.y)) + fabsf(value.z);
+    };
+    const float crossLength = length(cross);
+    const GmVec3 start = Subtract(
+            TransformPoint(toWorld, leaf.vertices[0]), region.center);
+    // From the shape's center to the triangle's first corner at most.
+    const float far = length(start) + length(region.halfExtents);
+    // How far the exact collision's distance may be from the one here. First the
+    // way into the mesh's space and here: a turn and a step are off by 4 halves
+    // of an epsilon of the sizes in it on each axis (once for the center, twice
+    // for the surface's place). All of a triangle and a shape goes the same way.
+    // Then each corner's own way into the unit sphere's space, which also tilts
+    // the plane, as do the products of the edges there, where a flat ellipsoid
+    // makes the triangle longer. (2e-5: that the shapes' turns are no exact ones)
+    const float common = 4.0f * FloatEpsilon *
+            (1.0f + 3.0f * farthest + 3.0f * size(toWorld.translation));
+    const float corner = 7.0f * FloatEpsilon *
+            (2.0f * fmaxf(fmaxf(size(leaf.vertices[0]),
+                                size(leaf.vertices[1])),
+                          size(leaf.vertices[2])) +
+             far);
+    const float length01 = length(edge01);
+    const float length02 = length(edge02);
+    const float tilt = corner * (length01 + length02) +
+            4.0f * FloatEpsilon * flatness * length01 * length02;
+    if (!(crossLength > 1.0e-12f) ||
+        !((common + 0.1f * NearPlaneRoundings * (normal != nullptr ? 1.0f : 0.0f) + corner + 2.0e-5f * far) * crossLength + tilt * far <
+          NearPlaneRoundings * crossLength)) {
+        return true;
+    }
+    const GmVec3 direction = Scale(cross, exact::Divide(1.0f, crossLength));
+    if (normal != nullptr) {
+        const GmVec3 own = TransformDirection(toWorld.rotation, *normal);
+        if (!(size(Subtract(own, direction)) * far < 0.1f * NearPlaneRoundings)) {
+            return true;
+        }
+    }
+    const float distance = Dot(direction, start);
+    const float across = (fabsf(direction.x) * region.halfExtents.x +
+                          fabsf(direction.y) * region.halfExtents.y) +
+            fabsf(direction.z) * region.halfExtents.z;
+    if (across - distance < -NearPlaneRoom ||
+        -across - distance > reach + NearPlaneRoom) {
+        return false;
+    }
+    const auto steps = [](float value, float limit) {
+        return static_cast<std::uint32_t>(
+                fminf(fmaxf(value * limit + (limit + 1.5f), 1.0f),
+                      2.0f * limit + 1.0f));
+    };
+    const float share = distance * distanceStep;
+    if (!(fabsf(share) <= NearPlaneDistanceSteps)) return true;
+    plane = steps(direction.x, NearPlaneNormalSteps) |
+            steps(direction.y, NearPlaneNormalSteps) << 7u |
+            steps(direction.z, NearPlaneNormalSteps) << 14u |
+            static_cast<std::uint32_t>(
+                    share + (NearPlaneDistanceSteps + 1.5f))
+                    << 21u;
+    return true;
+}
+
+// Whether each of the shapes' turns is one, up to the rounding: the planes take
+// that for granted.
+__device__ inline bool ShapesTurnOnly(
+        const CudaVehicleCollisionShape *shapes,
+        std::uint32_t shapeCount,
+        const CudaCandidatePhysicsState &candidate,
+        const GmIso4 &bodyPose) {
+    bool turns = true;
+    for (std::uint32_t index = 0u; index < shapeCount; ++index) {
+        const GmMat3 turn = ShapeWorldPose(
+                index, shapes, candidate, bodyPose).rotation;
+        const GmVec3 offX = Subtract(Cross(turn.basisY, turn.basisZ),
+                                     turn.basisX);
+        const GmVec3 offY = Subtract(Cross(turn.basisZ, turn.basisX),
+                                     turn.basisY);
+        const GmVec3 offZ = Subtract(Cross(turn.basisX, turn.basisY),
+                                     turn.basisZ);
+        turns = turns && Dot(offX, offX) < 1.0e-10f &&
+                Dot(offY, offY) < 1.0e-10f && Dot(offZ, offZ) < 1.0e-10f &&
+                fabsf(Dot(turn.basisX, turn.basisX) - 1.0f) < 1.0e-5f;
+    }
+    return turns;
+}
+
+// A shape before the planes.
+struct ShapeAtPlanes {
+    GmVec3 center;  // from the grid's
+    // The half axes; how far it reaches along a normal is the length of what
+    // they have of it.
+    GmVec3 halfX;
+    GmVec3 halfY;
+    GmVec3 halfZ;
+    float roomBehind;
+    float roomBefore;
+};
+
+__device__ inline ShapeAtPlanes PlaceShapeAtPlanes(
+        const GmIso4 &shapeWorld,
+        const GmVec3 &radii,
+        const CudaCollisionSearchScratch &scratch) {
+    ShapeAtPlanes result;
+    result.center = Subtract(shapeWorld.translation, scratch.nearCenter);
+    result.halfX = Scale(shapeWorld.rotation.basisX, radii.x);
+    result.halfY = Scale(shapeWorld.rotation.basisY, radii.y);
+    result.halfZ = Scale(shapeWorld.rotation.basisZ, radii.z);
+    result.roomBehind = NearPlaneRoom + scratch.nearPlaneStep +
+            NearPlaneNormalError *
+                    ((fabsf(result.center.x) + fabsf(result.center.y)) +
+                     fabsf(result.center.z));
+    result.roomBefore = result.roomBehind +
+            1.8f * NearPlaneNormalError *
+                    fmaxf(fmaxf(radii.x, radii.y), radii.z);
+    return result;
+}
+
+__device__ inline bool ReachesPlane(
+        const ShapeAtPlanes &shape,
+        std::uint32_t plane,
+        float distanceStep) {
+#if FOREVERVALIDATOR_NEAR_PLANES
+    if (plane == 0u) return true;
+    const auto axis = [](std::uint32_t value) {
+        return __int2float_rn(static_cast<std::int32_t>(value & 0x7fu) - 64) *
+                (1.0f / NearPlaneNormalSteps);
+    };
+    const GmVec3 normal = {axis(plane), axis(plane >> 7u), axis(plane >> 14u)};
+    const float distance = __int2float_rn(
+                                   static_cast<std::int32_t>(plane >> 21u) -
+                                   1024) *
+            distanceStep;
+    const float before = Dot(normal, shape.center) - distance;
+    if (before < -shape.roomBehind) return false;
+    const float beyond = before - shape.roomBefore;
+    if (!(beyond > 0.0f)) return true;
+    const float x = Dot(normal, shape.halfX);
+    const float y = Dot(normal, shape.halfY);
+    const float z = Dot(normal, shape.halfZ);
+    return !(beyond * beyond > ((x * x + y * y) + z * z) * 1.0001f);
+#else
+    static_cast<void>(shape);
+    static_cast<void>(plane);
+    static_cast<void>(distanceStep);
+    return true;
+#endif
+}
+
 // Makes the grid and the list. False if the list has no room for all, or the
 // car is nowhere.
 __device__ __noinline__ bool CollectNearCells(
         const CudaPackedSceneHeader *scene,
         const CudaVehicleCollisionShape *shapes,
         std::uint32_t shapeCount,
+        const CudaCandidatePhysicsState &candidate,
+        const GmIso4 &bodyPose,
         const GmVec3 &carLower,
         const GmVec3 &carUpper,
         const GmVec3 &travel,
@@ -2029,6 +2407,27 @@ __device__ __noinline__ bool CollectNearCells(
             Scale(Subtract(upper, lower), 0.5f),
     };
     ExpandBoundsForRounding(region);
+    const float planeRange =
+            region.halfExtents.x + region.halfExtents.y + region.halfExtents.z;
+    scratch.nearCenter = region.center;
+    scratch.nearPlaneStep = planeRange / NearPlaneDistanceSteps;
+    const float planeStepsPerMeter = NearPlaneDistanceSteps / planeRange;
+    bool planes = FOREVERVALIDATOR_NEAR_PLANES != 0 &&
+            ShapesTurnOnly(shapes, shapeCount, candidate, bodyPose);
+    bool spheres = false;
+    // How much longer than high an ellipsoid makes a triangle's edges at most.
+    float flatness = 1.0f;
+    for (std::uint32_t index = 0u; index < shapeCount; ++index) {
+        spheres = spheres ||
+                shapes[index].surfaceType ==
+                        static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
+        const GmVec3 half = shapes[index].localBounds.halfExtents;
+        const float least = fminf(fminf(half.x, half.y), half.z);
+        flatness = fmaxf(
+                flatness,
+                exact::Divide((half.x * half.y) * half.z,
+                              (least * least) * least));
+    }
 
     const CudaSceneSurface *surfaces =
             SceneSection<CudaSceneSurface>(scene, scene->surfaces);
@@ -2037,17 +2436,22 @@ __device__ __noinline__ bool CollectNearCells(
                     scene, scene->accelerationCells);
     const CudaSceneOctreeCell *cells =
             SceneSection<CudaSceneOctreeCell>(scene, scene->octreeCells);
+    const CudaSceneSurfacePlace *places =
+            SceneSection<CudaSceneSurfacePlace>(scene, scene->surfacePlaces);
+    const CudaSceneMeshLeaf *leaves =
+            SceneSection<CudaSceneMeshLeaf>(scene, scene->meshLeaves);
     const auto add = [&](const CudaNearCellBox &box, std::uint32_t cell,
-                         bool firstOfSurface, std::uint32_t surfaceIndex) {
+                         std::uint32_t plane, bool firstOfSurface,
+                         std::uint32_t surfaceIndex, std::uint32_t rank) {
         if (firstOfSurface) {
             if (scratch.surfaceHitCount >= SurfaceHitCapacity) return false;
             SurfaceHitAt(scratch, scratch.surfaceHitCount++) = {
-                    surfaceIndex, 0u};
+                    surfaceIndex, rank};
         }
         if (scratch.nearCellCount >= NearCellCapacity) return false;
         NearCellBoxAt(scratch, scratch.nearCellCount) = box;
-        NearCellWordAt(scratch, scratch.nearCellCount) =
-                (scratch.surfaceHitCount - 1u) << NearCellBits | cell;
+        NearCellAt(scratch, scratch.nearCellCount) = {
+                (scratch.surfaceHitCount - 1u) << NearCellBits | cell, plane};
         ++scratch.nearCellCount;
         return true;
     };
@@ -2062,8 +2466,8 @@ __device__ __noinline__ bool CollectNearCells(
             std::uint32_t surfaceIndex = UINT32_MAX;
             GmBoxAligned surfaceBounds;
             while (index < range.cellCount) {
-                const CudaSceneAccelerationCell &cell =
-                        acceleration[range.firstCell + index];
+                const CudaSceneAccelerationCell cell =
+                        ReadScene(acceleration + range.firstCell + index);
                 surfaceBounds = cell.bounds;
                 if (!BoundsIntersect(region, surfaceBounds)) {
                     index += cell.subtreeEntryCount;
@@ -2077,11 +2481,13 @@ __device__ __noinline__ bool CollectNearCells(
             }
             if (surfaceIndex == UINT32_MAX) break;
             const CudaSceneSurface &surface = surfaces[surfaceIndex];
+            const CudaSceneSurfacePlace place =
+                    ReadScene(places + surfaceIndex);
             CudaNearCellBox box;
             // How a box of the world grows on the way into the mesh's space and
             // back: by what the product of both turns' sizes has beyond 1.
-            const GmMat3 toWorld = surface.localToWorld.rotation;
-            const GmMat3 toMesh = surface.worldToLocal.rotation;
+            const GmMat3 toWorld = place.localToWorld.rotation;
+            const GmMat3 toMesh = place.worldToLocal.rotation;
             const GmMat3 there = Compose(toMesh, toWorld);
             const auto absolute = [](const GmMat3 &matrix) {
                 const auto of = [](const GmVec3 &value) {
@@ -2104,9 +2510,9 @@ __device__ __noinline__ bool CollectNearCells(
                           fabsf(there.basisZ.x) + fabsf(there.basisZ.y)));
             const float rounding = 64.0f * FloatEpsilon *
                     (1.0f + farthest +
-                     fabsf(surface.localToWorld.translation.x) +
-                     fabsf(surface.localToWorld.translation.y) +
-                     fabsf(surface.localToWorld.translation.z));
+                     fabsf(place.localToWorld.translation.x) +
+                     fabsf(place.localToWorld.translation.y) +
+                     fabsf(place.localToWorld.translation.z));
             // A surface that moves, or whose place is no rigid motion, is
             // looked at as a whole.
             if (surface.type != static_cast<std::uint32_t>(
@@ -2116,7 +2522,8 @@ __device__ __noinline__ bool CollectNearCells(
                 if (PlaceNearCellBox(
                             surfaceBounds, {rounding, rounding, rounding},
                             scratch, box) &&
-                    !add(box, NearWholeSurface, true, surfaceIndex)) {
+                    !add(box, NearWholeSurface, 0u, true, surfaceIndex,
+                         place.contactRank)) {
                     return false;
                 }
                 continue;
@@ -2127,7 +2534,7 @@ __device__ __noinline__ bool CollectNearCells(
                     fmaxf(grown.z - 1.0f, 0.0f) * reach + rounding,
             };
             GmBoxAligned localRegion =
-                    TransformBox(region, surface.worldToLocal);
+                    TransformBox(region, place.worldToLocal);
             ExpandBoundsForRounding(localRegion);
             bool first = true;
             std::uint32_t cell = 0u;
@@ -2146,11 +2553,34 @@ __device__ __noinline__ bool CollectNearCells(
                     continue;
                 }
                 if (!PlaceNearCellBox(
-                            TransformBox(bounds, surface.localToWorld), room,
+                            TransformBox(bounds, place.localToWorld), room,
                             scratch, box)) {
                     continue;
                 }
-                if (!add(box, cellIndex, first, surfaceIndex)) return false;
+                std::uint32_t plane = 0u;
+                if (planes) {
+                    const CudaSceneMeshLeaf leaf =
+                            ReadScene(leaves + cellIndex);
+                    GmVec3 normal;
+                    if (spheres) {
+                        normal = ReadScene(
+                                         SceneSection<CudaSceneMeshLeafNormal>(
+                                                 scene,
+                                                 scene->meshLeafNormals) +
+                                         cellIndex)
+                                         .normal;
+                    }
+                    if (!NearPlaneOf(leaf, place.localToWorld,
+                                     spheres ? &normal : nullptr, region,
+                                     farthest, reach, flatness, planeStepsPerMeter,
+                                     plane)) {
+                        continue;
+                    }
+                }
+                if (!add(box, cellIndex, plane, first, surfaceIndex,
+                         place.contactRank)) {
+                    return false;
+                }
                 first = false;
             }
         }
@@ -2242,7 +2672,8 @@ __device__ inline bool DetectNearCells(
                         candidate.world.schemePeriodMs)) *
                 (0.001f * NearHorizonTicks);
         within = CollectNearCells(
-                         scene, shapes, shapeCount, boxes.lower, boxes.upper,
+                         scene, shapes, shapeCount, candidate, bodyPose,
+                         boxes.lower, boxes.upper,
                          Scale(candidate.body.current.linearSpeed, horizon),
                          scratch) &&
                 PlaceNearShapes<EightOrderedEllipsoids>(
@@ -2289,9 +2720,15 @@ __device__ inline bool DetectNearCells(
 
     const CudaSceneSurface *surfaces =
             SceneSection<CudaSceneSurface>(scene, scene->surfaces);
+    const CudaSceneSurfacePlace *places =
+            SceneSection<CudaSceneSurfacePlace>(scene, scene->surfacePlaces);
     const CudaSceneMeshLeaf *leaves =
             SceneSection<CudaSceneMeshLeaf>(scene, scene->meshLeaves);
     status = Status::Overflow;
+    // Whether each shape first met a surface of no lower rank than the last did:
+    // the contacts are then in order as they are.
+    bool ordered = true;
+    std::uint32_t lastRank = 0u;
     for (std::uint32_t shapeIndex = 0u; shapeIndex < shapeCount;
          ++shapeIndex) {
         const std::uint32_t half = shapeIndex >> 2u;
@@ -2308,133 +2745,182 @@ __device__ inline bool DetectNearCells(
         const GmVec3 radii = ShapeRadii(shape, sphere);
         const GmVec3 inverseRadii =
                 sphere ? GmVec3{} : InverseRadii(radii);
-        std::uint32_t hitIndex = UINT32_MAX;
-        std::uint32_t surfaceIndex = 0u;
-        bool collides = true;
+        const ShapeAtPlanes atPlanes =
+                PlaceShapeAtPlanes(shapeWorld, radii, scratch);
+        // Of the found surfaces: the one that the shape has been placed at, and
+        // the one that its box has been compared with.
+        std::uint32_t placedAt = UINT32_MAX;
+        std::uint32_t comparedWith = UINT32_MAX;
+        bool meets = false;
+        std::uint32_t firstRank = UINT32_MAX;
         ShapeOnMesh placed;
         std::uint32_t first = 0u;
         std::uint32_t bits = found[0][half] >> shift & 0xffu;
         for (;;) {
-            // To the next contact, whichever cell makes it, so that threads
-            // that have one work it out together.
+            // To the next triangle that the shape seems to touch, whichever cell
+            // has it, so that threads that have one work it out together.
             std::uint32_t cell = 0u;
+            std::uint32_t hitIndex = 0u;
             bool whole = false;
-            bool hit = false;
+            bool may = false;
+            CudaSceneMeshLeaf leaf;
             GmVec3 triangleNormal;
             SphereContact contact;
-            std::uint32_t material = 0u;
             for (;;) {
-                while (bits == 0u) {
-                    first += 8u;
-                    if (first >= cellCount) break;
-                    bits = found[first / 8u][half] >> shift & 0xffu;
-                }
-                if (bits == 0u) break;
-                const std::uint32_t word = NearCellWordAt(
-                        scratch, first + LowestBit(bits));
-                bits &= bits - 1u;
-                cell = word & NearWholeSurface;
-                if (word >> NearCellBits != hitIndex) {
-                    hitIndex = word >> NearCellBits;
-                    surfaceIndex =
-                            SurfaceHitAt(scratch, hitIndex).surfaceIndex;
-                    if constexpr (Scripts::Runs) {
-                        typename Scripts::BlockPlace place;
-                        collides = !scripts.FindBlock(
-                                           surfaces[surfaceIndex].actorIndex,
-                                           place) ||
-                                place.collides;
+                // To the next triangle whose plane the shape reaches.
+                bool any = false;
+                for (;;) {
+                    if (bits == 0u) {
+                        first += 8u;
+                        if (first >= cellCount) break;
+                        bits = found[first / 8u][half] >> shift & 0xffu;
+                        continue;
                     }
-                    if (cell != NearWholeSurface) {
-                        const GmIso4 worldToLocal =
-                                surfaces[surfaceIndex].worldToLocal;
-                        placed = sphere
-                                ? PlaceShapeOnMesh<true>(
-                                          worldToLocal, radii, inverseRadii,
-                                          shapeWorld)
-                                : PlaceShapeOnMesh<false>(
-                                          worldToLocal, radii, inverseRadii,
-                                          shapeWorld);
+                    const CudaNearCell entry = NearCellAt(
+                            scratch, first + LowestBit(bits));
+                    bits &= bits - 1u;
+                    if (!ReachesPlane(atPlanes, entry.plane,
+                                      scratch.nearPlaneStep)) {
+                        continue;
                     }
+                    cell = entry.cell & NearWholeSurface;
+                    hitIndex = entry.cell >> NearCellBits;
+                    any = true;
+                    break;
                 }
-                if (!collides) continue;
+                if (!any) break;
                 if (cell == NearWholeSurface) {
                     whole = true;
                     break;
                 }
-                const CudaSceneMeshLeaf leaf = leaves[cell];
+                if (hitIndex != placedAt) {
+                    placedAt = hitIndex;
+                    const GmIso4 worldToLocal = ReadScene(
+                            &places[SurfaceHitAt(scratch, hitIndex)
+                                            .surfaceIndex]
+                                     .worldToLocal);
+                    placed = sphere
+                            ? PlaceShapeOnMesh<true>(
+                                      worldToLocal, radii, inverseRadii,
+                                      shapeWorld)
+                            : PlaceShapeOnMesh<false>(
+                                      worldToLocal, radii, inverseRadii,
+                                      shapeWorld);
+                }
+                leaf = ReadScene(leaves + cell);
                 if (!BoundsIntersect(placed.box, leaf.bounds)) continue;
                 if (sphere) {
-                    triangleNormal = SceneSection<CudaSceneMeshLeafNormal>(
-                            scene, scene->meshLeafNormals)[cell].normal;
-                    hit = CollideLeaf<true>(
-                            placed, radii.y, leaf.vertices, triangleNormal,
-                            contact);
+                    triangleNormal = ReadScene(
+                                             SceneSection<
+                                                     CudaSceneMeshLeafNormal>(
+                                                     scene,
+                                                     scene->meshLeafNormals) +
+                                             cell)
+                                             .normal;
+                    may = MayTouchLeaf<true>(
+                            placed, radii.y, leaf.vertices, triangleNormal);
                 } else {
-                    hit = CollideLeaf<false>(
-                            placed, radii.y, leaf.vertices, triangleNormal,
-                            contact);
+                    may = MayTouchLeaf<false>(
+                            placed, radii.y, leaf.vertices, triangleNormal);
                 }
-                if (hit) {
-                    material = leaf.material;
-                    break;
+                if (may) break;
+            }
+            if (!may && !whole) break;
+            if (!whole &&
+                !(sphere ? CollideLeaf<true>(
+                                   placed, radii.y, leaf.vertices,
+                                   triangleNormal, contact)
+                         : CollideLeaf<false>(
+                                   placed, radii.y, leaf.vertices,
+                                   triangleNormal, contact))) {
+                continue;
+            }
+            const CudaCollisionSurfaceHit found =
+                    SurfaceHitAt(scratch, hitIndex);
+            const CudaSceneSurface &surface = surfaces[found.surfaceIndex];
+            const CudaSceneSurfacePlace place =
+                    ReadScene(places + found.surfaceIndex);
+            // The walk through everything looks at a surface only if the shape's
+            // box meets the surface's own, which may be smaller than the mesh.
+            if (hitIndex != comparedWith) {
+                comparedWith = hitIndex;
+                meets = BoundsIntersect(
+                        TransformBox(shape.localBounds, shapeWorld),
+                        place.worldBounds);
+                if constexpr (Scripts::Runs) {
+                    typename Scripts::BlockPlace block;
+                    meets = meets &&
+                            (!scripts.FindBlock(place.actorIndex, block) ||
+                             block.collides);
                 }
             }
-            if (!hit && !whole) break;
-            const CudaSceneSurface &surface = surfaces[surfaceIndex];
+            if (!meets) continue;
+            const std::uint32_t before = scratch.shapeCollisionCount;
             if (whole) {
                 const Status wholeStatus = WholeSurfaceContacts(
-                        scene, configuration, candidate, surfaceIndex, shape,
-                        shapeIndex, shapeWorld, sphere, scratch, scripts);
+                        scene, configuration, candidate, found.surfaceIndex,
+                        shape, shapeIndex, shapeWorld, sphere, scratch,
+                        scripts);
                 if (wholeStatus != Status::Success) {
                     status = wholeStatus;
                     return true;
                 }
-                continue;
-            }
-            const GmLocalMaterialIndex local =
-                    GmLocalMaterialIndex::FromIndex(
-                            static_cast<std::uint16_t>(material));
-            if (sphere) {
-                AddLeafContact<true>(
-                        scene, configuration, surface, surfaceIndex,
-                        surface.actorIndex, shape, shapeIndex, radii,
-                        inverseRadii, placed, local, triangleNormal, contact,
-                        scratch);
             } else {
-                AddLeafContact<false>(
-                        scene, configuration, surface, surfaceIndex,
-                        surface.actorIndex, shape, shapeIndex, radii,
-                        inverseRadii, placed, local, triangleNormal, contact,
-                        scratch);
+                const GmLocalMaterialIndex local =
+                        GmLocalMaterialIndex::FromIndex(
+                                static_cast<std::uint16_t>(leaf.material));
+                if (sphere) {
+                    AddLeafContact<true>(
+                            scene, configuration, surface,
+                            place.localToWorld, found.surfaceIndex,
+                            place.actorIndex, shape, shapeIndex, radii,
+                            inverseRadii, placed, local, triangleNormal,
+                            contact, scratch);
+                } else {
+                    AddLeafContact<false>(
+                            scene, configuration, surface,
+                            place.localToWorld, found.surfaceIndex,
+                            place.actorIndex, shape, shapeIndex, radii,
+                            inverseRadii, placed, local, triangleNormal,
+                            contact, scratch);
+                }
+                if (scratch.overflow) return true;
             }
+            if (before == 0u && scratch.shapeCollisionCount != 0u) {
+                firstRank = found.contactRank;
+            }
+        }
+        if (scratch.shapeCollisionCount != 0u) {
+            ordered = ordered && lastRank <= firstRank;
+            lastRank = firstRank;
+            MergeShapeContacts(scratch);
             if (scratch.overflow) return true;
         }
-        MergeShapeContacts(scratch);
-        if (scratch.overflow) return true;
     }
     FinishMerging(scratch);
-    SortForResponse(scratch, scene);
+    SortForResponse(scratch, ordered ? nullptr : scene);
     if (!scratch.overflow) status = Status::Success;
     return true;
 }
 
 }  // namespace detail
 
+namespace detail {
+
+// Every shape through the whole scene.
 template <
-        bool TrackDiagnostics = true,
-        bool TrustedInputs = false,
-        bool EightOrderedEllipsoids = false,
-        bool WarpCoherentAcceleration = false,
-        bool TriggerOnly = false,
-        typename Scratch = CudaCollisionScratch,
-        typename Scripts = race_scripts::NoRaceScripts>
-__device__ inline Status Detect(
+        bool TrackDiagnostics,
+        bool TrustedInputs,
+        bool EightOrderedEllipsoids,
+        bool TriggerOnly,
+        typename Scratch,
+        typename Scripts>
+__device__ inline Status DetectByWalk(
         const CudaPackedSceneHeader *scene,
         const CudaPackedStaticConfigurationHeader *configuration,
         const CudaCandidatePhysicsState &candidate,
         Scratch &scratch,
-        const Scripts &scripts = {}) {
+        const Scripts &scripts) {
     detail::Clear<TrackDiagnostics>(scratch);
     if constexpr (!TrustedInputs) {
         if (scene == nullptr || configuration == nullptr ||
@@ -2455,17 +2941,6 @@ __device__ inline Status Detect(
                     configuration,
                     configuration->collisionShapes);
     const GmIso4 bodyPose = detail::BodyPose(candidate.body);
-
-    if constexpr (!TrackDiagnostics && !TriggerOnly &&
-                  (TrustedInputs || EightOrderedEllipsoids)) {
-        Status status = Status::Success;
-        if (detail::DetectNearCells<EightOrderedEllipsoids>(
-                    scene, configuration, candidate, bodyPose, scratch,
-                    scripts, status)) {
-            return status;
-        }
-        detail::Clear<false>(scratch);
-    }
 
     const std::uint32_t collisionShapeCount =
             EightOrderedEllipsoids
@@ -2595,6 +3070,63 @@ __device__ inline Status Detect(
     detail::SortForResponse(scratch, scene);
     if (scratch.overflow) return Status::Overflow;
     return Status::Success;
+}
+
+// The same where it is rare: without a near list that holds all.
+template <bool EightOrderedEllipsoids, typename Scripts>
+__device__ __noinline__ Status DetectByWalkOutOfLine(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaCandidatePhysicsState &candidate,
+        CudaCollisionSearchScratch &scratch,
+        const Scripts &scripts) {
+    return DetectByWalk<false, true, EightOrderedEllipsoids, false>(
+            scene, configuration, candidate, scratch, scripts);
+}
+
+}  // namespace detail
+
+template <
+        bool TrackDiagnostics = true,
+        bool TrustedInputs = false,
+        bool EightOrderedEllipsoids = false,
+        bool WarpCoherentAcceleration = false,
+        bool TriggerOnly = false,
+        typename Scratch = CudaCollisionScratch,
+        typename Scripts = race_scripts::NoRaceScripts>
+__device__ inline Status Detect(
+        const CudaPackedSceneHeader *scene,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const CudaCandidatePhysicsState &candidate,
+        Scratch &scratch,
+        const Scripts &scripts = {}) {
+    if constexpr (!TrackDiagnostics && !TriggerOnly &&
+                  (TrustedInputs || EightOrderedEllipsoids) &&
+                  FOREVERVALIDATOR_NEAR_LIST != 0) {
+        if constexpr (!TrustedInputs) {
+            if (scene == nullptr || configuration == nullptr ||
+                scene->magic != CudaPackedSceneHeader::Magic ||
+                configuration->magic !=
+                        CudaPackedStaticConfigurationHeader::Magic) {
+                return Status::InvalidScene;
+            }
+        }
+        detail::Clear<false>(scratch);
+        Status status = Status::Success;
+        if (detail::DetectNearCells<EightOrderedEllipsoids>(
+                    scene, configuration, candidate,
+                    detail::BodyPose(candidate.body), scratch, scripts,
+                    status)) {
+            return status;
+        }
+        return detail::DetectByWalkOutOfLine<EightOrderedEllipsoids>(
+                scene, configuration, candidate, scratch, scripts);
+    } else {
+        return detail::DetectByWalk<
+                TrackDiagnostics, TrustedInputs, EightOrderedEllipsoids,
+                TriggerOnly>(
+                scene, configuration, candidate, scratch, scripts);
+    }
 }
 
 }  // namespace forevervalidator::simulation::cuda::collision

@@ -113,6 +113,30 @@ struct alignas(16) CudaSceneMeshLeafNormal {
     std::uint32_t unused = 0u;
 };
 
+// What the collision takes of a surface, in aligned reads; the place in the mesh's
+// space first. By surface, made when a scene is packed.
+struct alignas(16) CudaSceneSurfacePlace {
+    GmIso4 worldToLocal{};
+    GmIso4 localToWorld{};
+    GmBoxAligned worldBounds{};
+    std::uint32_t actorIndex = 0u;
+    // Contacts with surfaces of lower ranks come first (CudaContactRank).
+    std::uint32_t contactRank = 0u;
+};
+static_assert(sizeof(CudaSceneSurfacePlace) == 128u);
+
+// By collision group (1, 3, then 4); in a group bodies that are not static one
+// after the other, then all static ones at once.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline std::uint32_t CudaContactRank(
+        std::uint32_t group, bool isStatic, std::uint32_t actorIndex) {
+    constexpr std::uint32_t StaticBodies = 1u << 28u;
+    return ((group == 1u ? 0u : group == 3u ? 1u : 2u) << 29u) +
+            (isStatic ? StaticBodies : actorIndex);
+}
+
 struct CudaSceneAccelerationCell {
     GmBoxAligned bounds{};
     std::uint32_t subtreeEntryCount = 1u;

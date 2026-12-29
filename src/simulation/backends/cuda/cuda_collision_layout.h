@@ -12,9 +12,9 @@ constexpr std::uint32_t ShapeCollisionCapacity = 256u;
 constexpr std::uint32_t SurfaceHitCapacity = 128u;
 constexpr std::uint32_t MeshCellHitCapacity = 1024u;
 constexpr std::uint32_t ContactBlockCapacity = 16u;
-// Of the search's near list: a box in two words and a word for each cell.
+// Of the search's near list: a box and what the box holds, two words each.
 constexpr std::uint32_t NearCellCapacity = 512u;
-constexpr std::uint32_t NearCellStorageWords = 3u * NearCellCapacity;
+constexpr std::uint32_t NearCellStorageWords = 4u * NearCellCapacity;
 static_assert(MeshCellHitCapacity <= 65535u);
 static_assert(CollisionCapacity <= MeshCellHitCapacity);
 
@@ -58,7 +58,7 @@ struct CudaCollision {
 
 struct CudaCollisionSurfaceHit {
     std::uint32_t surfaceIndex = UINT32_MAX;
-    std::uint32_t shapeMask = 0u;
+    std::uint32_t contactRank = 0u;  // (CudaSceneSurfacePlace)
 };
 
 // The box of a cell with a triangle (or of a whole surface) in the steps of the
@@ -67,6 +67,15 @@ struct CudaCollisionSurfaceHit {
 struct alignas(8) CudaNearCellBox {
     std::uint32_t xy = 0u;
     std::uint32_t z = 0u;
+};
+
+// The cell: its number in the scene, or that it is a whole surface, and which of
+// the found surfaces it belongs to; and the plane of its triangle, in the world
+// from the grid's center: the normal's axes with 7 bits each, then the distance
+// with 11, or 0 if the shapes have to be tried without.
+struct alignas(8) CudaNearCell {
+    std::uint32_t cell = 0u;
+    std::uint32_t plane = 0u;
 };
 
 struct CudaCollisionMeshRange {
@@ -228,6 +237,9 @@ struct CudaCollisionSearchScratch {
     GmVec3 nearSteps{};
     // No shape's box may be larger, on any axis.
     float nearReach = 0.0f;
+    // The planes' distances are from here, in steps of that.
+    GmVec3 nearCenter{};
+    float nearPlaneStep = 0.0f;
 };
 
 }  // namespace forevervalidator::simulation::cuda::collision
