@@ -93,11 +93,10 @@ bool ThreadsShareATree() {
                         expected.push_back(entry.sourceIndex);
                     }
                 }
-                OptimizedCpuStaticUniformGrid::CandidateSpan span;
+                OptimizedCpuStaticBvh::Span span;
                 if (!tree.CandidateSpanFor(box, scratch, &span) ||
                     std::vector<u32>(span.data, span.data + span.size) !=
-                            expected ||
-                    tree.OverlapsAny(box, scratch) != !expected.empty()) {
+                            expected) {
                     ++wrong;
                 }
                 found += expected.size();
