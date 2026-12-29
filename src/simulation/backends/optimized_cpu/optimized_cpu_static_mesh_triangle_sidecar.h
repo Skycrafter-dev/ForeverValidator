@@ -104,6 +104,8 @@ static_assert(sizeof(OptimizedCpuStaticMeshPacketGroup) == 48u);
 static_assert(alignof(OptimizedCpuStaticMeshPacketGroup) ==
               alignof(GmVec3));
 
+// Not changed once it is built: sessions in several threads share it
+// (OptimizedCpuMeshSidecars).
 class OptimizedCpuStaticMeshTriangleSidecar {
 public:
     bool TryBuild(const GmSurfMesh &mesh) noexcept;
@@ -120,13 +122,16 @@ public:
         return planes_[triangleIndex];
     }
 
+    // The span is valid until this thread's next query, of any mesh.
     bool DirectCandidateTriangleSpan(
             const GmBoxAligned &query,
             OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
             noexcept {
         return triangleGrid_.DirectCandidateSpan(query, result) ||
-               triangleBvh_.CandidateSpanFor(
-                       OptimizedCpuBoxWithRoundingRoom(query), result);
+               (triangleBvh_.IsAvailable() &&
+                triangleBvh_.CandidateSpanFor(
+                        OptimizedCpuBoxWithRoundingRoom(query),
+                        ThreadScratch(), result));
     }
 
     // Whether the query meets the box of a candidate's cell and all those
@@ -175,6 +180,8 @@ public:
 
 private:
     friend struct OptimizedCpuStaticMeshTriangleSidecarTestAccess;
+
+    static OptimizedCpuStaticBvh::Scratch &ThreadScratch(void) noexcept;
 
     const GmSurfMesh *sourceMesh_ = nullptr;
     const GmVec3 *sourceVertices_ = nullptr;

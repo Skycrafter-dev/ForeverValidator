@@ -1700,6 +1700,7 @@ ReplaySimulationSession::ClonePrepared(
         if (!clone->impl->mapScene.ClonePreparedFrom(impl->mapScene)) {
             return {};
         }
+        clone->impl->meshSidecars = impl->meshSidecars;
         clone->impl->staticCollisionTriangles =
                 impl->staticCollisionTriangles;
         clone->impl->staticRenderScene = impl->staticRenderScene;
@@ -1747,6 +1748,7 @@ ReplaySimulationSession::ClonePrepared() const {
         if (!clone->impl->mapScene.ClonePreparedFrom(impl->mapScene)) {
             return {};
         }
+        clone->impl->meshSidecars = impl->meshSidecars;
         clone->impl->staticCollisionTriangles =
                 impl->staticCollisionTriangles;
         clone->impl->checkpointTriggerSurfaces =

@@ -216,7 +216,7 @@ WholeTreeBoundsOverlapAnySurface(
     }
 
     if (surfaceBvh_.IsAvailable()) {
-        return surfaceBvh_.OverlapsAny(movingBounds);
+        return surfaceBvh_.OverlapsAny(movingBounds, surfaceScratch_);
     }
 
     u32 sourceIndex = 0u;
@@ -360,7 +360,8 @@ bool OptimizedCpuStaticSurfaceTransformGroup::TemporalCandidateSpanFor(
                 OptimizedCpuBoxWithRoundingRoom(entry->validityBounds);
 
         OptimizedCpuStaticUniformGrid::CandidateSpan acceleratedSpan;
-        if (surfaceBvh_.CandidateSpanFor(searched, &acceleratedSpan)) {
+        if (surfaceBvh_.CandidateSpanFor(
+                    searched, surfaceScratch_, &acceleratedSpan)) {
             if (acceleratedSpan.size != 0u) {
                 entry->candidateRecordIndices.assign(
                         acceleratedSpan.data,

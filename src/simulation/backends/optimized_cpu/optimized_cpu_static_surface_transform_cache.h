@@ -188,6 +188,7 @@ private:
     std::vector<OptimizedCpuCertifiedStaticMeshPacket>
             certifiedMeshPackets_;
     OptimizedCpuStaticBvh surfaceBvh_;
+    mutable OptimizedCpuStaticBvh::Scratch surfaceScratch_;
     bool staticBroadPhaseArithmeticIsBounded_ = false;
     mutable std::array<const CPlugTree *, 8u> boundedMovingTrees_{};
     mutable std::size_t boundedMovingTreeCount_ = 0u;
@@ -204,7 +205,8 @@ private:
 };
 
 // The triangle grids of a map's meshes. They depend on the mesh alone and take
-// long on maps with large ones, so every run in the same map uses them again.
+// long and much memory (hundreds of MB) on maps with large ones, so every run
+// in the same map uses them again, also in the copies of a session.
 class OptimizedCpuMeshSidecars {
 public:
     std::shared_ptr<const OptimizedCpuStaticMeshTriangleSidecar> Find(
