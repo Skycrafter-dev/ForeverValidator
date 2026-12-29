@@ -2627,10 +2627,12 @@ __device__ inline float SignedAngle(
     return angle;
 }
 
-__device__ inline void EnterCircularBurnout(
-        CudaCandidatePhysicsState &candidate,
+// Out of line, as ApplyCircularBurnout below: long and rare.
+template <typename Candidate>
+__device__ __noinline__ void EnterCircularBurnout(
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        const GmVec3 &linearSpeed,
+        GmVec3 linearSpeed,
         float visualSteerYaw) {
     CudaVehicleState &vehicle = candidate.vehicle;
     auto &drive = vehicle.gearedDrive;
@@ -2748,12 +2750,11 @@ __device__ inline void EnterCircularBurnout(
 }
 
 template <bool Seen = true>
-__device__ inline void ApplyCircularBurnout(
+__device__ __noinline__ void ApplyCircularBurnout(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        const GmVec3 &currentForce,
-        const GmVec3 &linearSpeed,
-        const GmVec3 &angularSpeed,
+        GmVec3 linearSpeed,
+        GmVec3 angularSpeed,
         float visualSteerYaw,
         bool hasGroundMaterial,
         int waterActive) {
@@ -3139,7 +3140,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
     if (vehicle.gearedDrive.burnoutPhase ==
         CSceneVehicleCarBurnoutPhase_CircularDrift) {
         ApplyCircularBurnout<Seen>(
-                candidate, configuration, currentForce,
+                candidate, configuration,
                 linearSpeed, angularSpeed, visualSteerYaw,
                 hasGroundMaterial, waterActive);
         if (vehicle.gearedDrive.burnoutPhase !=

@@ -54,15 +54,15 @@ int main(int argc, char **argv) {
               TruncateWide(value));
         // (beyond, the binary64 way itself)
         if (std::fabs(value) > 70.0f) continue;
-        const float sine = exact::detail::SinWide(value);
-        const float cosine = exact::detail::CosWide(value);
+        const float sine = exact::detail::SinWide<>(value);
+        const float cosine = exact::detail::CosWide<>(value);
         Check("Sin", input, exact::Sin(value), sine);
         Check("Cos", input, exact::Cos(value), cosine);
         const exact::SinCosResult both = exact::SinCos(value);
         Check("SinCos, sine", input, both.sine, sine);
         Check("SinCos, cosine", input, both.cosine, cosine);
         Check("Asin", input, exact::Asin(value),
-              exact::detail::AsinWide(value));
+              exact::detail::AsinWide<>(value));
     }
     std::mt19937 random(20261229u);
     for (unsigned count = 0u; count < 4000000u; ++count) {

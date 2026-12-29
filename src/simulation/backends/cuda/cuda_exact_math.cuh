@@ -485,19 +485,6 @@ __device__ inline float Divide(float numerator, float denominator) {
     return numerator / denominator;
 }
 
-// left / right in binary64, rounded to binary32. That is the binary32 quotient:
-// a quotient of two binary32 values that is not halfway between two binary32
-// values is farther than 2^-50 of itself from there, also where the result is
-// subnormal. (The binary64 way stays for the sign of a NaN.)
-__device__ inline float DivideRounded(float left, float right) {
-    const float quotient = left / right;
-    if (isnan(quotient)) {
-        return FromDouble(static_cast<double>(left) /
-                          static_cast<double>(right));
-    }
-    return quotient;
-}
-
 // fmod(trunc(|value|), 2^32), with the sign; 0 from 2^64 on
 __device__ inline std::uint32_t TruncateToUint32Modulo(float value) {
     const std::uint32_t bits = __float_as_uint(value);
@@ -512,12 +499,40 @@ __device__ inline std::uint32_t TruncateToUint32Modulo(float value) {
     return (bits >> 31u) != 0u ? 0u - magnitude : magnitude;
 }
 
+namespace detail {
+
+template <typename = void>
+__device__ __noinline__ float SqrtWide(float value) {
+    return FromDouble(sqrt(static_cast<double>(value)));
+}
+
+template <typename = void>
+__device__ __noinline__ float DivideWide(float left, float right) {
+    return FromDouble(static_cast<double>(left) /
+                      static_cast<double>(right));
+}
+
+}  // namespace detail
+
 __device__ inline float Sqrt(float value) {
     if (value >= 0.0f) {
         return sqrtf(value);
     }
-    return FromDouble(sqrt(static_cast<double>(value)));
+    return detail::SqrtWide<>(value);
 }
+
+// left / right in binary64, rounded to binary32. That is the binary32 quotient:
+// a quotient of two binary32 values that is not halfway between two binary32
+// values is farther than 2^-50 of itself from there, also where the result is
+// subnormal. (The binary64 way stays for the sign of a NaN.)
+__device__ inline float DivideRounded(float left, float right) {
+    const float quotient = left / right;
+    if (isnan(quotient)) {
+        return detail::DivideWide<>(left, right);
+    }
+    return quotient;
+}
+
 
 __device__ inline float Atan2(float y, float x) {
     if (isnan(x) || isnan(y)) {
@@ -539,7 +554,11 @@ __device__ inline float Atan2(float y, float x) {
             static_cast<double>(y), static_cast<double>(x)));
 }
 
-__device__ inline float Acos(float value) {
+// (Acos and Exp: only for the burnout in a circle)
+namespace detail {
+
+template <typename = void>
+__device__ __noinline__ float AcosWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -548,9 +567,16 @@ __device__ inline float Acos(float value) {
     return Atan2(Sqrt(positive * negative), value);
 }
 
+}  // namespace detail
+
+__device__ inline float Acos(float value) {
+    return detail::AcosWide<>(value);
+}
+
 namespace detail {
 
-__device__ inline float AsinWide(float value) {
+template <typename = void>
+__device__ __noinline__ float AsinWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -570,12 +596,15 @@ __device__ inline float Asin(float value) {
             return result;
         }
     }
-    return detail::AsinWide(value);
+    return detail::AsinWide<>(value);
 }
 
 namespace detail {
 
-__device__ inline float SinWide(float value) {
+// The binary64 ways are out of line (templates so that several sources may
+// hold them): almost never taken, and long.
+template <typename = void>
+__device__ __noinline__ float SinWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -590,7 +619,8 @@ __device__ inline float SinWide(float value) {
     return FromDouble(result);
 }
 
-__device__ inline float CosWide(float value) {
+template <typename = void>
+__device__ __noinline__ float CosWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -614,7 +644,8 @@ struct SinCosResult {
 
 namespace detail {
 
-__device__ inline SinCosResult SinCosWide(float value) {
+template <typename = void>
+__device__ __noinline__ SinCosResult SinCosWide(float value) {
     if (!isfinite(value)) {
         const float nan = detail::QuietNaN();
         return {nan, nan};
@@ -658,7 +689,7 @@ __device__ inline float Sin(float value) {
             return (quarters & 2u) == 0u ? result : -result;
         }
     }
-    return detail::SinWide(value);
+    return detail::SinWide<>(value);
 }
 
 __device__ inline float Cos(float value) {
@@ -674,7 +705,7 @@ __device__ inline float Cos(float value) {
             return ((quarters + 1u) & 2u) == 0u ? result : -result;
         }
     }
-    return detail::CosWide(value);
+    return detail::CosWide<>(value);
 }
 
 __device__ inline SinCosResult SinCos(float value) {
@@ -693,7 +724,7 @@ __device__ inline SinCosResult SinCos(float value) {
                     ((quarters + 1u) & 2u) == 0u ? second : -second};
         }
     }
-    return detail::SinCosWide(value);
+    return detail::SinCosWide<>(value);
 }
 
 __device__ inline float Tan(float value) {
@@ -708,7 +739,10 @@ __device__ inline float Tan(float value) {
             : -cosine / sine);
 }
 
-__device__ inline float Exp(float value) {
+namespace detail {
+
+template <typename = void>
+__device__ __noinline__ float ExpWide(float value) {
     if (isnan(value)) {
         return value;
     }
@@ -745,6 +779,12 @@ __device__ inline float Exp(float value) {
     const double polynomial =
             1.0 + reduced * (1.0 + reduced * tail);
     return FromDouble(polynomial * detail::PowerOfTwo(exponent));
+}
+
+}  // namespace detail
+
+__device__ inline float Exp(float value) {
+    return detail::ExpWide<>(value);
 }
 
 __device__ inline float Fmod(float value, float modulus) {
