@@ -23,9 +23,10 @@
 
 #include "tw_gpu_collide.cuh"
 
-// 0: every call walks the tree
+// 0: every call walks the tree. Off: on an RTX 5060 the list halved the speed (wide-speed x0.52, long-finish x0.52, short-speed
+// x0.60, clips x0.68 of the walk); not measured on another card.
 #ifndef TW_GPU_NEAR_KEPT
-#define TW_GPU_NEAR_KEPT 1
+#define TW_GPU_NEAR_KEPT 0
 #endif
 // Collect's box: the margin on every side, and the seconds of travel ahead
 #ifndef TW_GPU_NEAR_MARGIN

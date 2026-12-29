@@ -1191,7 +1191,14 @@ bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *
             return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
                        ? count : 0;
         }();
-        if (units > 0) most = std::min<std::size_t>(most, std::max<std::size_t>(static_cast<std::size_t>(units) * TW_GPU_SCRIPT_LANE_CAP / BlockThreads(), 1u) * BlockThreads());
+        // FOREVERVALIDATOR_TWIN_GPU_SCRIPT_LANES (measurement): another count a multiprocessor, 0: no cap.
+        static const std::size_t each = [] {
+            const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SCRIPT_LANES");
+            return v != nullptr ? static_cast<std::size_t>(std::strtoul(v, nullptr, 10)) : std::size_t{TW_GPU_SCRIPT_LANE_CAP};
+        }();
+        const std::size_t cap = std::max<std::size_t>(static_cast<std::size_t>(units) * each / BlockThreads(), 1u) * BlockThreads();
+        // (a batch a little larger than the cap has a lane for each: the few left over would take a whole run of their own)
+        if (units > 0 && each != 0u && jobs > cap + cap / 2u) most = std::min(most, cap);
 #endif
     }
     if (!js.space.Prepare(lanes, BlockThreads(), jobs, most, error)) return false;
