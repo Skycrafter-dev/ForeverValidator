@@ -1354,7 +1354,9 @@ void OptimizedCpuFlatCar::IntegrateBurnoutEngine(float input,
                                                  bool airborne) {
     CSceneVehicleCar &car = *car_;
     if (car.gearedDrive.burnoutPhase !=
-        CSceneVehicleCarBurnoutPhase_TimedSpin) {
+                CSceneVehicleCarBurnoutPhase_TimedSpin &&
+        car.gearedDrive.burnoutPhase !=
+                CSceneVehicleCarBurnoutPhase_CircularDrift) {
         IntegrateEngine(input, dt, airborne);
         return;
     }
@@ -2360,15 +2362,6 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
             return false;
         }
     }
-    if constexpr (MayBurnOut) {
-        // Dirt that the car slides on knows no burnout.
-        if (car.gearedDrive.burnoutPhase ==
-                    CSceneVehicleCarBurnoutPhase_CircularDrift ||
-            (touchCount == WheelCount &&
-             (kinds & MaterialKind_NotDirt) == 0u)) {
-            return false;
-        }
-    }
     if (!IsPlain && (FV_UNLIKELY(
                 (!MayBurnOut &&
                  (car.gearedDrive.burnoutPhase !=
@@ -2405,9 +2398,8 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                           nullptr)) {
         speed = transposed_.Transform(linear_);
         if (!IsLateral &&
-            FV_UNLIKELY(touchCount != 0u &&
-                        !(MayBurnOut ? StaysOutOfCircle(speed.Z())
-                                     : MayDrive(speed.Z())))) {
+            FV_UNLIKELY(!MayBurnOut && touchCount != 0u &&
+                        !MayDrive(speed.Z()))) {
             return false;
         }
         feedbackImpulse_ = Vector::Zero();
@@ -2530,13 +2522,14 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
         // Without a direction the scale is one, which changes nothing.
         normalX = Mul(normalX, scale);
         normalY = Mul(normalY, scale);
+        normalZ = Mul(normalZ, scale);
         // For the frames of the wheels, which the end of the tick turns.
         const auto keep = [hasNormal](float *kept, __m128 lanes) noexcept {
             _mm_storeu_ps(kept, Pick(hasNormal, lanes, _mm_loadu_ps(kept)));
         };
         keep(late.normalX, normalX);
         keep(late.normalY, normalY);
-        keep(late.normalZ, Mul(normalZ, scale));
+        keep(late.normalZ, normalZ);
         late.touching |= _mm_movemask_ps(hasNormal);
     }
     late.turned = true;
@@ -2662,14 +2655,37 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     const float speedZ = speed.Z();
     note.cappedSpeed = speedZ;
 
+    // What every step on the ground ends with.
+    const auto remember = [&]() noexcept {
+        car.engine.lowSpeedFeedbackForce =
+                -brake * car.engine.lowSpeedFeedbackGateScale -
+                tuning.lowSpeedFrictionMagnitude *
+                        car.engine.lowSpeedFeedbackFrictionScale;
+        spin.Store(car.airControl.memoryAngular);
+        if (restartsAirControl) {
+            car.airControl.memoryTick = tick_;
+        }
+    };
     bool zerosCount = false;
     float opposingForce = 0.0f;
     bool slips = false;
     bool standsFlat = true;
+    bool circles = false;
     if constexpr (MayBurnOut) {
-        slips = AdvanceBurnout();
+        circles = car.gearedDrive.burnoutPhase ==
+                  CSceneVehicleCarBurnoutPhase_CircularDrift;
+        if (circles) {
+            // Instead of all other forces of the ground.
+            slips = car.slipMemory.active;
+            TurnInCircle(speed, spin, {normalX, normalY, normalZ}, force,
+                         torque, feedback);
+        } else {
+            slips = AdvanceBurnout();
+        }
     }
-    if (touchCount != 0u) {
+    if (MayBurnOut && circles && touchCount != 0u) {
+        remember();
+    } else if (touchCount != 0u) {
         const __m128 ground =
                 materials_[material_[0]].shared[touchCount];
         const float groundX = _mm_cvtss_f32(ground);
@@ -2973,6 +2989,16 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                            _mm_castps_si128(signs)))) &
                    7;
         };
+        // What each wheel on the ground adds while the car spins.
+        Vector pitch = Vector::Zero();
+        if constexpr (MayBurnOut) {
+            if (spins) {
+                pitch = (rotation_.x *
+                                 compiled.burnoutRollover.Evaluate(speedKmh) +
+                         rotation_.y * 0.0f) +
+                        rotation_.z * 0.0f;
+            }
+        }
         if (IsLateral || IsPlain ||
             FV_LIKELY(!(touchCount == WheelCount &&
                         (kinds & MaterialKind_NotDirt) == 0u &&
@@ -3006,15 +3032,6 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                     }
                 }
                 torque = firstTorque;
-                Vector pitch = Vector::Zero();
-                if constexpr (MayBurnOut) {
-                    if (spins) {
-                        pitch = (rotation_.x * compiled.burnoutRollover.Evaluate(
-                                                       speedKmh) +
-                                 rotation_.y * 0.0f) +
-                                rotation_.z * 0.0f;
-                    }
-                }
                 for (std::size_t index = 0u; index < WheelCount; ++index) {
                     if ((touching & (1u << index)) != 0u) {
                         torque = (torque + exact.suspension[index]) +
@@ -3095,6 +3112,11 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                 Vector sum = firstTorque;
                 for (std::size_t index = 0u; index < WheelCount; ++index) {
                     sum = (sum + suspensions[index]) + tilted[index];
+                    if constexpr (MayBurnOut) {
+                        if (spins) {
+                            sum = sum + pitch;
+                        }
+                    }
                     if (slides) {
                         const std::uint32_t slipping = slippingAt(index);
                         for (std::size_t other = 0u; other < WheelCount;
@@ -3108,7 +3130,8 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                 return sum;
             };
             torque = sumOf(suspensionTorques, tiltTorques);
-            if (FV_UNLIKELY((zerosOf(torque) & minusZeros()) != 0)) {
+            if (FV_UNLIKELY((MayBurnOut && spins) ||
+                            (zerosOf(torque) & minusZeros()) != 0)) {
                 zerosCount = true;
                 const ExactTorques exact(*this, byAxes(), pressure, pushForce,
                                          touching);
@@ -3152,9 +3175,8 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                     car.gearedDrive.burnoutPhase =
                             CSceneVehicleCarBurnoutPhase_ExitFade;
                 }
-                // Not into a circle, as StaysOutOfCircle said.
-                car.TryEnterForwardBurnout(&tuning, linearSpeed, 0.0f,
-                                           rotation_.y.Y(), tick_, 1);
+                TryEnterForwardBurnout(linearSpeed,
+                                       {normalX, normalY, normalZ});
             }
         }
         if constexpr (!IsPlain) {
@@ -3349,14 +3371,7 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
                    Vector::Of(0.0f, 0.0f, pulled);
         }
 
-        car.engine.lowSpeedFeedbackForce =
-                -brake * car.engine.lowSpeedFeedbackGateScale -
-                tuning.lowSpeedFrictionMagnitude *
-                        car.engine.lowSpeedFeedbackFrictionScale;
-        spin.Store(car.airControl.memoryAngular);
-        if (restartsAirControl) {
-            car.airControl.memoryTick = tick_;
-        }
+        remember();
     } else {
         if constexpr (IsPlain) {
             leave();
@@ -3385,8 +3400,8 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
             torque = torque + rotation_.Transform(unit * magnitude);
         }
         if constexpr (MayBurnOut) {
-            if (car.gearedDrive.burnoutPhase ==
-                CSceneVehicleCarBurnoutPhase_TimedSpin) {
+            if (!circles && car.gearedDrive.burnoutPhase ==
+                                    CSceneVehicleCarBurnoutPhase_TimedSpin) {
                 car.gearedDrive.burnoutExitStartTick = tick_;
                 car.gearedDrive.burnoutPhase =
                         CSceneVehicleCarBurnoutPhase_ExitFade;
@@ -3666,22 +3681,119 @@ GM_INLINE bool OptimizedCpuFlatCar::MayDrive(float speedZ) const {
             controls.forcedLowSpeedFriction || speedZ > donutSpeed);
 }
 
-// Whether a car on the ground does not begin to burn out in a circle: not at
-// these speeds, whatever the steering. Cars that are so fast that the speed they
-// drive with is capped are left alone.
-bool OptimizedCpuFlatCar::StaysOutOfCircle(float speedZ) const {
-    const CSceneVehicleCar::SControls &controls = car_->controls;
-    const float cap = car_->linearSpeedCap;
-    if (cap * cap * 0.99f < Dot(linear_, linear_) &&
-        cap * cap > VectorEpsilonSquared) {
-        return false;
+// Circles are rare: the car's own methods work them out. They get what they ask
+// of the objects as the step has it, for as long as this is there; what the view
+// and the next step read in the objects stays as it was.
+class OptimizedCpuFlatCar::ObjectsOfStep {
+public:
+    GM_INLINE ObjectsOfStep(OptimizedCpuFlatCar &car,
+                            const OptimizedCpuWheels3 &normals)
+        : car_(car), frame_(car.car_->gearedDrive.frameIso) {
+        CSceneVehicleCar &object = *car.car_;
+        Vector ofWheels[WheelCount];
+        Turned(normals, ofWheels);
+        for (std::size_t index = 0u; index < WheelCount; ++index) {
+            CSceneVehicleCar::SSimulationWheel::SRealTimeState &now =
+                    object.wheels[index].realTimeState;
+            const std::uint32_t bit = 1u << index;
+            wheels_[index] = now;
+            ofWheels[index].Store(now.accumulatedContactNormal);
+            now.contactPresent = (car.touching_ & bit) != 0u;
+            now.damperAbsorb = car.absorb_.each[index];
+            now.damperVelocity = car.velocity_.each[index];
+            now.slipping = (car.slipping_ & bit) != 0u;
+        }
+        GmIso4 &frame = object.gearedDrive.frameIso;
+        car.rotation_.x.Store(frame.rotation.basisX);
+        car.rotation_.y.Store(frame.rotation.basisY);
+        car.rotation_.z.Store(frame.rotation.basisZ);
+        car.position_.Store(frame.translation);
     }
+    GM_INLINE ~ObjectsOfStep(void) {
+        CSceneVehicleCar &object = *car_.car_;
+        for (std::size_t index = 0u; index < WheelCount; ++index) {
+            object.wheels[index].realTimeState = wheels_[index];
+        }
+        object.gearedDrive.frameIso = frame_;
+    }
+    ObjectsOfStep(const ObjectsOfStep &) = delete;
+    ObjectsOfStep &operator=(const ObjectsOfStep &) = delete;
+
+private:
+    OptimizedCpuFlatCar &car_;
+    const GmIso4 frame_;
+    std::array<CSceneVehicleCar::SSimulationWheel::SRealTimeState, WheelCount>
+            wheels_;
+};
+
+// CSceneVehicleCar::TryEnterForwardBurnout. Only the beginning of a circle asks
+// for the wheels and how they are turned.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::TryEnterForwardBurnout(
+        const GmVec3 &linearSpeed, const OptimizedCpuWheels3 &normals) {
+    CSceneVehicleCar &car = *car_;
     const CSceneVehicleCarBurnoutTuning &burnout =
             tuning_->gearedDrive.burnout;
-    return !(controls.lowSpeedGateA > LowSpeedGateThreshold &&
-             controls.lowSpeedGateB > LowSpeedGateThreshold &&
-             !controls.forcedLowSpeedFriction &&
-             speedZ < burnout.donutSpeedHigh && speedZ > burnout.donutSpeedLow);
+    if (!(linearSpeed.z < burnout.donutSpeedHigh &&
+          linearSpeed.z > burnout.donutSpeedLow)) {
+        car.TryEnterForwardBurnout(tuning_, linearSpeed, 0.0f, rotation_.y.Y(),
+                                   tick_, 1);
+        return;
+    }
+    const ObjectsOfStep objects(*this, normals);
+    car.TryEnterForwardBurnout(
+            tuning_, linearSpeed,
+            car.ComputeVisualSteerYaw(
+                    const_cast<CSceneVehicleCarTuning *>(tuning_), linearSpeed),
+            rotation_.y.Y(), tick_, 1);
+}
+
+// CSceneVehicleCar::HandleModel6CircularBurnout.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::TurnInCircle(
+        Vector speed, Vector spin, const OptimizedCpuWheels3 &normals,
+        Vector &force, Vector &torque, Vector &feedback) {
+    CSceneVehicleCar &car = *car_;
+    CHmsDyna::CHmsStateDyna &state = dyna_->CurrentState();
+    const CHmsDyna::CHmsStateDyna stateBefore = state;
+    const GmVec3 feedbackBefore = car.forceAccumulators.force;
+    rotation_.x.Store(state.rotation.basisX);
+    rotation_.y.Store(state.rotation.basisY);
+    rotation_.z.Store(state.rotation.basisZ);
+    position_.Store(state.position);
+    force.Store(state.force);
+    torque.Store(state.torque);
+    feedback.Store(car.forceAccumulators.force);
+    GmVec3 linearSpeed;
+    GmVec3 angularSpeed;
+    speed.Store(linearSpeed);
+    spin.Store(angularSpeed);
+    // Not asked for.
+    const GmVec3 currentForce{};
+    CSceneVehicleMaterial::SBlendableVals ground{};
+    int slips = 0;
+    float surfaceFeedback = 0.0f;
+    {
+        const ObjectsOfStep objects(*this, normals);
+        const CSceneVehicleCar::LegacyForceRequest request{
+                0.0f, currentForce, 1.0f, 1.0f, linearSpeed, angularSpeed,
+                car.ComputeVisualSteerYaw(
+                        const_cast<CSceneVehicleCarTuning *>(tuning_),
+                        linearSpeed),
+                touching_ != 0u, ground, slips, surfaceFeedback};
+        CSceneVehicleCar::Model6ForceState ofModel;
+        ofModel.tick = tick_;
+        car.HandleModel6CircularBurnout(request, *tuning_, ofModel);
+        std::uint32_t slipping = 0u;
+        for (std::size_t index = 0u; index < WheelCount; ++index) {
+            slipping |= (car.wheels[index].realTimeState.slipping ? 1u : 0u)
+                    << index;
+        }
+        slipping_ = slipping;
+    }
+    force = Vector::Of(state.force);
+    torque = Vector::Of(state.torque);
+    feedback = Vector::Of(car.forceAccumulators.force);
+    state = stateBefore;
+    car.forceAccumulators.force = feedbackBefore;
 }
 
 // CSceneVehicleCar::CreateFakeContacts: a bumpy ground hits the wheels. False,
@@ -3756,13 +3868,8 @@ FV_E019_NOINLINE bool OptimizedCpuFlatCar::HitBumps(
         Vector replacement = Vector::Zero();
         AbsorbWithWheel(index, contact, replacement);
     }
-    if (burnouts == Burnouts::DoNotExist) {
-        return true;
-    }
-    const float newSpeedZ = transposed_.Transform(linear_).Z();
-    if (FV_LIKELY(burnouts == Burnouts::MayNotCome
-                          ? MayDrive(newSpeedZ)
-                          : StaysOutOfCircle(newSpeedZ))) {
+    if (burnouts != Burnouts::MayNotCome ||
+        FV_LIKELY(MayDrive(transposed_.Transform(linear_).Z()))) {
         return true;
     }
     linear_ = linear;

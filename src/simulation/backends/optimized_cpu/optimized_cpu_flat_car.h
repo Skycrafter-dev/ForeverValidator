@@ -540,7 +540,12 @@ private:
     void KeepStart(float dt);
     void MoveWheels(__m128 heights) const;
     bool MayDrive(float speedZ) const;
-    bool StaysOutOfCircle(float speedZ) const;
+    class ObjectsOfStep;
+    void TryEnterForwardBurnout(const GmVec3 &linearSpeed,
+                                const OptimizedCpuWheels3 &normals);
+    void TurnInCircle(Vector speed, Vector spin,
+                      const OptimizedCpuWheels3 &normals, Vector &force,
+                      Vector &torque, Vector &feedback);
     // What a step on a bumpy ground has to know about burnouts.
     enum class Burnouts : std::uint8_t { DoNotExist, MayNotCome, MayBe };
     FV_TICK_CALL bool HitBumps(Burnouts burnouts);
