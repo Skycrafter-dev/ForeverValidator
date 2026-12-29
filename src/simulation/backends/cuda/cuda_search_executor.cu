@@ -67,22 +67,9 @@ namespace {
 #if !defined(FOREVERVALIDATOR_SEARCH_STOPS_EARLY)
 #define FOREVERVALIDATOR_SEARCH_STOPS_EARLY 1
 #endif
-// Before every slice the candidates are put anew into groups that run in
-// step, by where their cars are along the axis they are spread most on: cars
-// at one place meet the same ground (LaneRegrouping).
-#if !defined(FOREVERVALIDATOR_SEARCH_REGROUP)
-#define FOREVERVALIDATOR_SEARCH_REGROUP 1
-#endif
 // (see DistanceBounds)
 #if !defined(FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS)
 #define FOREVERVALIDATOR_SEARCH_DISTANCE_BOUNDS 1
-#endif
-// The places told apart along that axis, and along the next.
-#if !defined(FOREVERVALIDATOR_SEARCH_REGROUP_BANDS)
-#define FOREVERVALIDATOR_SEARCH_REGROUP_BANDS 1024u
-#endif
-#if !defined(FOREVERVALIDATOR_SEARCH_REGROUP_CROSS_BANDS)
-#define FOREVERVALIDATOR_SEARCH_REGROUP_CROSS_BANDS 1u
 #endif
 #if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
@@ -4865,265 +4852,7 @@ struct CandidatePool {
     // (0: no pool, each block of the launch has its own)
     std::uint32_t blocks = 0u;
     std::uint32_t resumeStride = 0u;
-    // The candidates still to run in the order of LaneRegrouping, and how
-    // many (null: every slice goes on where the one before stopped).
-    const std::uint32_t *order = nullptr;
-    const std::uint32_t *live = nullptr;
-
-    __device__ std::uint32_t Blocks(std::uint32_t blockSize) const {
-        return order == nullptr ? blocks
-                                : (*live + blockSize - 1u) / blockSize;
-    }
-    // The block of candidates that comes as the slice's `count`th.
-    __device__ std::uint32_t Block(std::uint32_t count) const {
-        return order == nullptr ? (count + *takenBefore) % blocks : count;
-    }
-    __device__ std::uint32_t Lane(std::uint32_t index) const {
-        if (order == nullptr) return index;
-        return index < *live ? order[index] : UINT32_MAX;
-    }
 };
-
-// Which candidates run together in the next slice, found on the card from
-// their records before it: first those that are least far, as many as the
-// card runs at once, so that all come to their end at about the same time;
-// among them neighbours by the car's place. The candidates that are over are
-// left out.
-struct LaneRegrouping {
-    static constexpr std::uint32_t TickBins = 1024u;
-    static constexpr std::uint32_t Bands =
-            FOREVERVALIDATOR_SEARCH_REGROUP_BANDS;
-    static constexpr std::uint32_t CrossBands =
-            FOREVERVALIDATOR_SEARCH_REGROUP_CROSS_BANDS;
-    // (twice: the least far, and the others)
-    static constexpr std::uint32_t Keys = 2u * Bands * CrossBands;
-    static constexpr std::uint32_t Bins = Keys > TickBins ? Keys : TickBins;
-    static constexpr std::uint32_t Over = UINT32_MAX;
-    struct Range {
-        std::uint32_t live;
-        std::uint32_t lastBin;   // of the least far
-        // their places, as integers of the same order
-        std::int32_t least[3];
-        std::int32_t most[3];
-    };
-    static constexpr std::uint32_t RangeWords = sizeof(Range) / 4u;
-    // word 0 how far, word 1 the tick, then the state (ResumeRecord)
-    static constexpr std::uint32_t PositionWord =
-            2u + static_cast<std::uint32_t>(
-                         (offsetof(CudaCandidatePhysicsState, body) +
-                          offsetof(CudaDynamicBodyState, current) +
-                          offsetof(CHmsDyna::CHmsStateDyna, position)) / 4u);
-
-    // Bins counted together too, so that a sum over the first ones reads few.
-    static constexpr std::uint32_t Together = 64u;
-    static constexpr std::uint32_t CountWords =
-            Bins + (Bins + Together - 1u) / Together;
-
-    // counts, their sums, the range, the lanes' keys, their order
-    static std::size_t Words(std::size_t candidates) {
-        return CountWords + Bins + RangeWords + 2u * candidates;
-    }
-
-    std::uint32_t *words = nullptr;
-    const std::uint32_t *records = nullptr;
-    std::uint32_t stride = 0u;
-    const CudaCandidateState *branchState = nullptr;
-    const bool *activeCandidates = nullptr;
-    BaselineSnapshots snapshots;
-    std::uint32_t candidateCount = 0u;
-    std::uint32_t tickShift = 0u;
-    std::uint32_t wanted = 0u;
-
-    __host__ __device__ std::uint32_t *Counts() const { return words; }
-    __host__ __device__ std::uint32_t *Sums() const {
-        return words + CountWords;
-    }
-    __host__ __device__ Range *Places() const {
-        return reinterpret_cast<Range *>(words + CountWords + Bins);
-    }
-    __host__ __device__ std::uint32_t *LaneKeys() const {
-        return words + CountWords + Bins + RangeWords;
-    }
-    __host__ __device__ std::uint32_t *Order() const {
-        return LaneKeys() + candidateCount;
-    }
-
-    __device__ void Count(std::uint32_t bin) const {
-        atomicAdd(Counts() + bin, 1u);
-        atomicAdd(Counts() + Bins + bin / Together, 1u);
-    }
-    // How many were counted in the bins before this one.
-    __device__ std::uint32_t Before(std::uint32_t bin) const {
-        std::uint32_t before = 0u;
-        for (std::uint32_t index = 0u; index < bin / Together; ++index) {
-            before += Counts()[Bins + index];
-        }
-        for (std::uint32_t index = bin / Together * Together; index < bin;
-             ++index) {
-            before += Counts()[index];
-        }
-        return before;
-    }
-
-    // Whether the lane's candidate is to run, how far it is and where.
-    __device__ bool Read(std::uint32_t lane, std::uint32_t *tickBin,
-                         float *position) const {
-        const std::uint32_t slot =
-                snapshots.count == 0u ? lane : snapshots.order[lane];
-        const std::uint32_t progress = records[lane];
-        if (!activeCandidates[slot] || progress == ResumeOver) return false;
-        std::uint32_t tick = 0u;
-        if (progress == ResumePaused) {
-            tick = records[static_cast<std::size_t>(stride) + lane];
-            for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-                memcpy(position + axis,
-                       records + static_cast<std::size_t>(PositionWord + axis) *
-                                       stride + lane,
-                       4u);
-            }
-        } else {
-            const std::uint32_t snapshot =
-                    snapshots.count == 0u ? 0u : snapshots.At(slot);
-            const GmVec3 &branch = branchState->body.current.position;
-            tick = snapshot * snapshots.interval;
-            if (snapshot == 0u) {
-                position[0] = branch.x;
-                position[1] = branch.y;
-                position[2] = branch.z;
-            } else {
-                memcpy(position,
-                       snapshots.words +
-                               static_cast<std::size_t>(snapshot) *
-                                       snapshots.recordWords + PositionWord,
-                       12u);
-            }
-        }
-        const std::uint32_t bin = tick >> tickShift;
-        *tickBin = bin < TickBins ? bin : TickBins - 1u;
-        return true;
-    }
-    // Integers in the order of the numbers.
-    __device__ static std::int32_t Ordered(float value) {
-        std::int32_t bits;
-        memcpy(&bits, &value, 4u);
-        return bits < 0 ? bits ^ 0x7fffffff : bits;
-    }
-    __device__ static float FromOrdered(std::int32_t bits) {
-        if (bits < 0) bits ^= 0x7fffffff;
-        float value;
-        memcpy(&value, &bits, 4u);
-        return value;
-    }
-    __device__ static std::uint32_t Band(float value, float least, float most,
-                                         std::uint32_t bands) {
-        const float at = (value - least) / (most - least) *
-                static_cast<float>(bands);
-        // (also for a car that is nowhere, and one place for all)
-        if (!(at > 0.0f)) return 0u;
-        return at < static_cast<float>(bands)
-                ? static_cast<std::uint32_t>(at) : bands - 1u;
-    }
-    __device__ std::uint32_t Key(std::uint32_t tickBin,
-                                 const float *position) const {
-        const Range &range = *Places();
-        float least[3];
-        float most[3];
-        std::uint32_t wide = 0u;
-        for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-            least[axis] = FromOrdered(range.least[axis]);
-            most[axis] = FromOrdered(range.most[axis]);
-            if (most[axis] - least[axis] > most[wide] - least[wide]) {
-                wide = axis;
-            }
-        }
-        std::uint32_t band =
-                Band(position[wide], least[wide], most[wide], Bands);
-        if constexpr (CrossBands > 1u) {
-            std::uint32_t cross = wide == 0u ? 1u : 0u;
-            for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-                if (axis != wide &&
-                    most[axis] - least[axis] > most[cross] - least[cross]) {
-                    cross = axis;
-                }
-            }
-            const std::uint32_t across = Band(
-                    position[cross], least[cross], most[cross], CrossBands);
-            // (there and back, so that neighbours in the order are ones)
-            band = band * CrossBands +
-                    ((band & 1u) == 0u ? across : CrossBands - 1u - across);
-        }
-        return (tickBin <= range.lastBin ? 0u : Bands * CrossBands) + band;
-    }
-};
-
-#if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
-// How many candidates are how far.
-__global__ void RegroupCountTicksKernel(LaneRegrouping groups) {
-    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
-    if (lane >= groups.candidateCount) return;
-    std::uint32_t bin = 0u;
-    float position[3];
-    if (groups.Read(lane, &bin, position)) groups.Count(bin);
-}
-
-// Up to which bin the least far ones are; the range is made empty.
-__global__ void RegroupFindLeastKernel(LaneRegrouping groups) {
-    const std::uint32_t bin = blockIdx.x * blockDim.x + threadIdx.x;
-    LaneRegrouping::Range &range = *groups.Places();
-    if (bin < 3u) {
-        range.least[bin] = INT32_MAX;
-        range.most[bin] = INT32_MIN;
-    }
-    if (bin >= LaneRegrouping::TickBins) return;
-    const std::uint32_t before = groups.Before(bin);
-    const std::uint32_t own = groups.Counts()[bin];
-    if (own != 0u && before < groups.wanted) atomicMax(&range.lastBin, bin);
-    if (bin + 1u == LaneRegrouping::TickBins) range.live = before + own;
-}
-
-// Where the cars of the least far ones are.
-__global__ void RegroupRangeKernel(LaneRegrouping groups) {
-    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
-    if (lane >= groups.candidateCount) return;
-    LaneRegrouping::Range &range = *groups.Places();
-    std::uint32_t bin = 0u;
-    float position[3];
-    if (!groups.Read(lane, &bin, position) || bin > range.lastBin) return;
-    for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
-        if (!isfinite(position[axis])) continue;
-        const std::int32_t value = LaneRegrouping::Ordered(position[axis]);
-        if (value < range.least[axis]) atomicMin(range.least + axis, value);
-        if (value > range.most[axis]) atomicMax(range.most + axis, value);
-    }
-}
-
-__global__ void RegroupKeysKernel(LaneRegrouping groups) {
-    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
-    if (lane >= groups.candidateCount) return;
-    std::uint32_t bin = 0u;
-    float position[3];
-    std::uint32_t key = LaneRegrouping::Over;
-    if (groups.Read(lane, &bin, position)) {
-        key = groups.Key(bin, position);
-        groups.Count(key);
-    }
-    groups.LaneKeys()[lane] = key;
-}
-
-__global__ void RegroupSumKernel(LaneRegrouping groups) {
-    const std::uint32_t key = blockIdx.x * blockDim.x + threadIdx.x;
-    if (key >= LaneRegrouping::Keys) return;
-    groups.Sums()[key] = groups.Before(key);
-}
-
-__global__ void RegroupPlaceKernel(LaneRegrouping groups) {
-    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
-    if (lane >= groups.candidateCount) return;
-    const std::uint32_t key = groups.LaneKeys()[lane];
-    if (key == LaneRegrouping::Over) return;
-    groups.Order()[atomicAdd(groups.Sums() + key, 1u)] = lane;
-}
-#endif
 
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
 // (none for programs that read only the current and previous tick).
@@ -5796,22 +5525,21 @@ __global__ __launch_bounds__(
                 // none left sees them all and says so)
                 if (paused != 0u ||
                     *reinterpret_cast<volatile std::uint32_t *>(pool.taken) -
-                                    *pool.takenBefore <
-                            pool.Blocks(blockDim.x)) {
+                                    *pool.takenBefore < pool.blocks) {
                     *running = 1u;
                 }
                 block = UINT32_MAX;
             } else {
                 block = atomicAdd(pool.taken, 1u) - *pool.takenBefore;
-                block = block < pool.Blocks(blockDim.x) ? pool.Block(block)
-                                                        : UINT32_MAX;
+                block = block < pool.blocks
+                        ? (block + *pool.takenBefore) % pool.blocks
+                        : UINT32_MAX;
             }
             paused = 0u;
         }
         __syncthreads();
         if (block == UINT32_MAX) return;
-        const std::uint32_t lane =
-                pool.Lane(block * blockDim.x + threadIdx.x);
+        const std::uint32_t lane = block * blockDim.x + threadIdx.x;
         if (lane < candidateCount && simulate(lane)) paused = 1u;
         __syncthreads();
     }
@@ -6686,8 +6414,6 @@ struct CudaSearchExecutor::Impl {
     // CandidatePool's two counts.
     std::uint32_t scratchLanes = 0u;
     DeviceAllocation<std::uint32_t> poolTaken;
-    // LaneRegrouping's, from the first batch on that is run in slices.
-    DeviceAllocation<std::uint32_t> regroupWords;
     DeviceAllocation<DeviceSample> reducedBest;
     DeviceAllocation<std::byte> reductionTemporary;
     DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
@@ -6795,7 +6521,6 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
-        ADD_BYTES(regroupWords);
         ADD_BYTES(reducedBest);
         ADD_BYTES(reductionTemporary);
         ADD_BYTES(collisionScratch);
@@ -7777,46 +7502,6 @@ struct CudaSearchExecutor::Impl {
                 startCounts.Get(), laneOrder.Get());
     }
 
-    // Memory to put a batch's candidates into groups with; false: they stay
-    // in those they are in.
-    bool ReserveRegrouping(std::uint32_t candidateCount) {
-        if (FOREVERVALIDATOR_SEARCH_REGROUP == 0 || !Sliced() ||
-            candidateCount <= SimulationBlockSize) {
-            return false;
-        }
-        const std::size_t words = LaneRegrouping::Words(candidateCount);
-        if (regroupWords.Bytes() >= words * sizeof(std::uint32_t)) return true;
-        const bool reserved = regroupWords.Allocate(words);
-        if (!reserved) {
-            static_cast<void>(cudaGetLastError());
-            regroupWords.Reset();
-        }
-        UpdateResidentBytes();
-        return reserved;
-    }
-
-    cudaError_t Regroup(const LaneRegrouping &groups) {
-        constexpr std::uint32_t Threads = GenerationBlockSize;
-        const auto blocks = [](std::uint32_t count) {
-            return (count - 1u) / Threads + 1u;
-        };
-        const std::uint32_t laneBlocks = blocks(groups.candidateCount);
-        cudaMemsetAsync(groups.words, 0,
-                        (LaneRegrouping::CountWords + LaneRegrouping::Bins +
-                         LaneRegrouping::RangeWords) *
-                                sizeof(std::uint32_t));
-        RegroupCountTicksKernel<<<laneBlocks, Threads>>>(groups);
-        RegroupFindLeastKernel
-                <<<blocks(LaneRegrouping::TickBins), Threads>>>(groups);
-        RegroupRangeKernel<<<laneBlocks, Threads>>>(groups);
-        cudaMemsetAsync(groups.Counts(), 0,
-                        LaneRegrouping::CountWords * sizeof(std::uint32_t));
-        RegroupKeysKernel<<<laneBlocks, Threads>>>(groups);
-        RegroupSumKernel<<<blocks(LaneRegrouping::Keys), Threads>>>(groups);
-        RegroupPlaceKernel<<<laneBlocks, Threads>>>(groups);
-        return cudaGetLastError();
-    }
-
     // Memory for the baseline's snapshots; false: none are kept (the
     // candidates then begin at the branch).
     bool ReserveSnapshots() {
@@ -8031,9 +7716,6 @@ struct CudaSearchExecutor::Impl {
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
         const bool recording = baseline && ReserveSnapshots();
-        const bool regrouped = !baseline &&
-                FOREVERVALIDATOR_SEARCH_POOL != 0 &&
-                ReserveRegrouping(candidateCount);
         result.residentDeviceBytes = residentBytes;
 
         Event started;
@@ -8089,23 +7771,6 @@ struct CudaSearchExecutor::Impl {
                         candidateCount * sizeof(std::uint32_t));
             }
         }
-        LaneRegrouping groups;
-        if (regrouped) {
-            groups.words = regroupWords.Get();
-            groups.records = simulationResume.Get();
-            groups.stride = simulation.pool.resumeStride;
-            groups.branchState = branchState.Get();
-            groups.activeCandidates = activeCandidates.Get();
-            groups.snapshots = snapshots;
-            groups.candidateCount = candidateCount;
-            while ((timelineTickCount >> groups.tickShift) >=
-                   LaneRegrouping::TickBins) {
-                ++groups.tickShift;
-            }
-            groups.wanted = simulation.blocks * SimulationBlockSize;
-            simulation.pool.order = groups.Order();
-            simulation.pool.live = &groups.Places()->live;
-        }
         if (recording && error == cudaSuccess) {
             simulation.pool.resumeStride = 1u;
             error = RecordSnapshots(simulation);
@@ -8125,10 +7790,6 @@ struct CudaSearchExecutor::Impl {
                         poolTaken.Get() + 1u, poolTaken.Get(),
                         sizeof(std::uint32_t), cudaMemcpyDeviceToDevice);
                 if (copied != cudaSuccess) return copied;
-            }
-            if (regrouped) {
-                const cudaError_t grouped = Regroup(groups);
-                if (grouped != cudaSuccess) return grouped;
             }
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
