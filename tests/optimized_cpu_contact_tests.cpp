@@ -899,6 +899,8 @@ struct Totals {
     std::uint64_t places = 0u;
     std::uint64_t touching = 0u;
     std::uint64_t different = 0u;
+    // Of the places, those whose contacts came from the packets.
+    std::uint64_t plain = 0u;
 };
 
 bool RunScene(std::uint64_t seed, Triangles kind, Totals &totals, bool ownCar = false) {
@@ -1046,6 +1048,56 @@ bool MakeOther(Random &random, const Map &map, Other &other) {
     return true;
 }
 
+#if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
+// Whether the list has the same contacts in any order.
+bool IsListOf(const OptimizedCpuPassContacts::List &list,
+              const OptimizedCpuPacketContactOwners &owners,
+              const CHmsCollisionBuffer &expected) {
+    if (list.count != expected.PhysicalCollisionCount()) {
+        return false;
+    }
+    std::vector<bool> taken(list.count, false);
+    for (std::size_t entry = 0u; entry < list.count; ++entry) {
+        const SHmsPhysicalCollision contact =
+                list.entries[entry].packet->CollisionOf(list.entries[entry].pair, owners);
+        std::size_t index = 0u;
+        while (index < list.count &&
+               (taken[index] || !SameContact(contact, *expected.PhysicalCollisionAtOrNull(
+                                                              static_cast<u32>(index))))) {
+            ++index;
+        }
+        if (index == list.count) {
+            return false;
+        }
+        taken[index] = true;
+    }
+    return true;
+}
+
+// Whether the list's order, if it knows one, is that of the response.
+bool IsInOrder(const OptimizedCpuPassContacts::List &list,
+               const OptimizedCpuPacketContactOwners &owners,
+               const CHmsCollisionBuffer &expected) {
+    OptimizedCpuPassContacts::Order order;
+    if (list.count == 0u || OptimizedCpuPassContacts::OrderOf(list, order) == nullptr) {
+        return true;
+    }
+    CHmsCollisionBuffer sorted;
+    for (u32 index = 0u; index < expected.PhysicalCollisionCount(); ++index) {
+        sorted.AddPhysicalCollision(*expected.PhysicalCollisionAtOrNull(index));
+    }
+    sorted.SortForCollisionResponse();
+    for (std::size_t index = 0u; index < list.count; ++index) {
+        const OptimizedCpuPassContacts::Entry &entry = list.entries[order[index]];
+        if (!SameContact(entry.packet->CollisionOf(entry.pair, owners),
+                         *sorted.PhysicalCollisionAtOrNull(static_cast<u32>(index)))) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool RunTicks(std::uint64_t seed, Totals &totals) {
     Random random(seed ^ 0x7469636bu);
     Map map;
@@ -1069,6 +1121,20 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
                                                   RandomDirection(random) * most);
             }
             tree.SetLocation(location);
+        }
+    }
+    // Of its own, too: whether the shapes stand straight in the car, as those of
+    // the game's other cars do, and whether a pass is asked for its packets.
+    Random straights(seed ^ 0x73747261u);
+    const auto straighten = [](CPlugTree &tree) {
+        GmIso4 location = tree.LocalIso();
+        location.rotation = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+        tree.SetLocation(location);
+    };
+    const bool isStraight = !stadium && straights.OneIn(2u);
+    if (isStraight) {
+        for (const Shape &shape : car.shapes) {
+            straighten(*shape.tree);
         }
     }
     std::vector<std::unique_ptr<Other>> others;
@@ -1199,6 +1265,9 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
                 PlaceShape(random, *shape.tree,
                            isStadium ? Turn::Level : RandomTurnKind(random),
                            FromGame(shape.tree->LocalIso().translation));
+                if (isStraight && driven == &car && !straights.OneIn(16u)) {
+                    straighten(*shape.tree);
+                }
             }
             dyna.CurrentState().rotation = place.rotation;
             dyna.CurrentState().position = place.translation;
@@ -1216,8 +1285,30 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
             bounds.RefreshRuntimeCertified();
             CHmsCollisionBuffer found;
             std::feclearexcept(FE_ALL_EXCEPT);
-            zone.DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
-                    found, &corpus, cache);
+            const OptimizedCpuPassContacts *plain = nullptr;
+#if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
+            // The contacts of a pass that the engine takes from the packets.
+            if (!straights.OneIn(4u)) {
+                plain = tick.FindContactsOfPlainCar(
+                        zone, corpus, OptimizedCpuCarRest::Columns::Of(place.rotation),
+                        OptimizedCpuCarRest::Vector::Of(place.translation), nullptr);
+            }
+            if (plain != nullptr) {
+                ++totals.plain;
+                OptimizedCpuPassContacts::List list;
+                if (plain->ListInto(&list) &&
+                    (!IsListOf(list, tick.shapes.owners, expected) ||
+                     !IsInOrder(list, tick.shapes.owners, expected))) {
+                    tell(number, "listed", expected.PhysicalCollisionCount(),
+                         static_cast<u32>(list.count));
+                }
+                tick.shapes.contacts.MergeInto(tick.shapes.owners, found);
+            }
+#endif
+            if (plain == nullptr) {
+                zone.DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
+                        found, &corpus, cache);
+            }
             if (!SameContacts(expected, found)) {
                 tell(number, "contacts", expected.PhysicalCollisionCount(),
                      found.PhysicalCollisionCount());
@@ -1285,6 +1376,7 @@ int main(int argc, char **argv) {
         }
     }
     std::cout << totals.places << " places, " << totals.touching << " with contacts, "
+              << totals.plain << " answered from the packets, "
               << totals.different << " with other contacts than the reference\n";
     return complete && totals.different == 0u ? 0 : 1;
 }

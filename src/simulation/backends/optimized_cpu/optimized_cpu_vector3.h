@@ -47,6 +47,10 @@ struct OptimizedCpuVector3 {
                                               _mm_castps_si128(other.lanes));
         return (_mm_movemask_ps(_mm_castsi128_ps(equal)) & 7) == 7;
     }
+    GM_INLINE bool HasNoZero(void) const noexcept {
+        return (_mm_movemask_ps(_mm_cmpeq_ps(lanes, _mm_setzero_ps())) & 7) ==
+               0;
+    }
     GM_INLINE bool IsFinite(void) const noexcept {
         const __m128 none = _mm_sub_ps(lanes, lanes);
         return (_mm_movemask_ps(_mm_cmpeq_ps(none, _mm_setzero_ps())) & 7) == 7;
@@ -128,6 +132,9 @@ struct OptimizedCpuVector3 {
         return Binary32::HaveSameEncoding(x, other.x) &&
                Binary32::HaveSameEncoding(y, other.y) &&
                Binary32::HaveSameEncoding(z, other.z);
+    }
+    GM_INLINE bool HasNoZero(void) const noexcept {
+        return x != 0.0f && y != 0.0f && z != 0.0f;
     }
     GM_INLINE bool IsFinite(void) const noexcept {
         return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);

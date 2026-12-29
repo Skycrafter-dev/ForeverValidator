@@ -58,6 +58,15 @@ struct CHmsItem : CMwNod {
         }
         virtual void AbsorbContact(CHmsItem *item,
                                    CHmsPhysicalContact &contact) = 0;
+        // Does AbsorbContact's work if that looks at nothing of the contact but
+        // who meets whom, and changes no body and no contact. Else it does
+        // nothing and is false.
+        virtual bool OnlyNoteContact(CHmsItem *item,
+                                     CHmsPhysicalContact &contact) {
+            (void)item;
+            (void)contact;
+            return false;
+        }
     };
 
     struct SHmsCollisionGroupPair {
@@ -124,6 +133,7 @@ struct CHmsItem : CMwNod {
     void RunAfterContactsCallback(void);
     int WantsAbsorbContactCallback(void) const;
     int RunAbsorbContactCallback(CHmsPhysicalContact *contact);
+    bool OnlyNoteContact(CHmsPhysicalContact &contact);
     void SetContactInterest(
             EContactInterest value);
     void SetIsCollisionStatic(

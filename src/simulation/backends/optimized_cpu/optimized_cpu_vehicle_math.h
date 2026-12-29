@@ -68,6 +68,37 @@ public:
                 ? result
                 : ArcsineOfAny(input);
     }
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    // SineAndCosine(Arcsine(input)) for an input above zero. The rounded angle
+    // lies next to the exact one, whose sine is the input itself, so a line
+    // through that point tells both without the polynomials of the sine and
+    // the cosine. With s the input, c the exact cosine and e what the rounded
+    // angle is more than the exact one, the sine is s + e * c and the cosine is
+    // c - e * s. For inputs up to 1/4 the terms in e * e are below 2e-14 of
+    // the results, as e is less than 3e-7 of the input. False where one of the
+    // roundings is too close to call.
+    static GM_INLINE bool TurnOfSmallArcsine(float input,
+                                             SineCosine &result) noexcept {
+        if (FV_UNLIKELY(!(input >= SmallestFastInput &&
+                          input <= LargestSmallSine))) {
+            return false;
+        }
+        const ArcsineParts parts = PartsOfSmallArcsine(input);
+        float angle;
+        if (FV_UNLIKELY(!Round<0x10000u>(AngleOf(parts), angle))) {
+            return false;
+        }
+        const double exact = parts.sine + parts.sine * parts.beyond;
+        const double more = static_cast<double>(angle) - exact;
+        const __m128d values = _mm_add_pd(
+                _mm_setr_pd(parts.sine, parts.cosine - parts.cosineIsMore),
+                _mm_mul_pd(_mm_set1_pd(more),
+                           _mm_setr_pd(parts.cosine, -parts.sine)));
+        // The series for how much the rounded cosine is more ends too early by
+        // less than 2e-11.
+        return RoundBoth<0x40000>(values, result);
+    }
+#endif
     static float ArcsineOfAny(float input) noexcept {
         const float magnitude = std::fabs(input);
         if (magnitude >= SmallestFastInput && magnitude < 1.0f) {
@@ -194,6 +225,21 @@ private:
     // Neither the root nor a division holds up the polynomial, which is fitted
     // to 44 bits. How much more the cosine is only counts in its first bits.
     static GM_INLINE double SmallArcsine(float input) noexcept {
+        return AngleOf(PartsOfSmallArcsine(input));
+    }
+
+    struct ArcsineParts {
+        double sine;
+        // The rounded one.
+        double cosine;
+        // The angle is the sine and this share of it more.
+        double beyond;
+        double cosineIsMore;
+    };
+    static GM_INLINE double AngleOf(const ArcsineParts &parts) noexcept {
+        return parts.sine + parts.sine * (parts.beyond - parts.cosineIsMore);
+    }
+    static GM_INLINE ArcsineParts PartsOfSmallArcsine(float input) noexcept {
         const double sine = static_cast<double>(input);
         const double cosine = static_cast<double>(
                 OptimizedCpuBinary32SqrtX86Sse2(
@@ -208,7 +254,7 @@ private:
                                     square * 0.02024681502672182));
         const double more = (cosine * cosine - (1.0 - square)) *
                 ((0.5 + square * 0.25) + fourth * 0.1875);
-        return sine + sine * (square * tail - more);
+        return {sine, cosine, square * tail, more};
     }
 
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
@@ -236,11 +282,17 @@ private:
         const __m128d start = _mm_move_sd(one, angle);
         const __m128d values = _mm_add_pd(
                 start, _mm_mul_pd(_mm_mul_pd(start, square), tail));
+        return RoundBoth<0x2000>(values, result);
+    }
+
+    // As Round.
+    template<int Margin>
+    static GM_INLINE bool RoundBoth(__m128d values,
+                                    SineCosine &result) noexcept {
         const __m128 rounded = _mm_cvtpd_ps(values);
         result.sine = _mm_cvtss_f32(rounded);
         result.cosine = _mm_cvtss_f32(
                 _mm_shuffle_ps(rounded, rounded, _MM_SHUFFLE(1, 1, 1, 1)));
-        constexpr int Margin = 0x2000;
         const __m128i fromMiddle = _mm_and_si128(
                 _mm_sub_epi32(_mm_castpd_si128(values),
                               _mm_set1_epi32(0x10000000 - Margin)),

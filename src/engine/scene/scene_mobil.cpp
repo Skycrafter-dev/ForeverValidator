@@ -213,6 +213,12 @@ private:
             }
         }
 
+        bool OnlyNoteContact(
+                CHmsItem *, CHmsPhysicalContact &contact) override {
+            return binding_.owner_ == nullptr ||
+                   binding_.owner_->OnlyNoteContact(contact);
+        }
+
     private:
         CSceneMobilCallbackBinding &binding_;
     };
@@ -462,6 +468,11 @@ int CSceneMobil::ArePhysicsUpdatesEnabled(void) const {
 
 void CSceneMobil::AbsorbContact(CHmsPhysicalContact &contact) {
     (void)contact;
+}
+
+bool CSceneMobil::OnlyNoteContact(CHmsPhysicalContact &contact) {
+    (void)contact;
+    return false;
 }
 
 void CSceneMobil::HmsComputeForces(float dt) {

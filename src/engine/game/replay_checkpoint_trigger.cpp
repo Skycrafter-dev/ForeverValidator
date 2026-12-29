@@ -17,6 +17,13 @@ void CGameCtnReplayCheckpointMobil::AbsorbContact(
     }
 }
 
+bool CGameCtnReplayCheckpointMobil::OnlyNoteContact(
+        CHmsPhysicalContact &contact) {
+    CHmsItem *item = contact.self != nullptr ? contact.self->Item() : nullptr;
+    return item == nullptr || contactObserver == nullptr ||
+           contactObserver->OnlyNoteCheckpointContact(*item, contact);
+}
+
 CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity
 CGameCtnReplayCheckpointTrigger::RaceCheckpointIdentity::FromRaceBlock(
         BlockRaceRole raceRole,

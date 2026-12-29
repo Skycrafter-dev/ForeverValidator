@@ -302,6 +302,9 @@ public:
 
     void OnCheckpointContact(CHmsItem &item,
                              CHmsPhysicalContact &contact) override;
+    // Most contacts with a trigger: the race took it when the car came in.
+    bool OnlyNoteCheckpointContact(CHmsItem &item,
+                                   CHmsPhysicalContact &contact) override;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
     // What a tick's finish estimate goes back to: all but the stunts' state of
@@ -315,6 +318,11 @@ private:
     static constexpr std::size_t ReplayStuntInputHistoryCount = 32u;
     static constexpr std::size_t ReplayStuntLocationHistoryCount = 20u;
 
+    // The race's block that the playing car touches, null for none.
+    CGameCtnBlock *TouchedBlock(CHmsItem &item,
+                                const CHmsPhysicalContact &contact);
+    // Whether PassBlock changes more than the notes of what was touched last.
+    bool PassingCounts(const CGameCtnBlock &block) const;
     void PassBlock(CGameCtnBlock &block);
     void TellWaypoint(RaceWaypoint waypoint, const CGameCtnBlock *block);
     void StoreSpawnLocation(const GmIso4 &spawnIso);

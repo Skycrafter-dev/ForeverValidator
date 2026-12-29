@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <typeinfo>
 
 #include "engine/physics/collision/gm_collision_buffer.h"
@@ -52,11 +53,18 @@ struct PacketPairs {
     }
 };
 
+// AVX-512 comes with FMA, but nothing here may be fused. The build sees to that
+// with -ffp-contract=off; this only covers a call without it, not one with
+// -ffp-contract=fast.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 // The packet once per instruction set (the processor picks one:
 // OptimizedCpuPacketIsaInUse).
 namespace packet_avx2 {
-#define FV_PACKET_TARGET __attribute__((target("avx2")))
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
+#define FV_PACKET_TARGET __attribute__((target("avx2,bmi,bmi2,popcnt")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
@@ -65,8 +73,8 @@ namespace packet_avx2 {
 }  // namespace packet_avx2
 
 namespace packet_avx512 {
-#define FV_PACKET_TARGET __attribute__((target("avx2,avx512vl,avx512dq")))
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET __attribute__((target("avx2,bmi,bmi2,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
@@ -135,6 +143,8 @@ unsigned long long EnabledProcessorStates(void) noexcept {
 
 // The best instruction set the processor and the system have (AVX and AVX-512
 // need the system to save their registers), lowered by FOREVERVALIDATOR_CPU.
+// AVX2 and AVX-512 are taken with FMA, BMI, BMI2 and POPCNT only, which every
+// processor with AVX2 has; one that hides them gets the code for AVX.
 OptimizedCpuPacketIsa FindPacketIsa(void) noexcept {
 #if FV_E031_HAS_X86_PACKET
     OptimizedCpuPacketIsa best = OptimizedCpuPacketIsa::Sse2;
@@ -143,6 +153,8 @@ OptimizedCpuPacketIsa FindPacketIsa(void) noexcept {
     __cpuidex(registers, 0, 0);
     const int highest = registers[0];
     __cpuidex(registers, 1, 0);
+    constexpr int WithAvx2 = (1 << 12) | (1 << 23);  // FMA, POPCNT
+    const bool hasThem = (registers[2] & WithAvx2) == WithAvx2;
     constexpr int OsXsave = 1 << 27;
     constexpr int Avx = 1 << 28;
     constexpr unsigned long long XmmAndYmmState = 0x6ull;
@@ -152,12 +164,13 @@ OptimizedCpuPacketIsa FindPacketIsa(void) noexcept {
         best = OptimizedCpuPacketIsa::Avx;
         if (highest >= 7) {
             __cpuidex(registers, 7, 0);
-            constexpr unsigned int Avx2 = 1u << 5;
+            constexpr unsigned int Avx2 =
+                    (1u << 3) | (1u << 5) | (1u << 8);  // BMI, AVX2, BMI2
             constexpr unsigned int Avx512 =
                     (1u << 16) | (1u << 17) | (1u << 31);  // F, DQ, VL
             const unsigned int features =
                     static_cast<unsigned int>(registers[1]);
-            if ((features & Avx2) != 0u) {
+            if (hasThem && (features & Avx2) == Avx2) {
                 best = (features & Avx512) == Avx512 &&
                                (EnabledProcessorStates() & Avx512State) ==
                                        Avx512State
@@ -168,7 +181,11 @@ OptimizedCpuPacketIsa FindPacketIsa(void) noexcept {
     }
 #else
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") != 0) {
+    if (__builtin_cpu_supports("avx2") != 0 &&
+        __builtin_cpu_supports("fma") != 0 &&
+        __builtin_cpu_supports("bmi") != 0 &&
+        __builtin_cpu_supports("bmi2") != 0 &&
+        __builtin_cpu_supports("popcnt") != 0) {
         best = __builtin_cpu_supports("avx512vl") != 0 &&
                        __builtin_cpu_supports("avx512dq") != 0
                 ? OptimizedCpuPacketIsa::Avx512

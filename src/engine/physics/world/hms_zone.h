@@ -16,6 +16,7 @@ public:
     virtual void AfterCollisionSubstep(CHmsCorpus &corpus, float dt) = 0;
 };
 class OptimizedCpuStaticSurfaceTransformCache;
+class OptimizedCpuPassContacts;
 struct OptimizedCpuCarStep;
 namespace forevervalidator::simulation {
 class OptimizedCpuVehicleForceContext;
@@ -148,6 +149,15 @@ struct CHmsZoneDynamic : CHmsZone {
             bool isSeen,
             bool hasWatcher);
 
+    // One step of that body after BeginTick, as in a tick that has only this one:
+    // for the search of the moment of the finish.
+    void StepOnceOptimizedCpuNativeBinary32Cached(
+            const OptimizedCpuStaticSurfaceTransformCache &transforms,
+            forevervalidator::simulation::
+                    OptimizedCpuVehicleForceContext &context,
+            CHmsCorpus &corpus,
+            float dt);
+
 private:
     void NotifyBeforeCollisionSubstep(CHmsCorpus &corpus, float dt) {
         if (collisionSubstepObserver_ != nullptr) {
@@ -166,6 +176,32 @@ private:
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext *vehicleForceContext);
 
+    // One step of a body with dynamics. FinishOptimizedCpuCachedStep does what
+    // the straight way of a car leaves.
+    template <typename Detect, typename ComputeForces>
+    void FinishOptimizedCpuCachedStep(
+            CHmsCorpus &corpus,
+            float dt,
+            const Detect &detectCollisions,
+            const ComputeForces &computeForces,
+            OptimizedCpuCarStep &car,
+            bool stepsFollow,
+            bool isSeen,
+            bool isMade,
+            forevervalidator::simulation::OptimizedCpuFlatCar *flat,
+            OptimizedCpuCarTick &carTick,
+            const OptimizedCpuPassContacts *contacts);
+    template <bool StepsFollow, typename Detect, typename ComputeForces>
+    void StepOptimizedCpuCachedBodyOnce(
+            CHmsCorpus &corpus,
+            float dt,
+            const Detect &detectCollisions,
+            const ComputeForces &computeForces,
+            OptimizedCpuCarStep &car,
+            bool isSeen,
+            forevervalidator::simulation::OptimizedCpuFlatCar *flat,
+            OptimizedCpuCarTick &carTick);
+
     // One tick of a body with dynamics, in as many steps as its speed asks for.
     template <typename Detect, typename ComputeForces>
     void StepOptimizedCpuCachedBody(
@@ -176,7 +212,8 @@ private:
             const ComputeForces &computeForces,
             OptimizedCpuCarStep &car,
             bool isSeen,
-            forevervalidator::simulation::OptimizedCpuFlatCar *flat);
+            forevervalidator::simulation::OptimizedCpuFlatCar *flat,
+            OptimizedCpuCarTick &carTick);
 
     forevervalidator::simulation::OptimizedCpuFlatCar *TryBeginFlatCar(
             CHmsCorpus &corpus,

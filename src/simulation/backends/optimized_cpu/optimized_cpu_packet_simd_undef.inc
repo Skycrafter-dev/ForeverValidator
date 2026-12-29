@@ -10,6 +10,7 @@
 #undef V8_and_si256
 #undef V8_andnot_ps
 #undef V8_andnot_si256
+#undef V8_blend_ps
 #undef V8_blendv_ps
 #undef V8_castps256_ps128
 #undef V8_castps_si256
@@ -18,6 +19,7 @@
 #undef V8_cmpeq_epi32
 #undef V8_cmpgt_epi32
 #undef V8_div_ps
+#undef V8_every_ps
 #undef V8_fmadd_ps
 #undef V8_fmsub_ps
 #undef V8_fnmadd_ps

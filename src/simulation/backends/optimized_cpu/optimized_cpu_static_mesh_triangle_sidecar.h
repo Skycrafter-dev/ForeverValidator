@@ -104,6 +104,24 @@ struct alignas(64) OptimizedCpuStaticMeshPacketTriangle {
 };
 static_assert(sizeof(OptimizedCpuStaticMeshPacketTriangle) == 64u);
 
+// What the collision of a sphere with a triangle takes, by its cell: in rows of
+// four for vector registers.
+struct alignas(64) OptimizedCpuStaticMeshSphereTriangle {
+    // From here on three rows by axis: the start of each edge, and that of the
+    // first one again.
+    static constexpr std::size_t Starts = 0u;
+    // The normal of each edge, and the triangle's.
+    static constexpr std::size_t Normals = 3u;
+    // The cell's box, y and z in the last two places. The center's second place
+    // holds the bits of the material, shifted to where a contact has it, and
+    // no test that a box is too far off holds in the half extents' one.
+    static constexpr std::size_t BoxCenter = 6u;
+    static constexpr std::size_t BoxHalf = 7u;
+
+    float rows[8u][4u]{};
+};
+static_assert(sizeof(OptimizedCpuStaticMeshSphereTriangle) == 128u);
+
 struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const GmMeshOctreeCell *cells = nullptr;
     // Each cell's parent (the root's is itself).
@@ -111,6 +129,7 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
     // As many as cells; those of cells without a triangle are empty.
     const OptimizedCpuStaticMeshPacketTriangle *packetTriangles = nullptr;
+    const OptimizedCpuStaticMeshSphereTriangle *sphereTriangles = nullptr;
     std::size_t count = 0u;
     std::size_t maximumTraversalDepth = 0u;
     // A box that meets a cell's by more than this meets those of all its
@@ -186,6 +205,7 @@ public:
         result->parents = parentCells_.data();
         result->packetCells = packetCells_.data();
         result->packetTriangles = packetTriangles_.data();
+        result->sphereTriangles = sphereTriangles_.data();
         result->count = sourceCellCount_;
         result->maximumTraversalDepth = maximumTraversalDepth_;
         result->parentMargin = parentMargin_;
@@ -215,6 +235,7 @@ private:
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketTriangle> packetTriangles_;
+    std::vector<OptimizedCpuStaticMeshSphereTriangle> sphereTriangles_;
     std::vector<OptimizedCpuStaticMeshSiblingGroup> siblingGroups_;
     OptimizedCpuNearBoxTree nearTree_;
     std::vector<OptimizedCpuStaticMeshNearTriangle> nearTriangles_;

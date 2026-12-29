@@ -75,6 +75,11 @@ int CHmsItem::RunAbsorbContactCallback(CHmsPhysicalContact *contact) {
     return 1;
 }
 
+bool CHmsItem::OnlyNoteContact(CHmsPhysicalContact &contact) {
+    return absorbContactCallback != nullptr &&
+           absorbContactCallback->OnlyNoteContact(this, contact);
+}
+
 void CHmsItem::SetProperties(const Properties &newProperties) {
     properties = newProperties;
 }

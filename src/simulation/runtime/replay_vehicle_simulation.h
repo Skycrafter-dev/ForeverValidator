@@ -69,6 +69,17 @@ public:
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
+    // The same in two parts, for maps without scripts and magnets. The first
+    // reads nothing of the car but where its body is and how fast. False if
+    // the car stays as it is; then the second is not needed.
+    struct ClipChange {
+        RaceClipBody moved;
+        RaceCarUpdate update;
+        bool hadMagnets = false;
+    };
+    bool FindRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body,
+                       ClipChange &change);
+    void ApplyRaceClips(const ClipChange &change, ReplayVehicleBody &body);
     // Whether the map's scripts are told what the player does.
     bool HearsInputs() const;
     // Whether a script did what the game would do then in the game's place.
@@ -87,6 +98,9 @@ public:
     bool Respawn(std::uint32_t timeMs, ReplayVehicleBody &body);
     bool HasRaceClips() const { return raceClips_ != nullptr; }
     bool HasScripts() const { return scripts_ != nullptr; }
+    bool HasMagnets() const {
+        return raceClips_ != nullptr && raceClips_->hasMagnets;
+    }
     // Whether the map's scripts hear contacts or checkpoints, so that they run
     // in the middle of a step, and whether they can change the car's size.
     bool ScriptsRunInStep() const;
@@ -222,6 +236,10 @@ private:
     void UpdateBody(std::uint32_t setup, bool asOnGround) noexcept;
     // Whether another car took the place of the one in the race.
     bool DrawFrame(std::uint32_t timeMs, ReplayVehicleBody &body);
+    bool ClipsRunNow() const noexcept;
+    void AdvanceClips(std::uint32_t timeMs, const CHmsDyna &dyna,
+                      ClipChange &change);
+    bool ChangeByClips(const ClipChange &change, ReplayVehicleBody &body);
     void PutCars(const RaceCarUpdate &update, ReplayVehicleBody &body);
     void FinishUpdate(const RaceCarUpdate &update);
     void StartScripts(const ReplayControlTick &tick, ReplayVehicleBody &body);

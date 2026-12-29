@@ -7,6 +7,7 @@
 
 #include <forevervalidator/input_state.h>
 
+#include "engine/core/binary32_math.h"
 #include "engine/physics/geometry/plug_surface_material_library.h"
 #include "simulation/runtime/replay_vehicle_assembly.h"
 #include "simulation/runtime/replay_validation_spawn.h"
@@ -510,31 +511,76 @@ void ReplayVehicleSimulation::RunRaceClips(std::uint32_t timeMs,
 
 bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
                                         ReplayVehicleBody &body) {
-  if (raceClips_ == nullptr || scripts_ != nullptr ||
-      race_.Progress().raceCompleted ||
-      (raceClips_->WaitsForStart() && !raceStartTimeMs_.has_value())) {
+  if (!ClipsRunNow()) {
     return false;
   }
-  CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
-  GmVec3 localSpeed;
-  body.Dyna().GetLocalLinearSpeed(localSpeed);
   TurnMagnets(body);
-  const bool hadMagnets = CurrentSetup().magnets;
-  RaceClipBody moved{state.position, state.linearSpeed, state.angularSpeed};
-  const RaceCarUpdate update = raceClips_->Advance(
+  ClipChange change;
+  AdvanceClips(timeMs, body.Dyna(), change);
+  return ChangeByClips(change, body);
+}
+
+bool ReplayVehicleSimulation::ClipsRunNow() const noexcept {
+  return raceClips_ != nullptr && scripts_ == nullptr &&
+         !race_.Progress().raceCompleted &&
+         (!raceClips_->WaitsForStart() || raceStartTimeMs_.has_value());
+}
+
+void ReplayVehicleSimulation::AdvanceClips(std::uint32_t timeMs,
+                                           const CHmsDyna &dyna,
+                                           ClipChange &change) {
+  const CHmsDyna::CHmsStateDyna &state = dyna.CurrentState();
+  GmVec3 localSpeed;
+  dyna.GetLocalLinearSpeed(localSpeed);
+  change.hadMagnets = CurrentSetup().magnets;
+  change.moved = {state.position, state.linearSpeed, state.angularSpeed};
+  change.update = raceClips_->Advance(
       {state.rotation, state.position},
       localSpeed.z * SceneVehicleMath::SpeedKilometersPerHourScale,
-      RaceTimeMs(timeMs), raceClipProgress_, moved);
-  state.position = moved.position;
-  state.linearSpeed = moved.speed;
-  state.angularSpeed = moved.spin;
+      RaceTimeMs(timeMs), raceClipProgress_, change.moved);
+}
+
+bool ReplayVehicleSimulation::ChangeByClips(const ClipChange &change,
+                                            ReplayVehicleBody &body) {
+  const RaceCarUpdate &update = change.update;
+  CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
+  state.position = change.moved.position;
+  state.linearSpeed = change.moved.speed;
+  state.angularSpeed = change.moved.spin;
   PutCars(update, body);
   const RaceCarSetup &setup = CurrentSetup();
-  if (update.setup && (!setup.magnets || !hadMagnets)) {
+  if (update.setup && (!setup.magnets || !change.hadMagnets)) {
     gravity_ = setup.gravity;
   }
   FinishUpdate(update);
   return update.carChangeCount != 0u;
+}
+
+bool ReplayVehicleSimulation::FindRaceClips(std::uint32_t timeMs,
+                                            ReplayVehicleBody &body,
+                                            ClipChange &change) {
+  if (!ClipsRunNow()) {
+    return false;
+  }
+  AdvanceClips(timeMs, body.Dyna(), change);
+  const auto isSame = [](const GmVec3 &left, const GmVec3 &right) {
+    return Binary32::HaveSameEncoding(left.x, right.x) &&
+           Binary32::HaveSameEncoding(left.y, right.y) &&
+           Binary32::HaveSameEncoding(left.z, right.z);
+  };
+  const CHmsDyna::CHmsStateDyna &state = body.Dyna().CurrentState();
+  const RaceCarUpdate &update = change.update;
+  return update.setup || update.body != RaceCarUpdate::NoBody ||
+         update.carChangeCount != 0u ||
+         update.freeWheeling != ERaceCarFreeWheeling::Stays ||
+         !isSame(change.moved.position, state.position) ||
+         !isSame(change.moved.speed, state.linearSpeed) ||
+         !isSame(change.moved.spin, state.angularSpeed);
+}
+
+void ReplayVehicleSimulation::ApplyRaceClips(const ClipChange &change,
+                                             ReplayVehicleBody &body) {
+  missesControls_ = ChangeByClips(change, body);
 }
 
 bool ReplayVehicleSimulation::ScriptsRunInStep() const {

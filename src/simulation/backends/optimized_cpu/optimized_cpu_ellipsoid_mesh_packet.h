@@ -111,14 +111,14 @@ std::uint32_t GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedC
         const OptimizedCpuPacketContactOwners &owners,
         OptimizedCpuPassContacts *contacts) noexcept;
 
-// The same for a sphere, which is one of the lanes that the triangles name.
-bool GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-        const GmIso4 &sphereIso,
+// A sphere with this center in the world against the triangle of a cell, whose
+// box and those of all around it the sphere's has to meet besides. Fills the
+// contact, all but the sphere's materials.
+bool GmCollision_Sphere_Triangle_InlineMathOptimizedCpuNativeBinary32(
+        const GmVec3 &center,
         const GmSurfSphere &sphere,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        const OptimizedCpuPacketTriangle *triangles,
-        std::size_t triangleCount,
-        std::uint32_t laneMask,
-        CGmCollisionBuffer &collisionBuffer);
+        u32 cellIndex,
+        GmCollision *contact);
 
 #endif

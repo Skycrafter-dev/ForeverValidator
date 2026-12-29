@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -350,6 +351,217 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
     return true;
 }
 
+// A leaf of a car's tree, or the tree: turned in any way, or as they mostly are.
+GmMat3 LeafTurn(Random &random, unsigned kind, bool isAcross) {
+    if (kind == 2u) {
+        return Turn(random, 1.0);
+    }
+    const double angle = kind == 1u ? Magnitude(random, 1e-32, 1.0) : Between(random, -0.1, 0.1);
+    const float zero = random() % 2u == 0u ? 0.0f : -0.0f;
+    const float sine = random() % 3u == 0u ? zero : static_cast<float>(std::sin(angle));
+    const float cosine = sine == 0.0f ? 1.0f : static_cast<float>(std::cos(angle));
+    GmMat3 turn;
+    if (isAcross) {
+        turn.basisX = {zero, zero, 1.0f};
+        turn.basisY = {-1.0f, zero, -zero};
+        turn.basisZ = {zero, -1.0f, zero};
+    } else {
+        turn.basisX = {1.0f, zero, -zero};
+        turn.basisY = {zero, cosine, sine};
+        turn.basisZ = {-zero, -sine, cosine};
+    }
+    return turn;
+}
+
+GmMat3 RootTurn(Random &random) {
+    const unsigned kind = static_cast<unsigned>(random() % 8u);
+    if (kind > 2u) {
+        return Turn(random, kind > 5u ? 1.0 : 0.05);
+    }
+    // Along the world's axes, but for hardly anything.
+    const float rest = kind == 0u ? 0.0f
+                                  : static_cast<float>(Magnitude(random, 1e-44, 1e-7));
+    const auto small = [&] { return random() % 2u == 0u ? rest : -rest; };
+    const float side = random() % 2u == 0u ? 1.0f : -1.0f;
+    GmMat3 turn;
+    if (random() % 2u == 0u) {
+        turn.basisX = {side, small(), small()};
+        turn.basisY = {small(), 1.0f, small()};
+        turn.basisZ = {small(), small(), side};
+    } else {
+        turn.basisX = {small(), small(), side};
+        turn.basisY = {small(), 1.0f, small()};
+        turn.basisZ = {-side, small(), small()};
+    }
+    return turn;
+}
+
+float Along(const GmVec3 &value, float x, float y, float z) {
+    return (x * value.x + y * value.y) + z * value.z;
+}
+
+// As the ordinary collision has it.
+GmVec3 TurnedOnce(const GmVec3 &value, const GmMat3 &turn) {
+    return {Along(value, turn.basisX.x, turn.basisY.x, turn.basisZ.x),
+            Along(value, turn.basisX.y, turn.basisY.y, turn.basisZ.y),
+            Along(value, turn.basisX.z, turn.basisY.z, turn.basisZ.z)};
+}
+
+// The places of a car's eight ellipsoids are those of the ordinary collision,
+// bit for bit, and what the search takes of them holds the ellipsoids.
+bool RunPlaces(std::uint64_t seed, std::size_t &placed) {
+    Random random(seed);
+    auto star = std::make_unique<OptimizedCpuNearStar>();
+    auto prepared = std::make_unique<OptimizedCpuPreparedEllipsoidMeshPacket>();
+    auto lanes = std::make_unique<OptimizedCpuNearLanes>();
+    std::array<GmIso4, 8u> leaves{};
+    std::array<GmVec3, 8u> radii;
+    const auto turnLeaves = [&] {
+        const unsigned kind = static_cast<unsigned>(random() % 3u);
+        for (GmIso4 &leaf : leaves) {
+            leaf.rotation = LeafTurn(random, kind, random() % 4u == 0u);
+            leaf.translation = ToGame(Within(random, 2.0, 1.0, 3.0));
+        }
+    };
+    turnLeaves();
+    for (std::size_t lane = 0u; lane < 8u; ++lane) {
+        const auto radius = [&] { return static_cast<float>(Magnitude(random, 0.1, 4.0)); };
+        radii[lane] = {radius(), radius(), radius()};
+        prepared->SetRadii(lane, radii[lane]);
+        star->places[lane] = &leaves[lane];
+    }
+    star->atRoot = random() % 4u == 0u ? static_cast<std::uint32_t>(random() & 0xffu) : 0u;
+    const double farthest = random() % 2u == 0u ? 100.0 : 8000.0;
+    for (unsigned pass = 0u; pass < 8u; ++pass) {
+        if (pass == 5u) {
+            turnLeaves();
+        }
+        // In some passes only the last four have moved, and the star is told so.
+        const bool knowsLeaves = pass % 2u == 1u && pass != 5u && star->areTaken;
+        for (std::size_t lane = knowsLeaves ? 4u : 0u; lane < 8u; ++lane) {
+            leaves[lane].translation.y += static_cast<float>(Between(random, -0.01, 0.01));
+        }
+        GmIso4 root;
+        root.rotation = RootTurn(random);
+        root.translation = ToGame(Within(random, farthest, 100.0, farthest));
+        const GmVec3 *const columns[4u] = {&root.rotation.basisX, &root.rotation.basisY,
+                                           &root.rotation.basisZ, &root.translation};
+        for (std::size_t column = 0u; column < 4u; ++column) {
+            star->root[column][0u] = columns[column]->x;
+            star->root[column][1u] = columns[column]->y;
+            star->root[column][2u] = columns[column]->z;
+            star->root[column][3u] = std::nanf("");
+        }
+        if (knowsLeaves) {
+            alignas(16) std::array<float, 16u> axes;
+            std::memcpy(axes.data(), star->root, sizeof(axes));
+            alignas(16) const std::array<float, 4u> heights = {
+                leaves[4u].translation.y, leaves[5u].translation.y,
+                leaves[6u].translation.y, leaves[7u].translation.y};
+            for (auto &column : star->root) {
+                std::fill(std::begin(column), std::end(column), std::nanf(""));
+            }
+            OptimizedCpuNearStarPlace place{axes.data(), axes.data() + 12u, heights.data()};
+            place.onlyPlain = true;
+            if (!PlaceOptimizedCpuNearStar(star.get(), place, prepared.get(), lanes.get())) {
+                place.onlyPlain = false;
+                if (!PlaceOptimizedCpuNearStar(star.get(), place, prepared.get(), lanes.get())) {
+                    continue;
+                }
+            }
+        } else if (!PlaceOptimizedCpuNearStar(star.get(), prepared.get(), lanes.get())) {
+            continue;
+        }
+        ++placed;
+        Vector lowest{1e30, 1e30, 1e30};
+        Vector highest{-1e30, -1e30, -1e30};
+        for (std::size_t lane = 0u; lane < 8u; ++lane) {
+            GmIso4 place = root;
+            if ((star->atRoot >> lane & 1u) == 0u) {
+                place.rotation.basisX = TurnedOnce(leaves[lane].rotation.basisX, root.rotation);
+                place.rotation.basisY = TurnedOnce(leaves[lane].rotation.basisY, root.rotation);
+                place.rotation.basisZ = TurnedOnce(leaves[lane].rotation.basisZ, root.rotation);
+                const GmVec3 way = TurnedOnce(leaves[lane].translation, root.rotation);
+                place.translation = {way.x + root.translation.x, way.y + root.translation.y,
+                                     way.z + root.translation.z};
+            }
+            const std::array<float, 12u> expected = {
+                place.rotation.basisX.x, place.rotation.basisX.y, place.rotation.basisX.z,
+                place.rotation.basisY.x, place.rotation.basisY.y, place.rotation.basisY.z,
+                place.rotation.basisZ.x, place.rotation.basisZ.y, place.rotation.basisZ.z,
+                place.translation.x, place.translation.y, place.translation.z};
+            const std::array<float, 12u> made = {
+                prepared->worldXx.values[lane], prepared->worldYx.values[lane],
+                prepared->worldZx.values[lane], prepared->worldXy.values[lane],
+                prepared->worldYy.values[lane], prepared->worldZy.values[lane],
+                prepared->worldXz.values[lane], prepared->worldYz.values[lane],
+                prepared->worldZz.values[lane], prepared->worldTx.values[lane],
+                prepared->worldTy.values[lane], prepared->worldTz.values[lane]};
+            if (std::memcmp(expected.data(), made.data(), sizeof(made)) != 0) {
+                std::cerr << "seed " << seed << " pass " << pass << " lane " << lane
+                          << ": another place\n";
+                return false;
+            }
+
+            const Vector half[3u] = {FromGame(place.rotation.basisX) * radii[lane].x,
+                                     FromGame(place.rotation.basisY) * radii[lane].y,
+                                     FromGame(place.rotation.basisZ) * radii[lane].z};
+            const auto reach = [&](const Vector &normal) {
+                const Vector parts{Dot(half[0u], normal), Dot(half[1u], normal),
+                                   Dot(half[2u], normal)};
+                return Dot(parts, parts);
+            };
+            const Vector center = FromGame(place.translation);
+            const Vector extents{std::sqrt(reach({1.0, 0.0, 0.0})),
+                                 std::sqrt(reach({0.0, 1.0, 0.0})),
+                                 std::sqrt(reach({0.0, 0.0, 1.0}))};
+            const auto minimum = [&](std::size_t axis) {
+                return static_cast<double>(lanes->minimum[axis].values[lane]);
+            };
+            const auto maximum = [&](std::size_t axis) {
+                return static_cast<double>(lanes->maximum[axis].values[lane]);
+            };
+            const double tolerance = 2e-5 + farthest * 1.2e-7;
+            const auto isNear = [&](double a, double b) { return std::fabs(a - b) < tolerance; };
+            const Vector low = center - extents;
+            const Vector high = center + extents;
+            const double sum = Dot(half[0u], half[0u]) + Dot(half[1u], half[1u]) +
+                    Dot(half[2u], half[2u]);
+            const Vector normal = Direction(random);
+            const auto shape = [&](std::size_t value) {
+                return static_cast<double>(lanes->shape[value].values[lane]);
+            };
+            const double found = normal.x * normal.x * shape(0u) +
+                    normal.y * normal.y * shape(1u) +
+                    2.0 * (normal.x * normal.y * shape(2u) + normal.x * normal.z * shape(3u) +
+                           normal.y * normal.z * shape(4u)) + shape(5u);
+            const float longest = std::max({radii[lane].x, radii[lane].y, radii[lane].z});
+            if (!isNear(minimum(0u), low.x) || !isNear(minimum(1u), low.y) ||
+                !isNear(minimum(2u), low.z) || !isNear(maximum(0u), high.x) ||
+                !isNear(maximum(1u), high.y) || !isNear(maximum(2u), high.z) ||
+                !(found > reach(normal) + 5e-5 * sum) || !(found < reach(normal) + 1.5e-4 * sum) ||
+                !(lanes->longestSquare.values[lane] > longest * longest) ||
+                !(lanes->longestSquare.values[lane] < longest * longest * 1.001f)) {
+                std::cerr << "seed " << seed << " pass " << pass << " lane " << lane
+                          << ": another ellipsoid\n";
+                return false;
+            }
+            lowest = {std::min(lowest.x, minimum(0u)), std::min(lowest.y, minimum(1u)),
+                      std::min(lowest.z, minimum(2u))};
+            highest = {std::max(highest.x, maximum(0u)), std::max(highest.y, maximum(1u)),
+                       std::max(highest.z, maximum(2u))};
+        }
+        const Vector least = FromGame(lanes->minimumOfAll) - lowest;
+        const Vector most = FromGame(lanes->maximumOfAll) - highest;
+        if (Dot(least, least) != 0.0 || Dot(most, most) != 0.0 || lanes->boxReach != 0.0f ||
+            std::signbit(lanes->boxReach)) {
+            std::cerr << "seed " << seed << " pass " << pass << ": another box of all\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -365,11 +577,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     Totals totals;
+    std::size_t placed = 0u;
     bool complete = true;
     for (std::uint64_t seed = first; seed < first + scenes; ++seed) {
         complete = RunScene(seed, totals) && complete;
+        for (std::uint64_t part = 0u; part < 16u; ++part) {
+            complete = RunPlaces(seed * 16u + part, placed) && complete;
+        }
     }
     std::cout << totals.touching << " touching pairs, " << totals.found << " found, "
-              << totals.lost << " touching ones lost\n";
+              << totals.lost << " touching ones lost\n"
+              << placed << " places of eight ellipsoids\n";
     return complete && totals.lost == 0u && totals.touching != 0u ? 0 : 1;
 }

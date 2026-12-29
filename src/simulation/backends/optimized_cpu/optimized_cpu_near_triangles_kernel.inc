@@ -135,6 +135,12 @@ FV_PACKET_INLINE void NearStoreScanEnds(
     _mm_storel_epi64(reinterpret_cast<__m128i *>(upper), _mm_unpackhi_epi64(bytes, bytes));
 }
 
+// A value from memory in all lanes. The load does it, wherever the compiler
+// thinks that the value is.
+FV_PACKET_INLINE V8F NearEvery(const float &value) {
+    return V8_every_ps(value);
+}
+
 FV_PACKET_INLINE V8F NearMaskOf(std::uint32_t lanes) {
     const V8I bitValues = V8_setr_epi32(
             0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80);
@@ -383,39 +389,31 @@ FV_PACKET_INLINE V8F NearSkew(const NearVector (&axes)[3u]) {
     return V8_max_ps(NearAbs(NearDot(axes[1u], axes[2u])), skew);
 }
 
+constexpr float NearLongestTolerance = 1.0002f;
+
 FV_PACKET_INLINE void NearSetLongestSquare(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         OptimizedCpuNearLanes *lanes) {
     const V8F radius = V8_max_ps(V8_max_ps(NearLoad(prepared.radiiX),
                                            NearLoad(prepared.radiiY)),
                                  NearLoad(prepared.radiiZ));
-    NearStore(V8_mul_ps(V8_mul_ps(radius, radius), V8_set1_ps(1.0002f)),
+    NearStore(V8_mul_ps(V8_mul_ps(radius, radius),
+                        V8_set1_ps(NearLongestTolerance)),
               &lanes->longestSquare);
 }
 
-// The lowest of the lanes, of each of three values and of the first one again.
-FV_PACKET_INLINE __m128 NearLowestOf(const NearVector &values) {
-    __m128 rows[4u] = {
-        _mm_min_ps(V8_low_ps(values.x), V8_high_ps(values.x)),
-        _mm_min_ps(V8_low_ps(values.y), V8_high_ps(values.y)),
-        _mm_min_ps(V8_low_ps(values.z), V8_high_ps(values.z)),
-    };
-    rows[3u] = rows[0u];
-    _MM_TRANSPOSE4_PS(rows[0u], rows[1u], rows[2u], rows[3u]);
-    return _mm_min_ps(_mm_min_ps(rows[0u], rows[1u]),
-                      _mm_min_ps(rows[2u], rows[3u]));
+// The lowest of four values in each half: of x, of y and of z, whatever follows.
+FV_PACKET_INLINE V8F NearLowestOfHalves(V8F x, V8F y, V8F z) {
+    const V8F ofXy = V8_min_ps(V8_unpacklo_ps(x, y), V8_unpackhi_ps(x, y));
+    const V8F ofZ = V8_min_ps(V8_unpacklo_ps(z, z), V8_unpackhi_ps(z, z));
+    return V8_min_ps(V8_movelh_ps(ofXy, ofZ), V8_movehl_ps(ofXy, ofZ));
 }
 
-FV_PACKET_INLINE __m128 NearHighestOf(const NearVector &values) {
-    __m128 rows[4u] = {
-        _mm_max_ps(V8_low_ps(values.x), V8_high_ps(values.x)),
-        _mm_max_ps(V8_low_ps(values.y), V8_high_ps(values.y)),
-        _mm_max_ps(V8_low_ps(values.z), V8_high_ps(values.z)),
-    };
-    rows[3u] = rows[0u];
-    _MM_TRANSPOSE4_PS(rows[0u], rows[1u], rows[2u], rows[3u]);
-    return _mm_max_ps(_mm_max_ps(rows[0u], rows[1u]),
-                      _mm_max_ps(rows[2u], rows[3u]));
+// The lower four of two values' lanes with the upper four, whichever is lower:
+// what is left of the first one in the low half.
+FV_PACKET_INLINE V8F NearLowerFour(V8F first, V8F second) {
+    return V8_min_ps(V8_join_ps(V8_low_ps(first), V8_low_ps(second)),
+                     V8_join_ps(V8_high_ps(first), V8_high_ps(second)));
 }
 
 // The boxes, from the squares of half their sizes.
@@ -437,15 +435,25 @@ FV_PACKET_INLINE void NearSetBoxes(
     NearStore(maximum.x, &lanes->maximum[0u]);
     NearStore(maximum.y, &lanes->maximum[1u]);
     NearStore(maximum.z, &lanes->maximum[2u]);
-    static_assert(offsetof(OptimizedCpuNearLanes, minimumOfAll) % 16u == 0u &&
-                  offsetof(OptimizedCpuNearLanes, maximumOfAll) % 16u == 0u &&
+    // The highest is the lowest of the negatives, turned around again.
+    static_assert(offsetof(OptimizedCpuNearLanes, minimumOfAll) % 32u == 0u &&
+                  offsetof(OptimizedCpuNearLanes, maximumOfAll) ==
+                          offsetof(OptimizedCpuNearLanes, minimumOfAll) + 16u &&
                   offsetof(OptimizedCpuNearLanes, boxReach) ==
                           offsetof(OptimizedCpuNearLanes, maximumOfAll) + 12u);
-    _mm_store_ps(&lanes->minimumOfAll.x, NearLowestOf(minimum));
+    const V8F sign = V8_set1_ps(-0.0f);
+    const V8F corners = NearLowestOfHalves(
+            NearLowerFour(minimum.x, V8_xor_ps(maximum.x, sign)),
+            NearLowerFour(minimum.y, V8_xor_ps(maximum.y, sign)),
+            NearLowerFour(minimum.z, V8_xor_ps(maximum.z, sign)));
     // boxReach is zero.
-    _mm_store_ps(&lanes->maximumOfAll.x,
-                 _mm_and_ps(NearHighestOf(maximum),
-                            _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0))));
+    constexpr int Sign = std::numeric_limits<int>::min();
+    V8_store_ps(&lanes->minimumOfAll.x,
+                V8_and_ps(V8_xor_ps(corners,
+                                    V8_castsi256_ps(V8_setr_epi32(
+                                            0, 0, 0, 0, Sign, Sign, Sign, 0))),
+                          V8_castsi256_ps(V8_setr_epi32(
+                                  -1, -1, -1, -1, -1, -1, -1, 0))));
 }
 
 // The axes of the lanes in the world, by the ellipsoid's.
@@ -464,6 +472,11 @@ FV_PACKET_INLINE NearAxes NearLoadAxes(
          NearLoad(prepared.worldZz)},
     }};
 }
+
+// Of the largest squared radius: more than the roundings of n'Mn (about forty at
+// 6e-8, twice as many without fused sums), and than what a normal's length is
+// off (up to 3e-5, squared).
+constexpr float NearShapeTolerance = 1.0e-4f;
 
 // What the search takes of lanes that are turned and nothing else.
 FV_PACKET_INLINE void NearSetLanes(
@@ -490,11 +503,7 @@ FV_PACKET_INLINE void NearSetLanes(
     NearStore(NearRoughDot(half[0u], half[1u]), &lanes->shape[2u]);
     NearStore(NearRoughDot(half[0u], half[2u]), &lanes->shape[3u]);
     NearStore(NearRoughDot(half[1u], half[2u]), &lanes->shape[4u]);
-    // Of the largest squared radius: more than the roundings of n'Mn (about
-    // forty at 6e-8, twice as many without fused sums), and than what a
-    // normal's length is off (up to 3e-5, squared).
-    constexpr float ShapeTolerance = 1.0e-4f;
-    NearStore(V8_fmadd_ps(V8_set1_ps(ShapeTolerance),
+    NearStore(V8_fmadd_ps(V8_set1_ps(NearShapeTolerance),
                           V8_add_ps(V8_add_ps(xx, yy), zz), zz),
               &lanes->shape[5u]);
     NearSetLongestSquare(prepared, lanes);
@@ -544,9 +553,68 @@ FV_PACKET_INLINE void NearTranspose(
     }
 }
 
+// Whether all leaves are turned as those of Stadium's car are, and what their
+// ellipsoids are like in the tree's space then.
+FV_PACKET_INLINE void TakePlainNearTurns(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        OptimizedCpuNearStar *star) {
+    // Zero, or so large that no product with it gets lost.
+    const auto isUsable = [](float value) {
+        return value == 0.0f || std::fabs(value) > 1.0e-10f;
+    };
+    bool arePlain = star->atRoot == 0u && star->areAllowed;
+    star->across = 0u;
+    for (std::size_t lane = 0u; lane < 8u; ++lane) {
+        const auto of = [&](std::size_t axis, std::size_t value) {
+            return star->turns[axis][value].values[lane];
+        };
+        const bool isAlong = of(0u, 0u) == 1.0f && of(0u, 1u) == 0.0f &&
+                of(0u, 2u) == 0.0f && of(1u, 0u) == 0.0f;
+        const bool isAcross = of(0u, 0u) == 0.0f && of(0u, 1u) == 0.0f &&
+                of(0u, 2u) == 1.0f && of(1u, 0u) == -1.0f &&
+                of(1u, 1u) == 0.0f && of(1u, 2u) == 0.0f;
+        arePlain = arePlain && (isAlong || isAcross) && of(2u, 0u) == 0.0f &&
+                isUsable(of(1u, 1u)) && isUsable(of(1u, 2u)) &&
+                isUsable(of(2u, 1u)) && isUsable(of(2u, 2u));
+        star->across |= isAcross ? 1u << lane : 0u;
+        const std::int32_t mask = isAcross ? -1 : 0;
+        std::memcpy(&star->isAcross.values[lane], &mask, sizeof(mask));
+
+        const float radii[3u] = {prepared.radiiX.values[lane],
+                                 prepared.radiiY.values[lane],
+                                 prepared.radiiZ.values[lane]};
+        double squares[4u] = {};
+        double sum = 0.0;
+        float longest = 0.0f;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const double radius = radii[axis];
+            const double x = of(axis, 0u) * radius;
+            const double y = of(axis, 1u) * radius;
+            const double z = of(axis, 2u) * radius;
+            squares[0u] += x * x;
+            squares[1u] += y * y;
+            squares[2u] += z * z;
+            squares[3u] += y * z;
+            sum += radius * radius;
+            longest = std::max(longest, radii[axis]);
+        }
+        for (std::size_t value = 0u; value < 4u; ++value) {
+            star->squares[value].values[lane] =
+                    static_cast<float>(squares[value]);
+        }
+        star->shapeRoom.values[lane] =
+                static_cast<float>(sum * NearShapeTolerance);
+        star->longestSquare.values[lane] =
+                longest * longest * NearLongestTolerance;
+    }
+    star->arePlain = arePlain;
+}
+
 // The leaves' turns are new, or some of them.
 FV_PACKET_TARGET void TakeNearTurns(
-        const V8F &lastValues, OptimizedCpuNearStar *star) noexcept {
+        const V8F &lastValues,
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        OptimizedCpuNearStar *star) noexcept {
     __m128 rows[2u][8u];
     for (std::size_t lane = 0u; lane < 8u; ++lane) {
         const float *const values = &star->places[lane]->rotation.basisX.x;
@@ -604,6 +672,7 @@ FV_PACKET_TARGET void TakeNearTurns(
                             sizeof(first->rotation)) == 0;
     }
 
+    TakePlainNearTurns(prepared, star);
     star->areTaken = true;
 }
 
@@ -629,10 +698,232 @@ FV_PACKET_TARGET void TurnNearStar(
     }
 }
 
-FV_PACKET_TARGET bool PlaceNearStar(
-        OptimizedCpuNearStar *star,
+// Where the leaves are if all of them are plain, whose origins these are. False,
+// with nothing done, if the tree is not known to be turned and nothing else or
+// a value is nearly zero.
+//
+// A leaf's axes are sums of three products with the tree's. Of plain leaves
+// they have one or two that are not zero, and a zero changes no sum but one that
+// is zero itself: without those products it is the same to the last bit.
+//
+// The squares and products of the tree's axes serve twice. By the world's axes
+// i and j, those of each axis with itself add up to 1 for i = j and to 0
+// otherwise if the tree is turned and nothing else. That is off by no more in
+// any place than the largest singular value of R R' - 1, which R' R - 1 has too:
+// so no product of two axes is off by more than three times as much.
+// And they turn the ellipsoid, whose matrix in the tree's space has no xy and no
+// xz.
+FV_PACKET_INLINE bool PlacePlainNearStar(
+        const OptimizedCpuNearStar &star,
+        const OptimizedCpuNearStarPlace &place,
+        const NearVector &origins,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) {
+    const float *const rootX = place.axes;
+    const float *const rootY = place.axes + 4u;
+    const float *const rootZ = place.axes + 8u;
+    const auto next = [](__m128 value) FV_PACKET_LAMBDA {
+        return _mm_shuffle_ps(value, value, _MM_SHUFFLE(3, 0, 2, 1));
+    };
+    const __m128 x = _mm_load_ps(rootX);
+    const __m128 y = _mm_load_ps(rootY);
+    const __m128 z = _mm_load_ps(rootZ);
+    const __m128 nextY = next(y);
+    const __m128 nextZ = next(z);
+    // xx, yy, zz and xy, yz, zx of the world's.
+    const __m128 ofX[2u] = {_mm_mul_ps(x, x), _mm_mul_ps(x, next(x))};
+    const __m128 ofY[2u] = {_mm_mul_ps(y, y), _mm_mul_ps(y, nextY)};
+    const __m128 ofZ[2u] = {_mm_mul_ps(z, z), _mm_mul_ps(z, nextZ)};
+    const __m128 yTimesZ = _mm_mul_ps(y, z);
+    const __m128 ofYz[2u] = {
+        _mm_add_ps(yTimesZ, yTimesZ),
+        _mm_add_ps(_mm_mul_ps(y, nextZ), _mm_mul_ps(nextY, z))};
+    const __m128 lengths = _mm_sub_ps(
+            _mm_add_ps(_mm_add_ps(ofX[0u], ofY[0u]), ofZ[0u]),
+            _mm_set1_ps(1.0f));
+    const __m128 angles = _mm_add_ps(_mm_add_ps(ofX[1u], ofY[1u]), ofZ[1u]);
+    const __m128 noSign = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 isTurned = _mm_cmplt_ps(
+            _mm_max_ps(_mm_and_ps(lengths, noSign), _mm_and_ps(angles, noSign)),
+            _mm_set1_ps(NearPartTolerance / 3.0f));
+    // A value whose square is not zero is far above what a product with it
+    // could lose.
+    const __m128 isNonzero = _mm_cmplt_ps(
+            _mm_setzero_ps(),
+            _mm_min_ps(_mm_min_ps(ofX[0u], ofY[0u]), ofZ[0u]));
+    if ((_mm_movemask_ps(_mm_and_ps(isTurned, isNonzero)) & 0x7) != 0x7) {
+        return false;
+    }
+
+    // Written and read again: a load puts a value in all lanes for nothing.
+    alignas(16) float products[4u][2u][4u];
+    for (std::size_t part = 0u; part < 2u; ++part) {
+        _mm_store_ps(products[0u][part], ofX[part]);
+        _mm_store_ps(products[1u][part], ofY[part]);
+        _mm_store_ps(products[2u][part], ofZ[part]);
+        _mm_store_ps(products[3u][part], ofYz[part]);
+    }
+    __asm__ volatile("" : : "m"(products) : "memory");
+
+    OptimizedCpuPacketFloatLanes *const world[3u][3u] = {
+        {&prepared->worldXx, &prepared->worldXy, &prepared->worldXz},
+        {&prepared->worldYx, &prepared->worldYy, &prepared->worldYz},
+        {&prepared->worldZx, &prepared->worldZy, &prepared->worldZz},
+    };
+#if defined(FV_PACKET_MASKS)
+    const __mmask8 isAcross = static_cast<__mmask8>(star.across);
+#else
+    const V8F isAcross = NearLoad(star.isAcross);
+#endif
+    const V8F sign = V8_set1_ps(-0.0f);
+    const V8F yy = NearLoad(star.turns[1u][1u]);
+    const V8F yz = NearLoad(star.turns[1u][2u]);
+    const V8F zy = NearLoad(star.turns[2u][1u]);
+    const V8F zz = NearLoad(star.turns[2u][2u]);
+    const V8F squares[4u] = {NearLoad(star.squares[0u]),
+                             NearLoad(star.squares[1u]),
+                             NearLoad(star.squares[2u]),
+                             NearLoad(star.squares[3u])};
+    V8F centers[3u];
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        const V8F alongX = NearEvery(rootX[axis]);
+        const V8F alongY = NearEvery(rootY[axis]);
+        const V8F alongZ = NearEvery(rootZ[axis]);
+        const V8F turnedY =
+                V8_add_ps(V8_mul_ps(alongY, yy), V8_mul_ps(alongZ, yz));
+#if defined(FV_PACKET_MASKS)
+        NearStore(_mm256_mask_blend_ps(isAcross, alongX, alongZ),
+                  world[axis][0u]);
+        NearStore(_mm256_mask_xor_ps(turnedY, isAcross, alongX, sign),
+                  world[axis][1u]);
+#else
+        NearStore(V8_blendv_ps(alongX, alongZ, isAcross), world[axis][0u]);
+        NearStore(V8_blendv_ps(turnedY, V8_xor_ps(alongX, sign), isAcross),
+                  world[axis][1u]);
+#endif
+        NearStore(V8_add_ps(V8_mul_ps(alongY, zy), V8_mul_ps(alongZ, zz)),
+                  world[axis][2u]);
+        centers[axis] = V8_add_ps(
+                V8_add_ps(V8_add_ps(V8_mul_ps(alongX, origins.x),
+                                    V8_mul_ps(alongY, origins.y)),
+                          V8_mul_ps(alongZ, origins.z)),
+                NearEvery(place.origin[axis]));
+    }
+    NearStore(centers[0u], &prepared->worldTx);
+    NearStore(centers[1u], &prepared->worldTy);
+    NearStore(centers[2u], &prepared->worldTz);
+
+    const auto turned = [&](std::size_t part, std::size_t place)
+            FV_PACKET_LAMBDA {
+        return V8_fmadd_ps(
+                NearEvery(products[3u][part][place]), squares[3u],
+                V8_fmadd_ps(
+                        NearEvery(products[2u][part][place]), squares[2u],
+                        V8_fmadd_ps(
+                                NearEvery(products[1u][part][place]),
+                                squares[1u],
+                                V8_mul_ps(NearEvery(products[0u][part][place]),
+                                          squares[0u]))));
+    };
+    const NearVector extents = {turned(0u, 0u), turned(0u, 1u), turned(0u, 2u)};
+    NearStore(V8_sub_ps(extents.x, extents.z), &lanes->shape[0u]);
+    NearStore(V8_sub_ps(extents.y, extents.z), &lanes->shape[1u]);
+    NearStore(turned(1u, 0u), &lanes->shape[2u]);
+    NearStore(turned(1u, 2u), &lanes->shape[3u]);
+    NearStore(turned(1u, 1u), &lanes->shape[4u]);
+    NearStore(V8_add_ps(extents.z, NearLoad(star.shapeRoom)),
+              &lanes->shape[5u]);
+    NearStore(NearLoad(star.longestSquare), &lanes->longestSquare);
+    NearSetBoxes({centers[0u], centers[1u], centers[2u]}, extents, lanes);
+    return true;
+}
+
+// The same for leaves that are turned in any way.
+FV_PACKET_TARGET bool PlaceAnyNearStar(
+        const OptimizedCpuNearStar &star,
+        const NearVector &origins,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
         OptimizedCpuNearLanes *lanes) noexcept {
+    const __m128 columns[3u] = {_mm_load_ps(star.root[0u]),
+                                _mm_load_ps(star.root[1u]),
+                                _mm_load_ps(star.root[2u])};
+    // By the world's axis.
+    NearThree rootRows = {columns[0u], columns[1u], columns[2u]};
+    __m128 unused = _mm_setzero_ps();
+    _MM_TRANSPOSE4_PS(rootRows.x, rootRows.y, rootRows.z, unused);
+    if (!star.areAllowed || !NearIsRotation(rootRows)) {
+        return false;
+    }
+
+    // The axes of a leaf that is not turned are the tree's, bit for bit unless
+    // one of the values is zero, whose sign the products may change. Those that
+    // are turned are so in one way.
+    OptimizedCpuPacketFloatLanes *const world[3u][3u] = {
+        {&prepared->worldXx, &prepared->worldYx, &prepared->worldZx},
+        {&prepared->worldXy, &prepared->worldYy, &prepared->worldZy},
+        {&prepared->worldXz, &prepared->worldYz, &prepared->worldZz},
+    };
+    const __m128 zero = _mm_setzero_ps();
+    const int zeros = _mm_movemask_ps(_mm_or_ps(
+            _mm_or_ps(_mm_cmpeq_ps(columns[0u], zero),
+                      _mm_cmpeq_ps(columns[1u], zero)),
+            _mm_cmpeq_ps(columns[2u], zero)));
+    if ((zeros & 0x7) != 0 || !star.areTurnedAlike) {
+        TurnNearStar(star, world);
+    } else {
+        const V8F isTurned = NearMaskOf(star.turned);
+        // If there is none, it does not matter whose turn this is.
+        const std::size_t lane = static_cast<std::size_t>(
+                __builtin_ctz(star.turned | 0x80u));
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const auto &turn = star.turns[axis];
+            alignas(16) std::array<float, 4u> turned;
+            _mm_store_ps(
+                    turned.data(),
+                    _mm_add_ps(
+                            _mm_add_ps(
+                                    _mm_mul_ps(_mm_set1_ps(turn[0u].values[lane]),
+                                               columns[0u]),
+                                    _mm_mul_ps(_mm_set1_ps(turn[1u].values[lane]),
+                                               columns[1u])),
+                            _mm_mul_ps(_mm_set1_ps(turn[2u].values[lane]),
+                                       columns[2u])));
+            const NearVector straight = NearColumn(star.root[axis]);
+            const NearVector other = NearColumn(turned.data());
+            NearStore(V8_blendv_ps(straight.x, other.x, isTurned),
+                      world[axis][0u]);
+            NearStore(V8_blendv_ps(straight.y, other.y, isTurned),
+                      world[axis][1u]);
+            NearStore(V8_blendv_ps(straight.z, other.z, isTurned),
+                      world[axis][2u]);
+        }
+    }
+
+    const NearVector rootAxes[3u] = {NearColumn(star.root[0u]),
+                                     NearColumn(star.root[1u]),
+                                     NearColumn(star.root[2u])};
+    const NearVector origin = NearColumn(star.root[3u]);
+    NearVector centers = NearTurned(origins, rootAxes);
+    centers = {V8_add_ps(centers.x, origin.x), V8_add_ps(centers.y, origin.y),
+               V8_add_ps(centers.z, origin.z)};
+    if (star.atRoot != 0u) {
+        const V8F atRoot = NearMaskOf(star.atRoot);
+        centers = {V8_blendv_ps(centers.x, origin.x, atRoot),
+                   V8_blendv_ps(centers.y, origin.y, atRoot),
+                   V8_blendv_ps(centers.z, origin.z, atRoot)};
+    }
+    NearStore(centers.x, &prepared->worldTx);
+    NearStore(centers.y, &prepared->worldTy);
+    NearStore(centers.z, &prepared->worldTz);
+
+    NearSetLanes(*prepared, NearLoadAxes(*prepared).of, centers, lanes);
+    return true;
+}
+
+// Where the leaves are in the tree, and how they are turned if that is new.
+FV_PACKET_TARGET void LookAtNearLeaves(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        OptimizedCpuNearStar *star) noexcept {
     static_assert(sizeof(GmIso4) == 12u * sizeof(float));
     V8F changes = V8_setzero_ps();
     __m128 rows[8u];
@@ -651,82 +942,42 @@ FV_PACKET_TARGET bool PlaceNearStar(
     if (V8_movemask_epi8(V8_cmpeq_epi32(V8_castps_si256(changes),
                                         V8_setzero_si256())) != -1 ||
         !star->areTaken) {
-        TakeNearTurns(last[0u], star);
+        TakeNearTurns(last[0u], prepared, star);
     }
-    const __m128 columns[3u] = {_mm_load_ps(star->root[0u]),
-                                _mm_load_ps(star->root[1u]),
-                                _mm_load_ps(star->root[2u])};
-    // By the world's axis.
-    NearThree rootRows = {columns[0u], columns[1u], columns[2u]};
-    __m128 unused = _mm_setzero_ps();
-    _MM_TRANSPOSE4_PS(rootRows.x, rootRows.y, rootRows.z, unused);
-    if (!star->areAllowed || !NearIsRotation(rootRows)) {
+    NearStore(last[1u], &star->origins[0u]);
+    NearStore(last[2u], &star->origins[1u]);
+    NearStore(last[3u], &star->origins[2u]);
+}
+
+FV_PACKET_TARGET bool PlaceNearStar(
+        OptimizedCpuNearStar *star,
+        const OptimizedCpuNearStarPlace &place,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept {
+    if (place.lastHeights == nullptr) {
+        LookAtNearLeaves(*prepared, star);
+    }
+    NearVector origins = {NearLoad(star->origins[0u]),
+                          NearLoad(star->origins[1u]),
+                          NearLoad(star->origins[2u])};
+    if (place.lastHeights != nullptr) {
+        origins.y = V8_join_ps(V8_low_ps(origins.y),
+                               _mm_load_ps(place.lastHeights));
+    }
+    if (star->arePlain &&
+        PlacePlainNearStar(*star, place, origins, prepared, lanes)) {
+        return true;
+    }
+    if (place.onlyPlain) {
         return false;
     }
-
-    // The axes of a leaf that is not turned are the tree's, bit for bit unless
-    // one of the values is zero, whose sign the products may change. Those that
-    // are turned are so in one way.
-    OptimizedCpuPacketFloatLanes *const world[3u][3u] = {
-        {&prepared->worldXx, &prepared->worldYx, &prepared->worldZx},
-        {&prepared->worldXy, &prepared->worldYy, &prepared->worldZy},
-        {&prepared->worldXz, &prepared->worldYz, &prepared->worldZz},
-    };
-    const __m128 zero = _mm_setzero_ps();
-    const int zeros = _mm_movemask_ps(_mm_or_ps(
-            _mm_or_ps(_mm_cmpeq_ps(columns[0u], zero),
-                      _mm_cmpeq_ps(columns[1u], zero)),
-            _mm_cmpeq_ps(columns[2u], zero)));
-    if ((zeros & 0x7) != 0 || !star->areTurnedAlike) {
-        TurnNearStar(*star, world);
-    } else {
-        const V8F isTurned = NearMaskOf(star->turned);
-        // If there is none, it does not matter whose turn this is.
-        const std::size_t lane = static_cast<std::size_t>(
-                __builtin_ctz(star->turned | 0x80u));
+    if (place.axes != star->root[0u]) {
         for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            const auto &turn = star->turns[axis];
-            alignas(16) std::array<float, 4u> turned;
-            _mm_store_ps(
-                    turned.data(),
-                    _mm_add_ps(
-                            _mm_add_ps(
-                                    _mm_mul_ps(_mm_set1_ps(turn[0u].values[lane]),
-                                               columns[0u]),
-                                    _mm_mul_ps(_mm_set1_ps(turn[1u].values[lane]),
-                                               columns[1u])),
-                            _mm_mul_ps(_mm_set1_ps(turn[2u].values[lane]),
-                                       columns[2u])));
-            const NearVector straight = NearColumn(star->root[axis]);
-            const NearVector other = NearColumn(turned.data());
-            NearStore(V8_blendv_ps(straight.x, other.x, isTurned),
-                      world[axis][0u]);
-            NearStore(V8_blendv_ps(straight.y, other.y, isTurned),
-                      world[axis][1u]);
-            NearStore(V8_blendv_ps(straight.z, other.z, isTurned),
-                      world[axis][2u]);
+            _mm_store_ps(star->root[axis], _mm_load_ps(place.axes + 4u * axis));
         }
+        _mm_store_ps(star->root[3u], _mm_load_ps(place.origin));
     }
-
-    const NearVector rootAxes[3u] = {NearColumn(star->root[0u]),
-                                     NearColumn(star->root[1u]),
-                                     NearColumn(star->root[2u])};
-    const NearVector origin = NearColumn(star->root[3u]);
-    NearVector centers = NearTurned({last[1u], last[2u], last[3u]}, rootAxes);
-    centers = {V8_add_ps(centers.x, origin.x), V8_add_ps(centers.y, origin.y),
-               V8_add_ps(centers.z, origin.z)};
-    if (star->atRoot != 0u) {
-        const V8F atRoot = NearMaskOf(star->atRoot);
-        centers = {V8_blendv_ps(centers.x, origin.x, atRoot),
-                   V8_blendv_ps(centers.y, origin.y, atRoot),
-                   V8_blendv_ps(centers.z, origin.z, atRoot)};
-    }
-    NearStore(centers.x, &prepared->worldTx);
-    NearStore(centers.y, &prepared->worldTy);
-    NearStore(centers.z, &prepared->worldTz);
-
-    NearSetLanes(*prepared, NearLoadAxes(*prepared).of, centers, lanes);
-    return true;
+    return PlaceAnyNearStar(*star, origins, prepared, lanes);
 }
 
 // The ends of the car's box, and the triangles among 32 whose boxes meet it.

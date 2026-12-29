@@ -105,12 +105,14 @@ class OptimizedCpuNearTriangleSet {
 public:
     void Clear(void) noexcept;
     void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
+    // Whoever knows the set by its revision has to look at it anew.
+    void Revise(void) noexcept { ++revision_; }
     // A record that only the ordinary collision handles. The room is what its
     // queries reach farther out than the region on every axis.
     void AddRecord(const GmBoxAligned &bounds,
                    const GmVec3 &room,
                    u32 recordIndex);
-    // Another one after each Clear and Reset.
+    // Another one after each Clear, Reset and Revise.
     u32 Revision(void) const noexcept { return revision_; }
     const GmVec3 &Minimum(void) const noexcept { return minimum_; }
     const GmVec3 &Maximum(void) const noexcept { return maximum_; }
@@ -181,21 +183,88 @@ struct alignas(32) OptimizedCpuNearStar {
     // Of the leaves' turns, as they were when they were last taken: the first
     // eight values of each place, and by the leaf's axis and the tree's.
     bool areTaken = false;
+    // Whether the tree is where the car is, for who asks before it is placed:
+    // set by whoever knows the root.
+    bool rootIsCar = false;
     // They are rotations.
     bool areAllowed = false;
     // The leaves that are turned against the tree, and whether all of them are
     // turned the same way.
     std::uint32_t turned = 0u;
     bool areTurnedAlike = false;
+    // Where the leaves are in the tree, by axis.
+    OptimizedCpuPacketFloatLanes origins[3u]{};
     // Set from the start: a search compares with them before it knows.
     OptimizedCpuPacketFloatLanes taken[8u]{};
     OptimizedCpuPacketFloatLanes turns[3u][3u]{};
+
+    // Found out with the turns: whether each leaf is only turned about the
+    // tree's x, or has its x along the tree's z and its y against the tree's x.
+    // Then its ellipsoid's matrix, as OptimizedCpuNearLanes has it for the
+    // world, has no xy and no xz in the tree's space.
+    bool arePlain = false;
+    // The lanes of the second kind, and all their bits.
+    std::uint32_t across = 0u;
+    OptimizedCpuPacketFloatLanes isAcross{};
+    // xx, yy, zz and yz of the matrix.
+    OptimizedCpuPacketFloatLanes squares[4u]{};
+    // The room in the last value of OptimizedCpuNearLanes::shape, and its
+    // longestSquare.
+    OptimizedCpuPacketFloatLanes shapeRoom{};
+    OptimizedCpuPacketFloatLanes longestSquare{};
+};
+
+// Where the tree is, if not where OptimizedCpuNearStar::root has it.
+struct OptimizedCpuNearStarPlace {
+    // Three axes and an origin, each in the place of a vector register.
+    const float *axes;
+    const float *origin;
+    // If nothing else of the leaves has changed since the last placing: the y of
+    // the last four in the tree, in such a place, too. Otherwise null.
+    const float *lastHeights;
+    // Whether only the way for plain leaves will do, false with nothing done
+    // otherwise. It has no zero among the axes.
+    bool onlyPlain = false;
 };
 
 // The leaves' places in the world, bit for bit as the ordinary collision makes
 // them, and all of the lanes. False as above.
 bool PlaceOptimizedCpuNearStar(
         OptimizedCpuNearStar *star,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept;
+bool PlaceOptimizedCpuNearStar(
+        OptimizedCpuNearStar *star,
+        const OptimizedCpuNearStarPlace &place,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept;
+
+// The one to eight shapes of a car that has a body with some of them, while none
+// is turned against the car.
+struct alignas(32) OptimizedCpuNearBody {
+    // All bits of a lane whose shape hangs below the body, none of another's.
+    alignas(32) std::array<std::int32_t, 8u> belowBody;
+    // Where the shapes are in their parent's space, as when they were last looked
+    // at; those of the body stay there.
+    OptimizedCpuPacketFloatLanes ways[3u];
+    // Which of the heights is that of each other shape, if that is known.
+    alignas(32) std::array<std::int32_t, 8u> heights;
+    bool staysKnown;
+    // Where each shape is in its parent's space, and the body in the root's.
+    // The lanes left over are the first one again.
+    std::array<const GmIso4 *, 8u> places;
+    const GmIso4 *body;
+    // OptimizedCpuNearLanes::boxReach.
+    float boxReach;
+};
+
+// The lanes' places in the world, bit for bit as the ordinary collision makes
+// them, and all of the lanes. False if a shape is turned or one of the body's has
+// moved in it, which it does not ask if it is given the heights, and where it
+// takes all products to tell.
+bool PlaceOptimizedCpuNearBody(
+        OptimizedCpuNearBody *body,
+        const OptimizedCpuNearStarPlace &place,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
         OptimizedCpuNearLanes *lanes) noexcept;
 

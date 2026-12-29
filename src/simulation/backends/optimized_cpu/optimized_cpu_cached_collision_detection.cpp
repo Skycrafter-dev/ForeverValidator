@@ -20,6 +20,7 @@
 #include "engine/rendering/plug_tree.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_bounded_broad_phase.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_tick.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_flat_car.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_triangle_mesh_query.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_native_binary32_collision.h"
@@ -32,6 +33,14 @@
 #include <immintrin.h>
 #endif
 
+// AVX-512 comes with FMA, but nothing here may be fused. The build sees to that
+// with -ffp-contract=off; this only covers a call without it, not one with
+// -ffp-contract=fast.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
+using FlatCar = forevervalidator::simulation::OptimizedCpuFlatCar;
 using forevervalidator::simulation::OptimizedCpuColumns3;
 using forevervalidator::simulation::OptimizedCpuStaticBoundsOverlap;
 using forevervalidator::simulation::OptimizedCpuVector3;
@@ -78,127 +87,106 @@ private:
 #define FV_DIRECT_LANE_PACKET 1
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd.h"
 
-// The place of a lane.
-GmIso4 LanePlace(const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-                 std::size_t lane) {
-    GmIso4 place;
-    place.rotation.basisX = {prepared.worldXx.values[lane],
-                             prepared.worldYx.values[lane],
-                             prepared.worldZx.values[lane]};
-    place.rotation.basisY = {prepared.worldXy.values[lane],
-                             prepared.worldYy.values[lane],
-                             prepared.worldZy.values[lane]};
-    place.rotation.basisZ = {prepared.worldXz.values[lane],
-                             prepared.worldYz.values[lane],
-                             prepared.worldZz.values[lane]};
-    place.translation = {prepared.worldTx.values[lane],
-                         prepared.worldTy.values[lane],
-                         prepared.worldTz.values[lane]};
-    return place;
+// Whether the box of a sphere, turned as its lane is, meets the one of a cell
+// and those of all cells around it: as TransformBox makes it of the sphere's
+// place in the mesh, and BoundsIntersect asks.
+bool SphereBoxMeets(const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+                    std::size_t lane,
+                    float radius,
+                    const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+                    u32 cellIndex) {
+    const GmIso4 &place = mesh.meshInverse;
+    const auto ofVector = [](const GmVec3 &value) {
+        return _mm_setr_ps(value.x, value.y, value.z, 0.0f);
+    };
+    const __m128 columns[3u] = {ofVector(place.rotation.basisX),
+                                ofVector(place.rotation.basisY),
+                                ofVector(place.rotation.basisZ)};
+    const auto turned = [&](const OptimizedCpuPacketFloatLanes &x,
+                            const OptimizedCpuPacketFloatLanes &y,
+                            const OptimizedCpuPacketFloatLanes &z) {
+        return _mm_add_ps(
+                _mm_add_ps(
+                        _mm_mul_ps(columns[0u], _mm_set1_ps(x.values[lane])),
+                        _mm_mul_ps(columns[1u], _mm_set1_ps(y.values[lane]))),
+                _mm_mul_ps(columns[2u], _mm_set1_ps(z.values[lane])));
+    };
+    const __m128 center = _mm_add_ps(
+            turned(prepared.worldTx, prepared.worldTy, prepared.worldTz),
+            ofVector(place.translation));
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    const __m128 radii = _mm_set1_ps(radius);
+    const auto reach = [&](__m128 axis) {
+        return _mm_mul_ps(_mm_andnot_ps(sign, axis), radii);
+    };
+    const __m128 half = _mm_add_ps(
+            _mm_add_ps(
+                    reach(turned(prepared.worldXx, prepared.worldYx,
+                                 prepared.worldZx)),
+                    reach(turned(prepared.worldXy, prepared.worldYy,
+                                 prepared.worldZy))),
+            reach(turned(prepared.worldXz, prepared.worldYz,
+                         prepared.worldZz)));
+    for (;;) {
+        const GmBoxAligned &bounds =
+                mesh.hierarchy.packetCells[cellIndex].bounds;
+        const __m128 apart = _mm_andnot_ps(
+                sign, _mm_sub_ps(ofVector(bounds.center), center));
+        const __m128 misses = _mm_cmplt_ps(
+                _mm_add_ps(ofVector(bounds.halfExtents), half), apart);
+        if ((_mm_movemask_ps(misses) & 0x7) != 0) {
+            return false;
+        }
+        const u32 parent = mesh.hierarchy.parents[cellIndex];
+        if (parent == cellIndex) {
+            return true;
+        }
+        cellIndex = parent;
+    }
 }
 
-// Puts the contacts of spheres among those of the pass's packets, eight in each.
-class SphereContacts {
-public:
-    SphereContacts(const OptimizedCpuPacketContactOwners &owners,
-                   OptimizedCpuPassContacts &contacts) noexcept
-        : owners_(owners), contacts_(contacts) {}
+enum class SphereLaneHit { None, Edge, Face };
 
-    // For the caller to fill where it stays: a copy of what has just been
-    // written value by value would wait for it. Merging adds the materialB.
-    GmCollision &Add(std::size_t lane, bool isFace) {
-        if (count_ == 8u) {
-            Finish();
-        }
-        if (count_ == 0u) {
-            packet_ = &contacts_.Next(owners_);
-            packet_->laneBits = 0u;
-            packet_->hits = 0u;
-            packet_->faces = 0u;
-            packet_->hitLanes = 0u;
-            packet_->staticCorpus = owners_.staticCorpus;
-            packet_->staticTree = owners_.staticTree;
-            packet_->staticSurface = owners_.staticSurface;
-        }
-        packet_->lanes[count_] = static_cast<std::uint8_t>(lane);
-        packet_->laneBits |= std::uint64_t{1u} << (count_ * 8u + lane);
-        packet_->hits |= 1u << count_;
-        packet_->faces |= (isFace ? 1u : 0u) << count_;
-        packet_->hitLanes |= 1u << lane;
-        static_assert(sizeof(GmCollision) <= sizeof(packet_->contacts[0u]));
-        GmCollision &contact =
-                *::new (static_cast<void *>(packet_->contacts[count_]))
-                        GmCollision;
-        ++count_;
-        contact.localMaterialA = GmLocalMaterialIndex::FromIndex(
-                static_cast<std::uint16_t>(owners_.localMaterials[lane]));
-        contact.materialA = static_cast<EPlugSurfaceMaterialId>(
-                owners_.surfaceMaterials[lane]);
-        contact.sphereMergePrimary = isFace;
-        return contact;
-    }
-    // After the last one.
-    void Finish(void) noexcept {
-        if (count_ != 0u) {
-            contacts_.Keep();
-            count_ = 0u;
-        }
-    }
-
-private:
-    const OptimizedCpuPacketContactOwners &owners_;
-    OptimizedCpuPassContacts &contacts_;
-    OptimizedCpuPassContacts::Packet *packet_ = nullptr;
-    std::size_t count_ = 0u;
-};
-
-// A sphere makes at most one contact with a triangle.
-struct OneContactBuffer final : CGmCollisionBuffer {
-    GmCollision contact;
-    unsigned long count = 0u;
-
-    GmCollision &GetCollision(unsigned long) override { return contact; }
-    GmCollision &AddCollision(void) override {
-        ++count;
-        return contact;
-    }
-    unsigned long GetCurrentCount(void) override { return count; }
-};
-
-// One sphere against one triangle.
+// One sphere against one triangle, for the pairs that the packed way leaves
+// open. The contact, if there is one, becomes one of a packet's: all but its
+// materialB, which merging adds.
 __attribute__((noinline))
-bool CollideSphereLane(const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-                       std::size_t lane,
-                       const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-                       const OptimizedCpuPacketTriangle &candidate,
-                       const OptimizedCpuPacketContactOwners &owners,
-                       SphereContacts *contacts) {
-    OneContactBuffer buffer;
-    if (!GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-                LanePlace(prepared, lane),
-                static_cast<const GmSurfSphere &>(
-                        *owners.surfaces[lane]->Geometry()),
-                mesh, &candidate, 1u, 1u << lane, buffer)) {
-        return false;
+SphereLaneHit CollideSphereLane(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::size_t lane,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        u32 cellIndex,
+        bool boxesMeet,
+        const OptimizedCpuPacketContactOwners &owners,
+        std::byte *place) {
+    static_assert(sizeof(GmCollision) <= 64u);
+    const auto &sphere = static_cast<const GmSurfSphere &>(
+            *owners.surfaces[lane]->Geometry());
+    GmCollision *const contact = ::new (static_cast<void *>(place)) GmCollision;
+    if (!GmCollision_Sphere_Triangle_InlineMathOptimizedCpuNativeBinary32(
+                {prepared.worldTx.values[lane], prepared.worldTy.values[lane],
+                 prepared.worldTz.values[lane]},
+                sphere, mesh, cellIndex, contact) ||
+        (!boxesMeet &&
+         !SphereBoxMeets(prepared, lane, sphere.radius, mesh, cellIndex))) {
+        return SphereLaneHit::None;
     }
-    GmCollision &contact =
-            contacts->Add(lane, buffer.contact.sphereMergePrimary);
-    contact.separation = buffer.contact.separation;
-    contact.impulseNormal = buffer.contact.impulseNormal;
-    contact.contactPoint = buffer.contact.contactPoint;
-    contact.localMaterialB = buffer.contact.localMaterialB;
-    contact.extraNegated = buffer.contact.extraNegated;
-    return true;
+    contact->localMaterialA = GmLocalMaterialIndex::FromIndex(
+            static_cast<std::uint16_t>(owners.localMaterials[lane]));
+    contact->materialA = static_cast<EPlugSurfaceMaterialId>(
+            owners.surfaceMaterials[lane]);
+    return contact->sphereMergePrimary ? SphereLaneHit::Face
+                                       : SphereLaneHit::Edge;
 }
 
 // The direct-lane star's lanes once per instruction set (the processor picks
 // one: OptimizedCpuPacketIsaInUse).
 namespace direct_lane_avx2 {
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,bmi,bmi2,popcnt")))
 #if defined(__GNUC__) && !defined(__clang__)
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,bmi,bmi2,popcnt")))
 #else
-#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2")))
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2,bmi,bmi2,popcnt")))
 #endif
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
@@ -208,6 +196,21 @@ namespace direct_lane_avx2 {
 #undef FV_PACKET_INLINE
 #undef FV_DIRECT_LANE_TARGET
 }  // namespace direct_lane_avx2
+
+// Of the spheres only: more registers for the same instructions.
+namespace direct_lane_avx512 {
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
+#if defined(__GNUC__) && !defined(__clang__)
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, optimize("no-inline-functions,no-unroll-loops"), target("avx2,avx512vl,avx512dq")))
+#else
+#define FV_DIRECT_LANE_TARGET __attribute__((hot, noinline, target("avx2,avx512vl,avx512dq")))
+#endif
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_sphere_lane_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_INLINE
+#undef FV_DIRECT_LANE_TARGET
+}  // namespace direct_lane_avx512
 
 namespace direct_lane_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
@@ -220,7 +223,9 @@ namespace direct_lane_avx {
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_body_lane_kernel.inc"
+#define FV_SPHERE_LANES_APART
 #include "simulation/backends/optimized_cpu/optimized_cpu_sphere_lane_kernel.inc"
+#undef FV_SPHERE_LANES_APART
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_AVX_INTEGERS
 #undef FV_PACKET_INLINE
@@ -237,7 +242,9 @@ namespace direct_lane_sse2 {
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_direct_lane_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_body_lane_kernel.inc"
+#define FV_SPHERE_LANES_APART
 #include "simulation/backends/optimized_cpu/optimized_cpu_sphere_lane_kernel.inc"
+#undef FV_SPHERE_LANES_APART
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
 #undef FV_DIRECT_LANE_TARGET
@@ -286,9 +293,10 @@ std::uint32_t CollideSphereLanesPacked(
         const OptimizedCpuPacketTriangle *candidates,
         std::size_t candidateCount,
         const OptimizedCpuPacketContactOwners &owners,
-        SphereContacts *contacts) {
+        OptimizedCpuPassContacts *contacts) {
     switch (OptimizedCpuPacketIsaInUse()) {
     case OptimizedCpuPacketIsa::Avx512:
+        return direct_lane_avx512::CollideSphereLanesPacked(prepared, sphereRadii, activeMask, mesh, candidates, candidateCount, owners, contacts);
     case OptimizedCpuPacketIsa::Avx2:
         return direct_lane_avx2::CollideSphereLanesPacked(prepared, sphereRadii, activeMask, mesh, candidates, candidateCount, owners, contacts);
     case OptimizedCpuPacketIsa::Avx:
@@ -429,6 +437,12 @@ void FillCarLayout(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
     for (OptimizedCpuPacketFloatLanes &values : layout.measured) {
         values.values.fill(std::numeric_limits<float>::quiet_NaN());
     }
+    layout.isStraight = false;
+    layout.straight.belowBody = layout.belowBody;
+    layout.straight.places = layout.places;
+    layout.straight.body = layout.body;
+    layout.straight.heights.fill(0);
+    layout.straight.staysKnown = false;
 }
 
 // The boxes of the shapes' trees without the shapes' translations. False if
@@ -665,6 +679,18 @@ PlaceVectors RootPlace(
     return node.usesLocalTransform ? car.Of(node.tree->LocalIso()) : car;
 }
 
+// Whether a place in this one's space has the same numbers in the world, if none
+// of the space's is zero: each is a product with one and two with zeros.
+bool IsNoMove(const GmIso4 &place) {
+    const GmMat3 &turn = place.rotation;
+    return turn.basisX.x == 1.0f && turn.basisX.y == 0.0f &&
+           turn.basisX.z == 0.0f && turn.basisY.x == 0.0f &&
+           turn.basisY.y == 1.0f && turn.basisY.z == 0.0f &&
+           turn.basisZ.x == 0.0f && turn.basisZ.y == 0.0f &&
+           turn.basisZ.z == 1.0f && place.translation.x == 0.0f &&
+           place.translation.y == 0.0f && place.translation.z == 0.0f;
+}
+
 // Those that surely meet the sure bounds of a record. A shape's own box lies in
 // the one that the ordinary collision takes of it, up to a dozen roundings of
 // the places. The sure bounds have room for 32 of them, more than both that and
@@ -701,28 +727,28 @@ bool IsOfKind(const GmSurf &geometry, const std::type_info &expected) {
     return &kind == &expected || kind == expected;
 }
 
-// The own boxes of shapes some of which reach farther in the search.
-class TightLaneBoxes {
-public:
-    void Set(const OptimizedCpuNearLanes &lanes,
-             const std::array<float, EllipsoidPacketWidth> &looseness) {
+// The same for shapes some of which reach farther in the search by this much.
+std::uint32_t LooseLanesSurelyMeeting(
+        const OptimizedCpuNearLanes &lanes,
+        const std::array<float, EllipsoidPacketWidth> &looseness,
+        const GmBoxAligned &bounds) {
+    OptimizedCpuPacketFloatLanes minimum[3u];
+    OptimizedCpuPacketFloatLanes maximum[3u];
+    for (std::size_t first = 0u; first < EllipsoidPacketWidth; first += 4u) {
+        const __m128 loose = _mm_loadu_ps(looseness.data() + first);
         for (std::size_t axis = 0u; axis < 3u; ++axis) {
-            for (std::size_t lane = 0u; lane < EllipsoidPacketWidth; ++lane) {
-                minimum_[axis].values[lane] =
-                        lanes.minimum[axis].values[lane] + looseness[lane];
-                maximum_[axis].values[lane] =
-                        lanes.maximum[axis].values[lane] - looseness[lane];
-            }
+            _mm_store_ps(
+                    minimum[axis].values.data() + first,
+                    _mm_add_ps(_mm_load_ps(lanes.minimum[axis].values.data() +
+                                           first), loose));
+            _mm_store_ps(
+                    maximum[axis].values.data() + first,
+                    _mm_sub_ps(_mm_load_ps(lanes.maximum[axis].values.data() +
+                                           first), loose));
         }
     }
-    std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
-        return ::LanesSurelyMeeting(minimum_, maximum_, bounds);
-    }
-
-private:
-    OptimizedCpuPacketFloatLanes minimum_[3u];
-    OptimizedCpuPacketFloatLanes maximum_[3u];
-};
+    return LanesSurelyMeeting(minimum, maximum, bounds);
+}
 
 // The contacts of a pass's packets, which wait for all of the pass to be known
 // if nothing else finds any in between.
@@ -776,6 +802,7 @@ private:
 // static surfaces that a pass looks at.
 class DirectLaneStarPass {
 public:
+    static constexpr bool HasOnlyEllipsoids = true;
     static constexpr std::uint32_t LanesInUse = 0xffu;
     static constexpr std::uint32_t SphereLanes = 0u;
 
@@ -830,10 +857,66 @@ public:
         return state_ == State::Prepared;
     }
 
+    // PlaceRoot and Prepare for shapes that are filled. The root's location
+    // itself waits for Bounds. All objects are where they belong if there is no
+    // flat car.
+    bool PlaceAtOnce(FlatCar *known,
+                     const OptimizedCpuColumns3 &rotation,
+                     const OptimizedCpuVector3 &position,
+                     const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        if (known == nullptr) {
+            PlaceRoot(rotation, position, movingPlan);
+            RootPlace(rotation, position, movingPlan).Store(shapes_.star.root);
+            return PlaceOptimizedCpuNearStar(&shapes_.star, &prepared, &lanes);
+        }
+        FlatCar &flat = *known;
+        flat_ = &flat;
+        OptimizedCpuNearStar &star = shapes_.star;
+        static_assert(sizeof(OptimizedCpuColumns3) == 12u * sizeof(float));
+        alignas(16) float heights[4u];
+        _mm_store_ps(heights, flat.WheelHeights());
+        OptimizedCpuNearStarPlace place = {
+            reinterpret_cast<const float *>(&flat.Rotation()),
+            reinterpret_cast<const float *>(&flat.Position()), heights};
+        const auto &rootNode = movingPlan.NodeData()[0u];
+        if (FV_LIKELY(flat.ShapesStay() && star.areTaken)) {
+            if (star.rootIsCar && flat.Position().HasNoZero()) {
+                place.onlyPlain = true;
+                if (FV_LIKELY(PlaceOptimizedCpuNearStar(
+                            &star, place, &prepared, &lanes))) {
+                    return true;
+                }
+                place.onlyPlain = false;
+            }
+        } else {
+            // The trees have not been moved yet.
+            flat.PublishPose();
+            place.lastHeights = nullptr;
+            constexpr std::size_t FirstWheel = 4u;
+            if (flat.HasWheelsAt(star.places.data() + FirstWheel)) {
+                flat.SetShapesStay();
+            }
+            star.rootIsCar = !rootNode.usesLocalTransform ||
+                    IsNoMove(rootNode.tree->LocalIso());
+        }
+        if (rootNode.usesLocalTransform) {
+            RootPlace(flat.Rotation(), flat.Position(), movingPlan)
+                    .Store(star.root);
+            place.axes = star.root[0u];
+            place.origin = star.root[3u];
+        }
+        return PlaceOptimizedCpuNearStar(&star, place, &prepared, &lanes);
+    }
+
     bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
                 const OptimizedCpuCarTick &tick,
                 forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
                         *bounds) const {
+        if (flat_ != nullptr) {
+            flat_->PublishPose();
+            RootPlace(flat_->Rotation(), flat_->Position(), movingPlan)
+                    .Store(shapes_.rootLocation);
+        }
         tick.MakeBoxes();
         return DirectLaneStarBoundsPacked(
                 shapes_.rootLocation, movingPlan, bounds);
@@ -864,6 +947,8 @@ private:
     enum class State { Unprepared, Prepared, Unavailable };
     State state_ = State::Unprepared;
     bool rootIsPlaced_ = false;
+    // Which has the car's place, if PlaceAtOnce has been called.
+    FlatCar *flat_ = nullptr;
     CHmsCollisionManagerSZone &zone_;
     OptimizedCpuCarShapes &shapes_;
     bool &shapesAreFilled_;
@@ -882,6 +967,7 @@ public:
           tick_(tick),
           shapes_(tick.shapes) {}
 
+    static constexpr bool HasOnlyEllipsoids = false;
     std::uint32_t LanesInUse = 0u;
     std::uint32_t SphereLanes = 0u;
 
@@ -904,12 +990,59 @@ public:
         return state_ == State::Prepared;
     }
 
+    // PlaceRoot and Prepare for shapes that are filled. All objects are where
+    // they belong if there is no flat car.
+    bool PlaceAtOnce(FlatCar *flat,
+                     const OptimizedCpuColumns3 &rotation,
+                     const OptimizedCpuVector3 &position,
+                     const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        OptimizedCpuCarLayout &layout = shapes_.layout;
+        OptimizedCpuNearBody &straight = layout.straight;
+        if (flat != nullptr) {
+            if (FV_LIKELY(flat->ShapesStay() && straight.staysKnown &&
+                          position.HasNoZero())) {
+                static_assert(sizeof(OptimizedCpuColumns3) ==
+                              12u * sizeof(float));
+                alignas(16) float heights[4u];
+                _mm_store_ps(heights, flat->WheelHeights());
+                if (FV_LIKELY(PlaceOptimizedCpuNearBody(
+                            &straight,
+                            {reinterpret_cast<const float *>(&rotation),
+                             reinterpret_cast<const float *>(&position),
+                             heights},
+                            &prepared, &lanes))) {
+                    LanesInUse = layout.lanesInUse;
+                    SphereLanes = layout.sphereLanes;
+                    flat_ = flat;
+                    return true;
+                }
+            }
+            // The trees have not been moved yet.
+            flat->PublishPose();
+        }
+        PlaceRoot(rotation, position, movingPlan);
+        if (!Place(movingPlan)) {
+            return false;
+        }
+        if (flat != nullptr && isStraight_ &&
+            !(flat->ShapesStay() && straight.staysKnown) &&
+            KnowsWheels(*flat, movingPlan)) {
+            flat->SetShapesStay();
+        }
+        return true;
+    }
+
     bool Bounds(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
                 const OptimizedCpuCarTick &tick,
                 forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8
                         *bounds) const {
+        if (flat_ != nullptr) {
+            flat_->PublishPose();
+            root_ = RootPlace(flat_->Rotation(), flat_->Position(), movingPlan);
+            root_.Store(shapes_.rootLocation);
+        }
         if (shapes_.layout.hasBoxes) {
-            return BodyLaneBoundsPacked(parents_, shapes_.layout, bounds);
+            return BodyLaneBoundsPacked(Parents(), shapes_.layout, bounds);
         }
         tick.MakeBoxes();
         GmIso4 body;
@@ -937,7 +1070,7 @@ public:
 
     std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
         return shapes_.layout.hasLooseLanes
-                ? tightBoxes_.LanesSurelyMeeting(bounds)
+                ? LooseLanesSurelyMeeting(lanes, shapes_.layout.looseness, bounds)
                 : ::LanesSurelyMeeting(lanes.minimum, lanes.maximum, bounds);
     }
 
@@ -953,6 +1086,37 @@ public:
     WaitingContacts contacts;
 
 private:
+    OptimizedCpuCarParents Parents() const {
+        OptimizedCpuCarParents parents;
+        root_.Store(parents.root);
+        root_.Of(*shapes_.layout.body).Store(parents.body);
+        return parents;
+    }
+
+    // Whether all shapes at the root are wheels of the flat car, and the root is
+    // where the car is. Then only those move until the next tick.
+    bool KnowsWheels(const FlatCar &flat,
+                     const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
+        OptimizedCpuNearBody &straight = shapes_.layout.straight;
+        straight.staysKnown = false;
+        const auto &rootNode = movingPlan.NodeData()[0u];
+        if (rootNode.usesLocalTransform &&
+            !IsNoMove(rootNode.tree->LocalIso())) {
+            return false;
+        }
+        for (std::size_t lane = 0u; lane < EllipsoidPacketWidth; ++lane) {
+            if (straight.belowBody[lane] == 0) {
+                const int height = flat.HeightOf(straight.places[lane]);
+                if (height < 0) {
+                    return false;
+                }
+                straight.heights[lane] = height;
+            }
+        }
+        straight.staysKnown = true;
+        return true;
+    }
+
     bool Place(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         if (!tick_.shapesAreFilled) {
             shapes_.isAvailable = FillCarShapes(zone_, movingPlan, &shapes_);
@@ -967,9 +1131,18 @@ private:
         OptimizedCpuCarLayout &layout = shapes_.layout;
         LanesInUse = layout.lanesInUse;
         SphereLanes = layout.sphereLanes;
-        root_.Store(parents_.root);
-        root_.Of(*layout.body).Store(parents_.body);
-        if (!PlaceBodyLanesPacked(parents_, layout, &prepared) &&
+        if (layout.isStraight) {
+            alignas(16) float root[4u][4u];
+            root_.Store(root);
+            isStraight_ = PlaceOptimizedCpuNearBody(
+                    &layout.straight, {root[0u], root[3u], nullptr}, &prepared,
+                    &lanes);
+            if (isStraight_) {
+                return true;
+            }
+        }
+        const OptimizedCpuCarParents parents = Parents();
+        if (!PlaceBodyLanesPacked(parents, layout, &prepared) &&
             !Measure(movingPlan)) {
             return false;
         }
@@ -983,9 +1156,6 @@ private:
             return false;
         }
         lanes.boxReach = layout.boxReach;
-        if (layout.hasLooseLanes) {
-            tightBoxes_.Set(lanes, layout.looseness);
-        }
         return true;
     }
 
@@ -1024,6 +1194,12 @@ private:
 
     bool Measure(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
         OptimizedCpuCarLayout &layout = shapes_.layout;
+        // Nothing is where it is measured, if this comes to no end.
+        for (OptimizedCpuPacketFloatLanes &values : layout.measured) {
+            values.values.fill(std::numeric_limits<float>::quiet_NaN());
+        }
+        layout.isStraight = false;
+        layout.straight.staysKnown = false;
         tick_.MakeBoxes();
         // Of the body as a parent, too.
         constexpr float Tolerance = 1.0e-3f;
@@ -1037,6 +1213,7 @@ private:
             return false;
         }
         layout.boxReach = reach;
+        layout.straight.boxReach = reach;
         tick_.ForgetSurroundings();
         shapes_.largestHalfDiagonal = reach;
         for (std::size_t lane = 0u; lane < EllipsoidPacketWidth; ++lane) {
@@ -1046,6 +1223,21 @@ private:
                 layout.measured[value].values[lane] = place[value];
             }
         }
+        const auto isStraight = [](const GmIso4 &place) {
+            constexpr GmMat3 Straight = {
+                {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+            return std::memcmp(&place.rotation, &Straight,
+                               sizeof(Straight)) == 0;
+        };
+        layout.isStraight = isStraight(*layout.body) &&
+                layout.stretchedLanes == 0u &&
+                std::all_of(layout.places.begin(), layout.places.end(),
+                            [&](const GmIso4 *place) {
+                                return isStraight(*place);
+                            });
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            layout.straight.ways[axis] = layout.measured[9u + axis];
+        }
         return true;
     }
 
@@ -1054,9 +1246,10 @@ private:
     CHmsCollisionManagerSZone &zone_;
     OptimizedCpuCarTick &tick_;
     OptimizedCpuCarShapes &shapes_;
-    PlaceVectors root_;
-    OptimizedCpuCarParents parents_;
-    TightLaneBoxes tightBoxes_;
+    mutable PlaceVectors root_;
+    // Which has the car's place, if only PlaceAtOnce has been asked for it.
+    FlatCar *flat_ = nullptr;
+    bool isStraight_ = false;
 };
 
 // The same for one to eight ellipsoids and spheres, however they hang together.
@@ -1065,6 +1258,7 @@ public:
     explicit MovingShapesPass(CHmsCollisionManagerSZone &zone)
         : contacts(zone, owners, packets_), zone_(zone) {}
 
+    static constexpr bool HasOnlyEllipsoids = false;
     std::uint32_t LanesInUse = 0u;
     std::uint32_t SphereLanes = 0u;
 
@@ -1110,7 +1304,7 @@ public:
     }
 
     std::uint32_t LanesSurelyMeeting(const GmBoxAligned &bounds) const {
-        return tightBoxes_.LanesSurelyMeeting(bounds);
+        return LooseLanesSurelyMeeting(lanes, looseness_, bounds);
     }
 
     void BindLanes(const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan) {
@@ -1221,7 +1415,6 @@ private:
             }
         }
         lanes.boxReach = MeasureBoxReach(movingPlan);
-        tightBoxes_.Set(lanes, looseness_);
         return lanes.boxReach >= 0.0f;
     }
 
@@ -1236,7 +1429,6 @@ private:
             nodeLocations_;
     OptimizedCpuPacketFloatLanes sphereRadii_;
     std::array<float, EllipsoidPacketWidth> looseness_;
-    TightLaneBoxes tightBoxes_;
 };
 
 // Whether the lanes meet the boxes of a record and of all those around it.
@@ -1293,6 +1485,110 @@ void DropContactsWith(
     }
 }
 
+// The car's shapes against the triangles that the search has found. False,
+// without any contact, if a surface that only the ordinary collision handles is
+// among them or a box may miss one that the shape's contact is in.
+// The contacts of other groups that are still in the packets go to the lanes'
+// buffers first, or stay if all of the pass's do.
+template <bool Stay, typename Pass>
+GM_INLINE bool CollideWithNearTriangles(
+        const OptimizedCpuStaticSurfaceTransformGroup::NearContacts &contacts,
+        CHmsCorpus *movingCorpus,
+        const CHmsItem::SHmsCollisionGroupPair *groupPair,
+        const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
+        const OptimizedCpuStaticSurfaceTransformGroup &transforms,
+        GmOctree<CHmsCollisionManagerSColOctreeCell> &staticTrees,
+        const OptimizedCpuCarTick &tick,
+        Pass &pass) {
+    // The entries of a record lie together, so mostly the first tells for all.
+    const bool isOneRecord = contacts.data[0u].recordIndex ==
+            contacts.data[contacts.size - 1u].recordIndex;
+    const std::size_t entriesToAsk = isOneRecord ? 1u : contacts.size;
+    for (std::size_t index = 0u; index < entriesToAsk; ++index) {
+        if (contacts.data[index].cellIndex ==
+            OptimizedCpuNearFace::WholeRecord) {
+            return false;
+        }
+    }
+    OptimizedCpuPreparedEllipsoidMeshPacket &prepared = pass.prepared;
+    OptimizedCpuPacketContactOwners &owners = pass.owners;
+    if constexpr (!Stay) {
+        pass.contacts.Flush();
+    }
+    owners.movingCorpus = movingCorpus;
+    owners.groupPair = groupPair;
+    // All lanes at once: which of them are active is hard to predict.
+    pass.BindLanes(movingPlan);
+    forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8 laneBounds;
+    bool hasBounds = false;
+    std::uint32_t collidedMask = 0u;
+    for (std::size_t first = 0u, last = 0u; first < contacts.size;
+         first = last) {
+        const u32 recordIndex = contacts.data[first].recordIndex;
+        std::uint32_t nearMask = 0u;
+        // How many there are is hard to predict. The lanes in use may be more
+        // than those near: each entry has its own.
+        if (Pass::HasOnlyEllipsoids && isOneRecord) {
+            last = contacts.size;
+            nearMask = pass.LanesInUse;
+        } else {
+            for (last = first; last < contacts.size &&
+                               contacts.data[last].recordIndex == recordIndex;
+                 ++last) {
+                nearMask |= contacts.data[last].laneMask;
+            }
+            nearMask &= pass.LanesInUse;
+        }
+        const CHmsCollisionManager::SColOctreeCell::StaticSurface &surface =
+                staticTrees[recordIndex].SurfaceData();
+        owners.staticCorpus = surface.corpus;
+        owners.staticTree = surface.tree;
+        owners.staticSurface = surface.surface;
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh =
+                *transforms.CertifiedMeshPacketAt(recordIndex);
+        std::uint32_t hitMask = 0u;
+        if ((nearMask & ~pass.SphereLanes) != 0u) {
+            hitMask = GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+                    prepared,
+                    nearMask & ~pass.SphereLanes,
+                    mesh,
+                    contacts.data + first,
+                    last - first,
+                    owners,
+                    &pass.contacts.packets);
+        }
+        if ((nearMask & pass.SphereLanes) != 0u) {
+            hitMask |= CollideSphereLanesPacked(
+                    prepared, pass.SphereRadii(), nearMask & pass.SphereLanes,
+                    mesh, contacts.data + first, last - first, owners,
+                    &pass.contacts.packets);
+        }
+        if (hitMask == 0u) {
+            continue;
+        }
+        collidedMask |= hitMask;
+        // The ordinary collision only comes to the mesh for a lane whose box
+        // meets those of the record and all around it. Without a contact that
+        // makes no difference, and with one the boxes surely meet unless it is
+        // right at the record's edge. Then the ordinary boxes have to tell, and
+        // where they do not meet after all, the ordinary way starts anew.
+        const std::uint32_t unsure = hitMask &
+                ~pass.LanesSurelyMeeting(transforms.SureBoundsAt(recordIndex));
+        if (unsure != 0u) {
+            if ((!hasBounds && !pass.Bounds(movingPlan, tick, &laneBounds)) ||
+                !LanesReach(unsure, laneBounds, transforms, recordIndex)) {
+                pass.contacts.packets.Forget();
+                DropContactsWith(contacts.data, last, staticTrees, collidedMask,
+                                 owners);
+                return false;
+            }
+            hasBounds = true;
+        }
+    }
+    pass.contacts.EndGroup();
+    return true;
+}
+
 // The car's shapes against the triangles around it that they can touch. False,
 // without any contact, where that does not hold for sure or a surface that only
 // the ordinary collision handles is among them.
@@ -1323,90 +1619,11 @@ bool DetectAgainstNearTriangles(
                        pass.Searched(), pass.lanes, &contacts)) {
         return false;
     }
-    if (contacts.size == 0u) {
-        return true;
-    }
-    // The entries of a record lie together, so mostly the first tells for all.
-    const std::size_t entriesToAsk = contacts.data[0u].recordIndex ==
-                    contacts.data[contacts.size - 1u].recordIndex
-            ? 1u
-            : contacts.size;
-    for (std::size_t index = 0u; index < entriesToAsk; ++index) {
-        if (contacts.data[index].cellIndex ==
-            OptimizedCpuNearFace::WholeRecord) {
-            return false;
-        }
-    }
-    OptimizedCpuPreparedEllipsoidMeshPacket &prepared = pass.prepared;
-    OptimizedCpuPacketContactOwners &owners = pass.owners;
-    pass.contacts.Flush();
-    owners.movingCorpus = zone.ActiveCorpusA();
-    owners.groupPair = zone.ActiveCollisionGroupPair();
-    // All lanes at once: which of them are active is hard to predict.
-    pass.BindLanes(*movingPlan);
-    forevervalidator::simulation::OptimizedCpuStaticBoundsPacket8 laneBounds;
-    bool hasBounds = false;
-    std::uint32_t collidedMask = 0u;
-    for (std::size_t first = 0u, last = 0u; first < contacts.size;
-         first = last) {
-        const u32 recordIndex = contacts.data[first].recordIndex;
-        std::uint32_t nearMask = 0u;
-        for (last = first; last < contacts.size &&
-                           contacts.data[last].recordIndex == recordIndex;
-             ++last) {
-            nearMask |= contacts.data[last].laneMask;
-        }
-        nearMask &= pass.LanesInUse;
-        const CHmsCollisionManager::SColOctreeCell::StaticSurface &surface =
-                staticTrees[recordIndex].SurfaceData();
-        owners.staticCorpus = surface.corpus;
-        owners.staticTree = surface.tree;
-        owners.staticSurface = surface.surface;
-        const OptimizedCpuCertifiedStaticMeshPacket &mesh =
-                *transforms.CertifiedMeshPacketAt(recordIndex);
-        std::uint32_t hitMask = 0u;
-        if ((nearMask & ~pass.SphereLanes) != 0u) {
-            hitMask = GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-                    prepared,
-                    nearMask & ~pass.SphereLanes,
-                    mesh,
-                    contacts.data + first,
-                    last - first,
-                    owners,
-                    &pass.contacts.packets);
-        }
-        if ((nearMask & pass.SphereLanes) != 0u) {
-            SphereContacts sphereContacts(owners, pass.contacts.packets);
-            hitMask |= CollideSphereLanesPacked(
-                    prepared, pass.SphereRadii(), nearMask & pass.SphereLanes,
-                    mesh, contacts.data + first, last - first, owners,
-                    &sphereContacts);
-            sphereContacts.Finish();
-        }
-        if (hitMask == 0u) {
-            continue;
-        }
-        collidedMask |= hitMask;
-        // The ordinary collision only comes to the mesh for a lane whose box
-        // meets those of the record and all around it. Without a contact that
-        // makes no difference, and with one the boxes surely meet unless it is
-        // right at the record's edge. Then the ordinary boxes have to tell, and
-        // where they do not meet after all, the ordinary way starts anew.
-        const std::uint32_t unsure = hitMask &
-                ~pass.LanesSurelyMeeting(transforms.SureBoundsAt(recordIndex));
-        if (unsure != 0u) {
-            if ((!hasBounds && !pass.Bounds(*movingPlan, tick, &laneBounds)) ||
-                !LanesReach(unsure, laneBounds, transforms, recordIndex)) {
-                pass.contacts.packets.Forget();
-                DropContactsWith(contacts.data, last, staticTrees, collidedMask,
-                                 owners);
-                return false;
-            }
-            hasBounds = true;
-        }
-    }
-    pass.contacts.EndGroup();
-    return true;
+    return contacts.size == 0u ||
+           CollideWithNearTriangles<false>(
+                   contacts, zone.ActiveCorpusA(),
+                   zone.ActiveCollisionGroupPair(), *movingPlan, transforms,
+                   staticTrees, tick, pass);
 }
 
 // Made when a car first needs it: it is large, and Stadium's car does not.
@@ -1918,11 +2135,105 @@ DetectCollisionBetweenTreeAndStaticCollisionTreeOptimizedCpuCached(
 }
 
 #if FV_DIRECT_LANE_PACKET
+static_assert(FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS);
+
+template <typename Pass>
+GM_INLINE const OptimizedCpuPassContacts *
+OptimizedCpuCarTick::FindContactsInSurroundings(
+        CHmsCollisionManagerSZone &zone,
+        CHmsCorpus &car,
+        FlatCar *flat,
+        const OptimizedCpuCarRest::Columns &rotation,
+        const OptimizedCpuCarRest::Vector &position,
+        Pass &pass) {
+    if (!pass.PlaceAtOnce(flat, rotation, position, *shapesPlan_)) {
+        return nullptr;
+    }
+    if (!IsWithinSurroundings(shapes.lanes)) {
+        RootPlace(rotation, position, *shapesPlan_).Store(shapes.rootLocation);
+        if (!LookAround()) {
+            return nullptr;
+        }
+    }
+    shapes.contacts.Forget();
+    bool isAlone = true;
+    for (std::size_t plain = 0u; plain < surroundings_.plainCount; ++plain) {
+        const Against &against = *surroundings_.plainAgainsts[plain];
+        OptimizedCpuStaticSurfaceTransformGroup::NearContacts contacts;
+        // The search may take larger shapes than the exact test.
+        against.transforms->NearContactsWithin(
+                pass.Searched(), shapes.lanes, &contacts);
+        if (contacts.size == 0u) {
+            continue;
+        }
+        isAlone = false;
+        const bool isDone = CollideWithNearTriangles<true>(
+                contacts, &car, against.groupPair, *shapesPlan_,
+                *against.transforms, against.target->staticTrees, *this, pass);
+        if (zone.HasQueuedSphereContacts()) {
+            // More than the packets hold.
+            for (SHmsSphereBufferContact *const contact :
+                 zone.sphereBufferContacts) {
+                contact->Clear();
+                contact->queuedForMerge = false;
+            }
+            zone.sphereBufferContacts.clear();
+            return nullptr;
+        }
+        if (!isDone) {
+            // Those of the group before may be there, if it did not leave room.
+            for (std::size_t lane = 0u; plain != 0u && lane < 8u; ++lane) {
+                shapes.owners.buffers[lane]->Clear();
+            }
+            return nullptr;
+        }
+    }
+    isInTheAir_ = isAlone;
+    if (Pass::HasOnlyEllipsoids && isAlone && flat != nullptr) {
+        const PlaceVectors root = RootPlace(rotation, position, *shapesPlan_);
+        MakeEmptySpace(root.rotation, root.position, *flat);
+    }
+    rest.SetPlace(rotation, position);
+    return &shapes.contacts;
+}
+
+__attribute__((hot))
+const OptimizedCpuPassContacts *OptimizedCpuCarTick::FindContactsOfPlainCar(
+        CHmsCollisionManagerSZone &zone,
+        CHmsCorpus &car,
+        const OptimizedCpuCarRest::Columns &rotation,
+        const OptimizedCpuCarRest::Vector &position,
+        FlatCar *flat) {
+    if (space_.isKnown && flat != nullptr && IsFor(car)) {
+        const PlaceVectors root = RootPlace(rotation, position, *shapesPlan_);
+        if (IsWithinEmptySpace(root.rotation, root.position, *flat)) {
+            shapes.contacts.Forget();
+            return &shapes.contacts;
+        }
+    }
+    // Where the surroundings are known the shapes are filled.
+    if (!surroundings_.isKnown || !surroundings_.isPlain || !IsFor(car) ||
+        !OptimizedCpuIsBoundedBroadPhasePlace(rotation, position) ||
+        rest.IsAt(rotation, position)) {
+        return nullptr;
+    }
+    if (surroundings_.isStar) {
+        DirectLaneStarPass pass(zone, shapes, shapesAreFilled);
+        return FindContactsInSurroundings(
+                zone, car, flat, rotation, position, pass);
+    }
+    BodyAndLeavesPass pass(zone, *this);
+    return FindContactsInSurroundings(
+            zone, car, flat, rotation, position, pass);
+}
+
 void CHmsCollisionManager::SZone::DetectCollisionsOfCarOptimizedCpu(
         CHmsCollisionBuffer &collisionBuffer,
         CHmsCorpus &car,
         OptimizedCpuCarTick &tick) {
     activeCollisionBuffer = &collisionBuffer;
+    // Those of the last pass may still be there.
+    tick.shapes.contacts.Forget();
     const OptimizedCpuMovingEllipsoidPacketPlan *const plan =
             tick.ShapesPlan();
     const bool hasPackets =
@@ -2006,7 +2317,8 @@ void CHmsCollisionManager::SZone::DetectCollisionsOfCarOptimizedCpu(
                      index < against.endOther; ++index) {
                     const OptimizedCpuCarTick::Other &other =
                             tick.Others()[index];
-                    if (other.enabled && RootBoxesOverlap(car, *other.corpus)) {
+                    if (tick.LooksFor(other) &&
+                        RootBoxesOverlap(car, *other.corpus)) {
                         DetectCollisionBetweenNearCorpuses(
                                 *this, &car, other.corpus);
                     }

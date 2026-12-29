@@ -21,6 +21,7 @@
 #define V8_or_ps fv_packet_sse2::or_ps
 #define V8_xor_ps fv_packet_sse2::xor_ps
 #define V8_set1_ps fv_packet_sse2::set1_ps
+#define V8_every_ps V8_set1_ps
 #define V8_setzero_ps fv_packet_sse2::setzero_ps
 #define V8_load_ps fv_packet_sse2::load_ps
 #define V8_loadu_ps fv_packet_sse2::loadu_ps
@@ -59,6 +60,7 @@
 #define V8_srli_epi32(a, count) fv_packet_sse2::srli_epi32<count>(a)
 #define V8_srai_epi32(a, count) fv_packet_sse2::srai_epi32<count>(a)
 #define V8_movemask_epi8 fv_packet_sse2::movemask_epi8
+#define V8_blend_ps(a, b, control) fv_packet_sse2::blend_ps<control>(a, b)
 #define V4_fmadd_ps(a, b, c) _mm_add_ps(_mm_mul_ps(a, b), c)
 #define V4_cmp_ps(a, b, predicate) fv_packet_sse2::cmp4_ps<predicate>(a, b)
 #define V4_blend_ps(a, b, control) fv_packet_sse2::blend4_ps<control>(a, b)

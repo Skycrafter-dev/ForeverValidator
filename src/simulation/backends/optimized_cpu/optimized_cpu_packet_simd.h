@@ -384,6 +384,13 @@ FV_PACKET_SSE2_INLINE __m128 blend4_ps(__m128 left, __m128 right) {
     return _mm_or_ps(_mm_and_ps(select, right), _mm_andnot_ps(select, left));
 }
 
+// AVX's vblendps.
+template <int Control>
+FV_PACKET_SSE2_INLINE F8 blend_ps(F8 left, F8 right) {
+    return {blend4_ps<(Control & 0x0f)>(left.low, right.low),
+            blend4_ps<((Control >> 4) & 0x0f)>(left.high, right.high)};
+}
+
 FV_PACKET_SSE2_INLINE I8 set1_epi32(int value) {
     const __m128i half = _mm_set1_epi32(value);
     return {half, half};

@@ -156,6 +156,10 @@ public:
         const OptimizedCpuPacketTriangle *data = nullptr;
         std::size_t size = 0u;
     };
+    // Whether the near triangles are those of a region around the lanes; collects
+    // them where they are not. False if the lanes are too far out.
+    bool HasNearTrianglesFor(
+            const OptimizedCpuNearLanes &lanes) const noexcept;
     bool NearContactsFor(
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
             const OptimizedCpuNearLanes &lanes,
@@ -164,16 +168,20 @@ public:
     // its region. Those leave no trace of where they were; before the next call
     // of NearContactsFor it wants to hear of the last ones.
     const OptimizedCpuNearTriangleSet &NearSet(void) const noexcept {
-        return nearTriangles_;
+        return nearRegions_[nearRegionInUse_].triangles;
     }
     // Of the lanes in the region.
-    float NearBoxReach(void) const noexcept { return nearBoxReach_; }
+    float NearBoxReach(void) const noexcept {
+        return nearRegions_[nearRegionInUse_].boxReach;
+    }
     void NearContactsWithin(
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
             const OptimizedCpuNearLanes &lanes,
             NearContacts *result) const noexcept;
-    void SetLastPacketCorner(const GmVec3 &corner) const noexcept {
+    void SetLastPacketCorner(const GmVec3 &corner,
+                             bool isInTheAir) const noexcept {
         lastPacketCorner_ = corner;
+        lastPacketWasInTheAir_ = isInTheAir;
     }
     // The part of it that does not depend on the place.
     bool BroadPhaseArithmeticIsBoundedFor(
@@ -204,10 +212,27 @@ private:
     void CollectRecordParents(void);
     void CollectSurfaceRecords(
             const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
+    // The triangles of a region of the scene, and the largest
+    // OptimizedCpuNearLanes::boxReach that they are for.
+    struct NearRegion {
+        OptimizedCpuNearTriangleSet triangles;
+        float boxReach = 0.0f;
+
+        bool IsFor(const OptimizedCpuNearLanes &lanes) const noexcept {
+            return triangles.Covers(lanes.minimumOfAll, lanes.maximumOfAll) &&
+                   lanes.boxReach <= boxReach;
+        }
+    };
+
+    // Goes on to a kept region that is for the lanes, if there is one.
+    bool TryKeptNearRegion(const OptimizedCpuNearLanes &lanes) const noexcept;
+    // Goes on to the one that is to be collected next.
+    NearRegion &TakeNextNearRegion(void) const noexcept;
+    void ForgetNearRegions(void) const noexcept;
     void CollectNearTriangles(
             const GmVec3 &packetMinimum,
             const GmVec3 &packetMaximum,
-            float boxReach) const;
+            NearRegion *result) const;
 
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
@@ -228,11 +253,20 @@ private:
             ordinalTemporalCandidates_{};
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
     mutable bool hasTemporalCandidates_ = false;
-    // The triangles around the car and on its way, which every pass searches.
-    mutable OptimizedCpuNearTriangleSet nearTriangles_;
-    // The largest OptimizedCpuNearLanes::boxReach that they are for.
-    mutable float nearBoxReach_ = 0.0f;
+    // The triangles around the car and on its way: every pass searches those of
+    // one region. They depend on the scene alone and stay right for as long as
+    // it is there. A search returns to the same few states time and again, so
+    // the first regions after a return are kept. All others have the one last
+    // place, which so stays in the nearest cache.
+    static constexpr std::size_t RegionsAfterReturn = 2u;
+    static constexpr std::size_t FirstNearRegions = 2u * RegionsAfterReturn;
+    static constexpr std::size_t NearRegions = FirstNearRegions + 1u;
+    mutable std::array<NearRegion, NearRegions> nearRegions_;
+    mutable std::size_t nearRegionInUse_ = 0u;
+    mutable std::size_t nextFirstNearRegion_ = 0u;
+    mutable std::size_t regionsSinceReturn_ = 0u;
     mutable GmVec3 lastPacketCorner_{};
+    mutable bool lastPacketWasInTheAir_ = false;
     mutable std::vector<u32> nearRecords_;
     mutable std::vector<OptimizedCpuPacketTriangle> nearContacts_;
 };

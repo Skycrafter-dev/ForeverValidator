@@ -89,12 +89,14 @@ constexpr FallingOrders FallingOrderTable;
 constexpr std::array<u32, 5u> PairsOfCount = {0u, 0u, 1u, 19u, 63u};
 
 // The places of up to four collisions with different first coordinates in the
-// order of the response. Null when some are the same.
+// order of the response. Null when some are the same. firstOf(index) refers to
+// the first coordinate.
+template <typename FirstOf>
 GM_INLINE const unsigned char *QuickSortOrder(
-        const SHmsPhysicalCollision *collisions, u32 count) {
+        const FirstOf &firstOf, u32 count) {
     const __m128 none = _mm_set_ss(-std::numeric_limits<float>::infinity());
     const auto lane = [&](u32 index) {
-        return index < count ? _mm_load_ss(&collisions[index].contactPoint.x)
+        return index < count ? _mm_load_ss(&firstOf(index))
                              : none;
     };
     const __m128 own = _mm_movelh_ps(_mm_unpacklo_ps(lane(0u), lane(1u)),
@@ -114,6 +116,25 @@ GM_INLINE const unsigned char *QuickSortOrder(
 #endif
 
 using ShortOrder = std::array<unsigned char, MaximumShortSort>;
+
+// The same for as many collisions as there is room for.
+template <typename FirstOf, std::size_t Room>
+FV_CONTACT_ORDER_NOINLINE const unsigned char *ShortOrderOfDifferent(
+        const FirstOf &firstOf, u32 count,
+        std::array<unsigned char, Room> &order) {
+    static_assert(Room < 32u);
+    u32 places = 0u;
+    for (u32 index = 0u; index < count; index++) {
+        const float own = firstOf(index);
+        u32 place = 0u;
+        for (u32 other = 0u; other < count; other++) {
+            place += own < firstOf(other) ? 1u : 0u;
+        }
+        order[place] = static_cast<unsigned char>(index);
+        places |= 1u << place;
+    }
+    return places == (1u << count) - 1u ? order.data() : nullptr;
+}
 
 // The same for up to MaximumShortSort collisions, whatever they are. Nearly
 // always the first coordinates all differ and tell the order. Without a branch,
@@ -155,7 +176,11 @@ GM_INLINE const unsigned char *ShortSortOrder(
         const SHmsPhysicalCollision *first, u32 count, ShortOrder &order) {
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
     if (count <= 4u) {
-        const unsigned char *const quick = QuickSortOrder(first, count);
+        const unsigned char *const quick = QuickSortOrder(
+                [first](u32 index) -> const float & {
+                    return first[index].contactPoint.x;
+                },
+                count);
         if (quick != nullptr) {
             return quick;
         }

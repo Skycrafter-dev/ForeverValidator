@@ -11,7 +11,8 @@ struct GmIso4;
 struct SPlugSurfaceLocatedPair;
 
 // The instructions the eight-lane collision packets run on: AVX2 with the 32
-// registers of AVX-512 (the same instructions, fewer trips to memory), AVX2, AVX (no
+// registers of AVX-512 (the same instructions, fewer trips to memory), AVX2 (with
+// FMA, BMI, BMI2 and POPCNT, both of them), AVX (no
 // AVX2: Sandy Bridge, Ivy Bridge, Bulldozer), SSE2 (every x86-64 processor),
 // or none (the lanes one at a time). Each gives the same results bit for bit.
 // FOREVERVALIDATOR_CPU=avx2 | avx | sse2 | scalar asks for a lower one (tests).

@@ -33,12 +33,15 @@
 #define V8_or_ps _mm256_or_ps
 #define V8_xor_ps _mm256_xor_ps
 #define V8_set1_ps _mm256_set1_ps
+// Of a value in memory, by the load itself.
+#define V8_every_ps(value) _mm256_broadcast_ss(&(value))
 #define V8_setzero_ps _mm256_setzero_ps
 #define V8_load_ps _mm256_load_ps
 #define V8_loadu_ps _mm256_loadu_ps
 #define V8_store_ps _mm256_store_ps
 #define V8_storeu_ps _mm256_storeu_ps
 #define V8_blendv_ps _mm256_blendv_ps
+#define V8_blend_ps(a, b, control) _mm256_blend_ps(a, b, control)
 #define V8_movemask_ps _mm256_movemask_ps
 #define V8_cmp_ps(a, b, predicate) _mm256_cmp_ps(a, b, predicate)
 #define V8_permute_ps(a, control) _mm256_permute_ps(a, control)

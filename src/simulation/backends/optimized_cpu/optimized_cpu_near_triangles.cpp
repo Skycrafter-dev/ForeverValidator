@@ -26,31 +26,43 @@ constexpr float OptimizedCpuNearRotationTolerance = 1.0e-5f;
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd.h"
 
+// The only file with FMA: its rough tests fuse, by V8_fmadd_ps and its like. The
+// places of the car's shapes are made here too, and those must be exact, so the
+// compiler must not fuse by itself. The build sees to that with
+// -ffp-contract=off; this only covers a call without it, not one with
+// -ffp-contract=fast.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 namespace near_avx2 {
+#define FV_PACKET_FUSED
 #define FV_PACKET_WIDENS_BYTES
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
-#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt")))
+#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
 #undef FV_PACKET_LAMBDA
 #undef FV_PACKET_TARGET
+#undef FV_PACKET_FUSED
 #undef FV_PACKET_WIDENS_BYTES
 }  // namespace near_avx2
 
-// Every processor with AVX-512 has FMA and POPCNT.
 namespace near_avx512 {
 #define FV_PACKET_FUSED
 #define FV_PACKET_MASKS
 #define FV_PACKET_WIDENS_BYTES
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
-#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,bmi,bmi2,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
@@ -68,6 +80,7 @@ namespace near_avx {
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_AVX_INTEGERS
@@ -82,6 +95,7 @@ namespace near_sse2 {
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("sse2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_body_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
@@ -281,10 +295,36 @@ bool PlaceOptimizedCpuNearStar(
         OptimizedCpuNearStar *star,
         OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
         OptimizedCpuNearLanes *lanes) noexcept {
+    return PlaceOptimizedCpuNearStar(
+            star, {star->root[0u], star->root[3u], nullptr}, prepared, lanes);
+}
+
+bool PlaceOptimizedCpuNearStar(
+        OptimizedCpuNearStar *star,
+        const OptimizedCpuNearStarPlace &place,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept {
 #if FV_NEAR_HAS_X86_PACKET
-    return FV_NEAR_FOR_SET_IN_USE(PlaceNearStar)(star, prepared, lanes);
+    return FV_NEAR_FOR_SET_IN_USE(PlaceNearStar)(star, place, prepared, lanes);
 #else
     (void)star;
+    (void)place;
+    (void)prepared;
+    (void)lanes;
+    return false;
+#endif
+}
+
+bool PlaceOptimizedCpuNearBody(
+        OptimizedCpuNearBody *body,
+        const OptimizedCpuNearStarPlace &place,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept {
+#if FV_NEAR_HAS_X86_PACKET
+    return FV_NEAR_FOR_SET_IN_USE(PlaceNearBody)(body, place, prepared, lanes);
+#else
+    (void)body;
+    (void)place;
     (void)prepared;
     (void)lanes;
     return false;

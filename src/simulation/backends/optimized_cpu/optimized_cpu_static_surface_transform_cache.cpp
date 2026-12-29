@@ -391,10 +391,12 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectSurfaceRecords(
 void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         const GmVec3 &packetMinimum,
         const GmVec3 &packetMaximum,
-        float boxReach) const {
+        NearRegion *result) const {
+    OptimizedCpuNearTriangleSet &set = result->triangles;
     // Room for the passes to come: a little on every side, and more where the
-    // car goes, as fast as since the last pass.
-    constexpr float Margin = 0.2f;
+    // car goes, as fast as since the last pass. In the air it also turns, and
+    // the more room there is, the longer it needs no search.
+    const float margin = lastPacketWasInTheAir_ ? 0.6f : 0.2f;
     constexpr float Passes = 30.0f;
     constexpr float LongestWay = 24.0f;
     constexpr float LongestStep = 1.0f;
@@ -408,16 +410,16 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
                           way(packetMinimum.y, lastPacketCorner_.y),
                           way(packetMinimum.z, lastPacketCorner_.z)};
     const GmVec3 minimum = {
-        packetMinimum.x - Margin + std::min(ahead.x, 0.0f),
-        packetMinimum.y - Margin + std::min(ahead.y, 0.0f),
-        packetMinimum.z - Margin + std::min(ahead.z, 0.0f),
+        packetMinimum.x - margin + std::min(ahead.x, 0.0f),
+        packetMinimum.y - margin + std::min(ahead.y, 0.0f),
+        packetMinimum.z - margin + std::min(ahead.z, 0.0f),
     };
     const GmVec3 maximum = {
-        packetMaximum.x + Margin + std::max(ahead.x, 0.0f),
-        packetMaximum.y + Margin + std::max(ahead.y, 0.0f),
-        packetMaximum.z + Margin + std::max(ahead.z, 0.0f),
+        packetMaximum.x + margin + std::max(ahead.x, 0.0f),
+        packetMaximum.y + margin + std::max(ahead.y, 0.0f),
+        packetMaximum.z + margin + std::max(ahead.z, 0.0f),
     };
-    nearTriangles_.Reset(minimum, maximum);
+    set.Reset(minimum, maximum);
     const GmBoxAligned region = {
         {(minimum.x + maximum.x) * 0.5f,
          (minimum.y + maximum.y) * 0.5f,
@@ -427,11 +429,11 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
          (maximum.z - minimum.z) * 0.5f + 0.01f},
     };
     // The records that the ordinary collision's boxes may meet from there.
-    const auto roomAlong = [boxReach](float center, float halfExtent) {
+    const auto roomAlong = [result](float center, float halfExtent) {
         constexpr float Roundings = 32.0f;
         return 0.01f +
                std::max(OptimizedCpuNearRecordLooseness * halfExtent,
-                        boxReach) +
+                        result->boxReach) +
                Roundings * std::numeric_limits<float>::epsilon() *
                        (std::fabs(center) + halfExtent);
     };
@@ -441,8 +443,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
         roomAlong(region.center.z, region.halfExtents.z),
     };
     if (OptimizedCpuNearScene::IsFor(region)) {
-        nearScene_.Collect(minimum, maximum, region, room, sourceRecords_,
-                           &nearTriangles_);
+        nearScene_.Collect(minimum, maximum, region, room, sourceRecords_, &set);
         return;
     }
     GmBoxAligned wideRegion = region;
@@ -451,15 +452,46 @@ void OptimizedCpuStaticSurfaceTransformGroup::CollectNearTriangles(
     wideRegion.halfExtents.z += room.z;
     CollectSurfaceRecords(wideRegion, &nearRecords_);
     nearScene_.CollectFrom(nearRecords_, minimum, maximum, region, room,
-                           sourceRecords_, &nearTriangles_);
+                           sourceRecords_, &set);
 }
 
-bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        const OptimizedCpuNearLanes &lanes,
-        NearContacts *result) const noexcept {
-    if (!nearTriangles_.Covers(lanes.minimumOfAll, lanes.maximumOfAll) ||
-        !(lanes.boxReach <= nearBoxReach_)) {
+bool OptimizedCpuStaticSurfaceTransformGroup::TryKeptNearRegion(
+        const OptimizedCpuNearLanes &lanes) const noexcept {
+    for (std::size_t index = 0u; index < NearRegions; ++index) {
+        if (nearRegions_[index].IsFor(lanes)) {
+            nearRegions_[nearRegionInUse_].triangles.Revise();
+            nearRegionInUse_ = index;
+            return true;
+        }
+    }
+    return false;
+}
+
+OptimizedCpuStaticSurfaceTransformGroup::NearRegion &
+OptimizedCpuStaticSurfaceTransformGroup::TakeNextNearRegion(
+        void) const noexcept {
+    nearRegions_[nearRegionInUse_].triangles.Revise();
+    if (regionsSinceReturn_ < RegionsAfterReturn) {
+        ++regionsSinceReturn_;
+        nearRegionInUse_ = nextFirstNearRegion_;
+        nextFirstNearRegion_ = (nextFirstNearRegion_ + 1u) % FirstNearRegions;
+    } else {
+        nearRegionInUse_ = FirstNearRegions;
+    }
+    return nearRegions_[nearRegionInUse_];
+}
+
+void OptimizedCpuStaticSurfaceTransformGroup::ForgetNearRegions(
+        void) const noexcept {
+    for (NearRegion &region : nearRegions_) {
+        region.triangles.Clear();
+    }
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::HasNearTrianglesFor(
+        const OptimizedCpuNearLanes &lanes) const noexcept {
+    if (!nearRegions_[nearRegionInUse_].IsFor(lanes) &&
+        !TryKeptNearRegion(lanes)) {
         // The largest maps end at about 8 km. Farther out than this, the
         // rounding may be larger than the margins of the tests.
         constexpr float Farthest = 65536.0f;
@@ -469,22 +501,36 @@ bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
                    std::fabs(corner.z) <= Farthest;
         };
         if (!near(lanes.minimumOfAll) || !near(lanes.maximumOfAll)) {
-            nearTriangles_.Clear();
+            nearRegions_[nearRegionInUse_].triangles.Revise();
             return false;
         }
+        NearRegion &region = TakeNextNearRegion();
         try {
             // The suspension moves the shapes a little against each other.
-            nearBoxReach_ = lanes.boxReach + 0.1f;
+            region.boxReach = lanes.boxReach + 0.1f;
             CollectNearTriangles(
-                    lanes.minimumOfAll, lanes.maximumOfAll, nearBoxReach_);
-            nearContacts_.resize(nearTriangles_.Size() + 1u);
+                    lanes.minimumOfAll, lanes.maximumOfAll, &region);
+            // Enough for every one that is kept.
+            if (nearContacts_.size() <= region.triangles.Size()) {
+                nearContacts_.resize(region.triangles.Size() + 1u);
+            }
         } catch (const std::bad_alloc &) {
-            nearTriangles_.Clear();
+            region.triangles.Clear();
             return false;
         }
     }
     lastPacketCorner_ = lanes.minimumOfAll;
-    if (nearTriangles_.Size() == 0u) {
+    return true;
+}
+
+bool OptimizedCpuStaticSurfaceTransformGroup::NearContactsFor(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        const OptimizedCpuNearLanes &lanes,
+        NearContacts *result) const noexcept {
+    if (!HasNearTrianglesFor(lanes)) {
+        return false;
+    }
+    if (NearSet().Size() == 0u) {
         *result = {};
         return true;
     }
@@ -497,7 +543,7 @@ void OptimizedCpuStaticSurfaceTransformGroup::NearContactsWithin(
         const OptimizedCpuNearLanes &lanes,
         NearContacts *result) const noexcept {
     result->size = FindOptimizedCpuNearContacts(
-            nearTriangles_, prepared, lanes, nearContacts_.data());
+            NearSet(), prepared, lanes, nearContacts_.data());
     result->data = nearContacts_.data();
 }
 
@@ -629,7 +675,10 @@ void OptimizedCpuStaticSurfaceTransformGroup::ClearTemporalCandidates(
         temporalCandidates_.clear();
         hasTemporalCandidates_ = false;
     }
-    nearTriangles_.Clear();
+    // The near regions are of the scene alone. But what others know by the
+    // revision may be of the way that the car leaves.
+    nearRegions_[nearRegionInUse_].triangles.Revise();
+    regionsSinceReturn_ = 0u;
 }
 
 OptimizedCpuStaticSurfaceTransformCache::
@@ -794,6 +843,7 @@ void OptimizedCpuStaticSurfaceTransformCache::Clear(void) noexcept {
         group.certifiedMeshPackets_.clear();
         group.surfaceBvh_.Clear();
         group.nearScene_.Clear();
+        group.ForgetNearRegions();
     }
     triangleSidecars_.Clear();
     unavailableTriangleSidecarMeshes_.clear();

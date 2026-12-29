@@ -186,20 +186,30 @@ public:
 private:
     // CaptureRuntimeClone without what is only looked at, which can be old.
     bool CapturePhysicsClone(RuntimeClone &clone) const;
-    std::optional<RuntimeClone> CapturePhysicsClone() const;
     void EstimateFinishTime(
             const ReplayControlTick &tick,
             std::uint8_t physicsPath,
             RuntimeClone preTickRuntime,
             CTrackManiaRace::RuntimeClone preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
+    struct PlainTicksGuard;
+    void RunNextPlainTick(const ReplayControlTick &tick);
     bool KeepFinishTick(const ReplayControlTick &tick);
     bool CaptureFinishTickSnapshot();
-    bool RepeatFinishTicks();
+    void RepeatFinishTicks();
     void EstimateFinishTimeAfter(const ReplayControlTick &tick);
     bool BeginPlainTicks();
 
     struct State;
+    struct Snapshot {
+        RuntimeClone runtime;
+        CTrackManiaRace::RuntimeClone race;
+    };
+    std::optional<Snapshot> CaptureFinalState() const;
+    void EstimateFinishTimeFromHere(
+            const ReplayControlTick &tick,
+            std::uint8_t physicsPath,
+            const Snapshot &final);
     std::unique_ptr<State> state_;
 };
 

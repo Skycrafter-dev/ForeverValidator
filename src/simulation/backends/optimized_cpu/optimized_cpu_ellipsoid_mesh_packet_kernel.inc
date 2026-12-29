@@ -72,6 +72,14 @@ FV_PACKET_INLINE V8F Dot(const Vec3x8 &left, const Vec3x8 &right) {
     return V8_add_ps(xy, V8_mul_ps(left.z, right.z));
 }
 
+// Dot and Cross for what only has to be near enough. A set with FV_PACKET_FUSED
+// rounds their sums once only.
+FV_PACKET_INLINE V8F RoughDot(const Vec3x8 &left, const Vec3x8 &right) {
+    return V8_fmadd_ps(
+            left.z, right.z,
+            V8_fmadd_ps(left.y, right.y, V8_mul_ps(left.x, right.x)));
+}
+
 FV_PACKET_INLINE Vec3x8 Add(const Vec3x8 &left, const Vec3x8 &right) {
     return {
         V8_add_ps(left.x, right.x),
@@ -114,6 +122,14 @@ FV_PACKET_INLINE Vec3x8 Cross(const Vec3x8 &left, const Vec3x8 &right) {
                       V8_mul_ps(left.x, right.z)),
         V8_sub_ps(V8_mul_ps(left.x, right.y),
                       V8_mul_ps(left.y, right.x)),
+    };
+}
+
+FV_PACKET_INLINE Vec3x8 RoughCross(const Vec3x8 &left, const Vec3x8 &right) {
+    return {
+        V8_fmsub_ps(left.y, right.z, V8_mul_ps(left.z, right.y)),
+        V8_fmsub_ps(left.z, right.x, V8_mul_ps(left.x, right.z)),
+        V8_fmsub_ps(left.x, right.y, V8_mul_ps(left.y, right.x)),
     };
 }
 
@@ -355,8 +371,17 @@ FV_PACKET_INLINE V8F PickLanes(
     return V8_pick_ps(V8_load_ps(values.values.data()), lanes);
 }
 
+// Instead of lanes to pick: every lane stays in its place.
+struct InPlace {};
+
+FV_PACKET_INLINE V8F PickLanes(
+        const OptimizedCpuPacketFloatLanes &values, InPlace) {
+    return V8_load_ps(values.values.data());
+}
+
+template <typename Lanes>
 FV_PACKET_INLINE Iso3x8 PickWorld(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, V8I lanes) {
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, Lanes lanes) {
     return {
         {
             PickLanes(setup.worldXx, lanes),
@@ -377,8 +402,9 @@ FV_PACKET_INLINE Iso3x8 PickWorld(
     };
 }
 
+template <typename Lanes>
 FV_PACKET_INLINE Vec3x8 PickRadii(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, V8I lanes) {
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, Lanes lanes) {
     return {
         PickLanes(setup.radiiX, lanes),
         PickLanes(setup.radiiY, lanes),
@@ -386,8 +412,9 @@ FV_PACKET_INLINE Vec3x8 PickRadii(
     };
 }
 
+template <typename Lanes>
 FV_PACKET_INLINE Vec3x8 PickInverseRadii(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, V8I lanes) {
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup, Lanes lanes) {
     return {
         PickLanes(setup.inverseRadiiX, lanes),
         PickLanes(setup.inverseRadiiY, lanes),
@@ -418,10 +445,18 @@ FV_PACKET_INLINE Mat3x8 Transposed(const Mat3x8 &matrix) {
     };
 }
 
+// How contacts in the unit sphere of a lane come to the world. Of the normal, it
+// is not yet of unit length.
+struct ContactTurn {
+    Iso3x8 point;
+    Mat3x8 normal;
+};
+
 // What of the collision depends on the way the mesh is turned.
 //
 // A mesh of any way takes the products of matrices as the collision always did.
 struct AnyTurn {
+    static constexpr bool SeesSignsOfZeros = true;
     Iso3x8 meshWorld;
     Iso3x8 meshInverse;
 
@@ -439,22 +474,16 @@ struct AnyTurn {
         return Compose(world, meshInverse);
     }
 
-    // The contact's point, normal (not yet of unit length) and separation.
-    FV_PACKET_INLINE void ToWorld(
+    FV_PACKET_INLINE ContactTurn ToWorld(
             const Mat3x8 &toMesh,
             const Vec3x8 &unitCenterInMesh,
             const Vec3x8 &radii,
-            const Vec3x8 &inverseRadii,
-            Vec3x8 *point,
-            Vec3x8 *normal,
-            Vec3x8 *separation) const {
-        const Iso3x8 contactToWorld = Compose(
-                Compose(radii, Iso3x8{toMesh, unitCenterInMesh}), meshWorld);
-        const Mat3x8 normalToWorld = ComposeRotation(
-                ComposeRotation(inverseRadii, toMesh), meshWorld.rotation);
-        *point = TransformPoint(contactToWorld, *point);
-        *normal = TransformDirection(normalToWorld, *normal);
-        *separation = TransformDirection(contactToWorld.rotation, *separation);
+            const Vec3x8 &inverseRadii) const {
+        return {
+            Compose(Compose(radii, Iso3x8{toMesh, unitCenterInMesh}), meshWorld),
+            ComposeRotation(ComposeRotation(inverseRadii, toMesh),
+                            meshWorld.rotation),
+        };
     }
 };
 
@@ -472,6 +501,9 @@ struct AnyTurn {
 // same but for their signs.
 template <bool Across>
 struct QuarterTurn {
+    // Of a zero in the point that ToWorld is given: the place it is added to
+    // is never minus zero, as the mesh's is not zero.
+    static constexpr bool SeesSignsOfZeros = false;
     // Of the mesh's x and z.
     V8F signX;
     V8F signZ;
@@ -510,21 +542,17 @@ struct QuarterTurn {
                 Add(Ordered(world.translation), inversePlace)};
     }
 
-    FV_PACKET_INLINE void ToWorld(
+    FV_PACKET_INLINE ContactTurn ToWorld(
             const Mat3x8 &toMesh,
             const Vec3x8 &unitCenterInMesh,
             const Vec3x8 &radii,
-            const Vec3x8 &inverseRadii,
-            Vec3x8 *point,
-            Vec3x8 *normal,
-            Vec3x8 *separation) const {
+            const Vec3x8 &inverseRadii) const {
         const Mat3x8 rotation = OrderedRows(toMesh);
-        const Mat3x8 contactToWorld = ScaleColumns(rotation, radii);
-        *point = Add(TransformDirection(contactToWorld, *point),
-                     Add(Ordered(unitCenterInMesh), place));
-        *separation = TransformDirection(contactToWorld, *separation);
-        *normal = TransformDirection(
-                ScaleColumns(rotation, inverseRadii), *normal);
+        return {
+            {ScaleColumns(rotation, radii),
+             Add(Ordered(unitCenterInMesh), place)},
+            ScaleColumns(rotation, inverseRadii),
+        };
     }
 };
 
@@ -575,26 +603,22 @@ FV_PACKET_INLINE void LoadFour(
     Transpose(columns);
 }
 
-// Four values of each pair's contact from this one on.
-FV_PACKET_INLINE void StoreFour(
-        V8F column0, V8F column1, V8F column2, V8F column3,
-        std::size_t first,
-        OptimizedCpuPassContacts::Packet *packet) {
-    V8F values[4u] = {column0, column1, column2, column3};
-    Transpose(values);
-    const std::size_t place = first * sizeof(float);
-    for (std::size_t pair = 0u; pair < 4u; ++pair) {
-        V8_storeu2_ps(
-                reinterpret_cast<float *>(packet->contacts[pair] + place),
-                reinterpret_cast<float *>(packet->contacts[pair + 4u] + place),
-                values[pair]);
-    }
+FV_PACKET_INLINE void StoreColumns(const Vec3x8 &value,
+                                   float (&columns)[3u][PacketWidth]) {
+    V8_store_ps(columns[0u], value.x);
+    V8_store_ps(columns[1u], value.y);
+    V8_store_ps(columns[2u], value.z);
 }
 
 FV_PACKET_INLINE V8F PickMaterials(
         const std::array<std::uint32_t, PacketWidth> &values, V8I lanes) {
     return V8_pick_ps(
             V8_load_ps(reinterpret_cast<const float *>(values.data())), lanes);
+}
+
+FV_PACKET_INLINE V8F PickMaterials(
+        const std::array<std::uint32_t, PacketWidth> &values, InPlace) {
+    return V8_load_ps(reinterpret_cast<const float *>(values.data()));
 }
 
 // The corners and the materials of the pairs' triangles.
@@ -610,6 +634,42 @@ FV_PACKET_INLINE void LoadTriangles(
     vertices[1u] = {first[3u], second[0u], second[1u]};
     vertices[2u] = {second[2u], second[3u], third[0u]};
     *materials = third[1u];
+}
+
+FV_PACKET_INLINE void LoadTriangles(
+        const PacketPairs &pairs, V8I, Vec3x8 (&vertices)[3u], V8F *materials) {
+    LoadTriangles(pairs, vertices, materials);
+}
+
+// PacketPairs of lanes that have at most one triangle each, and all together two
+// at most: pair and lane are the same then.
+struct LanesInPlace {
+    std::uint64_t lanes;
+    const u32 *cells;
+    const OptimizedCpuStaticMeshPacketTriangle *triangles;
+    // The cells: the second's lanes, and the first's all others.
+    u32 first;
+    u32 second;
+    std::uint32_t secondLanes;
+};
+
+FV_PACKET_INLINE void LoadTriangles(
+        const LanesInPlace &pairs, InPlace, Vec3x8 (&vertices)[3u],
+        V8F *materials) {
+    const float *const first =
+            reinterpret_cast<const float *>(&pairs.triangles[pairs.first]);
+    const float *const second =
+            reinterpret_cast<const float *>(&pairs.triangles[pairs.second]);
+    const V8F mask = MaskForBits(pairs.secondLanes);
+    V8F columns[10u];
+    for (std::size_t column = 0u; column < 10u; ++column) {
+        columns[column] = Select(
+                mask, V8_set1_ps(second[column]), V8_set1_ps(first[column]));
+    }
+    vertices[0u] = {columns[0u], columns[1u], columns[2u]};
+    vertices[1u] = {columns[3u], columns[4u], columns[5u]};
+    vertices[2u] = {columns[6u], columns[7u], columns[8u]};
+    *materials = columns[9u];
 }
 
 // What the pairs' lanes touch if some of them touch an edge or a corner of
@@ -855,10 +915,11 @@ FV_PACKET_INLINE Vec3x8 Stretched(const Vec3x8 &value, const Vec3x8 &scale) {
 
 // The one edge that a lane may touch besides the face, if it touches anything.
 struct FirstEdge {
-    // The foot of the lane's center on the plane, from the edge's start.
-    Vec3x8 footFromStart;
     Vec3x8 along;
     V8F squaredLength;
+    // How far along the edge the foot of the lane's center on the plane is from
+    // the start, times the length.
+    V8F way;
     // How far the foot is over the edge, times the length.
     V8F over;
     // What these products may be off by.
@@ -908,10 +969,9 @@ FV_PACKET_INLINE std::uint32_t PairsBesideFaces(
     const Vec3x8 straight =
             Stretched(Cross(edge.along, triangleNormal), inverseRadii);
     const V8F farthestOver = V8_add_ps(edge.over, edge.margin);
-    const V8F along = Dot(edge.footFromStart, edge.along);
     const V8F isStraight = And(
-            V8_cmp_ps(edge.margin, along, _CMP_LT_OQ),
-            V8_cmp_ps(V8_add_ps(along, edge.margin), edge.squaredLength,
+            V8_cmp_ps(edge.margin, edge.way, _CMP_LT_OQ),
+            V8_cmp_ps(V8_add_ps(edge.way, edge.margin), edge.squaredLength,
                       _CMP_LT_OQ));
     const V8F isNearNormal = Or(
             V8_cmp_ps(anyWay, allowed, _CMP_LT_OQ),
@@ -958,30 +1018,20 @@ FV_PACKET_INLINE std::uint32_t PairsBesideFaces(
     return found;
 }
 
-// Whether the way over an edge, given times its length, is farther than the
-// reach by more than the margin.
-FV_PACKET_INLINE V8F IsBeyond(
-        V8F over, V8F margin, V8F squaredReach, V8F squaredLength) {
-    const V8F outside = V8_max_ps(V8_sub_ps(over, margin), V8_setzero_ps());
-    return V8_cmp_ps(V8_mul_ps(squaredReach, squaredLength),
-                     V8_mul_ps(outside, outside),
-                     _CMP_LT_OQ);
-}
-
 // PacketExecution::CollideTriangle with another triangle in every lane, and all
 // that comes before and after it. A lane makes at most one contact with a
 // triangle, so the cases are told apart first and what they have in common is
 // computed once.
-template <typename Turn>
+template <typename Turn, typename Pairs, typename Lanes>
 FV_PACKET_INLINE void CollidePairs(
         const OptimizedCpuPreparedEllipsoidMeshPacket &setup,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        const PacketPairs &pairs,
+        const Pairs &pairs,
+        Lanes lanes,
         std::uint32_t pairMask,
         const OptimizedCpuPacketContactOwners &owners,
         OptimizedCpuPassContacts::Packet *packet) {
     const Turn turn(mesh);
-    const V8I lanes = V8_lanes_epi32(pairs.lanes);
     const V8F zero = V8_setzero_ps();
     const V8F one = V8_set1_ps(1.0f);
     const V8F sign = V8_set1_ps(-0.0f);
@@ -996,13 +1046,14 @@ FV_PACKET_INLINE void CollidePairs(
 
     Vec3x8 vertices[3u];
     V8F materials;
-    LoadTriangles(pairs, vertices, &materials);
+    LoadTriangles(pairs, lanes, vertices, &materials);
     for (Vec3x8 &vertex : vertices) {
         vertex = TransformPoint(meshToUnit, turn.OfMesh(vertex));
     }
     const Vec3x8 edge01 = Subtract(vertices[1u], vertices[0u]);
     const Vec3x8 edge02 = Subtract(vertices[2u], vertices[0u]);
-    Vec3x8 triangleNormal = {
+    // Not yet of unit length.
+    const Vec3x8 longNormal = {
         V8_sub_ps(V8_mul_ps(edge02.z, edge01.y),
                       V8_mul_ps(edge02.y, edge01.z)),
         V8_sub_ps(V8_mul_ps(edge01.z, edge02.x),
@@ -1012,24 +1063,24 @@ FV_PACKET_INLINE void CollidePairs(
     };
     const V8F normalLengthSquared = V8_add_ps(
             V8_add_ps(
-                    V8_mul_ps(triangleNormal.y, triangleNormal.y),
-                    V8_mul_ps(triangleNormal.x, triangleNormal.x)),
-            V8_mul_ps(triangleNormal.z, triangleNormal.z));
+                    V8_mul_ps(longNormal.y, longNormal.y),
+                    V8_mul_ps(longNormal.x, longNormal.x)),
+            V8_mul_ps(longNormal.z, longNormal.z));
+    // Nothing of a lane without a usable normal is looked at, so this may be
+    // anything there.
+    const V8F normalLength = V8_sqrt_ps(normalLengthSquared);
+    const V8F inverseNormalLength = V8_div_ps(one, normalLength);
+
+    // The root and the division take their time, and nearly all else waits for
+    // them. What does not stands here.
     const V8F usableNormal = V8_cmp_ps(
             V8_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared),
             normalLengthSquared,
             _CMP_LT_OQ);
-    const V8F inverseNormalLength = V8_div_ps(
-            one,
-            V8_sqrt_ps(Select(usableNormal, normalLengthSquared, one)));
-    triangleNormal = Scale(triangleNormal, inverseNormalLength);
-
-    const Vec3x8 &corner = vertices[0u];
-    const V8F planeDistance = Dot(Negate(corner), triangleNormal);
-    const V8F remaining = And(
-            usableNormal,
-            And(V8_cmp_ps(one, planeDistance, _CMP_NLT_UQ),
-                V8_cmp_ps(planeDistance, zero, _CMP_NLT_UQ)));
+    const ContactTurn toWorld = turn.ToWorld(
+            toMesh.rotation,
+            TransformDirection(toMesh.rotation, Negate(meshPlace)),
+            radii, inverseRadii);
 
     // Most lanes are well inside of all edges, or farther outside of one than
     // they reach, which takes no root and no division.
@@ -1040,57 +1091,100 @@ FV_PACKET_INLINE void CollidePairs(
     // Dot(-s, Cross(e, n)): a.(c x n) for the first edge, -b.(c x n) for the
     // third, and as the three add up to -Dot(Cross(a, b), n), that is minus
     // the length of Cross(a, b), the second is what the others leave of it.
-    // This holds for any n, whatever its own rounding.
+    // This holds for any n, whatever its own rounding, and so for Cross(a, b) as
+    // it is, too: then all are times its length, and the length is its square.
     //
     // With u = 2^-24, |n| = 1 and L = |a| + |b|, the three here are off by less
     // than 16 u (|c| + L) L, and those of the collision, times the length, by
     // less than 32 u (1 + |c| + L) L: there, too, all sizes are those of the
     // corners and of the foot, which is no farther than 1. Together that is
     // less than 48 u ((1 + |c|)^2 / 2 + 3 L^2 / 2), and so than
-    // 144 u (1 + |c|^2 + |a|^2 + |b|^2). The margin is 256 u of these.
+    // 144 u (1 + |c|^2 + |a|^2 + |b|^2). That the unit normal is rounded once
+    // more and that the square of Cross(a, b) is not quite its product with what
+    // was rounded to it are 8 u of these at most. The margin is 256 u of them.
+    //
+    // With S = |a|^2 + |b|^2 + |c|^2, up to the largest margin here S is less
+    // than 6.6e12 (edges of some 2,000,000 radii), the length of the normal no
+    // more than S / 2, and what is over an edge, times the length, no more than
+    // S^2 / 2. So the squared length of an edge times the normal's is less than
+    // S^3 / 2 = 1.5e38, and all products here are numbers but for the squares of
+    // the way over an edge. Those may be infinite, and compare with a number as
+    // the true value would, which is larger than any number. (In
+    // PairsBesideFaces, an infinite one only means that a pair stays.)
     constexpr float Roundings = 128.0f;
     constexpr float ReachTolerance = 1.0001f;
-    const V8F squared01 = Dot(edge01, edge01);
-    const V8F squared02 = Dot(edge02, edge02);
+    constexpr float LargestMargin = 1.0e8f;
+    const Vec3x8 &corner = vertices[0u];
+    const V8F squared01 = RoughDot(edge01, edge01);
+    const V8F squared02 = RoughDot(edge02, edge02);
     const Vec3x8 edge12 = Subtract(vertices[2u], vertices[1u]);
-    const V8F squared12 = Dot(edge12, edge12);
+    const V8F squared12 = RoughDot(edge12, edge12);
+    const V8F squaredEdges = V8_add_ps(squared01, squared02);
     const V8F margin = V8_mul_ps(
-            V8_add_ps(V8_add_ps(one, Dot(corner, corner)),
-                      V8_add_ps(squared01, squared02)),
+            V8_add_ps(V8_add_ps(one, RoughDot(corner, corner)), squaredEdges),
             V8_set1_ps(Roundings * std::numeric_limits<float>::epsilon()));
-    const Vec3x8 across = Cross(corner, triangleNormal);
-    const V8F over01 = Dot(edge01, across);
-    const V8F under20 = Dot(edge02, across);
+    // From here on times the length.
+    const V8F longMargin = V8_mul_ps(margin, normalLength);
+    const Vec3x8 across = RoughCross(corner, longNormal);
+    const V8F over01 = RoughDot(edge01, across);
+    const V8F under20 = RoughDot(edge02, across);
     const V8F over20 = V8_xor_ps(under20, sign);
-    const V8F over12 = V8_sub_ps(
-            V8_sub_ps(under20, over01),
-            V8_mul_ps(normalLengthSquared, inverseNormalLength));
-    const V8F lowest = V8_xor_ps(margin, sign);
+    const V8F over12 =
+            V8_sub_ps(V8_sub_ps(under20, over01), normalLengthSquared);
+    const V8F lowest = V8_xor_ps(longMargin, sign);
     const V8F inside01 = V8_cmp_ps(over01, lowest, _CMP_LT_OQ);
     const V8F inside12 = V8_cmp_ps(over12, lowest, _CMP_LT_OQ);
-    const V8F inside20 = V8_cmp_ps(over20, lowest, _CMP_LT_OQ);
-    const V8F squaredReach =
-            V8_sub_ps(one, V8_mul_ps(planeDistance, planeDistance));
-    const V8F fartherReach =
-            V8_mul_ps(squaredReach, V8_set1_ps(ReachTolerance));
+    const V8F inside20 = V8_cmp_ps(longMargin, under20, _CMP_LT_OQ);
     // The collision takes shorter edges as they are, and says so itself.
-    const V8F haveDirections = V8_cmp_ps(
-            V8_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared),
-            V8_min_ps(V8_min_ps(squared01, squared12), squared02),
-            _CMP_LT_OQ);
+    const V8F haveDirections = And(
+            V8_cmp_ps(
+                    V8_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared *
+                               ReachTolerance),
+                    V8_min_ps(V8_min_ps(squared01, squared12), squared02),
+                    _CMP_LT_OQ),
+            V8_cmp_ps(margin, V8_set1_ps(LargestMargin), _CMP_LT_OQ));
     // The first edge that a lane is not inside of settles it.
-    const V8F insideAll = And(And(inside01, inside12), inside20);
-    const V8F settledBeyond = Or(
-            IsBeyond(over01, margin, fartherReach, squared01),
-            And(inside01,
-                Or(IsBeyond(over12, margin, fartherReach, squared12),
-                   And(inside12,
-                       IsBeyond(over20, margin, fartherReach, squared02)))));
-    const V8F settled = And(haveDirections, Or(insideAll, settledBeyond));
+    const V8F inside0112 = And(inside01, inside12);
+    const V8F insideAll = And(inside0112, inside20);
+    const V8F first12 = AndNot(inside12, inside01);
+    const V8F over = Select(inside0112, over20,
+                            Select(first12, over12, over01));
+    const V8F squaredLength = Select(
+            inside0112, squared02, Select(first12, squared12, squared01));
+    // The way over the edge, less the margin, and what it is compared with but
+    // for the reach.
+    const V8F surelyOver =
+            V8_max_ps(V8_sub_ps(over, longMargin), zero);
+    const V8F surelyOverSquared = V8_mul_ps(surelyOver, surelyOver);
+    const V8F squaredScale = V8_mul_ps(squaredLength, normalLengthSquared);
+    const V8F largestInverse = PickLanes(setup.largestInverse, lanes);
+    const V8F room = V8_fmadd_ps(
+            V8_set1_ps(mesh.hierarchy.pointMargin), largestInverse,
+            PickLanes(setup.turnRoom, lanes));
 
-    const Vec3x8 projectedPoint = Add(
-            ZeroVector(),
-            Scale(triangleNormal, V8_xor_ps(planeDistance, sign)));
+    const Vec3x8 triangleNormal = Scale(longNormal, inverseNormalLength);
+    const V8F planeDistance = Dot(Negate(corner), triangleNormal);
+    const V8F remaining = And(
+            usableNormal,
+            And(V8_cmp_ps(one, planeDistance, _CMP_NLT_UQ),
+                V8_cmp_ps(planeDistance, zero, _CMP_NLT_UQ)));
+    const V8F squaredReach =
+            V8_fnmadd_ps(planeDistance, planeDistance, one);
+    const V8F settled = And(
+            haveDirections,
+            Or(insideAll,
+               V8_cmp_ps(
+                       V8_mul_ps(V8_mul_ps(squaredReach,
+                                           V8_set1_ps(ReachTolerance)),
+                                 squaredScale),
+                       surelyOverSquared,
+                       _CMP_LT_OQ)));
+
+    Vec3x8 projectedPoint =
+            Scale(triangleNormal, V8_xor_ps(planeDistance, sign));
+    if constexpr (Turn::SeesSignsOfZeros) {
+        projectedPoint = Add(ZeroVector(), projectedPoint);
+    }
     Vec3x8 contactPoint = projectedPoint;
     Vec3x8 normalUnit = triangleNormal;
     V8F separationAlongNormal = V8_sub_ps(planeDistance, one);
@@ -1107,12 +1201,20 @@ FV_PACKET_INLINE void CollidePairs(
     // least. The point margin has room for the rounding of P's place in the
     // mesh, too, and the lane's for a rotation whose inverse is not quite its
     // transpose. No lane that is more than turned is ever sure.
-    const V8F tilt = V8_max_ps(Abs(Dot(triangleNormal, edge01)),
-                               Abs(Dot(triangleNormal, edge02)));
-    const V8F largestInverse = PickLanes(setup.largestInverse, lanes);
-    const V8F room = V8_add_ps(
-            PickLanes(setup.turnRoom, lanes),
-            V8_mul_ps(V8_set1_ps(mesh.hierarchy.pointMargin), largestInverse));
+    //
+    // The tilt: each part of Cross(a, b) is off by at most 2.1 u of the sum of
+    // its two products' sizes, all together by 2.1 sqrt(2) u |a| |b|. Its
+    // product with a or b would be zero, so the normal's, which is shorter by
+    // the length, is at most 3.1 u |a| |b| / length, and three more u for the
+    // rounding of the normal and of the edges, all times the longer edge. With
+    // q = |a|^2 + |b|^2, |a| |b| is at most q / 2, and the longer edge at most
+    // sqrt(q), so no more than 32 + q / 128. That is less than
+    // 2 u (32 + q / 128) (2 + q / length).
+    constexpr float UnitRoundoff = std::numeric_limits<float>::epsilon() / 2.0f;
+    const V8F tilt = V8_mul_ps(
+            V8_fmadd_ps(squaredEdges, V8_set1_ps(UnitRoundoff / 64.0f),
+                        V8_set1_ps(UnitRoundoff * 64.0f)),
+            V8_fmadd_ps(squaredEdges, inverseNormalLength, V8_set1_ps(2.0f)));
     const V8F farthest = V8_sub_ps(one, V8_add_ps(tilt, room));
 
     std::uint32_t asked = Bits(remaining) & pairMask;
@@ -1126,37 +1228,57 @@ FV_PACKET_INLINE void CollidePairs(
     if (asked != 0u) {
         // Of these, most are outside of the first edge that they are not inside
         // of, and in reach of it.
-        const V8F first12 = AndNot(inside12, inside01);
-        const V8F first20 = AndNot(inside20, And(inside01, inside12));
-        const V8F over = Select(first20, over20, Select(first12, over12, over01));
-        const V8F squaredLength = Select(
-                first20, squared02, Select(first12, squared12, squared01));
-        const V8F farther = V8_add_ps(over, margin);
-        const std::uint32_t outside = asked &
+        const V8F first20 = inside0112;
+        const V8F farther = V8_add_ps(over, longMargin);
+        std::uint32_t outside = asked &
                 Bits(And(And(haveDirections,
-                             V8_cmp_ps(margin, over, _CMP_LT_OQ)),
+                             V8_cmp_ps(longMargin, over, _CMP_LT_OQ)),
                          V8_cmp_ps(
                                  V8_mul_ps(farther, farther),
                                  V8_mul_ps(
                                          V8_mul_ps(squaredReach,
                                                    V8_set1_ps(2.0f -
                                                               ReachTolerance)),
-                                         squaredLength),
+                                         squaredScale),
                                  _CMP_LT_OQ)));
         const Vec3x8 edgeStart = Select(
                 first20, vertices[2u],
                 Select(first12, vertices[1u], vertices[0u]));
-        const FirstEdge firstEdge = {
-            Subtract(projectedPoint, edgeStart),
-            Select(first20, Negate(edge02), Select(first12, edge12, edge01)),
-            squaredLength,
-            over,
-            margin,
-        };
-        asked &= ~PairsBesideFaces(
-                pairs, triangleNormal, planeDistance, squaredReach,
-                inverseRadii, largestInverse, firstEdge, outside,
-                faceBits & sureBits);
+        const Vec3x8 edgeEnd = Select(
+                first20, vertices[0u],
+                Select(first12, vertices[2u], vertices[1u]));
+        const Vec3x8 along =
+                Select(first20, Negate(edge02), Select(first12, edge12, edge01));
+        const V8F way = Dot(Subtract(projectedPoint, edgeStart), along);
+        // About half of them are surely beyond one of its ends (the margin holds
+        // for this product, too, which is made of the same sizes). That end is
+        // all that they may touch then, and it is farther than they reach.
+        const V8F farEnd = V8_set1_ps(ReachTolerance);
+        const V8F isApart = Or(
+                And(V8_cmp_ps(V8_add_ps(way, margin), zero, _CMP_LT_OQ),
+                    V8_cmp_ps(farEnd, RoughDot(edgeStart, edgeStart),
+                              _CMP_LT_OQ)),
+                And(V8_cmp_ps(squaredLength, V8_sub_ps(way, margin),
+                              _CMP_LT_OQ),
+                    V8_cmp_ps(farEnd, RoughDot(edgeEnd, edgeEnd),
+                              _CMP_LT_OQ)));
+        const std::uint32_t apart = outside & Bits(isApart);
+        outside &= ~apart;
+        asked &= ~apart;
+        // That takes two triangles for a lane.
+        if constexpr (std::is_same_v<Pairs, PacketPairs>) {
+            const FirstEdge firstEdge = {
+                along,
+                squaredLength,
+                way,
+                V8_mul_ps(over, inverseNormalLength),
+                margin,
+            };
+            asked &= ~PairsBesideFaces(
+                    pairs, triangleNormal, planeDistance, squaredReach,
+                    inverseRadii, largestInverse, firstEdge, outside,
+                    faceBits & sureBits);
+        }
         if (asked != 0u) {
             EdgePairs edges;
             edges.vertices[0u] = vertices[0u];
@@ -1166,20 +1288,18 @@ FV_PACKET_INLINE void CollidePairs(
             edges.projectedPoint = projectedPoint;
             edges.planeDistance = planeDistance;
             if ((asked & ~outside) == 0u) {
-                CollideOneEdge(
-                        edgeStart,
-                        Select(first20, vertices[0u],
-                               Select(first12, vertices[2u], vertices[1u])),
-                        MaskForBits(asked), edges);
+                CollideOneEdge(edgeStart, edgeEnd, MaskForBits(asked), edges);
                 sureBits = Bits(V8_cmp_ps(edges.distance, farthest,
                                           _CMP_LT_OQ));
             } else {
+                // The lanes settled before touch the face there, too, and
+                // are sure of their box as before; the others are not.
+                sureBits &= faceBits;
                 edges.remaining = MaskForBits(asked | faceBits);
                 CollideEdges(edges);
                 faceBits = Bits(And(
                         edges.remaining,
                         V8_cmp_ps(zero, planeDistance, _CMP_LT_OQ)));
-                sureBits = 0u;
             }
             contactPoint = edges.contactPoint;
             normalUnit = edges.normalUnit;
@@ -1189,7 +1309,9 @@ FV_PACKET_INLINE void CollidePairs(
     }
     if (__builtin_expect((hitBits & ~sureBits) != 0u, 0)) {
         hitBits = (hitBits & sureBits) |
-                PairsMeetingBoxes(setup, mesh, pairs, hitBits & ~sureBits);
+                PairsMeetingBoxes(setup, mesh,
+                                  {pairs.lanes, pairs.cells, pairs.triangles},
+                                  hitBits & ~sureBits);
     }
     packet->hits = hitBits;
     packet->faces = faceBits & hitBits;
@@ -1197,47 +1319,35 @@ FV_PACKET_INLINE void CollidePairs(
         return;
     }
 
-    Vec3x8 point = contactPoint;
-    Vec3x8 normal = normalUnit;
-    Vec3x8 separation = Scale(triangleNormal, separationAlongNormal);
-    turn.ToWorld(
-            toMesh.rotation,
-            TransformDirection(toMesh.rotation, Negate(meshPlace)),
-            radii, inverseRadii, &point, &normal, &separation);
-    const V8F squaredLength = Dot(normal, normal);
-    // Those too short stay as they are.
-    normal = Scale(
-            normal,
-            V8_div_ps(
-                    one,
-                    V8_sqrt_ps(Select(
-                            V8_cmp_ps(
-                                    V8_set1_ps(PhysicsTolerance::
-                                                SurfaceDirectionLengthSquared),
-                                    squaredLength,
-                                    _CMP_LT_OQ),
-                            squaredLength,
-                            one))));
+    const Vec3x8 point = TransformPoint(toWorld.point, contactPoint);
+    Vec3x8 normal = TransformDirection(toWorld.normal, normalUnit);
+    const Vec3x8 separation = TransformDirection(
+            toWorld.point.rotation, Scale(triangleNormal, separationAlongNormal));
+    const V8F squaredNormal = Dot(normal, normal);
+    V8F inverseLength = V8_div_ps(one, V8_sqrt_ps(squaredNormal));
+    // Those too short stay as they are. There are none, and the root does not
+    // wait to know it.
+    const V8F isLong = V8_cmp_ps(
+            V8_set1_ps(PhysicsTolerance::SurfaceDirectionLengthSquared),
+            squaredNormal,
+            _CMP_LT_OQ);
+    if (__builtin_expect((hitBits & ~Bits(isLong)) != 0u, 0)) {
+        inverseLength = Select(isLong, inverseLength, one);
+    }
+    normal = Scale(normal, inverseLength);
 
-    static_assert(offsetof(GmCollision, impulseNormal) == 12u &&
-                  offsetof(GmCollision, contactPoint) == 24u &&
-                  offsetof(GmCollision, localMaterialA) == 36u &&
-                  offsetof(GmCollision, localMaterialB) == 38u &&
-                  offsetof(GmCollision, materialA) == 40u &&
-                  offsetof(GmCollision, sphereMergePrimary) == 42u &&
-                  offsetof(GmCollision, extraNegated) == 44u);
-    constexpr int IsPrimary = 1 << 16;
-    const V8F localMaterials =
-            Or(PickMaterials(owners.localMaterials, lanes), materials);
-    const V8F surfaceMaterials = Or(
-            PickMaterials(owners.surfaceMaterials, lanes),
-            And(MaskForBits(packet->faces),
-                V8_castsi256_ps(V8_set1_epi32(IsPrimary))));
-    StoreFour(separation.x, separation.y, separation.z, normal.x, 0u, packet);
-    StoreFour(normal.y, normal.z, point.x, point.y, 4u, packet);
-    StoreFour(point.z, localMaterials, surfaceMaterials, triangleNormal.x, 8u,
-              packet);
-    StoreFour(triangleNormal.y, triangleNormal.z, zero, zero, 12u, packet);
+    StoreColumns(separation, packet->separation);
+    StoreColumns(normal, packet->impulseNormal);
+    StoreColumns(point, packet->contactPoint);
+    StoreColumns(triangleNormal, packet->extraNegated);
+    V8_store_ps(reinterpret_cast<float *>(packet->localMaterials),
+                Or(PickMaterials(owners.localMaterials, lanes), materials));
+    V8_store_ps(reinterpret_cast<float *>(packet->surfaceMaterials),
+                Or(PickMaterials(owners.surfaceMaterials, lanes),
+                   And(MaskForBits(packet->faces),
+                       V8_castsi256_ps(V8_set1_epi32(static_cast<int>(
+                               OptimizedCpuPassContacts::Packet::
+                                       IsPrimary))))));
 }
 
 // The lanes of these pairs, given each pair's as a bit in a byte.
@@ -1253,6 +1363,28 @@ FV_PACKET_INLINE std::uint32_t LanesOfPairs(
     bits |= bits >> 16u;
     bits |= bits >> 8u;
     return static_cast<std::uint32_t>(bits) & 0xffu;
+}
+
+// The packet that CollidePairs has filled goes to the others, if there are hits.
+FV_PACKET_INLINE void KeepHits(
+        std::uint64_t lanes,
+        std::uint64_t laneBits,
+        std::uint32_t hitLanes,
+        const OptimizedCpuPacketContactOwners &owners,
+        OptimizedCpuPassContacts *contacts,
+        OptimizedCpuPassContacts::Packet *packet) {
+    if (packet->hits == 0u) {
+        return;
+    }
+    std::memcpy(packet->lanes, &lanes, PacketWidth);
+    packet->isInRows = false;
+    packet->laneBits = laneBits;
+    packet->hitLanes = hitLanes;
+    packet->staticCorpus = owners.staticCorpus;
+    packet->groupPair = owners.groupPair;
+    packet->staticTree = owners.staticTree;
+    packet->staticSurface = owners.staticSurface;
+    contacts->Keep();
 }
 
 // The packet against the triangles of these cells. A lane reaches a triangle
@@ -1276,6 +1408,36 @@ FV_PACKET_TARGET __attribute__((noinline)) std::uint32_t RunPairs(
         return value;
     };
     std::array<u32, PacketWidth * 3u> cells;
+    // Half of the time there are one or two triangles, and no lane has both. Then
+    // the lanes stay where they are, and nothing about them waits for who meets
+    // what. That a lane's contacts come in the order of the triangles is all that
+    // merging asks of a packet, and a lane has one here.
+    const OptimizedCpuPacketTriangle &last = candidates[candidateCount - 1u];
+    const std::uint32_t firstLanes = candidates[0u].laneMask & activeMask;
+    const std::uint32_t lastLanes = last.laneMask & activeMask;
+    if (static_cast<int>(candidateCount <= 2u) &
+        (static_cast<int>(candidateCount == 1u) |
+         static_cast<int>((firstLanes & lastLanes) == 0u))) {
+        const std::uint32_t taken = firstLanes | lastLanes;
+        if (taken == 0u) {
+            return 0u;
+        }
+        const LanesInPlace pairs = {
+            0x0706050403020100u, cells.data(), mesh.hierarchy.packetTriangles,
+            candidates[0u].cellIndex, last.cellIndex, lastLanes};
+        V8_storeu_ps(reinterpret_cast<float *>(cells.data()),
+                     Select(MaskForBits(lastLanes),
+                            V8_castsi256_ps(V8_set1_epi32(
+                                    static_cast<int>(pairs.second))),
+                            V8_castsi256_ps(V8_set1_epi32(
+                                    static_cast<int>(pairs.first)))));
+        OptimizedCpuPassContacts::Packet &packet = contacts->Next(owners);
+        CollidePairs<Turn>(setup, mesh, pairs, InPlace{}, taken, owners,
+                           &packet);
+        KeepHits(pairs.lanes, 0x8040201008040201u, packet.hits, owners, contacts,
+                 &packet);
+        return packet.hits;
+    }
     const auto addCells = [&](std::size_t first, u32 cell) {
         for (std::size_t pair = 0u; pair < PacketWidth; ++pair) {
             cells[first + pair] = cell;
@@ -1308,16 +1470,12 @@ FV_PACKET_TARGET __attribute__((noinline)) std::uint32_t RunPairs(
         const PacketPairs pairs = {
             lanes, cells.data(), mesh.hierarchy.packetTriangles};
         OptimizedCpuPassContacts::Packet &packet = contacts->Next(owners);
-        CollidePairs<Turn>(setup, mesh, pairs, pairMask, owners, &packet);
+        CollidePairs<Turn>(setup, mesh, pairs, V8_lanes_epi32(lanes), pairMask,
+                           owners, &packet);
         if (packet.hits != 0u) {
-            std::memcpy(packet.lanes, &lanes, PacketWidth);
-            packet.laneBits = laneBits;
-            packet.hitLanes = LanesOfPairs(packet.hits, laneBits);
-            hitLanes |= packet.hitLanes;
-            packet.staticCorpus = owners.staticCorpus;
-            packet.staticTree = owners.staticTree;
-            packet.staticSurface = owners.staticSurface;
-            contacts->Keep();
+            const std::uint32_t there = LanesOfPairs(packet.hits, laneBits);
+            hitLanes |= there;
+            KeepHits(lanes, laneBits, there, owners, contacts, &packet);
         }
         if (count > PacketWidth) {
             // What the last triangle has beyond this packet.
@@ -1346,6 +1504,9 @@ FV_PACKET_TARGET std::uint32_t RunPacketTriangles(
         std::size_t candidateCount,
         const OptimizedCpuPacketContactOwners &owners,
         OptimizedCpuPassContacts *contacts) noexcept {
+    if (candidateCount == 0u) {
+        return 0u;
+    }
     if (mesh.turn.kind != OptimizedCpuMeshTurn::Kind::Other &&
         RotationsHaveNoZeros(setup, activeMask)) {
         return mesh.turn.kind == OptimizedCpuMeshTurn::Kind::Straight

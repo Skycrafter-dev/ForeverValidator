@@ -353,31 +353,73 @@ void CTrackManiaRace::TriggerWaypoint(u32 raceBlockId) {
     }
 }
 
-void CTrackManiaRace::OnCheckpointContact(
+CGameCtnBlock *CTrackManiaRace::TouchedBlock(
         CHmsItem &item,
-        CHmsPhysicalContact &contact) {
+        const CHmsPhysicalContact &contact) {
     if (contact.peer == nullptr || contact.peer->Item() == nullptr) {
-        return;
+        return nullptr;
     }
 
     CSceneMobil *itemMobil = item.SceneMobilOwner();
     if (itemMobil == nullptr) {
-        return;
+        return nullptr;
     }
 
     CGameCtnBlock *block = GetBlockFromCheckpointMobil(itemMobil);
     if (block == nullptr || block->BlockInfoRef() == nullptr ||
         block->BlockInfoRef()->RaceRole() == BlockRaceRole::None) {
-        return;
+        return nullptr;
     }
 
     CTrackManiaPlayer *contactPlayer =
             GetPlayerFromMobil(contact.peer->Item()->SceneMobilOwner());
     if (contactPlayer == nullptr || contactPlayer != GetPlayingPlayer()) {
-        return;
+        return nullptr;
     }
+    return block;
+}
 
-    PassBlock(*block);
+void CTrackManiaRace::OnCheckpointContact(
+        CHmsItem &item,
+        CHmsPhysicalContact &contact) {
+    if (CGameCtnBlock *const block = TouchedBlock(item, contact)) {
+        PassBlock(*block);
+    }
+}
+
+bool CTrackManiaRace::PassingCounts(const CGameCtnBlock &block) const {
+    const CGameCtnBlockInfo &info = *block.BlockInfoRef();
+    switch (info.RaceRole()) {
+    case BlockRaceRole::FinishLine:
+    case BlockRaceRole::StartFinishLine:
+        return !IsOver() && progress_.currentLapCheckpointCount >=
+                                    progress_.requiredCheckpointCount;
+    case BlockRaceRole::Checkpoint: {
+        if (info.RespawnUsesCurrentTransform()) {
+            return true;
+        }
+        const std::optional<u32> slot =
+                checkpointCourse != nullptr
+                        ? checkpointCourse->CheckpointSlotForBlock(&block)
+                        : std::nullopt;
+        return slot.has_value() && *slot < checkpointSlotsPassed_.size() &&
+               checkpointSlotsPassed_[*slot] == 0u;
+    }
+    default:
+        return false;
+    }
+}
+
+bool CTrackManiaRace::OnlyNoteCheckpointContact(
+        CHmsItem &item,
+        CHmsPhysicalContact &contact) {
+    if (CGameCtnBlock *const block = TouchedBlock(item, contact)) {
+        if (PassingCounts(*block)) {
+            return false;
+        }
+        PassBlock(*block);
+    }
+    return true;
 }
 
 CTrackManiaRace::RuntimeClone

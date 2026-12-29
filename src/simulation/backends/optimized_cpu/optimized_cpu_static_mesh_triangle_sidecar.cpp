@@ -267,6 +267,37 @@ double FarthestOutside(
     return outside;
 }
 
+OptimizedCpuStaticMeshSphereTriangle SphereTriangleOf(
+        const OptimizedCpuStaticMeshTriangleData &triangle,
+        const GmBoxAligned &box) noexcept {
+    using Rows = OptimizedCpuStaticMeshSphereTriangle;
+    Rows result;
+    const auto fill = [&result](std::size_t first, std::size_t place,
+                                const GmVec3 &value) {
+        result.rows[first][place] = value.x;
+        result.rows[first + 1u][place] = value.y;
+        result.rows[first + 2u][place] = value.z;
+    };
+    for (std::size_t edge = 0u; edge < 3u; ++edge) {
+        fill(Rows::Starts, edge, triangle.vertices[edge]);
+        fill(Rows::Normals, edge, triangle.edgeNormals[edge]);
+    }
+    fill(Rows::Starts, 3u, triangle.vertices[0u]);
+    fill(Rows::Normals, 3u, triangle.normal);
+    float (&center)[4u] = result.rows[Rows::BoxCenter];
+    center[0u] = box.center.x;
+    const u32 material = static_cast<u32>(triangle.material.Index()) << 16u;
+    std::memcpy(&center[1u], &material, sizeof(material));
+    center[2u] = box.center.y;
+    center[3u] = box.center.z;
+    float (&half)[4u] = result.rows[Rows::BoxHalf];
+    half[0u] = box.halfExtents.x;
+    half[1u] = std::numeric_limits<float>::max();
+    half[2u] = box.halfExtents.y;
+    half[3u] = box.halfExtents.z;
+    return result;
+}
+
 std::vector<OptimizedCpuStaticMeshSiblingGroup> BuildSiblingGroups(
         const std::vector<GmMeshOctreeCell> &cells) {
     using Group = OptimizedCpuStaticMeshSiblingGroup;
@@ -551,7 +582,10 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         }
 
         rebuilt.packetTriangles_.resize(cells.size());
+        rebuilt.sphereTriangles_.resize(cells.size());
         double outside = 0.0;
+        double farthestCorner = 0.0;
+        double longestEdge = 0.0;
         for (std::size_t cellIndex = 0u;
              cellIndex < cells.size();
              ++cellIndex) {
@@ -565,17 +599,48 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
                 static_cast<u32>(triangle.material.Index()) << 16u,
                 cells[cellIndex].Bounds(),
             };
+            rebuilt.sphereTriangles_[cellIndex] =
+                    SphereTriangleOf(triangle, cells[cellIndex].Bounds());
             outside = std::max(
                     outside,
                     FarthestOutside(triangle, cells[cellIndex].Bounds()));
+            for (u32 corner = 0u; corner < 3u; ++corner) {
+                const GmVec3 &from = triangle.vertices[corner];
+                const GmVec3 &to = triangle.vertices[(corner + 1u) % 3u];
+                const double x = from.x;
+                const double y = from.y;
+                const double z = from.z;
+                farthestCorner = std::max(farthestCorner, std::hypot(x, y, z));
+                longestEdge = std::max(
+                        longestEdge, std::hypot(to.x - x, to.y - y, to.z - z));
+            }
         }
-        // The tests' own roundings are three of the sizes of the boxes; the
-        // collision's places of the corners are off by less than 20 of the
-        // coordinates.
+        // What the collision and the tests round, with u half of the epsilon.
+        //
+        // The collision brings a corner v to the lane's axes as R^T v - R^T T,
+        // T being the lane's place in the mesh and R its rotation there, both as
+        // the tests have them. Each part of the two products is a sum of three,
+        // and their factors and the whole are scaled by the inverse radius, which
+        // is 4 u of the sum of the sizes at most, together 4 sqrt(3) u |v|
+        // and 4 sqrt(3) u |T| in length. The difference takes one u of its
+        // length more. That the inverse radius itself is rounded stretches all of
+        // the lane alike, by u. T is no farther than the farthest corner and the
+        // radius. So the corner is off by 16 u of the farthest corner's
+        // distance, and as turning back is no longer, so is each coordinate.
+        //
+        // The distance of the plane is that of a corner no farther from the lane
+        // than the longest edge and the radius, off by 3 sqrt(3) u of it.
+        //
+        // The tests' sums round twice, by u of the boxes' sizes. What is off by
+        // some u of the radius is less than the room for rotations has to spare
+        // (OptimizedCpuPacketTurnSkew).
         rebuilt.pointMargin_ =
-                static_cast<float>(outside * 1.001) +
+                static_cast<float>(
+                        outside * 1.001 +
+                        (8.0 * farthestCorner + 3.0 * longestEdge) *
+                                std::numeric_limits<float>::epsilon()) +
                 ParentMarginOf(cells, traversalDepths, maximumTraversalDepth,
-                               24.0);
+                               2.0);
 
         rebuilt.siblingGroups_ = BuildSiblingGroups(cells);
         std::vector<OptimizedCpuNearBoxTree::Entry> nearBoxes;
@@ -626,6 +691,7 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     parentCells_.clear();
     packetCells_.clear();
     packetTriangles_.clear();
+    sphereTriangles_.clear();
     siblingGroups_.clear();
     nearTree_.Clear();
     nearTriangles_.clear();

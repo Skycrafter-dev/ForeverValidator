@@ -106,6 +106,8 @@ public:
     int IsAbsorbContactEnabled(void) const;
     int ArePhysicsUpdatesEnabled(void) const;
     virtual void AbsorbContact(CHmsPhysicalContact &contact);
+    // As CHmsItem::CCallbackAbsorbContact's.
+    virtual bool OnlyNoteContact(CHmsPhysicalContact &contact);
     virtual void VehicleBlockSpeedSet(int isBlocked);
     virtual void VehicleBlockSpeed2Set(int isBlocked);
     virtual void VehicleReset(void);

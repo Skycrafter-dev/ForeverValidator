@@ -15,12 +15,21 @@ public:
     virtual void OnCheckpointContact(
             CHmsItem &triggerItem,
             CHmsPhysicalContact &contact) = 0;
+    // As CHmsItem::CCallbackAbsorbContact's.
+    virtual bool OnlyNoteCheckpointContact(
+            CHmsItem &triggerItem,
+            CHmsPhysicalContact &contact) {
+        (void)triggerItem;
+        (void)contact;
+        return false;
+    }
 };
 
 class CGameCtnReplayCheckpointMobil : public CSceneMobil {
 public:
     void SetContactObserver(ReplayCheckpointContactObserver *observer);
     void AbsorbContact(CHmsPhysicalContact &contact) override;
+    bool OnlyNoteContact(CHmsPhysicalContact &contact) override;
 
 private:
     ReplayCheckpointContactObserver *contactObserver = nullptr;

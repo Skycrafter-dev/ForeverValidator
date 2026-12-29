@@ -19,7 +19,10 @@ struct CHmsCollisionBuffer;
 struct CHmsCorpus;
 struct CHmsDyna;
 struct CPlugPhysicalParameters;
+struct CPlugSurface;
 struct CPlugTree;
+struct OptimizedCpuPacketContactOwners;
+class OptimizedCpuPassContacts;
 struct SHmsPhysicalCollision;
 
 namespace forevervalidator::simulation {
@@ -43,6 +46,10 @@ struct OptimizedCpuWheels3 {
 // a step is one pass over this block: the zone's force, the engine, the wheels,
 // the forces, the motion and the places, and after the search for contacts the
 // answer to them. Only what the search reads is written to the objects then.
+//
+// It knows two of the game's handling models: the geared drive of the Stadium,
+// Island, Coast and Bay cars, and the lateral one of the Snow, Desert and Rally
+// cars, which has no burnouts, no slides on dirt and no water.
 //
 // It takes the steps of an ordinary car. Step tells before it changes anything
 // that a step is another one; the caller then writes the car back with Leave,
@@ -71,6 +78,34 @@ struct OptimizedCpuFlatCar {
     bool Step(float dt);
     // After it.
     void Respond(CHmsCollisionBuffer &collisions, bool stepsFollow);
+    // The same for the contacts of a pass that are still in its packets. False,
+    // with nothing done, if they have to be merged into a buffer.
+    bool RespondToPass(const OptimizedCpuPassContacts &contacts,
+                       const OptimizedCpuPacketContactOwners &owners,
+                       bool stepsFollow);
+    // The car's place after Step.
+    const Columns &Rotation(void) const noexcept { return rotation_; }
+    const Vector &Position(void) const noexcept { return position_; }
+    // The wheels' heights in the car then, in the order of the trees of
+    // Stadium's car: the last two change places.
+    __m128 WheelHeights(void) const noexcept {
+        return _mm_shuffle_ps(wheelY_.all, wheelY_.all,
+                              _MM_SHUFFLE(2, 3, 1, 0));
+    }
+    // Whether these are where the wheels' trees are, in that order.
+    bool HasWheelsAt(const GmIso4 *const *places) const noexcept;
+    // The number of the wheel whose tree is there, in that order; none is -1.
+    int HeightOf(const GmIso4 *place) const noexcept;
+    // Whether nothing but those has changed of the shapes' places since the last
+    // search of the same tick said so.
+    bool ShapesStay(void) const noexcept { return shapesStay_; }
+    void SetShapesStay(void) noexcept { shapesStay_ = true; }
+    // The same for the empty space around the car, which needs no search.
+    bool ShapesStayInSpace(void) const noexcept { return shapesStayInSpace_; }
+    void SetShapesStayInSpace(void) noexcept { shapesStayInSpace_ = true; }
+    // Step leaves the car's place and that of the wheels' trees to itself. Who
+    // reads them, and all after the last step of a tick, needs this first.
+    void PublishPose(void);
     void Leave(void);
     void Return(void);
     // After the steps of a tick that is seen: the car's objects have it all, and
@@ -135,6 +170,14 @@ private:
     static constexpr std::size_t MaximumPending = 32u;
 
     enum class ShapeState : std::uint8_t { Unknown, Usable, Unusable };
+    // Which of its forms a step takes.
+    enum class StepForm : std::uint8_t {
+        GearedAvx512,
+        GearedAvx2,
+        GearedSse2,
+        LateralAvx2,
+        LateralSse2,
+    };
 
     // One number for each wheel.
     union alignas(16) Lanes {
@@ -186,13 +229,24 @@ private:
         const OptimizedCpuCompiledTuningCurve *source;
         OptimizedCpuCompiledTuningCurve::Piece piece;
     };
+    // The inputs above one number and up to another one.
+    struct Range {
+        float above;
+        float upTo;
+    };
 
     // What does not change while the car stays the same.
     struct Shape {
+        Lanes restX;
         Lanes restY;
+        Lanes restZ;
         Lanes pointX;
         Lanes pointY;
         Lanes pointZ;
+        // The same, each number four times.
+        float wideX[4u * WheelCount];
+        float wideY[4u * WheelCount];
+        float wideZ[4u * WheelCount];
         Lanes rollingRadius;
         Lanes front;
         __m128 restLast[WheelCount];
@@ -204,6 +258,14 @@ private:
         float waterReach;
         // The square of the least push that tilts the car.
         float leastPush;
+        float inverseForceDivisor;
+        // The squares of the speeds where the steering's assistance begins and
+        // where it is whole.
+        float assistLeastSquare;
+        float assistFullSquare;
+        // A car stands flat if the square of the upward part of its weight is
+        // more than this share of the whole's. Infinity if that never helps.
+        float slopeSquare;
         std::array<float, MaximumGears> gearRatio;
         std::array<float, MaximumGears> upshift;
         std::array<float, MaximumGears> downshift;
@@ -308,46 +370,95 @@ private:
         float speedAlongNormal;
     };
 
+    // What the wheels stand on, for the lateral model's engine and steering.
+    struct LateralGround {
+        Vector speed;
+        Vector spin;
+        Vector zoneForce;
+        __m128 material;
+        float maxSideFriction;
+        float slope;
+        float steerTorque;
+        float steerSlowdown;
+        float acceleration;
+        // Whether a wheel began to slip or still does.
+        bool slips;
+        // Whether the zeros decide about a torque's sign.
+        bool zerosCount;
+    };
+
+    template <bool IsLateral, bool IsWide>
     bool DoStep(float dt);
     bool StepWithSse2(float dt);
     bool StepWithAvx2(float dt);
-    void ExactTorques(const OptimizedCpuWheels3 &lever, __m128 pressure,
-                      Vector pushForce, std::uint32_t touching,
-                      Vector (&suspensionTorques)[4],
-                      Vector (&tiltTorques)[4]) const;
+    bool StepWithAvx512(float dt);
+    bool LateralStepWithSse2(float dt);
+    bool LateralStepWithAvx2(float dt);
+    bool StepAnotherWay(float dt);
+    float DriveLateral(const LateralGround &ground, Vector &force,
+                       Vector &torque, Vector &feedback);
+    struct ExactTorques {
+        GM_INLINE ExactTorques(const OptimizedCpuFlatCar &car,
+                               OptimizedCpuWheels3 lever, __m128 pressure,
+                               Vector pushForce, std::uint32_t touching);
+        Vector suspension[WheelCount];
+        Vector tilt[WheelCount];
+    };
+    void WorkOut(const OptimizedCpuWheels3 &lever, __m128 pressure,
+                 Vector pushForce, std::uint32_t touching,
+                 ExactTorques &out) const;
+    bool DoRespondToPass(const OptimizedCpuPassContacts &contacts,
+                         const OptimizedCpuPacketContactOwners &owners,
+                         bool stepsFollow);
+    bool RespondToPassWithSse2(const OptimizedCpuPassContacts &contacts,
+                               const OptimizedCpuPacketContactOwners &owners,
+                               bool stepsFollow);
+    bool RespondToPassWithAvx512(const OptimizedCpuPassContacts &contacts,
+                                 const OptimizedCpuPacketContactOwners &owners,
+                                 bool stepsFollow);
     void TurnInertia(void);
     void TurnAnyInertia(void);
     static float Evaluate(Curve &curve, float speed);
     bool BuildShape(void);
+    void ReadWheelSizes(void);
+    void ReadWheelSize(std::size_t index);
     void Load(void);
     void Store(void);
     void StoreBody(void);
     void StoreWheels(void);
     void StoreContact(std::size_t index);
-    void PublishPose(void);
+    void ShowWheels(CSceneVehicleCar &car);
     bool MayDrive(float speedZ) const;
-    bool HitBumps(void);
+    bool HitBumps(bool mayBurnOut);
+    bool HitBumpsTogether(std::uint32_t touching);
+    void MeasureBumpMasses(void);
     void CapSpeed(Vector &speed, float squared);
     void TakeBoost(void);
     void IntegrateEngine(float input, float dt, bool airborne);
+    void IntegrateLateralEngine(float input, float dt, bool airborne);
     static __m128 Evaluate(Curves4 &curves, __m128 input);
-    static __m128 Relocate(Curves4 &curves, __m128 input);
+    static __m128 Blend(const Curves4 &curves, __m128 input);
+    __m128 EvaluateAtSpeed(float speed, float &outSpeedKmh);
+    __m128 RelocateAtSpeed(float speedKmh);
+    static __m128 Relocate(Curves4 &curves, __m128 input, int here);
     Note &NextNote(void);
     void MakeRoomForNotes(void);
-    void MarkTickEnd(std::uint32_t marks);
+    void MarkTickEnd(std::uint32_t marks, float speed);
     void WorkOutNotes(void);
     static FrameView ViewOf(const CSceneVehicleCar &car);
     void StoreFrames(void);
     // Of the tick before the last one, with the last one's, or of the last one.
     void StoreFrame(const Frame &from, const Frame *next);
-    void SteerInAir(Vector spin, Vector &against);
+    void SteerInAir(Vector spin, Vector &against, bool isLateral);
     static float FreeWheelSpeed(float speed, const Note &note);
     bool IsNearWater(void) const;
-    static void GetSlopeAdherence(const CSceneVehicleCarTuning &tuning,
-                                  Vector normal,
-                                  float &outFirst,
-                                  float &outSecond);
+    bool StandsFlat(Vector weight) const;
+    static void WorkOutSlopeAdherence(const CSceneVehicleCarTuning &tuning,
+                                      Vector normal,
+                                      float &outFirst,
+                                      float &outSecond);
     bool RespondToStatic(const SHmsPhysicalCollision &collision);
+    bool OnlyNote(const SHmsPhysicalCollision &collision);
     void RespondToOther(const SHmsPhysicalCollision &collision);
     void Absorb(const CPlugTree *tree, const Contact &contact,
                 Vector &replacement);
@@ -359,6 +470,9 @@ private:
     static Vector SumWith(Vector replacement, Vector sum);
     void AddReplacement(Vector replacement);
     void WritePending(void);
+    // After the last step of a tick that is seen. Until the next step only those
+    // who ask for the car's objects can see the body's list.
+    void KeepPending(void) noexcept { pendingWaits_ = true; }
 
     // A body that does not move and has no handler of its own, while the car is
     // side A.
@@ -366,8 +480,8 @@ private:
         const CHmsCorpus *corpus;
         const void *pair;
     };
-    // What the last contacts were of and with, by their places in the buffer:
-    // mostly it is the same again.
+    // What the last contacts were of and with, by their places in the buffer, or
+    // by lane for those of a packet: mostly it is the same again.
     struct Guess {
         // The block itself when there is no guess.
         const void *tree;
@@ -378,28 +492,67 @@ private:
         EPlugSurfaceMaterialId material;
         // Minus the strength of an impulse from the material, less one.
         float restitution;
+        // Of a contact in a packet, what the peer and the material come from.
+        const CPlugSurface *surface;
+        std::uint32_t localMaterial;
     };
-    // What goes from contact to contact. The linear speed's lanes are z, x and
-    // y.
-    struct Moving {
+    struct Speeds {
         Vector linear;
+        Vector angular;
+    };
+    // What goes from contact to contact, but for the linear speed: the next
+    // contact waits for the angular one, which has to stay in a register.
+    struct Moving {
         Vector angular;
         Vector replacementSum;
         Vector impulses;
         Columns rotationZxy;
         Vector inverseMasses;
+        // What the last contact would make of the speeds, if it is past limits.
+        Speeds wanted;
         const Guess *lastWheel;
         std::uint32_t replacementCount;
         std::uint32_t wheelContacts;
     };
+    enum class Answer : std::uint8_t {
+        IsGiven,
+        // The impulse is, but for the speeds, which LimitSpeeds sets.
+        IsPastLimits,
+        // The guess for this place does not fit; nothing happened.
+        IsUnknown,
+        // Not one of a wheel that stands; nothing happened.
+        IsOther,
+    };
     void ForgetGuesses(void);
     bool IsPlainPeer(const SHmsPhysicalCollision &collision);
     bool GuessAgain(u32 place, const SHmsPhysicalCollision &collision);
-    Moving LoadMoving(void) const;
+    Moving LoadMoving(void);
     void StoreMoving(const Moving &moving);
-    void LimitSpeeds(Moving &moving, Vector linear, Vector angular) const;
-    bool RespondToWheel(const SHmsPhysicalCollision &collision, u32 place,
-                        Moving &moving);
+    void LimitSpeeds(const Vector &before, Speeds &after) const;
+    // A contact in the buffer, and one in a packet.
+    struct RecordedContact;
+    struct PassContact;
+    struct PassContactAnywhere;
+    void BeginAnswer(void);
+    void EndAnswer(bool stepsFollow);
+    template <typename AnyContact>
+    Answer RespondToWheel(const AnyContact &collision, Moving &moving);
+    // Of wheels' contacts.
+    template <typename ContactAt>
+    u32 AnswerWheels(const ContactAt &contactAt, u32 from, u32 count);
+    template <typename AnyContact, typename List, typename FirstOf>
+    bool RespondToList(const List &list, const FirstOf &firstOf,
+                       const OptimizedCpuPacketContactOwners &owners,
+                       bool stepsFollow);
+    template <typename AnyContact, typename List>
+    void RespondToRestOfList(const List &list, const unsigned char *places,
+                             u32 from,
+                             const OptimizedCpuPacketContactOwners &owners);
+    bool IsWheel(const CPlugTree *tree) const;
+    template <typename List>
+    bool RespondToListWithRows(const List &list,
+                               const OptimizedCpuPacketContactOwners &owners,
+                               bool stepsFollow);
     void RespondToRest(CHmsCollisionBuffer &collisions,
                        const unsigned char *places, u32 from, u32 count);
 
@@ -410,6 +563,8 @@ private:
     Vector force_;
     Vector torque_;
     Vector correction_;
+    // The center of mass, turned as the car is; and where it is.
+    Vector turnedCenter_;
     Vector worldCenter_;
     Vector center_;
     Columns rotation_;
@@ -441,6 +596,13 @@ private:
     std::array<const CHmsCorpus *, WheelCount> peer_;
     std::array<std::uint32_t, WheelCount> sampleCount_;
     std::array<std::uint8_t, WheelCount> material_;
+    // What KeepTick wrote to the wheels last, and for how many ticks in a row it
+    // was that, up to two: then the wheels have it as their previous contact,
+    // too. Zero after anything else wrote there.
+    std::uint32_t shownTicks_ = 0u;
+    std::uint32_t shownTouching_ = 0u;
+    std::uint32_t shownSlipping_ = 0u;
+    std::array<std::uint8_t, WheelCount> shownMaterial_{};
     std::uint32_t touching_;
     std::uint32_t slipping_;
     std::uint32_t rejected_;
@@ -454,12 +616,19 @@ private:
     Lanes lateSideY_;
     bool lateUpwards_ = false;
     bool inertiaIsDiagonal_ = false;
-    bool hasAvx2_ = false;
+    StepForm stepForm_ = StepForm::GearedSse2;
+    bool hasAvx512_ = false;
+
+    // The linear speed while the wheels' contacts are answered. The lanes are z,
+    // x and y.
+    Vector linearZxy_;
 
     // The replacements of the last contacts.
     Vector replacementSum_;
     std::uint32_t replacementCount_;
     bool replacementsSummed_;
+    // Whether the body's list still lacks them.
+    bool pendingWaits_ = false;
     std::array<Vector, MaximumPending> pending_;
 
     const CHmsCorpus *knownPeer_;
@@ -467,6 +636,10 @@ private:
     bool knownSideA_;
     // The impulse of a wheel's contact needs no more than RespondToWheel does.
     bool plainWheels_ = false;
+    // The inverse mass that an impulse upwards at each wheel's rest finds, once
+    // a bumpy ground has asked for it.
+    bool hasBumpMasses_ = false;
+    Lanes bumpMasses_;
     // How far a wheel gives way. Below all numbers when it is without limit.
     float absorbMaximum_;
     // The diagonal of the inertia and the two scales of turned speeds in one.
@@ -476,6 +649,7 @@ private:
     Vector changeMost_;
     Vector linearMost_;
     Vector angularMost_;
+    float growthShare_;
     std::array<Guess, 8u> guesses_;
     std::array<Peer, 8u> peers_;
     std::uint32_t peerCount_ = 0u;
@@ -491,6 +665,10 @@ private:
     u32 tick_ = 0u;
     bool plainAngularScales_ = false;
     bool on_ = false;
+    // PublishPose has something to do.
+    bool poseWaits_ = false;
+    bool shapesStay_ = false;
+    bool shapesStayInSpace_ = false;
     bool stepped_ = false;
     // Whether the body's objects have the last step already.
     bool bodyStored_ = false;
@@ -516,9 +694,15 @@ private:
 
     Shape shape_;
     Curves4 speedCurves_;
+    // Where one look tells that all four may be read.
+    Range speedRange_ = {1.0f, 0.0f};
+    // The lateral model reads its own two curves here.
     Curve rollover_;
     Curves4 damperCurves_;
     std::array<Material, MaximumMaterials> materials_;
+    // The kinds and grips once more, for every number that a wheel may keep.
+    std::array<std::uint8_t, 256u> materialKind_;
+    std::array<float, 256u> materialGrip_;
 #else
     void Forget(void) noexcept {}
     void ForgetTick(void) noexcept {}

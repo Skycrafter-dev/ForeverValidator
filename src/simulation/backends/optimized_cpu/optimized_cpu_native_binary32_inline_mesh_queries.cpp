@@ -753,58 +753,86 @@ int RunInlineSphereMeshQuery(
     return hit;
 }
 
-bool RunInlineSphereTriangles(
-        const GmIso4 &sphereIso,
+// SInlineSphereMeshCollide::CollideTriangle and TransformSphereCollisionsToWorld
+// in one, without a buffer between them.
+bool RunInlineSphereTriangle(
+        const GmVec3 &worldCenter,
         const GmSurfSphere &sphere,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        const OptimizedCpuPacketTriangle *candidates,
-        std::size_t candidateCount,
-        std::uint32_t laneMask,
-        CGmCollisionBuffer &collisionBuffer) {
+        u32 cellIndex,
+        GmCollision *contact) {
     const float radius = sphere.radius;
-    const GmIso4 sphereToMesh = Compose(sphereIso, mesh.meshInverse);
-    const GmBoxAligned sphereBox = TransformBox(
-            {{0.0f, 0.0f, 0.0f}, {radius, radius, radius}}, sphereToMesh);
-    const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy =
-            mesh.hierarchy;
-    const u32 firstNew = collisionBuffer.GetCurrentCount();
-    bool hit = false;
-    for (std::size_t index = 0u; index < candidateCount; ++index) {
-        if ((candidates[index].laneMask & laneMask) == 0u) {
+    const GmVec3 center = TransformPoint(mesh.meshInverse, worldCenter);
+    const OptimizedCpuStaticMeshTriangleData &triangle =
+            mesh.triangles->TriangleAt(
+                    mesh.hierarchy.packetCells[cellIndex].triangleIndex);
+    const GmVec3 normal = triangle.normal;
+    const float planeDistance = SumProducts(
+            Subtract(center, triangle.vertices[0u]), normal);
+    if (radius < planeDistance || planeDistance < 0.0f) {
+        return false;
+    }
+    const float edgeReach = NativeBinary32PositiveSqrt(
+            radius * radius - planeDistance * planeDistance);
+    const GmVec3 foot = Add(center, Scale(normal, -planeDistance));
+
+    const auto keep = [&](const GmVec3 &impulseNormal,
+                          float separationAlongNormal,
+                          const GmVec3 &point,
+                          bool isPrimary) {
+        const GmMat3 &rotation = mesh.meshIso.rotation;
+        contact->impulseNormal = TransformDirection(rotation, impulseNormal);
+        contact->separation = TransformDirection(
+                rotation, Scale(normal, separationAlongNormal));
+        contact->contactPoint = TransformPoint(mesh.meshIso, point);
+        contact->localMaterialB = triangle.material;
+        contact->sphereMergePrimary = isPrimary;
+        contact->extraNegated = normal;
+    };
+    for (u32 edge = 0u; edge < 3u; ++edge) {
+        const GmVec3 start = triangle.vertices[edge];
+        const GmVec3 fromStart = Subtract(foot, start);
+        const GmVec3 across = triangle.edgeNormals[edge];
+        const float over = SumProducts(fromStart, across);
+        if (edgeReach < over) {
+            return false;
+        }
+        if (!(over > 0.0f)) {
             continue;
         }
-        u32 cellIndex = candidates[index].cellIndex;
-        const u32 triangleIndex =
-                hierarchy.packetCells[cellIndex].triangleIndex;
-        bool meets = BoundsIntersect(
-                sphereBox, hierarchy.packetCells[cellIndex].bounds);
-        while (meets && hierarchy.parents[cellIndex] != cellIndex) {
-            cellIndex = hierarchy.parents[cellIndex];
-            meets = BoundsIntersect(
-                    sphereBox, hierarchy.packetCells[cellIndex].bounds);
+        const GmVec3 along = triangle.edgeDirections[edge];
+        const GmVec3 end = triangle.vertices[edge == 2u ? 0u : edge + 1u];
+        GmVec3 point = start;
+        bool isCorner = true;
+        bool isEnd = false;
+        if (!(SumProducts(fromStart, along) < 0.0f)) {
+            isEnd = 0.0f < SumProducts(Subtract(foot, end), along);
+            isCorner = isEnd;
+            point = isEnd ? end : Add(foot, Scale(across, -over));
         }
-        if (!meets) {
-            continue;
+        const GmVec3 way = Subtract(center, point);
+        float squared = SumProducts(way, way);
+        if (isEnd) {
+            // As EmitEndpointBCollision: it takes the distance for its square.
+            squared = NativeBinary32PositiveSqrt(squared);
         }
-        const OptimizedCpuStaticMeshTriangleData &triangle =
-                mesh.triangles->TriangleAt(triangleIndex);
-        SInlineSphereMeshCollide triangleCollide = {
-            &collisionBuffer,
-            sphereToMesh.translation,
-            radius,
-            sphere.material,
-            triangle.normal,
-            triangle.material,
-        };
-        if (triangleCollide.CollideTriangle(triangle)) {
-            hit = true;
+        if ((isCorner && radius * radius < squared) ||
+            !((isCorner ? PhysicsTolerance::SurfaceDirectionLengthSquared
+                        : PhysicsTolerance::CollisionDistance) < squared)) {
+            return false;
         }
+        const float distance = NativeBinary32PositiveSqrt(squared);
+        const float inverse = 1.0f / distance;
+        keep(Scale(way, inverse),
+             SumProducts(Scale(way, (distance - radius) * inverse), normal),
+             point, false);
+        return true;
     }
-    if (hit) {
-        TransformSphereCollisionsToWorld(
-                collisionBuffer, firstNew, mesh.meshIso);
+    if (!(planeDistance > 0.0f)) {
+        return false;
     }
-    return hit;
+    keep(normal, planeDistance - radius, foot, true);
+    return true;
 }
 
 int RunInlineEllipsoidMeshQuery(
@@ -967,17 +995,13 @@ int GmCollision_Sphere_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
             collisionBuffer);
 }
 
-bool GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-        const GmIso4 &sphereIso,
+bool GmCollision_Sphere_Triangle_InlineMathOptimizedCpuNativeBinary32(
+        const GmVec3 &center,
         const GmSurfSphere &sphere,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        const OptimizedCpuPacketTriangle *triangles,
-        std::size_t triangleCount,
-        std::uint32_t laneMask,
-        CGmCollisionBuffer &collisionBuffer) {
-    return RunInlineSphereTriangles(
-            sphereIso, sphere, mesh, triangles, triangleCount, laneMask,
-            collisionBuffer);
+        u32 cellIndex,
+        GmCollision *contact) {
+    return RunInlineSphereTriangle(center, sphere, mesh, cellIndex, contact);
 }
 
 int GmCollision_Ellipsoid_Mesh_InlineMathOptimizedCpuNativeBinary32(
