@@ -13,15 +13,24 @@ public:
         GmBoxAligned bounds{};
     };
 
+    // What a query writes: the caller's, so that threads can share the tree.
+    struct Scratch {
+        std::vector<u32> candidates;
+        std::vector<u32> traversal;
+    };
+
     bool TryBuild(const std::vector<Entry> &entries,
                   std::size_t sourceCount) noexcept;
     void Clear(void) noexcept;
 
+    // The span is valid until the next query with the same scratch.
     bool CandidateSpanFor(
             const GmBoxAligned &query,
+            Scratch &scratch,
             OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
             noexcept;
-    bool OverlapsAny(const GmBoxAligned &query) const noexcept;
+    bool OverlapsAny(const GmBoxAligned &query,
+                     Scratch &scratch) const noexcept;
 
     bool IsAvailable(void) const noexcept {
         return !nodes_.empty();
@@ -45,6 +54,4 @@ private:
 
     std::vector<Primitive> primitives_;
     std::vector<Node> nodes_;
-    mutable std::vector<u32> candidateIndices_;
-    mutable std::vector<u32> traversalStack_;
 };

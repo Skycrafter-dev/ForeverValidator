@@ -756,6 +756,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
     set_tests_properties(forevervalidator-script-car-growth PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(forevervalidator-sandbox-copies-tests
+        tests/sandbox_copies_tests.cpp)
+    target_link_libraries(forevervalidator-sandbox-copies-tests PRIVATE
+        forevervalidator_native
+        forevervalidator_core
+        Threads::Threads)
+    forevervalidator_configure_target(forevervalidator-sandbox-copies-tests)
+    target_include_directories(forevervalidator-sandbox-copies-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-sandbox-copies
+             COMMAND forevervalidator-sandbox-copies-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
+    set_tests_properties(forevervalidator-sandbox-copies PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(forevervalidator-search-race-clips-tests
         tests/search_race_clips_tests.cpp)
     target_link_libraries(forevervalidator-search-race-clips-tests PRIVATE
@@ -789,7 +802,8 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     # (reads the game's random sequence after a load: an internal header)
     target_include_directories(forevervalidator-concurrent-load-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME forevervalidator-concurrent-load
-             COMMAND forevervalidator-concurrent-load-tests)
+             COMMAND forevervalidator-concurrent-load-tests
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays")
     set_tests_properties(forevervalidator-concurrent-load PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(forevervalidator-finish-time-tests

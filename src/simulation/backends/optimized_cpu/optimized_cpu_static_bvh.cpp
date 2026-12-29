@@ -178,8 +178,6 @@ bool OptimizedCpuStaticBvh::TryBuild(
         }
 
         rebuilt.nodes_.reserve(entries.size() * 2u);
-        rebuilt.candidateIndices_.reserve(entries.size());
-        rebuilt.traversalStack_.reserve(64u);
         rebuilt.BuildNode(
                 0u,
                 static_cast<u32>(rebuilt.primitives_.size()),
@@ -198,8 +196,6 @@ bool OptimizedCpuStaticBvh::TryBuild(
 void OptimizedCpuStaticBvh::Clear(void) noexcept {
     primitives_.clear();
     nodes_.clear();
-    candidateIndices_.clear();
-    traversalStack_.clear();
 }
 
 u32 OptimizedCpuStaticBvh::BuildNode(u32 begin, u32 end, u32 depth) {
@@ -358,6 +354,7 @@ u32 OptimizedCpuStaticBvh::BuildNode(u32 begin, u32 end, u32 depth) {
 
 bool OptimizedCpuStaticBvh::CandidateSpanFor(
         const GmBoxAligned &query,
+        Scratch &scratch,
         OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
         noexcept {
     if (result == nullptr || nodes_.empty() || !IsUsableBounds(query)) {
@@ -365,12 +362,12 @@ bool OptimizedCpuStaticBvh::CandidateSpanFor(
     }
 
     try {
-        candidateIndices_.clear();
-        traversalStack_.clear();
-        traversalStack_.push_back(0u);
-        while (!traversalStack_.empty()) {
-            const u32 nodeIndex = traversalStack_.back();
-            traversalStack_.pop_back();
+        scratch.candidates.clear();
+        scratch.traversal.clear();
+        scratch.traversal.push_back(0u);
+        while (!scratch.traversal.empty()) {
+            const u32 nodeIndex = scratch.traversal.back();
+            scratch.traversal.pop_back();
             const Node &node = nodes_[nodeIndex];
             if (!forevervalidator::simulation::
                         OptimizedCpuStaticBoundsOverlap(
@@ -385,30 +382,30 @@ bool OptimizedCpuStaticBvh::CandidateSpanFor(
                     if (forevervalidator::simulation::
                                 OptimizedCpuStaticBoundsOverlap(
                                         query, primitive.bounds)) {
-                        candidateIndices_.push_back(
+                        scratch.candidates.push_back(
                                 primitive.sourceIndex);
                     }
                 }
                 continue;
             }
-            traversalStack_.push_back(node.right);
-            traversalStack_.push_back(node.left);
+            scratch.traversal.push_back(node.right);
+            scratch.traversal.push_back(node.left);
         }
-        std::sort(candidateIndices_.begin(), candidateIndices_.end());
-        result->size = candidateIndices_.size();
+        std::sort(scratch.candidates.begin(), scratch.candidates.end());
+        result->size = scratch.candidates.size();
         result->data = result->size == 0u
                 ? nullptr
-                : candidateIndices_.data();
+                : scratch.candidates.data();
         return true;
     } catch (const std::bad_alloc &) {
-        candidateIndices_.clear();
-        traversalStack_.clear();
+        scratch.candidates.clear();
+        scratch.traversal.clear();
         return false;
     }
 }
 
 bool OptimizedCpuStaticBvh::OverlapsAny(
-        const GmBoxAligned &query) const noexcept {
+        const GmBoxAligned &query, Scratch &scratch) const noexcept {
     if (nodes_.empty()) {
         return false;
     }
@@ -417,11 +414,11 @@ bool OptimizedCpuStaticBvh::OverlapsAny(
     }
 
     try {
-        traversalStack_.clear();
-        traversalStack_.push_back(0u);
-        while (!traversalStack_.empty()) {
-            const u32 nodeIndex = traversalStack_.back();
-            traversalStack_.pop_back();
+        scratch.traversal.clear();
+        scratch.traversal.push_back(0u);
+        while (!scratch.traversal.empty()) {
+            const u32 nodeIndex = scratch.traversal.back();
+            scratch.traversal.pop_back();
             const Node &node = nodes_[nodeIndex];
             if (!forevervalidator::simulation::
                         OptimizedCpuStaticBoundsOverlap(
@@ -441,12 +438,12 @@ bool OptimizedCpuStaticBvh::OverlapsAny(
                 }
                 continue;
             }
-            traversalStack_.push_back(node.right);
-            traversalStack_.push_back(node.left);
+            scratch.traversal.push_back(node.right);
+            scratch.traversal.push_back(node.left);
         }
         return false;
     } catch (const std::bad_alloc &) {
-        traversalStack_.clear();
+        scratch.traversal.clear();
         return true;
     }
 }

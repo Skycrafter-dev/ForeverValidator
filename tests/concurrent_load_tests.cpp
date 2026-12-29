@@ -5,8 +5,12 @@
 // TSAN_OPTIONS=suppressions=tests/concurrent_load_tsan.supp (OpenSSL's own one-time init only).
 // Then copies of one loaded map (ClonePhysicsSandbox) run on other threads while the original runs.
 // And a map loaded again on a thread that loaded other maps before equals its first load.
-// FOREVERVALIDATOR_TEST_PACKS=<Packs folder> FOREVERVALIDATOR_TEST_REPLAYS=<a.Replay.Gbx>[:<b>...];
-// without them the test is skipped (77).
+//
+//   concurrent_load_tests FOLDER   the replays' folder (kReplays of it), packs from
+//                                  FOREVERVALIDATOR_TEST_PACKS (not set: skipped, exit 77)
+//
+// FOREVERVALIDATOR_TEST_REPLAYS=<a.Replay.Gbx>[:<b>...] (on Windows with ; between them) takes other replays. Every one
+// is loaded about ten times: a map with large meshes takes over a minute.
 #include <forevervalidator/experimental/physics_sandbox.h>
 #include <forevervalidator/native.h>
 
@@ -32,6 +36,12 @@ constexpr std::uint32_t kTicks = 200u;     // 2 s of each race
 constexpr std::uint32_t kStep = 50u;       // a fingerprint every 0.5 s
 constexpr unsigned kThreads = 4u;
 constexpr unsigned kRounds = 1u;
+constexpr const char *kReplays[] = {"tmunlimiter-20-other-car", "tmunlimiter-20-script-air", "puzzle"};
+#if defined(_WIN32)
+constexpr char kListSeparator = ';';   // (a path has a colon after its drive)
+#else
+constexpr char kListSeparator = ':';
+#endif
 
 struct Run {
     bool ok = false;
@@ -198,7 +208,7 @@ std::vector<std::string> Split(const std::string &list) {
     std::vector<std::string> out;
     std::size_t start = 0;
     while (start <= list.size()) {
-        const std::size_t end = list.find(':', start);
+        const std::size_t end = list.find(kListSeparator, start);
         const std::string item = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
         if (!item.empty()) out.push_back(item);
         if (end == std::string::npos) break;
@@ -209,21 +219,24 @@ std::vector<std::string> Split(const std::string &list) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
     const char *packsEnv = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     const char *replaysEnv = std::getenv("FOREVERVALIDATOR_TEST_REPLAYS");
-    if (packsEnv == nullptr || replaysEnv == nullptr) {
-        std::cout << "skipped: FOREVERVALIDATOR_TEST_PACKS / FOREVERVALIDATOR_TEST_REPLAYS not set\n";
+    if (packsEnv == nullptr || *packsEnv == '\0') {
+        std::cout << "skipped: FOREVERVALIDATOR_TEST_PACKS not set\n";
         return 77;
     }
     const std::string packs = packsEnv;
+    std::vector<std::string> paths = Split(replaysEnv != nullptr ? replaysEnv : "");
+    if (paths.empty())
+        for (const char *name : kReplays) paths.push_back(std::string(argv[1]) + "/" + name + ".Replay.Gbx");
     std::vector<AssetBytes> replays;
-    for (const std::string &path : Split(replaysEnv)) {
+    for (const std::string &path : paths) {
         auto bytes = ReadNativeReplayFile(path);
         if (!bytes) { std::cerr << "cannot read " << path << '\n'; return 1; }
         replays.push_back(std::move(bytes).Value());
     }
-    if (replays.empty()) { std::cerr << "no replays\n"; return 1; }
 
     std::vector<std::vector<Run>> rounds(kRounds, std::vector<Run>(kThreads));
     for (unsigned round = 0; round < kRounds; ++round) {

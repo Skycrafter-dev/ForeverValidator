@@ -476,6 +476,12 @@ bool MeasureOptimizedCpuStaticMeshTraversalDepth(
             cells, count, nullptr, maximumDepth);
 }
 
+OptimizedCpuStaticBvh::Scratch &
+OptimizedCpuStaticMeshTriangleSidecar::ThreadScratch(void) noexcept {
+    static thread_local OptimizedCpuStaticBvh::Scratch scratch;
+    return scratch;
+}
+
 bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         const GmSurfMesh &mesh) noexcept {
     if (!tmnf::simulation::DeterministicExecutionScope::IsActive()) {
