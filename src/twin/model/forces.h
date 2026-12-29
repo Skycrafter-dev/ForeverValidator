@@ -1385,6 +1385,12 @@ TW_INLINE void AirControl(const CarForceConsts &k, S &s, Ctx<F> &c, const TickIn
     const auto km = am & (kill | NzI<F>(LdI<F>(SF(s.airRefresh))));
     St3M<F>(s.airMem, km, w);
     const auto wm = am & ~km & ULt(c.T - memTick, I(static_cast<std::int32_t>(k.airMemWindow)));
+#if defined(__CUDACC__)
+    // Written to c.ww inside the branch, nvcc 12.8 loses the x of the lanes that skip it (sm_100 and sm_120).
+    V3L<F> ww = c.ww;
+#else
+    V3L<F> &ww = c.ww;
+#endif
     if (any(wm)) {
         Arm(c, wm, kArmAirMemory);
         const F cur = in.steer;
@@ -1406,8 +1412,11 @@ TW_INLINE void AirControl(const CarForceConsts &k, S &s, Ctx<F> &c, const TickIn
         tau = Sel3(st, tau * F(3.0f), tau);
         const auto az = wm & ~c.grounded;
         if (any(az)) tau.z = select(az, tau.z * EvalCurveL(k.curve[kCurveAirZScale], FabsL(w.z)), tau.z);
-        c.ww = Sel3(wm, mull(c.R, target), c.ww);           // direct angular velocity write
+        ww = Sel3(wm, mull(c.R, target), ww);               // direct angular velocity write
     }
+#if defined(__CUDACC__)
+    c.ww = ww;
+#endif
     const auto air = am & ~c.grounded;
     if (any(air)) {
         const F L = tw::math::sqrt(tau.z * tau.z + (tau.x * tau.x + tau.y * tau.y));
