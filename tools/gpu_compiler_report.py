@@ -425,7 +425,9 @@ class Hip:
         copy = self.o.work / "hip-tree"
         if not self.checked:
             shutil.rmtree(copy, ignore_errors=True)
-            shutil.copytree(self.repo, copy, ignore=shutil.ignore_patterns(".git", "data", "build*"), symlinks=True)
+            for part in ("src", "include", "tools", "tests"):
+                shutil.copytree(self.repo / part, copy / part, symlinks=True,
+                                ignore=shutil.ignore_patterns("data") if part == "tests" else None)
             run([sys.executable, copy / "tools/hipify_backend.py", "--hipify", self.o.hipify], self.o.work / "hipify.log")
             self.checked = True
         return copy
@@ -565,7 +567,7 @@ def main():
                     try:
                         rows = (cuda if nvidia else hip).kernels(engine, target[3:] if nvidia else target, pool, cap)
                     except Exception as error:   # one kernel that does not compile must not hide the others
-                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)[:700]))
+                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)[:90] + " ... " + str(error)[-900:]))
                         continue
                     names = demangle({r["name"] for r in rows} | {n for r in rows for n in r["parts"]})
                     for r in rows:

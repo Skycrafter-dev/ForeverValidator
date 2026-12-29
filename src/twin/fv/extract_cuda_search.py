@@ -46,6 +46,7 @@ ENTITIES = (
     "class DeviceMt19937",
     "ShuffleIndices",
     "NormalizeEvents",
+    "struct FirstChange",
     "EffectiveChangeCount",
     "SteeringStateAt",
     "SwitchStateAt",
