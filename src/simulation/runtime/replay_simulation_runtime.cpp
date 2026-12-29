@@ -622,6 +622,16 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         optimizedCpuVehicleForces.SettleCar();
     }
 
+    // Before the car gets the state of a clone as a whole. One that a clip has
+    // parked by then is not in the clone: it keeps what its steps came to.
+    void LeaveCarView(const RuntimeClone &clone) {
+        if (vehicle.IsOfThisCar(clone.vehicle)) {
+            optimizedCpuVehicleForces.DiscardCarView();
+        } else {
+            SettleCar();
+        }
+    }
+
     void Respawn(const ReplayControlTick &tick,
                  std::uint32_t count,
                  ReplaySimulationStepExecution &execution) {
@@ -775,7 +785,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     // on the state gone back to while no block moves.
     void ReturnTo(const RuntimeClone &clone) {
         EndPlainTicks();
-        optimizedCpuVehicleForces.DiscardCarView();
+        LeaveCarView(clone);
         finishTicks.clear();
         plain.refused = 0u;
         world.RestoreRuntimeClone(clone.world);
@@ -2328,7 +2338,7 @@ bool ReplaySimulationRuntime::PrepareRuntimeCloneRestore(
 void ReplaySimulationRuntime::RestoreRuntimeClone(
         const RuntimeClone &clone) noexcept {
     state_->EndPlainTicks();
-    state_->optimizedCpuVehicleForces.DiscardCarView();
+    state_->LeaveCarView(clone);
     state_->finishTicks.clear();
     state_->plain.refused = 0u;
     state_->world.RestoreRuntimeClone(clone.world);

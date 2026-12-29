@@ -182,6 +182,10 @@ public:
     void ReadFinishTimeMs(std::optional<u32> &result) const;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
+    // Whether the car of the clone is the one that drives now.
+    bool IsOfThisCar(const RuntimeClone &clone) const noexcept {
+        return vehicles_[CarOf(clone)].get() == vehicle_;
+    }
     bool CanRestoreRuntimeClone(const RuntimeClone &clone) const noexcept;
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
