@@ -1582,10 +1582,14 @@ __device__ inline void MergeShapeContacts(
         ResponseOrderAt(scratch, end++) =
                 static_cast<std::uint16_t>(place);
     };
-    for (std::uint32_t index = 0u; index < count; ++index) {
-        if (PlacedCollisionAt(
-                    scratch, firstPlace + index).sphereMergePrimary) {
-            add(firstPlace + index);
+    if (count == 1u) {
+        add(firstPlace);
+    } else {
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            if (PlacedCollisionAt(
+                        scratch, firstPlace + index).sphereMergePrimary) {
+                add(firstPlace + index);
+            }
         }
     }
     const std::uint32_t afterPrimaries = end;
@@ -2438,8 +2442,8 @@ __device__ __noinline__ bool CollectNearCells(
     const CudaSceneAccelerationCell *acceleration =
             SceneSection<CudaSceneAccelerationCell>(
                     scene, scene->accelerationCells);
-    const CudaSceneOctreeCell *cells =
-            SceneSection<CudaSceneOctreeCell>(scene, scene->octreeCells);
+    const CudaSceneMeshCell *cells =
+            SceneSection<CudaSceneMeshCell>(scene, scene->meshCells);
     const CudaSceneSurfacePlace *places =
             SceneSection<CudaSceneSurfacePlace>(scene, scene->surfacePlaces);
     const CudaSceneMeshLeaf *leaves =
@@ -2550,17 +2554,14 @@ __device__ __noinline__ bool CollectNearCells(
             while (cell < surface.octreeCellCount) {
                 const std::uint32_t cellIndex =
                         surface.firstOctreeCell + cell;
-                const CudaSceneOctreeCell &entry = cells[cellIndex];
+                const CudaSceneMeshCell entry = ReadScene(cells + cellIndex);
                 const GmBoxAligned bounds = entry.bounds;
                 if (!BoundsIntersect(localRegion, bounds)) {
                     cell += entry.subtreeEntryCount;
                     continue;
                 }
                 ++cell;
-                if (!entry.containsTriangle ||
-                    entry.triangleIndex >= surface.triangleCount) {
-                    continue;
-                }
+                if (entry.hasTriangle == 0u) continue;
                 if (!PlaceNearCellBox(
                             TransformBox(bounds, place.localToWorld), room,
                             scratch, box)) {
@@ -2596,6 +2597,20 @@ __device__ __noinline__ bool CollectNearCells(
     }
     scratch.surfaceCacheValid = true;
     return true;
+}
+
+// One of a word's bytes in all four.
+template <std::uint32_t Byte>
+__device__ inline std::uint32_t FourTimesByte(std::uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && \
+        !defined(__HIP_PLATFORM_AMD__)
+    return __byte_perm(word, 0u, 0x1111u * Byte);
+#else
+    // (two shifts with an addition: a product takes three steps on some cards)
+    const std::uint32_t value = word >> (8u * Byte) & 0xffu;
+    const std::uint32_t twice = value + (value << 8u);
+    return twice + (twice << 16u);
+#endif
 }
 
 // The contacts of a shape with a surface that the near list has as a whole.
@@ -2717,12 +2732,12 @@ __device__ inline bool DetectNearCells(
         for (std::uint32_t bit = 0u; bit < 8u && first + bit < cellCount;
              ++bit) {
             const CudaNearCellBox cell = NearCellBoxAt(scratch, first + bit);
-            const std::uint32_t leastX = (cell.xy & 0xffu) * 0x01010101u;
-            const std::uint32_t mostX = (cell.xy >> 8u & 0xffu) * 0x01010101u;
-            const std::uint32_t leastY = (cell.xy >> 16u & 0xffu) * 0x01010101u;
-            const std::uint32_t mostY = (cell.xy >> 24u) * 0x01010101u;
-            const std::uint32_t leastZ = (cell.z & 0xffu) * 0x01010101u;
-            const std::uint32_t mostZ = (cell.z >> 8u) * 0x01010101u;
+            const std::uint32_t leastX = FourTimesByte<0u>(cell.xy);
+            const std::uint32_t mostX = FourTimesByte<1u>(cell.xy);
+            const std::uint32_t leastY = FourTimesByte<2u>(cell.xy);
+            const std::uint32_t mostY = FourTimesByte<3u>(cell.xy);
+            const std::uint32_t leastZ = FourTimesByte<0u>(cell.z);
+            const std::uint32_t mostZ = FourTimesByte<1u>(cell.z);
             const auto meet = [&](std::uint32_t half) {
                 const std::uint32_t apart =
                         (mostX - boxes.least[0][half]) &

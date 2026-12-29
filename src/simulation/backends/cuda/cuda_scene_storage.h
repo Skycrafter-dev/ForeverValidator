@@ -43,6 +43,7 @@ struct CudaPackedSceneHeader {
     CudaSceneSection names{};
     CudaSceneSection meshLeaves{};
     CudaSceneSection meshLeafNormals{};
+    CudaSceneSection meshCells{};
     CudaSceneSection surfacePlaces{};
 };
 

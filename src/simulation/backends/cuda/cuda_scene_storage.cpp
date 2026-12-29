@@ -151,7 +151,9 @@ SharedMeshes ShareMeshes(const CudaHostScene &source) {
 // By cell, for the near list (cuda_collision.cuh).
 void MakeLeaves(const SharedMeshes &meshes,
                 std::vector<CudaSceneMeshLeaf> *leaves,
-                std::vector<CudaSceneMeshLeafNormal> *normals) {
+                std::vector<CudaSceneMeshLeafNormal> *normals,
+                std::vector<CudaSceneMeshCell> *cells) {
+    cells->resize(meshes.octreeCells.size());
     leaves->resize(meshes.octreeCells.size());
     normals->resize(meshes.octreeCells.size());
     for (const CudaSceneSurface &surface : meshes.surfaces) {
@@ -159,10 +161,13 @@ void MakeLeaves(const SharedMeshes &meshes,
         for (std::size_t cell = first;
              cell < first + surface.octreeCellCount; ++cell) {
             const CudaSceneOctreeCell &entry = meshes.octreeCells[cell];
+            (*cells)[cell].bounds = entry.bounds;
+            (*cells)[cell].subtreeEntryCount = entry.subtreeEntryCount;
             if (entry.containsTriangle == 0u ||
                 entry.triangleIndex >= surface.triangleCount) {
                 continue;
             }
+            (*cells)[cell].hasTriangle = 1u;
             const CudaSceneTriangle &triangle =
                     meshes.triangles[surface.firstTriangle +
                                      entry.triangleIndex];
@@ -220,7 +225,8 @@ bool PackCudaScene(
         const SharedMeshes meshes = ShareMeshes(source);
         std::vector<CudaSceneMeshLeaf> leaves;
         std::vector<CudaSceneMeshLeafNormal> leafNormals;
-        MakeLeaves(meshes, &leaves, &leafNormals);
+        std::vector<CudaSceneMeshCell> meshCells;
+        MakeLeaves(meshes, &leaves, &leafNormals, &meshCells);
         const std::vector<CudaSceneSurfacePlace> places =
                 MakePlaces(meshes.surfaces, source.actors);
         std::vector<std::byte> bytes(sizeof(packed));
@@ -246,6 +252,7 @@ bool PackCudaScene(
             !AppendSection(source.names, bytes, packed.names) ||
             !AppendSection(leaves, bytes, packed.meshLeaves, 64u) ||
             !AppendSection(leafNormals, bytes, packed.meshLeafNormals) ||
+            !AppendSection(meshCells, bytes, packed.meshCells, 32u) ||
             !AppendSection(places, bytes, packed.surfacePlaces, 64u)) {
             return false;
         }

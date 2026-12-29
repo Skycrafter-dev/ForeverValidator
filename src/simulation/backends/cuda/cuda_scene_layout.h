@@ -107,6 +107,14 @@ struct alignas(16) CudaSceneMeshLeaf {
 };
 static_assert(sizeof(CudaSceneMeshLeaf) == 64u);
 
+// A cell in aligned reads, for the way down the mesh to the cells near the car.
+struct alignas(16) CudaSceneMeshCell {
+    GmBoxAligned bounds{};
+    std::uint32_t subtreeEntryCount = 1u;
+    std::uint32_t hasTriangle = 0u;  // one that the surface has
+};
+static_assert(sizeof(CudaSceneMeshCell) == 32u);
+
 // The rest of it for a sphere.
 struct alignas(16) CudaSceneMeshLeafNormal {
     GmVec3 normal{};
