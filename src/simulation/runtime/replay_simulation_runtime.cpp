@@ -1761,7 +1761,9 @@ void ReplaySimulationRuntime::EstimateFinishTimeFromHere(
         break;
     case FinishProbeReference:
     default:
-        replay = Step(tick);
+        // (not Step: a card's backend lets the processor do a race alone with
+        // scripts)
+        replay = StepOnProcessor(tick);
         break;
     }
     state.world.Zone().SetCollisionSubstepObserver(nullptr);
