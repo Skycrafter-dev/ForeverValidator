@@ -291,14 +291,18 @@ public:
                     forevervalidator::simulation::
                             CudaSearchExecutorConfiguration &&configuration,
                     std::uint64_t initialControlCursor,
-                    std::string *diagnostic) const;
+                    std::string *diagnostic,
+                    std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor>
+                            previous = {}) const;
 #if FOREVERVALIDATOR_HAS_HIP
     std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
             CreateHipSearchExecutor(
                     forevervalidator::simulation::
                             CudaSearchExecutorConfiguration &&configuration,
                     std::uint64_t initialControlCursor,
-                    std::string *diagnostic) const;
+                    std::string *diagnostic,
+                    std::unique_ptr<forevervalidator::simulation::HipSearchExecutor>
+                            previous = {}) const;
 #endif
     std::unique_ptr<forevervalidator::simulation::VulkanSearchExecutor>
             CreateVulkanSearchExecutor(

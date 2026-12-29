@@ -502,13 +502,24 @@ struct CudaSearchBatchExecution {
     double simulationTheoreticalOccupancy = 0.0;
     std::string diagnostic;
     std::uint64_t reservationBytesPerCandidate = 0u;
+    // How residentDeviceBytes grows with the session's batch size (0: not
+    // told): so much for each candidate of its capacity, and scratch memory
+    // for each lane, which it has as many of as candidates (in whole blocks),
+    // but no more than mostLanes (those the GPU runs at once).
+    std::uint64_t bytesPerCandidate = 0u;
+    std::uint64_t bytesPerLane = 0u;
+    std::uint32_t lanes = 0u;
+    std::uint32_t mostLanes = 0u;
 };
 
 class CudaSearchExecutor {
 public:
     static std::unique_ptr<CudaSearchExecutor> Create(
             const CudaSearchExecutorConfiguration &configuration,
-            std::string *diagnostic) noexcept;
+            std::string *diagnostic,
+            // Closed first; its device memory and the learnt length of its
+            // launches go to the new one.
+            std::unique_ptr<CudaSearchExecutor> previous = {}) noexcept;
 
     ~CudaSearchExecutor();
     CudaSearchExecutor(CudaSearchExecutor &&) noexcept;

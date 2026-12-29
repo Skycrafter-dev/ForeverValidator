@@ -9,8 +9,11 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
@@ -902,6 +905,28 @@ bool Check(cudaError_t e, const char *what, std::string *error) {
     return false;
 }
 
+// The start-up checks end within milliseconds. One that never ends (a fault of the compiler or the card) is reported instead of
+// waited for: nothing can stop its kernel, and freeing memory would wait for it, so this says so at once.
+bool Ended(const char *what, std::string *error) {
+    cudaEvent_t done = nullptr;
+    if (!Check(cudaEventCreate(&done), what, error) || !Check(cudaEventRecord(done), what, error)) return false;
+    const auto start = std::chrono::steady_clock::now();
+    cudaError_t state;
+    while ((state = cudaEventQuery(done)) == cudaErrorNotReady) {
+        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(20)) {
+            const std::string message = std::string("twin search device: ") + what +
+                                        " has not ended after 20 s: the code that the compiler made for this card is faulty";
+            std::fprintf(stderr, "%s\n", message.c_str());
+            std::fflush(stderr);
+            if (error != nullptr) *error = message;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    cudaEventDestroy(done);
+    return Check(state, what, error);
+}
+
 // A device (Host: pinned host) allocation that grows to twice its size at least (4 KB at first), its outgrown memory freed
 // only with it: a free waits for the whole device, so a search whose baseline grows promotion after promotion never waits
 // for the work in flight to grow one.
@@ -909,6 +934,7 @@ template <bool Host> struct Allocation {
     void *p = nullptr;
     std::size_t bytes = 0;
     std::vector<void *> outgrown;
+    void Abandon() { p = nullptr, outgrown.clear(); }   // (never freed: its kernel does not end)
     Allocation() = default;
     Allocation(const Allocation &) = delete;
     Allocation &operator=(const Allocation &) = delete;
@@ -1736,8 +1762,12 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
             !bad.Fit(sizeof(unsigned), error) || !Check(cudaMemset(bad.p, 0, sizeof(unsigned)), "memset", error))
             return false;
         GeneratorCheckKernel<<<Blocks(threads), kBlock>>>(a.As<std::uint32_t>(), b.As<std::uint32_t>(), threads, bad.As<unsigned>());
-        if (!Check(cudaGetLastError(), "generator check", error) ||
-            !Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "generator check", error))
+        if (!Check(cudaGetLastError(), "generator check", error)) return false;
+        if (!Ended("generator check", error)) {
+            for (Buffer *buffer : {&a, &b, &bad}) buffer->Abandon();
+            return false;
+        }
+        if (!Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "generator check", error))
             return false;
         if (count != 0u) {
             if (error != nullptr) *error = "twin search device: the device MT19937 differs from FV's (" + std::to_string(count) + " of 4096)";
@@ -1758,8 +1788,12 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
             !Check(cudaMemset(bad.p, 0, sizeof(unsigned)), "memset", error))
             return false;
         NormalizeCheckKernel<<<Blocks(threads), kBlock>>>(arrays.As<CudaSearchInputEvent>(), threads, bad.As<unsigned>());
-        if (!Check(cudaGetLastError(), "normalization check", error) ||
-            !Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "normalization check", error))
+        if (!Check(cudaGetLastError(), "normalization check", error)) return false;
+        if (!Ended("normalization check", error)) {
+            for (Buffer *buffer : {&arrays, &bad}) buffer->Abandon();
+            return false;
+        }
+        if (!Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "normalization check", error))
             return false;
         if (count != 0u) {
             if (error != nullptr)
@@ -1788,8 +1822,12 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
             return false;
         ModifierCheckKernel<<<Blocks(threads), kBlock>>>(arrays.As<CudaSearchInputEvent>(), lists.As<std::uint32_t>(),
                                                          words.As<std::uint32_t>(), weights.As<const double>(), threads, bad.As<unsigned>());
-        if (!Check(cudaGetLastError(), "modifier check", error) ||
-            !Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "modifier check", error))
+        if (!Check(cudaGetLastError(), "modifier check", error)) return false;
+        if (!Ended("modifier check", error)) {
+            for (Buffer *buffer : {&arrays, &lists, &words, &weights, &bad}) buffer->Abandon();
+            return false;
+        }
+        if (!Check(cudaMemcpy(&count, bad.p, sizeof count, cudaMemcpyDeviceToHost), "modifier check", error))
             return false;
         if (count != 0u) {
             if (error != nullptr)
