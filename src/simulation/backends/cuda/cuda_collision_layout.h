@@ -197,6 +197,8 @@ struct CudaCollisionSearchScratch {
     std::uint32_t stride;
     std::uint32_t shapeCapacity;
     OverflowReason overflowReason = OverflowReason::None;
+    // cuda::tuning::CurveKeys: where the car's curves were looked up last
+    std::uint32_t curveKeys[2] = {0u, 0u};
     bool surfaceCacheValid = false;
     std::uint32_t meshCellCount = 0u;
     bool meshCacheValid = false;

@@ -31,7 +31,9 @@ template <
 __device__ inline vehicle::ForceStatus ForcePass(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        float dt) {
+        float dt,
+        bool newTick = true,
+        std::uint32_t *curveKeys = nullptr) {
     environment::BeginForcePass<Seen>(
             candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
@@ -41,7 +43,19 @@ __device__ inline vehicle::ForceStatus ForcePass(
             ReuseWheelPassInvariants,
             Handling,
             Seen>(
-            candidate, configuration, dt);
+            candidate, configuration, dt, newTick, curveKeys);
+}
+
+// The candidate's CudaCollisionSearchScratch::curveKeys.
+template <typename Scratch>
+__device__ __forceinline__ auto CurveKeysOf(Scratch &scratch, int)
+        -> decltype(&scratch.curveKeys[0]) {
+    return scratch.curveKeys;
+}
+
+template <typename Scratch>
+__device__ __forceinline__ std::uint32_t *CurveKeysOf(Scratch &, long) {
+    return nullptr;
 }
 
 template <
@@ -64,13 +78,15 @@ __device__ inline Status CollisionSubstep(
         float dt,
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        bool newTick = true) {
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
                     Handling,
                     Seen>(
-                    candidate, configuration, dt);
+                    candidate, configuration, dt, newTick,
+                    CurveKeysOf(scratch, 0));
     if (forceStatus != vehicle::ForceStatus::Success) {
         return static_cast<Status>(
                 static_cast<std::uint32_t>(
@@ -127,7 +143,8 @@ __device__ inline Status Step(
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
         Scripts &scripts = race_scripts::NoRaceScripts{}) {
-    constexpr bool Seen = WriteOutputSnapshots || Scripts::Runs;
+    constexpr bool Seen = !FOREVERVALIDATOR_GPU_SEARCH_UNSEEN ||
+            WriteOutputSnapshots || Scripts::Runs;
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -185,7 +202,8 @@ __device__ inline Status Step(
                                 Handling,
                                 Seen>(
                                 scene, configuration, candidate,
-                                split, scratch, observer, scripts);
+                                split, scratch, observer, scripts,
+                                count == substeps - 1u);
                 if (status != Status::Success) return status;
                 remaining -= split;
             }
@@ -201,7 +219,8 @@ __device__ inline Status Step(
                         Handling,
                         Seen>(
                         scene, configuration, candidate,
-                        remaining, scratch, observer, scripts);
+                        remaining, scratch, observer, scripts,
+                        substeps == 1u);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }

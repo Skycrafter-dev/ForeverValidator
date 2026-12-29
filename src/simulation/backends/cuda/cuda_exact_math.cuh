@@ -7,6 +7,41 @@
 
 #include <cstdint>
 
+// Switches of the car's step on graphics cards, each on unless it is defined as
+// 0. None of them changes a result.
+//
+// sines and cosines in pairs of floats instead of binary64
+#ifndef FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+#define FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY 1
+#endif
+// long ways that are almost never taken stand out of line
+#ifndef FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE
+#define FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE 1
+#endif
+// searches leave out what only a view of the car shows
+#ifndef FOREVERVALIDATOR_GPU_SEARCH_UNSEEN
+#define FOREVERVALIDATOR_GPU_SEARCH_UNSEEN 1
+#endif
+// a curve is looked up from the keys of the time before
+#ifndef FOREVERVALIDATOR_GPU_KEPT_CURVES
+#define FOREVERVALIDATOR_GPU_KEPT_CURVES 1
+#endif
+// the body's place, speeds and forces are in registers while the forces and
+// the contacts are worked through
+#ifndef FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS
+#define FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS 1
+#endif
+// what is the same for all wheels, contacts or substeps is worked out once
+#ifndef FOREVERVALIDATOR_GPU_WORK_ONCE
+#define FOREVERVALIDATOR_GPU_WORK_ONCE 1
+#endif
+
+#if FOREVERVALIDATOR_GPU_RARE_OUT_OF_LINE
+#define FOREVERVALIDATOR_GPU_RARE __noinline__
+#else
+#define FOREVERVALIDATOR_GPU_RARE inline
+#endif
+
 namespace forevervalidator::simulation::cuda::exact {
 namespace detail {
 
@@ -347,6 +382,9 @@ constexpr float NextToQuarter = 0.00390625f;
 
 __device__ __forceinline__ bool Reduce(
         float angle, Pair *reduced, unsigned *quarters) {
+#if !FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+    return false;
+#endif
     if (!(fabsf(angle) <= LargestAngle)) return false;
     const float count = rintf(angle * 0.63661977f);
     const float high = fmaf(count, -1.5707963705062866f, angle);
@@ -408,6 +446,9 @@ __device__ __forceinline__ Pair Cosine(const Pair &square) {
 // atan2(y, x) for x > 0 and a y that is neither next to 0 nor next to
 // infinity against it.
 __device__ __forceinline__ bool Arctangent(float y, float x, float *result) {
+#if !FOREVERVALIDATOR_GPU_PAIR_TRIGONOMETRY
+    return false;
+#endif
     const float absoluteY = fabsf(y);
     const bool steep = absoluteY > x;
     const float small = steep ? x : absoluteY;
@@ -502,12 +543,12 @@ __device__ inline std::uint32_t TruncateToUint32Modulo(float value) {
 namespace detail {
 
 template <typename = void>
-__device__ __noinline__ float SqrtWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float SqrtWide(float value) {
     return FromDouble(sqrt(static_cast<double>(value)));
 }
 
 template <typename = void>
-__device__ __noinline__ float DivideWide(float left, float right) {
+__device__ FOREVERVALIDATOR_GPU_RARE float DivideWide(float left, float right) {
     return FromDouble(static_cast<double>(left) /
                       static_cast<double>(right));
 }
@@ -558,7 +599,7 @@ __device__ inline float Atan2(float y, float x) {
 namespace detail {
 
 template <typename = void>
-__device__ __noinline__ float AcosWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float AcosWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -576,7 +617,7 @@ __device__ inline float Acos(float value) {
 namespace detail {
 
 template <typename = void>
-__device__ __noinline__ float AsinWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float AsinWide(float value) {
     if (isnan(value) || value < -1.0f || value > 1.0f) {
         return detail::QuietNaN();
     }
@@ -604,7 +645,7 @@ namespace detail {
 // The binary64 ways are out of line (templates so that several sources may
 // hold them): almost never taken, and long.
 template <typename = void>
-__device__ __noinline__ float SinWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float SinWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -620,7 +661,7 @@ __device__ __noinline__ float SinWide(float value) {
 }
 
 template <typename = void>
-__device__ __noinline__ float CosWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float CosWide(float value) {
     if (!isfinite(value)) {
         return detail::QuietNaN();
     }
@@ -645,7 +686,7 @@ struct SinCosResult {
 namespace detail {
 
 template <typename = void>
-__device__ __noinline__ SinCosResult SinCosWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE SinCosResult SinCosWide(float value) {
     if (!isfinite(value)) {
         const float nan = detail::QuietNaN();
         return {nan, nan};
@@ -742,7 +783,7 @@ __device__ inline float Tan(float value) {
 namespace detail {
 
 template <typename = void>
-__device__ __noinline__ float ExpWide(float value) {
+__device__ FOREVERVALIDATOR_GPU_RARE float ExpWide(float value) {
     if (isnan(value)) {
         return value;
     }

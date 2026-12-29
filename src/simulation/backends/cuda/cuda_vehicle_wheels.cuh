@@ -368,7 +368,8 @@ __device__ inline void IntegrateWheelSuspension(
         CudaWheelState &wheel,
         const CudaPackedStaticConfigurationHeader *configuration,
         std::uint32_t wheelIndex,
-        float dt) {
+        float dt,
+        bool newTick) {
     const ReplayVehicleTuningSuspension &tuning =
             configuration->tuning.suspension;
     const GmIso4 &restPose =
@@ -381,7 +382,10 @@ __device__ inline void IntegrateWheelSuspension(
                 wheel.realTime.damperAbsorb -
                 wheel.realTime.maxReplacementY;
         wheel.realTime.maxReplacementY = 0.0f;
-        wheel.currentPose = restPose;
+        if (newTick) {
+            wheel.currentPose.rotation = restPose.rotation;
+        }
+        wheel.currentPose.translation = restPose.translation;
         const float acceleration =
                 (tuning.wheelRestDamperAbsorb -
                  wheel.realTime.damperAbsorb) *
@@ -403,7 +407,10 @@ __device__ inline void IntegrateWheelSuspension(
         const float baseAbsorb =
                 wheel.realTime.damperAbsorb -
                 wheel.realTime.maxReplacementY;
-        wheel.currentPose = restPose;
+        if (newTick) {
+            wheel.currentPose.rotation = restPose.rotation;
+        }
+        wheel.currentPose.translation = restPose.translation;
         const float displacement =
                 tuning.wheelRestDamperAbsorb - baseAbsorb;
         const float target =
@@ -431,7 +438,10 @@ template <
 __device__ inline void IntegrateVehiclePrefix(
     CudaCandidatePhysicsState &candidate,
     const CudaPackedStaticConfigurationHeader *configuration,
-    float dt) {
+    float dt,
+    bool newTick = true) {
+    // newTick: not a later substep of a tick, in which nothing but this
+    // turned the wheels since
     CudaVehicleState &vehicle = candidate.vehicle;
     const GmVec3 &worldSpeed = candidate.body.current.linearSpeed;
     const GmMat3 &rotation = candidate.body.current.rotation;
@@ -474,7 +484,8 @@ __device__ inline void IntegrateVehiclePrefix(
              index < facts::WheelCount(vehicle); ++index) {
             IntegrateWheelSuspension(
                     vehicle.wheels.values[index],
-                    configuration, index, dt);
+                    configuration, index, dt,
+                    Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE || newTick);
         }
     }
     if (wheel_detail::IntegrateEngine(vehicle)) {

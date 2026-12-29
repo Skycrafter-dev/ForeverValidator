@@ -11,6 +11,41 @@ namespace response_detail {
 
 constexpr float ScalarEpsilon = 1.0e-5f;
 
+// The candidate while its contacts are worked through: like
+// CudaCandidatePhysicsState, with the body's motion in registers and what is the
+// same for all contacts worked out once.
+struct ContactCandidate {
+    struct Motion : dynamics::RegisterMotion {
+        GmMat3 inverseInertiaWorld;
+    };
+    struct Body {
+        Motion current;
+        const CHmsDyna::CHmsStateDyna &write;
+        const CHmsDynaParams &parameters;
+        bool &dynamicActive;
+        const std::uint32_t &dynamicType;
+    } body;
+    CudaVehicleState &vehicle;
+    float inverseMass;
+    GmVec3 worldCenter;
+};
+
+template <typename Candidate>
+__device__ inline bool IsFullAngular(const Candidate &candidate) {
+    return candidate.body.dynamicType ==
+            static_cast<std::uint32_t>(
+                    CHmsDyna::EDynamicType_FullAngularDynamics);
+}
+
+template <typename Candidate>
+__device__ inline float InverseMass(const Candidate &candidate) {
+    return exact::Divide(1.0f, candidate.body.parameters.mass);
+}
+
+__device__ inline float InverseMass(const ContactCandidate &candidate) {
+    return candidate.inverseMass;
+}
+
 struct Contact {
     GmVec3 localNormal{};
     GmVec3 localPoint{};
@@ -53,16 +88,36 @@ __device__ inline GmVec3 LocalToWorldSideA(
     };
 }
 
+template <typename Candidate>
 __device__ inline GmVec3 WorldCenterOfMass(
-        const CudaCandidatePhysicsState &candidate) {
+        const Candidate &candidate) {
     return detail::TransformPoint(
             {candidate.body.current.rotation,
              candidate.body.current.position},
             candidate.body.parameters.localCenterOfMass);
 }
 
+__device__ inline GmVec3 WorldCenterOfMass(
+        const ContactCandidate &candidate) {
+    return candidate.worldCenter;
+}
+
+__device__ __forceinline__ ContactCandidate TakeCandidate(
+        CudaCandidatePhysicsState &candidate) {
+    ContactCandidate taken{
+            {{}, candidate.body.write, candidate.body.parameters,
+             candidate.body.dynamicActive, candidate.body.dynamicType},
+            candidate.vehicle, InverseMass(candidate),
+            WorldCenterOfMass(candidate)};
+    dynamics::LoadMotion(candidate.body.current, taken.body.current);
+    taken.body.current.inverseInertiaWorld =
+            candidate.body.current.inverseInertiaWorld;
+    return taken;
+}
+
+template <typename Candidate>
 __device__ inline GmVec3 SpeedAtPoint(
-        const CudaCandidatePhysicsState &candidate,
+        const Candidate &candidate,
         const GmVec3 &point) {
     const auto &state = candidate.body.current;
     const GmVec3 center = WorldCenterOfMass(candidate);
@@ -82,21 +137,29 @@ __device__ inline GmVec3 SpeedAtPoint(
     };
 }
 
+template <typename Candidate>
 __device__ inline std::uint32_t WheelIndexForShape(
         const CudaVehicleCollisionShape &shape,
-        const CudaCandidatePhysicsState &candidate) {
+        const Candidate &candidate) {
     return shape.wheelIndex < facts::WheelCount(candidate.vehicle)
             ? shape.wheelIndex
             : UINT32_MAX;
 }
 
-template <typename Collision>
+// The materials whose contacts do more than hold the car
+// (vehicle::force_detail::ProcessTurboContacts).
+__device__ inline bool TurnsOnTurbo(std::uint32_t material) {
+    return material == 6u || material == 7u || material == 0x1au ||
+            material == 0x1du || material == 0x1eu;
+}
+
+template <bool Seen = true, typename Collision, typename Candidate>
 __device__ inline Contact MakeVehicleContact(
         const Collision &collision,
         const CudaVehicleCollisionShape &shape,
         const CudaSceneActor &actor,
         const CudaPackedStaticConfigurationHeader *configuration,
-        const CudaCandidatePhysicsState &candidate) {
+        const Candidate &candidate) {
     const GmMat3 &rotation = candidate.body.current.rotation;
     const GmVec3 pointFromBody = {
             collision.contactPoint.x -
@@ -117,19 +180,28 @@ __device__ inline Contact MakeVehicleContact(
     contact.replacement = TransposeDirection(
             rotation, detail::Negate(collision.separation));
     contact.peerMaterial = collision.materialB;
-    contact.peerZAxis = TransposeDirection(
-            candidate.body.write.rotation,
-            actor.boostAxis);
     contact.peerCorpusId = actor.installationOrder + 1u;
     contact.wheelIndex = WheelIndexForShape(
             shape, candidate);
+    // Only read of a wheel that stands on a turbo.
+    if (Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE ||
+        TurnsOnTurbo(contact.peerMaterial) ||
+        (contact.wheelIndex != UINT32_MAX &&
+         TurnsOnTurbo(static_cast<std::uint32_t>(
+                 candidate.vehicle.wheels.values[contact.wheelIndex].
+                         realTime.contactMaterial)))) {
+        contact.peerZAxis = TransposeDirection(
+                candidate.body.write.rotation,
+                actor.boostAxis);
+    }
     contact.accepted = true;
     return contact;
 }
 
-template<bool CompactReplacements = false, typename Scratch>
+template<bool CompactReplacements = false, typename Scratch,
+         typename Candidate>
 __device__ inline void AddReplacement(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         Scratch &scratch,
         const GmVec3 &replacement,
         bool &overflow) {
@@ -182,9 +254,9 @@ __device__ inline void Accumulate(
 // physics itself never reads (the values for a view of the car: the wheels'
 // frames and spin, impacts, springs of the camera, sums of forces). A search
 // does not, unless its map has scripts.
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void AddPointImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &localImpulse,
         const GmVec3 &localPoint) {
@@ -195,11 +267,8 @@ __device__ inline void AddPointImpulse(
             state.rotation, state.position};
     const GmVec3 worldPoint =
             detail::TransformPoint(statePose, localPoint);
-    const GmVec3 worldCom = detail::TransformPoint(
-            statePose,
-            candidate.body.parameters.localCenterOfMass);
-    const float inverseMass = exact::Divide(
-            1.0f, candidate.body.parameters.mass);
+    const GmVec3 worldCom = WorldCenterOfMass(candidate);
+    const float inverseMass = InverseMass(candidate);
     GmVec3 linear = {
             state.linearSpeed.x +
                     worldImpulse.x * inverseMass,
@@ -270,9 +339,9 @@ __device__ inline void AddPointImpulse(
     candidate.body.dynamicActive = true;
 }
 
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void ComputeAndApplyContactImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         float restitution,
         const GmVec3 &speed,
@@ -311,8 +380,7 @@ __device__ inline void ComputeAndApplyContactImpulse(
             normal.x * angularAtPoint.x +
             normal.y * angularAtPoint.y +
             normal.z * angularAtPoint.z;
-    const float denominator = exact::Divide(
-            1.0f, candidate.body.parameters.mass) + angularMass;
+    const float denominator = InverseMass(candidate) + angularMass;
     GmVec3 impulse{};
     if (!(fabsf(denominator) < ScalarEpsilon)) {
         const float impulseScale = exact::Divide(numerator, denominator);
@@ -402,18 +470,18 @@ __device__ inline GmVec3 ClampTangentSpeed(
     };
 }
 
+template <typename Candidate>
 __device__ inline void AddWorldImpulseAtPoint(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &impulse,
         const GmVec3 &point) {
     auto &state = candidate.body.current;
-    const float inverseMass = exact::Divide(
-            1.0f, candidate.body.parameters.mass);
+    const float inverseMass = InverseMass(candidate);
     state.linearSpeed.x += impulse.x * inverseMass;
     state.linearSpeed.y += impulse.y * inverseMass;
     state.linearSpeed.z =
             impulse.z * inverseMass + state.linearSpeed.z;
-    if (dynamics::IsFullAngular(candidate.body)) {
+    if (IsFullAngular(candidate)) {
         const GmVec3 center = WorldCenterOfMass(candidate);
         const GmVec3 lever = {
                 point.x - center.x,
@@ -438,9 +506,9 @@ __device__ inline void AddWorldImpulseAtPoint(
     candidate.body.dynamicActive = true;
 }
 
-template <typename Collision>
+template <typename Collision, typename Candidate>
 __device__ inline void ApplyGenericImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const Collision &collision,
         const GmVec3 &originalSpeed) {
     const MaterialData materialA =
@@ -465,9 +533,8 @@ __device__ inline void ApplyGenericImpulse(
             negative.y * inverseSpeed,
             inverseSpeed * negative.z,
     };
-    float denominator = exact::Divide(
-            1.0f, candidate.body.parameters.mass);
-    if (dynamics::IsFullAngular(candidate.body)) {
+    float denominator = InverseMass(candidate);
+    if (IsFullAngular(candidate)) {
         const GmVec3 center = WorldCenterOfMass(candidate);
         const GmVec3 lever = {
                 collision.contactPoint.x - center.x,
@@ -534,9 +601,9 @@ __device__ inline float BodyContactTangentLimit(
                       bodyContactTangentLimitOther;
 }
 
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void ApplyBodyContactImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         Contact &contact) {
     const float speedAlongNormal =
@@ -633,9 +700,9 @@ __device__ inline bool ApplyWheelReplacement(
     return blocked;
 }
 
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void ApplyWheelImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaWheelState &wheel,
         Contact &contact,
@@ -679,9 +746,9 @@ __device__ inline void ApplyWheelImpulse(
     }
 }
 
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void AbsorbWheel(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         Contact &contact) {
     CudaWheelState &wheel =
@@ -745,9 +812,9 @@ __device__ inline void AbsorbWheel(
     }
 }
 
-template <bool Seen = true>
+template <bool Seen = true, typename Candidate>
 __device__ inline void AbsorbVehicle(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         Contact &contact) {
     if (contact.peerMaterial ==
@@ -857,6 +924,31 @@ __device__ inline Status Respond(
                     configuration->collisionShapes);
     // Scripts may put another car in while the contacts are worked through.
     const std::uint32_t shapeCount = configuration->collisionShapes.count;
+    if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
+        if (scratch.collisionCount == 0u) return Status::Success;
+    }
+    // (scripts look at the whole candidate between its contacts)
+    constexpr bool InRegisters = FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS &&
+            CompactReplacements && !Scripts::Runs;
+    auto taken = [&]() {
+        if constexpr (InRegisters) {
+            return response_detail::TakeCandidate(candidate);
+        } else {
+            return 0;
+        }
+    }();
+    auto &working = [&]() -> auto & {
+        if constexpr (InRegisters) {
+            return taken;
+        } else {
+            return candidate;
+        }
+    }();
+    const auto finish = [&]() {
+        if constexpr (InRegisters) {
+            dynamics::StoreSpeeds(taken.body.current, candidate.body.current);
+        }
+    };
     bool overflow = false;
     for (std::uint32_t index = 0u;
         index < scratch.collisionCount; ++index) {
@@ -880,11 +972,11 @@ __device__ inline Status Respond(
             return Status::UnsupportedGeometry;
         }
         response_detail::Contact contact =
-                response_detail::MakeVehicleContact(
+                response_detail::MakeVehicleContact<Seen>(
                         collision,
                         shapes[collision.movingShapeIndex],
                         actors[collision.staticActorIndex],
-                        configuration, candidate);
+                        configuration, working);
         if (detail::Moves(scene, collision.staticSurfaceIndex)) {
             contact.peerZAxis = response_detail::TransposeDirection(
                     candidate.body.write.rotation,
@@ -905,7 +997,7 @@ __device__ inline Status Respond(
         }
         const GmVec3 originalSpeed =
                 response_detail::SpeedAtPoint(
-                        candidate, collision.contactPoint);
+                        working, collision.contactPoint);
         if constexpr (TrackDiagnostics) {
             if (index == 0u) {
                 scratch.firstResponseWheelIndex =
@@ -924,7 +1016,7 @@ __device__ inline Status Respond(
         }
         if (absorbs) {
             response_detail::AbsorbVehicle<Seen>(
-                    candidate, configuration, contact);
+                    working, configuration, contact);
         }
         if constexpr (TrackDiagnostics) {
             if (index == 0u) {
@@ -935,11 +1027,11 @@ __device__ inline Status Respond(
         const GmVec3 worldReplacement =
                 candidate.vehicle.mobil.absorbContactEnabled
                 ? response_detail::LocalToWorldSideA(
-                          candidate.body.current.rotation,
+                          working.body.current.rotation,
                           contact.replacement)
                 : detail::Negate(collision.separation);
         response_detail::AddReplacement<CompactReplacements>(
-                candidate, scratch, worldReplacement, overflow);
+                working, scratch, worldReplacement, overflow);
         if (overflow) {
             scratch.overflowReason =
                     OverflowReason::CollisionReplacementCapacity;
@@ -950,8 +1042,9 @@ __device__ inline Status Respond(
             continue;
         }
         response_detail::ApplyGenericImpulse(
-                candidate, collision, originalSpeed);
+                working, collision, originalSpeed);
     }
+    finish();
     return Status::Success;
 }
 
