@@ -37,7 +37,7 @@ public:
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
-    void RestoreRuntimeClone(RuntimeClone clone) noexcept;
+    void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:
     CHmsDyna dyna;

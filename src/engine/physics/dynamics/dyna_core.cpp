@@ -452,13 +452,13 @@ bool CHmsDyna::PrepareRuntimeCloneRestore(const RuntimeClone &clone) {
     }
 }
 
-void CHmsDyna::RestoreRuntimeClone(RuntimeClone clone) noexcept {
+void CHmsDyna::RestoreRuntimeClone(const RuntimeClone &clone) noexcept {
     maxAngularSpeed = clone.maxAngularSpeed;
     dynaParams = clone.dynaParams;
     tempState = clone.tempState;
     writeState = clone.writeState;
     currentState = clone.currentState;
-    pendingCollisionReplacements_.swap(clone.pendingCollisionReplacements);
+    pendingCollisionReplacements_ = clone.pendingCollisionReplacements;
     isDynamicActive = clone.isDynamicActive;
     dynamicType = clone.dynamicType;
 }

@@ -186,7 +186,7 @@ public:
             const ReplayControlTick &tick);
     bool PrepareStepForTesting(const ReplayControlTick &tick);
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
-    void RestoreRuntimeClone(RuntimeClone clone) noexcept;
+    void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
     Phase CurrentPhase() const noexcept;
 
 private:
@@ -195,8 +195,8 @@ private:
     void EstimateFinishTime(
             const ReplayControlTick &tick,
             std::uint8_t physicsPath,
-            RuntimeClone preTickRuntime,
-            CTrackManiaRace::RuntimeClone preTickRace);
+            const RuntimeClone &preTickRuntime,
+            const CTrackManiaRace::RuntimeClone &preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
     struct PlainTicksGuard;
     void RunNextPlainTick(const ReplayControlTick &tick);

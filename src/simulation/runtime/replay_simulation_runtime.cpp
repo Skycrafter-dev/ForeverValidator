@@ -760,7 +760,9 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     double finishElapsedSeconds = 0.0;
     double finishSubstepStartSeconds = 0.0;
     float finishSubstepDurationSeconds = 0.0f;
-    std::optional<Snapshot> finishSubstepSnapshot;
+    // The state before the last of a tick's steps, where there is one.
+    bool hasFinishSubstep = false;
+    Snapshot finishSubstepSnapshot;
     // The state before the first of finishTicks, and the ticks since then.
     Snapshot finishTickSnapshot;
     std::uint32_t finishTickRandomState = 0u;
@@ -834,10 +836,8 @@ void ReplaySimulationRuntime::State::BeforeCollisionSubstep(
         return;
     }
     optimizedCpuVehicleForces.FinishWheels();
-    if (!finishSubstepSnapshot.has_value()) {
-        finishSubstepSnapshot.emplace();
-    }
-    Snapshot &snapshot = *finishSubstepSnapshot;
+    hasFinishSubstep = false;
+    Snapshot &snapshot = finishSubstepSnapshot;
     snapshot.runtime.world = world.CaptureRuntimeClone();
     body.CaptureRuntimeClone(snapshot.runtime.body);
     vehicle.CaptureRuntimeClone(snapshot.runtime.vehicle);
@@ -845,6 +845,7 @@ void ReplaySimulationRuntime::State::BeforeCollisionSubstep(
     snapshot.runtime.firstStep = firstStep;
     snapshot.runtime.stuntsEnabled = stuntsEnabled;
     race.CaptureRuntimeClone(snapshot.race);
+    hasFinishSubstep = true;
     finishSubstepStartSeconds = finishElapsedSeconds;
     finishBeforeSubstep = race.Progress().raceCompleted;
 }
@@ -882,7 +883,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     state.finishTime.reset();
     state.captureFinishTransition = false;
     state.finishTransitionFound = false;
-    state.finishSubstepSnapshot.reset();
+    state.hasFinishSubstep = false;
     state.finishTicks.clear();
     state.finishTicks.reserve(FinishKeepTicks);
     state.definition = &definition;
@@ -1747,8 +1748,8 @@ bool ReplaySimulationRuntime::ProbeFinishSubstep(
 void ReplaySimulationRuntime::EstimateFinishTime(
         const ReplayControlTick &tick,
         std::uint8_t physicsPath,
-        RuntimeClone preTickRuntime,
-        CTrackManiaRace::RuntimeClone preTickRace) {
+        const RuntimeClone &preTickRuntime,
+        const CTrackManiaRace::RuntimeClone &preTickRace) {
     State &state = *state_;
     std::optional<Snapshot> final = CaptureFinalState();
     if (!final.has_value()) {
@@ -1759,8 +1760,8 @@ void ReplaySimulationRuntime::EstimateFinishTime(
         !PrepareRuntimeCloneRestore(preTickRuntime)) {
         return;
     }
-    state.race.RestoreRuntimeClone(std::move(preTickRace));
-    RestoreRuntimeClone(std::move(preTickRuntime));
+    state.race.RestoreRuntimeClone(preTickRace);
+    RestoreRuntimeClone(preTickRuntime);
     EstimateFinishTimeFromHere(tick, physicsPath, *final);
 }
 
@@ -1777,7 +1778,7 @@ void ReplaySimulationRuntime::EstimateFinishTimeFromHere(
     state.finishElapsedSeconds = 0.0;
     state.finishSubstepStartSeconds = 0.0;
     state.finishSubstepDurationSeconds = 0.0f;
-    state.finishSubstepSnapshot.reset();
+    state.hasFinishSubstep = false;
     state.world.Zone().SetCollisionSubstepObserver(&state);
 
     ReplaySimulationStepExecution replay;
@@ -1798,11 +1799,9 @@ void ReplaySimulationRuntime::EstimateFinishTimeFromHere(
     state.world.Zone().SetCollisionSubstepObserver(nullptr);
     state.captureFinishTransition = false;
 
-    const std::optional<Snapshot> transition =
-            std::move(state.finishSubstepSnapshot);
     const bool transitionReady =
             replay.result == ReplaySimulationRunResult::Success &&
-            state.finishTransitionFound && transition.has_value();
+            state.finishTransitionFound && state.hasFinishSubstep;
     // A finish that moves came to the car before its first substep.
     const bool finishedAtTickStart =
             replay.result == ReplaySimulationRunResult::Success &&
@@ -1817,9 +1816,10 @@ void ReplaySimulationRuntime::EstimateFinishTimeFromHere(
 
     std::optional<forevervalidator::FinishTimeEstimate> estimate;
     if (transitionReady &&
-        state.race.PrepareRuntimeCloneRestore(transition->race) &&
-        PrepareRuntimeCloneRestore(transition->runtime)) {
-        const Snapshot &exactPreSubstep = *transition;
+        state.race.PrepareRuntimeCloneRestore(
+                state.finishSubstepSnapshot.race) &&
+        PrepareRuntimeCloneRestore(state.finishSubstepSnapshot.runtime)) {
+        const Snapshot &exactPreSubstep = state.finishSubstepSnapshot;
         state.race.RestoreRuntimeClone(exactPreSubstep.race);
         estimate = RefineReplayFinishTime(
                 substep,
@@ -2326,13 +2326,13 @@ bool ReplaySimulationRuntime::PrepareRuntimeCloneRestore(
 }
 
 void ReplaySimulationRuntime::RestoreRuntimeClone(
-        RuntimeClone clone) noexcept {
+        const RuntimeClone &clone) noexcept {
     state_->EndPlainTicks();
     state_->optimizedCpuVehicleForces.DiscardCarView();
     state_->finishTicks.clear();
     state_->plain.refused = 0u;
     state_->world.RestoreRuntimeClone(clone.world);
-    state_->body.RestoreRuntimeClone(std::move(clone.body));
+    state_->body.RestoreRuntimeClone(clone.body);
     state_->vehicle.RestoreRuntimeClone(clone.vehicle);
     if (state_->optimizedCpuStaticTransforms != nullptr) {
         state_->optimizedCpuStaticTransforms->ClearRuntimeTemporalCandidates(

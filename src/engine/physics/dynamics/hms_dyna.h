@@ -187,7 +187,7 @@ struct CHmsDyna {
     RuntimeClone CaptureRuntimeClone(void) const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
-    void RestoreRuntimeClone(RuntimeClone clone) noexcept;
+    void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
     // Told after each DoPreCollisionDynamic: that (sub)step's contacts are
     // then looked for where it moved the body. Not part of the simulated

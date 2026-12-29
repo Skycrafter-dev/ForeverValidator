@@ -230,10 +230,10 @@ bool ReplayVehicleBody::PrepareRuntimeCloneRestore(
     return dyna.PrepareRuntimeCloneRestore(clone);
 }
 
-void ReplayVehicleBody::RestoreRuntimeClone(RuntimeClone clone) noexcept {
+void ReplayVehicleBody::RestoreRuntimeClone(
+        const RuntimeClone &clone) noexcept {
     item.Solid()->Physical().Parameters() =
             clone.physicalParameters;
     corpus.RestoreLocalLocation(clone.corpusLocalIso);
-    dyna.RestoreRuntimeClone(
-            std::move(static_cast<CHmsDyna::RuntimeClone &>(clone)));
+    dyna.RestoreRuntimeClone(clone);
 }

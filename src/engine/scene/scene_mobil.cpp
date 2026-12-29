@@ -739,6 +739,7 @@ CSceneMobil::RuntimeClone CSceneMobil::CaptureRuntimeClone(void) const noexcept 
 
 void CSceneMobil::RestoreRuntimeClone(
         const RuntimeClone &clone) noexcept {
-    EnableAbsorbContactCallback(clone.absorbContactEnabled ? 1 : 0);
-    EnablePhysicsUpdates(clone.physicsUpdatesEnabled ? 1 : 0);
+    // (they are the same in most states, and slow to set)
+    EnsurePhysicsCallbacks(clone.absorbContactEnabled ? 1 : 0,
+                           clone.physicsUpdatesEnabled ? 1 : 0);
 }

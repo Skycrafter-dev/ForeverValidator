@@ -311,7 +311,7 @@ public:
     // a race without stunts, which nothing reads.
     void CaptureFinishTickClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
-    void RestoreRuntimeClone(RuntimeClone clone) noexcept;
+    void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
 private:
     void CaptureStuntClone(RuntimeClone &clone) const;

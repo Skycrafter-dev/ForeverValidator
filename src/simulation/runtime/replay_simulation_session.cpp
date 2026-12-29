@@ -2718,9 +2718,9 @@ bool ReplaySimulationSession::PrepareRuntimeCloneRestore(
 }
 
 void ReplaySimulationSession::RestoreRuntimeClone(
-        ReplaySimulationInstanceClone clone) noexcept {
-    impl->instance.race.RestoreRuntimeClone(std::move(clone.race));
-    impl->instance.runtime->RestoreRuntimeClone(std::move(clone.runtime));
+        const ReplaySimulationInstanceClone &clone) noexcept {
+    impl->instance.race.RestoreRuntimeClone(clone.race);
+    impl->instance.runtime->RestoreRuntimeClone(clone.runtime);
     impl->instance.incrementalRespawnCount = clone.incrementalRespawnCount;
     tmnf::simulation::RestoreGameRandomState(clone.randomState);
 }

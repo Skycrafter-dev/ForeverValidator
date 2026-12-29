@@ -500,9 +500,10 @@ bool CTrackManiaRace::PrepareRuntimeCloneRestore(
     }
 }
 
-void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
+void CTrackManiaRace::RestoreRuntimeClone(
+        const RuntimeClone &clone) noexcept {
     player = clone.player;
-    checkpointSlotsPassed_.swap(clone.checkpointSlotsPassed);
+    checkpointSlotsPassed_ = clone.checkpointSlotsPassed;
     playerSpawnLocation_ = clone.playerSpawnLocation;
     lastAcceptedSpawnLocation_ = clone.lastAcceptedSpawnLocation;
     currentSpawnLocationInitialized_ = clone.currentSpawnLocationInitialized;
@@ -510,7 +511,7 @@ void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
     replayPlayMode_ = clone.replayPlayMode;
     replayNbLaps_ = clone.replayNbLaps;
     progress_ = clone.progress;
-    acceptedCheckpointEvents_.swap(clone.acceptedCheckpointEvents);
+    acceptedCheckpointEvents_ = clone.acceptedCheckpointEvents;
     acceptedCheckpointEventCount_ = clone.acceptedCheckpointEventCount;
     replayStuntsEnabled_ = clone.replayStuntsEnabled;
     replayStuntStateAvailable_ = clone.replayStuntStateAvailable;
@@ -536,5 +537,5 @@ void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
     replayStuntScoreAtTimeLimit_ = clone.replayStuntScoreAtTimeLimit;
     replayStuntFigureScores_ = clone.replayStuntFigureScores;
     stuntsScore_ = clone.stuntsScore;
-    stuntEvents_.swap(clone.stuntEvents);
+    stuntEvents_ = clone.stuntEvents;
 }

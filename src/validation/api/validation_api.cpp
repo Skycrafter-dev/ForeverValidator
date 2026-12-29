@@ -5767,7 +5767,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::RestoreState(
                     SandboxError(PhysicsSandboxErrorCode::IncompatibleState,
                                  "sandbox state cursor is incompatible"));
         }
-        ReplaySimulationInstanceClone runtimeClone =
+        const ReplaySimulationInstanceClone &runtimeClone =
                 *state.impl_->runtimeClone;
         if (!impl_->session->PrepareRuntimeCloneRestore(runtimeClone)) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
@@ -5775,7 +5775,7 @@ PhysicsSandboxResult<PhysicsSandboxStateView> PhysicsSandbox::RestoreState(
                                  "sandbox runtime clone could not be prepared"));
         }
 
-        impl_->session->RestoreRuntimeClone(std::move(runtimeClone));
+        impl_->session->RestoreRuntimeClone(runtimeClone);
         impl_->inputs = state.impl_->inputs;
         impl_->controlPlan = std::move(restoredControlPlan);
         impl_->cursor = state.impl_->cursor;

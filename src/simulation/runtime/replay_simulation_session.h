@@ -309,7 +309,8 @@ public:
                     std::string *diagnostic) const;
     bool PrepareRuntimeCloneRestore(
             const ReplaySimulationInstanceClone &clone);
-    void RestoreRuntimeClone(ReplaySimulationInstanceClone clone) noexcept;
+    void RestoreRuntimeClone(
+            const ReplaySimulationInstanceClone &clone) noexcept;
 
 private:
     struct Impl;
