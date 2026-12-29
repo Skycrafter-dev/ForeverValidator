@@ -4738,7 +4738,8 @@ __global__ __launch_bounds__(
             LastImprovingTimeMs(configuredEvaluator, incumbent);
     if (!resumed &&
         (!ValidPackedInputs(sceneData, configurationData) ||
-         branchState->schemaVersion != CudaCandidateState::SchemaVersion)) {
+         branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+         branchState->vehicle.wheels.count != cuda::facts::WheelCount(branchState->vehicle))) {
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
         if (sliced) {
@@ -4925,7 +4926,8 @@ __global__ __launch_bounds__(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
-                            configurationData));
+                            configurationData),
+                    candidateScratch.carKept.bodyConstants);
         }
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled =
@@ -4968,6 +4970,12 @@ __global__ __launch_bounds__(
                                      configurationData, state, scripts),
                              &slotsBeforeStep, &checkDistance, &checks};
         }
+        // (as the respawn's repair of body.temporary below)
+        const bool programsReadTickStart = Scripted ||
+                conditionInstructionCount != 0u ||
+                configuredEvaluator.conditionWindowCount != 0u ||
+                configuredEvaluator.kind == CudaSearchEvaluatorKind::Scripted ||
+                history != nullptr;
         const cuda::physics::Status physicsStatus =
                 cuda::physics::Step<
                         false,
@@ -4976,13 +4984,15 @@ __global__ __launch_bounds__(
                         true,
                         EightOrderedEllipsoids,
                         true,
-                        SimulateStunts,
-                        Handling>(
+                        SimulateStunts && !FOREVERVALIDATOR_GPU_SEARCH_UNSEEN,
+                        Handling,
+                        SimulateStunts>(
                         static_cast<const CudaPackedSceneHeader *>(
                                 sceneData),
                         cuda::race_scripts::CarConfiguration(
                                 configurationData, state, scripts),
-                        state, candidateScratch, checkObserver, scripts);
+                        state, candidateScratch, checkObserver, scripts,
+                        programsReadTickStart);
         if (Scripted || tick.respawnAtCheckpointCount != 0u) {
             // (the tick before's for the programs, as the CPU reads it: the
             // respawn moved the car after it)
@@ -6699,7 +6709,7 @@ struct CudaSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                cuda::collision::MeshCellHitCapacity;
+                cuda::collision::NearCellStorageWords;
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -8475,7 +8485,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         const std::uint64_t meshCellCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
-                cuda::collision::MeshCellHitCapacity;
+                cuda::collision::NearCellStorageWords;
         if (candidateEvents >
                     std::numeric_limits<std::size_t>::max() ||
             winnerSampleCount >
@@ -8784,7 +8794,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 lanes * cuda::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * cuda::collision::MeshCellHitCapacity;
+                lanes * cuda::collision::NearCellStorageWords;
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -283,6 +284,11 @@ __device__ std::uint8_t OnTick(const JudgeConfig &c, std::uint32_t t, const View
     const JudgeKind kind = static_cast<JudgeKind>(c.kind);
     const bool finishTime = kind == JudgeKind::FinishTime;
     const std::int64_t publicTime = c.branchTimeMs + static_cast<std::int64_t>(t + 1u) * c.tickDurationMs;
+    if (kind == JudgeKind::VolumeEntry && TW_GPU_PRUNE_TARGETS != 0 && c.incumbentValid != 0u && c.maximize == 0u &&
+        static_cast<double>(publicTime - c.tickDurationMs) > c.incumbentScore) {   // (fvjudge::TooLate)
+        Invalidate(j);
+        return kJudgeInvalid;
+    }
     if (publicTime < c.evaluationStartTimeMs) return kJudgeContinue;
     bool reported = j.reported != 0u;
     if (finishTime && !reported && !v.raceCompleted) {
@@ -574,6 +580,8 @@ struct LaneJobs {
         if constexpr (TW_GPU_CONST_CAR != 0) return *reinterpret_cast<const model::CarForceConsts *>(gCarK);
         return *P.k;
     }
+    // The precise finish is only the finish time target's (CudaSearchEvaluatorKind's value is the same).
+    __device__ bool Refines() const { return kScripts || c->kind == static_cast<std::uint32_t>(JudgeKind::FinishTime); }
     // kScripts
     __device__ const ScriptRun &Scripts() const { return c->scripts; }
     __device__ std::uint32_t TickOf(std::uint32_t j, std::uint32_t t) const { return jobs[j].firstTick + t; }
@@ -864,7 +872,8 @@ struct SearchEngine::Dev {
     DevBuffer packs;   // the world's DevPacks (the lane runner reads them through a pointer)
     DevBuffer tables;                         // SetTargets
     struct Targets {
-        DevBuffer evaluator, condition;
+        DevBuffer evaluator, condition, fast;
+        bool hasFast = false;   // BuildDistanceFast
         std::size_t conditionBytes = 0u;
     };
     Targets targets[2];   // every SetTargets' alternately, as the start states
@@ -1000,7 +1009,7 @@ bool LaneSchedule() {
     }();
     return lanes;
 }
-constexpr std::uint32_t kSpareBlocks = 8u;   // SubmitJobs' lane kernel: blocks left free (see there)
+constexpr std::uint32_t kSpareBlocks = 8u;   // SubmitJobs' lane kernel: blocks left free (see there), at most a sixteenth of them
 bool TailOn() {   // FOREVERVALIDATOR_TWIN_GPU_TAIL: per batch, the lane kernel's warps and jobs over time (measurement)
     static const bool on = std::getenv("FOREVERVALIDATOR_TWIN_GPU_TAIL") != nullptr;
     return on;
@@ -1159,12 +1168,31 @@ double LaunchMs() {
 }
 }  // namespace
 
+// Lanes per multiprocessor (compute unit) on a map with scripts; 0: as many as the memory holds.
+#ifndef TW_GPU_SCRIPT_LANE_CAP
+#if defined(__HIPCC__)
+#define TW_GPU_SCRIPT_LANE_CAP 0
+#else
+#define TW_GPU_SCRIPT_LANE_CAP 128
+#endif
+#endif
+
 bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *error) {
     std::size_t most = 0u;   // lanes
     if (scripts != nullptr) {   // as many cars as fit: a third of what is free for each set
         std::size_t free = 0u, total = 0u;
         if (!Check(cudaMemGetInfo(&free, &total), "cudaMemGetInfo", error)) return false;
         most = std::max<std::size_t>((free + js.scriptLanes.bytes) / 3u / scripts->LaneBytes() / BlockThreads() * BlockThreads(), BlockThreads());
+#if TW_GPU_SCRIPT_LANE_CAP
+        // A car with scripts is tens of KB: with more of them than the card runs at once every tick reads its lanes' cars from
+        // memory again (T4: 12,300 attempts/s with 4,096 lanes, 6,600 with 32,768). The other candidates wait for a lane.
+        static const int units = [] {
+            int device = 0, count = 0;
+            return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
+                       ? count : 0;
+        }();
+        if (units > 0) most = std::min<std::size_t>(most, std::max<std::size_t>(static_cast<std::size_t>(units) * TW_GPU_SCRIPT_LANE_CAP / BlockThreads(), 1u) * BlockThreads());
+#endif
     }
     if (!js.space.Prepare(lanes, BlockThreads(), jobs, most, error)) return false;
     if (scripts != nullptr) {
@@ -1404,6 +1432,7 @@ bool SearchEngine::Submit(int set, const JudgeConfig &given, std::size_t n, std:
     if (config.targets != 0u) {
         config.evaluator = d.targets[d.targetsAt].evaluator.ptr;
         config.condition = d.targets[d.targetsAt].condition.ptr;
+        config.distanceFast = d.targets[d.targetsAt].hasFast ? d.targets[d.targetsAt].fast.ptr : nullptr;
         config.scripted = nullptr;
         if (js.scriptedJobs >= n) {
             const std::size_t bytes = sizeof(double) * kScriptedDoubles * n;
@@ -1491,6 +1520,16 @@ bool SearchEngine::SetTargets(const void *evaluator, std::size_t evaluatorBytes,
     std::memcpy(copy.data() + tablesField, &device, sizeof device);
     // into the buffers the sets in flight do not read, grown only when too small, the copies waited for: as SetStarts
     Dev::Targets &t = d.targets[1 - d.targetsAt];
+    t.hasFast = false;
+    if (evaluatorBytes == sizeof(fvjudge::CudaSearchEvaluatorConfiguration) && tableBytes == 0u) {
+        const auto fast = std::make_unique<fvjudge::DistanceFast>();
+        if (fvjudge::BuildDistanceFast(*reinterpret_cast<const fvjudge::CudaSearchEvaluatorConfiguration *>(copy.data()), fast.get())) {
+            if ((t.fast.bytes < sizeof *fast && !t.fast.Alloc(sizeof *fast, error)) ||
+                !Check(cudaMemcpy(t.fast.ptr, fast.get(), sizeof *fast, cudaMemcpyHostToDevice), "distance H2D", error))
+                return false;
+            t.hasFast = true;
+        }
+    }
     if ((t.evaluator.bytes < evaluatorBytes && !t.evaluator.Alloc(evaluatorBytes, error)) ||
         (t.condition.bytes < conditionBytes && !t.condition.Alloc(conditionBytes, error)) ||
         !Check(cudaMemcpy(t.evaluator.ptr, copy.data(), evaluatorBytes, cudaMemcpyHostToDevice), "evaluator H2D", error) ||
@@ -1620,7 +1659,7 @@ static bool EndLanes(JobSet &js, std::string *error) {
 }
 
 bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls,
-                              const std::uint32_t *count, std::size_t maxJobs, std::string *error, int after) {
+                              const std::uint32_t *count, std::size_t maxJobs, std::string *error, int after, const ScriptRun &heard) {
     if (!dev_) return *error = "SearchEngine: not initialized", false;
     Dev &d = *dev_;
     JobSet &js = d.sets[set];
@@ -1641,10 +1680,12 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
     // kernels around the lanes run while a batch run ahead fills the slots this batch's blocks leave. Without them the batch's
     // outcomes' kernel waited for the next batch's blocks to leave (rpg 32,768 a batch: 47 ms), and the next batch's
     // generation for this batch's.
-    static const std::uint32_t spare = [] {
+    static const std::uint32_t spareAsked = [] {
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SPARE");
-        return v != nullptr ? static_cast<std::uint32_t>(std::atoi(v)) : kSpareBlocks;
+        return v != nullptr ? static_cast<std::uint32_t>(std::atoi(v)) : ~0u;
     }();
+    // (a GTX 1060 holds 80 blocks, a 750 Ti 40: 8 of them idle would be a tenth or a fifth of the card)
+    const std::uint32_t spare = spareAsked != ~0u ? spareAsked : std::min(kSpareBlocks, js.space.blocks / 16u + 1u);
     const std::uint32_t blocks = js.space.blocks > spare + 1u ? js.space.blocks - spare : js.space.blocks;
     if (TailOn() && js.tail.bytes != 0u &&
         !Check(cudaMemsetAsync(js.tail.ptr, 0, sizeof(unsigned long long) * 2u * (js.space.lanes / 32u), js.stream), "tail", error))
@@ -1654,10 +1695,16 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
     if (judged.targets != 0u) {
         judged.evaluator = d.targets[d.targetsAt].evaluator.ptr;
         judged.condition = d.targets[d.targetsAt].condition.ptr;
+        judged.distanceFast = d.targets[d.targetsAt].hasFast ? d.targets[d.targetsAt].fast.ptr : nullptr;
         judged.scripted = nullptr;
     }
+    if (d.scripts != nullptr) {
+        if (heard.inputsAt == nullptr || judged.targets == 0u) return *error = "SearchEngine: a map with scripts needs their inputs", false;
+        judged.scripts = ScriptRun{d.scripts->Now(), static_cast<unsigned char *>(js.scriptLanes.ptr), d.scripts->LaneBytes(), heard.inputsAt, heard.inputs};
+    }
     const DevPacks packs{d.car.dev()->k, d.car.dev()->w, d.car.dev()->r, d.collision.dev()->w, d.car.dev()->c, d.car.dev()->shapes};   // M: by value (__grid_constant__)
-    js.launch = LanesLaunch{blocks, packs, judged, jobs, static_cast<std::uint32_t>(maxJobs), d.Starts(), controls, count, Tail(js), 0u};
+    js.launch = LanesLaunch{blocks, packs, judged, jobs, static_cast<std::uint32_t>(maxJobs), d.Starts(), controls, count,
+                            d.scripts != nullptr ? TailRec{nullptr, nullptr, nullptr, nullptr} : Tail(js), 0u};
     cudaEventRecord(js.e0, js.stream);
     if (!d.Launch(js, d.planned, error)) return false;
     return EndLanes(js, error);

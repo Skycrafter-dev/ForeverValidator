@@ -1,16 +1,22 @@
 // Twin search (GPU engine): a batch's per-candidate host work on the device (see twin_search_device.h).
 #include "twin_search_device.h"
+// TW_SEARCH_DEVICE_ON_PROCESSOR: a processor's test brings CUDA's words and takes the kernels' code without what starts them
+// (tests/twin/twin_search_device_tests.cpp).
+#ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
 #include "../gpu/tw_gpu_arch.cuh"
 
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
 #include <cub/device/device_merge_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#endif
 
 #include "simulation/backends/cuda/cuda_candidate_events.cuh"
 #include "simulation/backends/cuda/cuda_modifier_event_ops.cuh"
@@ -505,17 +511,28 @@ __constant__ std::uint32_t gModifiersFv;
 //   events in place (FV: pushed, then the list normalized);
 // - deletion counts the channels' eligible events once, maps the drawn ranks to them and compacts once, from the first
 //   deleted event (FV: an eligible list a channel, shifted at every removal, and a compaction of every event); a normalized
-//   list without earlier events stays normalized.
+//   list without earlier events stays normalized;
+// - random steering changes values in place, which keeps such a list normalized; existing events and insertions are FV's with
+//   the pass baseline copied only where it is read.
 constexpr std::uint32_t kDeletionRanks = 8u;   // more removals a channel: FV's deletion
 constexpr std::uint32_t kSmoothTicks = 64u;     // longer smooth deformations: pushed and normalized
+// 1: the random steering, existing event and input insertion passes too (below); 0: FV's for these
+#ifndef TW_GPU_GEN_FAST_PASSES
+#define TW_GPU_GEN_FAST_PASSES 1
+#endif
+__device__ __forceinline__ bool FastPass(CudaSearchModifierKind kind) {
+    return kind == CudaSearchModifierKind::SmoothSteering || kind == CudaSearchModifierKind::InputDeletion ||
+           (TW_GPU_GEN_FAST_PASSES != 0 &&
+            (kind == CudaSearchModifierKind::RandomSteering || kind == CudaSearchModifierKind::ExistingEvent ||
+             kind == CudaSearchModifierKind::InputInsertion));
+}
 __device__ bool ApplyModifierTwin(const CudaSearchModifierConfiguration &modifier, std::uint32_t passIndex, std::uint64_t candidateId,
                                   DeviceMt19937 &random, std::uint32_t tickDurationMs, std::int64_t mutableFromTimeMs,
                                   const DeviceControlState &initialControls, const CudaSearchInputEvent *globalBaseline,
                                   std::uint32_t globalBaselineCount, CudaSearchInputEvent *events, std::uint32_t *eventCount,
                                   std::uint32_t eventCapacity, CudaSearchInputEvent *temporary, CudaSearchInputEvent *passBaseline,
                                   std::uint32_t *eligible, const double *smoothWeights, bool legacyMutationPipeline, bool *normalized) {
-    if (gModifiersFv != 0u || !legacyMutationPipeline ||
-        (modifier.kind != CudaSearchModifierKind::SmoothSteering && modifier.kind != CudaSearchModifierKind::InputDeletion)) {
+    if (gModifiersFv != 0u || !legacyMutationPipeline || !FastPass(modifier.kind)) {
         return ApplyModifier(modifier, passIndex, candidateId, random, tickDurationMs, mutableFromTimeMs, initialControls, globalBaseline,
                              globalBaselineCount, events, eventCount, eventCapacity, temporary, passBaseline, eligible, smoothWeights,
                              legacyMutationPipeline, normalized);
@@ -527,11 +544,146 @@ __device__ bool ApplyModifierTwin(const CudaSearchModifierConfiguration &modifie
     } else {
         for (std::uint32_t index = 0u; index < passBaselineCount; ++index) prefix = prefix || events[index].timeMs < mutableFromTimeMs;
     }
-    if (prefix) {
+    // the insertion reads the controls of the pass baseline where a held input ends, and its events when it drops the steering
+    // events that change nothing
+    const bool passRead = modifier.kind == CudaSearchModifierKind::InputInsertion &&
+                          ((modifier.optionFlags & 2u) != 0u || (modifier.steering.enabled != 0u && modifier.steering.maximumHoldMs > 0) ||
+                           (modifier.accelerate.enabled != 0u && modifier.accelerate.maximumHoldMs > 0) ||
+                           (modifier.brake.enabled != 0u && modifier.brake.maximumHoldMs > 0));
+    if (prefix || passRead) {
         for (std::uint32_t index = 0u; index < passBaselineCount; ++index) passBaseline[index] = events[index];
     }
     const std::uint32_t normalizationCount = prefix ? passBaselineCount : 0u;
     random.Seed(modifier.window.seed, candidateId, passIndex);
+    const auto normalize = [&]() {
+        *eventCount = NormalizeEvents(events, *eventCount, temporary, passBaseline, normalizationCount, mutableFromTimeMs,
+                                      legacyMutationPipeline, eventCapacity);
+        if (*eventCount == UINT32_MAX) return false;
+        *normalized = true;
+        return true;
+    };
+
+    if (modifier.kind == CudaSearchModifierKind::RandomSteering) {
+        const bool sorted = *normalized;
+        const std::uint32_t begin = sorted ? modifier_ops::LowerBoundTime(events, *eventCount, modifier.window.minimumTimeMs) : 0u;
+        const std::uint32_t end = sorted ? modifier_ops::UpperBoundTime(events, *eventCount, modifier.window.maximumTimeMs) : *eventCount;
+        for (std::uint32_t index = begin; index < end; ++index) {
+            const CudaSearchInputEvent event = events[index];
+            if ((!sorted && (event.timeMs < modifier.window.minimumTimeMs || event.timeMs > modifier.window.maximumTimeMs)) ||
+                event.action != 4u || !IsAnalog(event)) {
+                continue;
+            }
+            std::int32_t value = random.UniformS32(-65536, 65536);
+            if (value == event.value) value = value == 65536 ? -65536 : 65536;
+            events[index].value = value;
+        }
+        // other values within the limits at the same times keep a normalized list without earlier events normalized
+        return sorted && !prefix ? true : normalize();
+    }
+
+    if (modifier.kind == CudaSearchModifierKind::ExistingEvent) {
+        const std::uint32_t eligibleCount = CollectEligible(events, *eventCount, eligible, modifier, *normalized);
+        if (eligibleCount == 0u) return true;
+        ShuffleIndices(eligible, eligibleCount, random);
+        const std::uint32_t requested = random.UniformU32(modifier.minimumCount, modifier.maximumCount);
+        const std::uint32_t count = requested < eligibleCount ? requested : eligibleCount;
+        const std::int64_t maximumShiftTicks = modifier.timeParameterMs / static_cast<std::int64_t>(tickDurationMs);
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            CudaSearchInputEvent event = events[eligible[index]];
+            const std::int64_t shiftTicks = random.UniformS64(-maximumShiftTicks, maximumShiftTicks);
+            std::int64_t time = static_cast<std::int64_t>(event.timeMs) + shiftTicks * tickDurationMs;
+            if (time < modifier.window.minimumTimeMs) time = modifier.window.minimumTimeMs;
+            if (time > modifier.window.maximumTimeMs) time = modifier.window.maximumTimeMs;
+            event.timeMs = static_cast<std::int32_t>(time);
+            if (IsSteerAction(event.action)) {
+                if ((modifier.optionFlags & 1u) != 0u) {
+                    event.value = random.UniformS32(modifier.secondaryAnalogMinimum, modifier.secondaryAnalogMaximum);
+                } else {
+                    const std::int32_t delta = random.UniformS32(modifier.analogMinimum, modifier.analogMaximum);
+                    event.value = SaturateAnalog(static_cast<std::int64_t>(event.value) + delta);
+                }
+            } else if (IsSwitch(event)) {
+                event.value = event.value != 0 ? 0 : 1;
+            }
+            events[eligible[index]] = event;
+        }
+        return count == 0u && *normalized && !prefix ? true : normalize();
+    }
+
+    if (modifier.kind == CudaSearchModifierKind::InputInsertion) {
+        const bool passBaselineCanonical = *normalized;
+        const auto switchChannel = [&](const CudaSearchChannel &channel, std::uint32_t action, bool initial) {
+            if (channel.enabled == 0u) return true;
+            const std::uint32_t count = random.UniformU32(channel.minimumCount, channel.maximumCount);
+            for (std::uint32_t index = 0u; index < count; ++index) {
+                const std::int64_t start = random.UniformS64(modifier.window.minimumTimeMs / tickDurationMs,
+                                                             modifier.window.maximumTimeMs / tickDurationMs) *
+                                           tickDurationMs;
+                std::int64_t end = start + (channel.maximumHoldMs <= 0
+                                                    ? INT64_C(0)
+                                                    : random.UniformS64(0, channel.maximumHoldMs / tickDurationMs) * tickDurationMs);
+                if (end > modifier.window.maximumTimeMs) end = modifier.window.maximumTimeMs;
+                const bool previous =
+                        modifier_ops::RemoveActionRangeAndReadState(events, eventCount, action, 1u, start, end, initial) != 0;
+                if (!PushEvent(events, eventCount, eventCapacity, SwitchEvent(start, action, !previous))) return false;
+                if (end > start &&
+                    !PushEvent(events, eventCount, eventCapacity,
+                               SwitchEvent(end, action,
+                                           SwitchStateAt(passBaseline, passBaselineCount, action, end, initial, passBaselineCanonical)))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (modifier.steering.enabled != 0u &&
+            modifier.timeParameterMs <= modifier.window.maximumTimeMs - modifier.window.minimumTimeMs) {
+            const std::uint32_t count = random.UniformU32(modifier.steering.minimumCount, modifier.steering.maximumCount);
+            for (std::uint32_t index = 0u; index < count; ++index) {
+                std::int64_t start, end;
+                DrawSteeringInsertionHold(modifier, tickDurationMs, random, &start, &end);
+                const std::int32_t previous = modifier_ops::RemoveActionRangeAndReadState(events, eventCount, 4u, 2u, start, end,
+                                                                                          initialControls.steerValue);
+                const std::int32_t value =
+                        (modifier.optionFlags & 1u) != 0u
+                                ? SaturateAnalog(static_cast<std::int64_t>(previous) +
+                                                 random.UniformS32(modifier.secondaryAnalogMinimum, modifier.secondaryAnalogMaximum))
+                                : random.UniformS32(modifier.analogMinimum, modifier.analogMaximum);
+                if (!PushEvent(events, eventCount, eventCapacity, AnalogEvent(start, 4u, value))) return false;
+                if (end > start &&
+                    !PushEvent(events, eventCount, eventCapacity,
+                               AnalogEvent(end, 4u,
+                                           SteeringStateAt(passBaseline, passBaselineCount, end, initialControls.steerValue,
+                                                           passBaselineCanonical)))) {
+                    return false;
+                }
+            }
+        }
+        if (!switchChannel(modifier.accelerate, 1u, initialControls.accelerate) ||
+            !switchChannel(modifier.brake, 3u, initialControls.brake)) {
+            return false;
+        }
+        if (!normalize()) return false;
+        if ((modifier.optionFlags & 2u) != 0u && passBaselineCanonical) {
+            std::int32_t held = initialControls.steerValue;
+            std::uint32_t source = 0u, retained = 0u;
+            for (std::uint32_t index = 0u; index < *eventCount; ++index) {
+                const CudaSearchInputEvent event = events[index];
+                while (source < passBaselineCount && passBaseline[source].timeMs < event.timeMs) ++source;
+                bool originalEvent = false;
+                for (std::uint32_t match = source; match < passBaselineCount && passBaseline[match].timeMs == event.timeMs; ++match) {
+                    originalEvent = originalEvent || SameEvent(passBaseline[match], event);
+                }
+                if (event.action == 4u && IsAnalog(event)) {
+                    if (!originalEvent && event.value == held) continue;
+                    held = event.value;
+                }
+                if (retained != index) events[retained] = event;
+                ++retained;
+            }
+            *eventCount = retained;
+        }
+        return true;
+    }
 
     if (modifier.kind == CudaSearchModifierKind::SmoothSteering) {
         for (std::uint32_t deformation = 0u; deformation < modifier.minimumCount; ++deformation) {
@@ -743,6 +895,7 @@ using tw::gpu::JudgeState;
 using tw::gpu::SearchJob;
 using tw::gpu::SearchResult;
 
+#ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
 bool Check(cudaError_t e, const char *what, std::string *error) {
     if (e == cudaSuccess) return true;
     if (error != nullptr) *error = std::string("twin search device: ") + what + ": " + cudaGetErrorString(e);
@@ -785,6 +938,7 @@ template <bool Host> struct Allocation {
 };
 using Buffer = Allocation<false>;
 using HostBuffer = Allocation<true>;
+#endif
 
 // The program and the session's tables (device pointers), one generator thread's scratch, a chunk's outputs.
 struct GenParams {
@@ -813,7 +967,40 @@ struct GenParams {
     std::uint32_t *first;      // the first changed tick of a physics slot, UINT32_MAX for the others (the sort key)
     DeviceSlot *slots;
     std::uint32_t *counters;   // [0] physics slots, [1] jobs
+    // a map with scripts (else null): what its scripts hear, as ScriptRun::inputsAt and inputs: beside the controls, the first of
+    // the tick's inputs * 16 + their count; rows of `capacity` inputs
+    std::uint32_t *heardAt;
+    tw::gpu::ScriptInput *heard;
 };
+
+// cuda::race_scripts::AddInput into a tick's list of `count` inputs.
+__device__ __forceinline__ void AddHeard(tw::gpu::ScriptInput *list, std::uint32_t &count, const CudaSearchInputEvent &event) {
+    ReplayScriptInputKind kind;
+    std::int32_t value = cuda_search_detail::IsActiveSwitch(event) ? 1 : 0;
+    switch (event.action) {
+    case 1u: kind = ReplayScriptInputKind::Accelerate; break;
+    case 2u: kind = ReplayScriptInputKind::Gas, value = event.value; break;
+    case 3u: kind = ReplayScriptInputKind::Brake; break;
+    case 4u: kind = ReplayScriptInputKind::Steer, value = event.value; break;
+    case 5u: kind = ReplayScriptInputKind::SteerLeft; break;
+    case 6u: kind = ReplayScriptInputKind::SteerRight; break;
+    case 9u: kind = ReplayScriptInputKind::Respawn; break;
+    case 10u: kind = ReplayScriptInputKind::Horn; break;
+    case 11u: kind = ReplayScriptInputKind::TMUnlimiterKey1; break;
+    case 12u: kind = ReplayScriptInputKind::TMUnlimiterKey2; break;
+    default: return;
+    }
+    const tw::gpu::ScriptInput input{static_cast<std::uint32_t>(kind), value};
+    if (count < ReplayScriptInputs::Capacity) {
+        list[count++] = input;
+        return;
+    }
+    for (std::uint32_t i = ReplayScriptInputs::Capacity; i-- > 0u;) {
+        if (list[i].kind != input.kind) continue;
+        list[i] = input;
+        return;
+    }
+}
 
 // CandidateGenerator::Generate (twin_search_candidates.cpp) on the device: GenerateSearchCandidatesKernel's
 // materialized path over the window-local inputs, normalising after every pass. Returns the event count;
@@ -900,6 +1087,7 @@ __device__ __forceinline__ void JudgeInto(DeviceSlot &d, const JudgeState &j) {
     d.evaluationTick = j.evaluationTick;
     d.valid = j.valid;
     d.preciseFinish = j.preciseFinish;
+    d.windowsMet = j.windowsMet;
     d.flags |= kSlotJudge;
 }
 
@@ -935,11 +1123,15 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                 DeviceControlState control = P.boundary;
                 std::uint32_t next = 0u, first = 0u;
                 bool differ = false;
+                const std::size_t heardRow = static_cast<std::size_t>(s) * P.capacity;
+                std::uint32_t heardAll = 0u;
                 for (std::uint32_t t = 0u; t < P.ticks; ++t) {
+                    std::uint32_t heardNow = 0u;
                     const std::int64_t publicTime = P.branchTimeMs + static_cast<std::int64_t>(t + 1u) * P.tickDurationMs;
                     const std::int64_t suffixTime = publicTime - P.mutableFromTimeMs;
                     while (next < eventCount && events[next].timeMs <= suffixTime) {
                         cuda_search_detail::ApplyControlEvent(control, events[next], P.mutableFromTimeMs);
+                        if (P.heard != nullptr) AddHeard(P.heard + heardRow + heardAll, heardNow, events[next]);
                         ++next;
                     }
                     const auto c = cuda_search_detail::ControlsFromState(control);
@@ -948,6 +1140,10 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                     if (c.lowSpeedGateB > 0.0f) word |= 1u << 19;
                     word |= P.actionBits[t];
                     row[t] = word;
+                    if (P.heard != nullptr) {
+                        P.heardAt[static_cast<std::size_t>(s) * P.ticks + t] = static_cast<std::uint32_t>(heardRow + heardAll) * 16u + heardNow;
+                        heardAll += heardNow;
+                    }
                     if (!differ) {
                         if (t < P.snapCount && word == P.snap[t]) first = t + 1u;
                         else differ = true;
@@ -1077,16 +1273,17 @@ __global__ void ScanAddKernel(std::uint32_t *out, const std::uint32_t *sums, std
     if (i < n) out[i] += sums[i >> 5];
 }
 
-// A physics slot equal to the one before it in the order (same first change, same controls) is a duplicate.
+// A physics slot equal to the one before it in the order (same first change, same controls) is a duplicate (!fold: none is,
+// scripts hear more than the controls).
 __global__ void HeadsKernel(const std::uint32_t *order, const std::uint32_t *first, const std::uint32_t *controls, std::uint32_t ticks,
-                            const std::uint32_t *counters, std::uint32_t n, std::uint32_t *head) {
+                            const std::uint32_t *counters, std::uint32_t n, std::uint32_t *head, bool fold) {
     const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n) return;
     const std::uint32_t physics = counters[0];
     std::uint32_t h = 0u;
     if (p < physics) {
         h = 1u;
-        if (p > 0u) {
+        if (fold && p > 0u) {
             const std::uint32_t a = order[p], b = order[p - 1u];
             if (first[a] == first[b]) {
                 const std::uint32_t *ra = controls + static_cast<std::size_t>(a) * ticks;
@@ -1116,6 +1313,7 @@ __global__ void JobsKernel(const TW_GRID_CONSTANT GenParams P, const std::uint32
         job.controls = static_cast<std::uint32_t>(static_cast<std::size_t>(s) * P.ticks + f);
         job.ticks = P.ticks - f;
         job.firstTick = f;
+        job.iteration = ProgramIteration(P.firstId + s, P.baseline != 0u);
         job.judge = f > 0u ? P.prefix[f - 1u] : P.initial;
         jobs[j] = job;
     }
@@ -1301,7 +1499,12 @@ __global__ void ModifierCheckKernel(CudaSearchInputEvent *arrays, std::uint32_t 
         }
         for (std::uint32_t i = 0u; i < count; ++i) b[i] = a[i];
         CudaSearchModifierConfiguration m{};
-        m.kind = (r & 1u) == 0u ? CudaSearchModifierKind::SmoothSteering : CudaSearchModifierKind::InputDeletion;
+        const std::uint32_t kind = (r + t) % 5u;
+        m.kind = kind == 0u ? CudaSearchModifierKind::SmoothSteering
+                 : kind == 1u ? CudaSearchModifierKind::InputDeletion
+                 : kind == 2u ? CudaSearchModifierKind::RandomSteering
+                 : kind == 3u ? CudaSearchModifierKind::ExistingEvent
+                              : CudaSearchModifierKind::InputInsertion;
         m.window.minimumTimeMs = static_cast<std::int64_t>(next(30u)) * 10 - 20 + (next(4u) == 0u ? 3 : 0);
         m.window.maximumTimeMs = m.window.minimumTimeMs + static_cast<std::int64_t>(next(50u)) * 10;
         m.window.seed = x;
@@ -1314,13 +1517,26 @@ __global__ void ModifierCheckKernel(CudaSearchInputEvent *arrays, std::uint32_t 
             CudaSearchChannel c{};
             c.enabled = next(4u) != 0u ? 1u : 0u;
             c.maximumCount = next(5u) == 0u ? device_extract::kDeletionRanks + next(6u) : next(device_extract::kDeletionRanks + 1u);
+            if (kind == 4u) {
+                c.maximumCount = next(4u);
+                c.minimumCount = next(c.maximumCount + 1u);
+                c.maximumHoldMs = next(2u) == 0u ? 0 : static_cast<std::int64_t>(next(30u)) * 10;
+            }
             return c;
         };
         m.steering = channel();
         m.accelerate = channel();
         m.brake = channel();
+        if (kind >= 3u) {
+            m.optionFlags = next(8u);
+            m.maximumCount = m.minimumCount + next(4u);
+            m.secondaryAnalogMinimum = static_cast<std::int32_t>(next(131073u)) - 65536;
+            m.secondaryAnalogMaximum = static_cast<std::int32_t>(next(131073u)) - 65536;
+        }
         DeviceControlState controls{};
         controls.steerValue = static_cast<std::int32_t>(next(131073u)) - 65536;
+        controls.accelerate = next(2u) != 0u;
+        controls.brake = next(2u) != 0u;
         const std::uint32_t capacity = next(4u) == 0u ? count + next(20u) : K;
         const std::uint64_t id = (static_cast<std::uint64_t>(x) << 20u) ^ t;
         const std::uint32_t pass = next(4u);
@@ -1342,6 +1558,7 @@ __global__ void ModifierCheckKernel(CudaSearchInputEvent *arrays, std::uint32_t 
 }
 
 constexpr std::uint32_t kBlock = 128u;
+#ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
 // The local event arrays' size for a capacity (0: the global scratch). Local memory is reserved for every thread the device
 // can hold: a size whose reservation passes an eighth of the device's memory is not used.
 // FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_EVENTS=global (measurement): the generator's event arrays in the global scratch.
@@ -1365,11 +1582,14 @@ std::uint32_t LocalEvents(std::uint32_t capacity) {
     return 0u;
 }
 bool UseLocalEvents(std::uint32_t capacity) { return LocalEvents(capacity) != 0u; }
+#endif
 
 // The generator's draw budget for a program's passes (DeviceMt19937::SetBudget): the draws its smooth steering and input
 // deletion passes take (a few more for the rare rejected draw; more are served all the same, after a full seeding); 0 (every
 // draw) with another kind of pass or past kMaxBudget. FOREVERVALIDATOR_TWIN_SEARCH_GPU_BUDGET=0 (measurement): 0.
-std::uint32_t DrawBudget(const std::vector<CudaSearchModifierConfiguration> &modifiers) {
+std::uint32_t DrawBudget(const MutationProgram &program) {
+    const std::vector<CudaSearchModifierConfiguration> &modifiers = program.modifiers;
+    std::uint64_t more = 0u;   // events the passes before may have added
     static const bool off = [] {
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_BUDGET");
         return v != nullptr && std::strcmp(v, "0") == 0;
@@ -1379,9 +1599,26 @@ std::uint32_t DrawBudget(const std::vector<CudaSearchModifierConfiguration> &mod
         std::uint64_t draws = 0u;
         if (m.kind == CudaSearchModifierKind::SmoothSteering) {
             draws = 2u * static_cast<std::uint64_t>(m.minimumCount);
+            more += m.minimumCount * (2u * static_cast<std::uint64_t>(std::max<std::int64_t>(m.timeParameterMs, 0)) /
+                                              std::max(program.tickDurationMs, 1u) + 1u);
         } else if (m.kind == CudaSearchModifierKind::InputDeletion) {
             for (const CudaSearchChannel *c : {&m.steering, &m.accelerate, &m.brake}) {
                 if (c->enabled != 0u) draws += 1u + c->maximumCount;
+            }
+        } else if (TW_GPU_GEN_FAST_PASSES != 0 &&
+                   (m.kind == CudaSearchModifierKind::RandomSteering || m.kind == CudaSearchModifierKind::ExistingEvent)) {
+            const bool steering = m.kind == CudaSearchModifierKind::RandomSteering;
+            std::uint64_t events = more;
+            for (const CudaSearchInputEvent &e : program.baselineInputs) {
+                if (e.timeMs >= m.window.minimumTimeMs && e.timeMs <= m.window.maximumTimeMs && (!steering || e.action == 4u)) ++events;
+            }
+            // (existing events: the shuffle draws one number for two of them)
+            draws = steering ? events : events / 2u + 2u + 2u * std::min<std::uint64_t>(events, std::max(m.minimumCount, m.maximumCount));
+        } else if (TW_GPU_GEN_FAST_PASSES != 0 && m.kind == CudaSearchModifierKind::InputInsertion) {
+            for (const CudaSearchChannel *c : {&m.steering, &m.accelerate, &m.brake}) {
+                if (c->enabled == 0u) continue;
+                draws += 1u + (c == &m.steering ? 3u : 2u) * static_cast<std::uint64_t>(c->maximumCount);
+                more += 2u * static_cast<std::uint64_t>(c->maximumCount);
             }
         } else {
             return 0u;
@@ -1396,16 +1633,20 @@ inline std::uint32_t Blocks(std::size_t n) { return static_cast<std::uint32_t>((
 
 }  // namespace
 
+#ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
+
 struct DeviceGeneration::Dev {
     // the session
     Buffer base, modifiers, segments, smoothWeights, actionBits, snap;
     GenParams params{};
     std::uint32_t gen = 0u;   // generator threads per set
     bool pose = false;        // Pose: the jobs' results to the host too
+    bool scripts = false;     // SetScripts
     struct Set {
         Buffer mt, events, temporary, passBaseline, eligible;
         Buffer controls, first, slots, counters, prefix;
         Buffer order, orderTmp, head, rank, jobs, sortTemp, scanTemp, sums;
+        Buffer heardAt, heard;
         HostBuffer hSlots, hResults, hCounters;
         cudaEvent_t g0 = nullptr, g1 = nullptr, g2 = nullptr;   // the generation's kernels, the outcomes copied (trace)
         std::size_t slotsCap = 0u;
@@ -1461,7 +1702,7 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
     P.canonical = program.baselineInputsCanonical ? 1u : 0u;
     P.basePrefix = static_cast<std::uint32_t>(std::count_if(program.baselineInputs.begin(), program.baselineInputs.end(),
                                                             [](const CudaSearchInputEvent &e) { return e.timeMs < 0; }));
-    P.budget = DrawBudget(program.modifiers);
+    P.budget = DrawBudget(program);
     // generator threads per set (FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_THREADS): each owns its scratch
     d->gen = 8192u;
     if (const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_THREADS"); v != nullptr && std::atoi(v) >= 32) {
@@ -1562,6 +1803,8 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
 
 void DeviceGeneration::SetSets(int sets) { dev_->used = std::max(2, std::min(sets, tw::gpu::SearchEngine::kMaxSets)); }
 
+void DeviceGeneration::SetScripts() { dev_->scripts = true; }
+
 bool DeviceGeneration::Rebase(const MutationProgram &program, std::int64_t branchTimeMs, const std::uint32_t *actionBits,
                               std::uint32_t ticks, const std::uint32_t *snap, std::uint32_t snapCount, const JudgeState &initial,
                               std::string *error) {
@@ -1598,7 +1841,7 @@ bool DeviceGeneration::Rebase(const MutationProgram &program, std::int64_t branc
     P.canonical = program.baselineInputsCanonical ? 1u : 0u;
     P.basePrefix = static_cast<std::uint32_t>(std::count_if(program.baselineInputs.begin(), program.baselineInputs.end(),
                                                             [](const CudaSearchInputEvent &e) { return e.timeMs < 0; }));
-    P.budget = DrawBudget(program.modifiers);
+    P.budget = DrawBudget(program);
     for (int k = 0; k < d.used; ++k) d.sets[k].slotsCap = 0u;   // capacity and ticks may differ: Reserve fits again
     return true;
 }
@@ -1609,9 +1852,13 @@ bool DeviceGeneration::Reserve(std::size_t slots, std::string *error) {
     const std::size_t cap = std::max<std::uint32_t>(d.params.capacity, 1u);
     const std::size_t gen = std::min<std::size_t>(d.gen, slots);
     const std::size_t ticks = std::max<std::uint32_t>(d.params.ticks, 1u);
+    if (d.scripts && slots * cap >= (std::size_t{1u} << 28u)) return *error = "twin search device: too many inputs for the scripts", false;
     for (int k = 0; k < d.used; ++k) {
         Dev::Set &s = d.sets[k];
         if (s.slotsCap >= slots) continue;
+        if (d.scripts && (!s.heardAt.Fit(sizeof(std::uint32_t) * ticks * slots, error) ||
+                          !s.heard.Fit(sizeof(tw::gpu::ScriptInput) * cap * slots, error)))
+            return false;
         std::size_t sortBytes = 0u, scanBytes = 0u;
         SlotOrder order{nullptr, nullptr, 0u, 1u};
         if (!Check(cub::DeviceMergeSort::SortKeys(nullptr, sortBytes, static_cast<std::uint32_t *>(nullptr),
@@ -1667,6 +1914,8 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
     P.first = s.first.As<std::uint32_t>();
     P.slots = s.slots.As<DeviceSlot>();
     P.counters = s.counters.As<std::uint32_t>();
+    P.heardAt = d.scripts ? s.heardAt.As<std::uint32_t>() : nullptr;
+    P.heard = d.scripts ? s.heard.As<tw::gpu::ScriptInput>() : nullptr;
     if (prefixCount > 0u && !Check(cudaMemcpyAsync(s.prefix.p, prefix, sizeof(JudgeState) * std::min(prefixCount, d.params.ticks),
                                                    cudaMemcpyHostToDevice, st),
                                    "prefix H2D", error))
@@ -1698,7 +1947,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER");
         return v != nullptr && std::strcmp(v, "first") == 0 ? 0u : 1u;
     }();
-    const SlotOrder order{P.first, P.controls, P.ticks, rows};
+    const SlotOrder order{P.first, P.controls, P.ticks, d.scripts ? 0u : rows};
     if (!Check(cudaGetLastError(), "generate launch", error)) return false;
     std::uint32_t *sorted = s.order.As<std::uint32_t>();
     if (own) {
@@ -1712,7 +1961,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         return false;
     }
     HeadsKernel<<<Blocks(n), kBlock, 0, st>>>(sorted, P.first, P.controls, P.ticks, P.counters, n,
-                                               s.head.As<std::uint32_t>());
+                                               s.head.As<std::uint32_t>(), !d.scripts);
     if (own) {
         ScanWarpsKernel<<<Blocks(n), kBlock, 0, st>>>(s.head.As<const std::uint32_t>(), s.rank.As<std::uint32_t>(),
                                                       s.sums.As<std::uint32_t>(), n);
@@ -1731,6 +1980,11 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
 
 const SearchJob *DeviceGeneration::Jobs(int set) const { return dev_->sets[set].jobs.As<SearchJob>(); }
 const std::uint32_t *DeviceGeneration::Controls(int set) const { return dev_->sets[set].controls.As<std::uint32_t>(); }
+tw::gpu::ScriptRun DeviceGeneration::Heard(int set) const {
+    tw::gpu::ScriptRun run;
+    if (dev_->scripts) run.inputsAt = dev_->sets[set].heardAt.As<std::uint32_t>(), run.inputs = dev_->sets[set].heard.As<tw::gpu::ScriptInput>();
+    return run;
+}
 const std::uint32_t *DeviceGeneration::JobCount(int set) const { return dev_->sets[set].counters.As<std::uint32_t>() + 1; }
 
 bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results, const unsigned long long *open, bool pose,
@@ -1772,9 +2026,11 @@ std::size_t DeviceGeneration::SetBytes() const {
     const Dev::Set &s = dev_->sets[0];
     return s.mt.bytes + s.events.bytes + s.temporary.bytes + s.passBaseline.bytes + s.eligible.bytes + s.controls.bytes + s.first.bytes +
            s.slots.bytes + s.counters.bytes + s.prefix.bytes + s.order.bytes + s.orderTmp.bytes + s.head.bytes + s.rank.bytes + s.jobs.bytes +
-           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes;
+           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes + s.heardAt.bytes + s.heard.bytes;
 }
 std::uint32_t DeviceGeneration::GeneratorThreads() const { return dev_->gen; }
 std::uint32_t DeviceGeneration::JobsRun(int set) const { return dev_->sets[set].hCounters.As<std::uint32_t>()[1]; }
+
+#endif
 
 }  // namespace forevervalidator::simulation::twin_search

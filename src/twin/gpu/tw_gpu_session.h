@@ -74,6 +74,9 @@ struct JudgeConfig {                 // per batch
     std::uint32_t incumbentPrecise = 0u;    // the batch's incumbent (FinishTime pruning)
     double incumbentTimeMs = 0.0;
     std::uint64_t incumbentUpperNs = ~0ull;
+    std::uint32_t incumbentValid = 0u;      // its score (earliest time targets, Distance: a candidate that cannot be as good is
+    double incumbentScore = 0.0;            // not followed further, tw_gpu_judge.cuh TooLate)
+    const void *distanceFast = nullptr;     // set by Submit: Distance's bounds (tw_gpu_distance.cuh), null without
     // The targets tw_gpu_judge.cuh evaluates with FV's own code (kind then = FV's CudaSearchEvaluatorKind, any of them):
     // set `targets` and the engine judges every tick there with FV's evaluator configuration and condition program
     // (SetTargets' device copies), the search loop's clock, the race's constants and, scripted, the jobs' objectives
@@ -236,8 +239,9 @@ public:
     // it instead of the set's lane kernel's end.
     void MarkPost(int set);
     std::size_t SetBytes() const;   // one set's lane rows and results (after ReserveJobs)
+    // heard: on a map with scripts, inputsAt (beside the controls) and inputs, on the device.
     bool SubmitJobs(int set, const JudgeConfig &config, const SearchJob *jobs, const std::uint32_t *controls, const std::uint32_t *count,
-                    std::size_t maxJobs, std::string *error, int after = -1);
+                    std::size_t maxJobs, std::string *error, int after = -1, const ScriptRun &heard = {});
     const SearchResult *DeviceResults(int set) const;
     bool Wait(int set, SearchStats *stats, std::string *error);   // the set's stream done; its lanes' stats
     // A launch of the lanes ends after about 200 ms (AMD on Windows: 100), whatever the jobs' ticks: a batch takes as many
