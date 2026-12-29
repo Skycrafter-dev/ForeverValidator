@@ -156,6 +156,7 @@ bool OptimizedCpuCarTick::Collect(
         const OptimizedCpuStaticSurfaceTransformCache &transforms) {
     againsts_.clear();
     others_.clear();
+    areBodiesKnown_ = false;
     for (const CHmsCollisionManagerSGroup &group : zone.groups) {
         for (const auto &state : group.movingCorpuses) {
             if (state.corpus != &car && state.corpus->Dynamics() != nullptr) {

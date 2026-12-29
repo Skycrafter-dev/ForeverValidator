@@ -260,6 +260,18 @@ public:
             const OptimizedCpuCarRest::Columns &rotation,
             const OptimizedCpuCarRest::Vector &position,
             forevervalidator::simulation::OptimizedCpuFlatCar *flat);
+    // For who only wants to know whether the car meets one of some bodies that
+    // stand still and hear of their contacts, in a planned tick. False if they
+    // are not such.
+    bool LookForBodies(const CHmsCorpus &car,
+                       const std::vector<const CHmsCorpus *> &bodies);
+    // Whether it meets one where the car is there and its trees have their
+    // places in it. Unknown where only a whole pass can tell.
+    enum class Meeting : std::uint8_t { None, Sure, Unknown };
+    Meeting MeetBodies(CHmsCollisionManagerSZone &zone,
+                       CHmsCorpus &car,
+                       const OptimizedCpuCarRest::Columns &rotation,
+                       const OptimizedCpuCarRest::Vector &position);
     // What the shapes are like has changed.
     void ForgetSurroundings(void) noexcept {
         surroundings_.isKnown = false;
@@ -309,6 +321,19 @@ private:
     const OptimizedCpuMovingEllipsoidPacketPlan *shapesPlan_ = nullptr;
     std::vector<Against> againsts_;
     std::vector<Other> others_;
+
+    template <typename Pass>
+    Meeting MeetBodies(CHmsCollisionManagerSZone &zone,
+                       CHmsCorpus &car,
+                       const OptimizedCpuCarRest::Columns &rotation,
+                       const OptimizedCpuCarRest::Vector &position,
+                       Pass &pass);
+    // For LookForBodies, as long as the collection above stays.
+    bool areBodiesKnown_ = false;
+    bool bodiesHear_ = false;
+    std::vector<const CHmsCorpus *> bodies_;
+    // The groups that have some of them.
+    std::vector<std::size_t> bodyAgainsts_;
 
     // Every shape is no farther than clearWay_ from measuredAt_ on any axis:
     // then no body is met.

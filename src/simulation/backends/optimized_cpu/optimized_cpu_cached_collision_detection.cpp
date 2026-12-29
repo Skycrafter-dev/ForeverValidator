@@ -2378,6 +2378,181 @@ void CHmsCollisionManager::SZone::DetectCollisionsOfCarOptimizedCpu(
 }
 #endif
 
+bool OptimizedCpuCarTick::LookForBodies(
+        const CHmsCorpus &car, const std::vector<const CHmsCorpus *> &bodies) {
+    if (!IsFor(car)) {
+        return false;
+    }
+    if (areBodiesKnown_ && bodies_ == bodies) {
+        return bodiesHear_;
+    }
+    const auto isWanted = [&bodies](const CHmsCorpus *body) {
+        return std::find(bodies.begin(), bodies.end(), body) != bodies.end();
+    };
+    bodies_ = bodies;
+    areBodiesKnown_ = true;
+    bodiesHear_ = false;
+    bodyAgainsts_.clear();
+    for (const Other &other : others_) {
+        if (isWanted(other.corpus)) {
+            return false;
+        }
+    }
+    const u32 carGroup = car.Item()->CollisionGroupForCollisionResponse();
+    for (std::size_t index = 0u; index < againsts_.size(); ++index) {
+        const Against &against = againsts_[index];
+        if (against.transforms == nullptr) {
+            continue;
+        }
+        const CHmsItem::SHmsCollisionGroupPair &pair = *against.groupPair;
+        const bool isHeard =
+                !pair.solveImpulse &&
+                pair.ContactHandlerEnabledForResponse(
+                        CHmsItem::SHmsCollisionGroupPair::
+                                OppositeContactSideForCollisionResponse(
+                                        pair.ContactSideForCollisionResponse(
+                                                carGroup)));
+        const GmOctree<CHmsCollisionManagerSColOctreeCell> &trees =
+                against.target->staticTrees;
+        const u32 count = against.target->StaticTreeCount();
+        bool hasSome = false;
+        for (u32 tree = 0u; tree < count; ++tree) {
+            const CHmsCollisionManagerSColOctreeCell &record = trees[tree];
+            if (!record.ContainsSurface() ||
+                !isWanted(record.SurfaceData().corpus)) {
+                continue;
+            }
+            if (!isHeard ||
+                record.SurfaceData()
+                                .corpus
+                                ->WantsAbsorbContactForCollisionResponse() ==
+                        0) {
+                return false;
+            }
+            hasSome = true;
+        }
+        if (hasSome) {
+            bodyAgainsts_.push_back(index);
+        }
+    }
+    bodiesHear_ = !bodyAgainsts_.empty();
+    return bodiesHear_;
+}
+
+#if FV_DIRECT_LANE_PACKET
+template <typename Pass>
+OptimizedCpuCarTick::Meeting OptimizedCpuCarTick::MeetBodies(
+        CHmsCollisionManagerSZone &zone,
+        CHmsCorpus &car,
+        const OptimizedCpuCarRest::Columns &rotation,
+        const OptimizedCpuCarRest::Vector &position,
+        Pass &pass) {
+    pass.PlaceRoot(rotation, position, *shapesPlan_);
+    if (!pass.Prepare(shapes.rootLocation, *shapesPlan_)) {
+        return Meeting::Unknown;
+    }
+    // Adds the contacts with a group. False where the packets do not hold them.
+    const auto collide = [&](const Against &against) {
+        if (against.transforms == nullptr) {
+            return true;
+        }
+        OptimizedCpuStaticSurfaceTransformGroup::NearContacts contacts;
+        if (!against.arithmeticIsBounded ||
+            !against.transforms->NearContactsFor(
+                    pass.Searched(), shapes.lanes, &contacts)) {
+            return false;
+        }
+        if (contacts.size == 0u ||
+            (CollideWithNearTriangles<true>(
+                     contacts, &car, against.groupPair, *shapesPlan_,
+                     *against.transforms, against.target->staticTrees, *this,
+                     pass) &&
+             !zone.HasQueuedSphereContacts())) {
+            return true;
+        }
+        for (SHmsSphereBufferContact *const buffer : shapes.owners.buffers) {
+            buffer->Clear();
+            buffer->queuedForMerge = false;
+        }
+        zone.sphereBufferContacts.clear();
+        return false;
+    };
+    // Of what merging leaves of them. It takes the contacts of faces whatever
+    // else there is, but those of edges only where no face is close, of any
+    // group.
+    const auto look = [&](bool areAll) {
+        Meeting result = Meeting::None;
+        OptimizedCpuPassContacts::List list;
+        if (!shapes.contacts.ListInto(&list)) {
+            return Meeting::Unknown;
+        }
+        for (std::size_t place = 0u; place < list.count; ++place) {
+            const OptimizedCpuPassContacts::Entry entry = list.At(place);
+            if (std::find(bodies_.begin(), bodies_.end(),
+                          entry.packet->staticCorpus) == bodies_.end()) {
+                continue;
+            }
+            if ((entry.packet->faces >> entry.pair & 1u) != 0u) {
+                return Meeting::Sure;
+            }
+            result = areAll ? Meeting::Sure : Meeting::Unknown;
+        }
+        return result;
+    };
+
+    shapes.contacts.Forget();
+    for (const std::size_t index : bodyAgainsts_) {
+        if (!collide(againsts_[index])) {
+            shapes.contacts.Forget();
+            return Meeting::Unknown;
+        }
+    }
+    Meeting meeting = look(false);
+    shapes.contacts.Forget();
+    if (meeting == Meeting::Unknown) {
+        bool isWhole = true;
+        for (const Against &against : againsts_) {
+            isWhole = isWhole &&
+                      (against.firstOther == against.endOther ||
+                       OthersAreFar(shapes)) &&
+                      collide(against);
+        }
+        if (isWhole) {
+            meeting = look(true);
+        }
+        shapes.contacts.Forget();
+    }
+    return meeting;
+}
+#endif
+
+OptimizedCpuCarTick::Meeting OptimizedCpuCarTick::MeetBodies(
+        CHmsCollisionManagerSZone &zone,
+        CHmsCorpus &car,
+        const OptimizedCpuCarRest::Columns &rotation,
+        const OptimizedCpuCarRest::Vector &position) {
+#if FV_DIRECT_LANE_PACKET
+    if (shapesPlan_ == nullptr || !OptimizedCpuEllipsoidMeshPacketAvailable() ||
+        !OptimizedCpuIsBoundedBroadPhasePlace(rotation, position)) {
+        return Meeting::Unknown;
+    }
+    if (DirectLaneStarPass::Takes(*shapesPlan_)) {
+        DirectLaneStarPass pass(zone, shapes, shapesAreFilled);
+        return MeetBodies(zone, car, rotation, position, pass);
+    }
+    if (BodyAndLeavesPass::Takes(*shapesPlan_)) {
+        BodyAndLeavesPass pass(zone, *this);
+        return MeetBodies(zone, car, rotation, position, pass);
+    }
+#else
+    (void)zone;
+    (void)car;
+    (void)rotation;
+    (void)position;
+#endif
+    return Meeting::Unknown;
+}
+
 void CHmsCollisionManager::SZone::
 DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
         CHmsCollisionBuffer &collisionBuffer,
