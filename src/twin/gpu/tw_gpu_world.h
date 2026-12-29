@@ -84,7 +84,7 @@ struct alignas(32) RankE {
 };
 static_assert(sizeof(RankE) == 32, "RankE: one sector");
 
-struct OutRecG {   // collide_c::OutRec: a world triangle's RespContact output fields
+struct alignas(16) OutRecG {   // collide_c::OutRec: a world triangle's RespContact output fields
     float peerZ[3];
     std::uint32_t peerId;
     std::uint8_t material, flags, pad[2];
@@ -103,6 +103,9 @@ struct CarShapesG {
     TW_HD static constexpr bool MayHang(int k) { return k < 6 && k != 3; }   // collide::CarShapes::MayHang
     float base[6][3];        // collide::CarShapes::OnParent of the shapes that may hang, 0 for shape 3 (DetectSized only)
     std::uint32_t hanging;   // collide::CarShapes::hanging
+    // The box around the car (tw_gpu_near.cuh Reach), in the car's axes, 2 cm on every side: the shapes that move with the body;
+    // of the wheels up and down alone, before their absorption is taken off.
+    float reachLo[3], reachHi[3], wheelLo, wheelHi;
 };
 
 struct CollisionConsts {
