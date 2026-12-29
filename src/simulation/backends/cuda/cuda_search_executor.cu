@@ -3402,6 +3402,33 @@ __device__ bool DistanceTargetReached(
     return CheckpointEventAccepted(evaluator, state, before, scene);
 }
 
+// The race time (ms) after whose tick no candidate can improve on the
+// incumbent any more, for the targets whose samples only get worse with time
+// (ForeverTAS's LatestImprovingTimeMs); infinity for the others. A tick at
+// that time may still equal the incumbent's score with fewer inputs.
+__device__ double LastImprovingTimeMs(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const DeviceSample &incumbent) {
+    if (!incumbent.valid) return INFINITY;
+    switch (evaluator.kind) {
+    case CudaSearchEvaluatorKind::FinishTime:
+        return incumbent.preciseFinish ? incumbent.timeMs : INFINITY;
+    case CudaSearchEvaluatorKind::CheckpointEvent:
+    case CudaSearchEvaluatorKind::ConditionTimeEarliest:
+        return incumbent.score;
+    case CudaSearchEvaluatorKind::Distance:
+        // (from 1e12 on: the target not reached)
+        return incumbent.score < 1e12 ? incumbent.score : INFINITY;
+    case CudaSearchEvaluatorKind::VolumeEntry:
+    case CudaSearchEvaluatorKind::CustomVolumeEntry:
+        // (the tick after may enter at the very time this one ended)
+        return (evaluator.optionFlags & CudaSearchEntrySpeed) == 0u
+                ? floor(incumbent.score) + 1.0 : INFINITY;
+    default:
+        return INFINITY;
+    }
+}
+
 __host__ __device__ bool MaximizesScore(
         CudaSearchEvaluatorKind kind, std::uint32_t optionFlags) {
     return kind == CudaSearchEvaluatorKind::Velocity ||
@@ -4387,10 +4414,8 @@ __global__ __launch_bounds__(
     const CudaSearchEvaluatorConfiguration &configuredEvaluator =
             *evaluator;
     const DeviceSample incumbent = candidateBestSamples[0];
-    const bool pruneFinishTime =
-            configuredEvaluator.kind ==
-                    CudaSearchEvaluatorKind::FinishTime &&
-            incumbent.preciseFinish;
+    const double lastImprovingTimeMs =
+            LastImprovingTimeMs(configuredEvaluator, incumbent);
     if (!resumed &&
         (!ValidPackedInputs(sceneData, configurationData) ||
          branchState->schemaVersion != CudaCandidateState::SchemaVersion)) {
@@ -4490,6 +4515,12 @@ __global__ __launch_bounds__(
                 branchTimeMs +
                 static_cast<std::int64_t>(tickIndex + 1u) *
                         tickDurationMs;
+        if (!targetDone && tickIndex != 0u &&
+            static_cast<double>(publicTime - tickDurationMs) >=
+                    lastImprovingTimeMs) {
+            candidateBestSamples[slot + 1u] = DeviceSample{};
+            return;
+        }
         const std::int64_t suffixTime =
                 publicTime - mutableFromTimeMs;
         ReplayScriptInputs scriptInputs;
@@ -4825,11 +4856,6 @@ __global__ __launch_bounds__(
                     continue;
                 }
                 candidateBestSamples[slot + 1u] = localBest;
-                return;
-            }
-            if (pruneFinishTime &&
-                static_cast<double>(publicTime) >= incumbent.timeMs) {
-                candidateBestSamples[slot + 1u] = DeviceSample{};
                 return;
             }
         }
