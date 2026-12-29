@@ -1872,8 +1872,13 @@ void OptimizedCpuFlatCar::PublishPose(void) {
     StoreFour(rotation_.x, rotation_.y, rotation_.z, position_,
               &state.rotation.basisX.x);
 
+    MoveWheels(wheelY_.all);
+    context_->collisionBoundsPlan_.RefreshRuntimeCertified();
+}
+
+GM_INLINE void OptimizedCpuFlatCar::MoveWheels(__m128 heights) const {
     const Shape &shape = shape_;
-    const __m128 ys = wheelY_.all;
+    const __m128 ys = heights;
     const __m128 onlyY = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
     const __m128 repeated[WheelCount] = {
             _mm_shuffle_ps(ys, ys, 0x00), _mm_shuffle_ps(ys, ys, 0x55),
@@ -1884,6 +1889,77 @@ void OptimizedCpuFlatCar::PublishPose(void) {
         _mm_storeu_ps(&shape.tree[index]->LocationToMove().rotation.basisZ.z,
                       last);
     }
+}
+
+// Before the suspension moves. A plain step may still turn out to be another
+// one, which then comes here again.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::KeepWheelsOfStart(void) {
+    if (*startsUntil_) {
+        return;
+    }
+    start_.absorb = absorb_.all;
+    start_.pushed = _mm_movehl_ps(_mm_unpackhi_ps(normal_[2], normal_[3]),
+                                  _mm_unpackhi_ps(normal_[0], normal_[1]));
+}
+
+// Once the step is sure and its speeds are those that it moves the car with:
+// what limits them or steers in the air has changed them by then.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::KeepStart(const float dt) {
+    if (*startsUntil_) {
+        return;
+    }
+    start_.isKnown = true;
+    start_.dt = dt;
+    start_.elapsed = startElapsed_;
+    startElapsed_ += static_cast<double>(dt);
+    start_.position = position_;
+    start_.linear = linear_;
+    start_.angular = angular_;
+    start_.correction = correction_;
+    start_.turnedCenter = turnedCenter_;
+    start_.rotation = rotation_;
+    start_.quat = quat_;
+}
+
+void OptimizedCpuFlatCar::PlaceWheelsAtRest(void) const {
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        shape_.tree[index]->LocationToMove() = shape_.rest[index];
+    }
+}
+
+// As DoStep and PublishPose do it.
+OptimizedCpuFlatCar::Place OptimizedCpuFlatCar::PlaceAfter(
+        const float dt) const {
+    const StepStart &start = start_;
+    Place place;
+    OptimizedCpuBodyTurn turn;
+    _mm_storeu_ps(&turn.from.w, start.quat);
+    turn.angularSpeed = start.angular;
+    turn.dt = dt;
+    CompleteTurn(turn);
+    place.position =
+            (start.position + start.linear * dt) + start.correction * dt;
+    if (1.0e-10f < Dot(start.angular, start.angular)) {
+        const Vector turnedCenter = turn.rotation.Transform(center_);
+        place.position = place.position - (turnedCenter - start.turnedCenter);
+        place.rotation = turn.rotation;
+    } else {
+        place.rotation = start.rotation;
+    }
+
+    const CSceneVehicleCarTuningSuspension &suspension = tuning_->suspension;
+    const __m128 base = Sub(start.absorb, start.pushed);
+    const __m128 absorb =
+            Add(Mul(Mul(Sub(All(suspension.wheelRestDamperAbsorb), base),
+                        All(dt)),
+                    All(suspension.wheelAbsorbFollowCoef)),
+                base);
+    place.wheelHeights = Sub(shape_.restY.all, absorb);
+    return place;
+}
+
+void OptimizedCpuFlatCar::PutWheels(const Place &place) const {
+    MoveWheels(place.wheelHeights);
     context_->collisionBoundsPlan_.RefreshRuntimeCertified();
 }
 
@@ -2365,6 +2441,9 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     }
 
     // From here on this is the step.
+    if (FV_UNLIKELY(startsUntil_ != nullptr)) {
+        KeepWheelsOfStart();
+    }
     bodyStored_ = false;
     if (!IsPlain && !stepped_) {
         stepped_ = true;
@@ -3351,6 +3430,9 @@ GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     refreshMemory_ = false;
 
     // DoPreCollisionDynamic.
+    if (FV_UNLIKELY(startsUntil_ != nullptr)) {
+        KeepStart(dt);
+    }
     const Vector angularAcceleration = inverseInertia_.Transform(torque);
     Vector position = (position_ + linear_ * dt) + correction_ * dt;
     correction_ = Vector::Zero();

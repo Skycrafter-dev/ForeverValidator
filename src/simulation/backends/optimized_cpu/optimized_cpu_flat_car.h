@@ -138,6 +138,67 @@ struct OptimizedCpuFlatCar {
     }
     // Whether a contact went the general way since Begin.
     bool MetOther(void) const noexcept { return metOther_; }
+    // What the car's place after a step comes from. A step's forces only change
+    // the speeds, so that a step of another length from the same start takes the
+    // car to a place that is known without them.
+    struct StepStart {
+        // Up to the last step begun before something was done.
+        bool isKnown = false;
+        float dt;
+        // Of the steps before it, since the call of KeepStarts.
+        double elapsed;
+        Vector position;
+        Vector linear;
+        Vector angular;
+        Vector correction;
+        Vector turnedCenter;
+        Columns rotation;
+        __m128 quat;
+        __m128 absorb;
+        __m128 pushed;
+    };
+    // The coming steps keep where they start until this is done. Null ends it.
+    void KeepStarts(const bool *isDone) noexcept {
+        startsUntil_ = isDone;
+        start_.isKnown = false;
+        startElapsed_ = 0.0;
+    }
+    // One of the steps was not this block's.
+    void LoseStart(void) noexcept {
+        startsUntil_ = nullptr;
+        start_.isKnown = false;
+    }
+    const StepStart &Start(void) const noexcept { return start_; }
+    // Where such a step takes the car, for a search.
+    struct Place {
+        Columns rotation;
+        Vector position;
+        __m128 wheelHeights;
+
+        // False at worst where it only looks like another one.
+        bool IsSame(const Place &other) const noexcept {
+            const auto differ = [](__m128 a, __m128 b) {
+                return _mm_xor_si128(_mm_castps_si128(a), _mm_castps_si128(b));
+            };
+            const __m128i turned = _mm_or_si128(
+                    _mm_or_si128(
+                            differ(rotation.x.lanes, other.rotation.x.lanes),
+                            differ(rotation.y.lanes, other.rotation.y.lanes)),
+                    differ(rotation.z.lanes, other.rotation.z.lanes));
+            const __m128i moved = _mm_or_si128(
+                    differ(position.lanes, other.position.lanes),
+                    differ(wheelHeights, other.wheelHeights));
+            return _mm_movemask_epi8(_mm_cmpeq_epi32(
+                           _mm_or_si128(turned, moved),
+                           _mm_setzero_si128())) ==
+                   0xffff;
+        }
+    };
+    Place PlaceAfter(float dt) const;
+    // Puts the wheels' trees there.
+    void PutWheels(const Place &place) const;
+    // Before the first of these.
+    void PlaceWheelsAtRest(void) const;
     GmVec3 LinearSpeed(void) const;
     GmVec3 AngularSpeed(void) const;
     // The car or what it is made of may be another one now.
@@ -475,6 +536,9 @@ private:
     void StoreWheels(void);
     void StoreContact(std::size_t index);
     void ShowWheels(CSceneVehicleCar &car);
+    void KeepWheelsOfStart(void);
+    void KeepStart(float dt);
+    void MoveWheels(__m128 heights) const;
     bool MayDrive(float speedZ) const;
     bool StaysOutOfCircle(float speedZ) const;
     // What a step on a bumpy ground has to know about burnouts.
@@ -698,6 +762,10 @@ private:
     bool hasAvx512_ = false;
     bool hasAvx2_ = false;
 
+    const bool *startsUntil_ = nullptr;
+    double startElapsed_ = 0.0;
+    StepStart start_;
+
     // The linear speed while the wheels' contacts are answered. The lanes are z,
     // x and y.
     Vector linearZxy_;
@@ -788,6 +856,7 @@ private:
     std::array<float, 256u> materialGrip_;
 #else
     void Forget(void) noexcept {}
+    void KeepStarts(const bool *) noexcept {}
     void ForgetTick(void) noexcept {}
     void Settle(void) noexcept {}
     void SwapNotes(void) noexcept {}

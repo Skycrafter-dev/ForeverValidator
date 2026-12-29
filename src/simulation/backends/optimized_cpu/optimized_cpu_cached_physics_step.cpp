@@ -203,6 +203,7 @@ FV_CACHED_STEP_NOINLINE void CHmsZoneDynamic::FinishOptimizedCpuCachedStep(
             return;
         }
         flat->Leave();
+        flat->LoseStart();
     }
 #else
     (void)flat;
