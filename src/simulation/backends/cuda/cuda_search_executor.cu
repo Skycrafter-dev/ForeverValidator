@@ -12,7 +12,6 @@
 #include "simulation/backends/run_on_threads.h"
 
 #include <cuda_runtime.h>
-#include <cub/device/device_reduce.cuh>
 
 #include <algorithm>
 #include <array>
@@ -139,7 +138,6 @@ enum class DeviceCandidateStatus : std::uint32_t {
     ScriptMemoryExceeded,
 };
 
-using cuda_search_detail::BetterSample;
 using cuda_search_detail::ControlsFromState;
 using cuda_search_detail::DeviceControlState;
 using cuda_search_detail::DeviceSample;
@@ -175,6 +173,17 @@ struct DeviceBatchTally {
     std::uint32_t improvingCount;
     std::uint32_t firstImprovingFromEnd;
     std::uint32_t lastImprovingSlot;
+    // How often the best changes when they are gone through in order.
+    std::uint32_t improvements;
+};
+
+// The best of ChunkSize neighbouring candidates among those that improve on
+// the batch's incumbent (InvalidCandidateSlot: none does).
+constexpr std::uint32_t ChunkSize = 32u;
+struct ChunkBest {
+    double score;
+    std::uint32_t eventCount;
+    std::uint32_t slot;
 };
 
 // Why the last allocation of this thread was refused (for the diagnostic).
@@ -4125,10 +4134,147 @@ __global__ void TallySearchBatchKernel(
     }
 }
 
-__global__ void SelectScriptedWinnerKernel(
+// (as StrictlyBetter, between two valid ones)
+__device__ __forceinline__ bool ScoredBetter(
+        double score, std::uint32_t eventCount,
+        double thanScore, std::uint32_t thanEventCount, bool maximize) {
+    if (score != thanScore) {
+        return maximize ? score > thanScore : score < thanScore;
+    }
+    return eventCount < thanEventCount;
+}
+
+// A block of ChunkSize threads finds its chunk's best: of equals the first.
+__global__ void FindChunkBestsKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
         const DeviceBatchTally *tally,
+        bool maximize,
+        ChunkBest *chunks) {
+    __shared__ double scores[ChunkSize];
+    __shared__ std::uint32_t events[ChunkSize];
+    __shared__ std::uint32_t slots[ChunkSize];
+    if (tally->improvingCount == 0u) return;
+    const std::uint32_t lane = threadIdx.x;
+    const std::uint32_t slot = blockIdx.x * ChunkSize + lane;
+    const bool improves = slot < candidateCount &&
+            StrictlyBetter(samples[slot + 1u], samples[0], maximize);
+    slots[lane] = improves ? slot : InvalidCandidateSlot;
+    if (improves) {
+        scores[lane] = samples[slot + 1u].score;
+        events[lane] = samples[slot + 1u].eventCount;
+    }
+    for (std::uint32_t step = 1u; step < ChunkSize; step *= 2u) {
+        __syncthreads();
+        const std::uint32_t other = lane + step;
+        if (lane % (2u * step) == 0u &&
+            slots[other] != InvalidCandidateSlot &&
+            (slots[lane] == InvalidCandidateSlot ||
+             ScoredBetter(scores[other], events[other],
+                          scores[lane], events[lane], maximize))) {
+            scores[lane] = scores[other];
+            events[lane] = events[other];
+            slots[lane] = slots[other];
+        }
+    }
+    if (lane == 0u) {
+        ChunkBest best{};
+        best.slot = slots[0];
+        if (best.slot != InvalidCandidateSlot) {
+            best.score = scores[0];
+            best.eventCount = events[0];
+        }
+        chunks[blockIdx.x] = best;
+    }
+}
+
+// One block: the winner, and how often the best changes on the way through
+// the batch. Only chunks with something better than the best so far are
+// looked into, and those are few.
+__global__ void SelectWinnerKernel(
+        const DeviceSample *samples,
+        std::uint32_t candidateCount,
+        const ChunkBest *chunks,
+        bool maximize,
+        DeviceBatchTally *tally,
+        DeviceSample *winner) {
+    __shared__ double scores[ChunkSize];
+    __shared__ std::uint32_t events[ChunkSize];
+    __shared__ bool ahead[ChunkSize];
+    __shared__ double bestScore;
+    __shared__ std::uint32_t bestEvents;
+    __shared__ std::uint32_t bestSlot;
+    __shared__ std::uint32_t changes;
+    __shared__ bool known;
+    const std::uint32_t lane = threadIdx.x;
+    if (tally->improvingCount == 0u) {
+        if (lane == 0u) *winner = samples[0];
+        return;
+    }
+    if (lane == 0u) {
+        known = samples[0].valid;
+        bestScore = samples[0].score;
+        bestEvents = samples[0].eventCount;
+        bestSlot = InvalidCandidateSlot;
+        changes = 0u;
+    }
+    const std::uint32_t end = (tally->lastImprovingSlot - 1u) / ChunkSize + 1u;
+    for (std::uint32_t group =
+                 (candidateCount - tally->firstImprovingFromEnd) / ChunkSize;
+         group < end; group += ChunkSize) {
+        const std::uint32_t own = group + lane;
+        ChunkBest chunk{};
+        chunk.slot = InvalidCandidateSlot;
+        if (own < end) chunk = chunks[own];
+        std::uint32_t from = 0u;
+        for (;;) {
+            __syncthreads();
+            ahead[lane] = lane >= from &&
+                    chunk.slot != InvalidCandidateSlot &&
+                    (!known || ScoredBetter(chunk.score, chunk.eventCount,
+                                            bestScore, bestEvents, maximize));
+            __syncthreads();
+            std::uint32_t picked = from;
+            while (picked < ChunkSize && !ahead[picked]) ++picked;
+            __syncthreads();
+            if (picked == ChunkSize) break;
+            const std::uint32_t first = (group + picked) * ChunkSize;
+            const std::uint32_t slot = first + lane;
+            const bool there = slot < candidateCount && samples[slot + 1u].valid;
+            ahead[lane] = there;
+            if (there) {
+                scores[lane] = samples[slot + 1u].score;
+                events[lane] = samples[slot + 1u].eventCount;
+            }
+            __syncthreads();
+            if (lane == 0u) {
+                for (std::uint32_t index = 0u; index < ChunkSize; ++index) {
+                    if (ahead[index] &&
+                        (!known || ScoredBetter(scores[index], events[index],
+                                                bestScore, bestEvents,
+                                                maximize))) {
+                        known = true;
+                        bestScore = scores[index];
+                        bestEvents = events[index];
+                        bestSlot = first + index;
+                        ++changes;
+                    }
+                }
+            }
+            from = picked + 1u;
+        }
+    }
+    if (lane == 0u) {
+        *winner = samples[bestSlot == InvalidCandidateSlot
+                                  ? 0u : bestSlot + 1u];
+        tally->improvements = changes;
+    }
+}
+
+__global__ void SelectScriptedWinnerKernel(
+        const DeviceSample *samples,
+        std::uint32_t candidateCount,
+        DeviceBatchTally *tally,
         DeviceSample *winner) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     DeviceSample incumbent = samples[0];
@@ -4136,6 +4282,7 @@ __global__ void SelectScriptedWinnerKernel(
          slot < tally->lastImprovingSlot; ++slot) {
         if (StrictlyDominates(samples[slot + 1u], incumbent)) {
             incumbent = samples[slot + 1u];
+            ++tally->improvements;
         }
     }
     *winner = incumbent;
@@ -6267,8 +6414,6 @@ __global__ void FinalizeSearchBatchKernel(
         std::uint32_t candidateCount,
         std::uint32_t eventCapacity,
         std::uint32_t evaluationTickCount,
-        bool maximize,
-        bool scripted,
         bool baseline,
         bool orderedAdmission,
         bool captureBestState,
@@ -6307,22 +6452,10 @@ __global__ void FinalizeSearchBatchKernel(
             evaluationTickCount;
     result.totalMutationCount = tally->totalMutationCount;
 
-    DeviceSample incumbent = candidateBestSamples[0];
     if (orderedAdmission && !baseline) {
         result.mutationImprovementCount = orderedWinner ? 1u : 0u;
     } else if (!baseline) {
-        for (std::uint32_t slot =
-                     candidateCount - tally->firstImprovingFromEnd;
-             slot < tally->lastImprovingSlot; ++slot) {
-            const DeviceSample &sample =
-                    candidateBestSamples[slot + 1u];
-            if (scripted
-                        ? StrictlyDominates(sample, incumbent)
-                        : StrictlyBetter(sample, incumbent, maximize)) {
-                ++result.mutationImprovementCount;
-                incumbent = sample;
-            }
-        }
+        result.mutationImprovementCount = tally->improvements;
     }
 
     if (winner.valid &&
@@ -6530,7 +6663,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t scratchLanes = 0u;
     DeviceAllocation<std::uint32_t> poolTaken;
     DeviceAllocation<DeviceSample> reducedBest;
-    DeviceAllocation<std::byte> reductionTemporary;
+    DeviceAllocation<ChunkBest> chunkBests;
     DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
             collisionScratch;
     DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
@@ -6637,7 +6770,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
         ADD_BYTES(reducedBest);
-        ADD_BYTES(reductionTemporary);
+        ADD_BYTES(chunkBests);
         ADD_BYTES(collisionScratch);
         ADD_BYTES(shapeCollisionScratch);
         ADD_BYTES(shapeWorldScratch);
@@ -6662,7 +6795,7 @@ struct CudaSearchExecutor::Impl {
         winnerSelectionBytes =
                 candidateBestSamples.Bytes() +
                 reducedBest.Bytes() +
-                reductionTemporary.Bytes();
+                chunkBests.Bytes();
         const std::size_t perCandidate =
                 candidateBestSamples.Bytes() + finishRefinements.Bytes() +
                 finishCheckpointStates.Bytes() +
@@ -7168,7 +7301,7 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<bool> nextActiveCandidates;
         DeviceAllocation<std::uint32_t> nextStartTicks;
         DeviceAllocation<std::uint32_t> nextLaneOrder;
-        DeviceAllocation<std::byte> nextReductionTemporary;
+        DeviceAllocation<ChunkBest> nextChunkBests;
         DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
                 nextCollisionScratch;
         DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
@@ -7242,33 +7375,13 @@ struct CudaSearchExecutor::Impl {
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
             !nextSimulationResume.Allocate(
                     SimulationResumeSlots(candidates)) ||
-            !nextTemporalHistories.Allocate(candidates * TemporalWords())) {
+            !nextTemporalHistories.Allocate(candidates * TemporalWords()) ||
+            !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
             static_cast<void>(cudaGetLastError());
             if (diagnostic != nullptr) {
                 *diagnostic =
                         "CUDA could not reserve a larger batch within memory headroom or allocator limits (" +
                         lastAllocationRefusal + "); reduce parallel samples or use Optimized CPU";
-            }
-            return false;
-        }
-
-        std::size_t reductionBytes = 0u;
-        const cudaError_t error = cub::DeviceReduce::Reduce(
-                nullptr, reductionBytes,
-                nextCandidateBestSamples.Get(), reducedBest.Get(),
-                winnerSlots,
-                BetterSample{
-                        MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
-                DeviceSample{});
-        if (error != cudaSuccess ||
-            !nextReductionTemporary.Allocate(reductionBytes)) {
-            static_cast<void>(cudaGetLastError());
-            if (diagnostic != nullptr) {
-                *diagnostic = error != cudaSuccess
-                        ? CudaFailure(
-                                  "sizing calibrated CUDA winner reduction",
-                                  error)
-                        : "CUDA calibration winner reduction allocation failed";
             }
             return false;
         }
@@ -7299,7 +7412,7 @@ struct CudaSearchExecutor::Impl {
         activeCandidates = std::move(nextActiveCandidates);
         startTicks = std::move(nextStartTicks);
         laneOrder = std::move(nextLaneOrder);
-        reductionTemporary = std::move(nextReductionTemporary);
+        chunkBests = std::move(nextChunkBests);
         if (newLanes) {
             collisionScratch = std::move(nextCollisionScratch);
             shapeCollisionScratch =
@@ -7890,8 +8003,6 @@ struct CudaSearchExecutor::Impl {
                     : "invalid CUDA search batch size";
             return result;
         }
-        const std::size_t winnerCount =
-                static_cast<std::size_t>(candidateCount) + 1u;
         bool cancelled = false;
         if (cancellationRequested) {
             try {
@@ -8146,7 +8257,6 @@ struct CudaSearchExecutor::Impl {
                         CudaSearchEvaluatorKind::Scripted,
                 configuration.orderedAdmission && !baseline,
                 batchTally.Get());
-        std::size_t temporaryBytes = reductionTemporary.Bytes();
         if (configuration.orderedAdmission && !baseline) {
             SelectOrderedWinnerKernel<<<1u, 1u>>>(
                     candidateBestSamples.Get(), candidateCount,
@@ -8159,13 +8269,15 @@ struct CudaSearchExecutor::Impl {
                     batchTally.Get(), reducedBest.Get());
             error = cudaGetLastError();
         } else {
-            error = cub::DeviceReduce::Reduce(
-                    reductionTemporary.Get(), temporaryBytes,
-                    candidateBestSamples.Get(), reducedBest.Get(),
-                    winnerCount,
-                    BetterSample{
-                            MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags)},
-                    DeviceSample{});
+            FindChunkBestsKernel
+                    <<<(candidateCount - 1u) / ChunkSize + 1u, ChunkSize>>>(
+                    candidateBestSamples.Get(), candidateCount,
+                    batchTally.Get(), maximize, chunkBests.Get());
+            SelectWinnerKernel<<<1u, ChunkSize>>>(
+                    candidateBestSamples.Get(), candidateCount,
+                    chunkBests.Get(), maximize, batchTally.Get(),
+                    reducedBest.Get());
+            error = cudaGetLastError();
         }
         if (error != cudaSuccess) {
             result.status = CudaSearchStatus::DeviceFailure;
@@ -8279,9 +8391,6 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
                 evaluationTickCount,
-                MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
-                configuration.evaluator.kind ==
-                        CudaSearchEvaluatorKind::Scripted,
                 baseline,
                 configuration.orderedAdmission,
                 configuration.captureBestState,
@@ -9279,6 +9388,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->batchTally.Allocate(1u) ||
             !impl->poolTaken.Allocate(2u) ||
             !impl->reducedBest.Allocate(1u) ||
+            !impl->chunkBests.Allocate((candidates - 1u) / ChunkSize + 1u) ||
             !impl->collisionScratch.Allocate(collisionTileSlots) ||
             !impl->shapeWorldScratch.Allocate(shapeQuerySlots) ||
             !impl->movingBoundsScratch.Allocate(shapeQuerySlots) ||
@@ -9310,26 +9420,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
             return {};
         }
-        std::size_t reductionBytes = 0u;
-        cudaError_t error = cub::DeviceReduce::Reduce(
-                nullptr, reductionBytes,
-                impl->candidateBestSamples.Get(),
-                impl->reducedBest.Get(),
-                winnerSampleSlots,
-                BetterSample{
-                        MaximizesScore(preparedConfiguration.evaluator.kind, preparedConfiguration.evaluator.optionFlags)},
-                DeviceSample{});
-        if (error != cudaSuccess ||
-            !impl->reductionTemporary.Allocate(reductionBytes)) {
-            if (diagnostic != nullptr) {
-                *diagnostic =
-                        error != cudaSuccess
-                        ? CudaFailure(
-                                  "sizing CUDA winner reduction", error)
-                        : std::string(kGpuMemoryShortfall) + "CUDA winner reduction allocation failed";
-            }
-            return {};
-        }
+        cudaError_t error = cudaSuccess;
 
 #define UPLOAD(allocation, source, label)                                    \
         do {                                                                  \
