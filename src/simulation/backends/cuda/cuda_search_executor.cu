@@ -780,67 +780,68 @@ public:
                 static_cast<std::uint32_t>(candidateId),
                 static_cast<std::uint32_t>(candidateId >> 32u),
                 passIndex};
-        for (std::uint32_t index = 0u; index < 624u; ++index) {
-            State(index) = 0x8b8b8b8bu;
-        }
+        // std::seed_seq's generate() for 624 words, each a step from word
+        // k: it changes words k + 306, k + 317 and k. The last of these is
+        // the first one of 11 steps later, so the 11 on the way are kept
+        // in registers, and what no step has changed yet is known: a third
+        // of the memory traffic of doing it as written.
         constexpr std::uint32_t n = 624u;
-        constexpr std::uint32_t s = 4u;
         constexpr std::uint32_t p = 306u;
         constexpr std::uint32_t q = 317u;
-        {
-            const std::uint32_t r1 = 1371501266u;
-            const std::uint32_t r2 = r1 + s;
-            State(p) += r1;
-            State(q) += r2;
-            State(0u) = r2;
+        constexpr std::uint32_t ways = q - p;
+        constexpr std::uint32_t unchanged = 0x8b8b8b8bu;
+        std::uint32_t way[ways];
+        for (std::uint32_t index = 0u; index < ways; ++index) {
+            way[index] = unchanged;
         }
-        for (std::uint32_t k = 1u; k <= s; ++k) {
-            const std::uint32_t kn = k % n;
-            const std::uint32_t kpn = (k + p) % n;
-            const std::uint32_t kqn = (k + q) % n;
-            const std::uint32_t argument =
-                    State(kn) ^ State(kpn) ^ State((k - 1u) % n);
+        const auto shift = [&](std::uint32_t last) {
+            for (std::uint32_t index = 0u; index + 1u < ways; ++index) {
+                way[index] = way[index + 1u];
+            }
+            way[ways - 1u] = last;
+        };
+        // (step 0, whose argument is 0 as its three words are equal and
+        // cancel to one of them: 0x8b8b8b8b mixed gives 1371501266)
+        std::uint32_t previous = 1371501266u + 4u;
+        State(p) = way[0u] + 1371501266u;
+        shift(unchanged + previous);
+        State(0u) = previous;
+        for (std::uint32_t k = 1u; k < n; ++k) {
+            const std::uint32_t kp = k + p < n ? k + p : k + p - n;
+            const std::uint32_t kq = k + q < n ? k + q : k + q - n;
+            const std::uint32_t own = k < p ? unchanged : State(k);
+            const std::uint32_t argument = own ^ way[0u] ^ previous;
             const std::uint32_t r1 =
                     1664525u * (argument ^ (argument >> 27u));
-            const std::uint32_t r2 = r1 + kn + seeds[k - 1u];
-            State(kpn) += r1;
-            State(kqn) += r2;
-            State(kn) = r2;
+            const std::uint32_t r2 =
+                    r1 + k + (k <= 4u ? seeds[k - 1u] : 0u);
+            State(kp) = way[0u] + r1;
+            shift((k + q < n ? unchanged : State(kq)) + r2);
+            State(k) = r2;
+            previous = r2;
         }
-        for (std::uint32_t k = s + 1u; k < n; ++k) {
-            const std::uint32_t kn = k % n;
-            const std::uint32_t kpn = (k + p) % n;
-            const std::uint32_t kqn = (k + q) % n;
-            const std::uint32_t argument =
-                    State(kn) ^ State(kpn) ^ State((k - 1u) % n);
-            const std::uint32_t r1 =
-                    1664525u * (argument ^ (argument >> 27u));
-            const std::uint32_t r2 = r1 + kn;
-            State(kpn) += r1;
-            State(kqn) += r2;
-            State(kn) = r2;
-        }
-        for (std::uint32_t k = n; k < 2u * n; ++k) {
-            const std::uint32_t kn = k % n;
-            const std::uint32_t kpn = (k + p) % n;
-            const std::uint32_t kqn = (k + q) % n;
-            const std::uint32_t argument =
-                    State(kn) + State(kpn) + State((k - 1u) % n);
+        for (std::uint32_t k = 0u; k < n; ++k) {
+            const std::uint32_t kp = k + p < n ? k + p : k + p - n;
+            const std::uint32_t kq = k + q < n ? k + q : k + q - n;
+            const std::uint32_t argument = State(k) + way[0u] + previous;
             const std::uint32_t r3 =
                     1566083941u * (argument ^ (argument >> 27u));
-            const std::uint32_t r4 = r3 - kn;
-            State(kpn) ^= r3;
-            State(kqn) ^= r4;
-            State(kn) = r4;
+            const std::uint32_t r4 = r3 - k;
+            State(kp) = way[0u] ^ r3;
+            shift(State(kq) ^ r4);
+            State(k) = r4;
+            previous = r4;
         }
-        cursor_ = n;
+        for (std::uint32_t index = 0u; index < ways; ++index) {
+            State(p + index) = way[index];
+        }
+        cursor_ = 0u;
     }
 
     __device__ std::uint32_t Next() {
-        if (cursor_ >= 624u) {
-            Twist();
-        }
-        std::uint32_t value = State(cursor_++);
+        // (each word is renewed when it is taken: few are)
+        if (cursor_ >= 624u) cursor_ = 0u;
+        std::uint32_t value = Renew(cursor_++);
         value ^= value >> 11u;
         value ^= (value << 7u) & 0x9d2c5680u;
         value ^= (value << 15u) & 0xefc60000u;
@@ -940,32 +941,15 @@ private:
                 static_cast<std::uint64_t>(index) * stride_ + slot_];
     }
 
-    __device__ void Twist() {
-        constexpr std::uint32_t upperMask = 0x80000000u;
-        constexpr std::uint32_t lowerMask = 0x7fffffffu;
-        constexpr std::uint32_t coefficient = 0x9908b0dfu;
-        for (std::uint32_t index = 0u; index < 227u; ++index) {
-            const std::uint32_t value =
-                    (State(index) & upperMask) |
-                    (State(index + 1u) & lowerMask);
-            State(index) = State(index + 397u) ^
-                    (value >> 1u) ^
-                    ((value & 1u) ? coefficient : 0u);
-        }
-        for (std::uint32_t index = 227u; index < 623u; ++index) {
-            const std::uint32_t value =
-                    (State(index) & upperMask) |
-                    (State(index + 1u) & lowerMask);
-            State(index) = State(index - 227u) ^
-                    (value >> 1u) ^
-                    ((value & 1u) ? coefficient : 0u);
-        }
+    __device__ std::uint32_t Renew(std::uint32_t index) {
         const std::uint32_t value =
-                (State(623u) & upperMask) |
-                (State(0u) & lowerMask);
-        State(623u) = State(396u) ^ (value >> 1u) ^
-                ((value & 1u) ? coefficient : 0u);
-        cursor_ = 0u;
+                (State(index) & 0x80000000u) |
+                (State(index < 623u ? index + 1u : 0u) & 0x7fffffffu);
+        const std::uint32_t renewed =
+                State(index < 227u ? index + 397u : index - 227u) ^
+                (value >> 1u) ^ ((value & 1u) ? 0x9908b0dfu : 0u);
+        State(index) = renewed;
+        return renewed;
     }
 
     std::uint32_t *stateWords_ = nullptr;
