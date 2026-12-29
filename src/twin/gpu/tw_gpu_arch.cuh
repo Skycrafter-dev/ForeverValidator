@@ -12,8 +12,8 @@
 #endif
 
 // The warp reductions of sm 8.0 (__reduce_{add,min,max}_sync). Integer
-// results, so the same as the hardware ones whatever the order. Lanes are
-// walked by the mask, not by a butterfly: callers pass partial masks.
+// results, so the same as the hardware ones whatever the order. A whole warp
+// meets in a butterfly; the lanes of a partial mask are walked one by one.
 
 #if defined(__CUDACC__) && !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 
@@ -21,6 +21,10 @@ namespace tw::gpu::warp {
 
 template <typename T, typename Op>
 __device__ inline T Reduce(unsigned mask, T value, Op op) {
+    if (mask == 0xFFFFFFFFu) {   // (the runner's: 5 shuffles instead of 32)
+        for (unsigned d = 16u; d != 0u; d >>= 1) value = op(value, __shfl_xor_sync(mask, value, d));
+        return value;
+    }
     T result = value;
     bool first = true;
     for (unsigned rest = mask; rest != 0u; rest &= rest - 1u) {

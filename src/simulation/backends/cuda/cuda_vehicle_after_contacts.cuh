@@ -295,13 +295,45 @@ __device__ inline void AfterContacts(
             candidate, configuration);
 }
 
+template <bool Seen = true>
 __device__ inline void AfterContactsWithoutSnapshots(
-        CudaCandidatePhysicsState &candidate) {
+        CudaCandidatePhysicsState &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration) {
+    if (configuration->raceClips.gravityVaries != 0u) {
+        // Magnets pull by it (race_clips::TurnMagnets).
+        auto &history = candidate.vehicle.frameHistory;
+        history.physicsPrevious.forwardSpeed =
+                history.physicsCurrent.forwardSpeed;
+        history.physicsCurrent.forwardSpeed = collision::detail::Dot(
+                candidate.body.current.rotation.basisZ,
+                candidate.body.current.linearSpeed);
+    }
+    if constexpr (!Seen) return;
     auto &contacts = candidate.vehicle.contacts;
     contacts.wheelContactCount = 0u;
     contacts.bodyContactCount = 0u;
     contacts.bodyContactPointSum = {};
     contacts.bodyContactNormalSum = {};
+}
+
+// What the stunts read of AfterContacts (cuda::stunts::Update).
+__device__ inline void AfterContactsForStunts(
+        CudaCandidatePhysicsState &candidate) {
+    auto &vehicle = candidate.vehicle;
+    auto &frame = vehicle.frameHistory.physicsCurrent;
+    vehicle.frameHistory.physicsPrevious.forwardSpeed = frame.forwardSpeed;
+    const auto &current = candidate.body.current;
+    frame.forwardSpeed = collision::detail::Dot(
+            current.rotation.basisZ, current.linearSpeed);
+    frame.sideSpeed = collision::detail::Dot(
+            current.rotation.basisX, current.linearSpeed);
+    after_detail::UpdateBodyContactSnapshot(candidate);
+    frame.hasWheelContact = vehicle.contacts.wheelContactCount != 0u;
+    frame.noGroundFrictionGuard = vehicle.controls.noGroundFrictionGuard;
+    vehicle.contacts.wheelContactCount = 0u;
+    vehicle.contacts.bodyContactCount = 0u;
+    vehicle.contacts.bodyContactPointSum = {};
+    vehicle.contacts.bodyContactNormalSum = {};
 }
 
 }  // namespace forevervalidator::simulation::cuda::vehicle

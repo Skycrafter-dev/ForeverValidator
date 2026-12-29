@@ -357,20 +357,22 @@ __device__ inline void ApplyControls(
 }
 
 __device__ inline void RefreshPhysicalParameters(
-        CudaCandidatePhysicsState &candidate) {
-    candidate.body.physicalParameters.mass =
-            candidate.body.parameters.mass;
-    candidate.body.physicalParameters.impulseInertia =
-            candidate.body.parameters.bodyInertiaLike;
+        CudaCandidatePhysicsState &candidate,
+        bool constantsAreThere = false) {
     candidate.body.physicalParameters.linearFluidFriction =
             candidate.body.parameters.linearDampingScale;
     candidate.body.physicalParameters.physicalResponseCoefA =
             candidate.body.parameters.angularDampingScale;
-    candidate.body.physicalParameters.physicalResponseCoefB =
-            candidate.body.parameters.maxStepDistance;
     candidate.body.physicalParameters.
             vehicleContactFeedbackScale =
             candidate.body.parameters.forceScale;
+    if (constantsAreThere) return;
+    candidate.body.physicalParameters.mass =
+            candidate.body.parameters.mass;
+    candidate.body.physicalParameters.impulseInertia =
+            candidate.body.parameters.bodyInertiaLike;
+    candidate.body.physicalParameters.physicalResponseCoefB =
+            candidate.body.parameters.maxStepDistance;
     candidate.body.physicalParameters.localCenterOfMass =
             candidate.body.parameters.localCenterOfMass;
 }
@@ -396,7 +398,8 @@ template<typename Candidate>
 __device__ inline void PrepareStep(
         Candidate &candidate,
         const CudaControlTick &tick,
-        const CudaPackedStaticConfigurationHeader *configuration) {
+        const CudaPackedStaticConfigurationHeader *configuration,
+        bool bodyConstantsAreThere = false) {
     if (candidate.raceClips.missesControls != 0u) {
         candidate.raceClips.missesControls = 0u;
     } else {
@@ -429,7 +432,7 @@ __device__ inline void PrepareStep(
         candidate.vehicle.integration.speedBlocked = false;
         detail::VehicleReset(candidate, configuration);
     }
-    RefreshPhysicalParameters(candidate);
+    RefreshPhysicalParameters(candidate, bodyConstantsAreThere);
 }
 
 // `controls`: this step's.

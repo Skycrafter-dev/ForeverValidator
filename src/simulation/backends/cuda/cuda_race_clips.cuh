@@ -268,9 +268,11 @@ template<typename Candidate>
 __device__ inline void PrepareStep(
         Candidate &candidate,
         const CudaControlTick &tick,
-        const CudaPackedStaticConfigurationHeader *first) {
+        const CudaPackedStaticConfigurationHeader *first,
+        bool bodyConstantsAreThere = false) {
     transition::PrepareStep(
-            candidate, tick, CarConfiguration(first, candidate));
+            candidate, tick, CarConfiguration(first, candidate),
+            bodyConstantsAreThere);
     if ((tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u) {
         candidate.raceClips.raceStarted = 1u;
         candidate.raceClips.raceStartTimeMs = tick.timeMs;

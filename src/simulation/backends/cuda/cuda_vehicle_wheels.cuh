@@ -79,6 +79,20 @@ __device__ inline GmVec3 NormalizeOr(
     };
 }
 
+// What of IntegrateRealTime the physics reads.
+__device__ inline void NormalizeContactNormal(GmVec3 &normal) {
+    const float lengthSquared =
+            (normal.y * normal.y + normal.x * normal.x) +
+            normal.z * normal.z;
+    if (lengthSquared > VectorEpsilonSquared) {
+        const float inverseLength = exact::Divide(
+                1.0f, exact::Sqrt(lengthSquared));
+        normal.x *= inverseLength;
+        normal.y *= inverseLength;
+        normal.z = inverseLength * normal.z;
+    }
+}
+
 __device__ inline void IntegrateRealTime(
         CSceneVehicleCar::SSimulationWheel::SRealTimeState &wheel,
         float dt) {
@@ -354,7 +368,9 @@ __device__ inline void IntegrateWheelSuspension(
         CudaWheelState &wheel,
         const CudaPackedStaticConfigurationHeader *configuration,
         std::uint32_t wheelIndex,
-        float dt) {
+        float dt,
+        bool newTick,
+        bool seen) {
     const ReplayVehicleTuningSuspension &tuning =
             configuration->tuning.suspension;
     const GmIso4 &restPose =
@@ -367,7 +383,10 @@ __device__ inline void IntegrateWheelSuspension(
                 wheel.realTime.damperAbsorb -
                 wheel.realTime.maxReplacementY;
         wheel.realTime.maxReplacementY = 0.0f;
-        wheel.currentPose = restPose;
+        if (newTick) {
+            wheel.currentPose.rotation = restPose.rotation;
+        }
+        wheel.currentPose.translation = restPose.translation;
         const float acceleration =
                 (tuning.wheelRestDamperAbsorb -
                  wheel.realTime.damperAbsorb) *
@@ -389,7 +408,10 @@ __device__ inline void IntegrateWheelSuspension(
         const float baseAbsorb =
                 wheel.realTime.damperAbsorb -
                 wheel.realTime.maxReplacementY;
-        wheel.currentPose = restPose;
+        if (newTick) {
+            wheel.currentPose.rotation = restPose.rotation;
+        }
+        wheel.currentPose.translation = restPose.translation;
         const float displacement =
                 tuning.wheelRestDamperAbsorb - baseAbsorb;
         const float target =
@@ -406,17 +428,21 @@ __device__ inline void IntegrateWheelSuspension(
     default:
         break;
     }
-    wheel.surfaceMovedByUpdate = true;
+    if (seen) wheel.surfaceMovedByUpdate = true;
 }
 
 template <
         bool ReuseWheelPassInvariants = false,
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        bool Seen = true>
 __device__ inline void IntegrateVehiclePrefix(
     CudaCandidatePhysicsState &candidate,
     const CudaPackedStaticConfigurationHeader *configuration,
-    float dt) {
+    float dt,
+    bool newTick = true) {
+    // newTick: not a later substep of a tick, in which nothing but this
+    // turned the wheels since
     CudaVehicleState &vehicle = candidate.vehicle;
     const GmVec3 &worldSpeed = candidate.body.current.linearSpeed;
     const GmMat3 &rotation = candidate.body.current.rotation;
@@ -426,7 +452,15 @@ __device__ inline void IntegrateVehiclePrefix(
             dynamics::detail::Dot(rotation.basisZ, worldSpeed),
     };
     const float forwardSpeed = localSpeed.z;
-    if (wheel_detail::UpdateWheelVisuals(vehicle)) {
+    if (!Seen && wheel_detail::UpdateWheelVisuals(vehicle)) {
+        for (std::uint32_t index = 0u;
+             index < facts::WheelCount(vehicle); ++index) {
+            wheel_detail::NormalizeContactNormal(
+                    vehicle.wheels.values[index].realTime.
+                            accumulatedContactNormal);
+        }
+    }
+    if (Seen && wheel_detail::UpdateWheelVisuals(vehicle)) {
         const float denominator =
                 fabsf(forwardSpeed) *
                         configuration->tuning.visual.wheelSpeedScale +
@@ -451,7 +485,9 @@ __device__ inline void IntegrateVehiclePrefix(
              index < facts::WheelCount(vehicle); ++index) {
             IntegrateWheelSuspension(
                     vehicle.wheels.values[index],
-                    configuration, index, dt);
+                    configuration, index, dt,
+                    Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE || newTick,
+                    Seen);
         }
     }
     if (wheel_detail::IntegrateEngine(vehicle)) {

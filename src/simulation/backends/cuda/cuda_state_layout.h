@@ -150,8 +150,10 @@ struct CudaVehicleState {
 namespace cuda::facts {
 
 __device__ inline std::uint32_t WheelCount(
-        const CudaVehicleState &vehicle) {
-    return vehicle.wheels.count;
+        const CudaVehicleState &) {
+    // Every car has OfficialVehicleWheelCount wheels; the kernels refuse a state
+    // with another number. A constant spares a load at every wheel.
+    return 4u;
 }
 
 }  // namespace cuda::facts
@@ -188,6 +190,27 @@ struct CudaDynamicBodyState {
     bool dynamicActive = false;
     std::uint32_t dynamicType = 0u;
 };
+
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+// All that is read of the state a step began with (CudaDynamicBodyState::write)
+// where nobody looks at the car but the search itself.
+__device__ inline void CopyPlace(const CHmsDyna::CHmsStateDyna &from,
+                                 CHmsDyna::CHmsStateDyna &to) {
+    to.rotation = from.rotation;
+    to.position = from.position;
+}
+
+// The same for the tick before's (CudaDynamicBodyState::temporary), which a
+// search's conditions read.
+__device__ inline void CopyMotion(const CHmsDyna::CHmsStateDyna &from,
+                                  CHmsDyna::CHmsStateDyna &to) {
+    to.rotationQuat = from.rotationQuat;
+    to.rotation = from.rotation;
+    to.position = from.position;
+    to.linearSpeed = from.linearSpeed;
+    to.angularSpeed = from.angularSpeed;
+}
+#endif
 
 struct CudaRacePhysicsState {
     CTrackManiaPlayer::RuntimeClone player{};

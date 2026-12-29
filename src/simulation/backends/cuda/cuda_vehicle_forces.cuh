@@ -34,8 +34,105 @@ constexpr std::uint32_t TurboRouletteContactId = 0x1eu;
 constexpr std::uint32_t ForcedLowSpeedFrictionContactId = 0x1du;
 constexpr std::uint32_t TurboRoulettePeriodMs = 1000u;
 
+// The candidate while its forces are added up: like CudaCandidatePhysicsState,
+// with the body's motion and forces in registers.
+struct ForceCandidate {
+    struct Motion : dynamics::RegisterMotion {
+        GmVec3 force;
+        GmVec3 torque;
+    };
+    struct Body {
+        Motion current;
+        CHmsDynaParams &parameters;
+        CPlugPhysicalParameters &physicalParameters;
+    } body;
+    CudaVehicleState &vehicle;
+    const CudaWorldState &world;
+    CudaCandidatePhysicsState &whole;
+    tuning::CurveKeys curveKeys;
+};
+
+__device__ __forceinline__ void Load(ForceCandidate &candidate) {
+    const CHmsDyna::CHmsStateDyna &current =
+            candidate.whole.body.current;
+    dynamics::LoadMotion(current, candidate.body.current);
+    candidate.body.current.force = current.force;
+    candidate.body.current.torque = current.torque;
+}
+
+__device__ __forceinline__ void Store(const ForceCandidate &candidate) {
+    CHmsDyna::CHmsStateDyna &current = candidate.whole.body.current;
+    dynamics::StoreSpeeds(candidate.body.current, current);
+    current.force = candidate.body.current.force;
+    current.torque = candidate.body.current.torque;
+}
+
+__device__ __forceinline__ CudaCandidatePhysicsState &Whole(
+        ForceCandidate &candidate) {
+    return candidate.whole;
+}
+
+__device__ __forceinline__ tuning::CurveKeys *KeptKeys(
+        ForceCandidate &candidate) {
+    return &candidate.curveKeys;
+}
+
+// The place that the substep began with. The forces do not move the body.
+__device__ __forceinline__ const dynamics::RegisterMotion &Began(
+        const ForceCandidate &candidate) {
+    return candidate.body.current;
+}
+
+// (and the same for the whole candidate itself)
+__device__ __forceinline__ const CHmsDyna::CHmsStateDyna &Began(
+        const CudaCandidatePhysicsState &candidate) {
+    return candidate.body.current;
+}
+__device__ __forceinline__ void Load(CudaCandidatePhysicsState &) {}
+__device__ __forceinline__ void Store(const CudaCandidatePhysicsState &) {}
+__device__ __forceinline__ CudaCandidatePhysicsState &Whole(
+        CudaCandidatePhysicsState &candidate) {
+    return candidate;
+}
+__device__ __forceinline__ tuning::CurveKeys *KeptKeys(
+        CudaCandidatePhysicsState &) {
+    return nullptr;
+}
+
+template <typename Candidate>
+__device__ __forceinline__ float Curve(
+        Candidate &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        CudaTuningCurveId id,
+        float input,
+        bool forceConstant = false) {
+    return tuning::Evaluate(
+            configuration, id, input, forceConstant,
+            KeptKeys(candidate));
+}
+
+template <typename Candidate>
+__device__ __forceinline__ float SpeedCurve(
+        Candidate &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        CudaTuningCurveId id,
+        float speed,
+        bool forceConstant = false) {
+    return Curve(
+            candidate, configuration, id, tuning::SpeedInput(speed),
+            forceConstant);
+}
+
+// What the wheels stand on: the same for the whole force pass.
+struct WheelContacts {
+    std::uint32_t count = 0u;
+    bool allOnDirt = true;
+    bool anyOnTurbo = false;
+};
+
+template <typename Body>
 __device__ inline GmVec3 WorldToLocal(
-        const CudaDynamicBodyState &body,
+        const Body &body,
         const GmVec3 &world) {
     return {
             dynamics::detail::Dot(
@@ -47,8 +144,9 @@ __device__ inline GmVec3 WorldToLocal(
     };
 }
 
+template <typename Body>
 __device__ inline GmVec3 LocalToWorld(
-        const CudaDynamicBodyState &body,
+        const Body &body,
         const GmVec3 &local) {
     const GmMat3 &rotation = body.current.rotation;
     return {
@@ -80,16 +178,17 @@ __device__ inline GmVec3 TransformDirection(
     };
 }
 
+template <typename Candidate>
 __device__ inline GmBoxAligned WaterWorldBox(
-        const CudaCandidatePhysicsState &candidate) {
+        const Candidate &candidate) {
     const GmBoxAligned &local =
             candidate.vehicle.water.boxLocal;
-    const GmMat3 &rotation = candidate.body.write.rotation;
+    const GmMat3 &rotation = Began(candidate).rotation;
     GmBoxAligned world;
     world.center = TransformDirection(rotation, local.center);
-    world.center.x += candidate.body.write.position.x;
-    world.center.y += candidate.body.write.position.y;
-    world.center.z += candidate.body.write.position.z;
+    world.center.x += Began(candidate).position.x;
+    world.center.y += Began(candidate).position.y;
+    world.center.z += Began(candidate).position.z;
     GmMat3 absoluteRotation;
     absoluteRotation.basisX = {
             fabsf(rotation.basisX.x),
@@ -111,8 +210,9 @@ __device__ inline GmBoxAligned WaterWorldBox(
     return world;
 }
 
+template <typename Candidate>
 __device__ inline bool WaterAcceptsRegion(
-        const CudaCandidatePhysicsState &candidate,
+        const Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         GmBoxAligned &world) {
     if (!configuration->water.present) return false;
@@ -168,8 +268,9 @@ __device__ inline bool WaterAcceptsRegion(
     return value == Water;
 }
 
+template <bool Seen = true, typename Candidate>
 __device__ inline void AddCentralForce(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localForce) {
     const GmVec3 world =
             LocalToWorld(candidate.body, localForce);
@@ -179,21 +280,23 @@ __device__ inline void AddCentralForce(
             world.y + candidate.body.current.force.y;
     candidate.body.current.force.z =
             world.z + candidate.body.current.force.z;
-    candidate.vehicle.forceAccumulators.force.x =
-            candidate.vehicle.forceAccumulators.force.x +
-            localForce.x;
-    candidate.vehicle.forceAccumulators.force.y =
-            localForce.y +
-            candidate.vehicle.forceAccumulators.force.y;
-    candidate.vehicle.forceAccumulators.force.z =
-            localForce.z +
-            candidate.vehicle.forceAccumulators.force.z;
+    if constexpr (Seen) {
+        candidate.vehicle.forceAccumulators.force.x =
+                candidate.vehicle.forceAccumulators.force.x +
+                localForce.x;
+        candidate.vehicle.forceAccumulators.force.y =
+                localForce.y +
+                candidate.vehicle.forceAccumulators.force.y;
+        candidate.vehicle.forceAccumulators.force.z =
+                localForce.z +
+                candidate.vehicle.forceAccumulators.force.z;
+    }
 }
 
+template <typename Candidate>
 __device__ inline GmVec3 WorldCenterOfMass(
-        const CudaCandidatePhysicsState &candidate) {
-    const CHmsDyna::CHmsStateDyna &state =
-            candidate.body.current;
+        const Candidate &candidate) {
+    const auto &state = candidate.body.current;
     const GmMat3 &rotation = state.rotation;
     const GmVec3 &position = state.position;
     const GmVec3 &localCenter =
@@ -214,16 +317,16 @@ __device__ inline GmVec3 WorldCenterOfMass(
     };
 }
 
-template <bool ReuseWorldCenter = false>
+template <bool ReuseWorldCenter = false, bool Seen = true,
+          typename Candidate>
 __device__ inline void AddForceAtPoint(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localForce,
         const GmVec3 &localPoint,
         const GmVec3 &sharedWorldCenter = {}) {
     const GmVec3 worldForce =
             LocalToWorld(candidate.body, localForce);
-    CHmsDyna::CHmsStateDyna &state =
-            candidate.body.current;
+    auto &state = candidate.body.current;
     state.force.x = worldForce.x + state.force.x;
     state.force.y = state.force.y + worldForce.y;
     state.force.z = state.force.z + worldForce.z;
@@ -264,19 +367,22 @@ __device__ inline void AddForceAtPoint(
     state.torque.x = state.torque.x + torqueX;
     state.torque.y = state.torque.y + torqueY;
     state.torque.z = state.torque.z + torqueZ;
-    candidate.vehicle.forceAccumulators.force.x =
-            candidate.vehicle.forceAccumulators.force.x +
-            localForce.x;
-    candidate.vehicle.forceAccumulators.force.y =
-            localForce.y +
-            candidate.vehicle.forceAccumulators.force.y;
-    candidate.vehicle.forceAccumulators.force.z =
-            localForce.z +
-            candidate.vehicle.forceAccumulators.force.z;
+    if constexpr (Seen) {
+        candidate.vehicle.forceAccumulators.force.x =
+                candidate.vehicle.forceAccumulators.force.x +
+                localForce.x;
+        candidate.vehicle.forceAccumulators.force.y =
+                localForce.y +
+                candidate.vehicle.forceAccumulators.force.y;
+        candidate.vehicle.forceAccumulators.force.z =
+                localForce.z +
+                candidate.vehicle.forceAccumulators.force.z;
+    }
 }
 
+template <typename Candidate>
 __device__ inline void AddTorque(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localTorque) {
     const GmVec3 world =
             LocalToWorld(candidate.body, localTorque);
@@ -288,8 +394,9 @@ __device__ inline void AddTorque(
             world.z + candidate.body.current.torque.z;
 }
 
+template <bool Seen = true, typename Candidate>
 __device__ inline void AddCentralImpulse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localImpulse) {
     const GmVec3 world =
             LocalToWorld(candidate.body, localImpulse);
@@ -304,19 +411,22 @@ __device__ inline void AddCentralImpulse(
     candidate.body.current.linearSpeed.z =
             world.z * inverseMass +
             candidate.body.current.linearSpeed.z;
-    candidate.vehicle.forceAccumulators.impulse.x =
-            candidate.vehicle.forceAccumulators.impulse.x +
-            localImpulse.x;
-    candidate.vehicle.forceAccumulators.impulse.y =
-            localImpulse.y +
-            candidate.vehicle.forceAccumulators.impulse.y;
-    candidate.vehicle.forceAccumulators.impulse.z =
-            localImpulse.z +
-            candidate.vehicle.forceAccumulators.impulse.z;
+    if constexpr (Seen) {
+        candidate.vehicle.forceAccumulators.impulse.x =
+                candidate.vehicle.forceAccumulators.impulse.x +
+                localImpulse.x;
+        candidate.vehicle.forceAccumulators.impulse.y =
+                localImpulse.y +
+                candidate.vehicle.forceAccumulators.impulse.y;
+        candidate.vehicle.forceAccumulators.impulse.z =
+                localImpulse.z +
+                candidate.vehicle.forceAccumulators.impulse.z;
+    }
 }
 
+template <bool Seen = true, typename Candidate>
 __device__ inline int ApplyWaterForces(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &forceToSubtract) {
     GmBoxAligned worldBox;
@@ -336,7 +446,7 @@ __device__ inline int ApplyWaterForces(
     const GmVec3 linearSpeedWorld = WorldToLocal(
             candidate.body, candidate.body.current.linearSpeed);
     const GmVec3 localSpeed = TransformDirection(
-            candidate.body.write.rotation, linearSpeedWorld);
+            Began(candidate).rotation, linearSpeedWorld);
     const float horizontalSpeedSq =
             localSpeed.x * localSpeed.x +
             localSpeed.z * localSpeed.z;
@@ -373,12 +483,12 @@ __device__ inline int ApplyWaterForces(
                     totalThreshold * totalThreshold;
         }
         if (applySplash) {
-            const float verticalScale = tuning::Evaluate(
-                    configuration,
+            const float verticalScale = Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::SplashVerticalImpulse,
                     splashCurveInput);
-            const float horizontalScale = tuning::Evaluate(
-                    configuration,
+            const float horizontalScale = Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::SplashHorizontalImpulse,
                     splashCurveInput);
             const GmVec3 localCurveImpulse = {
@@ -388,13 +498,13 @@ __device__ inline int ApplyWaterForces(
             };
             const GmVec3 impulse = {
                     dynamics::detail::Dot(
-                            candidate.body.write.rotation.basisX,
+                            Began(candidate).rotation.basisX,
                             localCurveImpulse),
                     dynamics::detail::Dot(
-                            candidate.body.write.rotation.basisY,
+                            Began(candidate).rotation.basisY,
                             localCurveImpulse),
                     dynamics::detail::Dot(
-                            candidate.body.write.rotation.basisZ,
+                            Began(candidate).rotation.basisZ,
                             localCurveImpulse),
             };
             ++candidate.vehicle.vehicleEvents[
@@ -402,7 +512,7 @@ __device__ inline int ApplyWaterForces(
             candidate.vehicle.water.splashLocalSpeed =
                     localSpeed;
             candidate.vehicle.water.splashPending = true;
-            AddCentralImpulse(candidate, impulse);
+            AddCentralImpulse<Seen>(candidate, impulse);
             return 0;
         }
     }
@@ -414,8 +524,8 @@ __device__ inline int ApplyWaterForces(
             linearSpeedWorld.z * linearSpeedWorld.z);
     if (1.0e-5f < speedLen) {
         const float dragScale =
-                -tuning::EvaluateSpeed(
-                        configuration,
+                -SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::WaterFrictionFromSpeed,
                         speedLen);
         waterDrag = {
@@ -452,13 +562,13 @@ __device__ inline int ApplyWaterForces(
     };
     const GmVec3 buoyancy = {
             dynamics::detail::Dot(
-                    candidate.body.write.rotation.basisX,
+                    Began(candidate).rotation.basisX,
                     buoyancyLocal),
             dynamics::detail::Dot(
-                    candidate.body.write.rotation.basisY,
+                    Began(candidate).rotation.basisY,
                     buoyancyLocal),
             dynamics::detail::Dot(
-                    candidate.body.write.rotation.basisZ,
+                    Began(candidate).rotation.basisZ,
                     buoyancyLocal),
     };
     const GmVec3 centralForce = {
@@ -469,20 +579,22 @@ __device__ inline int ApplyWaterForces(
             (buoyancy.z + waterDrag.z) -
                     forceToSubtract.z,
     };
-    AddCentralForce(candidate, centralForce);
+    AddCentralForce<Seen>(candidate, centralForce);
     AddTorque(candidate, torque);
     return 1;
 }
 
+template <typename Candidate>
 __device__ inline void SetLocalLinearSpeed(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localSpeed) {
     candidate.body.current.linearSpeed =
             LocalToWorld(candidate.body, localSpeed);
 }
 
+template <typename Candidate>
 __device__ inline void SetLocalAngularSpeed(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const GmVec3 &localSpeed) {
     candidate.body.current.angularSpeed =
             LocalToWorld(candidate.body, localSpeed);
@@ -506,6 +618,26 @@ __device__ inline float ClampSymmetric(
     if (!(minimum < value)) return minimum;
     if (!(value < magnitude)) return magnitude;
     return value;
+}
+
+__device__ inline WheelContacts FindWheelContacts(
+        const CudaVehicleState &vehicle) {
+    WheelContacts contacts;
+    for (std::uint32_t index = 0u;
+         index < facts::WheelCount(vehicle); ++index) {
+        const auto &wheel = vehicle.wheels.values[index].realTime;
+        const std::uint32_t material =
+                static_cast<std::uint32_t>(wheel.contactMaterial);
+        const bool present = wheel.contactPresent;
+        contacts.count += present ? 1u : 0u;
+        contacts.allOnDirt = contacts.allOnDirt && present &&
+                material == static_cast<std::uint32_t>(
+                                    EPlugSurfaceMaterialId_Dirt);
+        contacts.anyOnTurbo = contacts.anyOnTurbo ||
+                (present &&
+                 collision::response_detail::TurnsOnTurbo(material));
+    }
+    return contacts;
 }
 
 __device__ inline bool IsGroundContact(
@@ -587,6 +719,7 @@ __device__ inline std::uint32_t FakeContactTextureIndex(
     return exact::TruncateToUint32Modulo(scaled);
 }
 
+template <bool Seen = true>
 __device__ inline void CreateFakeContacts(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration) {
@@ -616,27 +749,27 @@ __device__ inline void CreateFakeContacts(
             return;
         }
         const GmVec3 worldPoint = {
-                (candidate.body.write.rotation.basisX.x *
+                (candidate.body.current.rotation.basisX.x *
                          restTranslation.x +
-                 candidate.body.write.rotation.basisY.x *
+                 candidate.body.current.rotation.basisY.x *
                          restTranslation.y) +
-                        candidate.body.write.rotation.basisZ.x *
+                        candidate.body.current.rotation.basisZ.x *
                                 restTranslation.z +
-                        candidate.body.write.position.x,
-                (candidate.body.write.rotation.basisX.y *
+                        candidate.body.current.position.x,
+                (candidate.body.current.rotation.basisX.y *
                          restTranslation.x +
-                 candidate.body.write.rotation.basisY.y *
+                 candidate.body.current.rotation.basisY.y *
                          restTranslation.y) +
-                        candidate.body.write.rotation.basisZ.y *
+                        candidate.body.current.rotation.basisZ.y *
                                 restTranslation.z +
-                        candidate.body.write.position.y,
-                (candidate.body.write.rotation.basisX.z *
+                        candidate.body.current.position.y,
+                (candidate.body.current.rotation.basisX.z *
                          restTranslation.x +
-                 candidate.body.write.rotation.basisY.z *
+                 candidate.body.current.rotation.basisY.z *
                          restTranslation.y) +
-                        candidate.body.write.rotation.basisZ.z *
+                        candidate.body.current.rotation.basisZ.z *
                                 restTranslation.z +
-                        candidate.body.write.position.z,
+                        candidate.body.current.position.z,
         };
         const std::uint32_t pixelX = FakeContactTextureIndex(
                 worldPoint.x, material->fakeContactPeriodX,
@@ -669,22 +802,19 @@ __device__ inline void CreateFakeContacts(
         contact.peerCorpusId = 0u;
         contact.wheelIndex = index;
         contact.accepted = true;
-        const GmVec3 peerAxis =
-                wheel.realTime.peerZAxisInCarLocal;
-        const CHmsCorpusId peerId =
-                wheel.realTime.peerCorpusId;
-        collision::response_detail::AbsorbWheel(
+        contact.peerIsAsked = false;  // (they stay as they are)
+        collision::response_detail::AbsorbWheel<Seen>(
                 candidate, configuration, contact);
-        wheel.realTime.peerZAxisInCarLocal = peerAxis;
-        wheel.realTime.peerCorpusId = peerId;
     }
 }
 
 template <
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        bool Seen = true,
+        typename Candidate>
 __device__ inline void ApplyFrictionForces(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &speed) {
     CudaVehicleState &vehicle = candidate.vehicle;
@@ -749,17 +879,17 @@ __device__ inline void ApplyFrictionForces(
                 force.y = damping.y + force.y;
                 force.z = damping.z + force.z;
             }
-            AddCentralForce(candidate, force);
+            AddCentralForce<Seen>(candidate, force);
         }
     }
     if (!slowsDownLater) {
         if (vehicle.contacts.lateralSlowDownContactActive) {
-            const float scale = -tuning::EvaluateSpeed(
-                    configuration,
+            const float scale = -SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             LateralContactSlowDownFromSpeed,
                     speed.z, true);
-            AddCentralForce(candidate, {
+            AddCentralForce<Seen>(candidate, {
                     speed.x * scale,
                     speed.y * scale,
                     scale * speed.z,
@@ -790,12 +920,12 @@ __device__ inline void ApplyFrictionForces(
                         speed.y * inverseLength,
                         inverseLength * speed.z,
                 };
-                const float scale = -tuning::EvaluateSpeed(
-                        configuration,
+                const float scale = -SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::
                                 LateralContactSlowDownFromSpeed,
                         speedLength);
-                AddCentralForce(candidate, {
+                AddCentralForce<Seen>(candidate, {
                         scale * unit.x,
                         unit.y * scale,
                         scale * unit.z,
@@ -805,8 +935,9 @@ __device__ inline void ApplyFrictionForces(
     }
 }
 
+template <typename Candidate>
 __device__ inline void ClampLinearSpeed(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         GmVec3 &localSpeed) {
     const float capSquared =
             candidate.vehicle.linearSpeedCap *
@@ -818,11 +949,9 @@ __device__ inline void ClampLinearSpeed(
             localSpeed.z * localSpeed.z + xy;
     if (capSquared < speedSquared &&
         capSquared > VectorEpsilonSquared) {
-        const float scale = exact::FromDouble(
-                static_cast<double>(
-                        candidate.vehicle.linearSpeedCap) /
-                static_cast<double>(
-                        exact::Sqrt(speedSquared)));
+        const float scale = exact::DivideRounded(
+                candidate.vehicle.linearSpeedCap,
+                exact::Sqrt(speedSquared));
         localSpeed.x = scale * localSpeed.x;
         localSpeed.y = localSpeed.y * scale;
         localSpeed.z = scale * localSpeed.z;
@@ -830,43 +959,36 @@ __device__ inline void ClampLinearSpeed(
     }
 }
 
+// (the first wheel's material, once for each wheel that stands on something)
 __device__ inline void GroundMaterial(
-        const CudaCandidatePhysicsState &candidate,
+        const CudaVehicleState &vehicle,
         const CudaPackedStaticConfigurationHeader *configuration,
+        const WheelContacts &contacts,
         VehicleMaterialBlendValues &values,
         bool &present) {
     values = {};
     present = false;
-    std::uint32_t count = 0u;
-    const CudaVehicleState &vehicle = candidate.vehicle;
-    for (std::uint32_t index = 0u;
-         index < facts::WheelCount(vehicle); ++index) {
-        if (!vehicle.wheels.values[index].realTime.contactPresent) {
-            continue;
-        }
-        const std::uint32_t firstMaterial =
-                static_cast<std::uint32_t>(
-                        vehicle.wheels.values[0u].
-                                realTime.contactMaterial);
-        const VehicleMaterialDefinition *material =
-                Material(configuration, firstMaterial);
-        if (material == nullptr) continue;
-        ++count;
-        values.x += material->blendableValues.x;
-        values.y += material->blendableValues.y;
-        values.z += material->blendableValues.z;
-        values.w += material->blendableValues.w;
-        present = true;
+    if (contacts.count == 0u) return;
+    const VehicleMaterialDefinition *material = Material(
+            configuration,
+            static_cast<std::uint32_t>(
+                    vehicle.wheels.values[0u].realTime.contactMaterial));
+    if (material == nullptr) return;
+    const VehicleMaterialBlendValues blend = material->blendableValues;
+    for (std::uint32_t count = contacts.count; count != 0u; --count) {
+        values.x += blend.x;
+        values.y += blend.y;
+        values.z += blend.z;
+        values.w += blend.w;
     }
-    if (count != 0u) {
-        const float inverse =
-                exact::Divide(
-                        1.0f, exact::FromUnsignedInteger(count));
-        values.x *= inverse;
-        values.y *= inverse;
-        values.z *= inverse;
-        values.w *= inverse;
-    }
+    present = true;
+    const float inverse =
+            exact::Divide(
+                    1.0f, exact::FromUnsignedInteger(contacts.count));
+    values.x *= inverse;
+    values.y *= inverse;
+    values.z *= inverse;
+    values.w *= inverse;
 }
 
 __device__ inline float SlopeBlend(
@@ -876,7 +998,7 @@ __device__ inline float SlopeBlend(
     const float angle =
             exact::Divide(
                     value - minimum, maximum - minimum) *
-            static_cast<double>(Pi) * 0.5;
+            HalfPi;
     return 1.0f - exact::Cos(angle);
 }
 
@@ -890,9 +1012,25 @@ __device__ inline void SlopeAdherence(
             normal.x * normal.x +
             normal.z * normal.z;
     if (!(VectorEpsilonSquared < lengthSquared)) return;
-    const float slope = fabsf(exact::FromDouble(
-            static_cast<double>(normal.y) /
-            static_cast<double>(exact::Sqrt(lengthSquared))));
+    // Mostly the car stands flat enough for both limits, by more than any
+    // rounding: then both are one, without a root.
+    const auto &limits = cuda::facts::Tuning(configuration).bodyAirResponse;
+    const float highest = fmaxf(
+            limits.slopeAdherence1Max, limits.slopeAdherence2Max);
+    if (FOREVERVALIDATOR_GPU_WORK_ONCE &&
+        limits.slopeAdherence1Min <= limits.slopeAdherence1Max &&
+        limits.slopeAdherence2Min <= limits.slopeAdherence2Max &&
+        limits.slopeAdherence1Max > 0.01f &&
+        limits.slopeAdherence2Max > 0.01f &&
+        normal.y * normal.y >
+                highest * highest * 1.00001f * lengthSquared &&
+        lengthSquared < 1.0e30f) {
+        first = 1.0f;
+        second = 1.0f;
+        return;
+    }
+    const float slope = fabsf(exact::DivideRounded(
+            normal.y, exact::Sqrt(lengthSquared)));
     first = SlopeBlend(
             slope,
             cuda::facts::Tuning(configuration).bodyAirResponse.
@@ -931,9 +1069,10 @@ __device__ inline float VisualSteerYaw(
 
 template <
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        typename Candidate>
 __device__ inline void UpdateAirControl(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &angularSpeed,
         bool groundContact,
@@ -1019,8 +1158,8 @@ __device__ inline void UpdateAirControl(
             torque.z = 3.0f * torque.z;
         }
         if (!groundContact) {
-            const float scale = tuning::Evaluate(
-                    configuration,
+            const float scale = Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::AirControlZScale,
                     fabsf(angularSpeed.z));
             torque.z *= scale;
@@ -1053,6 +1192,7 @@ __device__ inline void UpdateAirControl(
     }
 }
 
+template <bool Seen = true>
 __device__ inline void UpdateTurbo(CudaVehicleState &vehicle,
                                    std::uint32_t tick) {
     if (vehicle.turbo.type !=
@@ -1063,6 +1203,7 @@ __device__ inline void UpdateTurbo(CudaVehicleState &vehicle,
         }
         if (vehicle.turbo.type !=
             CSceneVehicleCar::ETurboType_Inactive) {
+            if constexpr (!Seen) return;
             vehicle.turbo.progressRatio =
                     exact::Divide(
                             exact::FromUnsignedInteger(
@@ -1073,7 +1214,7 @@ __device__ inline void UpdateTurbo(CudaVehicleState &vehicle,
             return;
         }
     }
-    vehicle.turbo.progressRatio = 0.0f;
+    if constexpr (Seen) vehicle.turbo.progressRatio = 0.0f;
 }
 
 __device__ inline bool GroundContact(
@@ -1246,8 +1387,9 @@ __device__ inline void UpdateImpactStates(
     }
 }
 
+template <bool Seen = true, typename Candidate>
 __device__ inline void ApplySpecialContactResponse(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &currentForce,
         std::uint32_t tick,
@@ -1285,7 +1427,7 @@ __device__ inline void ApplySpecialContactResponse(
             impulse.x *= magnitude;
             impulse.y *= magnitude;
             impulse.z *= magnitude;
-            AddCentralImpulse(candidate, impulse);
+            AddCentralImpulse<Seen>(candidate, impulse);
             vehicle.contacts.
                     specialContactImpulseCooldownUntil =
                     tick + 100u;
@@ -1346,8 +1488,9 @@ __device__ inline void UpdateFeedbackSpring(
             vehicle.feedback.springVelocityLimit);
 }
 
+template <bool Seen = true, typename Candidate>
 __device__ inline void UpdateFeedback(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt,
         const GmVec3 &linearSpeed,
@@ -1368,8 +1511,9 @@ __device__ inline void UpdateFeedback(
             forceScale *
             vehicle.gearedDrive.scaledCurrentForce.y;
     vehicle.gearedDrive.scaledCurrentForce.z *= forceScale;
-    const float rate = tuning::Evaluate(
-            configuration, CudaTuningCurveId::SurfaceFeedback,
+    if constexpr (!Seen) return;
+    const float rate = Curve(
+            candidate, configuration, CudaTuningCurveId::SurfaceFeedback,
             surfaceFeedback) +
             cuda::facts::Tuning(configuration).feedback.surfaceBaseRate;
     const float accumulated =
@@ -1390,38 +1534,43 @@ __device__ inline void UpdateFeedback(
             fabsf(linearSpeed.z * 3.6f);
     vehicle.feedback.ramp0 = ClampZeroOne(
             vehicle.feedback.ramp0 +
-            tuning::Evaluate(
-                    configuration,
+            Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::VehicleFeedbackRamp0,
                     curveInput) *
                     dt * direction);
     vehicle.feedback.ramp1 = ClampZeroOne(
             vehicle.feedback.ramp1 +
-            tuning::Evaluate(
-                    configuration,
+            Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::VehicleFeedbackRamp1,
                     curveInput) *
                     dt * direction);
 }
 
+template <bool Seen = true>
 __device__ inline void ClearContactScratch(
         CudaVehicleState &vehicle) {
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         auto &wheel = vehicle.wheels.values[index].realTime;
         wheel.contactPresent = false;
-        wheel.contactNormalSampleCount = 0u;
-        wheel.latestContactPoint = {};
         wheel.accumulatedContactNormal = {};
         wheel.contactMaterial =
                 EPlugSurfaceMaterialId_Concrete;
-        wheel.rejectedNormalContact = false;
+        if constexpr (Seen) {
+            wheel.latestContactPoint = {};  // (only read with a contact)
+            wheel.contactNormalSampleCount = 0u;
+            wheel.rejectedNormalContact = false;
+        }
     }
-    vehicle.contacts.frontWheelImpactBucket = 0.0f;
+    if constexpr (Seen) {
+        vehicle.contacts.frontWheelImpactBucket = 0.0f;
+        vehicle.contacts.rearWheelImpactBucket = 0.0f;
+        vehicle.contacts.bodyImpactBucket = 0.0f;
+    }
     vehicle.contacts.bodyContactPresent = false;
-    vehicle.contacts.rearWheelImpactBucket = 0.0f;
     vehicle.airControl.refreshMemory = false;
-    vehicle.contacts.bodyImpactBucket = 0.0f;
     vehicle.contacts.lateralSlowDownContactActive = false;
 }
 
@@ -1439,9 +1588,10 @@ __device__ inline float SignOfDriveSideForce(float value) {
     return signbit(value) ? -1.0f : 1.0f;
 }
 
-template <bool ReuseWorldCenter = false>
+template <bool ReuseWorldCenter = false, bool Seen = true,
+          typename Candidate>
 __device__ inline void WheelSuspensionForce(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaWheelState &wheel,
         std::uint32_t wheelIndex,
@@ -1478,7 +1628,7 @@ __device__ inline void WheelSuspensionForce(
                         wheelDamperCoef *
                         wheel.realTime.damperVelocity;
     }
-    AddForceAtPoint<ReuseWorldCenter>(
+    AddForceAtPoint<ReuseWorldCenter, Seen>(
             candidate, {0.0f, forceY, 0.0f},
             facts::Wheel(
                     configuration,
@@ -1607,21 +1757,6 @@ __device__ inline void AdvanceBurnout(
     }
 }
 
-__device__ inline bool AllWheelsMaterial(
-        const CudaVehicleState &vehicle,
-        std::uint32_t material) {
-    for (std::uint32_t index = 0u;
-         index < facts::WheelCount(vehicle); ++index) {
-        const auto &wheel = vehicle.wheels.values[index].realTime;
-        if (!wheel.contactPresent ||
-            static_cast<std::uint32_t>(wheel.contactMaterial) !=
-                    material) {
-            return false;
-        }
-    }
-    return true;
-}
-
 __device__ inline void UpdateGearDirection(
         CudaVehicleState &vehicle,
         const GmVec3 &linearSpeed) {
@@ -1737,8 +1872,9 @@ struct Model6Result {
 };
 
 // What a wheel's grip to the side does to a car (handling models 1 and 4).
+template <bool Seen = true, typename Candidate>
 __device__ __forceinline__ ForceStatus WheelSideGrip(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         CudaWheelState &wheel,
         std::uint32_t index,
@@ -1760,8 +1896,8 @@ __device__ __forceinline__ ForceStatus WheelSideGrip(
             : 1.0f;
     const float maximumSide =
             wheelMaterial->blendableValues.w * slopeA *
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             MaxSideFrictionFromSpeed,
                     linearSpeed.z) *
@@ -1817,16 +1953,16 @@ __device__ __forceinline__ ForceStatus WheelSideGrip(
             lateral.y * sideForce,
             lateral.z * sideForce,
     };
-    AddCentralForce(candidate, lateralForce);
+    AddCentralForce<Seen>(candidate, lateralForce);
     const float rollover =
-            -tuning::EvaluateSpeed(
-                    configuration,
+            -SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             RolloverLateralFromSpeed,
                     linearSpeed.z) *
             slopeA *
-            tuning::Evaluate(
-                    configuration,
+            Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             RolloverLateralCoefficientFromAngle,
                     fabsf(lateral.y));
@@ -1871,8 +2007,9 @@ struct SideSlip {
 };
 
 // How the wheels turn a car (handling models 1 and 4).
+template <typename Candidate>
 __device__ __forceinline__ SideSlip ApplyWheelSideTorques(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &linearSpeed,
         const GmVec3 &angularSpeed,
@@ -1905,8 +2042,8 @@ __device__ __forceinline__ SideSlip ApplyWheelSideTorques(
                     HalfPi);
         }
         const float maximumSide =
-                tuning::EvaluateSpeed(
-                        configuration,
+                SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::
                                 MaxSideFrictionFromSpeed,
                         linearSpeed.z) *
@@ -1948,8 +2085,8 @@ __device__ __forceinline__ SideSlip ApplyWheelSideTorques(
                               slippingSteerTorqueScale
                     : 1.0f;
             const float steerTorque =
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::
                                     SteeringDriveTorqueFromSpeed,
                             linearSpeed.z);
@@ -1966,9 +2103,10 @@ __device__ __forceinline__ SideSlip ApplyWheelSideTorques(
     return slip;
 }
 
-template <bool ReuseWheelPassInvariants>
+template <bool ReuseWheelPassInvariants, bool Seen = true,
+          typename Candidate>
 __device__ inline ForceStatus ComputeModel3Ground(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         const GmVec3 &currentForce,
         float slopeA,
@@ -1991,7 +2129,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         CudaWheelState &wheel = vehicle.wheels.values[index];
-        WheelSuspensionForce<ReuseWheelPassInvariants>(
+        WheelSuspensionForce<ReuseWheelPassInvariants, Seen>(
                 candidate, configuration, wheel, index,
                 sharedWorldCenter);
         if (!wheel.realTime.contactPresent ||
@@ -2000,7 +2138,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
             !lateralHandling) {
             continue;
         }
-        const ForceStatus status = WheelSideGrip(
+        const ForceStatus status = WheelSideGrip<Seen>(
                 candidate, configuration, wheel, index, slopeA,
                 linearSpeed, visualSteerYaw, result.slipFlag);
         if (status != ForceStatus::Success) {
@@ -2018,14 +2156,14 @@ __device__ inline ForceStatus ComputeModel3Ground(
             speedMagnitude, material));
 
     const float accelerationBase =
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             SlipResponseAccelFromSpeed,
                     linearSpeed.z, true);
     const float sideLimit =
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             MaxSideFrictionFromSpeed,
                     linearSpeed.z) *
@@ -2051,8 +2189,8 @@ __device__ inline ForceStatus ComputeModel3Ground(
              cuda::facts::Tuning(configuration).steering.slowDownScale *
                      sideSlowdownInput *
                      fabsf(vehicle.controls.currentSteering) *
-                     tuning::EvaluateSpeed(
-                             configuration,
+                     SpeedCurve(
+                             candidate, configuration,
                              CudaTuningCurveId::
                                      SteerSlowDownFromSpeed,
                              linearSpeed.z, true)) *
@@ -2131,7 +2269,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
                         speedLimitForce;
     }
     const float forceZ = longitudinal * slopeB;
-    AddCentralForce(candidate, {0.0f, 0.0f, forceZ});
+    AddCentralForce<Seen>(candidate, {0.0f, 0.0f, forceZ});
     AddTorque(candidate, {
             -forceZ *
                     cuda::facts::Tuning(configuration).slipResponse.
@@ -2139,7 +2277,7 @@ __device__ inline ForceStatus ComputeModel3Ground(
             0.0f,
             0.0f,
     });
-    AddCentralForce(candidate, {
+    AddCentralForce<Seen>(candidate, {
             0.0f,
             0.0f,
             exact::Divide(
@@ -2341,8 +2479,8 @@ __device__ __noinline__ OlderModelResult ComputeModel4(
         if (captured && fabsf(radius.steerAngle) > ScalarEpsilon &&
             fabsf(steering.capturedAngleRadiusScale) > ScalarEpsilon) {
             const float turnRadius = exact::Divide(
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::RadiusSteeringRadiusFromSpeed,
                             fabsf(speedMagnitude)),
                     steering.capturedAngleRadiusScale *
@@ -2357,8 +2495,8 @@ __device__ __noinline__ OlderModelResult ComputeModel4(
             }
         } else if (fabsf(input) > ScalarEpsilon) {
             const float turnRadius =
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::RadiusSteeringRadiusFromSpeed,
                             fabsf(speedMagnitude)) *
                     (wasActive ? steering.inputSteerRadiusScale : 1.0f);
@@ -2377,8 +2515,8 @@ __device__ __noinline__ OlderModelResult ComputeModel4(
         }
 
         // ComputeModel4Drive
-        const float acceleration = tuning::EvaluateSpeed(
-                configuration, CudaTuningCurveId::SlipResponseAccelFromSpeed,
+        const float acceleration = SpeedCurve(
+                candidate, configuration, CudaTuningCurveId::SlipResponseAccelFromSpeed,
                 forwardSpeed, true);
         const bool turbo = vehicle.turbo.type !=
                            CSceneVehicleCar::ETurboType_Inactive;
@@ -2505,12 +2643,12 @@ __device__ __noinline__ OlderModelResult ComputeModel5(
             vehicle, configuration, tick, slip.limit, slip.requested);
     const float whenSlipping =
             response.slippingAccelScale *
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::SlipResponseSlippingAccelFromSpeed,
                     linearSpeed.z);
-    const float accelerationBase = tuning::EvaluateSpeed(
-            configuration, CudaTuningCurveId::SlipResponseAccelFromSpeed,
+    const float accelerationBase = SpeedCurve(
+            candidate, configuration, CudaTuningCurveId::SlipResponseAccelFromSpeed,
             linearSpeed.z);
     const float acceleration =
             (1.0f - mix) * whenSlipping + accelerationBase * mix;
@@ -2543,8 +2681,8 @@ __device__ __noinline__ OlderModelResult ComputeModel5(
                     acceleration +
             accelerationBase * (turbo ? vehicle.turbo.impulseScale : 0.0f) -
             tuning.steering.slowDownScale * slowdown *
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::SteerSlowDownFromSpeed,
                             linearSpeed.z);
     if (vehicle.controls.forcedLowSpeedFriction) {
@@ -2608,10 +2746,12 @@ __device__ inline float SignedAngle(
     return angle;
 }
 
-__device__ inline void EnterCircularBurnout(
-        CudaCandidatePhysicsState &candidate,
+// Out of line, as ApplyCircularBurnout below: long and rare.
+template <typename Candidate>
+__device__ FOREVERVALIDATOR_GPU_RARE void EnterCircularBurnout(
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        const GmVec3 &linearSpeed,
+        GmVec3 linearSpeed,
         float visualSteerYaw) {
     CudaVehicleState &vehicle = candidate.vehicle;
     auto &drive = vehicle.gearedDrive;
@@ -2655,7 +2795,7 @@ __device__ inline void EnterCircularBurnout(
     }
 
     const GmVec3 bodyCenter =
-            candidate.body.physicalParameters.localCenterOfMass;
+            candidate.body.parameters.localCenterOfMass;
     const GmBoxAligned &waterBox = vehicle.water.boxLocal;
     float zExtra =
             waterBox.halfExtents.y * 0.0f +
@@ -2680,7 +2820,7 @@ __device__ inline void EnterCircularBurnout(
             tangent, tangent, VectorEpsilonSquared);
 
     drive.burnoutContactNormal = TransformDirection(
-            drive.frameIso.rotation,
+            candidate.body.current.rotation,
             drive.burnoutContactNormal);
     if (drive.burnoutContactNormal.y < 0.75f) {
         drive.burnoutPhase =
@@ -2702,14 +2842,14 @@ __device__ inline void EnterCircularBurnout(
                 CSceneVehicleCarBurnoutPhase_Inactive;
     } else {
         const GmVec3 tangentWorld = TransformDirection(
-                drive.frameIso.rotation, tangent);
+                candidate.body.current.rotation, tangent);
         GmVec3 bodyCenterWorld = TransformDirection(
-                drive.frameIso.rotation, bodyCenter);
-        bodyCenterWorld.x += drive.frameIso.translation.x;
-        bodyCenterWorld.y += drive.frameIso.translation.y;
-        bodyCenterWorld.z += drive.frameIso.translation.z;
-        const float targetRadius = tuning::EvaluateSpeed(
-                configuration,
+                candidate.body.current.rotation, bodyCenter);
+        bodyCenterWorld.x += candidate.body.current.position.x;
+        bodyCenterWorld.y += candidate.body.current.position.y;
+        bodyCenterWorld.z += candidate.body.current.position.z;
+        const float targetRadius = SpeedCurve(
+                candidate, configuration,
                 CudaTuningCurveId::BurnoutRadiusFromSpeed,
                 linearSpeed.z) +
                 drive.burnoutBaseRadius;
@@ -2728,12 +2868,12 @@ __device__ inline void EnterCircularBurnout(
             CSceneVehicleCarBurnoutPhase_CircularDrift;
 }
 
-__device__ inline void ApplyCircularBurnout(
+template <bool Seen = true>
+__device__ FOREVERVALIDATOR_GPU_RARE void ApplyCircularBurnout(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        const GmVec3 &currentForce,
-        const GmVec3 &linearSpeed,
-        const GmVec3 &angularSpeed,
+        GmVec3 linearSpeed,
+        GmVec3 angularSpeed,
         float visualSteerYaw,
         bool hasGroundMaterial,
         int waterActive) {
@@ -2767,7 +2907,7 @@ __device__ inline void ApplyCircularBurnout(
             normalSum, {0.0f, 1.0f, 0.0f},
             VectorEpsilonSquared);
     const GmVec3 worldNormal = TransformDirection(
-            drive.frameIso.rotation, averageNormal);
+            candidate.body.current.rotation, averageNormal);
     const float normalDrift = fabsf(SignedAngle(
             worldNormal, drive.burnoutContactNormal));
     if (normalDrift >
@@ -2778,12 +2918,12 @@ __device__ inline void ApplyCircularBurnout(
     }
 
     const GmVec3 bodyCenter =
-            candidate.body.physicalParameters.localCenterOfMass;
-    const GmMat3 &frameRotation = drive.frameIso.rotation;
+            candidate.body.parameters.localCenterOfMass;
+    const GmMat3 &frameRotation = candidate.body.current.rotation;
     const GmVec3 negativeTranslation = {
-            -drive.frameIso.translation.x,
-            -drive.frameIso.translation.y,
-            -drive.frameIso.translation.z,
+            -candidate.body.current.position.x,
+            -candidate.body.current.position.y,
+            -candidate.body.current.position.z,
     };
     const GmVec3 localCenter = {
             dynamics::detail::Dot(
@@ -2857,7 +2997,7 @@ __device__ inline void ApplyCircularBurnout(
         const float correctionMagnitude =
                 exact::Divide(tangentSpeedSquared, radius) *
                 exact::Exp(correctionExponent);
-        AddCentralForce(candidate, {
+        AddCentralForce<Seen>(candidate, {
                 radialDirection.x * correctionMagnitude,
                 radialDirection.y * correctionMagnitude,
                 radialDirection.z * correctionMagnitude,
@@ -2867,24 +3007,24 @@ __device__ inline void ApplyCircularBurnout(
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         CudaWheelState &wheel = vehicle.wheels.values[index];
-        WheelSuspensionForce(
+        WheelSuspensionForce<false, Seen>(
                 candidate, configuration, wheel, index);
         wheel.realTime.slipping = false;
     }
 
-    const float lateralSpeed = exact::FromDouble(
-            static_cast<double>(tuning::Evaluate(
-                    configuration,
+    const float lateralSpeed = exact::DivideRounded(
+            Curve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             BurnoutLateralSpeedFromRadius,
-                    radius)) /
-            static_cast<double>(3.6f));
+                    radius),
+            3.6f);
     const float lateralScale =
             cuda::facts::Tuning(configuration).gearedDrive.burnout.
                     lateralCorrectionScale *
             (-SignNonNegative(visualSteerYaw) * lateralSpeed -
              tangentSpeed);
-    AddCentralForce(candidate, {
+    AddCentralForce<Seen>(candidate, {
             tangent.x * lateralScale,
             tangent.y * lateralScale,
             tangent.z * lateralScale,
@@ -2894,8 +3034,7 @@ __device__ inline void ApplyCircularBurnout(
     const float angle =
             SignedAngle(forwardAxis, radialDirection);
     const double pi = static_cast<double>(Pi);
-    const float angleNorm = exact::FromDouble(
-            static_cast<double>(angle) / pi);
+    const float angleNorm = exact::DivideRounded(angle, Pi);
     const double signedAngle =
             static_cast<double>(drive.burnoutDirection) *
             static_cast<double>(angleNorm) * pi;
@@ -2964,15 +3103,15 @@ __device__ inline void ApplyCircularBurnout(
     AddTorque(candidate, {
             0.0f,
             0.0f,
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::DonutRolloverFromSpeed,
                     fabsf(linearSpeed.x)) *
                     -SignNonNegative(linearSpeed.x),
     });
     AddTorque(candidate, {
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::BurnoutRolloverFromSpeed,
                     linearSpeed.z),
             0.0f,
@@ -2980,21 +3119,23 @@ __device__ inline void ApplyCircularBurnout(
     });
 }
 
-__device__ inline void ApplyDirtSlide(
-        CudaCandidatePhysicsState &candidate,
+// How a car slides over dirt: worked out once, used for each wheel.
+struct DirtSlide {
+    bool drags = false;
+    bool pushes = false;
+    GmVec3 front{};
+    GmVec3 rear{};
+};
+
+__device__ inline DirtSlide FindDirtSlide(
+        const CudaVehicleState &vehicle,
         const CudaPackedStaticConfigurationHeader *configuration,
         bool dirtSurface,
         const GmVec3 &linearSpeed) {
-    if (!dirtSurface || linearSpeed.z <= 6.0f) return;
-    CudaVehicleState &vehicle = candidate.vehicle;
-    if (vehicle.controls.lowSpeedGateB >
-        LowSpeedGateThreshold) {
-        AddCentralForce(candidate, {
-                -0.1f * linearSpeed.x,
-                -0.1f * linearSpeed.y,
-                -0.1f * linearSpeed.z,
-        });
-    }
+    DirtSlide slide;
+    if (!dirtSurface || linearSpeed.z <= 6.0f) return slide;
+    slide.drags = vehicle.controls.lowSpeedGateB >
+            LowSpeedGateThreshold;
     const bool canApply =
             vehicle.controls.lowSpeedGateB <
                     LowSpeedGateThreshold ||
@@ -3004,8 +3145,9 @@ __device__ inline void ApplyDirtSlide(
         vehicle.controls.lowSpeedGateA <=
                 LowSpeedGateThreshold ||
         !canApply) {
-        return;
+        return slide;
     }
+    slide.pushes = true;
     const GmVec3 unitSpeed = wheel_detail::NormalizeOr(
             linearSpeed, {0.0f, 0.0f, 1.0f},
             VectorEpsilonSquared);
@@ -3021,7 +3163,7 @@ __device__ inline void ApplyDirtSlide(
                     dirtSlideGateScale *
                     vehicle.controls.lowSpeedGateA +
             1.0f;
-    const GmVec3 front = {
+    slide.front = {
             exact::Divide(
                     cuda::facts::Tuning(configuration).gearedDrive.
                                     dirtSlideSideForceScale *
@@ -3037,8 +3179,8 @@ __device__ inline void ApplyDirtSlide(
                                     dirtSlideForwardForceScale,
                     denominator),
     };
-    const GmVec3 rear = {
-            -front.x,
+    slide.rear = {
+            -slide.front.x,
             0.0f,
             exact::Divide(
                     cuda::facts::Tuning(configuration).gearedDrive.
@@ -3049,21 +3191,39 @@ __device__ inline void ApplyDirtSlide(
                                     dirtSlideForwardForceScale,
                     denominator),
     };
+    return slide;
+}
+
+template <bool Seen = true, typename Candidate>
+__device__ inline void ApplyDirtSlide(
+        Candidate &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration,
+        const DirtSlide &slide,
+        const GmVec3 &linearSpeed) {
+    CudaVehicleState &vehicle = candidate.vehicle;
+    if (slide.drags) {
+        AddCentralForce<Seen>(candidate, {
+                -0.1f * linearSpeed.x,
+                -0.1f * linearSpeed.y,
+                -0.1f * linearSpeed.z,
+        });
+    }
+    if (!slide.pushes) return;
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         const CudaWheelState &wheel =
                 vehicle.wheels.values[index];
         if (!wheel.realTime.slipping) continue;
         if (index <= 1u) {
-            AddForceAtPoint(
-                    candidate, front,
+            AddForceAtPoint<false, Seen>(
+                    candidate, slide.front,
                     facts::Wheel(
                             configuration,
                             index).forceApplicationPoint);
         }
         if (index == 2u || index == 3u) {
-            AddForceAtPoint(
-                    candidate, rear,
+            AddForceAtPoint<false, Seen>(
+                    candidate, slide.rear,
                     facts::Wheel(
                             configuration,
                             index).forceApplicationPoint);
@@ -3089,9 +3249,10 @@ __device__ inline GmVec3 GroundFeedbackForce(
     return result;
 }
 
-template <bool ReuseWheelPassInvariants>
+template <bool ReuseWheelPassInvariants, bool Seen = true,
+          typename Candidate>
 __device__ inline ForceStatus ComputeModel6Ground(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt,
         const GmVec3 &currentForce,
@@ -3103,25 +3264,28 @@ __device__ inline ForceStatus ComputeModel6Ground(
         bool hasGroundMaterial,
         const VehicleMaterialBlendValues &material,
         int waterActive,
+        const WheelContacts &contacts,
         Model6Result &result) {
     CudaVehicleState &vehicle = candidate.vehicle;
     const std::uint32_t tick = candidate.world.tickTimeMs;
-    vehicle.gearedDrive.frameIso.rotation =
-            candidate.body.write.rotation;
-    vehicle.gearedDrive.frameIso.translation =
-            candidate.body.write.position;
+    if constexpr (Seen) {
+        vehicle.gearedDrive.frameIso.rotation =
+                Began(candidate).rotation;
+        vehicle.gearedDrive.frameIso.translation =
+                Began(candidate).position;
+    }
     vehicle.controls.noGroundFrictionGuard =
             waterActive != 0;
-    const bool dirt = AllWheelsMaterial(
-            vehicle,
-            static_cast<std::uint32_t>(
-                    EPlugSurfaceMaterialId_Dirt));
+    const DirtSlide slide = FindDirtSlide(
+            vehicle, configuration, contacts.allOnDirt, linearSpeed);
     if (vehicle.gearedDrive.burnoutPhase ==
         CSceneVehicleCarBurnoutPhase_CircularDrift) {
-        ApplyCircularBurnout(
-                candidate, configuration, currentForce,
+        Store(candidate);
+        ApplyCircularBurnout<Seen>(
+                Whole(candidate), configuration,
                 linearSpeed, angularSpeed, visualSteerYaw,
                 hasGroundMaterial, waterActive);
+        Load(candidate);
         if (vehicle.gearedDrive.burnoutPhase !=
             CSceneVehicleCarBurnoutPhase_CircularDrift) {
             vehicle.gearedDrive.burnoutPhase =
@@ -3148,16 +3312,16 @@ __device__ inline ForceStatus ComputeModel6Ground(
         sharedWorldCenter =
                 WorldCenterOfMass(candidate);
         sharedMaximumSideFriction =
-                tuning::EvaluateSpeed(
-                        configuration,
+                SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::
                                 MaxSideFrictionFromSpeed,
                         linearSpeed.z);
         if (vehicle.gearedDrive.burnoutPhase ==
             CSceneVehicleCarBurnoutPhase_TimedSpin) {
             sharedBurnoutRollover =
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::
                                     BurnoutRolloverFromSpeed,
                             linearSpeed.z);
@@ -3166,7 +3330,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         CudaWheelState &wheel = vehicle.wheels.values[index];
-        WheelSuspensionForce<ReuseWheelPassInvariants>(
+        WheelSuspensionForce<ReuseWheelPassInvariants, Seen>(
                 candidate, configuration, wheel, index,
                 sharedWorldCenter);
         if (!wheel.realTime.contactPresent ||
@@ -3184,13 +3348,13 @@ __device__ inline ForceStatus ComputeModel6Ground(
         }
         const GmVec3 lever = {
                 wheel.realTime.latestContactPoint.x -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.x,
                 wheel.realTime.latestContactPoint.y -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.y,
                 wheel.realTime.latestContactPoint.z -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.z,
         };
         GmVec3 sideAxis = {
@@ -3243,8 +3407,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
             if constexpr (ReuseWheelPassInvariants) {
                 rollover = sharedBurnoutRollover;
             } else {
-                rollover = tuning::EvaluateSpeed(
-                        configuration,
+                rollover = SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::
                                 BurnoutRolloverFromSpeed,
                         linearSpeed.z);
@@ -3268,8 +3432,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
                             wheel.realTime.damperAbsorb - minAbsorb,
                             maxAbsorb - minAbsorb);
         }
-        const float damper = tuning::Evaluate(
-                configuration,
+        const float damper = Curve(
+                candidate, configuration,
                 CudaTuningCurveId::
                         SuspensionDamperAbsorbModulation,
                 normalizedDamper);
@@ -3290,8 +3454,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
                     sharedMaximumSideFriction;
         } else {
             maximumSideFriction =
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::
                                     MaxSideFrictionFromSpeed,
                             linearSpeed.z);
@@ -3320,9 +3484,9 @@ __device__ inline ForceStatus ComputeModel6Ground(
             wheel.realTime.slipping = true;
             result.slipFlag = 1;
         }
-        ApplyDirtSlide(
-                candidate, configuration, dirt, linearSpeed);
-        AddCentralForce(candidate, {
+        ApplyDirtSlide<Seen>(
+                candidate, configuration, slide, linearSpeed);
+        AddCentralForce<Seen>(candidate, {
                 sideAxis.x * requested,
                 sideAxis.y * requested,
                 sideAxis.z * requested,
@@ -3360,7 +3524,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
         if (linearSpeed.z <
                     cuda::facts::Tuning(configuration).gearedDrive.burnout.
                             donutSpeedLow &&
-            vehicle.gearedDrive.frameIso.rotation.basisY.y >
+            Began(candidate).rotation.basisY.y >
                     0.75f) {
             vehicle.gearedDrive.burnoutPhase =
                     CSceneVehicleCarBurnoutPhase_TimedSpin;
@@ -3375,7 +3539,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
                                 donutSpeedLow &&
                 !(fabsf(visualSteerYaw) < ScalarEpsilon)) {
             EnterCircularBurnout(
-                    candidate, configuration,
+                    Whole(candidate), configuration,
                     linearSpeed, visualSteerYaw);
         }
     }
@@ -3388,8 +3552,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
             0.0f,
             0.0f,
             -SignNonNegative(linearSpeed.x) *
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::
                                     BurnoutRolloverLateralFromSpeedRatio,
                             rolloverInput),
@@ -3399,8 +3563,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
     float sharedSteeringDriveTorque = 0.0f;
     if constexpr (ReuseWheelPassInvariants) {
         sharedSteeringDriveTorque =
-                tuning::EvaluateSpeed(
-                        configuration,
+                SpeedCurve(
+                        candidate, configuration,
                         CudaTuningCurveId::
                                 SteeringDriveTorqueFromSpeed,
                         linearSpeed.z);
@@ -3429,8 +3593,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
                     sharedMaximumSideFriction;
         } else {
             maximumSideFriction =
-                    tuning::EvaluateSpeed(
-                            configuration,
+                    SpeedCurve(
+                            candidate, configuration,
                             CudaTuningCurveId::
                                     MaxSideFrictionFromSpeed,
                             linearSpeed.z);
@@ -3467,8 +3631,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
                         sharedSteeringDriveTorque;
             } else {
                 steeringDriveTorque =
-                        tuning::EvaluateSpeed(
-                                configuration,
+                        SpeedCurve(
+                                candidate, configuration,
                                 CudaTuningCurveId::
                                         SteeringDriveTorqueFromSpeed,
                                 linearSpeed.z);
@@ -3498,19 +3662,19 @@ __device__ inline ForceStatus ComputeModel6Ground(
     const float slippingAcceleration =
             cuda::facts::Tuning(configuration).slipResponse.
                     slippingAccelScale *
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::
                             SlipResponseSlippingAccelFromSpeed,
                     linearSpeed.z);
     const float gearAcceleration =
             vehicle.engine.useLowSpeedGateB
-            ? tuning::EvaluateSpeed(
-                      configuration,
+            ? SpeedCurve(
+                      candidate, configuration,
                       CudaTuningCurveId::ReverseGearAccelFromSpeed,
                       linearSpeed.z)
-            : tuning::EvaluateSpeed(
-                      configuration,
+            : SpeedCurve(
+                      candidate, configuration,
                       CudaTuningCurveId::SlipResponseAccelFromSpeed,
                       linearSpeed.z);
     const float blended =
@@ -3529,8 +3693,8 @@ __device__ inline ForceStatus ComputeModel6Ground(
     const float slowdown =
             cuda::facts::Tuning(configuration).steering.slowDownScale *
             fabsf(vehicle.controls.currentSteering) *
-            tuning::EvaluateSpeed(
-                    configuration,
+            SpeedCurve(
+                    candidate, configuration,
                     CudaTuningCurveId::SteerSlowDownFromSpeed,
                     linearSpeed.z) *
             (vehicle.engine.useLowSpeedGateB ? -1.0f : 1.0f);
@@ -3587,7 +3751,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
                             cuda::facts::Tuning(configuration).feedback.
                                     forceDivisor *
                             linearSpeed.z &&
-            vehicle.gearedDrive.frameIso.rotation.basisY.y >
+            Began(candidate).rotation.basisY.y >
                     0.75f) {
             vehicle.gearedDrive.burnoutStartTick = tick;
             vehicle.gearedDrive.burnoutPhase =
@@ -3639,10 +3803,10 @@ __device__ inline ForceStatus ComputeModel6Ground(
                           cuda::facts::Tuning(configuration).gearedDrive.
                                   speedLimitForce;
     }
-    AddCentralForce(
+    AddCentralForce<Seen>(
             candidate,
             {0.0f, 0.0f, longitudinal * slopeB});
-    AddCentralForce(candidate, {
+    AddCentralForce<Seen>(candidate, {
             0.0f,
             0.0f,
             exact::Divide(
@@ -3662,29 +3826,36 @@ __device__ inline ForceStatus ComputeModel6Ground(
 template <
         bool ReuseWheelPassInvariants = false,
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        bool Seen = true>
 __device__ inline ForceStatus ComputeForcesModel6(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
-        float dt) {
+        float dt,
+        bool newTick = true,
+        CudaCarKept *kept = nullptr) {
     CudaVehicleState &vehicle = candidate.vehicle;
     GmVec3 savedForce;
     GmVec3 savedImpulse;
-    force_detail::SaveAndClearFeedback(
-            vehicle, savedForce, savedImpulse);
+    if constexpr (Seen) {
+        force_detail::SaveAndClearFeedback(
+                vehicle, savedForce, savedImpulse);
+    }
     if (wheel_detail::SpeedBlocked(vehicle) ||
         vehicle.water.boxLocal.halfExtents.x < 0.0f) {
         force_detail::SetZeroDynamics(candidate);
         return ForceStatus::Success;
     }
-    force_detail::CreateFakeContacts(
+    force_detail::CreateFakeContacts<Seen>(
             candidate, configuration);
     cuda::vehicle::IntegrateVehiclePrefix<
             ReuseWheelPassInvariants,
-            Handling>(
-            candidate, configuration, dt);
-    const bool groundContact =
-            force_detail::IsGroundContact(vehicle);
+            Handling,
+            Seen>(
+            candidate, configuration, dt, newTick);
+    const force_detail::WheelContacts contacts =
+            force_detail::FindWheelContacts(vehicle);
+    const bool groundContact = contacts.count != 0u;
     candidate.body.physicalParameters.
             vehicleContactFeedbackScale =
             groundContact
@@ -3697,22 +3868,55 @@ __device__ inline ForceStatus ComputeForcesModel6(
             ? 0.0f
             : cuda::facts::Tuning(configuration).bodyAirResponse.
                       airborneSolidFeedback0;
-    dynamics::RefreshBodyParameters(candidate);
+    if (!Seen && kept != nullptr && kept->bodyConstants) {
+        dynamics::RefreshVaryingBodyParameters(candidate);
+    } else {
+        dynamics::RefreshBodyParameters(candidate);
+        if (!Seen && FOREVERVALIDATOR_GPU_WORK_ONCE && kept != nullptr) {
+            // (race clips change them)
+            kept->bodyConstants =
+                    configuration->raceClips.setupCount == 0u;
+        }
+    }
+
+    auto taken = [&]() {
+        if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
+            force_detail::ForceCandidate registers{
+                    {{}, candidate.body.parameters,
+                     candidate.body.physicalParameters},
+                    vehicle, candidate.world, candidate, {}};
+            if (kept != nullptr) {
+                registers.curveKeys.words[0] = kept->curveKeys[0];
+                registers.curveKeys.words[1] = kept->curveKeys[1];
+            }
+            force_detail::Load(registers);
+            return registers;
+        } else {
+            return 0;
+        }
+    }();
+    auto &working = [&]() -> auto & {
+        if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
+            return taken;
+        } else {
+            return candidate;
+        }
+    }();
 
     GmVec3 linearSpeed = force_detail::WorldToLocal(
-            candidate.body, candidate.body.current.linearSpeed);
+            working.body, working.body.current.linearSpeed);
     const GmVec3 angularSpeed = force_detail::WorldToLocal(
-            candidate.body, candidate.body.current.angularSpeed);
+            working.body, working.body.current.angularSpeed);
     const GmVec3 currentForce = force_detail::WorldToLocal(
-            candidate.body, candidate.body.current.force);
-    vehicle.engine.lowSpeedFeedbackForce = 0.0f;
-    force_detail::ApplyFrictionForces<Handling>(
-            candidate, configuration, linearSpeed);
-    force_detail::ClampLinearSpeed(candidate, linearSpeed);
+            working.body, working.body.current.force);
+    if constexpr (Seen) vehicle.engine.lowSpeedFeedbackForce = 0.0f;
+    force_detail::ApplyFrictionForces<Handling, Seen>(
+            working, configuration, linearSpeed);
+    force_detail::ClampLinearSpeed(working, linearSpeed);
     VehicleMaterialBlendValues material;
     bool hasMaterial = false;
     force_detail::GroundMaterial(
-            candidate, configuration, material, hasMaterial);
+            vehicle, configuration, contacts, material, hasMaterial);
     float slopeA = 1.0f;
     float slopeB = 1.0f;
     force_detail::SlopeAdherence(
@@ -3727,8 +3931,8 @@ __device__ inline ForceStatus ComputeForcesModel6(
     if constexpr (Handling == CudaHandlingSpecialization::Legacy) {
         const ForceStatus modelStatus =
                 force_detail::ComputeModel3Ground<
-                    ReuseWheelPassInvariants>(
-                        candidate, configuration, currentForce,
+                    ReuseWheelPassInvariants, Seen>(
+                        working, configuration, currentForce,
                         slopeA, slopeB, linearSpeed, angularSpeed,
                         visualSteerYaw, hasMaterial, material,
                         modelResult);
@@ -3745,16 +3949,16 @@ __device__ inline ForceStatus ComputeForcesModel6(
                 Handling ==
                         CudaHandlingSpecialization::
                                 GearedDriveWater) {
-            waterActive = force_detail::ApplyWaterForces(
-                    candidate, configuration, currentForce);
+            waterActive = force_detail::ApplyWaterForces<Seen>(
+                    working, configuration, currentForce);
         }
         const ForceStatus modelStatus =
                 force_detail::ComputeModel6Ground<
-                        ReuseWheelPassInvariants>(
-                        candidate, configuration, dt, currentForce,
+                        ReuseWheelPassInvariants, Seen>(
+                        working, configuration, dt, currentForce,
                         slopeA, slopeB, linearSpeed, angularSpeed,
                         visualSteerYaw, hasMaterial, material,
-                        waterActive, modelResult);
+                        waterActive, contacts, modelResult);
         if (modelStatus != ForceStatus::Success) {
             return modelStatus;
         }
@@ -3764,6 +3968,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
                                 CSceneVehicleCarHandlingModel_RadiusSteering) ||
                model == static_cast<std::uint32_t>(
                                 CSceneVehicleCarHandlingModel_SlipResponse)) {
+        force_detail::Store(working);
         const force_detail::OlderModelResult older =
                 model == static_cast<std::uint32_t>(
                                  CSceneVehicleCarHandlingModel_RadiusSteering)
@@ -3778,14 +3983,15 @@ __device__ inline ForceStatus ComputeForcesModel6(
         if (older.status != ForceStatus::Success) {
             return older.status;
         }
+        force_detail::Load(working);
         modelResult = older.result;
     } else if (model != static_cast<std::uint32_t>(
                                 CSceneVehicleCarHandlingModel_GearedDrive)) {
         // (every number that is no other model)
         const ForceStatus modelStatus =
                 force_detail::ComputeModel3Ground<
-                    ReuseWheelPassInvariants>(
-                        candidate, configuration, currentForce,
+                    ReuseWheelPassInvariants, Seen>(
+                        working, configuration, currentForce,
                         slopeA, slopeB, linearSpeed, angularSpeed,
                         visualSteerYaw, hasMaterial, material,
                         modelResult);
@@ -3793,15 +3999,15 @@ __device__ inline ForceStatus ComputeForcesModel6(
             return modelStatus;
         }
     } else {
-        const int waterActive = force_detail::ApplyWaterForces(
-                candidate, configuration, currentForce);
+        const int waterActive = force_detail::ApplyWaterForces<Seen>(
+                working, configuration, currentForce);
         const ForceStatus modelStatus =
                 force_detail::ComputeModel6Ground<
-                        ReuseWheelPassInvariants>(
-                        candidate, configuration, dt, currentForce,
+                        ReuseWheelPassInvariants, Seen>(
+                        working, configuration, dt, currentForce,
                         slopeA, slopeB, linearSpeed, angularSpeed,
                         visualSteerYaw, hasMaterial, material,
-                        waterActive, modelResult);
+                        waterActive, contacts, modelResult);
         if (modelStatus != ForceStatus::Success) {
             return modelStatus;
         }
@@ -3819,7 +4025,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
                     configuration, index);
         }
     }
-    if (anyContact) {
+    if (Seen && anyContact) {
         vehicle.engine.lowSpeedFeedbackForce =
                 -vehicle.controls.lowSpeedGateB *
                         vehicle.engine.
@@ -3837,26 +4043,37 @@ __device__ inline ForceStatus ComputeForcesModel6(
                 0.0f) {
         linearSpeed.x = 0.0f;
         force_detail::SetLocalLinearSpeed(
-                candidate, linearSpeed);
+                working, linearSpeed);
     }
     force_detail::UpdateAirControl<Handling>(
-            candidate, configuration, angularSpeed,
+            working, configuration, angularSpeed,
             groundContact, sideKill);
-    const std::uint32_t tick = candidate.world.tickTimeMs;
-    force_detail::ApplySpecialContactResponse(
-            candidate, configuration, currentForce,
+    const std::uint32_t tick = working.world.tickTimeMs;
+    force_detail::ApplySpecialContactResponse<Seen>(
+            working, configuration, currentForce,
             tick, groundContact);
-    force_detail::UpdateImpactStates(
-            vehicle, configuration);
-    vehicle.lastComputeForcesTick = tick;
-    force_detail::ProcessTurboContacts(
-            vehicle, configuration, tick);
-    force_detail::UpdateTurbo(vehicle, tick);
-    force_detail::UpdateFeedback(
-            candidate, configuration, dt, linearSpeed,
+    if constexpr (Seen) {
+        force_detail::UpdateImpactStates(
+                vehicle, configuration);
+        vehicle.lastComputeForcesTick = tick;
+    }
+    if (contacts.anyOnTurbo) {
+        force_detail::ProcessTurboContacts(
+                vehicle, configuration, tick);
+    }
+    force_detail::UpdateTurbo<Seen>(vehicle, tick);
+    force_detail::UpdateFeedback<Seen>(
+            working, configuration, dt, linearSpeed,
             savedForce, savedImpulse,
             modelResult.surfaceFeedback);
-    force_detail::ClearContactScratch(vehicle);
+    force_detail::ClearContactScratch<Seen>(vehicle);
+    force_detail::Store(working);
+    if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
+        if (kept != nullptr) {
+            kept->curveKeys[0] = taken.curveKeys.words[0];
+            kept->curveKeys[1] = taken.curveKeys.words[1];
+        }
+    }
     return ForceStatus::Success;
 }
 
