@@ -20,6 +20,8 @@
 //       (DevPacks::clips): a lane's car is CarOf(P, s), Car is not used
 //   static constexpr bool kOnlySetups;                                     ... and nothing but its setup and size (tw_gpu_tick.cuh)
 //   static constexpr bool kScripts;                                        every world has scripts (tw_gpu_scripts.cuh)
+//   __device__ bool Refines() const;                                       (not there: true) whether the precise finish is wanted;
+//       without it a finish's tick is not run again, TwinState's finish time stays as it was, all else is the same
 // and, for parking (LaneRows::quantum != 0, chunk 0: a group of jobs set aside between ticks so that a waiting group with
 // more ticks left runs, docs/twin/gpu.md "round 8, E"):
 //   static constexpr int kSaveQuads;                                       the hook's per-lane state, 16-byte words
@@ -130,6 +132,15 @@ namespace lockstep {
 constexpr bool kInlineStages = TW_GPU_INLINE_STAGES != 0;
 
 constexpr int kWords = static_cast<int>(sizeof(model::TwinState) / 4);
+
+// Jobs::Refines (TW_GPU_SKIP_REFINE=0: always)
+#ifndef TW_GPU_SKIP_REFINE
+#define TW_GPU_SKIP_REFINE 1
+#endif
+template <class Jobs> __device__ __forceinline__ auto RefinesFinish(const Jobs &jobs, int) -> decltype(jobs.Refines()) {
+    return TW_GPU_SKIP_REFINE == 0 || jobs.Refines();
+}
+template <class Jobs> __device__ __forceinline__ bool RefinesFinish(const Jobs &, long) { return true; }
 
 __device__ __forceinline__ void CopyState(model::TwinState &d, const model::TwinState &s) {
     const uint4 *a = reinterpret_cast<const uint4 *>(&s);
@@ -262,6 +273,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     race::TwRaceEvents raceEv, scratchEv;
     Lane L;
     std::uint32_t lost = 0u;   // RunSubstep's counter (the job's share goes to LaneCounts)
+    const bool refine = kVerify || RefinesFinish(jobs, 0);   // launch-uniform
 
     auto tickBegin = [&](model::TwinState &x, race::TwRaceEvents &ev, model::RespTick &rt) {   // TwinStages::TickBegin
         race::TwRaceEventsClear(ev);
@@ -299,7 +311,8 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     auto beginTick = [&]() {
         due = false;
         L.control = L.controls[L.t];
-        if constexpr (!Jobs::kScripts) storeTickStart();   // for a finish's replay
+        if constexpr (!Jobs::kScripts)
+            if (refine) storeTickStart();   // for a finish's replay
         tickBegin(s, raceEv, respTick);
         std::uint32_t n = step::FvSubstepCount(s, step::kTickDt);
         if (n == 0u) n = 1u;
@@ -661,10 +674,10 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                 CopyState(s, rows.end[lane]);
             }
             if (L.i == L.n) {
-                if (Jobs::kScripts || raceEv.raceCompleted == 0u || !L.found) {
+                if (Jobs::kScripts || raceEv.raceCompleted == 0u || !L.found || !refine) {
                     const long long e0 = clock64();
                     if constexpr (Jobs::kClips && !Jobs::kOnlySetups && !Jobs::kScripts)
-                        if (raceEv.raceCompleted != 0u) FinishAtTickStart(s);
+                        if (raceEv.raceCompleted != 0u && !L.found) FinishAtTickStart(s);
                     endTick();
                     if (clk != nullptr) clk[3] += static_cast<unsigned long long>(clock64() - e0);
                 } else {   // TickEnd (R4.2): the completing substep's start state again, then the bracket's probes

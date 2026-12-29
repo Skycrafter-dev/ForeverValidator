@@ -2757,6 +2757,8 @@ private:
         jc.incumbentUpperNs = incumbent.preciseFinish ? static_cast<std::uint64_t>(config_.prestartDurationMs) * 1000000u +
                                                                 static_cast<std::uint64_t>(incumbent.score)
                                                       : ~0ull;
+        jc.incumbentValid = incumbent.valid ? 1u : 0u;
+        jc.incumbentScore = incumbent.valid ? incumbent.score : 0.0;
         if (gpuTargets_) {
             jc.targets = 1u;
             // (the plain rules; the windowed rules' programs follow them)
@@ -3406,6 +3408,11 @@ private:
             !gpuGen_ || devAhead_.empty() || config_.evaluator.kind == CudaSearchEvaluatorKind::FinishTime ||
             config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ||
             next.evaluationStartTimeMs != config_.evaluationStartTimeMs || next.evaluationEndTimeMs != config_.evaluationEndTimeMs) {
+            return false;
+        }
+        // (candidates later than the incumbent have no result: only for an incumbent no worse)
+        if (config_.evaluator.kind == CudaSearchEvaluatorKind::VolumeEntry && globalBest_.valid &&
+            !(next.incumbent && next.incumbent->score <= globalBest_.score)) {
             return false;
         }
         const DevBatch &b = devAhead_.front();
