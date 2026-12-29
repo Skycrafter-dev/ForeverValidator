@@ -37,7 +37,9 @@ namespace {
 // a car is near for some hundred ticks.
 constexpr std::size_t FinishKeepTicks = 128u;
 constexpr std::size_t FinishNearKeepTicks = 8u;
-constexpr float FinishNearDistance = 64.0f;
+// More than a car reaches from its place and goes in a tick.
+constexpr float FinishNearDistance = 10.0f;
+constexpr float FinishThatMovesDistance = 64.0f;
 
 enum FinishProbePhysicsPath : std::uint8_t {
     FinishProbeReference,
@@ -777,7 +779,8 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     Snapshot finishTickSnapshot;
     std::uint32_t finishTickRandomState = 0u;
     std::vector<ReplayControlTick> finishTicks;
-    std::vector<GmVec3> finishPlaces;
+    std::vector<const CHmsCorpus *> finishBodies;
+    std::vector<GmBoxAligned> finishBoxes;
     bool repeatingFinishTicks = false;
 
     // RestoreRuntimeClone and that of the race, for the work on a finish time,
@@ -825,12 +828,18 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
                 progress.completedLapCount + 1u >= progress.requiredLapCount);
     }
 
+    // Whether the car may meet a finish in the next few ticks.
     bool IsNearFinish() noexcept {
         const GmVec3 &position = body.Dyna().CurrentState().position;
-        for (const GmVec3 &place : finishPlaces) {
-            if (std::fabs(position.x - place.x) < FinishNearDistance &&
-                std::fabs(position.y - place.y) < FinishNearDistance &&
-                std::fabs(position.z - place.z) < FinishNearDistance) {
+        const float way = scenery == Scenery::Still ? FinishNearDistance
+                                                    : FinishThatMovesDistance;
+        for (const GmBoxAligned &box : finishBoxes) {
+            if (std::fabs(position.x - box.center.x) <
+                        box.halfExtents.x + way &&
+                std::fabs(position.y - box.center.y) <
+                        box.halfExtents.y + way &&
+                std::fabs(position.z - box.center.z) <
+                        box.halfExtents.z + way) {
                 return true;
             }
         }
@@ -902,7 +911,15 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
     if (sceneResult != ReplayMapSceneResult::Ready) {
         return MapReplaySceneResult(sceneResult);
     }
-    state.finishPlaces = state.race.FinishPlaces();
+    state.finishBodies = state.race.FinishBodies();
+    state.finishBoxes.clear();
+    for (const CHmsCorpus *const finish : state.finishBodies) {
+        // One without shapes meets nothing.
+        if (const auto *const tree = finish->CollisionTree()) {
+            tree->GetTransformedCollisionBox(
+                    *finish->LocationIso(), state.finishBoxes.emplace_back());
+        }
+    }
 
     state.body.InitializeAtSpawn(
             definition.vehicle.dynaParameters, spawnLocation);

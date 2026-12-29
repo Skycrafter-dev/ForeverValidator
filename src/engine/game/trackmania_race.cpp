@@ -301,8 +301,8 @@ void CTrackManiaRace::TellWaypoint(RaceWaypoint waypoint,
     }
 }
 
-std::vector<GmVec3> CTrackManiaRace::FinishPlaces() const {
-    std::vector<GmVec3> places;
+std::vector<const CHmsCorpus *> CTrackManiaRace::FinishBodies() const {
+    std::vector<const CHmsCorpus *> bodies;
     const u32 count =
             checkpointCourse != nullptr ? checkpointCourse->Count() : 0u;
     for (u32 index = 0u; index < count; ++index) {
@@ -317,10 +317,10 @@ std::vector<GmVec3> CTrackManiaRace::FinishPlaces() const {
                 corpus.TriggerBlock()->BlockInfoRef()->RaceRole();
         if (role == BlockRaceRole::FinishLine ||
             role == BlockRaceRole::StartFinishLine) {
-            places.push_back(corpus.Corpus().LocalLocation().translation);
+            bodies.push_back(&corpus.Corpus());
         }
     }
-    return places;
+    return bodies;
 }
 
 const ReplayStaticCorpus *CTrackManiaRace::FindBody(

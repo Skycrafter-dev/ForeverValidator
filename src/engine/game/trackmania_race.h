@@ -286,7 +286,7 @@ public:
     // A script passes a block, as if the car touched its trigger.
     void TriggerWaypoint(u32 raceBlockId);
     // Where the map has blocks that finish a lap.
-    std::vector<GmVec3> FinishPlaces() const;
+    std::vector<const CHmsCorpus *> FinishBodies() const;
     // The body of the map that a contact is with, null for another.
     const ReplayStaticCorpus *FindBody(const CHmsCorpus *body) const;
     // The body of a block, null for one that has none.
