@@ -1692,7 +1692,9 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         return v != nullptr ? static_cast<std::uint32_t>(std::atoi(v)) : ~0u;
     }();
     // (a GTX 1060 holds 80 blocks, a 750 Ti 40: 8 of them idle would be a tenth or a fifth of the card)
-    const std::uint32_t spare = spareAsked != ~0u ? spareAsked : std::min(kSpareBlocks, js.space.blocks / 16u + 1u);
+    // (none where this batch and the next leave slots free anyway: a small batch, or a map with scripts, whose lanes are few)
+    const std::uint32_t few = std::min(kSpareBlocks, js.space.blocks / 16u + 1u);
+    const std::uint32_t spare = spareAsked != ~0u ? spareAsked : 2u * js.space.blocks + few <= js.space.held ? 0u : few;
     const std::uint32_t blocks = js.space.blocks > spare + 1u ? js.space.blocks - spare : js.space.blocks;
     if (TailOn() && js.tail.bytes != 0u &&
         !Check(cudaMemsetAsync(js.tail.ptr, 0, sizeof(unsigned long long) * 2u * (js.space.lanes / 32u), js.stream), "tail", error))
