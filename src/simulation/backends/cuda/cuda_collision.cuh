@@ -1466,7 +1466,7 @@ __device__ inline void MergeShapeContacts(
 __device__ inline void FinishMerging(CudaCollisionScratch &) {}
 
 // Puts the merged contacts into the first places, in order.
-__device__ __noinline__ void PackMergedContacts(
+__device__ __noinline__ inline void PackMergedContacts(
         CudaCollisionSearchScratch &scratch) {
     const std::uint32_t count = scratch.collisionCount;
     for (std::uint32_t position = 0u; position < count; ++position) {
@@ -2357,7 +2357,7 @@ constexpr std::uint32_t NearCellsTooMany = UINT32_MAX;
 
 // Makes the grid and the list. False if the list has no room for all, or, with
 // no grid, if the car is nowhere.
-__device__ __noinline__ bool CollectNearCells(
+__device__ __noinline__ inline bool CollectNearCells(
         const CudaPackedSceneHeader *scene,
         const CudaVehicleCollisionShape *shapes,
         std::uint32_t shapeCount,
