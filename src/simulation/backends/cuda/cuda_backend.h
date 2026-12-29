@@ -17,8 +17,10 @@ struct CudaArithmeticCertification {
 };
 
 CudaBackendDiagnostics QueryCudaRuntimeDiagnostics() noexcept;
+// The functions in pairs of binary32 values are tried with every seventh value,
+// or with every one.
 CudaArithmeticCertification CertifyCudaArithmetic(
-        std::uint32_t sampleCount) noexcept;
+        std::uint32_t sampleCount, bool everyValue = false) noexcept;
 
 }  // namespace forevervalidator::simulation
 
