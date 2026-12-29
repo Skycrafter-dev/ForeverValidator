@@ -128,6 +128,7 @@ public:
         std::size_t count = 0u;
         // Of any of their packets.
         bool hasRows = false;
+        const OptimizedCpuPassContacts *of = nullptr;
 
         Entry At(std::size_t index) const { return entries[index]; }
     };
@@ -188,8 +189,10 @@ public:
     bool ListInto(ShortList *list) const noexcept;
 
     // The places of a list's contacts in the order of the response, by all that
-    // SHmsPhysicalCollision::CompareForCollisionResponseSort looks at. Null
-    // where that leaves two alike, whose order depends on that of the lanes.
+    // SHmsPhysicalCollision::CompareForCollisionResponseSort looks at. Where
+    // that leaves two alike, as on blocks that share a side, their order depends
+    // on the one in which merging would write them: null if there are too many
+    // for it, or a NaN is among the values.
     using Order = std::array<unsigned char, MaximumListed>;
     static const unsigned char *OrderOf(const List &list,
                                         Order &order) noexcept;
@@ -200,6 +203,14 @@ public:
 
 private:
     void Move(const OptimizedCpuPacketContactOwners &owners);
+    const unsigned char *OrderOfAlike(
+            const List &list,
+            const std::array<std::uint32_t, MaximumListed> &ranks,
+            Order &order) const noexcept;
+    // For each of a list's contacts a number that is larger the later merging
+    // would write it.
+    void TurnsOf(const List &list,
+                 std::array<std::uint32_t, MaximumListed> &turns) const noexcept;
     // The hits of a packet that merging leaves.
     std::uint32_t HitsLeft(std::size_t index) const noexcept;
 
@@ -237,6 +248,7 @@ inline bool OptimizedCpuPassContacts::ListInto(List *list) const noexcept {
     }
     list->count = count;
     list->hasRows = hasRows;
+    list->of = this;
     return true;
 }
 

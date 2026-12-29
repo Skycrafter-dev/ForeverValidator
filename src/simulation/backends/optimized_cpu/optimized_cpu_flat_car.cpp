@@ -3939,13 +3939,41 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutSlopeAdherence(
 // ---------------------------------------------------------------------------
 // The answer to the contacts: OptimizedCpuCarStep on the block.
 
+// What RespondToStatic asks of a contact in a buffer.
+struct OptimizedCpuFlatCar::BufferContact {
+    const SHmsPhysicalCollision &collision;
+
+    GM_INLINE CHmsCorpus *CorpusA(void) const { return collision.CorpusA(); }
+    GM_INLINE CHmsCorpus *CorpusB(void) const { return collision.CorpusB(); }
+    GM_INLINE const CHmsItem::SHmsCollisionGroupPair &Pair(void) const {
+        return collision.CollisionGroupPair();
+    }
+    GM_INLINE Vector Point(void) const {
+        return Vector::Of(collision.contactPoint);
+    }
+    GM_INLINE Vector Separation(void) const {
+        return Vector::Of(collision.separation);
+    }
+    GM_INLINE Vector Normal(void) const {
+        return Vector::Of(collision.impulseNormal);
+    }
+    GM_INLINE EPlugSurfaceMaterialId MaterialA(void) const {
+        return collision.materialA;
+    }
+    GM_INLINE EPlugSurfaceMaterialId MaterialB(void) const {
+        return collision.materialB;
+    }
+    GM_INLINE CPlugTree *TreeA(void) const { return collision.TreeA(); }
+    GM_INLINE CPlugTree *TreeB(void) const { return collision.TreeB(); }
+};
+
+template <typename AnyStatic>
 GM_INLINE bool OptimizedCpuFlatCar::RespondToStatic(
-        const SHmsPhysicalCollision &collision) {
+        const AnyStatic &collision) {
     CHmsCorpus *const a = collision.CorpusA();
     const bool sideA = a == corpus_;
     const CHmsCorpus *const peer = sideA ? collision.CorpusB() : a;
-    const CHmsItem::SHmsCollisionGroupPair &pair =
-            collision.CollisionGroupPair();
+    const CHmsItem::SHmsCollisionGroupPair &pair = collision.Pair();
     if (peer != knownPeer_ || &pair != knownPair_ || sideA != knownSideA_) {
         if ((!sideA && collision.CorpusB() != corpus_) || !pair.solveImpulse ||
             peer->Dynamics() != nullptr ||
@@ -3968,19 +3996,18 @@ GM_INLINE bool OptimizedCpuFlatCar::RespondToStatic(
         knownSideA_ = sideA;
     }
 
-    const Vector worldPoint = Vector::Of(collision.contactPoint);
+    const Vector worldPoint = collision.Point();
     const Vector worldSpeed =
             linear_ + Cross(angular_, worldPoint - worldCenter_);
-    Vector worldReplacement = Vector::Of(collision.separation);
+    Vector worldReplacement = collision.Separation();
     if (sideA) {
         worldReplacement = worldReplacement.Negated();
     }
     Contact contact;
     contact.peer = peer;
-    contact.material = sideA ? collision.materialB : collision.materialA;
+    contact.material = sideA ? collision.MaterialB() : collision.MaterialA();
     contact.sideA = sideA;
-    contact.normal =
-            transposed_.Transform(Vector::Of(collision.impulseNormal));
+    contact.normal = transposed_.Transform(collision.Normal());
     contact.point = transposed_.Transform(worldPoint - position_);
     contact.speed = transposed_.Transform(worldSpeed);
     contact.worldSpeed = worldSpeed;
@@ -4528,6 +4555,55 @@ struct OptimizedCpuFlatCar::PassContactAnywhere {
         return true;
     }
 };
+
+// The same for what RespondToStatic asks, as CollisionOf would tell it: from
+// where it lies, as what has just been written value by value would have to be
+// waited for.
+struct OptimizedCpuFlatCar::StaticContact {
+    OptimizedCpuPassContacts::Entry entry;
+    const OptimizedCpuPacketContactOwners &owners;
+
+    GM_INLINE Vector VectorOf(const float (&columns)[3u][8u],
+                              const GmVec3 GmCollision::*row) const {
+        const OptimizedCpuPassContacts::Packet &packet = *entry.packet;
+        return packet.isInRows
+                ? Vector::Of(packet.RowOf(entry.pair).*row)
+                : Vector::Of(columns[0u][entry.pair], columns[1u][entry.pair],
+                             columns[2u][entry.pair]);
+    }
+    GM_INLINE CHmsCorpus *CorpusA(void) const { return owners.movingCorpus; }
+    GM_INLINE CHmsCorpus *CorpusB(void) const {
+        return entry.packet->staticCorpus;
+    }
+    GM_INLINE const CHmsItem::SHmsCollisionGroupPair &Pair(void) const {
+        return *entry.packet->groupPair;
+    }
+    GM_INLINE Vector Point(void) const {
+        return VectorOf(entry.packet->contactPoint, &GmCollision::contactPoint);
+    }
+    GM_INLINE Vector Separation(void) const {
+        return VectorOf(entry.packet->separation, &GmCollision::separation);
+    }
+    GM_INLINE Vector Normal(void) const {
+        return VectorOf(entry.packet->impulseNormal,
+                        &GmCollision::impulseNormal);
+    }
+    GM_INLINE EPlugSurfaceMaterialId MaterialA(void) const {
+        const OptimizedCpuPassContacts::Packet &packet = *entry.packet;
+        return packet.isInRows
+                ? packet.RowOf(entry.pair).materialA
+                : static_cast<EPlugSurfaceMaterialId>(
+                          packet.surfaceMaterials[entry.pair] & 0xffu);
+    }
+    GM_INLINE EPlugSurfaceMaterialId MaterialB(void) const {
+        const OptimizedCpuPassContacts::Packet &packet = *entry.packet;
+        return packet.staticSurface->SurfaceMaterialIdFromLocalIndex(
+                packet.isInRows ? packet.RowOf(entry.pair).localMaterialB
+                                : packet.LocalMaterialBOf(entry.pair));
+    }
+    GM_INLINE CPlugTree *TreeA(void) const { return owners.trees[entry.lane]; }
+    GM_INLINE CPlugTree *TreeB(void) const { return entry.packet->staticTree; }
+};
 #endif
 
 GM_INLINE OptimizedCpuFlatCar::Moving OptimizedCpuFlatCar::LoadMoving(
@@ -4742,7 +4818,7 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::RespondToRest(
         const SHmsPhysicalCollision &collision =
                 *collisions.PhysicalCollisionAtOrNull(
                         places == nullptr ? index : places[index]);
-        if (!RespondToStatic(collision)) {
+        if (!RespondToStatic(BufferContact{collision})) {
             RespondToOther(collision);
         }
     }
@@ -4794,10 +4870,8 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::RespondToRestOfList(
     for (u32 answered = from;;) {
         const OptimizedCpuPassContacts::Entry entry =
                 list.At(places[answered]);
-        const SHmsPhysicalCollision collision =
-                entry.packet->CollisionOf(entry.pair, owners);
-        if (!RespondToStatic(collision)) {
-            RespondToOther(collision);
+        if (!RespondToStatic(StaticContact{entry, owners})) {
+            RespondToOther(entry.packet->CollisionOf(entry.pair, owners));
         }
         if (++answered == count) {
             return;

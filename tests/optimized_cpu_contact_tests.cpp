@@ -25,6 +25,9 @@
 // boxes of the car's tree are spoilt before each pass, so that contacts differ
 // if the engine reads them without making them first.
 //
+// Every seed also makes lists of contacts that are like each other and asks for
+// the order of the response.
+//
 // FOREVERVALIDATOR_CPU chooses the instruction set, once for a process.
 
 #include <algorithm>
@@ -38,6 +41,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <random>
 #include <utility>
 #include <vector>
@@ -901,6 +905,8 @@ struct Totals {
     std::uint64_t different = 0u;
     // Of the places, those whose contacts came from the packets.
     std::uint64_t plain = 0u;
+    // Lists of contacts that are alike whose order was known.
+    std::uint64_t ordered = 0u;
 };
 
 bool RunScene(std::uint64_t seed, Triangles kind, Totals &totals, bool ownCar = false) {
@@ -1091,6 +1097,19 @@ bool IsSameList(const OptimizedCpuPassContacts::ShortList &few,
     return true;
 }
 
+bool HasNaN(const CHmsCollisionBuffer &contacts) {
+    for (u32 index = 0u; index < contacts.PhysicalCollisionCount(); ++index) {
+        const SHmsPhysicalCollision &contact = *contacts.PhysicalCollisionAtOrNull(index);
+        for (const GmVec3 &vector :
+             {contact.separation, contact.impulseNormal, contact.contactPoint}) {
+            if (std::isnan(vector.x) || std::isnan(vector.y) || std::isnan(vector.z)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Whether the list's order, if it knows one, is that of the response.
 bool IsInOrder(const OptimizedCpuPassContacts::List &list,
                const OptimizedCpuPacketContactOwners &owners,
@@ -1112,6 +1131,125 @@ bool IsInOrder(const OptimizedCpuPassContacts::List &list,
         }
     }
     return true;
+}
+#endif
+
+#if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
+// Packets of contacts of few values, so that many are alike in all that the sort
+// of the response looks at, as on blocks that share a side: each must go where
+// merging and sorting put it. A number of its own tells them apart.
+void RunAlike(std::uint64_t seed, Totals &totals) {
+    Random random(seed ^ 0x616c696bu);
+    std::array<CPlugTree, 10u> trees;
+    std::array<CHmsCorpus, 3u> corpora;
+    std::array<CHmsItem::SHmsCollisionGroupPair, 2u> groupPairs;
+    CPlugSurface surface;
+    surface.SetMaterialCount(4u);
+    for (std::uint32_t material = 0u; material < 4u; ++material) {
+        surface.SetMaterialAt(material, &Material(material));
+    }
+    OptimizedCpuPacketContactOwners owners;
+    owners.movingCorpus = &corpora[0u];
+    std::array<SHmsSphereBufferContact, 8u> buffers;
+    for (std::size_t lane = 0u; lane < 8u; ++lane) {
+        owners.buffers[lane] = &buffers[lane];
+        owners.trees[lane] = &trees[lane];
+        owners.surfaces[lane] = &surface;
+    }
+    const auto value = [&random] {
+        constexpr std::array<float, 6u> Values = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
+        return random.OneIn(256u) ? std::numeric_limits<float>::quiet_NaN()
+                                  : Values[random.Below(6u)];
+    };
+    const auto vector = [&value] { return GmVec3{value(), value(), value()}; };
+    auto contacts = std::make_unique<OptimizedCpuPassContacts>();
+    for (int number = 0; number < 200; ++number) {
+        contacts->Forget();
+        std::array<GmCollision, 3u> kinds;
+        for (GmCollision &kind : kinds) {
+            kind.separation = vector();
+            kind.impulseNormal = vector();
+            kind.contactPoint = vector();
+        }
+        std::uint16_t own = 0u;
+        const std::uint32_t packets = 1u + random.Below(4u);
+        for (std::uint32_t left = packets; left > 0u; --left) {
+            OptimizedCpuPassContacts::Packet &packet = contacts->Next(owners);
+            const std::size_t body = random.Below(2u);
+            packet.staticCorpus = &corpora[1u + body];
+            packet.staticTree = &trees[8u + body];
+            packet.groupPair = &groupPairs[random.OneIn(4u) ? 1u : 0u];
+            packet.staticSurface = &surface;
+            packet.isInRows = random.OneIn(3u);
+            packet.hits = 0u;
+            packet.hitLanes = 0u;
+            packet.laneBits = 0u;
+            packet.faces = random.Below(256u);
+            for (std::size_t pair = 0u; pair < 8u; ++pair) {
+                const std::uint32_t lane = random.Below(8u);
+                packet.lanes[pair] = static_cast<std::uint8_t>(lane);
+                packet.laneBits |= std::uint64_t{1u} << (8u * pair + lane);
+                if (random.OneIn(3u)) {
+                    packet.hits |= 1u << pair;
+                    packet.hitLanes |= 1u << lane;
+                }
+                GmCollision contact = kinds[random.Below(3u)];
+                if (random.OneIn(4u)) {
+                    (random.OneIn(2u) ? contact.separation : contact.impulseNormal) = vector();
+                }
+                // Merging leaves an edge out for a face next to it.
+                contact.extraNegated =
+                        ToGame(RandomVector(random, 1.0, 1.0, 1.0));
+                contact.localMaterialA = GmLocalMaterialIndex::FromIndex(own++);
+                contact.localMaterialB = GmLocalMaterialIndex::FromIndex(
+                        static_cast<std::uint16_t>(random.Below(4u)));
+                contact.materialA = Material(random.Below(4u)).SurfaceMaterialId();
+                contact.sphereMergePrimary = ((packet.faces >> pair) & 1u) != 0u;
+                if (packet.isInRows) {
+                    new (packet.rows[pair]) GmCollision(contact);
+                    continue;
+                }
+                const auto write = [pair](float (&columns)[3u][8u], const GmVec3 &from) {
+                    columns[0u][pair] = from.x;
+                    columns[1u][pair] = from.y;
+                    columns[2u][pair] = from.z;
+                };
+                write(packet.separation, contact.separation);
+                write(packet.impulseNormal, contact.impulseNormal);
+                write(packet.contactPoint, contact.contactPoint);
+                write(packet.extraNegated, contact.extraNegated);
+                packet.localMaterials[pair] =
+                        contact.localMaterialA.Index() |
+                        static_cast<std::uint32_t>(contact.localMaterialB.Index()) << 16u;
+                packet.surfaceMaterials[pair] =
+                        static_cast<std::uint32_t>(contact.materialA) |
+                        (contact.sphereMergePrimary
+                                 ? OptimizedCpuPassContacts::Packet::IsPrimary : 0u);
+            }
+            packet.faces &= packet.hits;
+            if (packet.hits != 0u) {
+                contacts->Keep();
+            }
+        }
+        OptimizedCpuPassContacts::List list;
+        if (contacts->IsEmpty() || !contacts->ListInto(&list)) {
+            continue;
+        }
+        // Merging empties them.
+        auto merged = std::make_unique<OptimizedCpuPassContacts>(*contacts);
+        CHmsCollisionBuffer expected;
+        merged->MergeInto(owners, expected);
+        OptimizedCpuPassContacts::Order order;
+        const bool isKnown = OptimizedCpuPassContacts::OrderOf(list, order) != nullptr;
+        totals.ordered += isKnown ? 1u : 0u;
+        if (!IsListOf(list, owners, expected) || !IsInOrder(list, owners, expected) ||
+            (!isKnown && list.count <= 8u && !HasNaN(expected))) {
+            if (++totals.different <= 20u) {
+                std::cerr << "seed " << seed << " list " << number << ": " << list.count
+                          << " contacts in another order than the reference's\n";
+            }
+        }
+    }
 }
 #endif
 
@@ -1397,9 +1535,13 @@ int main(int argc, char **argv) {
         if (number % 2u == 0u) {
             complete = RunTicks(first + number, totals) && complete;
         }
+#if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
+        RunAlike(first + number, totals);
+#endif
     }
     std::cout << totals.places << " places, " << totals.touching << " with contacts, "
               << totals.plain << " answered from the packets, "
+              << totals.ordered << " lists of contacts like each other, "
               << totals.different << " with other contacts than the reference\n";
     return complete && totals.different == 0u ? 0 : 1;
 }

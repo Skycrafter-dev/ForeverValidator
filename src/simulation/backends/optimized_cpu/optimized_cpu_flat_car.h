@@ -504,7 +504,10 @@ private:
                                       Vector normal,
                                       float &outFirst,
                                       float &outSecond);
-    bool RespondToStatic(const SHmsPhysicalCollision &collision);
+    struct BufferContact;
+    struct StaticContact;
+    template <typename AnyStatic>
+    bool RespondToStatic(const AnyStatic &collision);
     bool OnlyNote(const SHmsPhysicalCollision &collision);
     void RespondToOther(const SHmsPhysicalCollision &collision);
     void Absorb(const CPlugTree *tree, const Contact &contact,

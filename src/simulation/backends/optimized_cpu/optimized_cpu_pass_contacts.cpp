@@ -277,6 +277,81 @@ std::uint32_t OptimizedCpuPassContacts::HitsLeft(
     return hits;
 }
 
+// What SortForCollisionResponse does with up to its cutoff of contacts, which is
+// all of them here: it looks for the last one again and again and exchanges it
+// with the one that stands there. So two alike do not keep the order in which
+// merging would write them; it is where all this begins. ranks: how many contacts
+// go before each by the values. After its like comes also the one that is looked
+// at later, but for an edge's after a face's.
+const unsigned char *OptimizedCpuPassContacts::OrderOfAlike(
+        const List &list,
+        const std::array<std::uint32_t, MaximumListed> &ranks,
+        Order &order) const noexcept {
+    constexpr std::size_t Cutoff = 8u;
+    if (list.count > Cutoff) {
+        return nullptr;
+    }
+    std::array<std::uint32_t, MaximumListed> turns{};
+    TurnsOf(list, turns);
+    // The place in the list below the number by which it is compared.
+    constexpr std::uint32_t Places = 15u;
+    std::array<std::uint32_t, Cutoff> items{};
+    for (std::size_t index = 0u; index < list.count; ++index) {
+        const Entry &entry = list.entries[index];
+        std::uint32_t turn = 0u;
+        for (std::size_t other = 0u; other < list.count; ++other) {
+            turn += turns[other] < turns[index] ? 1u : 0u;
+        }
+        const std::uint32_t isOfFace = entry.packet->faces >> entry.pair & 1u;
+        items[turn] = (ranks[index] * 2u + isOfFace) * (Places + 1u) +
+                static_cast<std::uint32_t>(index);
+    }
+    for (std::size_t high = list.count - 1u; high != 0u; --high) {
+        std::uint32_t last = items[0u];
+        std::size_t selected = 0u;
+        for (std::size_t cursor = 1u; cursor <= high; ++cursor) {
+            const bool isAfter = (items[cursor] | Places) >= last;
+            last = isAfter ? items[cursor] : last;
+            selected = isAfter ? cursor : selected;
+        }
+        items[selected] = items[high];
+        items[high] = last;
+    }
+    for (std::size_t place = 0u; place < list.count; ++place) {
+        order[place] = static_cast<unsigned char>(items[place] & Places);
+    }
+    return order.data();
+}
+
+// As MergeInto: by the lanes, those first that the first group of static surfaces
+// touches; then the contacts of faces; then by the packets and their pairs, which
+// is the list's own order.
+void OptimizedCpuPassContacts::TurnsOf(
+        const List &list,
+        std::array<std::uint32_t, MaximumListed> &turns) const noexcept {
+    std::array<std::uint32_t, 8u> lanes{};
+    std::uint32_t lanesBefore = 0u;
+    std::uint32_t group = 0u;
+    for (std::size_t index = 0u; index < count_; ++index) {
+        const Packet &packet = packets_[index];
+        group += index != 0u &&
+                                 packet.groupPair != packets_[index - 1u].groupPair
+                         ? 1u : 0u;
+        for (std::uint32_t left = packet.hitLanes & ~lanesBefore; left != 0u;
+             left &= left - 1u) {
+            const std::size_t lane = LowestBit(left);
+            lanes[lane] = group * 8u + static_cast<std::uint32_t>(lane);
+        }
+        lanesBefore |= packet.hitLanes;
+    }
+    for (std::size_t index = 0u; index < list.count; ++index) {
+        const Entry &entry = list.entries[index];
+        const std::uint32_t isOfEdge = ~(entry.packet->faces >> entry.pair) & 1u;
+        turns[index] = (lanes[entry.lane] * 2u + isOfEdge) * 32u +
+                static_cast<std::uint32_t>(index);
+    }
+}
+
 __attribute__((noinline))
 const unsigned char *OptimizedCpuPassContacts::OrderOf(
         const List &list, Order &order) noexcept {
@@ -286,6 +361,7 @@ const unsigned char *OptimizedCpuPassContacts::OrderOf(
         __m128 third;
     };
     std::array<Keys, MaximumListed> keys;
+    __m128 unordered = _mm_setzero_ps();
     for (std::size_t index = 0u; index < list.count; ++index) {
         const Entry &entry = list.entries[index];
         const Packet &packet = *entry.packet;
@@ -310,11 +386,17 @@ const unsigned char *OptimizedCpuPassContacts::OrderOf(
                      One(packet.separation[1u][pair])),
                 One(packet.separation[2u][pair])};
         }
+        const Keys &own = keys[index];
+        unordered = _mm_or_ps(
+                unordered,
+                _mm_or_ps(_mm_cmpunord_ps(own.first, own.second),
+                          _mm_cmpunord_ps(own.third, own.third)));
     }
     // The larger one goes first, at the first value that differs. Which one that
     // is follows from nothing before, so there is no branch for it.
     std::array<std::uint32_t, MaximumListed> places{};
-    std::uint32_t areDifferent = 1u;
+    std::array<std::uint32_t, MaximumListed> alikeBefore{};
+    std::uint32_t areAlike = 0u;
     for (std::size_t index = 1u; index < list.count; ++index) {
         const Keys &own = keys[index];
         for (std::size_t before = 0u; before < index; ++before) {
@@ -336,17 +418,24 @@ const unsigned char *OptimizedCpuPassContacts::OrderOf(
                     (larger & different & (0u - different)) != 0u ? 1u : 0u;
             places[before] += isBefore;
             places[index] += 1u - isBefore;
-            areDifferent &= different != 0u ? 1u : 0u;
+            const std::uint32_t isAlike = different == 0u ? 1u : 0u;
+            alikeBefore[index] += isAlike;
+            areAlike |= isAlike;
         }
     }
-    // With a NaN the places may not be each other's.
-    std::uint32_t taken = 0u;
+    if (_mm_movemask_ps(unordered) != 0) {
+        return nullptr;
+    }
+    if (areAlike != 0u) {
+        for (std::size_t index = 0u; index < list.count; ++index) {
+            places[index] -= alikeBefore[index];
+        }
+        return list.of->OrderOfAlike(list, places, order);
+    }
     for (std::size_t index = 0u; index < list.count; ++index) {
         order[places[index]] = static_cast<unsigned char>(index);
-        taken |= 1u << places[index];
     }
-    return areDifferent != 0u && taken == (1u << list.count) - 1u
-            ? order.data() : nullptr;
+    return order.data();
 }
 
 void OptimizedCpuPassContacts::Move(const Owners &owners) {
