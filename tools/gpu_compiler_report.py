@@ -89,7 +89,8 @@ def run(command, log, cwd=None):
 
 def demangle(names):
     names = list(names)
-    out = subprocess.run(["c++filt"], input="\n".join(names), capture_output=True, text=True).stdout.split("\n")
+    plain = [re.sub(r"^__nv_static_\d+__\w*?(?=_ZN)", "", n) for n in names]   # (separable compilation's prefix)
+    out = subprocess.run(["c++filt"], input="\n".join(plain), capture_output=True, text=True).stdout.split("\n")
     return dict(zip(names, out))
 
 
@@ -133,6 +134,8 @@ class Slice:
                 name = re.search(r"\.func\s*(?:\(.*?\)\s*)?(?:\.noinline\s+)?([\w$]+)", signature, re.S).group(1)
             entry = self.items.setdefault(name, [m.group(1) == "entry", "", ""])
             entry[2 if item.endswith("}") else 1] += item + "\n"
+            if item.endswith("}"):   # (bodies stay in the file's order: some callees have no declaration)
+                self.items.move_to_end(name)
             i = j
         self.names = set(self.items)
 
@@ -159,7 +162,7 @@ class Slice:
     def cut(self, entry):
         head = "".join(self.head)
         word = re.compile(r"[A-Za-z_$][\w$]*")
-        reached, todo = {entry}, [entry] + [w for w in set(word.findall(head)) if w in self.names]
+        reached, todo = {entry}, [entry] + [w for w in set(word.findall(head)) if w in self.names and not self.items[w][0]]
         reached.update(todo)
         while todo:
             item = self.items[todo.pop()]
