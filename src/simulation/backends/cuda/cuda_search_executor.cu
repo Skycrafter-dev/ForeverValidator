@@ -4784,8 +4784,10 @@ __global__ __launch_bounds__(
         }
         CudaControlTick tick = baselineTicks[tickIndex];
         tick.controls = ControlsFromState(controlState);
-        tick.stuntsInput =
-                StuntsFromState(controlState, prestartDurationMs);
+        if constexpr (SimulateStunts) {
+            tick.stuntsInput =
+                    StuntsFromState(controlState, prestartDurationMs);
+        }
         if constexpr (!SimulateStunts) {
             // (with scripts, every tick: they are not driven again)
             if (finishCheckpointStates != nullptr &&
@@ -5361,8 +5363,10 @@ __global__ void RefineSearchFinishTimesKernel(
         }
         CudaControlTick tick = baselineTicks[tickIndex];
         tick.controls = ControlsFromState(controlState);
-        tick.stuntsInput =
-                StuntsFromState(controlState, prestartDurationMs);
+        if constexpr (SimulateStunts) {
+            tick.stuntsInput =
+                    StuntsFromState(controlState, prestartDurationMs);
+        }
         ApplyControlPrefix(state, tick);
         if (!Scripted && !state.firstStep) {
             cuda::race_clips::PrepareStep(
@@ -5589,7 +5593,7 @@ __global__ void CaptureSearchWinnerStateKernel(
             surfaceHitScratch,
             meshRangeScratch,
             meshCellScratch,
-            slot,
+            0u,
             scratchStride,
             shapeCapacity};
     candidateScratch.responseOrderStorage =
