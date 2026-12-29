@@ -733,7 +733,10 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
                  sandbox-1 sandbox-2 sandbox-3 sandbox-4
                  sandbox-5 sandbox-6 sandbox-7 sandbox-8
                  sandbox-9 sandbox-10 sandbox-11 sandbox-12
-                 maps invalid
+                 sandbox-13 sandbox-14 sandbox-15 sandbox-16
+                 sandbox-17 sandbox-18 sandbox-19 sandbox-20
+                 sandbox-21 sandbox-22 sandbox-23 sandbox-24
+                 maps-1 maps-2 maps-3 invalid
                  ${recorded_gpu_parts})
         add_test(NAME forevervalidator-recorded-replay-${part}
                  COMMAND forevervalidator-recorded-replay-tests

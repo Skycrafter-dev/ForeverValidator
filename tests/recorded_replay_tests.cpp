@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -944,8 +945,9 @@ bool HoldsCarWithNestedLists(const std::string &packs,
 
 int main(int argc, char **argv) {
     // <replays folder> [maps, or reference|optimized-cpu|sandbox|cuda|hip, and
-    // -1 to -12: a twelfth of the replays, so that no test takes long]. cuda and
-    // hip only when named: they need a graphics card.
+    // -1 to -12: a twelfth of the replays, so that no test takes long; the
+    // sandbox in 24 parts, maps in 3]. cuda and hip only when named: they need a
+    // graphics card.
     if (argc < 2) return 1;
     const std::string only = argc > 2 ? argv[2] : "";
     bool passed = true;
@@ -966,73 +968,76 @@ int main(int argc, char **argv) {
     const char *packs = std::getenv("FOREVERVALIDATOR_TEST_PACKS");
     if (packs == nullptr) return passed ? 77 : 1;
     const std::string tracks = std::string(argv[1]) + "/Tracks";
-    if (only.empty() || only == "maps") {
-        for (const MapAlone &map : MapsAlone) {
-            passed = Recognizes(packs, std::string(argv[1]) + "/../maps",
-                                map) && passed;
-        }
+    // The checks of single maps, one after the other. maps-1 to maps-3: a third
+    // of them each.
+    const std::string replays = std::string(argv[1]) + "/";
+    std::vector<std::function<bool()>> maps;
+    for (const MapAlone &map : MapsAlone) {
+        maps.push_back([&] {
+            return Recognizes(packs, replays + "../maps", map);
+        });
     }
-    if (only.empty() || only == "maps") {
-        passed = MeetsMovingFinish(
-                         packs, std::string(argv[1]) +
-                                        "/tmunlimiter-20-moving-finish"
-                                        ".Replay.Gbx") &&
-                 passed;
-        passed = TellsSizeOfAxes(
-                         packs, std::string(argv[1]) +
-                                        "/tmunlimiter-20-script-car-size"
-                                        ".Replay.Gbx") &&
-                 passed;
-        passed = TellsStartOfRace(packs,
-                                  std::string(argv[1]) +
-                                          "/recorded-countdown.Replay.Gbx",
-                                  2510u, false) &&
-                 passed;
-        passed = TellsStartOfRace(
-                         packs, std::string(argv[1]) +
-                                        "/tmunlimiter-11-race-clock.Replay.Gbx",
-                         0u, true) &&
-                 passed;
-        passed = KeepsCountdownKeys(
-                         packs, std::string(argv[1]) +
-                                        "/tmunlimiter-20-script-countdown-keys"
-                                        ".Replay.Gbx") &&
-                 passed;
-        passed = GivesUp(packs,
-                         std::string(argv[1]) +
-                                 "/tmunlimiter-20-script-give-up"
-                                 ".Replay.Gbx") &&
-                 passed;
-        passed = FollowsServerReplay(
-                         packs, std::string(argv[1]) +
-                                        "/server-sample-times.Replay.Gbx") &&
-                 passed;
+    maps.push_back([&] {
+        return MeetsMovingFinish(
+                packs, replays + "tmunlimiter-20-moving-finish.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return TellsSizeOfAxes(
+                packs, replays + "tmunlimiter-20-script-car-size.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return TellsStartOfRace(packs,
+                                replays + "recorded-countdown.Replay.Gbx",
+                                2510u, false);
+    });
+    maps.push_back([&] {
+        return TellsStartOfRace(
+                packs, replays + "tmunlimiter-11-race-clock.Replay.Gbx", 0u,
+                true);
+    });
+    maps.push_back([&] {
+        return KeepsCountdownKeys(
+                packs,
+                replays + "tmunlimiter-20-script-countdown-keys.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return GivesUp(packs,
+                       replays + "tmunlimiter-20-script-give-up.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return FollowsServerReplay(packs,
+                                   replays + "server-sample-times.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return TakesPlayerFileLater(
+                packs, tracks,
+                replays + "tmunlimiter-07-inverted.Replay.Gbx");
+    });
+    maps.push_back([&] {
+        return HoldsCarWithNestedLists(
+                packs, replays + "../maps/tmunlimiter-20-script-nested-lists"
+                                 ".Challenge.Gbx");
+    });
+    for (const FollowedStart &start : FollowedStarts) {
+        maps.push_back([&] {
+            const AssetBytes bytes = ReadBytes(replays + start.replay.file);
+            return (!bytes.empty() || Fail(start.replay, "file missing")) &&
+                   SandboxFollows(packs, tracks, start.replay, bytes,
+                                  start.samples);
+        });
     }
-    if (only.empty() || only == "maps") {
-        passed = TakesPlayerFileLater(
-                         packs, tracks,
-                         std::string(argv[1]) +
-                                 "/tmunlimiter-07-inverted.Replay.Gbx") &&
-                 passed;
-    }
-    if (only.empty() || only == "maps") {
-        passed = HoldsCarWithNestedLists(
-                         packs, std::string(argv[1]) +
-                                        "/../maps/tmunlimiter-20-script-"
-                                        "nested-lists.Challenge.Gbx") &&
-                 passed;
-        for (const FollowedStart &start : FollowedStarts) {
-            const AssetBytes bytes = ReadBytes(std::string(argv[1]) + "/" +
-                                               start.replay.file);
-            passed = (!bytes.empty() || Fail(start.replay, "file missing")) &&
-                     SandboxFollows(packs, tracks, start.replay, bytes,
-                                    start.samples) &&
-                     passed;
+    for (std::size_t index = 0u; index < maps.size(); ++index) {
+        if (only.empty() || only == "maps" ||
+            only == "maps-" + std::to_string(index % 3u + 1u)) {
+            passed = maps[index]() && passed;
         }
     }
     std::size_t next = 0u;
     for (const RecordedReplay &replay : Replays) {
-        const std::string share = "-" + std::to_string(next++ % 12u + 1u);
+        const std::string share = "-" + std::to_string(next % 12u + 1u);
+        const std::string sandboxShare =
+                "-" + std::to_string(next % 24u + 1u);
+        ++next;
         const AssetBytes bytes =
                 ReadBytes(std::string(argv[1]) + "/" + replay.file);
         if (bytes.empty()) {
@@ -1058,7 +1063,7 @@ int main(int argc, char **argv) {
                          passed;
             }
         }
-        if (runs("sandbox")) {
+        if (only.empty() || only == "sandbox" + sandboxShare) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
         }
     }
