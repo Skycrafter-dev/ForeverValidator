@@ -987,9 +987,6 @@ FV_PACKET_TARGET bool PlaceNearStar(
 struct NearScanEnds {
     __m256i ends[6u];
 };
-FV_PACKET_INLINE __m256i NearEveryByte(std::int8_t value) {
-    return _mm256_set1_epi8(value);
-}
 FV_PACKET_INLINE std::uint32_t NearScan(
         const NearScanEnds &car, const OptimizedCpuNearFaces &set,
         std::size_t first) {
@@ -1038,6 +1035,28 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
         const OptimizedCpuNearLanes &lanes,
         OptimizedCpuPacketTriangle *contacts) noexcept {
     NearScanEnds car;
+#if defined(FV_PACKET_WIDENS_BYTES)
+    // All six at once, and in the registers of the vectors: the second byte of
+    // each is the first after a shift by eight.
+    const __m128 middles =
+            _mm_setr_ps(set.middle[0u], set.middle[1u], set.middle[2u], 0.0f);
+    const __m128 stepsOfAll =
+            _mm_setr_ps(set.steps[0u], set.steps[1u], set.steps[2u], 0.0f);
+    const auto endsOfAll = [&](__m128 distances) FV_PACKET_LAMBDA {
+        return _mm256_broadcastsi128_si256(
+                _mm_cvtps_epi32(_mm_mul_ps(distances, stepsOfAll)));
+    };
+    const __m256i upwards = endsOfAll(
+            _mm_sub_ps(_mm_load_ps(&lanes.maximumOfAll.x), middles));
+    const __m256i downwards = endsOfAll(
+            _mm_sub_ps(middles, _mm_load_ps(&lanes.minimumOfAll.x)));
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        const __m256i place =
+                _mm256_set1_epi8(static_cast<char>(4u * axis + 1u));
+        car.ends[axis] = _mm256_shuffle_epi8(upwards, place);
+        car.ends[axis + 3u] = _mm256_shuffle_epi8(downwards, place);
+    }
+#else
     {
         const float lowest[3u] = {lanes.minimumOfAll.x, lanes.minimumOfAll.y,
                                   lanes.minimumOfAll.z};
@@ -1055,6 +1074,7 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
                     NearEveryByte(end(set.middle[axis] - lowest[axis]));
         }
     }
+#endif
     const V8F middle[3u] = {V8_set1_ps(set.middle[0u]),
                             V8_set1_ps(set.middle[1u]),
                             V8_set1_ps(set.middle[2u])};
