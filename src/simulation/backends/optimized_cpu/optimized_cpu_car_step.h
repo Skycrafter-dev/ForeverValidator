@@ -69,6 +69,29 @@ struct OptimizedCpuCarStep {
     // next one replaces.
     void EndTick(bool isSeen);
 
+    // A car that is held before the race starts loses its speeds and forces in
+    // every step, so that it stays where it is with the same contacts. Nothing
+    // in such a step depends on the time or on what the steps before it added
+    // up, and all that it writes is the same again, but for the count and the
+    // sum of the normals of each wheel's contacts. So once a tick of one step
+    // has left the body to the last bit as it was, those that follow in the
+    // run only have to add these.
+    bool IsHeld(void) const {
+        return direct && (car->integration.speedBlocked ||
+                          car->integration.speedBlockedSecondary);
+    }
+    // After such a tick, but before EndTick, with the body as it was before.
+    void NoteHeldTick(float dt,
+                      const CHmsDyna::CHmsStateDyna &before,
+                      const CHmsCollisionBuffer &collisions);
+    bool RepeatsHeldTick(float dt) const {
+        return held.isKnown && IsHeld() && held.dt == dt;
+    }
+    // All of the tick but EndTick.
+    void RepeatHeldTick(bool isSeen);
+    // Another tick than one of a held car came.
+    void ForgetHeldTick(void) { held.isKnown = false; }
+
 private:
     struct Contact {
         const CHmsCorpus *peer;
@@ -182,6 +205,18 @@ private:
     // The last ones, which the body's list does not have yet.
     u32 replacementCount = 0u;
     std::array<Vector, 8u> replacements;
+
+    // Whether all contacts of the last step were RespondToWheel's.
+    bool onlyWheels = false;
+    // Of its contacts in their order. Their replacements are still above.
+    struct Held {
+        bool isKnown = false;
+        float dt = 0.0f;
+        u32 count = 0u;
+        std::array<CSceneVehicleCar::SSimulationWheel *, 8u> wheels{};
+        std::array<Vector, 8u> normals;
+    };
+    Held held;
 };
 
 #endif

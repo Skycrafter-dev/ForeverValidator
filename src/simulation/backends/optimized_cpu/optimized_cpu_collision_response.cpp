@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <typeinfo>
 #include <vector>
@@ -594,6 +595,7 @@ void OptimizedCpuCarStep::ListReplacements(void) {
 
 bool OptimizedCpuCarStep::Begin(CHmsCorpus &body) {
     direct = false;
+    held.isKnown = false;
     corpus = &body;
     dyna = body.Dynamics();
     CHmsItem *const item = body.Item();
@@ -949,6 +951,7 @@ GM_INLINE bool OptimizedCpuCarStep::RespondToWheel(
 
 FV_NOINLINE void OptimizedCpuCarStep::RespondToRare(
         const SHmsPhysicalCollision &collision) {
+    onlyWheels = false;
     ListReplacements();
     if (!direct || !RespondToStatic(collision)) {
         RespondToOther(collision);
@@ -961,6 +964,7 @@ void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions,
     replacementCount = 0u;
     replacementsSummed = true;
     keepReplacements = keep;
+    onlyWheels = true;
     const u32 count = collisions.PhysicalCollisionCount();
     if (count == 0u) {
         return;
@@ -1019,6 +1023,74 @@ void OptimizedCpuCarStep::Settle(void) {
                       (replacementSum * inverseLength) * Remaining;
     }
     (pose.position + replacement).Store(dyna->CurrentState().position);
+}
+
+void OptimizedCpuCarStep::NoteHeldTick(
+        float dt,
+        const CHmsDyna::CHmsStateDyna &before,
+        const CHmsCollisionBuffer &collisions) {
+    // Up to there it is floats, without gaps.
+    constexpr std::size_t PlaceAndSpeeds =
+            offsetof(CHmsDyna::CHmsStateDyna, tweakedLinearSpeedValid);
+    static_assert(PlaceAndSpeeds == 40u * sizeof(float));
+    held.isKnown = false;
+    const u32 count = collisions.PhysicalCollisionCount();
+    const CSceneVehicleCar::SContacts &contacts = car->contacts;
+    // An impact that is no number says that the speed of a contact was none, and
+    // a contact without speed gives no impulse.
+    if (!direct || metOther || !onlyWheels || count > held.wheels.size() ||
+        count > MaximumShortSort ||
+        !std::isfinite(contacts.bodyImpactBucket) ||
+        !std::isfinite(contacts.frontWheelImpactBucket) ||
+        !std::isfinite(contacts.rearWheelImpactBucket) ||
+        std::memcmp(&before, &dyna->CurrentState(), PlaceAndSpeeds) != 0) {
+        return;
+    }
+    ShortOrder order;
+    const unsigned char *places = nullptr;
+    if (count != 0u) {
+        places = ShortSortOrder(collisions.PhysicalCollisionAtOrNull(0u), count,
+                                order);
+    }
+    for (u32 index = 0u; index < count; index++) {
+        const SHmsPhysicalCollision &collision =
+                *collisions.PhysicalCollisionAtOrNull(places[index]);
+        held.wheels[index] = nullptr;
+        for (u32 wheel = 0u; wheel < wheelCount; wheel++) {
+            if (wheelTrees[wheel] == collision.TreeA()) {
+                held.wheels[index] = &car->wheels[wheel];
+                break;
+            }
+        }
+        if (held.wheels[index] == nullptr) {
+            return;
+        }
+        held.normals[index] = pose.rotationTransposed.Transform(
+                Vector::Of(collision.impulseNormal));
+    }
+    held.count = count;
+    held.dt = dt;
+    held.isKnown = true;
+}
+
+void OptimizedCpuCarStep::RepeatHeldTick(bool isSeen) {
+    if (isSeen) {
+        dyna->CopyStateToTemp();
+    }
+    dyna->ClearCollisionReplacements();
+    for (u32 index = 0u; index < held.count; index++) {
+        CSceneVehicleCar::SSimulationWheel::SRealTimeState &state =
+                held.wheels[index]->realTimeState;
+        state.contactNormalSampleCount++;
+        (Vector::Of(state.accumulatedContactNormal) + held.normals[index])
+                .Store(state.accumulatedContactNormal);
+    }
+    car->contacts.wheelContactCount += held.count;
+    if (isSeen) {
+        replacementCount = held.count;
+        ListReplacements();
+        dyna->CopyTempToState();
+    }
 }
 
 void CHmsZoneDynamic::ComputeCollisionResponseOptimizedCpu() {

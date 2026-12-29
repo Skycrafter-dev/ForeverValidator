@@ -1,6 +1,7 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_float_rules.h"
 // OptimizedCpu physics step using immutable static-transform sidecars.
 
+#include <optional>
 #include <typeinfo>
 #include <utility>
 
@@ -552,17 +553,30 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
         bool isSeen,
         bool hasWatcher) {
     CHmsDyna &dyna = *corpus.Dynamics();
+    const float dt = CachedPhysicsStepSecondsFromMwTime(
+            CMwCmdBufferCore::Current()->Timer().GetSchemePeriod());
     forevervalidator::simulation::OptimizedCpuFlatCar *flat = nullptr;
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
-    if (context.FlatCar().IsOn() || context.FlatCar().Resume()) {
+    if (context.FlatCar().IsOn()) {
         flat = &context.FlatCar();
     } else {
-        flat = TryBeginFlatCar(corpus, &context);
+        if (car.RepeatsHeldTick(dt)) {
+            car.RepeatHeldTick(isSeen);
+            car.EndTick(isSeen);
+            return true;
+        }
+        flat = context.FlatCar().Resume() ? &context.FlatCar()
+                                          : TryBeginFlatCar(corpus, &context);
+        car.ForgetHeldTick();
     }
     if (flat != nullptr) {
         flat->BeginRunTick(isSeen);
     }
 #endif
+    std::optional<CHmsDyna::CHmsStateDyna> heldBody;
+    if (flat == nullptr && car.IsHeld()) {
+        heldBody.emplace(dyna.CurrentState());
+    }
     if (isSeen) {
         dyna.CopyStateToTemp();
     }
@@ -581,12 +595,11 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
                       context.SizeMayChange(), flat)) {
         carTick.End();
     }
-    const float dt = CachedPhysicsStepSecondsFromMwTime(
-            CMwCmdBufferCore::Current()->Timer().GetSchemePeriod());
-    StepOptimizedCpuCachedBody(
-            corpus, dt,
+    const u32 substeps =
             CachedPhysicsStepSubsteps(linearSpeed, angularSpeed, dt,
-                                      dyna.Parameters().maxStepDistance, true),
+                                      dyna.Parameters().maxStepDistance, true);
+    StepOptimizedCpuCachedBody(
+            corpus, dt, substeps,
             [&transforms](CHmsCollisionManagerSZone &collisionManagerZone,
                           CHmsCollisionBuffer &collisionBuffer,
                           CHmsCorpus *body) {
@@ -617,6 +630,9 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
 #endif
     if (isSeen) {
         dyna.CopyTempToState();
+    }
+    if (heldBody.has_value() && substeps == 1u) {
+        car.NoteHeldTick(dt, *heldBody, collisionBuffer_);
     }
     car.EndTick(isSeen);
     return goesOn;
