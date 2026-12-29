@@ -6557,7 +6557,7 @@ struct CudaSearchExecutor::Impl {
                 surfaceHitSlots64;
         const std::uint64_t meshCellSlots64 =
                 static_cast<std::uint64_t>(lanes) *
-                cuda::collision::MeshCellHitCapacity;
+                cuda::collision::NearCellStorageWords;
         if (eventSlots64 >
                     std::numeric_limits<std::size_t>::max() ||
             compactValueSlots64 >
@@ -8252,7 +8252,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         const std::uint64_t meshCellCount =
                 static_cast<std::uint64_t>(
                         preparedConfiguration.maximumBatchSize) *
-                cuda::collision::MeshCellHitCapacity;
+                cuda::collision::NearCellStorageWords;
         if (candidateEvents >
                     std::numeric_limits<std::size_t>::max() ||
             winnerSampleCount >
@@ -8559,7 +8559,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                 lanes * cuda::collision::SurfaceHitCapacity;
         const std::size_t meshRangeSlots = surfaceHitSlots;
         const std::size_t meshCellSlots =
-                lanes * cuda::collision::MeshCellHitCapacity;
+                lanes * cuda::collision::NearCellStorageWords;
         const std::size_t compactValueSlots =
                 impl->compactRandomSteeringPipeline
                 ? candidates * impl->compactInputCount
