@@ -57,6 +57,7 @@ namespace forevervalidator::simulation {
 namespace {
 
 constexpr std::uint32_t SimulationBlockSize = 32u;
+constexpr std::uint32_t GenerationBlockSize = 128u;
 // One kernel for every batch size: within 1% of a 16-block (more registers)
 // build on full GPUs, and a third faster on small batches (warp-coherent
 // acceleration). Measured on Stadium, 4k-32k candidates.
@@ -129,6 +130,20 @@ struct DeviceBatchSummary {
     bool bestMutation = false;
     std::uint64_t bestCandidateId = 0u;
     std::uint32_t bestMutationCount = 0u;
+    std::uint64_t startTickSum = 0u;
+};
+
+// What the candidates of a batch add up to, each adding its own (zeroed
+// before; slots are kept from 1 and the first from the end, for that).
+struct DeviceBatchTally {
+    unsigned long long totalMutationCount;
+    unsigned long long startTickSum;
+    std::uint32_t evaluatedCandidateCount;
+    std::uint32_t lastFailedSlot;
+    std::uint32_t scriptMemoryExceeded;
+    std::uint32_t improvingCount;
+    std::uint32_t firstImprovingFromEnd;
+    std::uint32_t lastImprovingSlot;
 };
 
 // Why the last allocation of this thread was refused (for the diagnostic).
@@ -3328,6 +3343,29 @@ __device__ DeviceSample EvaluateState(
     return result;
 }
 
+// The baseline's tick loop (TransferSimulationLoop's record) every
+// `interval` ticks from the branch, one after the other: a candidate begins
+// at the last one before its first change. And the slot each lane runs:
+// neighbours in the order of their first changes, so that a warp's
+// candidates begin, and end, at about the same tick.
+struct BaselineSnapshots {
+    const std::uint32_t *words = nullptr;
+    std::uint32_t recordWords = 0u;
+    std::uint32_t interval = 0u;
+    std::uint32_t count = 0u;
+    // No candidate begins past this tick.
+    std::uint32_t lastTick = 0u;
+    const std::uint32_t *startTicks = nullptr;
+    const std::uint32_t *order = nullptr;
+
+    __device__ std::uint32_t At(std::uint32_t slot) const {
+        const std::uint32_t tick =
+                startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
+        const std::uint32_t index = tick / interval;
+        return index < count ? index : count - 1u;
+    }
+};
+
 // Race counters captured before a tick, enough to name every checkpoint and
 // finish the tick accepts.
 struct CheckpointProgressBefore {
@@ -3577,13 +3615,65 @@ __global__ void SeedCandidateBestSamplesKernel(
     }
 }
 
+// Each candidate's share of the tally, and whether it improves on the
+// incumbent the batch began with. The ones that do not cannot improve on a
+// later one either: only the others, few or none, are gone through in order.
+__global__ void TallySearchBatchKernel(
+        const DeviceSample *samples,
+        const std::uint32_t *mutationCounts,
+        const std::uint32_t *startTicks,
+        const DeviceCandidateStatus *statuses,
+        const bool *activeCandidates,
+        std::uint32_t candidateCount,
+        std::uint32_t lastStartTick,
+        bool maximize,
+        bool scripted,
+        bool ordered,
+        DeviceBatchTally *tally) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= candidateCount) return;
+    if (statuses[slot] != DeviceCandidateStatus::Success) {
+        if (statuses[slot] == DeviceCandidateStatus::ScriptMemoryExceeded) {
+            atomicMax(&tally->scriptMemoryExceeded, 1u);
+        }
+        atomicMax(&tally->lastFailedSlot, slot + 1u);
+    }
+    if (activeCandidates[slot]) {
+        atomicAdd(&tally->evaluatedCandidateCount, 1u);
+        const unsigned long long start =
+                startTicks[slot] < lastStartTick
+                ? startTicks[slot] : lastStartTick;
+        if (start != 0u) atomicAdd(&tally->startTickSum, start);
+    }
+    if (mutationCounts[slot] != 0u) {
+        atomicAdd(&tally->totalMutationCount,
+                  static_cast<unsigned long long>(mutationCounts[slot]));
+    }
+    const DeviceSample &candidate = samples[slot + 1u];
+    if (!candidate.valid) return;
+    const DeviceSample &incumbent = samples[0];
+    const bool improves = ordered
+            ? ordered_search_admission::Improves(
+                      candidate, incumbent, maximize, scripted)
+            : scripted
+            ? StrictlyDominates(candidate, incumbent)
+            : StrictlyBetter(candidate, incumbent, maximize);
+    if (improves) {
+        atomicAdd(&tally->improvingCount, 1u);
+        atomicMax(&tally->firstImprovingFromEnd, candidateCount - slot);
+        atomicMax(&tally->lastImprovingSlot, slot + 1u);
+    }
+}
+
 __global__ void SelectScriptedWinnerKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
+        const DeviceBatchTally *tally,
         DeviceSample *winner) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     DeviceSample incumbent = samples[0];
-    for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
+    for (std::uint32_t slot = candidateCount - tally->firstImprovingFromEnd;
+         slot < tally->lastImprovingSlot; ++slot) {
         if (StrictlyDominates(samples[slot + 1u], incumbent)) {
             incumbent = samples[slot + 1u];
         }
@@ -3595,17 +3685,50 @@ __global__ void SelectScriptedWinnerKernel(
 // real improvement. The caller must rejudge the suffix with the new reference.
 __global__ void SelectOrderedWinnerKernel(
         const DeviceSample *samples, std::uint32_t candidateCount,
-        bool maximize, bool scripted, DeviceSample *winner) {
+        const DeviceBatchTally *tally, DeviceSample *winner) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    const DeviceSample incumbent = samples[0];
-    for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
-        const DeviceSample &candidate = samples[slot + 1u];
-        if (ordered_search_admission::Improves(candidate, incumbent, maximize, scripted)) {
-            *winner = candidate;
-            return;
-        }
+    *winner = samples[
+            tally->improvingCount == 0u
+                    ? 0u
+                    : candidateCount - tally->firstImprovingFromEnd + 1u];
+}
+
+// The candidates of a batch in the order of the snapshots they begin at
+// (BaselineSnapshots::order), those without a change last: counted, summed
+// and placed. Neighbours with the same one come in any order.
+__global__ void CountStartsKernel(
+        BaselineSnapshots snapshots,
+        const bool *activeCandidates,
+        std::uint32_t candidateCount,
+        std::uint32_t *counts) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= candidateCount) return;
+    atomicAdd(counts + (activeCandidates[slot] ? snapshots.At(slot)
+                                               : snapshots.count), 1u);
+}
+
+__global__ void SumStartsKernel(
+        std::uint32_t *counts, std::uint32_t countCount) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    std::uint32_t before = 0u;
+    for (std::uint32_t index = 0u; index < countCount; ++index) {
+        const std::uint32_t own = counts[index];
+        counts[index] = before;
+        before += own;
     }
-    *winner = incumbent;
+}
+
+__global__ void PlaceStartsKernel(
+        BaselineSnapshots snapshots,
+        const bool *activeCandidates,
+        std::uint32_t candidateCount,
+        std::uint32_t *places,
+        std::uint32_t *order) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= candidateCount) return;
+    order[atomicAdd(places + (activeCandidates[slot] ? snapshots.At(slot)
+                                                     : snapshots.count),
+                    1u)] = slot;
 }
 
 __global__ void GenerateSearchCandidatesKernel(
@@ -4363,29 +4486,6 @@ struct TemporalBuffers {
     }
 };
 
-// The baseline's tick loop (TransferSimulationLoop's record) every
-// \`interval\` ticks from the branch, one after the other: a candidate begins
-// at the last one before its first change. And the slot each lane runs:
-// neighbours in the order of their first changes, so that a warp's
-// candidates begin, and end, at about the same tick.
-struct BaselineSnapshots {
-    const std::uint32_t *words = nullptr;
-    std::uint32_t recordWords = 0u;
-    std::uint32_t interval = 0u;
-    std::uint32_t count = 0u;
-    // No candidate begins past this tick.
-    std::uint32_t lastTick = 0u;
-    const std::uint32_t *startTicks = nullptr;
-    const std::uint32_t *order = nullptr;
-
-    __device__ std::uint32_t At(std::uint32_t slot) const {
-        const std::uint32_t tick =
-                startTicks[slot] < lastTick ? startTicks[slot] : lastTick;
-        const std::uint32_t index = tick / interval;
-        return index < count ? index : count - 1u;
-    }
-};
-
 template <
         typename State,
         bool SimulateStunts,
@@ -4666,7 +4766,7 @@ __global__ __launch_bounds__(
             // (with scripts, every tick: they are not driven again)
             if (finishCheckpointStates != nullptr &&
                 (Scripted || tickIndex % FinishCheckpointInterval == 0u ||
-                 finishCheckpointTicks[slot] == FinishCheckpointInvalidTick) &&
+                 (ran == 0u && !resumed)) &&
                 !state.race.progress.raceCompleted) {
                 finishCheckpointStates[slot] = state;
                 finishCheckpointTicks[slot] = tickIndex;
@@ -5595,7 +5695,7 @@ __global__ void FinalizeSearchBatchKernel(
         const std::uint32_t *eventCounts,
         const std::uint32_t *mutationCounts,
         const DeviceCandidateStatus *statuses,
-        const bool *activeCandidates,
+        const DeviceBatchTally *tally,
         std::uint32_t candidateCount,
         std::uint32_t eventCapacity,
         std::uint32_t evaluationTickCount,
@@ -5618,35 +5718,36 @@ __global__ void FinalizeSearchBatchKernel(
     const bool orderedWinner = orderedAdmission && !baseline &&
             winner.valid && winner.candidateSlot < candidateCount;
     result.admittedCandidateCount = orderedWinner ? winner.candidateSlot + 1u : candidateCount;
-    for (std::uint32_t slot = 0u; slot < candidateCount; ++slot) {
-        if (statuses[slot] == DeviceCandidateStatus::Cancelled) {
+    if (tally->scriptMemoryExceeded != 0u) {
+        result.status = CudaSearchStatus::ScriptMemoryExceeded;
+    } else if (tally->lastFailedSlot != 0u) {
+        switch (statuses[tally->lastFailedSlot - 1u]) {
+        case DeviceCandidateStatus::Cancelled:
             result.status = CudaSearchStatus::Cancelled;
-        } else if (statuses[slot] ==
-                   DeviceCandidateStatus::CapacityExceeded) {
+            break;
+        case DeviceCandidateStatus::CapacityExceeded:
             result.status = CudaSearchStatus::CapacityExceeded;
-        } else if (statuses[slot] ==
-                   DeviceCandidateStatus::UnsupportedPhysicsTransition) {
-            result.status =
-                    CudaSearchStatus::UnsupportedPhysicsTransition;
-        } else if (statuses[slot] ==
-                   DeviceCandidateStatus::ScriptMemoryExceeded) {
-            result.status = CudaSearchStatus::ScriptMemoryExceeded;
+            break;
+        default:
+            result.status = CudaSearchStatus::UnsupportedPhysicsTransition;
             break;
         }
-        if (activeCandidates[slot]) {
-            ++result.evaluatedCandidateCount;
-            result.evaluatorCalls += evaluationTickCount;
-        }
-        result.totalMutationCount += mutationCounts[slot];
     }
+    result.evaluatedCandidateCount = tally->evaluatedCandidateCount;
+    result.evaluatorCalls =
+            static_cast<std::uint64_t>(tally->evaluatedCandidateCount) *
+            evaluationTickCount;
+    result.totalMutationCount = tally->totalMutationCount;
+    result.startTickSum = tally->startTickSum;
 
     DeviceSample incumbent = candidateBestSamples[0];
     if (orderedAdmission && !baseline) {
         result.mutationImprovementCount = orderedWinner ? 1u : 0u;
     } else if (!baseline) {
-        for (std::uint32_t slot = 0u;
-             slot < candidateCount; ++slot) {
-            const DeviceSample sample =
+        for (std::uint32_t slot =
+                     candidateCount - tally->firstImprovingFromEnd;
+             slot < tally->lastImprovingSlot; ++slot) {
+            const DeviceSample &sample =
                     candidateBestSamples[slot + 1u];
             if (scripted
                         ? StrictlyDominates(sample, incumbent)
@@ -5839,6 +5940,20 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> mutationCounts;
     DeviceAllocation<DeviceCandidateStatus> statuses;
     DeviceAllocation<bool> activeCandidates;
+    DeviceAllocation<DeviceBatchTally> batchTally;
+    // The ticks the candidates' first changes take effect, and the
+    // baseline's snapshots they then begin at (BaselineSnapshots): recorded
+    // once the ticks spared are worth it, 0 of them before.
+    DeviceAllocation<std::uint32_t> startTicks;
+    DeviceAllocation<std::uint32_t> laneOrder;
+    DeviceAllocation<std::uint32_t> startCounts;
+    DeviceAllocation<std::uint32_t> snapshotWords;
+    DeviceAllocation<std::uint32_t> snapshotRunning;
+    std::uint32_t snapshotCount = 0u;
+    std::uint32_t snapshotInterval = 0u;
+    std::uint32_t lastStartTick = 0u;
+    double ticksNotSpared = 0.0;
+    bool snapshotsTried = false;
     DeviceAllocation<DeviceSample> reducedBest;
     DeviceAllocation<std::byte> reductionTemporary;
     DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
@@ -5938,6 +6053,12 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(mutationCounts);
         ADD_BYTES(statuses);
         ADD_BYTES(activeCandidates);
+        ADD_BYTES(batchTally);
+        ADD_BYTES(startTicks);
+        ADD_BYTES(laneOrder);
+        ADD_BYTES(startCounts);
+        ADD_BYTES(snapshotWords);
+        ADD_BYTES(snapshotRunning);
         ADD_BYTES(reducedBest);
         ADD_BYTES(reductionTemporary);
         ADD_BYTES(collisionScratch);
@@ -6134,6 +6255,16 @@ struct CudaSearchExecutor::Impl {
                 configuration.launchTicksForTesting != 0u;
     }
 
+    // How many times the GPU's fill of blocks a launch of so many is.
+    std::uint64_t Rounds(std::uint32_t blocks) const {
+        const std::uint64_t resident = std::max<std::uint64_t>(
+                1u,
+                static_cast<std::uint64_t>(
+                        simulationKernelMetrics.activeBlocksPerMultiprocessor) *
+                        multiprocessorCount);
+        return std::max<std::uint64_t>(1u, (blocks + resident - 1u) / resident);
+    }
+
     // A slice's limits for a launch of this many blocks: the launch time
     // shared by the rounds of blocks the GPU runs one after the other.
     SliceLimits Limits(std::uint32_t blocks) const {
@@ -6142,18 +6273,13 @@ struct CudaSearchExecutor::Impl {
             limits.ticks = configuration.launchTicksForTesting;
             return limits;
         }
-        const std::uint64_t resident = std::max<std::uint64_t>(
-                1u,
-                static_cast<std::uint64_t>(
-                        simulationKernelMetrics.activeBlocksPerMultiprocessor) *
-                        multiprocessorCount);
-        const std::uint64_t rounds = (blocks + resident - 1u) / resident;
+        const std::uint64_t rounds = Rounds(blocks);
         limits.time = std::max<std::uint64_t>(
                 1u,
                 static_cast<std::uint64_t>(
                         configuration.launchMilliseconds *
                         timerTicksPerMillisecond /
-                        static_cast<double>(std::max<std::uint64_t>(1u, rounds))));
+                        static_cast<double>(rounds)));
         return limits;
     }
 
@@ -6410,6 +6536,8 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMutationCounts;
         DeviceAllocation<DeviceCandidateStatus> nextStatuses;
         DeviceAllocation<bool> nextActiveCandidates;
+        DeviceAllocation<std::uint32_t> nextStartTicks;
+        DeviceAllocation<std::uint32_t> nextLaneOrder;
         DeviceAllocation<std::byte> nextReductionTemporary;
         DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
                 nextCollisionScratch;
@@ -6470,6 +6598,8 @@ struct CudaSearchExecutor::Impl {
             !nextMutationCounts.Allocate(candidates) ||
             !nextStatuses.Allocate(candidates) ||
             !nextActiveCandidates.Allocate(candidates) ||
+            !nextStartTicks.Allocate(candidates) ||
+            !nextLaneOrder.Allocate(candidates) ||
             !nextCollisionScratch.Allocate(collisionTileSlots) ||
             !nextShapeCollisionScratch.Allocate(
                     shapeCollisionTileSlots) ||
@@ -6537,6 +6667,8 @@ struct CudaSearchExecutor::Impl {
         mutationCounts = std::move(nextMutationCounts);
         statuses = std::move(nextStatuses);
         activeCandidates = std::move(nextActiveCandidates);
+        startTicks = std::move(nextStartTicks);
+        laneOrder = std::move(nextLaneOrder);
         reductionTemporary = std::move(nextReductionTemporary);
         collisionScratch = std::move(nextCollisionScratch);
         shapeCollisionScratch =
@@ -6649,6 +6781,318 @@ struct CudaSearchExecutor::Impl {
                                                  cudaMemcpyDeviceToDevice);
             if (error != cudaSuccess) return error;
             offset += part.second;
+        }
+        return cudaSuccess;
+    }
+
+    // The launches that make a batch's candidates.
+    void GenerateCandidates(std::uint64_t firstCandidateId,
+                            std::uint32_t candidateCount,
+                            bool baseline) {
+        const std::uint32_t candidateBlocks =
+                (candidateCount - 1u) / GenerationBlockSize + 1u;
+        GenerateSearchCandidatesKernel<<<candidateBlocks, GenerationBlockSize>>>(
+                baselineInputs.Get(),
+                static_cast<std::uint32_t>(
+                        configuration.baselineInputs.size()),
+                static_cast<std::uint32_t>(
+                        immutableInputTail.size()),
+                modifiers.Get(),
+                static_cast<std::uint32_t>(
+                        configuration.modifiers.size()),
+                mutationSegments.Get(),
+                static_cast<std::uint32_t>(configuration.mutationSegments.size()),
+                configuration.changedSegmentCount,
+                smoothWeights.Get(),
+                mutableBoundaryControls.Get(),
+                configuration.tickDurationMs,
+                firstCandidateId,
+                candidateCount,
+                baseline,
+                configuration.useLegacyMutationPipelineForTesting,
+                baselineInputsCanonical,
+                compactRandomSteeringPipeline,
+                compactEditPipeline,
+                sparseMutationPipeline,
+                directDeletionPipeline,
+                directExistingEventPipeline,
+                static_cast<std::uint32_t>(
+                        configuration.maximumEventCount),
+                compactInputIndices.Get(),
+                compactInputCount,
+                candidateInputValues.Get(),
+                candidateBestSamples.Get(),
+                randomStateWords.Get(),
+                candidateEvents.Get(),
+                temporaryEvents.Get(),
+                passBaselineEvents.Get(),
+                eligibleIndices.Get(),
+                sharedEligibleIndices.Get(),
+                sharedEligibleCount,
+                CandidateEdits(candidateCount),
+                SparseCandidateEvents(candidateCount),
+                eventCounts.Get(),
+                mutationCounts.Get(),
+                statuses.Get(),
+                activeCandidates.Get(),
+                startTicks.Get(),
+                cancellation.Get());
+        if (compactEditPipeline && materializesCandidateEvents) {
+            EncodeSearchCandidateEditsKernel
+                    <<<candidateBlocks, GenerationBlockSize>>>(
+                    baselineInputs.Get(),
+                    static_cast<std::uint32_t>(
+                            configuration.baselineInputs.size()),
+                    candidateEvents.Get(),
+                    static_cast<std::uint32_t>(
+                            configuration.maximumEventCount),
+                    eventCounts.Get(),
+                    eligibleIndices.Get(),
+                    CandidateEdits(candidateCount),
+                    statuses.Get(),
+                    activeCandidates.Get(),
+                    candidateCount);
+        }
+    }
+
+    struct SimulationLaunch {
+        std::uint64_t firstCandidateId;
+        std::uint32_t candidateCount;
+        bool baseline;
+        double currentTimeSeconds;
+        std::uint32_t scratchStride;
+        CudaCandidatePhysicsState *checkpointStates;
+        std::uint32_t *checkpointTicks;
+        std::uint32_t *resumeWords;
+        BaselineSnapshots snapshots;
+    };
+
+    cudaError_t LaunchSimulation(const SimulationLaunch &launch,
+                                 bool resumed,
+                                 const SliceLimits &limits,
+                                 std::uint32_t *running) {
+        const std::uint32_t conditionInstructionCount =
+                configuration.condition
+                ? configuration.condition->plainInstructionCount
+                : 0u;
+        const double lastImprovementTimeSeconds =
+                configuration.condition
+                ? configuration.condition->lastImprovementTimeSeconds
+                : 0.0;
+        const double lastRestartTimeSeconds =
+                configuration.condition
+                ? configuration.condition->lastRestartTimeSeconds
+                : 0.0;
+        return LaunchRuntimeKernel(
+            SelectedSimulationKernel(),
+            (launch.candidateCount - 1u) / SimulationBlockSize + 1u,
+            configuration.deviceScene,
+            configuration.deviceStaticConfiguration,
+            branchState.Get(),
+            mutableBoundaryControls.Get(),
+            baselineTicks.Get(),
+            timelineTickCount,
+            evaluator.Get(),
+            condition.Get(),
+            conditionInstructionCount,
+            lastImprovementTimeSeconds,
+            lastRestartTimeSeconds,
+            launch.currentTimeSeconds,
+            configuration.tickDurationMs,
+            configuration.prestartDurationMs,
+            configuration.branchTimeMs,
+            mutableFromTimeMs,
+            configuration.evaluationStartTimeMs,
+            evaluationTickCount,
+            launch.firstCandidateId,
+            launch.candidateCount,
+            launch.baseline,
+            static_cast<std::uint32_t>(
+                    configuration.maximumEventCount),
+            candidateBestSamples.Get(),
+            launch.checkpointStates,
+            launch.checkpointTicks,
+            baselineInputs.Get(),
+            static_cast<std::uint32_t>(
+                    configuration.baselineInputs.size()),
+            candidateEvents.Get(),
+            candidateInputValues.Get(),
+            compactInputOffsets.Get(),
+            compactInputCount,
+            compactRandomSteeringPipeline,
+            compactEditPipeline,
+            sparseMutationPipeline,
+            CandidateEdits(launch.candidateCount),
+            SparseCandidateEvents(launch.candidateCount),
+            eventCounts.Get(),
+            statuses.Get(),
+            activeCandidates.Get(),
+            collisionScratch.Get(),
+            shapeCollisionScratch.Get(),
+            shapeWorldScratch.Get(),
+            movingBoundsScratch.Get(),
+            surfaceHitScratch.Get(),
+            meshRangeScratch.Get(),
+            meshCellScratch.Get(),
+            responseOrderScratch.Get(),
+            launch.scratchStride,
+            collisionShapeCount,
+            cancellation.Get(),
+            resumed,
+            limits,
+            running,
+            launch.resumeWords,
+            TemporalView(),
+            launch.snapshots,
+            ScriptLaunch());
+    }
+
+    std::uint32_t SimulationRecordWords() const {
+        return SimulatesStunts()
+                ? SimulationResumeWords<CudaCandidateState>()
+                : SimulationResumeWords<CudaCandidatePhysicsState>();
+    }
+
+    // Whether a condition or a Custom target reads what is not the run's
+    // own: the attempt's number or the clock, or values changed between
+    // batches (UpdateConditionConstants).
+    bool ProgramsReadSearch() const {
+        const auto reads = [](const CudaSearchConditionInstruction &use) {
+            return use.opcode == CudaSearchConditionOpcode::Scalar &&
+                    (use.value == CudaSearchConditionValue::Iterations ||
+                     use.value == CudaSearchConditionValue::LastImprovementTime ||
+                     use.value == CudaSearchConditionValue::LastRestartTime ||
+                     use.value == CudaSearchConditionValue::CurrentTime);
+        };
+        if (configuration.condition &&
+            (configuration.orderedAdmission ||
+             std::any_of(configuration.condition->instructions.begin(),
+                         configuration.condition->instructions.end(), reads))) {
+            return true;
+        }
+        return configuration.evaluator.kind ==
+                        CudaSearchEvaluatorKind::Scripted &&
+                std::any_of(
+                        std::begin(configuration.evaluator.scriptedInstructions),
+                        std::end(configuration.evaluator.scriptedInstructions),
+                        reads);
+    }
+
+    // The last tick a candidate may begin at from the baseline's snapshots
+    // (0: only at the branch). Up to the first tick judged, no program has
+    // read anything of the attempt.
+    std::uint32_t LastStartTick() const {
+        if (Scripted() || TemporalWords() != 0u || timelineTickCount < 2u) {
+            return 0u;
+        }
+        if (!ProgramsReadSearch()) return timelineTickCount - 1u;
+        if (configuration.evaluator.conditionWindowCount != 0u) return 0u;
+        return static_cast<std::uint32_t>(std::min<std::int64_t>(
+                timelineTickCount - 1u,
+                (configuration.evaluationStartTimeMs -
+                 configuration.branchTimeMs) /
+                                configuration.tickDurationMs -
+                        1));
+    }
+
+    BaselineSnapshots Snapshots() const {
+        BaselineSnapshots snapshots;
+        snapshots.words = snapshotWords.Get();
+        snapshots.recordWords = SimulationRecordWords();
+        snapshots.interval = snapshotInterval;
+        snapshots.count = snapshotCount;
+        snapshots.lastTick = lastStartTick;
+        snapshots.startTicks = startTicks.Get();
+        snapshots.order = laneOrder.Get();
+        return snapshots;
+    }
+
+    void OrderLanes(const BaselineSnapshots &snapshots,
+                    std::uint32_t candidateCount) {
+        const std::uint32_t blocks =
+                (candidateCount - 1u) / GenerationBlockSize + 1u;
+        cudaMemsetAsync(startCounts.Get(), 0, startCounts.Bytes());
+        CountStartsKernel<<<blocks, GenerationBlockSize>>>(
+                snapshots, activeCandidates.Get(), candidateCount,
+                startCounts.Get());
+        SumStartsKernel<<<1u, 1u>>>(startCounts.Get(), snapshots.count + 1u);
+        PlaceStartsKernel<<<blocks, GenerationBlockSize>>>(
+                snapshots, activeCandidates.Get(), candidateCount,
+                startCounts.Get(), laneOrder.Get());
+    }
+
+    // Runs the baseline once more, in slices of the snapshots' interval that
+    // each leave their record in the snapshots' memory. Without the memory
+    // for them, the candidates begin at the branch as before.
+    cudaError_t RecordSnapshots(double currentTimeSeconds) {
+        snapshotsTried = true;
+        constexpr std::uint32_t LeastInterval = 4u;
+        constexpr std::uint32_t MostSnapshots = 256u;
+        snapshotInterval = std::max(
+                LeastInterval, (lastStartTick + MostSnapshots) / MostSnapshots);
+        const std::uint32_t records = lastStartTick / snapshotInterval + 1u;
+        if (records < 2u) return cudaSuccess;
+        const std::size_t recordWords = SimulationRecordWords();
+        if (!snapshotWords.Allocate(records * recordWords) ||
+            !snapshotRunning.Allocate(records) ||
+            !startCounts.Allocate(records + 1u)) {
+            static_cast<void>(cudaGetLastError());
+            snapshotWords.Reset();
+            snapshotRunning.Reset();
+            startCounts.Reset();
+            return cudaSuccess;
+        }
+        UpdateResidentBytes();
+        std::vector<std::uint32_t> running(records);
+        do {
+            GenerateCandidates(0u, 1u, true);
+            // (no incumbent: it would end the run early)
+            cudaError_t error = cudaMemsetAsync(
+                    candidateBestSamples.Get(), 0, sizeof(DeviceSample));
+            if (error == cudaSuccess) {
+                error = cudaMemsetAsync(snapshotRunning.Get(), 0,
+                                        snapshotRunning.Bytes());
+            }
+            SliceLimits limits;
+            limits.ticks = snapshotInterval;
+            for (std::uint32_t record = 1u;
+                 record < records && error == cudaSuccess; ++record) {
+                std::uint32_t *words =
+                        snapshotWords.Get() + record * recordWords;
+                if (record != 1u) {
+                    error = cudaMemcpyAsync(
+                            words, words - recordWords,
+                            recordWords * sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice);
+                    if (error != cudaSuccess) break;
+                }
+                error = LaunchSimulation(
+                        SimulationLaunch{
+                                0u, 1u, true, currentTimeSeconds, 1u, nullptr,
+                                nullptr, words, BaselineSnapshots{}},
+                        record != 1u, limits, snapshotRunning.Get() + record);
+            }
+            if (error == cudaSuccess) {
+                error = cudaMemcpy(running.data(), snapshotRunning.Get(),
+                                   snapshotRunning.Bytes(),
+                                   cudaMemcpyDeviceToHost);
+            }
+            if (error != cudaSuccess) return error;
+            if (configuration.aroundWallsTables.empty()) break;
+            // (again with the corners filled that it missed)
+            std::string diagnostic;
+            std::uint64_t filled = 0u;
+            try {
+                filled = FillMissedAroundWallsCorners(&diagnostic);
+            } catch (...) {
+                return cudaErrorUnknown;
+            }
+            if (!diagnostic.empty()) return cudaErrorUnknown;
+            if (filled == 0u) break;
+        } while (true);
+        snapshotCount = 1u;
+        while (snapshotCount < records && running[snapshotCount] != 0u) {
+            ++snapshotCount;
         }
         return cudaSuccess;
     }
@@ -6789,6 +7233,21 @@ struct CudaSearchExecutor::Impl {
         *cancellation.Host() = cancelled ? 1u : 0u;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         cudaError_t error = cudaSuccess;
+        const double currentTimeSeconds =
+                std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+        if (!baseline && !cancelled && !snapshotsTried &&
+            ticksNotSpared >= timelineTickCount) {
+            error = RecordSnapshots(currentTimeSeconds);
+            if (error != cudaSuccess) {
+                result.status = CudaSearchStatus::DeviceFailure;
+                result.diagnostic =
+                        CudaFailure("recording the CUDA baseline", error);
+                return result;
+            }
+            result.residentDeviceBytes = residentBytes;
+        }
 
         Event started;
         Event winnerInitialized;
@@ -6809,161 +7268,30 @@ struct CudaSearchExecutor::Impl {
             return result;
         }
         cudaEventRecord(started.Get());
-        constexpr std::uint32_t blockSize = 128u;
         SeedCandidateBestSamplesKernel<<<1u, 1u>>>(
                 candidateBestSamples.Get(), globalBestSample.Get());
         cudaEventRecord(winnerInitialized.Get());
-        const std::uint32_t candidateBlocks =
-                (candidateCount - 1u) / blockSize + 1u;
-        GenerateSearchCandidatesKernel<<<candidateBlocks, blockSize>>>(
-                baselineInputs.Get(),
-                static_cast<std::uint32_t>(
-                        configuration.baselineInputs.size()),
-                static_cast<std::uint32_t>(
-                        immutableInputTail.size()),
-                modifiers.Get(),
-                static_cast<std::uint32_t>(
-                        configuration.modifiers.size()),
-                mutationSegments.Get(),
-                static_cast<std::uint32_t>(configuration.mutationSegments.size()),
-                configuration.changedSegmentCount,
-                smoothWeights.Get(),
-                mutableBoundaryControls.Get(),
-                configuration.tickDurationMs,
-                firstCandidateId,
-                candidateCount,
-                baseline,
-                configuration.useLegacyMutationPipelineForTesting,
-                baselineInputsCanonical,
-                compactRandomSteeringPipeline,
-                compactEditPipeline,
-                sparseMutationPipeline,
-                directDeletionPipeline,
-                directExistingEventPipeline,
-                static_cast<std::uint32_t>(
-                        configuration.maximumEventCount),
-                compactInputIndices.Get(),
-                compactInputCount,
-                candidateInputValues.Get(),
-                candidateBestSamples.Get(),
-                randomStateWords.Get(),
-                candidateEvents.Get(),
-                temporaryEvents.Get(),
-                passBaselineEvents.Get(),
-                eligibleIndices.Get(),
-                sharedEligibleIndices.Get(),
-                sharedEligibleCount,
-                CandidateEdits(candidateCount),
-                SparseCandidateEvents(candidateCount),
-                eventCounts.Get(),
-                mutationCounts.Get(),
-                statuses.Get(),
-                activeCandidates.Get(),
-                cancellation.Get());
-        if (compactEditPipeline && materializesCandidateEvents) {
-            EncodeSearchCandidateEditsKernel
-                    <<<candidateBlocks, blockSize>>>(
-                    baselineInputs.Get(),
-                    static_cast<std::uint32_t>(
-                            configuration.baselineInputs.size()),
-                    candidateEvents.Get(),
-                    static_cast<std::uint32_t>(
-                            configuration.maximumEventCount),
-                    eventCounts.Get(),
-                    eligibleIndices.Get(),
-                    CandidateEdits(candidateCount),
-                    statuses.Get(),
-                    activeCandidates.Get(),
-                    candidateCount);
+        GenerateCandidates(firstCandidateId, candidateCount, baseline);
+        BaselineSnapshots snapshots;
+        if (!baseline && snapshotCount > 1u) {
+            snapshots = Snapshots();
+            OrderLanes(snapshots, candidateCount);
         }
         cudaEventRecord(mutationsGenerated.Get());
         const std::uint32_t simulationBlocks =
                 (candidateCount - 1u) / SimulationBlockSize + 1u;
         const SimulationKernelMetrics *simulationMetrics =
                 &simulationKernelMetrics;
-        const std::uint32_t conditionInstructionCount =
-                configuration.condition
-                ? configuration.condition->plainInstructionCount
-                : 0u;
-        const double lastImprovementTimeSeconds =
-                configuration.condition
-                ? configuration.condition->lastImprovementTimeSeconds
-                : 0.0;
-        const double lastRestartTimeSeconds =
-                configuration.condition
-                ? configuration.condition->lastRestartTimeSeconds
-                : 0.0;
-        const double currentTimeSeconds =
-                std::chrono::duration<double>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count();
         result.evaluationCurrentTimeSeconds = currentTimeSeconds;
-        const void *simulationKernel = SelectedSimulationKernel();
+        const SimulationLaunch simulation{
+                firstCandidateId, candidateCount, baseline, currentTimeSeconds,
+                static_cast<std::uint32_t>(configuration.maximumBatchSize),
+                finishCheckpointStates.Get(), finishCheckpointTicks.Get(),
+                simulationResume.Get(), snapshots};
         const auto launchSimulation = [&](bool resumed,
                                           const SliceLimits &limits,
                                           std::uint32_t *running) {
-            return LaunchRuntimeKernel(
-                simulationKernel,
-                simulationBlocks,
-                configuration.deviceScene,
-                configuration.deviceStaticConfiguration,
-                branchState.Get(),
-                mutableBoundaryControls.Get(),
-                baselineTicks.Get(),
-                timelineTickCount,
-                evaluator.Get(),
-                condition.Get(),
-                conditionInstructionCount,
-                lastImprovementTimeSeconds,
-                lastRestartTimeSeconds,
-                currentTimeSeconds,
-                configuration.tickDurationMs,
-                configuration.prestartDurationMs,
-                configuration.branchTimeMs,
-                mutableFromTimeMs,
-                configuration.evaluationStartTimeMs,
-                evaluationTickCount,
-                firstCandidateId,
-                candidateCount,
-                baseline,
-                static_cast<std::uint32_t>(
-                        configuration.maximumEventCount),
-                candidateBestSamples.Get(),
-                finishCheckpointStates.Get(),
-                finishCheckpointTicks.Get(),
-                baselineInputs.Get(),
-                static_cast<std::uint32_t>(
-                        configuration.baselineInputs.size()),
-                candidateEvents.Get(),
-                candidateInputValues.Get(),
-                compactInputOffsets.Get(),
-                compactInputCount,
-                compactRandomSteeringPipeline,
-                compactEditPipeline,
-                sparseMutationPipeline,
-                CandidateEdits(candidateCount),
-                SparseCandidateEvents(candidateCount),
-                eventCounts.Get(),
-                statuses.Get(),
-                activeCandidates.Get(),
-                collisionScratch.Get(),
-                shapeCollisionScratch.Get(),
-                shapeWorldScratch.Get(),
-                movingBoundsScratch.Get(),
-                surfaceHitScratch.Get(),
-                meshRangeScratch.Get(),
-                meshCellScratch.Get(),
-                responseOrderScratch.Get(),
-                static_cast<std::uint32_t>(
-                        configuration.maximumBatchSize),
-                collisionShapeCount,
-                cancellation.Get(),
-                resumed,
-                limits,
-                running,
-                simulationResume.Get(),
-                TemporalView(),
-                ScriptLaunch());
+            return LaunchSimulation(simulation, resumed, limits, running);
         };
         // (asked while waiting for a slice; the kernels read the flag)
         const auto cancelRequested = [&]() {
@@ -7083,19 +7411,31 @@ struct CudaSearchExecutor::Impl {
             }
         }
         cudaEventRecord(finishRefined.Get());
+        const bool maximize = MaximizesScore(
+                configuration.evaluator.kind,
+                configuration.evaluator.optionFlags);
+        cudaMemsetAsync(batchTally.Get(), 0, sizeof(DeviceBatchTally));
+        TallySearchBatchKernel
+                <<<(candidateCount - 1u) / GenerationBlockSize + 1u,
+                   GenerationBlockSize>>>(
+                candidateBestSamples.Get(), mutationCounts.Get(),
+                startTicks.Get(), statuses.Get(), activeCandidates.Get(),
+                candidateCount, lastStartTick, maximize,
+                configuration.evaluator.kind ==
+                        CudaSearchEvaluatorKind::Scripted,
+                configuration.orderedAdmission && !baseline,
+                batchTally.Get());
         std::size_t temporaryBytes = reductionTemporary.Bytes();
         if (configuration.orderedAdmission && !baseline) {
             SelectOrderedWinnerKernel<<<1u, 1u>>>(
                     candidateBestSamples.Get(), candidateCount,
-                    MaximizesScore(configuration.evaluator.kind, configuration.evaluator.optionFlags),
-                    configuration.evaluator.kind == CudaSearchEvaluatorKind::Scripted,
-                    reducedBest.Get());
+                    batchTally.Get(), reducedBest.Get());
             error = cudaGetLastError();
         } else if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::Scripted) {
             SelectScriptedWinnerKernel<<<1u, 1u>>>(
                     candidateBestSamples.Get(), candidateCount,
-                    reducedBest.Get());
+                    batchTally.Get(), reducedBest.Get());
             error = cudaGetLastError();
         } else {
             error = cub::DeviceReduce::Reduce(
@@ -7213,7 +7553,7 @@ struct CudaSearchExecutor::Impl {
                 eventCounts.Get(),
                 mutationCounts.Get(),
                 statuses.Get(),
-                activeCandidates.Get(),
+                batchTally.Get(),
                 candidateCount,
                 static_cast<std::uint32_t>(
                         configuration.maximumEventCount),
@@ -7485,6 +7825,17 @@ struct CudaSearchExecutor::Impl {
         }
         if (baseline && result.status == CudaSearchStatus::Success) {
             baselineEvaluated = true;
+        }
+        if (!baseline && !snapshotsTried &&
+            result.status == CudaSearchStatus::Success &&
+            result.evaluatedCandidateCount != 0u) {
+            // The batch's ticks before the first changes, as one candidate's
+            // of each round of blocks the GPU runs one after the other: what
+            // the snapshots' run, one candidate alone, is weighed against.
+            ticksNotSpared +=
+                    static_cast<double>(hostSummary.startTickSum) /
+                    result.evaluatedCandidateCount *
+                    static_cast<double>(Rounds(simulationBlocks));
         }
         if (result.status != CudaSearchStatus::Success &&
             result.diagnostic.empty()) {
@@ -8179,6 +8530,9 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->mutationCounts.Allocate(candidates) ||
             !impl->statuses.Allocate(candidates) ||
             !impl->activeCandidates.Allocate(candidates) ||
+            !impl->startTicks.Allocate(candidates) ||
+            !impl->laneOrder.Allocate(candidates) ||
+            !impl->batchTally.Allocate(1u) ||
             !impl->reducedBest.Allocate(1u) ||
             !impl->collisionScratch.Allocate(collisionTileSlots) ||
             !impl->shapeWorldScratch.Allocate(shapeQuerySlots) ||
@@ -8408,6 +8762,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         if (!impl->LoadSimulationKernelMetrics(diagnostic)) {
             return {};
         }
+        impl->lastStartTick = impl->LastStartTick();
         impl->UpdateResidentBytes();
         if (diagnostic != nullptr) {
             diagnostic->clear();
