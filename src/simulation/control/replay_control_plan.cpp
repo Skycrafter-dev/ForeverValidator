@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -228,16 +229,17 @@ u32 InputSampleTime(const ReplayControlTimeline &timeline, u32 tickMs) {
     return timeline.inputTimeBaseMs - timeline.validationPrestartMs + tickMs;
 }
 
-// The plan's tick at timeMs: takes the events up to it off `next` and leaves
-// `state` as the next tick finds it. Observation is the caller's.
-ReplayControlTick TakeTick(const ReplayControlTimeline &timeline,
-                           u32 timeMs,
-                           ReplayControlState &state,
-                           const ReplayInputEvent *&next,
-                           const ReplayInputEvent *last) {
+// Makes `tick` the plan's at timeMs: takes the events up to it off `next` and
+// leaves `state` as the next tick finds it. Observation is the caller's, and
+// the tick has no script inputs yet.
+void TakeTick(const ReplayControlTimeline &timeline,
+              u32 timeMs,
+              ReplayControlState &state,
+              const ReplayInputEvent *&next,
+              const ReplayInputEvent *last,
+              ReplayControlTick &tick) {
     const u32 inputSampleTime = InputSampleTime(timeline, timeMs);
     u32 respawnEventCount = 0u;
-    ReplayScriptInputs scriptInputs;
     bool finishRace = false;
     for (; next != last && next->timeMs <= inputSampleTime; ++next) {
         const ReplayInputEvent &event = *next;
@@ -250,7 +252,7 @@ ReplayControlTick TakeTick(const ReplayControlTimeline &timeline,
             finishRace = true;
         }
         ApplyEvent(state, event);
-        AddScriptInput(scriptInputs, event);
+        AddScriptInput(tick.scriptInputs, event);
     }
 
     ReplayRaceTransitionActions actions = timeline.baseActions;
@@ -272,14 +274,26 @@ ReplayControlTick TakeTick(const ReplayControlTimeline &timeline,
     }
     state.previousRaceRunning = state.raceRunning;
 
-    ReplayControlTick tick;
     tick.periodMs = timeline.controlTickMs;
     tick.timeMs = timeMs;
     tick.actions = actions;
     tick.controls = ControlsFromState(state);
-    tick.scriptInputs = scriptInputs;
     tick.stuntsInput = StuntInputStateFromControlState(state, timeline);
-    return tick;
+}
+
+// (one at a time, compilers copy this size with an instruction that is slow
+// to start)
+void CopyTick(const ReplayControlTick &from, ReplayControlTick *to) {
+    static_assert(std::is_trivially_copyable<ReplayControlTick>::value,
+                  "a tick is copied as bytes");
+    constexpr std::size_t part = 32u;
+    const auto *const source = reinterpret_cast<const unsigned char *>(&from);
+    auto *const target = reinterpret_cast<unsigned char *>(to);
+    std::size_t copied = 0u;
+    for (; copied + part <= sizeof(ReplayControlTick); copied += part) {
+        std::memcpy(target + copied, source + copied, part);
+    }
+    std::memcpy(target + copied, source + copied, sizeof(ReplayControlTick) % part);
 }
 
 ReplayControlTimeline TimelineOf(const ReplayControlPlanRequest &request) {
@@ -354,7 +368,8 @@ ReplayControlPlanBuildResult BuildTimelinePlan(
                 finalObservationTickMs.has_value() &&
                 timeMs == *finalObservationTickMs;
 
-        ReplayControlTick tick = TakeTick(timeline, static_cast<u32>(timeMs), state, event, lastEvent);
+        ReplayControlTick tick;
+        TakeTick(timeline, static_cast<u32>(timeMs), state, event, lastEvent, tick);
         tick.observe = endpoint != nullptr || forceObservation;
         if (endpoint != nullptr) {
             tick.comparisonTarget = endpoint->comparisonTarget;
@@ -456,36 +471,44 @@ void WriteReplayControlTicks(
     const u32 periodMs = timeline.controlTickMs;
     out->resize((lastTickMs - firstTickMs) / periodMs + 1u);
     ReplayControlTick *tick = out->data();
+    bool isBlank = false;
     for (u32 timeMs = firstTickMs; timeMs <= lastTickMs;) {
-        *tick++ = TakeTick(timeline, timeMs, state, next, last);
+        if (!isBlank) *tick = ReplayControlTick{};
+        isBlank = false;
+        TakeTick(timeline, timeMs, state, next, last, *tick);
         const bool steady = state.raceSpawnEstablished &&
                 AtOrAfter(static_cast<s32>(timeMs),
                           timeline.enableRaceSimulationAfterMs);
+        const ReplayControlTick &taken = *tick++;
         timeMs += periodMs;
-        if (!steady) continue;
+        if (!steady || timeMs > lastTickMs) continue;
         // Until the next event the ticks differ in their time alone.
-        ReplayControlTick held = tick[-1];
-        held.scriptInputs = {};
-        held.actions.establishRaceSpawn = false;
-        held.actions.resetAtRaceStart = false;
-        held.actions.finishRace = false;
-        held.actions.respawnAtCheckpointCount = 0u;
-        u32 heldCount = 0u;
-        if (timeMs <= lastTickMs) {
-            heldCount = (lastTickMs - timeMs) / periodMs + 1u;
-            if (next != last) {
-                const u32 firstSampleTime = InputSampleTime(timeline, timeMs);
-                const u32 untilEvent = next->timeMs <= firstSampleTime
-                        ? 0u
-                        : (next->timeMs - firstSampleTime - 1u) / periodMs + 1u;
-                heldCount = std::min(heldCount, untilEvent);
-            }
+        const u32 ticksLeft = (lastTickMs - timeMs) / periodMs + 1u;
+        u32 heldCount = ticksLeft;
+        if (next != last) {
+            const u32 firstSampleTime = InputSampleTime(timeline, timeMs);
+            const u32 untilEvent = next->timeMs <= firstSampleTime
+                    ? 0u
+                    : (next->timeMs - firstSampleTime - 1u) / periodMs + 1u;
+            heldCount = std::min(heldCount, untilEvent);
         }
-        if (heldCount == 0u) continue;
-        *tick = held;
-        for (u32 count = 1u; count < heldCount;) {
-            const u32 more = std::min(count, heldCount - count);
-            std::copy(tick, tick + more, tick + count);
+        CopyTick(taken, tick);
+        ReplayScriptInputs &inputs = tick->scriptInputs;
+        for (; inputs.count != 0u; --inputs.count) {
+            inputs.inputs[inputs.count - 1u] = {};
+        }
+        tick->actions.establishRaceSpawn = false;
+        tick->actions.resetAtRaceStart = false;
+        tick->actions.finishRace = false;
+        tick->actions.respawnAtCheckpointCount = 0u;
+        // (and the tick that takes that event starts as one of them)
+        isBlank = heldCount < ticksLeft;
+        const u32 madeCount = heldCount + (isBlank ? 1u : 0u);
+        for (u32 count = 1u; count < madeCount;) {
+            const u32 more = std::min(count, madeCount - count);
+            // (std::copy looks for a single one, and copies it slowly)
+            std::memcpy(static_cast<void *>(tick + count), tick,
+                        more * sizeof(ReplayControlTick));
             count += more;
         }
         for (u32 index = 0u; index < heldCount; ++index, timeMs += periodMs) {
