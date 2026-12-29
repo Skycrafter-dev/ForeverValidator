@@ -329,9 +329,6 @@ __device__ __forceinline__ bool DetectNear(const DevWorld &w, const CarShapesG &
                 const float4 lo = __ldg(bp), hi = __ldg(bp + 1), pl = __ldg(reinterpret_cast<const float4 *>(w.rankN + r));
                 const uint4 ea = __ldg(ep), eb = __ldg(ep + 1);
                 const unsigned sm = OverlapMask8(lo, hi, box) & BoxPlaneMask(pl, box, mBase, carIso, car) & ~EdgeOutMask8(Edges(ea, eb), box, carIso, car, mBase);
-#ifdef TW_NEAR_PROBE
-#include "near_probe.inc"
-#endif
                 if (sm == 0u) continue;
                 TW_NEAR_COUNT(8, nc == kTries);
                 if (nc == kTries) return false;

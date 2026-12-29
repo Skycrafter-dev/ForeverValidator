@@ -197,6 +197,7 @@ inline void TwStoreFinish(model::TwinState &s, std::uint64_t ns) { s.finishLow =
 }  // namespace tw::race
 namespace tw::gpu {
 struct GpuContacts { unsigned n; };
+struct NearKept { unsigned n = 0u; };   // (the toy car meets no triangles)
 struct FinishBracket {   // three probes
     unsigned n, sum;
     bool Begin(const race::TwFinishSubstep &sub, float *h) { n = 0u; sum = sub.tickMs; *h = sub.duration; return true; }
@@ -231,7 +232,7 @@ inline void BeginClipTick(const DevPacks &P, model::TwinState &s, unsigned contr
 inline void FinishAtTickStart(model::TwinState &s) { race::TwStoreFinish(s, s.tickMs * 1000000ull - 1u); }
 template <bool kInline, bool kClips = false, bool kOnlySetups = false>
 void RunSubstepK(const DevPacks &, const model::CarForceConsts &, model::TwinState &s, const model::CarTickIn &in, float h, model::RespTick &,
-                 race::TwRaceEvents &ev, GpuContacts &, unsigned *, unsigned long long *) {
+                 race::TwRaceEvents &ev, GpuContacts &, unsigned *, unsigned long long *, NearKept * = nullptr) {
     emu::now += 20u;
     ++emu::moved;
     unsigned bits;

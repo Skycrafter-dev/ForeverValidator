@@ -269,7 +269,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
     const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
     model::TwinState s;
     GpuContacts contacts;
-    NearKept near;   // the triangles around the lane's car (tw_gpu_near.cuh)
+    NearKept kept;   // the triangles around the lane's car (tw_gpu_near.cuh)
     model::RespTick respTick, scratchTick;
     race::TwRaceEvents raceEv, scratchEv;
     Lane L;
@@ -639,7 +639,7 @@ __device__ void RunLanes(const Packs packs, Jobs &jobs, const LaneRows rows, uns
                                main ? clk : nullptr);
         else
             RunSubstepK<kInlineStages>(P, jobs.Car(P), s, L.in, h, main ? respTick : scratchTick, main ? raceEv : scratchEv, contacts,
-                                       &lost, main ? clk : nullptr, &near);
+                                       &lost, main ? clk : nullptr, &kept);
         const long long c1 = clock64();
         if (clk != nullptr) clk[5] += static_cast<unsigned long long>(c1 - c0);
         L.counts.lost += lost - lost0;
