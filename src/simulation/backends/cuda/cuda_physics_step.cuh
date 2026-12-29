@@ -26,19 +26,21 @@ struct NoContactCheckObserver {
 template <
         bool ReuseWheelPassInvariants = false,
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        bool Seen = true>
 __device__ inline vehicle::ForceStatus ForcePass(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt) {
-    environment::BeginForcePass(
+    environment::BeginForcePass<Seen>(
             candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
         return vehicle::ForceStatus::Success;
     }
     return vehicle::ComputeForcesModel6<
             ReuseWheelPassInvariants,
-            Handling>(
+            Handling,
+            Seen>(
             candidate, configuration, dt);
 }
 
@@ -51,6 +53,7 @@ template <
         bool WarpCoherentAcceleration = false,
         CudaHandlingSpecialization Handling =
                 CudaHandlingSpecialization::Generic,
+        bool Seen = true,
         typename Scratch = collision::CudaCollisionScratch,
         typename ContactCheckObserver = NoContactCheckObserver,
         typename Scripts = const race_scripts::NoRaceScripts>
@@ -65,7 +68,8 @@ __device__ inline Status CollisionSubstep(
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
-                    Handling>(
+                    Handling,
+                    Seen>(
                     candidate, configuration, dt);
     if (forceStatus != vehicle::ForceStatus::Success) {
         return static_cast<Status>(
@@ -88,7 +92,8 @@ __device__ inline Status CollisionSubstep(
                 collision::Respond<
                         TrackCollisionDiagnostics,
                         TrustedInputs,
-                        CompactReplacements>(
+                        CompactReplacements,
+                        Seen>(
                         scene, configuration, candidate, scratch, scripts);
     }
     if (collisionStatus != collision::Status::Success) {
@@ -122,6 +127,7 @@ __device__ inline Status Step(
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
         Scripts &scripts = race_scripts::NoRaceScripts{}) {
+    constexpr bool Seen = WriteOutputSnapshots || Scripts::Runs;
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -139,7 +145,11 @@ __device__ inline Status Step(
     // StadiumCar is registered in the dynamic collision group, so the
     // authoritative zone excludes it from the initial ungrouped force pass.
     if (candidate.body.dynamicActive) {
-        candidate.body.temporary = candidate.body.current;
+        if constexpr (Seen) {
+            candidate.body.temporary = candidate.body.current;
+        } else {
+            CopyMotion(candidate.body.current, candidate.body.temporary);
+        }
         const GmVec3 &linear =
                 candidate.body.current.linearSpeed;
         const GmVec3 &angular =
@@ -172,7 +182,8 @@ __device__ inline Status Step(
                                 CompactReplacements,
                                 EightOrderedEllipsoids,
                                 WarpCoherentAcceleration,
-                                Handling>(
+                                Handling,
+                                Seen>(
                                 scene, configuration, candidate,
                                 split, scratch, observer, scripts);
                 if (status != Status::Success) return status;
@@ -187,19 +198,25 @@ __device__ inline Status Step(
                         CompactReplacements,
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration,
-                        Handling>(
+                        Handling,
+                        Seen>(
                         scene, configuration, candidate,
                         remaining, scratch, observer, scripts);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }
-        candidate.body.write = candidate.body.temporary;
+        if constexpr (Seen) {
+            candidate.body.write = candidate.body.temporary;
+        } else {
+            CopyPlace(candidate.body.temporary, candidate.body.write);
+        }
     }
     if (candidate.vehicle.mobil.physicsUpdatesEnabled) {
         if constexpr (WriteOutputSnapshots) {
             vehicle::AfterContacts(candidate, configuration);
         } else {
-            vehicle::AfterContactsWithoutSnapshots(candidate);
+            vehicle::AfterContactsWithoutSnapshots<Seen>(
+                    candidate, configuration);
         }
     }
     return Status::Success;

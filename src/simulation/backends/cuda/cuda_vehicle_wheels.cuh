@@ -79,6 +79,20 @@ __device__ inline GmVec3 NormalizeOr(
     };
 }
 
+// What of IntegrateRealTime the physics reads.
+__device__ inline void NormalizeContactNormal(GmVec3 &normal) {
+    const float lengthSquared =
+            (normal.y * normal.y + normal.x * normal.x) +
+            normal.z * normal.z;
+    if (lengthSquared > VectorEpsilonSquared) {
+        const float inverseLength = exact::Divide(
+                1.0f, exact::Sqrt(lengthSquared));
+        normal.x *= inverseLength;
+        normal.y *= inverseLength;
+        normal.z = inverseLength * normal.z;
+    }
+}
+
 __device__ inline void IntegrateRealTime(
         CSceneVehicleCar::SSimulationWheel::SRealTimeState &wheel,
         float dt) {
@@ -412,7 +426,8 @@ __device__ inline void IntegrateWheelSuspension(
 template <
         bool ReuseWheelPassInvariants = false,
         CudaHandlingSpecialization Handling =
-                CudaHandlingSpecialization::Generic>
+                CudaHandlingSpecialization::Generic,
+        bool Seen = true>
 __device__ inline void IntegrateVehiclePrefix(
     CudaCandidatePhysicsState &candidate,
     const CudaPackedStaticConfigurationHeader *configuration,
@@ -426,7 +441,15 @@ __device__ inline void IntegrateVehiclePrefix(
             dynamics::detail::Dot(rotation.basisZ, worldSpeed),
     };
     const float forwardSpeed = localSpeed.z;
-    if (wheel_detail::UpdateWheelVisuals(vehicle)) {
+    if (!Seen && wheel_detail::UpdateWheelVisuals(vehicle)) {
+        for (std::uint32_t index = 0u;
+             index < facts::WheelCount(vehicle); ++index) {
+            wheel_detail::NormalizeContactNormal(
+                    vehicle.wheels.values[index].realTime.
+                            accumulatedContactNormal);
+        }
+    }
+    if (Seen && wheel_detail::UpdateWheelVisuals(vehicle)) {
         const float denominator =
                 fabsf(forwardSpeed) *
                         configuration->tuning.visual.wheelSpeedScale +

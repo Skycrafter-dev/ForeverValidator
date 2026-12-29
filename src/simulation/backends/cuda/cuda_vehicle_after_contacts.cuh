@@ -295,8 +295,20 @@ __device__ inline void AfterContacts(
             candidate, configuration);
 }
 
+template <bool Seen = true>
 __device__ inline void AfterContactsWithoutSnapshots(
-        CudaCandidatePhysicsState &candidate) {
+        CudaCandidatePhysicsState &candidate,
+        const CudaPackedStaticConfigurationHeader *configuration) {
+    if (configuration->raceClips.gravityVaries != 0u) {
+        // Magnets pull by it (race_clips::TurnMagnets).
+        auto &history = candidate.vehicle.frameHistory;
+        history.physicsPrevious.forwardSpeed =
+                history.physicsCurrent.forwardSpeed;
+        history.physicsCurrent.forwardSpeed = collision::detail::Dot(
+                candidate.body.current.rotation.basisZ,
+                candidate.body.current.linearSpeed);
+    }
+    if constexpr (!Seen) return;
     auto &contacts = candidate.vehicle.contacts;
     contacts.wheelContactCount = 0u;
     contacts.bodyContactCount = 0u;

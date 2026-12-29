@@ -189,6 +189,27 @@ struct CudaDynamicBodyState {
     std::uint32_t dynamicType = 0u;
 };
 
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+// All that is read of the state a step began with (CudaDynamicBodyState::write)
+// where nobody looks at the car but the search itself.
+__device__ inline void CopyPlace(const CHmsDyna::CHmsStateDyna &from,
+                                 CHmsDyna::CHmsStateDyna &to) {
+    to.rotation = from.rotation;
+    to.position = from.position;
+}
+
+// The same for the tick before's (CudaDynamicBodyState::temporary), which a
+// search's conditions read.
+__device__ inline void CopyMotion(const CHmsDyna::CHmsStateDyna &from,
+                                  CHmsDyna::CHmsStateDyna &to) {
+    to.rotationQuat = from.rotationQuat;
+    to.rotation = from.rotation;
+    to.position = from.position;
+    to.linearSpeed = from.linearSpeed;
+    to.angularSpeed = from.angularSpeed;
+}
+#endif
+
 struct CudaRacePhysicsState {
     CTrackManiaPlayer::RuntimeClone player{};
     CudaCheckpointSlots checkpointSlotsPassed{};

@@ -178,6 +178,11 @@ __device__ inline void Accumulate(
     target.z = value.z + target.z;
 }
 
+// Seen, here and in the vehicle's forces: whether somebody looks at what the
+// physics itself never reads (the values for a view of the car: the wheels'
+// frames and spin, impacts, springs of the camera, sums of forces). A search
+// does not, unless its map has scripts.
+template <bool Seen = true>
 __device__ inline void AddPointImpulse(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -258,11 +263,14 @@ __device__ inline void AddPointImpulse(
         state.angularSpeed.y *= clamp;
         state.angularSpeed.z *= clamp;
     }
-    Accumulate(candidate.vehicle.forceAccumulators.impulse,
-               localImpulse);
+    if constexpr (Seen) {
+        Accumulate(candidate.vehicle.forceAccumulators.impulse,
+                   localImpulse);
+    }
     candidate.body.dynamicActive = true;
 }
 
+template <bool Seen = true>
 __device__ inline void ComputeAndApplyContactImpulse(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -314,7 +322,7 @@ __device__ inline void ComputeAndApplyContactImpulse(
                 impulseScale * normal.z,
         };
     }
-    AddPointImpulse(candidate, configuration, impulse, point);
+    AddPointImpulse<Seen>(candidate, configuration, impulse, point);
 }
 
 struct MaterialData {
@@ -526,6 +534,7 @@ __device__ inline float BodyContactTangentLimit(
                       bodyContactTangentLimitOther;
 }
 
+template <bool Seen = true>
 __device__ inline void ApplyBodyContactImpulse(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -582,7 +591,7 @@ __device__ inline void ApplyBodyContactImpulse(
             impulseNormal.x = inverse * impulseNormal.x;
             impulseNormal.y *= inverse;
             impulseNormal.z = inverse * impulseNormal.z;
-            ComputeAndApplyContactImpulse(
+            ComputeAndApplyContactImpulse<Seen>(
                     candidate, configuration, restitution,
                     contact.localSpeed, impulseNormal,
                     contact.localPoint);
@@ -624,6 +633,7 @@ __device__ inline bool ApplyWheelReplacement(
     return blocked;
 }
 
+template <bool Seen = true>
 __device__ inline void ApplyWheelImpulse(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -641,7 +651,7 @@ __device__ inline void ApplyWheelImpulse(
             normalSpeed * contact.localNormal.z,
     };
     if (replacementBlocked || !(component.y < 0.0f)) {
-        ComputeAndApplyContactImpulse(
+        ComputeAndApplyContactImpulse<Seen>(
                 candidate, configuration,
                 -WheelContactImpulse(
                         configuration, contact.peerMaterial),
@@ -660,7 +670,7 @@ __device__ inline void ApplyWheelImpulse(
             contact.localNormal.x * withoutVertical.x +
             contact.localNormal.z * withoutVertical.z;
     if (remainingNormal < 0.0f) {
-        ComputeAndApplyContactImpulse(
+        ComputeAndApplyContactImpulse<Seen>(
                 candidate, configuration,
                 -WheelContactImpulse(
                         configuration, contact.peerMaterial),
@@ -669,6 +679,7 @@ __device__ inline void ApplyWheelImpulse(
     }
 }
 
+template <bool Seen = true>
 __device__ inline void AbsorbWheel(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -682,11 +693,15 @@ __device__ inline void AbsorbWheel(
     if (!wheel.realTime.contactPresent) {
         candidate.vehicle.contacts.
                 lateralSlowDownContactActive = true;
-        wheel.realTime.rejectedNormalContactPoint =
-                contact.localPoint;
-        wheel.realTime.rejectedNormalContact = true;
+        if constexpr (Seen) {
+            wheel.realTime.rejectedNormalContactPoint =
+                    contact.localPoint;
+            wheel.realTime.rejectedNormalContact = true;
+        }
     } else {
-        ++wheel.realTime.contactNormalSampleCount;
+        if constexpr (Seen) {
+            ++wheel.realTime.contactNormalSampleCount;
+        }
         Accumulate(wheel.realTime.accumulatedContactNormal,
                    contact.localNormal);
         wheel.realTime.contactMaterial =
@@ -708,7 +723,7 @@ __device__ inline void AbsorbWheel(
     const bool blocked = ApplyWheelReplacement(
             wheel, contact, configuration);
     if (wheel.realTime.contactPresent) {
-        ApplyWheelImpulse(candidate, configuration, wheel,
+        ApplyWheelImpulse<Seen>(candidate, configuration, wheel,
                           contact, blocked);
         return;
     }
@@ -722,7 +737,7 @@ __device__ inline void AbsorbWheel(
                 candidate.body.parameters.localCenterOfMass.y,
                 contact.localPoint.z,
         };
-        ComputeAndApplyContactImpulse(
+        ComputeAndApplyContactImpulse<Seen>(
                 candidate, configuration,
                 -BodyContactImpulse(
                         configuration, contact.peerMaterial),
@@ -730,6 +745,7 @@ __device__ inline void AbsorbWheel(
     }
 }
 
+template <bool Seen = true>
 __device__ inline void AbsorbVehicle(
         CudaCandidatePhysicsState &candidate,
         const CudaPackedStaticConfigurationHeader *configuration,
@@ -745,6 +761,7 @@ __device__ inline void AbsorbVehicle(
         return;
     }
     candidate.vehicle.airControl.refreshMemory = true;
+    if constexpr (Seen) {
     const float impact = fabsf(
             contact.localNormal.y * contact.localSpeed.y +
             contact.localNormal.x * contact.localSpeed.x +
@@ -766,12 +783,15 @@ __device__ inline void AbsorbVehicle(
                             frontWheelImpactBucket;
         }
     }
+    }
     if (contact.wheelIndex != UINT32_MAX) {
-        candidate.vehicle.contacts.lastWheelContactMaterial =
-                static_cast<EPlugSurfaceMaterialId>(
-                        contact.peerMaterial);
-        AbsorbWheel(candidate, configuration, contact);
-        ++candidate.vehicle.contacts.wheelContactCount;
+        if constexpr (Seen) {
+            candidate.vehicle.contacts.lastWheelContactMaterial =
+                    static_cast<EPlugSurfaceMaterialId>(
+                            contact.peerMaterial);
+            ++candidate.vehicle.contacts.wheelContactCount;
+        }
+        AbsorbWheel<Seen>(candidate, configuration, contact);
         return;
     }
     if (contact.localNormal.y < -0.75f &&
@@ -788,20 +808,22 @@ __device__ inline void AbsorbVehicle(
                 contact.localNormal.z * along,
         };
     }
-    Accumulate(candidate.vehicle.contacts.bodyContactPointSum,
-               contact.localPoint);
-    Accumulate(candidate.vehicle.contacts.bodyContactNormalSum,
-               contact.localNormal);
-    ++candidate.vehicle.contacts.bodyContactCount;
     candidate.vehicle.contacts.bodyContactPresent = true;
-    candidate.vehicle.contacts.lastBodyContactMaterial =
-            static_cast<EPlugSurfaceMaterialId>(
-                    contact.peerMaterial);
+    if constexpr (Seen) {
+        Accumulate(candidate.vehicle.contacts.bodyContactPointSum,
+                   contact.localPoint);
+        Accumulate(candidate.vehicle.contacts.bodyContactNormalSum,
+                   contact.localNormal);
+        ++candidate.vehicle.contacts.bodyContactCount;
+        candidate.vehicle.contacts.lastBodyContactMaterial =
+                static_cast<EPlugSurfaceMaterialId>(
+                        contact.peerMaterial);
+    }
     if (::forevervalidator::simulation::cuda::facts::
                 WheelForceMode(configuration) ==
         static_cast<std::uint32_t>(
                 CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse)) {
-        ApplyBodyContactImpulse(
+        ApplyBodyContactImpulse<Seen>(
                 candidate, configuration, contact);
     }
 }
@@ -812,6 +834,7 @@ template <
         bool TrackDiagnostics = true,
         bool TrustedInputs = false,
         bool CompactReplacements = false,
+        bool Seen = true,
         typename Scratch = CudaCollisionScratch,
         typename Scripts = const race_scripts::NoRaceScripts>
 __device__ inline Status Respond(
@@ -900,7 +923,7 @@ __device__ inline Status Respond(
                             collision.staticSurfaceIndex);
         }
         if (absorbs) {
-            response_detail::AbsorbVehicle(
+            response_detail::AbsorbVehicle<Seen>(
                     candidate, configuration, contact);
         }
         if constexpr (TrackDiagnostics) {
