@@ -56,12 +56,21 @@ namespace forevervalidator::simulation {
 
 namespace {
 
-constexpr std::uint32_t SimulationBlockSize = 32u;
+// (another shape for a trial: both macros, for host and device)
+#if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
+#define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
+#endif
+#if !defined(FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS)
+#define FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS 17u
+#endif
+constexpr std::uint32_t SimulationBlockSize =
+        FOREVERVALIDATOR_SEARCH_BLOCK_SIZE;
 constexpr std::uint32_t GenerationBlockSize = 128u;
 // One kernel for every batch size: within 1% of a 16-block (more registers)
 // build on full GPUs, and a third faster on small batches (warp-coherent
 // acceleration). Measured on Stadium, 4k-32k candidates.
-constexpr std::uint32_t SimulationKernelMinimumBlocksPerSm = 17u;
+constexpr std::uint32_t SimulationKernelMinimumBlocksPerSm =
+        FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS;
 // The state before one of the last unfinished ticks is kept, so that exact
 // finish refinement replays a few ticks instead of a long timeline suffix:
 // copying it takes longer than those ticks do for the few that finish.
