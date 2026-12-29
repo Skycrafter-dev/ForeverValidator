@@ -1190,6 +1190,10 @@ public:
     // raceCompleted, raceGivenUp, finishTimeMs, finishTime, respawnCount,
     // carNumber, carScale and acceptedCheckpointEvents. The rest of the state stays as it is.
     void Read(std::size_t index, PhysicsSandboxStateView &state) const;
+    // Only the car's position and linearSpeed. False where the race was
+    // over by then, completed or given up, or there is no such tick.
+    bool ReadCar(std::size_t index, Vector3 &position,
+                 Vector3 &linearSpeed) const noexcept;
 
 private:
     friend class PhysicsSandbox;

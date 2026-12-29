@@ -5486,6 +5486,20 @@ void PhysicsSandboxTicks::Read(std::size_t index, PhysicsSandboxStateView &state
     }
 }
 
+bool PhysicsSandboxTicks::ReadCar(std::size_t index, Vector3 &position,
+                                  Vector3 &linearSpeed) const noexcept {
+    if (index >= Size()) {
+        return false;
+    }
+    const ReplayTickRecorder::Tick &tick = impl_->recorder.ticks[index];
+    if (tick.race.raceCompleted || tick.race.raceGivenUp) {
+        return false;
+    }
+    position = ToPublicVector(tick.frame.position);
+    linearSpeed = ToPublicVector(tick.frame.linearSpeed);
+    return true;
+}
+
 PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
         std::uint32_t count, PhysicsSandboxTicks &ticks) noexcept {
     try {
