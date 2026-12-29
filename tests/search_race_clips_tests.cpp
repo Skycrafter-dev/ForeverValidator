@@ -100,7 +100,8 @@ constexpr Replay Replays[] = {
          32590u, 1100u},
         // Scripts with classes, a script that writes curves, and one that puts
         // the start elsewhere. (The first and last do so much in each frame
-        // that a thread of a card runs some 25 ticks a second.)
+        // that a thread of a card runs some 25 ticks a second in the exact
+        // engine.)
         {"tmunlimiter-20-script-first-format.Replay.Gbx", 0u, 0u, 2500u,
          0u, 0u, 1200u},
         {"tmunlimiter-20-script-curve.Replay.Gbx"},

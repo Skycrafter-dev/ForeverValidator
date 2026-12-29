@@ -813,6 +813,30 @@ public:
         return value;
     }
 
+    // A number from 0 to range, of at most 32 bits.
+    __device__ std::uint64_t UniformWord(std::uint64_t range) {
+        if (range == UINT32_MAX) {
+            return Next();
+        }
+        const std::uint32_t extendedRange =
+                static_cast<std::uint32_t>(range + 1u);
+        std::uint64_t product =
+                static_cast<std::uint64_t>(Next()) * extendedRange;
+        std::uint32_t low = static_cast<std::uint32_t>(product);
+        if (low < extendedRange) {
+            const std::uint32_t threshold =
+                    static_cast<std::uint32_t>(-extendedRange) %
+                    extendedRange;
+            while (low < threshold) {
+                product = static_cast<std::uint64_t>(Next()) * extendedRange;
+                low = static_cast<std::uint32_t>(product);
+            }
+        }
+        return product >> 32u;
+    }
+
+    // Does not call itself for the upper half: nvcc leaves the stack of a
+    // function that does out of its kernel's size.
     __device__ std::uint64_t UniformUnsigned(std::uint64_t minimum,
                                              std::uint64_t maximum) {
         if (minimum > maximum) {
@@ -821,41 +845,19 @@ public:
             maximum = swap;
         }
         const std::uint64_t range = maximum - minimum;
-        std::uint64_t result = 0u;
-        if (range < UINT32_MAX) {
-            const std::uint32_t extendedRange =
-                    static_cast<std::uint32_t>(range + 1u);
-            std::uint64_t product =
-                    static_cast<std::uint64_t>(Next()) * extendedRange;
-            std::uint32_t low = static_cast<std::uint32_t>(product);
-            if (low < extendedRange) {
-                const std::uint32_t threshold =
-                        static_cast<std::uint32_t>(-extendedRange) %
-                        extendedRange;
-                while (low < threshold) {
-                    product =
-                            static_cast<std::uint64_t>(Next()) *
-                            extendedRange;
-                    low = static_cast<std::uint32_t>(product);
-                }
-            }
-            result = product >> 32u;
-        } else if (range == UINT32_MAX) {
-            result = Next();
-        } else {
-            do {
-                constexpr std::uint64_t generatorRange =
-                        UINT64_C(1) << 32u;
-                const std::uint64_t high = UniformUnsigned(
-                        0u, range / generatorRange);
-                const std::uint64_t temporary =
-                        generatorRange * high;
-                result = temporary + Next();
-                if (result <= range && result >= temporary) {
-                    break;
-                }
-            } while (true);
+        if (range <= UINT32_MAX) {
+            return UniformWord(range) + minimum;
         }
+        constexpr std::uint64_t generatorRange = UINT64_C(1) << 32u;
+        std::uint64_t result = 0u;
+        do {
+            const std::uint64_t temporary =
+                    generatorRange * UniformWord(range / generatorRange);
+            result = temporary + Next();
+            if (result <= range && result >= temporary) {
+                break;
+            }
+        } while (true);
         return result + minimum;
     }
 
