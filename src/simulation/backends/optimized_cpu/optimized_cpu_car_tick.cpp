@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "engine/physics/dynamics/hms_corpus.h"
@@ -67,6 +68,7 @@ void OptimizedCpuCarTick::Forget(void) noexcept {
     isPlanned_ = false;
     shapesAreFilled = false;
     rest.Clear();
+    ForgetSurroundings();
 }
 
 void OptimizedCpuCarTick::MakeBoxes(void) const noexcept {
@@ -87,6 +89,7 @@ bool OptimizedCpuCarTick::Plan(
         shapesAreFilled = false;
         rest.Clear();
         clearWay_ = -1.0f;
+        ForgetSurroundings();
     }
     sizesChanged_ = sizesMayChange;
     boundsRevision_ = bounds_->Revision();
@@ -103,6 +106,7 @@ bool OptimizedCpuCarTick::Plan(
         shapesAreFilled = false;
         rest.Clear();
         clearWay_ = -1.0f;
+        ForgetSurroundings();
         passesToWait_ = 0u;
         if (isAvailable_) {
             // Of the other bodies, whose pairs stay as they are now.
@@ -227,51 +231,20 @@ double WayToBody(const CHmsCorpus &body, const GmVec3 &place) {
     return nearest;
 }
 
-// The largest square of the distance of a shape's center from the car's origin.
-float LargestSquaredReach(const OptimizedCpuCarShapes &shapes) noexcept {
-    const GmVec3 &origin = shapes.rootLocation.translation;
-    const float *const x = shapes.prepared.worldTx.values.data();
-    const float *const y = shapes.prepared.worldTy.values.data();
-    const float *const z = shapes.prepared.worldTz.values.data();
-#if defined(__SSE2__)
-    const auto squared = [&](std::size_t first) {
-        const __m128 wayX = _mm_sub_ps(_mm_load_ps(x + first),
-                                       _mm_set1_ps(origin.x));
-        const __m128 wayY = _mm_sub_ps(_mm_load_ps(y + first),
-                                       _mm_set1_ps(origin.y));
-        const __m128 wayZ = _mm_sub_ps(_mm_load_ps(z + first),
-                                       _mm_set1_ps(origin.z));
-        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(wayX, wayX),
-                                     _mm_mul_ps(wayY, wayY)),
-                          _mm_mul_ps(wayZ, wayZ));
-    };
-    __m128 largest = _mm_max_ps(squared(0u), squared(4u));
-    largest = _mm_max_ps(largest, _mm_movehl_ps(largest, largest));
-    largest = _mm_max_ss(largest, _mm_shuffle_ps(largest, largest, 1));
-    return _mm_cvtss_f32(largest);
-#else
-    float largest = 0.0f;
-    for (std::size_t lane = 0u; lane < 8u; ++lane) {
-        const float wayX = x[lane] - origin.x;
-        const float wayY = y[lane] - origin.y;
-        const float wayZ = z[lane] - origin.z;
-        largest = std::max(largest, (wayX * wayX + wayY * wayY) + wayZ * wayZ);
-    }
-    return largest;
-#endif
-}
-
 }  // namespace
 
 bool OptimizedCpuCarTick::OthersAreFar(
         const OptimizedCpuCarShapes &shapesNow) noexcept {
-    const GmVec3 &place = shapesNow.rootLocation.translation;
+    const GmVec3 &minimum = shapesNow.lanes.minimumOfAll;
+    const GmVec3 &maximum = shapesNow.lanes.maximumOfAll;
     const auto isWithin = [&] {
-        return std::fabs(place.x - measuredAt_.x) <= clearWay_ &&
-               std::fabs(place.y - measuredAt_.y) <= clearWay_ &&
-               std::fabs(place.z - measuredAt_.z) <= clearWay_ &&
-               shapesNow.largestHalfDiagonal <= halfDiagonal_ &&
-               LargestSquaredReach(shapesNow) <= squaredReach_;
+        return minimum.x >= measuredAt_.x - clearWay_ &&
+               minimum.y >= measuredAt_.y - clearWay_ &&
+               minimum.z >= measuredAt_.z - clearWay_ &&
+               maximum.x <= measuredAt_.x + clearWay_ &&
+               maximum.y <= measuredAt_.y + clearWay_ &&
+               maximum.z <= measuredAt_.z + clearWay_ &&
+               shapesNow.largestHalfDiagonal <= halfDiagonal_;
     };
     if (isWithin()) {
         return true;
@@ -299,29 +272,78 @@ bool OptimizedCpuCarTick::OthersAreFar(
 void OptimizedCpuCarTick::MeasureOthers(
         const OptimizedCpuCarShapes &shapesNow) noexcept {
     constexpr double SquareRootOf3 = 1.7320508075688772;
-    // For the wheels, which move against the car.
-    constexpr double Room = 0.5;
     const GmVec3 &place = shapesNow.rootLocation.translation;
-    const double reach =
-            std::sqrt(static_cast<double>(LargestSquaredReach(shapesNow))) +
-            Room;
     measuredAt_ = place;
     clearWay_ = -1.0f;
     const double farthest = std::max({std::fabs(place.x), std::fabs(place.y),
                                       std::fabs(place.z)});
-    if (!(reach < 100.0) || !(farthest < 1.0e6)) {
+    if (!(farthest < 1.0e6)) {
         return;
     }
-    squaredReach_ = static_cast<float>(reach * reach);
     halfDiagonal_ = shapesNow.largestHalfDiagonal;
     double nearest = 1.0e6;
     for (const Other &other : others_) {
         nearest = std::min(nearest, WayToBody(*other.corpus, place));
     }
     // The boxes are off by a few roundings of the places, the car's by those
-    // of a rotation that is not quite one.
+    // of a rotation that is not quite one, and so are the ends of the way.
     const double rounding = 0.05 + (farthest + std::fabs(nearest)) * 1.0e-5;
     clearWay_ = static_cast<float>(
-            nearest - reach -
-            SquareRootOf3 * shapesNow.largestHalfDiagonal - rounding);
+            nearest - SquareRootOf3 * shapesNow.largestHalfDiagonal -
+            rounding);
+}
+
+// The groups' sets go on by themselves from there.
+void OptimizedCpuCarTick::LeaveSurroundings(void) noexcept {
+    surroundings_.isKnown = false;
+    const float *const last = surroundings_.lastMinimum;
+    for (const Against &against : againsts_) {
+        if (against.transforms != nullptr) {
+            against.transforms->SetLastPacketCorner(
+                    {last[0u], last[1u], last[2u]});
+        }
+    }
+}
+
+void OptimizedCpuCarTick::LearnSurroundings(
+        const OptimizedCpuNearLanes &lanes) noexcept {
+    Surroundings &known = surroundings_;
+    constexpr float Endless = std::numeric_limits<float>::infinity();
+    const float clearWay = others_.empty() ? Endless : clearWay_;
+    float reach = Endless;
+    GmVec3 minimum = {measuredAt_.x - clearWay, measuredAt_.y - clearWay,
+                      measuredAt_.z - clearWay};
+    GmVec3 maximum = {measuredAt_.x + clearWay, measuredAt_.y + clearWay,
+                      measuredAt_.z + clearWay};
+    known.setCount = 0u;
+    for (Against &against : againsts_) {
+        against.hasNearTriangles = false;
+        if (against.transforms == nullptr) {
+            continue;
+        }
+        const OptimizedCpuNearTriangleSet &set = against.transforms->NearSet();
+        if (known.setCount == known.sets.size() ||
+            !set.Covers(lanes.minimumOfAll, lanes.maximumOfAll)) {
+            return;
+        }
+        against.hasNearTriangles = set.Size() != 0u;
+        known.sets[known.setCount] = &set;
+        known.revisions[known.setCount] = set.Revision();
+        ++known.setCount;
+        reach = std::min(reach, against.transforms->NearBoxReach());
+        minimum = {std::max(minimum.x, set.Minimum().x),
+                   std::max(minimum.y, set.Minimum().y),
+                   std::max(minimum.z, set.Minimum().z)};
+        maximum = {std::min(maximum.x, set.Maximum().x),
+                   std::min(maximum.y, set.Maximum().y),
+                   std::min(maximum.z, set.Maximum().z)};
+    }
+    const float lowest[4u] = {minimum.x, minimum.y, minimum.z, -Endless};
+    const float highest[4u] = {maximum.x, maximum.y, maximum.z, reach};
+    std::copy(std::begin(lowest), std::end(lowest), known.minimum);
+    std::copy(std::begin(highest), std::end(highest), known.maximum);
+    known.lastMinimum[0u] = lanes.minimumOfAll.x;
+    known.lastMinimum[1u] = lanes.minimumOfAll.y;
+    known.lastMinimum[2u] = lanes.minimumOfAll.z;
+    known.isKnown = true;
 }

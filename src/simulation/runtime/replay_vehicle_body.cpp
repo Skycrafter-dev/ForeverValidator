@@ -4,8 +4,8 @@
 #include "engine/physics/world/hms_zone.h"
 namespace {
 
-ReplayDynaFrameState CaptureFrame(const CHmsDyna::CHmsStateDyna &source) {
-    ReplayDynaFrameState frame;
+void CaptureFrame(const CHmsDyna::CHmsStateDyna &source,
+                  ReplayDynaFrameState &frame) {
     frame.rotationQuaternion = source.rotationQuat;
     frame.rotation = source.rotation;
     frame.position = source.position;
@@ -15,6 +15,11 @@ ReplayDynaFrameState CaptureFrame(const CHmsDyna::CHmsStateDyna &source) {
     frame.force = source.force;
     frame.torque = source.torque;
     frame.inverseInertiaWorld = source.inverseInertiaWorld;
+}
+
+ReplayDynaFrameState CaptureFrame(const CHmsDyna::CHmsStateDyna &source) {
+    ReplayDynaFrameState frame;
+    CaptureFrame(source, frame);
     return frame;
 }
 
@@ -141,6 +146,10 @@ ReplayVehicleBody::CaptureDynaParameters() const {
 
 ReplayDynaFrameState ReplayVehicleBody::CaptureCurrentFrame() const {
     return CaptureFrame(dyna.CurrentState());
+}
+
+void ReplayVehicleBody::CaptureCurrentFrame(ReplayDynaFrameState &frame) const {
+    CaptureFrame(dyna.CurrentState(), frame);
 }
 
 ReplayDynaFrameState

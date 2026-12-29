@@ -12,6 +12,10 @@ public:
     static DiscriminatedResult Success(T value) {
         return DiscriminatedResult(std::in_place_index<0>, std::move(value));
     }
+    // A value made where the result holds it, to be filled there.
+    static DiscriminatedResult SuccessInPlace() {
+        return DiscriminatedResult(std::in_place_index<0>);
+    }
     static DiscriminatedResult Failure(E error) {
         return DiscriminatedResult(std::in_place_index<1>, std::move(error));
     }

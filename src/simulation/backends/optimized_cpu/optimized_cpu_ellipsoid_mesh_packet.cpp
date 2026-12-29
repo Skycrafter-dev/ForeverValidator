@@ -30,106 +30,6 @@ namespace {
 
 constexpr std::size_t PacketWidth =
         OptimizedCpuPreparedEllipsoidMeshPacket::Width;
-constexpr std::size_t PacketTraversalCapacity =
-        OptimizedCpuPreparedEllipsoidMeshPacket::TraversalCapacity;
-
-bool IsFiniteTransform(const GmIso4 &transform) noexcept {
-    const float values[] = {
-        transform.rotation.basisX.x,
-        transform.rotation.basisX.y,
-        transform.rotation.basisX.z,
-        transform.rotation.basisY.x,
-        transform.rotation.basisY.y,
-        transform.rotation.basisY.z,
-        transform.rotation.basisZ.x,
-        transform.rotation.basisZ.y,
-        transform.rotation.basisZ.z,
-        transform.translation.x,
-        transform.translation.y,
-        transform.translation.z,
-    };
-    for (float value : values) {
-        if (!std::isfinite(value)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool BuildPreparedPacket(
-        const OptimizedCpuEllipsoidMeshPacketLane *lanes,
-        std::size_t laneCount,
-        std::uint32_t requestedMask,
-        OptimizedCpuPreparedEllipsoidMeshPacket *prepared) noexcept {
-    if (lanes == nullptr || prepared == nullptr || laneCount < 2u ||
-        laneCount > PacketWidth) {
-        return false;
-    }
-    const std::uint32_t laneMask =
-            (1u << static_cast<unsigned int>(laneCount)) - 1u;
-    requestedMask &= laneMask;
-    OptimizedCpuPreparedEllipsoidMeshPacket candidate{};
-    candidate.laneCount = laneCount;
-    candidate.preparedMask = requestedMask;
-    if (requestedMask == 0u) {
-        *prepared = candidate;
-        return true;
-    }
-
-    for (std::size_t lane = 0u; lane < laneCount; ++lane) {
-        if ((requestedMask & (1u << lane)) == 0u) {
-            continue;
-        }
-        const LocatedGmSurf *located = lanes[lane].ellipsoid;
-        if (located == nullptr || located->surf == nullptr ||
-            located->iso == nullptr ||
-            lanes[lane].collisionBuffer == nullptr ||
-            typeid(*located->surf) != typeid(GmSurfEllipsoid)) {
-            return false;
-        }
-        const GmSurfEllipsoid &ellipsoid =
-                static_cast<const GmSurfEllipsoid &>(*located->surf);
-        const GmVec3 radii = ellipsoid.radii;
-        if (!(0.0f < radii.x && 0.0f < radii.y && 0.0f < radii.z) ||
-            !std::isfinite(radii.x) || !std::isfinite(radii.y) ||
-            !std::isfinite(radii.z)) {
-            return false;
-        }
-        const GmIso4 ellipsoidWorld = located->enabled == 0
-                ? GmIso4{
-                      {{1.0f, 0.0f, 0.0f},
-                       {0.0f, 1.0f, 0.0f},
-                       {0.0f, 0.0f, 1.0f}},
-                      {0.0f, 0.0f, 0.0f}}
-                : *located->iso;
-        candidate.worldXx.values[lane] =
-                ellipsoidWorld.rotation.basisX.x;
-        candidate.worldXy.values[lane] =
-                ellipsoidWorld.rotation.basisY.x;
-        candidate.worldXz.values[lane] =
-                ellipsoidWorld.rotation.basisZ.x;
-        candidate.worldYx.values[lane] =
-                ellipsoidWorld.rotation.basisX.y;
-        candidate.worldYy.values[lane] =
-                ellipsoidWorld.rotation.basisY.y;
-        candidate.worldYz.values[lane] =
-                ellipsoidWorld.rotation.basisZ.y;
-        candidate.worldZx.values[lane] =
-                ellipsoidWorld.rotation.basisX.z;
-        candidate.worldZy.values[lane] =
-                ellipsoidWorld.rotation.basisY.z;
-        candidate.worldZz.values[lane] =
-                ellipsoidWorld.rotation.basisZ.z;
-        candidate.worldTx.values[lane] = ellipsoidWorld.translation.x;
-        candidate.worldTy.values[lane] = ellipsoidWorld.translation.y;
-        candidate.worldTz.values[lane] = ellipsoidWorld.translation.z;
-        candidate.SetRadii(lane, radii);
-        candidate.materials[lane] = ellipsoid.material;
-        candidate.buffers[lane] = lanes[lane].collisionBuffer;
-    }
-    *prepared = candidate;
-    return true;
-}
 
 #if FV_E031_HAS_X86_PACKET
 
@@ -195,30 +95,6 @@ namespace packet_sse2 {
 #undef FV_PACKET_TARGET
 #undef FV_PACKET_INLINE
 }  // namespace packet_sse2
-
-// The packet on the instruction set in use (a set the processor has).
-bool RunPacket(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        std::uint32_t activeMask,
-        const GmIso4 &meshIso,
-        const GmIso4 &meshInverse,
-        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
-        const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy,
-        std::uint32_t *hitMask) noexcept {
-    switch (OptimizedCpuPacketIsaInUse()) {
-    case OptimizedCpuPacketIsa::Avx512:
-        return packet_avx512::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
-    case OptimizedCpuPacketIsa::Avx2:
-        return packet_avx2::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
-    case OptimizedCpuPacketIsa::Avx:
-        return packet_avx::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
-    case OptimizedCpuPacketIsa::Sse2:
-        return packet_sse2::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
-    case OptimizedCpuPacketIsa::Scalar:
-        break;
-    }
-    return false;
-}
 
 // 0 without a packet.
 std::uint32_t RunPacketTriangles(
@@ -372,105 +248,46 @@ void OptimizedCpuPreparedEllipsoidMeshPacket::SetRadii(
     SetIsTurned(lane, true);
 }
 
+// Three times what the lane's and the mesh's rotations may be off by, each of
+// them (OptimizedCpuNearRotationTolerance), and some more.
+constexpr float OptimizedCpuPacketTurnSkew = 8.0e-5f;
+
+void OptimizedCpuPreparedEllipsoidMeshPacket::FinishRadii(void) noexcept {
+#if defined(__SSE2__)
+    for (std::size_t first = 0u; first < Width; first += 4u) {
+        const __m128 x = _mm_load_ps(radiiX.values.data() + first);
+        const __m128 y = _mm_load_ps(radiiY.values.data() + first);
+        const __m128 z = _mm_load_ps(radiiZ.values.data() + first);
+        const __m128 one = _mm_set1_ps(1.0f);
+        const __m128 inverseX = _mm_div_ps(one, x);
+        const __m128 inverseY = _mm_div_ps(one, y);
+        const __m128 inverseZ = _mm_div_ps(one, z);
+        const __m128 largest =
+                _mm_max_ps(_mm_max_ps(inverseX, inverseY), inverseZ);
+        _mm_store_ps(inverseRadiiX.values.data() + first, inverseX);
+        _mm_store_ps(inverseRadiiY.values.data() + first, inverseY);
+        _mm_store_ps(inverseRadiiZ.values.data() + first, inverseZ);
+        _mm_store_ps(largestInverse.values.data() + first, largest);
+        _mm_store_ps(turnRoom.values.data() + first,
+                     _mm_mul_ps(_mm_mul_ps(_mm_max_ps(_mm_max_ps(x, y), z),
+                                           largest),
+                                _mm_set1_ps(OptimizedCpuPacketTurnSkew)));
+    }
+#else
+    for (std::size_t lane = 0u; lane < Width; ++lane) {
+        SetRadii(lane, {radiiX.values[lane], radiiY.values[lane],
+                        radiiZ.values[lane]});
+    }
+#endif
+}
+
 void OptimizedCpuPreparedEllipsoidMeshPacket::SetIsTurned(
         std::size_t lane, bool isTurned) noexcept {
-    // Three times what the lane's and the mesh's rotations may be off by, each
-    // of them (OptimizedCpuNearRotationTolerance), and some more.
-    constexpr float Skew = 8.0e-5f;
     turnRoom.values[lane] = isTurned
             ? std::max({radiiX.values[lane], radiiY.values[lane],
                         radiiZ.values[lane]}) *
-                      largestInverse.values[lane] * Skew
+                      largestInverse.values[lane] * OptimizedCpuPacketTurnSkew
             : std::numeric_limits<float>::infinity();
-}
-
-bool PrepareOptimizedCpuEllipsoidMeshPacket(
-        const OptimizedCpuEllipsoidMeshPacketLane *lanes,
-        std::size_t laneCount,
-        std::uint32_t preparedMask,
-        OptimizedCpuPreparedEllipsoidMeshPacket *prepared) noexcept {
-    if (!OptimizedCpuEllipsoidMeshPacketAvailable()) {
-        return false;
-    }
-    return BuildPreparedPacket(
-            lanes, laneCount, preparedMask, prepared);
-}
-
-bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        std::uint32_t activeMask,
-        const LocatedGmSurf &mesh,
-        const GmIso4 &meshInverse,
-        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
-        std::uint32_t *hitMask) noexcept {
-    if (hitMask == nullptr || prepared.laneCount < 2u ||
-        prepared.laneCount > PacketWidth) {
-        return false;
-    }
-    *hitMask = 0u;
-    const std::uint32_t laneMask =
-            (1u << static_cast<unsigned int>(prepared.laneCount)) - 1u;
-    activeMask &= laneMask;
-    if ((activeMask & ~prepared.preparedMask) != 0u ||
-        mesh.surf == nullptr || mesh.iso == nullptr ||
-        typeid(*mesh.surf) != typeid(GmSurfMesh) ||
-        !IsFiniteTransform(meshInverse) ||
-        !triangles.IsFor(static_cast<const GmSurfMesh &>(*mesh.surf))) {
-        return false;
-    }
-    if (activeMask == 0u) {
-        return true;
-    }
-#if FV_E031_HAS_X86_PACKET
-    OptimizedCpuStaticMeshTriangleHierarchyView hierarchy;
-    if (!triangles.TriangleHierarchyView(&hierarchy)) {
-        return false;
-    }
-    return RunPacket(
-            prepared,
-            activeMask,
-            *mesh.iso,
-            meshInverse,
-            triangles,
-            hierarchy,
-            hitMask);
-#else
-    return false;
-#endif
-}
-
-bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        std::uint32_t activeMask,
-        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        std::uint32_t *hitMask) noexcept {
-    if (hitMask == nullptr || prepared.laneCount < 2u ||
-        prepared.laneCount > PacketWidth) {
-        return false;
-    }
-    *hitMask = 0u;
-    const std::uint32_t laneMask =
-            (1u << static_cast<unsigned int>(prepared.laneCount)) - 1u;
-    activeMask &= laneMask;
-    if ((activeMask & ~prepared.preparedMask) != 0u ||
-        !mesh.IsAvailable()) {
-        return false;
-    }
-    if (activeMask == 0u) {
-        return true;
-    }
-#if FV_E031_HAS_X86_PACKET
-    return RunPacket(
-            prepared,
-            activeMask,
-            mesh.meshIso,
-            mesh.meshInverse,
-            *mesh.triangles,
-            mesh.hierarchy,
-            hitMask);
-#else
-    return false;
-#endif
 }
 
 std::uint32_t GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
@@ -495,39 +312,6 @@ std::uint32_t GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedC
     (void)contacts;
     return 0u;
 #endif
-}
-
-bool GmCollision_EllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
-        const OptimizedCpuEllipsoidMeshPacketLane *lanes,
-        std::size_t laneCount,
-        std::uint32_t activeMask,
-        const LocatedGmSurf &mesh,
-        const GmIso4 &meshInverse,
-        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
-        std::uint32_t *hitMask) noexcept {
-    if (hitMask == nullptr || !OptimizedCpuEllipsoidMeshPacketAvailable()) {
-        return false;
-    }
-    *hitMask = 0u;
-    if (mesh.surf == nullptr || typeid(*mesh.surf) != typeid(GmSurfMesh) ||
-        !triangles.IsFor(static_cast<const GmSurfMesh &>(*mesh.surf))) {
-        return false;
-    }
-    if (mesh.iso == nullptr || !IsFiniteTransform(meshInverse)) {
-        return false;
-    }
-    OptimizedCpuPreparedEllipsoidMeshPacket prepared;
-    if (!BuildPreparedPacket(
-                lanes, laneCount, activeMask, &prepared)) {
-        return false;
-    }
-    return GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
-            prepared,
-            activeMask,
-            mesh,
-            meshInverse,
-            triangles,
-            hitMask);
 }
 
 #undef FV_E031_HAS_X86_PACKET

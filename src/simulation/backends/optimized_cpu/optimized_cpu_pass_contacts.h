@@ -44,6 +44,8 @@ public:
         // Each pair's as the bytes of a GmCollision, all but its materialB.
         std::byte contacts[8u][64u];
         std::uint8_t lanes[8u];
+        // Each pair's lane once more, as a bit of the pair's byte.
+        std::uint64_t laneBits;
         std::uint32_t hits;
         std::uint32_t faces;
         // Those that have hits.

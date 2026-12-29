@@ -9,11 +9,7 @@ namespace {
 
 // Boxes in a row, in groups of up to eight neighbours, so that a query meets
 // few of the groups.
-struct NearBox {
-    // Of its corners; infinite if the box is no usable one.
-    std::array<double, 3u> minimum;
-    std::array<double, 3u> maximum;
-    GmBoxAligned bounds;
+struct NearBox : OptimizedCpuNearBoxTree::Extent {
     bool holdsNeedle;
 
     void Include(const NearBox &other) noexcept {
@@ -28,7 +24,7 @@ struct NearBox {
 NearBox NearBoxOf(const OptimizedCpuNearBoxTree::Entry &entry) noexcept {
     constexpr double Infinity = std::numeric_limits<double>::infinity();
     const GmBoxAligned &bounds = entry.bounds;
-    NearBox box = {{}, {}, bounds, entry.isNeedle};
+    NearBox box = {{}, entry.isNeedle};
     const float centers[3u] = {
         bounds.center.x, bounds.center.y, bounds.center.z};
     const float halfExtents[3u] = {
@@ -43,28 +39,49 @@ NearBox NearBoxOf(const OptimizedCpuNearBoxTree::Entry &entry) noexcept {
     return box;
 }
 
-// Sets the bounds to hold the corners, with room for the rounding of a test.
-void CloseNearBox(NearBox *box) noexcept {
-    float centers[3u];
-    float halfExtents[3u];
-    for (std::size_t axis = 0u; axis < 3u; ++axis) {
-        const double minimum = box->minimum[axis];
-        const double maximum = box->maximum[axis];
-        if (!std::isfinite(minimum) || !std::isfinite(maximum)) {
-            centers[axis] = 0.0f;
-            halfExtents[axis] = std::numeric_limits<float>::infinity();
-            continue;
+// The steps of a tree on one axis.
+struct NearSteps {
+    // The tree's own boxes reach this many from its middle.
+    static constexpr double Farthest = 32000.0;
+    static constexpr double Limit = 32760.0;
+
+    float middle = 0.0f;
+    float inUnit = 1.0f;
+
+    NearSteps(const std::vector<NearBox> &boxes, std::size_t axis) noexcept {
+        constexpr double Infinity = std::numeric_limits<double>::infinity();
+        // One that reaches farther has no end that way.
+        constexpr double Largest = 1.0e6;
+        double lowest = Infinity;
+        double highest = -Infinity;
+        for (const NearBox &box : boxes) {
+            if (-Largest < box.minimum[axis] && box.maximum[axis] < Largest) {
+                lowest = std::min(lowest, box.minimum[axis]);
+                highest = std::max(highest, box.maximum[axis]);
+            }
         }
-        constexpr double Roundings =
-                32.0 * std::numeric_limits<float>::epsilon();
-        centers[axis] = static_cast<float>((minimum + maximum) * 0.5);
-        halfExtents[axis] = static_cast<float>(
-                (maximum - minimum) * 0.5 +
-                std::max(std::fabs(minimum), std::fabs(maximum)) * Roundings);
+        if (!(lowest <= highest)) {
+            return;
+        }
+        middle = static_cast<float>((lowest + highest) * 0.5);
+        inUnit = static_cast<float>(
+                Farthest /
+                std::max({highest - middle, middle - lowest, 0.01}));
     }
-    box->bounds = {{centers[0u], centers[1u], centers[2u]},
-                   {halfExtents[0u], halfExtents[1u], halfExtents[2u]}};
-}
+
+    // Two steps outward for the roundings of both sides. An end that is far out
+    // stays where every query comes to.
+    std::int32_t End(double way) const noexcept {
+        const double steps = way * inUnit;
+        return static_cast<std::int32_t>(std::floor(
+                       steps > -Limit ? std::min(steps, Limit) : -Limit)) - 2;
+    }
+    std::int32_t Ends(double minimum, double maximum) const noexcept {
+        return static_cast<std::int32_t>(
+                (static_cast<std::uint32_t>(End(minimum - middle)) & 0xffffu) |
+                (static_cast<std::uint32_t>(End(middle - maximum)) << 16u));
+    }
+};
 
 // The number of boxes in each group of the best division: the one with the
 // fewest groups to look into, for queries of a car's size, and to test.
@@ -134,6 +151,14 @@ void OptimizedCpuNearBoxTree::Build(const std::vector<Entry> &entries) {
     for (const Entry &entry : entries) {
         boxes.push_back(NearBoxOf(entry));
     }
+    const NearSteps steps[3u] = {{boxes, 0u}, {boxes, 1u}, {boxes, 2u}};
+    levels_.middle = {steps[0u].middle, steps[1u].middle, steps[2u].middle};
+    levels_.steps = {steps[0u].inUnit, steps[1u].inUnit, steps[2u].inUnit};
+    NearBox all = boxes.front();
+    for (const NearBox &box : boxes) {
+        all.Include(box);
+    }
+    around_ = all;
     // It is quicker to look into both than to ask a group above them.
     constexpr std::size_t MostOutermost = 2u;
     std::size_t firstBelow = 0u;
@@ -143,44 +168,35 @@ void OptimizedCpuNearBoxTree::Build(const std::vector<Entry> &entries) {
         std::vector<NearBox> next;
         std::size_t first = 0u;
         for (const std::size_t size : sizes) {
-            OptimizedCpuNearBoxGroup group;
-            for (std::size_t axis = 0u; axis < 3u; ++axis) {
-                group.centers[axis].fill(0.0f);
-                group.halfExtents[axis].fill(0.0f);
-            }
+            OptimizedCpuNearBoxGroup group{};
             group.first = static_cast<u32>(firstBelow + first);
             group.lanes = (1u << size) - 1u;
-            group.needleLanes = 0u;
             NearBox around = boxes[first];
             for (std::size_t lane = 0u; lane < size; ++lane) {
                 const NearBox &box = boxes[first + lane];
-                group.centers[0u][lane] = box.bounds.center.x;
-                group.centers[1u][lane] = box.bounds.center.y;
-                group.centers[2u][lane] = box.bounds.center.z;
-                group.halfExtents[0u][lane] = box.bounds.halfExtents.x;
-                group.halfExtents[1u][lane] = box.bounds.halfExtents.y;
-                group.halfExtents[2u][lane] = box.bounds.halfExtents.z;
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    group.ends[axis][lane] = steps[axis].Ends(
+                            box.minimum[axis], box.maximum[axis]);
+                }
                 group.needleLanes |= (box.holdsNeedle ? 1u : 0u) << lane;
                 around.Include(box);
             }
-            CloseNearBox(&around);
             next.push_back(around);
             groups_.push_back(group);
             first += size;
         }
-        ++levelCount_;
-        firstOutermost_ = static_cast<u32>(firstGroup);
-        outermostCount_ = static_cast<u32>(sizes.size());
+        ++levels_.levelCount;
+        levels_.firstOutermost = static_cast<u32>(firstGroup);
+        levels_.outermostCount = static_cast<u32>(sizes.size());
         mostInLevel_ = std::max(mostInLevel_, boxes.size());
         firstBelow = firstGroup;
         boxes = std::move(next);
-    } while (outermostCount_ > MostOutermost);
+    } while (levels_.outermostCount > MostOutermost);
 }
 
 void OptimizedCpuNearBoxTree::Clear(void) noexcept {
     groups_.clear();
-    firstOutermost_ = 0u;
-    outermostCount_ = 0u;
-    levelCount_ = 0u;
+    levels_ = {};
     mostInLevel_ = 0u;
+    around_ = {};
 }

@@ -90,6 +90,9 @@ public:
     // Whether the map's scripts hear contacts or checkpoints, so that they run
     // in the middle of a step, and whether they can change the car's size.
     bool ScriptsRunInStep() const;
+    bool ChangesSize() const {
+        return raceClips_ != nullptr && raceClips_->changesScale;
+    }
     bool ScriptsChangeSize() const {
         return scripts_ != nullptr && raceClips_->changesScale;
     }
@@ -150,6 +153,9 @@ public:
     std::size_t CarNumber() const;
     std::optional<ReplayDynaParameters> BuildDynaParameters() const;
     std::optional<u32> FinishTimeMs() const;
+    // The same into its place: returned in a register, it is stored in two
+    // pieces and loaded as one, which waits for both of them.
+    void ReadFinishTimeMs(std::optional<u32> &result) const;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
     bool CanRestoreRuntimeClone(const RuntimeClone &clone) const noexcept;

@@ -71,77 +71,6 @@ FV_PACKET_INLINE void NearStoreNumbers(
 #endif
 }
 
-// The lanes of the group whose boxes meet the query: those that no axis keeps
-// apart, as the collision itself tests a mesh's cells.
-FV_PACKET_INLINE std::uint32_t NearGroupLanes(
-        const OptimizedCpuNearBoxGroup &group,
-        const NearVector &center,
-        const NearVector &halfExtents) {
-    const V8F x = V8_cmp_ps(
-            V8_add_ps(V8_load_ps(group.halfExtents[0u].data()), halfExtents.x),
-            NearAbs(V8_sub_ps(V8_load_ps(group.centers[0u].data()), center.x)),
-            _CMP_LT_OQ);
-    const V8F y = V8_cmp_ps(
-            V8_add_ps(V8_load_ps(group.halfExtents[1u].data()), halfExtents.y),
-            NearAbs(V8_sub_ps(V8_load_ps(group.centers[1u].data()), center.y)),
-            _CMP_LT_OQ);
-    const V8F z = V8_cmp_ps(
-            V8_add_ps(V8_load_ps(group.halfExtents[2u].data()), halfExtents.z),
-            NearAbs(V8_sub_ps(V8_load_ps(group.centers[2u].data()), center.z)),
-            _CMP_LT_OQ);
-    return static_cast<std::uint32_t>(
-            V8_movemask_ps(V8_or_ps(V8_or_ps(x, y), z))) ^ 0xffu;
-}
-
-// FindOptimizedCpuNearBoxes, with twice MostInLevel() + 8 places for numbers.
-FV_PACKET_TARGET std::size_t FindNearBoxes(
-        const OptimizedCpuNearBoxTree &tree,
-        const GmBoxAligned &query,
-        const GmVec3 &needleHalfExtents,
-        const OptimizedCpuNearBoxTargets &targets,
-        u32 *numbers) noexcept {
-    const NearVector center = NearBroadcast(query.center);
-    const NearVector half = NearBroadcast(query.halfExtents);
-    const NearVector halfForNeedles = NearBroadcast(needleHalfExtents);
-    const OptimizedCpuNearBoxGroup *const groups = tree.Groups();
-    // Each level takes the numbers of one half to the other; the last one
-    // leaves them in the first.
-    u32 *const second = numbers + tree.MostInLevel() + 8u;
-    u32 *found = tree.LevelCount() % 2u == 0u ? numbers : second;
-    u32 *next = tree.LevelCount() % 2u == 0u ? second : numbers;
-    std::size_t count = tree.OutermostCount();
-    for (std::size_t index = 0u; index < count; ++index) {
-        found[index] = tree.FirstOutermost() + static_cast<u32>(index);
-    }
-    for (u32 level = tree.LevelCount(); level-- > 0u;) {
-        std::size_t nextCount = 0u;
-        for (std::size_t index = 0u; index < count; ++index) {
-            const OptimizedCpuNearBoxGroup &group = groups[found[index]];
-            std::uint32_t bits = NearGroupLanes(group, center, half);
-            if (group.needleLanes != 0u) {
-                bits |= NearGroupLanes(group, center, halfForNeedles) &
-                        group.needleLanes;
-            }
-            bits &= group.lanes;
-            NearStoreNumbers(bits, group.first, next + nextCount);
-            nextCount += NearCountOf(bits);
-        }
-        const OptimizedCpuNearBoxTargets ahead = level == 0u
-                ? targets
-                : OptimizedCpuNearBoxTargets{groups, sizeof(*groups)};
-        for (std::size_t index = 0u; index < nextCount; ++index) {
-            for (std::size_t offset = 0u; offset < ahead.size; offset += 64u) {
-                _mm_prefetch(static_cast<const char *>(ahead.place) +
-                                     next[index] * ahead.size + offset,
-                             _MM_HINT_T0);
-            }
-        }
-        count = nextCount;
-        std::swap(found, next);
-    }
-    return count;
-}
-
 // The sums of the search, rounded once where the processor can. None of them
 // gets into a contact.
 FV_PACKET_INLINE V8F NearRoughDot(
@@ -508,13 +437,15 @@ FV_PACKET_INLINE void NearSetBoxes(
     NearStore(maximum.x, &lanes->maximum[0u]);
     NearStore(maximum.y, &lanes->maximum[1u]);
     NearStore(maximum.z, &lanes->maximum[2u]);
-    alignas(16) std::array<float, 4u> lowest;
-    alignas(16) std::array<float, 4u> highest;
-    _mm_store_ps(lowest.data(), NearLowestOf(minimum));
-    _mm_store_ps(highest.data(), NearHighestOf(maximum));
-    lanes->minimumOfAll = {lowest[0u], lowest[1u], lowest[2u]};
-    lanes->maximumOfAll = {highest[0u], highest[1u], highest[2u]};
-    lanes->boxReach = 0.0f;
+    static_assert(offsetof(OptimizedCpuNearLanes, minimumOfAll) % 16u == 0u &&
+                  offsetof(OptimizedCpuNearLanes, maximumOfAll) % 16u == 0u &&
+                  offsetof(OptimizedCpuNearLanes, boxReach) ==
+                          offsetof(OptimizedCpuNearLanes, maximumOfAll) + 12u);
+    _mm_store_ps(&lanes->minimumOfAll.x, NearLowestOf(minimum));
+    // boxReach is zero.
+    _mm_store_ps(&lanes->maximumOfAll.x,
+                 _mm_and_ps(NearHighestOf(maximum),
+                            _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0))));
 }
 
 // The axes of the lanes in the world, by the ellipsoid's.

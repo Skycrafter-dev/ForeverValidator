@@ -57,24 +57,11 @@ struct OptimizedCpuStaticMeshPacketCell {
     u32 triangleIndex = 0u;
     std::uint8_t depth = 0u;
     std::uint8_t containsTriangle = 0u;
-    // One-based index into the optional depth-two sibling-group stream.
-    // Zero preserves the ordinary per-cell traversal.
-    std::uint16_t packetGroupOrdinal = 0u;
+    std::uint16_t unused = 0u;
 
     bool ContainsTriangle(void) const noexcept {
         return containsTriangle != 0u;
     }
-};
-
-// A conservative certificate for up to four consecutive depth-two sibling
-// roots. It stores the minimum and maximum child centers and the maximum child
-// half extent independently per axis. The packet traversal can prove that all
-// active query boxes reject every member without changing child ordering.
-struct OptimizedCpuStaticMeshPacketGroup {
-    GmVec4 minimumCenter{};
-    GmVec4 maximumCenter{};
-    GmVec3 maximumHalfExtents{};
-    u32 subtreeEntryCount = 0u;
 };
 
 // Up to eight cells with the same parent, in order, to compare their boxes
@@ -124,9 +111,7 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
     // As many as cells; those of cells without a triangle are empty.
     const OptimizedCpuStaticMeshPacketTriangle *packetTriangles = nullptr;
-    const OptimizedCpuStaticMeshPacketGroup *packetGroups = nullptr;
     std::size_t count = 0u;
-    std::size_t packetGroupCount = 0u;
     std::size_t maximumTraversalDepth = 0u;
     // A box that meets a cell's by more than this meets those of all its
     // parents, too.
@@ -146,9 +131,6 @@ bool MeasureOptimizedCpuStaticMeshTraversalDepth(
 static_assert(sizeof(OptimizedCpuStaticMeshPacketCell) == 36u);
 static_assert(alignof(OptimizedCpuStaticMeshPacketCell) ==
               alignof(GmBoxAligned));
-static_assert(sizeof(OptimizedCpuStaticMeshPacketGroup) == 48u);
-static_assert(alignof(OptimizedCpuStaticMeshPacketGroup) ==
-              alignof(GmVec3));
 
 class OptimizedCpuStaticMeshTriangleSidecar {
 public:
@@ -185,6 +167,9 @@ public:
             noexcept {
         return nearTriangles_.data();
     }
+    std::size_t NearTriangleCount(void) const noexcept {
+        return nearTriangles_.size();
+    }
 
     bool TriangleHierarchyView(
             OptimizedCpuStaticMeshTriangleHierarchyView *result) const
@@ -199,11 +184,7 @@ public:
         result->parents = parentCells_.data();
         result->packetCells = packetCells_.data();
         result->packetTriangles = packetTriangles_.data();
-        result->packetGroups = packetGroups_.empty()
-                ? nullptr
-                : packetGroups_.data();
         result->count = sourceCellCount_;
-        result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
         result->parentMargin = parentMargin_;
         result->pointMargin = pointMargin_;
@@ -232,7 +213,6 @@ private:
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
     std::vector<OptimizedCpuStaticMeshPacketTriangle> packetTriangles_;
-    std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
     std::vector<OptimizedCpuStaticMeshSiblingGroup> siblingGroups_;
     OptimizedCpuNearBoxTree nearTree_;
     std::vector<OptimizedCpuStaticMeshNearTriangle> nearTriangles_;

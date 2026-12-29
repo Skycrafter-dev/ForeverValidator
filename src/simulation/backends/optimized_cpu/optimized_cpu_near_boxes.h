@@ -10,18 +10,32 @@
 
 // Up to eight boxes that follow one another, to compare with one query at once:
 // boxes of the tree itself, or those around as many groups.
-struct alignas(32) OptimizedCpuNearBoxGroup {
+struct alignas(64) OptimizedCpuNearBoxGroup {
     static constexpr std::size_t Width = 8u;
 
-    // By axis.
-    std::array<std::array<float, Width>, 3u> centers;
-    std::array<std::array<float, Width>, 3u> halfExtents;
+    // By axis: a box's lower end in the low half, its upper end's negative in
+    // the high half, in steps from the tree's middle and rounded outward.
+    std::array<std::array<std::int32_t, Width>, 3u> ends;
     // The number of the first lane's box or group.
     u32 first;
     // One bit for each lane in use.
     std::uint32_t lanes;
     // The lanes with a needle in the box.
     std::uint32_t needleLanes;
+};
+static_assert(sizeof(OptimizedCpuNearBoxGroup) == 128u);
+
+// What a search takes of a tree of boxes.
+struct OptimizedCpuNearBoxLevels {
+    const OptimizedCpuNearBoxGroup *groups = nullptr;
+    // The outermost groups are all looked into.
+    u32 firstOutermost = 0u;
+    u32 outermostCount = 0u;
+    // 0 without boxes.
+    u32 levelCount = 0u;
+    GmVec3 middle{};
+    // In a unit of length.
+    GmVec3 steps{};
 };
 
 // Boxes in a given order, to find those that meet a query without leaving that
@@ -34,47 +48,31 @@ public:
         // Queries may look for needles farther out than for the others.
         bool isNeedle = false;
     };
+    // Infinite if one of the boxes is no usable one.
+    struct Extent {
+        std::array<double, 3u> minimum{};
+        std::array<double, 3u> maximum{};
+    };
 
     void Build(const std::vector<Entry> &entries);
     void Clear(void) noexcept;
 
-    const OptimizedCpuNearBoxGroup *Groups(void) const noexcept {
-        return groups_.data();
+    // Good as long as the tree is there and not built again.
+    OptimizedCpuNearBoxLevels Levels(void) const noexcept {
+        OptimizedCpuNearBoxLevels levels = levels_;
+        levels.groups = groups_.data();
+        return levels;
     }
-    // The outermost groups are all looked into.
-    u32 FirstOutermost(void) const noexcept { return firstOutermost_; }
-    u32 OutermostCount(void) const noexcept { return outermostCount_; }
-    // 0 without boxes.
-    u32 LevelCount(void) const noexcept { return levelCount_; }
     // The most boxes that a search has at a time.
     std::size_t MostInLevel(void) const noexcept { return mostInLevel_; }
+    // Around all boxes.
+    const Extent &Around(void) const noexcept { return around_; }
 
 private:
     std::vector<OptimizedCpuNearBoxGroup> groups_;
-    u32 firstOutermost_ = 0u;
-    u32 outermostCount_ = 0u;
-    u32 levelCount_ = 0u;
+    OptimizedCpuNearBoxLevels levels_;
     std::size_t mostInLevel_ = 0u;
+    Extent around_;
 };
-
-// What the search goes on to with the boxes it finds, by their numbers, to have
-// it on its way to the cache; none if there is no place.
-struct OptimizedCpuNearBoxTargets {
-    const void *place = nullptr;
-    std::size_t size = 0u;
-};
-
-// Puts the numbers of the boxes that meet the query first in the list, in order,
-// and returns how many they are. The list grows as needed. The needles are
-// those that meet a query of another half size around the same center.
-//
-// Eight-lane packet code: there are none where PrepareOptimizedCpuNearLanes
-// (optimized_cpu_near_triangles.h) says that it is not available.
-std::size_t FindOptimizedCpuNearBoxes(
-        const OptimizedCpuNearBoxTree &tree,
-        const GmBoxAligned &query,
-        const GmVec3 &needleHalfExtents,
-        const OptimizedCpuNearBoxTargets &targets,
-        std::vector<u32> *numbers);
 
 #endif

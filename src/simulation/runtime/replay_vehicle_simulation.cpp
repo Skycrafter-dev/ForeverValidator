@@ -869,10 +869,19 @@ bool ReplayVehicleSimulation::Respawn(std::uint32_t timeMs,
 }
 
 std::optional<u32> ReplayVehicleSimulation::FinishTimeMs() const {
+  std::optional<u32> result;
+  ReadFinishTimeMs(result);
+  return result;
+}
+
+void ReplayVehicleSimulation::ReadFinishTimeMs(
+    std::optional<u32> &result) const {
   const ReplayRaceProgress &progress = race_.Progress();
-  return progress.raceCompleted
-             ? std::optional<u32>(progress.lastPrepareTimeMs)
-             : std::nullopt;
+  if (progress.raceCompleted) {
+    result = progress.lastPrepareTimeMs;
+  } else {
+    result.reset();
+  }
 }
 
 ReplayVehicleSimulation::RuntimeClone

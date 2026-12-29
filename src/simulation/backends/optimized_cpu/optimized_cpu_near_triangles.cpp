@@ -6,6 +6,7 @@
 #include <limits>
 #include <utility>
 
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_mesh_triangle_sidecar.h"
 
 #if (defined(__i386__) || defined(__x86_64__)) && \
@@ -32,6 +33,7 @@ namespace near_avx2 {
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
 #undef FV_PACKET_LAMBDA
@@ -49,6 +51,7 @@ namespace near_avx512 {
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
 #undef FV_PACKET_LAMBDA
@@ -65,6 +68,7 @@ namespace near_avx {
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_AVX_INTEGERS
 #undef FV_PACKET_INLINE
@@ -78,6 +82,7 @@ namespace near_sse2 {
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("sse2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
 #undef FV_PACKET_LAMBDA
@@ -118,32 +123,62 @@ std::size_t FindOptimizedCpuNearBoxes(
         const OptimizedCpuNearBoxTree &tree,
         const GmBoxAligned &query,
         const GmVec3 &needleHalfExtents,
-        const OptimizedCpuNearBoxTargets &targets,
+        const void *targets,
+        std::size_t targetSize,
         std::vector<u32> *numbers) {
 #if FV_NEAR_HAS_X86_PACKET
-    const std::size_t room = 2u * (tree.MostInLevel() + 8u);
-    if (numbers->size() < room) {
-        numbers->resize(room);
+    const std::size_t room = tree.MostInLevel() + 8u;
+    if (numbers->size() < 2u * room) {
+        numbers->resize(2u * room);
     }
     return FV_NEAR_FOR_SET_IN_USE(FindNearBoxes)(
-            tree, query, needleHalfExtents, targets, numbers->data());
+            tree.Levels(), room, query, needleHalfExtents, targets, targetSize,
+            numbers->data());
 #else
     (void)tree;
     (void)query;
     (void)needleHalfExtents;
     (void)targets;
+    (void)targetSize;
     (void)numbers;
     return 0u;
+#endif
+}
+
+void WalkOptimizedCpuNearMeshes(
+        const OptimizedCpuNearSceneMesh *meshes,
+        const u32 *meshNumbers,
+        std::size_t count,
+        const GmVec3 &minimum,
+        const GmVec3 &maximum,
+        const GmBoxAligned &region,
+        OptimizedCpuNearWalk *walks,
+        std::vector<u32> *numbers) {
+#if FV_NEAR_HAS_X86_PACKET
+    FV_NEAR_FOR_SET_IN_USE(WalkNearMeshes)(
+            meshes, meshNumbers, count, minimum, maximum, region, walks,
+            numbers);
+#else
+    (void)meshes;
+    (void)meshNumbers;
+    (void)count;
+    (void)minimum;
+    (void)maximum;
+    (void)region;
+    (void)walks;
+    (void)numbers;
 #endif
 }
 
 void OptimizedCpuNearTriangleSet::Clear(void) noexcept {
     available_ = false;
     found_.size = 0u;
+    ++revision_;
 }
 
 void OptimizedCpuNearTriangleSet::Reset(
         const GmVec3 &minimum, const GmVec3 &maximum) noexcept {
+    ++revision_;
     minimum_ = minimum;
     maximum_ = maximum;
     available_ = true;
@@ -278,10 +313,18 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
         const GmVec3 &minimum,
         const GmVec3 &maximum) noexcept {
     const float skew = OptimizedCpuRotationSkew(meshIso.rotation);
-    OptimizedCpuNearMargins margins;
     if (!(skew < OptimizedCpuNearRotationTolerance)) {
-        return margins;
+        return {};
     }
+    return OptimizedCpuNearMarginsOf(meshIso, skew, minimum, maximum);
+}
+
+OptimizedCpuNearMargins OptimizedCpuNearMarginsOf(
+        const GmIso4 &meshIso,
+        float skew,
+        const GmVec3 &minimum,
+        const GmVec3 &maximum) noexcept {
+    OptimizedCpuNearMargins margins;
     const auto farther = [](float first, float second) {
         return std::max(std::fabs(first), std::fabs(second));
     };
@@ -304,32 +347,25 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
     return margins;
 }
 
-void OptimizedCpuNearTriangleSet::AddMesh(
+void OptimizedCpuNearTriangleSet::AddTriangles(
         u32 recordIndex,
-        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        const OptimizedCpuNearMargins &margins,
-        const GmBoxAligned &query,
-        const GmVec3 &needleQueryHalf) {
+        const GmIso4 &meshIso,
+        const OptimizedCpuStaticMeshNearTriangle *triangles,
+        const u32 *numbers,
+        std::size_t count,
+        const OptimizedCpuNearMargins &margins) {
 #if FV_NEAR_HAS_X86_PACKET
-    const OptimizedCpuStaticMeshNearTriangle *const triangles =
-            mesh.triangles->NearTriangles();
-    const std::size_t count = FindOptimizedCpuNearBoxes(
-            mesh.triangles->NearTree(), query, needleQueryHalf,
-            {triangles, sizeof(*triangles)}, &meshNumbers_);
-    if (count == 0u) {
-        return;
-    }
     MakeRoomFor(count);
     FV_NEAR_FOR_SET_IN_USE(AddNearTriangles)(
-            mesh.meshIso, triangles, meshNumbers_.data(), count, recordIndex,
-            margins, &found_);
+            meshIso, triangles, numbers, count, recordIndex, margins, &found_);
     Close();
 #else
     (void)recordIndex;
-    (void)mesh;
+    (void)meshIso;
+    (void)triangles;
+    (void)numbers;
+    (void)count;
     (void)margins;
-    (void)query;
-    (void)needleQueryHalf;
 #endif
 }
 

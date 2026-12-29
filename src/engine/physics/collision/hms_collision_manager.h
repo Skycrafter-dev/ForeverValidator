@@ -264,7 +264,6 @@ struct CHmsCollisionManager {
         void DetectCollisionsOfCarOptimizedCpu(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus &car,
-                const OptimizedCpuStaticSurfaceTransformCache &transforms,
                 OptimizedCpuCarTick &tick);
         void DetectCollisionsOutsideOfPlan(
                 CHmsCollisionBuffer &collisionBuffer,

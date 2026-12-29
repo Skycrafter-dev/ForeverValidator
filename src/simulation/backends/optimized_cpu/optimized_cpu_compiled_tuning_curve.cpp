@@ -3,6 +3,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <new>
 #include <utility>
@@ -142,6 +143,7 @@ bool OptimizedCpuCompiledTuningCurve::TryBuild(
             everywhere.upTo = std::numeric_limits<float>::max();
             everywhere.value = rebuilt.onlyValue_;
         }
+        rebuilt.isNeverNegative_ = rebuilt.HasNoNegativeValue();
         *this = std::move(rebuilt);
         return true;
     } catch (const std::bad_alloc &) {
@@ -160,6 +162,7 @@ void OptimizedCpuCompiledTuningCurve::Clear(void) noexcept {
     onlyValue_ = 0.0f;
     isSearchable_ = false;
     positionsAreNondecreasing_ = false;
+    isNeverNegative_ = false;
 }
 
 bool OptimizedCpuCompiledTuningCurve::IsFor(
@@ -208,6 +211,39 @@ float OptimizedCpuCompiledTuningCurve::Evaluate(
         piece.nextValue = -0.0f;
     }
     return result;
+}
+
+bool OptimizedCpuCompiledTuningCurve::HasNoNegativeValue(void) const noexcept {
+    const auto isPlain = [](float value) {
+        return std::isfinite(value) && !(value == 0.0f && std::signbit(value));
+    };
+    if (!isSearchable_) {
+        return keyCount_ == 1u && isPlain(onlyValue_) && onlyValue_ >= 0.0f;
+    }
+    for (const Interval &interval : intervals_) {
+        if (!isPlain(interval.value) || !isPlain(interval.nextValue)) {
+            return false;
+        }
+        if (interval.upTo < 0.0f) {
+            continue;
+        }
+        if (interval.isFlat) {
+            if (!(interval.value >= 0.0f)) {
+                return false;
+            }
+            continue;
+        }
+        // On a line the ends tell it, which lie a little beyond the keys.
+        const float start = interval.above < 0.0f ? 0.0f : interval.above;
+        for (const float input : {start, interval.upTo}) {
+            const float blend = (input - interval.position) / interval.span;
+            if (!((1.0f - blend) * interval.value +
+                          blend * interval.nextValue >= 0.0f)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void OptimizedCpuCompiledTuningCurve::RaiseInexactStatus(void) noexcept {

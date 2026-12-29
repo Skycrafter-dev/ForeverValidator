@@ -480,13 +480,24 @@ struct OptimizedCpuVehicleForceAccess {
     // Every front wheel that is seen turns by the same angle.
     static FV_E019_ALWAYS_INLINE void TurnWheels(
             Car &car, float steering, float denominator) {
+        TurnWheels(car, steering, denominator,
+                   [&car](std::size_t index) -> GmMat3 & {
+                       return car.wheels[index].realTimeState.visualRotation;
+                   });
+    }
+
+    template <typename RotationOf>
+    static FV_E019_ALWAYS_INLINE void TurnWheels(
+            const Car &car, float steering, float denominator,
+            const RotationOf &rotationOf) {
         const OptimizedCpuVehicleMath::SineCosine yaw =
                 OptimizedCpuVehicleMath::SineAndCosine(
                         denominator < 1.0e-5f ? 0.0f
                                               : -steering / denominator);
-        for (Wheel &wheel : car.wheels) {
+        for (std::size_t index = 0u; index < car.wheels.size(); ++index) {
+            const Wheel &wheel = car.wheels[index];
             const GmMat3 rest = wheel.surfaceHandler.RestRotation();
-            GmMat3 &rotation = wheel.realTimeState.visualRotation;
+            GmMat3 &rotation = rotationOf(index);
             if (IsFrontVehicleWheel(wheel.axle)) {
                 const auto turn = [&yaw](const GmVec3 &basis) noexcept {
                     return GmVec3{
@@ -502,6 +513,15 @@ struct OptimizedCpuVehicleForceAccess {
                 rotation = rest;
             }
         }
+    }
+
+    static FV_E019_NOINLINE void TurnedWheels(
+            const Car &car, float steering, float denominator,
+            std::array<GmMat3, 4u> &rotations) {
+        TurnWheels(car, steering, denominator,
+                   [&rotations](std::size_t index) -> GmMat3 & {
+                       return rotations[index];
+                   });
     }
 
     // Does what the steps of a tick have left for its last one.
@@ -1724,6 +1744,15 @@ void OptimizedCpuVehicleForceContext::DiscardCarView(void) noexcept {
 
 void OptimizedCpuVehicleForceContext::SwapCarView(void) noexcept {
     flatCar_->SwapNotes();
+}
+
+// For a car of four wheels.
+void OptimizedCpuVehicleForceContext::TurnedWheels(
+        float steering,
+        float yawDenominator,
+        std::array<GmMat3, 4u> &rotations) const {
+    OptimizedCpuVehicleForceAccess::TurnedWheels(
+            *car_, steering, yawDenominator, rotations);
 }
 
 void OptimizedCpuVehicleForceContext::FinishWheels(void) {

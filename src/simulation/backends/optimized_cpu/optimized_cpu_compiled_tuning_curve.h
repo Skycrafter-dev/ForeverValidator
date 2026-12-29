@@ -30,6 +30,9 @@ public:
 
     bool IsFor(const CFuncKeysReal &curve) const noexcept;
     bool IsEmpty(void) const noexcept { return source_ == nullptr; }
+    // Whether no finite input from zero on gives less than zero or a negative
+    // zero.
+    bool IsNeverNegative(void) const noexcept { return isNeverNegative_; }
     static FV_CURVE_INLINE float ConvertSpeedToKmh(float speed) noexcept {
         const double converted =
                 static_cast<double>(speed) * static_cast<double>(3.6f);
@@ -98,6 +101,7 @@ private:
     static float ConvertSubnormal(double converted) noexcept;
     float EvaluateElsewhere(float input) const noexcept;
     float EvaluateUncommon(float input) const noexcept;
+    bool HasNoNegativeValue(void) const noexcept;
 
     // The checks of the key tolerances leave this status behind.
     static FV_CURVE_INLINE void RaiseInexact(bool raises) noexcept {
@@ -122,6 +126,7 @@ private:
     float onlyValue_ = 0.0f;
     bool isSearchable_ = false;
     bool positionsAreNondecreasing_ = false;
+    bool isNeverNegative_ = false;
 };
 
 #undef FV_CURVE_INLINE

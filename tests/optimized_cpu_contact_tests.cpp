@@ -928,13 +928,13 @@ bool RunScene(std::uint64_t seed, Triangles kind, Totals &totals, bool ownCar = 
     // Whether both ways through the optimized engine agree with the reference.
     const auto compare = [&](const GmIso4 &place, int number) {
         car.body.corpus.SetLocation(place);
-        // Each engine starts with the same flags, as in a race.
+        // No engine depends on the floating-point status.
         CHmsCollisionBuffer expected;
-        std::feraiseexcept(FE_INEXACT);
+        std::feclearexcept(FE_ALL_EXCEPT);
         zone.DetectCollisionsCorpus(expected, &car.body.corpus);
         const auto check = [&](const char *path, auto &&detect) {
             CHmsCollisionBuffer found;
-            std::feraiseexcept(FE_INEXACT);
+            std::feclearexcept(FE_ALL_EXCEPT);
             detect(found);
             if (SameContacts(expected, found)) {
                 return true;
@@ -1167,9 +1167,26 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
         }
         std::vector<GmBoxAligned> boxes = boxesOfTree();
         const Vector speed = RandomDirection(random) * random.Magnitude(1e-3, 2.0);
-        for (std::uint32_t pass = random.Below(9u); pass > 0u; --pass) {
+        std::uint32_t passes = random.Below(9u);
+        // Sometimes the car comes to another body from where none is.
+        const bool comesNear = !others.empty() && exchanges.OneIn(3u);
+        const Vector approach =
+                RandomDirection(exchanges) * exchanges.Magnitude(0.1, 0.9);
+        if (comesNear) {
+            passes = 8u + exchanges.Below(17u);
+        }
+        if (comesNear) {
+            const Other &other =
+                    *others[exchanges.Below(static_cast<std::uint32_t>(others.size()))];
+            place = TouchingPlace(exchanges, other.map, *driven);
+            place.translation = ToGame(FromGame(place.translation) + other.Location() -
+                                       approach * static_cast<double>(passes));
+        }
+        for (std::uint32_t pass = passes; pass > 0u; --pass) {
             const std::uint32_t kind = random.Below(8u);
-            if (kind < 2u) {
+            if (comesNear) {
+                place.translation = ToGame(FromGame(place.translation) + approach);
+            } else if (kind < 2u) {
                 place = anyPlace();
             } else if (kind < 5u) {
                 place.translation = ToGame(FromGame(place.translation) + speed);
@@ -1188,7 +1205,7 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
             carTree->UpdateBoundingBox(0);
             boxes = boxesOfTree();
             CHmsCollisionBuffer expected;
-            std::feraiseexcept(FE_INEXACT);
+            std::feclearexcept(FE_ALL_EXCEPT);
             zone.DetectCollisionsCorpus(expected, &corpus);
 
             const GmBoxAligned nowhere{{0.0f, -3e7f, 0.0f}, {0.0f, 0.0f, 0.0f}};
@@ -1198,7 +1215,7 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
             }
             bounds.RefreshRuntimeCertified();
             CHmsCollisionBuffer found;
-            std::feraiseexcept(FE_INEXACT);
+            std::feclearexcept(FE_ALL_EXCEPT);
             zone.DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                     found, &corpus, cache);
             if (!SameContacts(expected, found)) {

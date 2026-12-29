@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -302,8 +303,11 @@ bool RunScene(std::uint64_t seed, Totals &totals) {
         }
         OptimizedCpuNearTriangleSet set;
         set.Reset(low, high);
-        const GmBoxAligned everywhere{{0.0f, 0.0f, 0.0f}, {1e6f, 1e6f, 1e6f}};
-        set.AddMesh(0u, mesh.packet, margins, everywhere, everywhere.halfExtents);
+        std::vector<u32> numbers(mesh.packet.triangles->NearTriangleCount());
+        std::iota(numbers.begin(), numbers.end(), 0u);
+        set.AddTriangles(0u, mesh.packet.meshIso,
+                         mesh.packet.triangles->NearTriangles(), numbers.data(),
+                         numbers.size(), margins);
         contacts.resize(set.Size() + 1u);
         const std::size_t count =
                 FindOptimizedCpuNearContacts(set, prepared, lanes, contacts.data());

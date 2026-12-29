@@ -118,7 +118,7 @@ SelectOptimizedCpuBinary32MathPathForActiveExecution() noexcept {
 #if FOREVERVALIDATOR_HAS_X86_SSE2_BINARY32_PATH
     if (!HasSupportedBinaryFormats ||
         !tmnf::simulation::DeterministicExecutionScope::IsActive() ||
-        std::fegetround() != FE_TONEAREST || !CpuHasSse2()) {
+        !tmnf::simulation::X87RoundsToNearest() || !CpuHasSse2()) {
         return OptimizedCpuBinary32MathPath::Reference;
     }
     if ((ReadMxcsrSse2() & MxcsrControlMask) !=

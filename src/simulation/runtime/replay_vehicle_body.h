@@ -24,6 +24,7 @@ public:
     void BuildCorpus();
     ReplayDynaParameters CaptureDynaParameters() const;
     ReplayDynaFrameState CaptureCurrentFrame() const;
+    void CaptureCurrentFrame(ReplayDynaFrameState &frame) const;
     ReplayDynaFrameState CaptureWriteState() const;
     void InstallDynaParameters(const ReplayDynaParameters &parameters);
     void InstallPhysicalParameters(const ReplayDynaParameters &parameters);

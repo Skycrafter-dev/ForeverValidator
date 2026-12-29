@@ -35,6 +35,7 @@
 
 using forevervalidator::simulation::CompleteTurn;
 using forevervalidator::simulation::MaximumShortSort;
+using forevervalidator::simulation::ShortOrder;
 using forevervalidator::simulation::ShortSortOrder;
 
 namespace {
@@ -967,10 +968,11 @@ void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions,
         LoadSolid();
     }
     step++;
-    std::array<const SHmsPhysicalCollision *, MaximumShortSort> order;
-    const bool isShort = count <= MaximumShortSort;
-    if (isShort) {
-        ShortSortOrder(collisions, count, order);
+    ShortOrder order;
+    const unsigned char *places = nullptr;
+    if (count <= MaximumShortSort) {
+        places = ShortSortOrder(collisions.PhysicalCollisionAtOrNull(0u), count,
+                                order);
     } else {
         collisions.SortForCollisionResponse();
     }
@@ -979,8 +981,8 @@ void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions,
     Moving moving = LoadMoving();
     for (u32 index = 0u; index < count; index++) {
         const SHmsPhysicalCollision &collision =
-                isShort ? *order[index]
-                        : *collisions.PhysicalCollisionAtOrNull(index);
+                *collisions.PhysicalCollisionAtOrNull(
+                        places == nullptr ? index : places[index]);
         if (FV_UNLIKELY(!direct || !RespondToWheel(collision, index, moving))) {
             if (direct) {
                 StoreMoving(moving);
@@ -1022,10 +1024,13 @@ void CHmsZoneDynamic::ComputeCollisionResponseOptimizedCpu() {
     const u32 count = collisionBuffer_.PhysicalCollisionCount();
     if (count <= MaximumShortSort) {
         if (count != 0u) {
-            std::array<const SHmsPhysicalCollision *, MaximumShortSort> order;
-            ShortSortOrder(collisionBuffer_, count, order);
+            const SHmsPhysicalCollision *const first =
+                    collisionBuffer_.PhysicalCollisionAtOrNull(0u);
+            ShortOrder order;
+            const unsigned char *const places =
+                    ShortSortOrder(first, count, order);
             for (u32 index = 0u; index < count; index++) {
-                RespondToCollision(*order[index]);
+                RespondToCollision(first[places[index]]);
             }
         }
         return;

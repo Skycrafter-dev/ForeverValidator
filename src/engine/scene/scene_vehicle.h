@@ -83,6 +83,7 @@ class CSceneVehicle : public CSceneMobil {
         void BindTree(CPlugTree *newTree) { tree = newTree; }
         const GmIso4 &RestPose(void) const { return restIso; }
         const GmIso4 &CurrentPose(void) const { return currentIso; }
+        void SetCurrentHeight(float y) { currentIso.translation.y = y; }
         void SetRestPose(const GmMat3 &rotation, const GmVec3 &point) {
             restIso.Set(rotation, point);
         }

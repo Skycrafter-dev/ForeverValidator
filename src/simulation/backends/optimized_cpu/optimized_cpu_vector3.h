@@ -89,6 +89,22 @@ struct OptimizedCpuVector3 {
             OptimizedCpuVector3 left, OptimizedCpuVector3 right) noexcept {
         return {_mm_mul_ps(left.lanes, right.lanes)};
     }
+    // Whether all nine lie between minus and plus the most of each vector. Not
+    // with a NaN.
+    static GM_INLINE bool AreWithin(
+            OptimizedCpuVector3 a, OptimizedCpuVector3 mostOfA,
+            OptimizedCpuVector3 b, OptimizedCpuVector3 mostOfB,
+            OptimizedCpuVector3 c, OptimizedCpuVector3 mostOfC) noexcept {
+        const __m128 number = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+        const __m128 inside = _mm_and_ps(
+                _mm_and_ps(
+                        _mm_cmple_ps(_mm_and_ps(a.lanes, number),
+                                     mostOfA.lanes),
+                        _mm_cmple_ps(_mm_and_ps(b.lanes, number),
+                                     mostOfB.lanes)),
+                _mm_cmple_ps(_mm_and_ps(c.lanes, number), mostOfC.lanes));
+        return (_mm_movemask_ps(inside) & 7) == 7;
+    }
 #else
     float x;
     float y;

@@ -23,7 +23,6 @@ public:
 
     bool CandidateSpanFor(const GmBoxAligned &query,
                           Span *result) const noexcept;
-    bool OverlapsAny(const GmBoxAligned &query) const noexcept;
 
     bool IsAvailable(void) const noexcept {
         return !nodes_.empty();

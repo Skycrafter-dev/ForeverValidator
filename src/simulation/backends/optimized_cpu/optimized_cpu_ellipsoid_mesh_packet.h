@@ -22,10 +22,6 @@ struct alignas(32) OptimizedCpuPacketFloatLanes {
 
 struct alignas(32) OptimizedCpuPreparedEllipsoidMeshPacket {
     static constexpr std::size_t Width = 8u;
-    // Archived TMNF Stadium meshes in the broad replay corpus peak at depth
-    // 20. Deeper valid meshes remain exact through the scalar fallback because
-    // the certified depth is rejected before any packet collision is emitted.
-    static constexpr std::size_t TraversalCapacity = 24u;
 
     OptimizedCpuPacketFloatLanes worldXx;
     OptimizedCpuPacketFloatLanes worldXy;
@@ -50,12 +46,10 @@ struct alignas(32) OptimizedCpuPreparedEllipsoidMeshPacket {
     // How far a rotation that is not quite one may move a point of the unit
     // sphere, if the search among the near triangles takes it.
     OptimizedCpuPacketFloatLanes turnRoom;
-    std::array<GmLocalMaterialIndex, Width> materials;
-    std::array<CGmCollisionBuffer *, Width> buffers;
-    std::size_t laneCount;
-    std::uint32_t preparedMask;
 
     void SetRadii(std::size_t lane, const GmVec3 &radii) noexcept;
+    // SetRadii of all lanes at once, whose radii are in their places.
+    void FinishRadii(void) noexcept;
     // Whether a lane is turned and nothing else, up to what the search among
     // the near triangles allows for. After SetRadii it is.
     void SetIsTurned(std::size_t lane, bool isTurned) noexcept;
@@ -126,25 +120,5 @@ bool GmCollision_Sphere_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertif
         std::size_t triangleCount,
         std::uint32_t laneMask,
         CGmCollisionBuffer &collisionBuffer);
-
-bool PrepareOptimizedCpuEllipsoidMeshPacket(
-        const OptimizedCpuEllipsoidMeshPacketLane *lanes,
-        std::size_t laneCount,
-        std::uint32_t preparedMask,
-        OptimizedCpuPreparedEllipsoidMeshPacket *prepared) noexcept;
-
-bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        std::uint32_t activeMask,
-        const LocatedGmSurf &mesh,
-        const GmIso4 &meshInverse,
-        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
-        std::uint32_t *hitMask) noexcept;
-
-bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
-        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
-        std::uint32_t activeMask,
-        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-        std::uint32_t *hitMask) noexcept;
 
 #endif

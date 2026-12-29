@@ -14,6 +14,10 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 struct CHmsCorpus;
 struct CPlugTree;
 class OptimizedCpuMovingEllipsoidPacketPlan;
@@ -175,6 +179,8 @@ public:
         bool arithmeticIsBounded;
         std::size_t firstOther;
         std::size_t endOther;
+        // Within the surroundings.
+        bool hasNearTriangles;
     };
     const std::vector<Against> &Againsts(void) const noexcept {
         return againsts_;
@@ -190,6 +196,43 @@ public:
     // distance to all of them was measured.
     bool OthersAreFar(const OptimizedCpuCarShapes &shapes) noexcept;
 
+    // Whether the shapes are in a part of the world where no other body is and
+    // the groups' near triangles are known. Then a pass only has to search those
+    // of the groups with HasNearTriangles.
+    bool IsWithinSurroundings(const OptimizedCpuNearLanes &lanes) noexcept {
+#if defined(__SSE2__)
+        if (!surroundings_.isKnown) {
+            return false;
+        }
+        const __m128 minimum = _mm_load_ps(&lanes.minimumOfAll.x);
+        const __m128 isOutside = _mm_or_ps(
+                _mm_cmpnge_ps(minimum, _mm_load_ps(surroundings_.minimum)),
+                _mm_cmpnle_ps(_mm_load_ps(&lanes.maximumOfAll.x),
+                              _mm_load_ps(surroundings_.maximum)));
+        bool isWithin = _mm_movemask_ps(isOutside) == 0;
+        for (std::size_t index = 0u; index < surroundings_.setCount; ++index) {
+            isWithin &= surroundings_.sets[index]->Revision() ==
+                        surroundings_.revisions[index];
+        }
+        if (isWithin) {
+            _mm_store_ps(surroundings_.lastMinimum, minimum);
+            return true;
+        }
+        LeaveSurroundings();
+#else
+        (void)lanes;
+#endif
+        return false;
+    }
+    bool HasNearTriangles(const Against &against) const noexcept {
+        return against.hasNearTriangles;
+    }
+    // After a pass that has asked OthersAreFar and found them so, and searched
+    // the near triangles of all groups.
+    void LearnSurroundings(const OptimizedCpuNearLanes &lanes) noexcept;
+    // What the shapes are like has changed.
+    void ForgetSurroundings(void) noexcept { surroundings_.isKnown = false; }
+
     OptimizedCpuCarShapes shapes;
     bool shapesAreFilled = false;
     OptimizedCpuCarRest rest;
@@ -199,6 +242,7 @@ private:
                  CHmsCorpus &car,
                  const OptimizedCpuStaticSurfaceTransformCache &transforms);
     void MeasureOthers(const OptimizedCpuCarShapes &shapes) noexcept;
+    void LeaveSurroundings(void) noexcept;
 
     const Bounds *bounds_ = nullptr;
     bool isPlanned_ = false;
@@ -218,13 +262,27 @@ private:
     std::vector<Against> againsts_;
     std::vector<Other> others_;
 
-    // Every shape's center is within reach_ of the car's origin, which is no
-    // farther than clearWay_ from measuredAt_ on any axis: then no body is met.
+    // Every shape is no farther than clearWay_ from measuredAt_ on any axis:
+    // then no body is met.
     GmVec3 measuredAt_{};
     float clearWay_ = -1.0f;
-    float squaredReach_ = 0.0f;
     float halfDiagonal_ = 0.0f;
     unsigned int passesToWait_ = 0u;
+
+    // As minimumOfAll and maximumOfAll with what follows them.
+    struct alignas(16) Surroundings {
+        float minimum[4u];
+        float maximum[4u];
+        // Of the last lanes that were within.
+        float lastMinimum[4u];
+        // Of all groups that have static surfaces.
+        std::array<const OptimizedCpuNearTriangleSet *,
+                   CHmsCollisionManager_GroupCount> sets;
+        std::array<u32, CHmsCollisionManager_GroupCount> revisions;
+        std::size_t setCount;
+        bool isKnown = false;
+    };
+    Surroundings surroundings_;
 };
 
 #endif

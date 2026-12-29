@@ -13,6 +13,18 @@ constexpr unsigned int DeterministicMxcsr = 0x1f80u;
 constexpr unsigned int MxcsrFlags = 0x3fu;
 thread_local unsigned int ActiveExecutionScopeCount = 0u;
 
+#if defined(__x86_64__)
+int X87Flags() noexcept {
+#if TMNF_ASKS_X87_DIRECTLY
+    std::uint16_t status;
+    __asm__ __volatile__("fnstsw %0" : "=a"(status));
+    return status & 0x3f;
+#else
+    return std::fetestexcept(FE_ALL_EXCEPT);
+#endif
+}
+#endif
+
 }  // namespace
 
 DeterministicExecutionScope::DeterministicExecutionScope() {
@@ -26,10 +38,10 @@ DeterministicExecutionScope::DeterministicExecutionScope() {
     // To load one waits for all calculations before.
     savedMxcsr_ = _mm_getcsr();
     if ((savedMxcsr_ & ~MxcsrFlags) == DeterministicMxcsr &&
-        std::fegetround() == FE_TONEAREST) {
+        X87RoundsToNearest()) {
         savedCommandBuffer_ = CMwCmdBufferCore::Current();
         savedRandomState_ = CaptureGameRandomState();
-        savedFlags_ = std::fetestexcept(FE_ALL_EXCEPT);
+        savedFlags_ = X87Flags();
         onlyFlagsChange_ = true;
         environmentCaptured_ = true;
         ResetGameRandomSequence();
@@ -103,10 +115,15 @@ bool DeterministicExecutionScope::Restore() noexcept {
             if (_mm_getcsr() != savedMxcsr_) {
                 _mm_setcsr(savedMxcsr_);
             }
-            // Those of x87.
-            const int raised = std::fetestexcept(FE_ALL_EXCEPT) & ~savedFlags_;
-            if (raised != 0 && std::feclearexcept(raised) != 0) {
-                success = false;
+            if ((X87Flags() & ~savedFlags_) != 0) {
+                const int raised =
+                        std::fetestexcept(FE_ALL_EXCEPT) & ~savedFlags_;
+                if (std::feclearexcept(raised) != 0) {
+                    success = false;
+                }
+                if (_mm_getcsr() != savedMxcsr_) {
+                    _mm_setcsr(savedMxcsr_);
+                }
             }
 #endif
         } else if (std::fesetenv(&savedEnvironment_) != 0) {

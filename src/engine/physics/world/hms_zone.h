@@ -136,15 +136,17 @@ struct CHmsZoneDynamic : CHmsZone {
                     OptimizedCpuVehicleForceContext &context);
     // PhysicsStep2OptimizedCpuNativeBinary32Cached for that body. An unseen
     // tick leaves what the next one replaces: the states before the tick, what
-    // the wheels show and, if the car is in its block, its objects. False when
-    // Begin has to be asked again.
+    // the wheels show and, if the car is in its block, its objects. A seen one
+    // leaves in the objects what the state view reads, and with a watcher the
+    // car's whole frame. False when Begin has to be asked again.
     bool PhysicsStep2OptimizedCpuPlain(
             const OptimizedCpuStaticSurfaceTransformCache &transforms,
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext &context,
             CHmsCorpus &corpus,
             OptimizedCpuCarStep &car,
-            bool isSeen);
+            bool isSeen,
+            bool hasWatcher);
 
 private:
     void NotifyBeforeCollisionSubstep(CHmsCorpus &corpus, float dt) {

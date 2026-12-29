@@ -13,6 +13,7 @@
 #include "engine/physics/geometry/plug_surface.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_tick.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_scene.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_scene_fingerprint.h"
@@ -23,8 +24,6 @@ class OptimizedCpuMovingEllipsoidPacketPlan {
 public:
     static constexpr std::size_t MaxNodeCount = 32u;
     static constexpr std::size_t MaxLaneCount = 8u;
-    static constexpr std::size_t MaxOperationCount =
-            MaxNodeCount + MaxLaneCount;
     static constexpr std::uint8_t NoParent = 0xffu;
 
     struct Node {
@@ -41,16 +40,6 @@ public:
         bool isSphere = false;
     };
 
-    enum class OperationKind : std::uint8_t {
-        ComposeNode,
-        EmitLane,
-    };
-
-    struct Operation {
-        OperationKind kind = OperationKind::ComposeNode;
-        std::uint8_t index = 0u;
-    };
-
     bool TryBuild(const CPlugTree &root) noexcept;
     void Clear(void) noexcept;
     bool IsFor(const CPlugTree &root) const noexcept;
@@ -63,20 +52,12 @@ public:
         return lanes_.data();
     }
 
-    const Operation *OperationData(void) const noexcept {
-        return operations_.data();
-    }
-
     std::size_t NodeCount(void) const noexcept {
         return nodeCount_;
     }
 
     std::size_t LaneCount(void) const noexcept {
         return laneCount_;
-    }
-
-    std::size_t OperationCount(void) const noexcept {
-        return operationCount_;
     }
 
     // One bit for each lane that is a sphere and not an ellipsoid.
@@ -105,10 +86,8 @@ private:
     const CPlugTree *sourceRoot_ = nullptr;
     std::array<Node, MaxNodeCount> nodes_{};
     std::array<Lane, MaxLaneCount> lanes_{};
-    std::array<Operation, MaxOperationCount> operations_{};
     std::size_t nodeCount_ = 0u;
     std::size_t laneCount_ = 0u;
-    std::size_t operationCount_ = 0u;
     std::uint32_t sphereLanes_ = 0u;
     bool directLaneStar_ = false;
     bool bodyAndLeaves_ = false;
@@ -181,19 +160,27 @@ public:
             const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
             const OptimizedCpuNearLanes &lanes,
             NearContacts *result) const noexcept;
-    bool WholeTreeBoundsOverlapAnySurface(
-            const GmBoxAligned &movingBounds) const noexcept;
+    // The set that it searches, and the same for lanes that are known to be in
+    // its region. Those leave no trace of where they were; before the next call
+    // of NearContactsFor it wants to hear of the last ones.
+    const OptimizedCpuNearTriangleSet &NearSet(void) const noexcept {
+        return nearTriangles_;
+    }
+    // Of the lanes in the region.
+    float NearBoxReach(void) const noexcept { return nearBoxReach_; }
+    void NearContactsWithin(
+            const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+            const OptimizedCpuNearLanes &lanes,
+            NearContacts *result) const noexcept;
+    void SetLastPacketCorner(const GmVec3 &corner) const noexcept {
+        lastPacketCorner_ = corner;
+    }
     // The part of it that does not depend on the place.
     bool BroadPhaseArithmeticIsBoundedFor(
             const CPlugTree &movingTree) const noexcept;
     bool BroadPhaseArithmeticIsBoundedFor(
             const CPlugTree &movingTree,
             const GmIso4 &movingIso) const noexcept;
-    bool ShouldRefreshWholePassPrediction(
-            const CPlugTree &movingTree) const noexcept;
-    void ObserveWholePassResult(
-            const CPlugTree &movingTree,
-            bool empty) const noexcept;
     void ClearTemporalCandidates(void) const noexcept;
 
 private:
@@ -232,19 +219,14 @@ private:
     std::vector<OptimizedCpuCertifiedStaticMeshPacket>
             certifiedMeshPackets_;
     OptimizedCpuStaticBvh surfaceBvh_;
+    OptimizedCpuNearScene nearScene_;
     bool staticBroadPhaseArithmeticIsBounded_ = false;
     mutable std::array<const CPlugTree *, 8u> boundedMovingTrees_{};
     mutable std::size_t boundedMovingTreeCount_ = 0u;
-    struct WholePassPredictionEntry {
-        const CPlugTree *movingTree = nullptr;
-        std::uint8_t passesUntilRefresh = 0u;
-        bool predictedEmpty = true;
-    };
-    mutable std::array<WholePassPredictionEntry, 8u>
-            wholePassPredictions_{};
     mutable std::array<TemporalCandidateEntry, 64u>
             ordinalTemporalCandidates_{};
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
+    mutable bool hasTemporalCandidates_ = false;
     // The triangles around the car and on its way, which every pass searches.
     mutable OptimizedCpuNearTriangleSet nearTriangles_;
     // The largest OptimizedCpuNearLanes::boxReach that they are for.
@@ -310,9 +292,6 @@ public:
             const CHmsCollisionManagerSGroup &group) const noexcept;
     std::optional<OptimizedCpuStaticSceneFingerprint>
             CaptureSourceFingerprintForTesting(void) const noexcept;
-    // For the collision packets: two ellipsoids or more and nothing else.
-    const OptimizedCpuMovingEllipsoidPacketPlan *MovingEllipsoidPacketPlanFor(
-            const CPlugTree &movingTree) const noexcept;
     // One to eight ellipsoids and spheres.
     const OptimizedCpuMovingEllipsoidPacketPlan *MovingShapesPlanFor(
             const CPlugTree &movingTree) const noexcept;
@@ -333,15 +312,3 @@ private:
     mutable OptimizedCpuMovingEllipsoidPacketPlan movingEllipsoidPacketPlan_;
     mutable OptimizedCpuCarTick carTick_;
 };
-
-// Focused differential hook for the fixed-width direct-star collector. This
-// invokes the same production lane path and exposes only its transformed
-// bounds, allowing exact arithmetic and floating-status comparison against
-// eight scalar GmBoxAligned::SetMult calls.
-bool OptimizedCpuCollectDirectLaneStarBoundsForDifferential(
-        const GmIso4 &movingIso,
-        const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
-        bool boundsArithmeticIsBounded,
-        std::array<GmBoxAligned,
-                   OptimizedCpuMovingEllipsoidPacketPlan::MaxLaneCount>
-                *bounds) noexcept;

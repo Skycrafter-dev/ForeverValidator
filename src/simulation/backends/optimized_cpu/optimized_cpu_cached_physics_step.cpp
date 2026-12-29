@@ -369,7 +369,8 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
                 OptimizedCpuVehicleForceContext &context,
         CHmsCorpus &corpus,
         OptimizedCpuCarStep &car,
-        bool isSeen) {
+        bool isSeen,
+        bool hasWatcher) {
     CHmsDyna &dyna = *corpus.Dynamics();
     forevervalidator::simulation::OptimizedCpuFlatCar *flat = nullptr;
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
@@ -425,6 +426,10 @@ bool CHmsZoneDynamic::PhysicsStep2OptimizedCpuPlain(
         goesOn = goesOn && !flat->MetOther();
         if (!isSeen) {
             flat->EndRunTick();
+            return goesOn;
+        }
+        if (!hasWatcher && flat->KeepTick()) {
+            dyna.CopyTempToState();
             return goesOn;
         }
         flat->EndTick();

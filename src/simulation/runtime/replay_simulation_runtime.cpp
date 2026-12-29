@@ -873,8 +873,10 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
              state.vehicle.ScriptsRunInStep()});
     state.optimizedCpuVehicleForces.SetSizeMayChange(
             state.vehicle.ScriptsChangeSize());
+    // Clips without sizes put in other cars and tunings, which BeginTick sees,
+    // and move the car between ticks.
     state.optimizedCpuVehicleForces.SetCarStaysTheSame(
-            !state.vehicle.HasRaceClips());
+            !state.vehicle.ChangesSize());
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -1174,11 +1176,15 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         state.UpdateStunts(car, tick, execution);
     }
     if (state.scenery != State::Scenery::Still) {
+        if (state.vehicle.HasRaceClips()) {
+            // They read and change what the steps left for later.
+            state.SettleCar();
+        }
         state.vehicle.RunRaceClips(tick.timeMs, state.body);
         state.AfterScriptedStep(tick, execution);
         state.MoveBlocks(tick);
     }
-    execution.finishTickMs = state.vehicle.FinishTimeMs();
+    state.vehicle.ReadFinishTimeMs(execution.finishTickMs);
     state.firstStep = false;
     state.phase = Phase::Idle;
     if (finishPreCaptured && state.race.Progress().raceCompleted &&
@@ -1335,7 +1341,8 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
                 state.optimizedCpuVehicleForces,
                 corpus,
                 step,
-                isSeen);
+                isSeen,
+                stuntFrames.has_value());
         if (stuntFrames.has_value()) {
             state.ShowFrames(*stuntFrames);
             state.UpdateStunts(car, tick, *stuntFrames);
@@ -1364,6 +1371,15 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
     keepTicks(done);
     opened.isDone = true;
     return done;
+}
+
+void ReplaySimulationRuntime::ShowPlainTick(
+        ReplaySimulationStepExecution &execution) const {
+    execution.result = ReplaySimulationRunResult::Success;
+    execution.respawnExecutedCount = 0u;
+    state_->ShowFrames(execution);
+    execution.finishTickMs = state_->vehicle.FinishTimeMs();
+    execution.finishTime = state_->finishTime;
 }
 
 // Keeps what the finish time's estimate needs of the state before this tick.
@@ -1439,6 +1455,11 @@ bool ReplaySimulationRuntime::RepeatFinishTicks() {
 
 std::optional<std::uint32_t> ReplaySimulationRuntime::FinishTimeMs() const {
     return state_->vehicle.FinishTimeMs();
+}
+
+void ReplaySimulationRuntime::ReadFinishTimeMs(
+        std::optional<std::uint32_t> &result) const {
+    state_->vehicle.ReadFinishTimeMs(result);
 }
 
 std::optional<forevervalidator::FinishTimeEstimate>
@@ -1719,31 +1740,45 @@ std::size_t ReplaySimulationRuntime::ContactCheckShapeCount() const {
 
 std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::CurrentWheelShapes() const {
     std::array<WheelShape, 4> result{};
-    CSceneVehicleCar &car = state_->vehicle.Car();
-    const std::size_t wheelCount = std::min<std::size_t>(car.WheelGetCount(), 4u);
-    for (std::size_t index = 0u; index < wheelCount; ++index) {
-        const CSceneVehicleCar::SSimulationWheel &wheel = car.WheelAt(static_cast<u32>(index));
-        const CPlugTree *tree = wheel.surfaceHandler.Tree();
-        const CPlugSurface *surface = tree != nullptr ? tree->Surface() : nullptr;
-        const GmSurf *geometry = surface != nullptr ? surface->Geometry() : nullptr;
-        if (geometry == nullptr) continue;
-        if (typeid(*geometry) == typeid(GmSurfEllipsoid)) {
-            const auto &ellipsoid = static_cast<const GmSurfEllipsoid &>(*geometry);
-            result[index].radii = GmVec3{std::fabs(ellipsoid.radii.x), std::fabs(ellipsoid.radii.y),
-                                         std::fabs(ellipsoid.radii.z)};
-        } else if (typeid(*geometry) == typeid(GmSurfSphere)) {
-            const float radius = std::fabs(static_cast<const GmSurfSphere &>(*geometry).radius);
-            result[index].radii = GmVec3{radius, radius, radius};
-        } else {
-            continue;
+    for (std::size_t index = 0u; index < result.size(); ++index) {
+        const GmIso4 *pose = nullptr;
+        if (ReadCurrentWheelShape(index, pose, result[index].radii)) {
+            result[index].pose = *pose;
         }
-        result[index].pose = wheel.surfaceHandler.CurrentPose();
     }
     return result;
 }
 
+bool ReplaySimulationRuntime::ReadCurrentWheelShape(
+        std::size_t index, const GmIso4 *&pose, GmVec3 &radii) const {
+    const CSceneVehicleCar &car = state_->vehicle.Car();
+    if (index >= std::min<std::size_t>(car.WheelGetCount(), 4u)) return false;
+    const CSceneVehicleCar::SSimulationWheel &wheel = car.WheelAt(static_cast<u32>(index));
+    const CPlugTree *tree = wheel.surfaceHandler.Tree();
+    const CPlugSurface *surface = tree != nullptr ? tree->Surface() : nullptr;
+    const GmSurf *geometry = surface != nullptr ? surface->Geometry() : nullptr;
+    if (geometry == nullptr) return false;
+    if (typeid(*geometry) == typeid(GmSurfEllipsoid)) {
+        const auto &ellipsoid = static_cast<const GmSurfEllipsoid &>(*geometry);
+        radii = GmVec3{std::fabs(ellipsoid.radii.x), std::fabs(ellipsoid.radii.y),
+                       std::fabs(ellipsoid.radii.z)};
+    } else if (typeid(*geometry) == typeid(GmSurfSphere)) {
+        const float radius = std::fabs(static_cast<const GmSurfSphere &>(*geometry).radius);
+        radii = GmVec3{radius, radius, radius};
+    } else {
+        return false;
+    }
+    pose = &wheel.surfaceHandler.CurrentPose();
+    return true;
+}
+
 ReplayDynaFrameState ReplaySimulationRuntime::CurrentFrame() const {
     return state_->body.CaptureCurrentFrame();
+}
+
+void ReplaySimulationRuntime::ReadCurrentFrame(
+        ReplayDynaFrameState &frame) const {
+    state_->body.CaptureCurrentFrame(frame);
 }
 
 GmVec3 ReplaySimulationRuntime::RecordedPosition() const {
@@ -1843,6 +1878,9 @@ bool ReplaySimulationRuntime::CaptureRuntimeClone(
         RuntimeClone &clone) const {
     if (state_->phase != Phase::Idle || state_->definition == nullptr) {
         return false;
+    }
+    if (state_->plain.isOpen) {
+        state_->optimizedCpuVehicleForces.StoreCar();
     }
     state_->SettleCar();
     return CapturePhysicsClone(clone);

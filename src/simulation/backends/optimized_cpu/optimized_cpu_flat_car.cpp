@@ -22,6 +22,7 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_body_turn.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_contact_order.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_native_binary32_collision.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_force_types.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_math.h"
@@ -34,16 +35,17 @@ namespace {
 
 using Vector = OptimizedCpuVector3;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FV_FLAT_HAS_TARGETS 1
+#else
+#define FV_FLAT_HAS_TARGETS 0
+#endif
+
 GM_INLINE __m128 All(float value) noexcept { return _mm_set1_ps(value); }
 GM_INLINE __m128 Pick(__m128 mask, __m128 taken, __m128 other) noexcept {
     return _mm_or_ps(_mm_and_ps(mask, taken), _mm_andnot_ps(mask, other));
 }
-// A vector for each wheel, by its three coordinates.
-struct Wheels3 {
-    __m128 x;
-    __m128 y;
-    __m128 z;
-};
+using Wheels3 = OptimizedCpuWheels3;
 
 GM_INLINE __m128 Add(__m128 a, __m128 b) noexcept { return _mm_add_ps(a, b); }
 GM_INLINE __m128 Sub(__m128 a, __m128 b) noexcept { return _mm_sub_ps(a, b); }
@@ -86,6 +88,22 @@ GM_INLINE Vector WithoutLast(__m128 lanes) noexcept {
     return {_mm_and_ps(lanes, _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0)))};
 }
 
+// A root is below the length exactly if the square is below this.
+float LeastSquare(float length) noexcept {
+    if (!(length > 0.0f)) {
+        return 0.0f;
+    }
+    float square = length * length;
+    while (VehicleSqrt(square) < length) {
+        square = std::nextafter(square, std::numeric_limits<float>::infinity());
+    }
+    while (square > 0.0f &&
+           !(VehicleSqrt(std::nextafter(square, 0.0f)) < length)) {
+        square = std::nextafter(square, 0.0f);
+    }
+    return square;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -109,6 +127,8 @@ bool OptimizedCpuFlatCar::BuildShape(void) {
     }
 
     Shape &shape = shape_;
+    hasAvx2_ = OptimizedCpuPacketIsaInUse() == OptimizedCpuPacketIsa::Avx2 ||
+               OptimizedCpuPacketIsaInUse() == OptimizedCpuPacketIsa::Avx512;
     shape.restartsAirControl = 0u;
     for (std::size_t index = 0u; index < WheelCount; ++index) {
         const CSceneVehicleCar::SSimulationWheel &wheel = car.wheels[index];
@@ -173,11 +193,14 @@ bool OptimizedCpuFlatCar::BuildShape(void) {
         curves.nextValue.all = _mm_setzero_ps();
     };
     empty(speedCurves_);
+    rollover_ = {&compiled.rolloverLateralFromSpeedRatio,
+                 {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}};
+    shape.leastPush = LeastSquare(drive.currentForceTorqueMin);
     empty(damperCurves_);
     speedCurves_.source[0] = &compiled.maxSideFriction;
     speedCurves_.source[1] = &compiled.steerDriveTorque;
     speedCurves_.source[2] = &compiled.steerSlowdown;
-    speedCurves_.source[3] = &compiled.slippingAcceleration;
+    speedCurves_.source[3] = &compiled.acceleration;
     for (std::size_t index = 0u; index < WheelCount; ++index) {
         damperCurves_.source[index] = &compiled.damperModulation[index];
     }
@@ -323,9 +346,49 @@ bool OptimizedCpuFlatCar::Begin(CHmsCorpus &corpus,
     angularDampingScale_ = body.angularDampingScale;
     bodyInertia_ = Columns::Of(body.bodyInertiaLike);
     center_ = Vector::Of(body.localCenterOfMass);
+    {
+        const GmMat3 &inertia = body.bodyInertiaLike;
+        const float others[6] = {inertia.basisX.y, inertia.basisX.z,
+                                 inertia.basisY.x, inertia.basisY.z,
+                                 inertia.basisZ.x, inertia.basisZ.y};
+        inertiaIsDiagonal_ = true;
+        for (const float other : others) {
+            inertiaIsDiagonal_ = inertiaIsDiagonal_ &&
+                                 Binary32::HaveSameEncoding(other, 0.0f);
+        }
+    }
     // No length is above an absent limit.
     maximumAngular_ = dyna_->AngularSpeedLimit().value_or(
             std::numeric_limits<float>::infinity());
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning_->contactResponse;
+    const GmMat3 &inertia = body.bodyInertiaLike;
+    const float scale = response.pointImpulseAngularScale;
+    const float yScale = response.pointImpulseAngularYScale;
+    // Zeros of the inertia only decide about the sign of a zero that is added
+    // to the inverse mass. Two factors go together when one of them is one.
+    plainWheels_ = inertia.basisX.y == 0.0f && inertia.basisX.z == 0.0f &&
+                   inertia.basisY.x == 0.0f && inertia.basisY.z == 0.0f &&
+                   inertia.basisZ.x == 0.0f && inertia.basisZ.y == 0.0f &&
+                   (scale == 1.0f || yScale == 1.0f);
+    plainInertia_ = Vector::Of(inertia.basisX.x, inertia.basisY.y,
+                               inertia.basisZ.z);
+    angularScales_ = Vector::Of(scale, scale * yScale, scale);
+    absorbMaximum_ = tuning_->suspension.damperModulationMaxAbsorb;
+    if (!(absorbMaximum_ >= -ScalarEpsilon)) {
+        absorbMaximum_ = -std::numeric_limits<float>::infinity();
+    }
+    // As long as no speed is above the most that is expected and none changes
+    // by more than this, no square of a speed grows by more than its limit.
+    constexpr float FastestExpected = 1000.0f;
+    const float growth = response.pointImpulseLinearSpeedGrowthLimitSq;
+    linearMost_ = Vector::Repeat(FastestExpected);
+    changeMost_ = Vector::Repeat(
+            growth > 100.0f
+                    ? std::fmin(growth / (6.5f * FastestExpected), 10.0f)
+                    : -1.0f);
+    // Three squares of this are less than the maximum's.
+    angularMost_ = Vector::Repeat(response.pointImpulseAngularSpeedMax * 0.57f);
     Return();
     mayResume_ = true;
     metOther_ = false;
@@ -341,6 +404,7 @@ bool OptimizedCpuFlatCar::Resume(void) {
 
 void OptimizedCpuFlatCar::Return(void) {
     Load();
+    ForgetGuesses();
     stepped_ = false;
     on_ = true;
 }
@@ -366,9 +430,169 @@ void OptimizedCpuFlatCar::Sync(void) {
     context_->FinishWheels();
 }
 
+// As CSceneVehicleCar::AfterContacts. What the state view reads goes to the
+// objects now, everything else when somebody asks for the car.
+bool OptimizedCpuFlatCar::KeepTick(void) {
+    if (noteCount_ == 0u) {
+        return false;
+    }
+    CSceneVehicleCar &car = *car_;
+    CSceneVehicleCar::SVehicleCarState &current =
+            car.frameHistory.physicsCurrent;
+    if (frameCount_ == 0u) {
+        car.frameHistory.physicsPrevious.Set(current);
+        for (std::size_t index = 0u; index < WheelCount; ++index) {
+            CSceneVehicleCar::SSimulationWheel &wheel = car.wheels[index];
+            wheel.previousPhysicsState = wheel.currentPhysicsState;
+            wheel.surfaceHandler.SetCurrentPose(shape_.rest[index]);
+        }
+    }
+    Frame &frame = frames_[frameCount_ % 2u];
+    frameCount_ = frameCount_ == 3u ? 2u : frameCount_ + 1u;
+
+    StoreBody();
+    bodyStored_ = true;
+    frame.rotation = rotation_;
+    frame.linear = linear_;
+    frame.absorb = absorb_;
+    frame.wheelY = wheelY_;
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        frame.rejectedPoint[index] = rejectedPoint_[index];
+    }
+    frame.steering = context_->lateWheels_.steering;
+    frame.yawDenominator = context_->lateWheels_.yawDenominator;
+    frame.touching = touching_;
+    frame.slipping = slipping_;
+    frame.rejected = rejected_;
+    frame.material = material_;
+    frame.engineInputMemory = car.engine.engineInputMemory;
+    frame.turboActive = car.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
+    frame.turboProgress = car.turbo.progressRatio;
+    frame.event = car.VehicleEventValue(CSceneVehicle::EVehicleEvent_None);
+    frame.splash =
+            car.VehicleEventValue(CSceneVehicle::EVehicleEvent_WaterSplash);
+    frame.wheelSpeedOverride = car.gearedDrive.wheelSpeedOverrideActive;
+    frame.refreshMemory = refreshMemory_;
+    frame.steeringControl = car.controls.steeringControl;
+    frame.lowSpeedGateA = car.controls.lowSpeedGateA;
+    frame.lowSpeedGateB = car.controls.lowSpeedGateB;
+    frame.engineState = static_cast<u32>(car.gearedDrive.engineState);
+    frame.shiftDirection = static_cast<u32>(car.gearedDrive.shiftDirection);
+    if (FV_UNLIKELY(car.contacts.bodyContactCount != 0u)) {
+        car.UpdateBodyContactSnapshot();
+    } else {
+        current.hasBodyContact = false;
+        current.bodyContactVerticalAngle = 0.0f;
+        current.bodyContactHorizontalAngle = 0.0f;
+    }
+    frame.hasBodyContact = current.hasBodyContact;
+    frame.bodyVerticalAngle = current.bodyContactVerticalAngle;
+    frame.bodyHorizontalAngle = current.bodyContactHorizontalAngle;
+    frame.bodyContactZPositive = current.bodyContactZPositive;
+    frame.hasWheelContact = car.contacts.wheelContactCount != 0u;
+    frame.noGroundFrictionGuard = car.controls.noGroundFrictionGuard;
+    car.ResetContactAccumulators();
+    car.airControl.refreshMemory = refreshMemory_;
+
+    // For the state view.
+    current.forwardSpeed = transposed_.Transform(linear_).Z();
+    current.turboActive = frame.turboActive;
+    current.engineControlState = car.gearedDrive.engineState;
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        CSceneVehicleCar::SSimulationWheel &wheel = car.wheels[index];
+        const std::uint32_t bit = 1u << index;
+        const bool touches = (touching_ & bit) != 0u;
+        wheel.previousPhysicsState.contactPresent =
+                wheel.currentPhysicsState.contactPresent;
+        wheel.currentPhysicsState.contactPresent = touches;
+        wheel.realTimeState.contactPresent = touches;
+        wheel.realTimeState.slipping = (slipping_ & bit) != 0u;
+        wheel.realTimeState.contactMaterial =
+                static_cast<EPlugSurfaceMaterialId>(material_[index]);
+        wheel.surfaceHandler.SetCurrentHeight(wheelY_.each[index]);
+    }
+    MarkTickEnd(Note::Marks_EndsTick | Note::Marks_HasFrame);
+    return true;
+}
+
+// The frames that wait become those of the car's objects.
+void OptimizedCpuFlatCar::StoreFrames(void) {
+    if (frameCount_ >= 2u) {
+        StoreFrame(frames_[frameCount_ % 2u], &frames_[(frameCount_ + 1u) % 2u]);
+    }
+    if (frameCount_ != 0u) {
+        StoreFrame(frames_[(frameCount_ + 1u) % 2u], nullptr);
+    }
+    frameCount_ = 0u;
+}
+
+void OptimizedCpuFlatCar::StoreFrame(const Frame &from, const Frame *next) {
+    CSceneVehicleCar &car = *car_;
+    const bool isCurrent = next == nullptr;
+    CSceneVehicleCar::SVehicleCarState &into =
+            isCurrent ? car.frameHistory.physicsCurrent
+                      : car.frameHistory.physicsPrevious;
+    const Vector local = from.rotation.Transposed().Transform(from.linear);
+    GmVec3 speed;
+    local.Store(speed);
+    into.forwardSpeed = speed.z;
+    into.sideSpeed = speed.x;
+    into.engineInputMemory = from.engineInputMemory;
+    into.turboActive = from.turboActive;
+    into.turboProgressRatio = from.turboProgress;
+    // Where the car's item puts it, which the steps do not change.
+    into.corpusIso = corpus_->LocalLocation();
+    into.vehicleEvent0Value = from.event;
+    into.waterSplashEventCounter = from.splash;
+    into.localLinearSpeed = TransformDirection(into.corpusIso, speed);
+    into.wheelSpeedOverrideActive = from.wheelSpeedOverride;
+    into.airControlRefreshMemory = from.refreshMemory;
+    // The keys go to the frame that is there when the player presses them.
+    into.steeringControl = isCurrent ? car.controls.steeringControl
+                                     : next->steeringControl;
+    into.lowSpeedGateA = isCurrent ? car.controls.lowSpeedGateA
+                                   : next->lowSpeedGateA;
+    into.lowSpeedGateB = isCurrent ? car.controls.lowSpeedGateB
+                                   : next->lowSpeedGateB;
+    into.engineControlState =
+            static_cast<CSceneVehicleCarEngineControlState>(from.engineState);
+    into.shiftDirection =
+            static_cast<CSceneVehicleCarShiftDirection>(from.shiftDirection);
+    into.hasBodyContact = from.hasBodyContact;
+    into.bodyContactVerticalAngle = from.bodyVerticalAngle;
+    into.bodyContactHorizontalAngle = from.bodyHorizontalAngle;
+    into.bodyContactZPositive = from.bodyContactZPositive;
+    into.hasWheelContact = from.hasWheelContact;
+    into.noGroundFrictionGuard = from.noGroundFrictionGuard;
+
+    std::array<GmMat3, WheelCount> rotations;
+    context_->TurnedWheels(from.steering, from.yawDenominator, rotations);
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        CSceneVehicleCar::SSimulationWheel &wheel = car.wheels[index];
+        CSceneVehicleCar::SSimulationWheel::SState &state =
+                isCurrent ? wheel.currentPhysicsState
+                          : wheel.previousPhysicsState;
+        const std::uint32_t bit = 1u << index;
+        state.damperAbsorb = from.absorb.each[index];
+        state.contactMaterial =
+                static_cast<EPlugSurfaceMaterialId>(from.material[index]);
+        state.contactPresent = (from.touching & bit) != 0u;
+        state.slipping = (from.slipping & bit) != 0u;
+        state.localSurfacePoint = shape_.rest[index].translation;
+        state.localSurfacePoint.y =
+                from.wheelY.each[index] - wheel.rollingRadius;
+        state.worldSurfacePoint =
+                TransformPoint(into.corpusIso, state.localSurfacePoint);
+        state.visualRotation = rotations[index];
+        state.rejectedNormalContact = (from.rejected & bit) != 0u;
+        Vector{from.rejectedPoint[index]}.Store(
+                state.rejectedNormalContactPoint);
+    }
+}
+
 void OptimizedCpuFlatCar::BeginRunTick(bool isSeen) {
     tick_ = CMwCmdBufferCore::Current()->Timer().GetTickTime();
-    if (isSeen && stepped_) {
+    if (isSeen && stepped_ && !bodyStored_) {
         StoreBody();
     }
 }
@@ -442,6 +666,7 @@ void OptimizedCpuFlatCar::Load(void) {
     refreshMemory_ = car.airControl.refreshMemory;
     scaledForce_ = Vector::Of(car.gearedDrive.scaledCurrentForce);
     feedbackForce_ = Vector::Of(car.forceAccumulators.force);
+    lateUpwards_ = false;
     feedbackImpulse_ = Vector::Of(car.forceAccumulators.impulse);
 }
 
@@ -518,6 +743,15 @@ void OptimizedCpuFlatCar::StoreWheels(void) {
     startRotation.z.Store(frame.rotation.basisZ);
     startPosition_.Store(frame.translation);
     scaledForce_.Store(car.gearedDrive.scaledCurrentForce);
+    if (lateUpwards_) {
+        lateUpwards_ = false;
+        float sum = feedbackForce_.Y();
+        for (std::size_t index = 0u; index < WheelCount; ++index) {
+            sum = (sum + latePressure_.each[index]) + lateSideY_.each[index];
+        }
+        feedbackForce_ = Vector::Of(feedbackForce_.X(), sum,
+                                    feedbackForce_.Z());
+    }
     feedbackForce_.Store(car.forceAccumulators.force);
     feedbackImpulse_.Store(car.forceAccumulators.impulse);
 }
@@ -543,6 +777,20 @@ GM_INLINE __m128 OptimizedCpuFlatCar::Evaluate(Curves4 &curves,
                                     curves.span.all);
     return Add(Mul(Sub(All(1.0f), blend), curves.value.all),
                Mul(blend, curves.nextValue.all));
+}
+
+// As EvaluateSpeed.
+GM_INLINE float OptimizedCpuFlatCar::Evaluate(Curve &curve, float speed) {
+    const float input =
+            OptimizedCpuCompiledTuningCurve::ConvertSpeedToKmh(speed);
+    const OptimizedCpuCompiledTuningCurve::Piece &piece = curve.piece;
+    if (FV_UNLIKELY(!(input > piece.above && input <= piece.upTo &&
+                      (input >= std::numeric_limits<float>::min() ||
+                       input == 0.0f)))) {
+        return curve.source->Evaluate(input, curve.piece);
+    }
+    const float blend = (input - piece.position) / piece.span;
+    return (1.0f - blend) * piece.value + blend * piece.nextValue;
 }
 
 FV_E019_NOINLINE __m128 OptimizedCpuFlatCar::Relocate(Curves4 &curves,
@@ -722,6 +970,7 @@ GM_INLINE void OptimizedCpuFlatCar::MarkTickEnd(std::uint32_t marks) {
 // UpdateWheelVisuals, UpdateFeedbackTail, UpdateImpactStates and
 // UpdateMaterialFeedback.
 FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
+    StoreFrames();
     CSceneVehicleCar &car = *car_;
     CSceneVehicleCar::SContacts &contacts = car.contacts;
     CSceneVehicleCar::SVehicleCarState &frame =
@@ -758,6 +1007,41 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
     bool hasFrame = false;
     frame.materialFeedbackSpeed = current.materialSpeed;
     frame.materialFeedbackIntensity = current.materialIntensity;
+
+    // The springs to the side and forwards, side by side.
+    CSceneVehicleCar::SFeedback &springs = car.feedback;
+    const auto both = [](float side, float forward) noexcept {
+        return _mm_setr_ps(side, forward, 0.0f, 0.0f);
+    };
+    const __m128 stiffness =
+            both(springs.sideSpring.stiffness, springs.forwardSpring.stiffness);
+    const __m128 damping =
+            both(springs.sideSpring.damping, springs.forwardSpring.damping);
+    const __m128 springTarget =
+            both(springs.sideSpring.target, springs.forwardSpring.target);
+    Lanes springValue;
+    Lanes springVelocity;
+    springValue.all =
+            both(springs.sideSpring.value, springs.forwardSpring.value);
+    springVelocity.all =
+            both(springs.sideSpring.velocity, springs.forwardSpring.velocity);
+    const bool limited = springs.springDriveLimit > 0.0f &&
+                         springs.springVelocityLimit > 0.0f &&
+                         springs.springValueLimit > 0.0f;
+    const __m128 driveLimit = _mm_setr_ps(springs.springDriveLimit,
+                                          springs.springDriveLimit, 1.0f, 1.0f);
+    const __m128 velocityLimit = All(springs.springVelocityLimit);
+    const __m128 valueLimit = All(springs.springValueLimit);
+    const auto within = [](__m128 value, __m128 most) noexcept {
+        return _mm_min_ps(most,
+                          _mm_max_ps(_mm_xor_ps(most, All(-0.0f)), value));
+    };
+    const float restRate = compiled.feedbackSurface.Evaluate(0.0f) +
+                           tuning.feedback.surfaceBaseRate;
+    const bool rampsCannotGrow = compiled.feedbackRamp0.IsNeverNegative() &&
+                                 compiled.feedbackRamp1.IsNeverNegative();
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning.contactResponse;
 
     const auto materialAt = [](std::uint32_t marks, std::uint32_t place) {
         return static_cast<EPlugSurfaceMaterialId>((marks >> place) & 63u);
@@ -813,36 +1097,74 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
                          Pick(_mm_cmplt_ps(lowered, target), target, lowered));
 
         // The springs and ramps.
-        const float feedbackRate =
-                compiled.feedbackSurface.Evaluate(note.surfaceFeedback) +
-                tuning.feedback.surfaceBaseRate;
+        const float feedbackRate = note.surfaceFeedback == 0.0f
+                ? restRate
+                : compiled.feedbackSurface.Evaluate(note.surfaceFeedback) +
+                          tuning.feedback.surfaceBaseRate;
         car.feedback.surfaceAccumulator = ClampZeroOne(
                 feedbackRate * dt + car.feedback.surfaceAccumulator);
-        car.UpdateFeedbackSpringAxis(car.feedback.sideSpring, dt, note.force[0],
-                                     note.impulse[0], 0);
-        car.UpdateFeedbackSpringAxis(car.feedback.forwardSpring, dt,
-                                     note.force[1], note.impulse[1], 1);
+        if (FV_LIKELY(limited)) {
+            // The one forwards is pushed the other way.
+            const __m128 around = _mm_setr_ps(0.0f, -0.0f, 0.0f, 0.0f);
+            const __m128 forces =
+                    _mm_xor_ps(both(note.force[0], note.force[1]), around);
+            const __m128 impulses =
+                    _mm_xor_ps(both(note.impulse[0], note.impulse[1]), around);
+            const __m128 push = _mm_div_ps(
+                    within(Add(Mul(forces, step), impulses), driveLimit),
+                    driveLimit);
+            const __m128 pull =
+                    Sub(Mul(Sub(springTarget, springValue.all), stiffness),
+                        Mul(damping, springVelocity.all));
+            const __m128 velocity = Add(Mul(pull, step), springVelocity.all);
+            springValue.all = within(
+                    Add(Mul(step, velocity), springValue.all), valueLimit);
+            springVelocity.all = within(
+                    Add(velocity, Mul(push, velocityLimit)), velocityLimit);
+        } else {
+            car.UpdateFeedbackSpringAxis(springs.sideSpring, dt, note.force[0],
+                                         note.impulse[0], 0);
+            car.UpdateFeedbackSpringAxis(springs.forwardSpring, dt,
+                                         note.force[1], note.impulse[1], 1);
+            springValue.all =
+                    both(springs.sideSpring.value, springs.forwardSpring.value);
+            springVelocity.all = both(springs.sideSpring.velocity,
+                                      springs.forwardSpring.velocity);
+        }
         const float direction =
                 (note.marks & Note::Marks_OnRamp) != 0u ? 1.0f : -1.0f;
-        const float curveInput = std::fabs(
-                note.cappedSpeed *
-                SceneVehicleMath::SpeedKilometersPerHourScale);
-        car.feedback.ramp0 = ClampZeroOne(
-                car.feedback.ramp0 +
-                compiled.feedbackRamp0.Evaluate(curveInput) * dt * direction);
-        car.feedback.ramp1 = ClampZeroOne(
-                car.feedback.ramp1 +
-                compiled.feedbackRamp1.Evaluate(curveInput) * dt * direction);
+        if (!(direction < 0.0f && rampsCannotGrow && springs.ramp0 == 0.0f &&
+              springs.ramp1 == 0.0f)) {
+            const float curveInput = std::fabs(
+                    note.cappedSpeed *
+                    SceneVehicleMath::SpeedKilometersPerHourScale);
+            springs.ramp0 = ClampZeroOne(
+                    springs.ramp0 +
+                    compiled.feedbackRamp0.Evaluate(curveInput) * dt *
+                            direction);
+            springs.ramp1 = ClampZeroOne(
+                    springs.ramp1 +
+                    compiled.feedbackRamp1.Evaluate(curveInput) * dt *
+                            direction);
+        } else {
+            springs.ramp0 = 0.0f;
+            springs.ramp1 = 0.0f;
+        }
 
         // The impacts.
-        contacts.frontWheelImpactBucket = note.frontImpact;
-        contacts.rearWheelImpactBucket = note.rearImpact;
-        contacts.bodyImpactBucket = note.bodyImpact;
-        contacts.lastWheelContactMaterial =
-                materialAt(note.marks, Note::WheelMaterial);
-        contacts.lastBodyContactMaterial =
-                materialAt(note.marks, Note::BodyMaterial);
-        car.UpdateImpactStates(&tuning);
+        if (at == 0u ||
+            response.wheelImpactFeedbackLowThreshold < note.frontImpact ||
+            response.wheelImpactFeedbackLowThreshold < note.rearImpact ||
+            response.bodyImpactFeedbackLowThreshold < note.bodyImpact) {
+            contacts.frontWheelImpactBucket = note.frontImpact;
+            contacts.rearWheelImpactBucket = note.rearImpact;
+            contacts.bodyImpactBucket = note.bodyImpact;
+            contacts.lastWheelContactMaterial =
+                    materialAt(note.marks, Note::WheelMaterial);
+            contacts.lastBodyContactMaterial =
+                    materialAt(note.marks, Note::BodyMaterial);
+            car.UpdateImpactStates(&tuning);
+        }
 
         if ((note.marks & Note::Marks_EndsTick) == 0u) {
             continue;
@@ -864,8 +1186,8 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
         previous.materialSpeed = speedBefore;
         previous.materialIntensity = intensityBefore;
         current.surface = car.feedback.surfaceAccumulator;
-        current.side = car.feedback.sideSpring.value;
-        current.forward = car.feedback.forwardSpring.value;
+        current.side = springValue.each[0];
+        current.forward = springValue.each[1];
         current.ramp0 = car.feedback.ramp0;
         current.ramp1 = car.feedback.ramp1;
         for (std::size_t index = 0u; index < WheelCount; ++index) {
@@ -874,6 +1196,10 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
         }
     }
     noteCount_ = 0u;
+    springs.sideSpring.value = springValue.each[0];
+    springs.forwardSpring.value = springValue.each[1];
+    springs.sideSpring.velocity = springVelocity.each[0];
+    springs.forwardSpring.velocity = springVelocity.each[1];
 
     Lanes targets;
     targets.all = target;
@@ -886,7 +1212,7 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::WorkOutNotes(void) {
         now.targetVisualSteerAngle = targets.each[index];
     }
     if (hasFrame) {
-        const auto show = [&car](CSceneVehicleCar::SVehicleCarState &into,
+        const auto show = [](CSceneVehicleCar::SVehicleCarState &into,
                                  const FrameView &view) {
             into.surfaceFeedbackAccumulator = view.surface;
             into.feedbackSideSpringValue = view.side;
@@ -982,7 +1308,92 @@ GM_INLINE void OptimizedCpuFlatCar::PublishPose(void) {
 // ---------------------------------------------------------------------------
 // A step.
 
-FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
+// The torques of the wheels with the zeros that each force has along the axes it
+// does not follow.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::ExactTorques(
+        const Wheels3 &lever,
+        __m128 pressure,
+        Vector pushForce,
+        std::uint32_t touching,
+        Vector (&suspensionTorques)[4],
+        Vector (&tiltTorques)[4]) const {
+    const CSceneVehicleCarGearedDriveTuning &drive = tuning_->gearedDrive;
+    const Vector noXz = rotation_.x * 0.0f + rotation_.z * 0.0f;
+    const Vector noY = rotation_.y * 0.0f;
+    Lanes pressures;
+    pressures.all = pressure;
+    Vector levers[4];
+    Turned(lever, levers);
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        if ((touching & (1u << index)) == 0u) {
+            continue;
+        }
+        suspensionTorques[index] =
+                Cross(levers[index],
+                      rotation_.y * pressures.each[index] + noXz);
+        const Vector around =
+                Cross(WithoutLast(point_[index]) - center_, pushForce)
+                        .Negated();
+        tiltTorques[index] =
+                (rotation_.x * (around.X() * drive.currentTorqueXScale) +
+                 rotation_.z * (around.Z() * drive.currentTorqueZScale)) +
+                noY;
+    }
+}
+
+// The rotation times the inertia times the transposed rotation, as if by two
+// transformations of each column. A diagonal's other numbers only decide about
+// the sign of a zero, which is lost in any sum that is not zero itself.
+GM_INLINE void OptimizedCpuFlatCar::TurnInertia(void) {
+    if (FV_LIKELY(inertiaIsDiagonal_)) {
+        const Vector x = rotation_.x * bodyInertia_.x.RepeatX();
+        const Vector y = rotation_.y * bodyInertia_.y.RepeatY();
+        const Vector z = rotation_.z * bodyInertia_.z.RepeatZ();
+        const Columns turned{(rotation_.x * x.RepeatX() +
+                              rotation_.y * y.RepeatX()) +
+                                     rotation_.z * z.RepeatX(),
+                             (rotation_.x * x.RepeatY() +
+                              rotation_.y * y.RepeatY()) +
+                                     rotation_.z * z.RepeatY(),
+                             (rotation_.x * x.RepeatZ() +
+                              rotation_.y * y.RepeatZ()) +
+                                     rotation_.z * z.RepeatZ()};
+        const __m128 zero = _mm_setzero_ps();
+        if (FV_LIKELY((_mm_movemask_ps(_mm_or_ps(
+                               _mm_or_ps(_mm_cmpeq_ps(turned.x.lanes, zero),
+                                         _mm_cmpeq_ps(turned.y.lanes, zero)),
+                               _mm_cmpeq_ps(turned.z.lanes, zero))) &
+                       7) == 0)) {
+            inverseInertia_ = turned;
+            return;
+        }
+    }
+    TurnAnyInertia();
+}
+
+FV_E019_NOINLINE void OptimizedCpuFlatCar::TurnAnyInertia(void) {
+    inverseInertia_ = {
+            rotation_.Transform(bodyInertia_.Transform(transposed_.x)),
+            rotation_.Transform(bodyInertia_.Transform(transposed_.y)),
+            rotation_.Transform(bodyInertia_.Transform(transposed_.z))};
+}
+
+// ComputeVisualSteerYaw. Without steering any angle gives the same zero.
+GM_INLINE OptimizedCpuVehicleMath::SineCosine SteerOf(
+        const CSceneVehicleCarTuning &tuning, float steering, float speedZ) {
+    const float denominator = std::fabs(speedZ) * tuning.visual.wheelSpeedScale +
+                              tuning.visual.wheelSpeedBase;
+    if (steering == 0.0f || denominator < ScalarEpsilon) {
+        return {0.0f, 1.0f};
+    }
+    const float input = 1.0f / denominator;
+    const float angle = 1.0f - 1.0e-6f < input
+            ? GmFunc::AsinSafe(input)
+            : OptimizedCpuVehicleMath::Arcsine(input);
+    return OptimizedCpuVehicleMath::SineAndCosine(-steering * angle);
+}
+
+GM_INLINE bool OptimizedCpuFlatCar::DoStep(const float dt) {
     CSceneVehicleCar &car = *car_;
     const CSceneVehicleCarTuning &tuning = *tuning_;
     const CSceneVehicleCarGearedDriveTuning &drive = tuning.gearedDrive;
@@ -1046,7 +1457,18 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
     const float brake = controls.lowSpeedGateB;
     const bool freewheels = controls.forcedLowSpeedFriction;
 
+    // The angle of the front wheels comes first: most forces wait for it.
+    const float lastSteering = controls.currentSteering;
+    car.UpdateCurrentSteering(const_cast<CSceneVehicleCarTuning *>(&tuning),
+                              dt);
+    const float steering = controls.currentSteering;
+    OptimizedCpuVehicleMath::SineCosine steer{0.0f, 1.0f};
+    if (touchCount != 0u) {
+        steer = SteerOf(tuning, steering, speed.Z());
+    }
+
     // From here on this is the step.
+    bodyStored_ = false;
     if (!stepped_) {
         stepped_ = true;
         for (std::size_t index = 0u; index < WheelCount; ++index) {
@@ -1065,7 +1487,7 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
     Note &note = NextNote();
     note.dt = dt;
     note.forwardSpeed = speed.Z();
-    note.steering = controls.currentSteering;
+    note.steering = lastSteering;
     static_assert(offsetof(Note, impulse) ==
                   offsetof(Note, force) + 2u * sizeof(float));
     _mm_storeu_ps(note.force,
@@ -1097,9 +1519,6 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
     } else {
         car.engine.engineInputMemory = 0.0f;
     }
-    car.UpdateCurrentSteering(const_cast<CSceneVehicleCarTuning *>(&tuning),
-                              dt);
-    const float steering = controls.currentSteering;
 
     // The wheels: the direction of the ground and the suspension.
     __m128 normalX = normal_[0];
@@ -1169,6 +1588,7 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
 
     // Forces in the car's axes, for the springs of the view.
     Vector feedback = Vector::Zero();
+    lateUpwards_ = false;
 
     // ApplyFrictionForces.
     const bool afloat = controls.noGroundFrictionGuard && touchCount == 0u;
@@ -1213,19 +1633,14 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
         if (FV_UNLIKELY(capSquared < squared &&
                         capSquared > VectorEpsilonSquared)) {
             CapSpeed(speed, squared);
+            steer = SteerOf(tuning, steering, speed.Z());
         }
     }
     const float speedX = speed.X();
-    const float speedY = speed.Y();
     const float speedZ = speed.Z();
     note.cappedSpeed = speedZ;
 
-    // What an axis adds that a torque does not follow: the sign of a zero.
-    const Vector noX = rotation_.x * 0.0f;
-    const Vector noY = rotation_.y * 0.0f;
-    const Vector noZ = rotation_.z * 0.0f;
-    const Vector noXz = noX + noZ;
-
+    bool zerosCount = false;
     float opposingForce = 0.0f;
     bool slips = false;
     if (touchCount != 0u) {
@@ -1247,29 +1662,8 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
         atSpeed.all = Evaluate(speedCurves_, All(speedKmh));
         const float maxSideFriction = atSpeed.each[0];
 
-        // ComputeVisualSteerYaw. Without steering any angle gives the same
-        // zero.
-        OptimizedCpuVehicleMath::SineCosine steer{0.0f, 1.0f};
-        const float denominator =
-                std::fabs(speedZ) * tuning.visual.wheelSpeedScale +
-                tuning.visual.wheelSpeedBase;
-        if (steering != 0.0f && !(denominator < ScalarEpsilon)) {
-            const float input = 1.0f / denominator;
-            const float angle = 1.0f - 1.0e-6f < input
-                    ? GmFunc::AsinSafe(input)
-                    : OptimizedCpuVehicleMath::Arcsine(input);
-            steer = OptimizedCpuVehicleMath::SineAndCosine(-steering * angle);
-        }
-
-        // The push of the last step's force on the wheels.
-        const float currentScale = -tuning.feedback.forceDivisor;
-        Vector pushForce = scaledForce_ * currentScale;
-        if (VehicleSqrt(Dot(pushForce, pushForce)) <
-            drive.currentForceTorqueMin) {
-            pushForce = Vector::Zero();
-        }
-
-        // The forces of the four wheels, those in the air included.
+        // The forces of the four wheels, none for those in the air.
+        const __m128 onGround = MaskOf(touching);
         const __m128 rotationX = rotation_.x.lanes;
         const __m128 rotationY = rotation_.y.lanes;
         const __m128 rotationZ = rotation_.z.lanes;
@@ -1286,45 +1680,29 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
                                __m128 z) noexcept {
             return Add(Add(Mul(a, x), Mul(b, y)), Mul(c, z));
         };
-        const auto repeated = [](Vector value, int lane) noexcept {
-            return lane == 0 ? value.RepeatX().lanes
-                    : lane == 1 ? value.RepeatY().lanes
-                                : value.RepeatZ().lanes;
-        };
 
         // AddSuspensionForce.
-        const __m128 pressure =
+        const __m128 pressure = _mm_and_ps(
+                onGround,
                 Sub(Mul(Sub(restAbsorb, absorb),
                         All(suspension.wheelSpringCoef)),
-                    Mul(All(suspension.wheelDamperCoef), velocity));
-        Wheels3 suspensionForce{
-                Add(Mul(yx, pressure), repeated(noXz, 0)),
-                Add(Mul(yy, pressure), repeated(noXz, 1)),
-                Add(Mul(yz, pressure), repeated(noXz, 2)),
-        };
+                    Mul(All(suspension.wheelDamperCoef), velocity)));
+        const Wheels3 suspensionForce{Mul(yx, pressure), Mul(yy, pressure),
+                                      Mul(yz, pressure)};
         const Lanes &pointX = shape_.pointX;
         const Lanes &pointY = shape_.pointY;
         const Lanes &pointZ = shape_.pointZ;
         const Vector center = worldCenter_;
-        const __m128 leverX =
+        const Wheels3 lever{
                 Sub(Add(turned(xx, yx, zx, pointX.all, pointY.all, pointZ.all),
-                        repeated(position_, 0)),
-                    repeated(center, 0));
-        const __m128 leverY =
+                        position_.RepeatX().lanes),
+                    center.RepeatX().lanes),
                 Sub(Add(turned(xy, yy, zy, pointX.all, pointY.all, pointZ.all),
-                        repeated(position_, 1)),
-                    repeated(center, 1));
-        const __m128 leverZ =
+                        position_.RepeatY().lanes),
+                    center.RepeatY().lanes),
                 Sub(Add(turned(xz, yz, zz, pointX.all, pointY.all, pointZ.all),
-                        repeated(position_, 2)),
-                    repeated(center, 2));
-        const Wheels3 suspensionTorque{
-                Sub(Mul(leverY, suspensionForce.z),
-                    Mul(leverZ, suspensionForce.y)),
-                Sub(Mul(leverZ, suspensionForce.x),
-                    Mul(leverX, suspensionForce.z)),
-                Sub(Mul(leverX, suspensionForce.y),
-                    Mul(leverY, suspensionForce.x)),
+                        position_.RepeatZ().lanes),
+                    center.RepeatZ().lanes),
         };
 
         // The direction to the side of each wheel.
@@ -1346,67 +1724,52 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
         const __m128 sideZ =
                 _mm_and_ps(front, All(-steer.sine + steer.cosine * 0.0f));
 
-        // The tilt from the push.
-        __m128 contactX = point_[0];
-        __m128 contactY = point_[1];
-        __m128 contactZ = point_[2];
-        __m128 contactRest = point_[3];
-        _MM_TRANSPOSE4_PS(contactX, contactY, contactZ, contactRest);
-        contactX = Sub(contactX, repeated(center_, 0));
-        contactY = Sub(contactY, repeated(center_, 1));
-        contactZ = Sub(contactZ, repeated(center_, 2));
-        const __m128 pushX = repeated(pushForce, 0);
-        const __m128 pushY = repeated(pushForce, 1);
-        const __m128 pushZ = repeated(pushForce, 2);
-        const __m128 tiltX =
-                Mul(_mm_xor_ps(Sub(Mul(contactY, pushZ), Mul(contactZ, pushY)),
-                               signs),
-                    All(drive.currentTorqueXScale));
-        const __m128 tiltZ =
-                Mul(_mm_xor_ps(Sub(Mul(contactX, pushY), Mul(contactY, pushX)),
-                               signs),
-                    All(drive.currentTorqueZScale));
-        const Wheels3 tiltTorque{
-                Add(Add(Mul(xx, tiltX), Mul(zx, tiltZ)), repeated(noY, 0)),
-                Add(Add(Mul(xy, tiltX), Mul(zy, tiltZ)), repeated(noY, 1)),
-                Add(Add(Mul(xz, tiltX), Mul(zz, tiltZ)), repeated(noY, 2)),
-        };
-
         // How much of the side force the ground takes.
         __m128 damper = _mm_setzero_ps();
-        if (suspension.damperModulationMinAbsorb !=
-            suspension.damperModulationMaxAbsorb) {
+        if (FV_LIKELY(suspension.damperModulationMinAbsorb !=
+                      suspension.damperModulationMaxAbsorb)) {
             damper = _mm_div_ps(
                     Sub(absorb, All(suspension.damperModulationMinAbsorb)),
                     All(suspension.damperModulationMaxAbsorb -
                         suspension.damperModulationMinAbsorb));
         }
-        const __m128 modulation = Evaluate(damperCurves_, damper);
-        const __m128 wasSlipping = MaskOf(slipping_);
-        const __m128 slipGrip = Pick(
-                wasSlipping, All(drive.slippingSideFrictionScale), one);
-        const __m128 brakeGrip = brake > LowSpeedGateThreshold
-                ? Pick(wasSlipping, All(drive.lowSpeedBSlippingGripScale), one)
-                : one;
-        const __m128 grip = _mm_setr_ps(materials_[material_[0]].grip,
-                                        materials_[material_[1]].grip,
-                                        materials_[material_[2]].grip,
-                                        materials_[material_[3]].grip);
-        const __m128 maxForce =
-                Mul(Mul(Mul(Mul(Mul(grip, All(slopeA)), All(maxSideFriction)),
-                            slipGrip),
-                        brakeGrip),
-                    modulation);
+        __m128 grip;
+        // Each by itself, as they were just written.
+        if (FV_LIKELY(((material_[0] ^ material_[1]) |
+                       (material_[0] ^ material_[2]) |
+                       (material_[0] ^ material_[3])) == 0)) {
+            grip = All(materials_[material_[0] % MaximumMaterials].grip);
+        } else {
+            grip = _mm_setr_ps(
+                    materials_[material_[0] % MaximumMaterials].grip,
+                    materials_[material_[1] % MaximumMaterials].grip,
+                    materials_[material_[2] % MaximumMaterials].grip,
+                    materials_[material_[3] % MaximumMaterials].grip);
+        }
+        __m128 maxForce = Mul(Mul(grip, All(slopeA)), All(maxSideFriction));
+        const std::uint32_t wasSlippingBits = slipping_;
+        if (wasSlippingBits != 0u) {
+            const __m128 wasSlipping = MaskOf(wasSlippingBits);
+            maxForce = Mul(maxForce,
+                           Pick(wasSlipping,
+                                All(drive.slippingSideFrictionScale), one));
+            if (brake > LowSpeedGateThreshold) {
+                maxForce = Mul(
+                        maxForce,
+                        Pick(wasSlipping, All(drive.lowSpeedBSlippingGripScale),
+                             one));
+            }
+        }
+        maxForce = Mul(maxForce, Evaluate(damperCurves_, damper));
         const float halfLateral = -drive.lateralForceScale * 0.5f;
         __m128 sideForce =
                 Mul(All(halfLateral),
                     turned(sideX, sideY, sideZ, speed.RepeatX().lanes,
                            speed.RepeatY().lanes, speed.RepeatZ().lanes));
-        const __m128 nowSlipping =
-                _mm_cmplt_ps(maxForce, _mm_andnot_ps(signs, sideForce));
+        const __m128 nowSlipping = _mm_and_ps(
+                onGround, _mm_cmplt_ps(maxForce, _mm_andnot_ps(signs, sideForce)));
         const std::uint32_t nowSlippingBits =
-                static_cast<std::uint32_t>(_mm_movemask_ps(nowSlipping)) &
-                touching;
+                static_cast<std::uint32_t>(_mm_movemask_ps(nowSlipping));
         if (nowSlippingBits != 0u) {
             const __m128 direction = Pick(
                     _mm_cmplt_ps(_mm_setzero_ps(), sideForce), one, All(-1.0f));
@@ -1416,42 +1779,123 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
                         Mul(All(drive.sideFrictionSlipBlend), sideForce));
             sideForce = Pick(nowSlipping, capped, sideForce);
         }
-        const std::uint32_t wasSlippingBits = slipping_;
-        slipping_ = (slipping_ & ~touching) | nowSlippingBits;
+        sideForce = _mm_and_ps(onGround, sideForce);
+        slipping_ = (wasSlippingBits & ~touching) | nowSlippingBits;
         const Wheels3 sideLocal{Mul(sideX, sideForce), Mul(sideY, sideForce),
                                 Mul(sideZ, sideForce)};
-        const Wheels3 sideWorld{
-                turned(xx, yx, zx, sideLocal.x, sideLocal.y, sideLocal.z),
-                turned(xy, yy, zy, sideLocal.x, sideLocal.y, sideLocal.z),
-                turned(xz, yz, zz, sideLocal.x, sideLocal.y, sideLocal.z),
-        };
-
         Vector suspensionForces[4];
         Vector suspensionTorques[4];
-        Vector tiltTorques[4];
         Vector sideForces[4];
-        Vector sideLocals[4];
-        Vector pressures[4];
         Turned(suspensionForce, suspensionForces);
-        Turned(suspensionTorque, suspensionTorques);
-        Turned(tiltTorque, tiltTorques);
-        Turned(sideWorld, sideForces);
-        Turned(sideLocal, sideLocals);
-        Turned({_mm_setzero_ps(), pressure, _mm_setzero_ps()}, pressures);
+        Turned({Sub(Mul(lever.y, suspensionForce.z),
+                    Mul(lever.z, suspensionForce.y)),
+                Sub(Mul(lever.z, suspensionForce.x),
+                    Mul(lever.x, suspensionForce.z)),
+                Sub(Mul(lever.x, suspensionForce.y),
+                    Mul(lever.y, suspensionForce.x))},
+               suspensionTorques);
+        Turned({turned(xx, yx, zx, sideLocal.x, sideLocal.y, sideLocal.z),
+                turned(xy, yy, zy, sideLocal.x, sideLocal.y, sideLocal.z),
+                turned(xz, yz, zz, sideLocal.x, sideLocal.y, sideLocal.z)},
+               sideForces);
+
+        // The push of the last step's force on the wheels, if it is a large
+        // one, tilts the car.
+        Vector pushForce = scaledForce_ * -tuning.feedback.forceDivisor;
+        const bool tilts = !(Dot(pushForce, pushForce) < shape_.leastPush);
+        Vector tiltTorques[4];
+        if (tilts) {
+            __m128 contactX = point_[0];
+            __m128 contactY = point_[1];
+            __m128 contactZ = point_[2];
+            __m128 contactRest = point_[3];
+            _MM_TRANSPOSE4_PS(contactX, contactY, contactZ, contactRest);
+            contactX = Sub(contactX, center_.RepeatX().lanes);
+            contactY = Sub(contactY, center_.RepeatY().lanes);
+            contactZ = Sub(contactZ, center_.RepeatZ().lanes);
+            const __m128 pushX = pushForce.RepeatX().lanes;
+            const __m128 pushY = pushForce.RepeatY().lanes;
+            const __m128 pushZ = pushForce.RepeatZ().lanes;
+            const __m128 tiltX = _mm_and_ps(
+                    onGround,
+                    Mul(_mm_xor_ps(
+                                Sub(Mul(contactY, pushZ), Mul(contactZ, pushY)),
+                                signs),
+                        All(drive.currentTorqueXScale)));
+            const __m128 tiltZ = _mm_and_ps(
+                    onGround,
+                    Mul(_mm_xor_ps(
+                                Sub(Mul(contactX, pushY), Mul(contactY, pushX)),
+                                signs),
+                        All(drive.currentTorqueZScale)));
+            Turned({Add(Mul(xx, tiltX), Mul(zx, tiltZ)),
+                    Add(Mul(xy, tiltX), Mul(zy, tiltZ)),
+                    Add(Mul(xz, tiltX), Mul(zz, tiltZ))},
+                   tiltTorques);
+        } else {
+            pushForce = Vector::Zero();
+            for (Vector &tilt : tiltTorques) {
+                tilt = Vector::Zero();
+            }
+        }
+
+        // No sum is a negative zero unless all its parts are. The force and
+        // the feedback begin with another number; a torque may begin with one.
+        // Only while it stays a zero the zeros of the axes that a torque does
+        // not follow count.
+        const Vector firstTorque = torque;
+        const int minusZeros = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+                                       _mm_castps_si128(torque.lanes),
+                                       _mm_castps_si128(signs)))) &
+                               7;
         if (FV_LIKELY(!(touchCount == WheelCount &&
                         (kinds & MaterialKind_NotDirt) == 0u &&
                         speedZ > DirtSlideSpeedGate))) {
             for (std::size_t index = 0u; index < WheelCount; ++index) {
-                if ((touching & (1u << index)) == 0u) {
-                    continue;
-                }
                 force = (force + suspensionForces[index]) + sideForces[index];
-                torque = (torque + suspensionTorques[index]) +
-                         tiltTorques[index];
-                feedback = (feedback + pressures[index]) + sideLocals[index];
+                torque = torque + suspensionTorques[index];
+                if (tilts) {
+                    torque = torque + tiltTorques[index];
+                }
             }
+            if (FV_UNLIKELY((_mm_movemask_ps(_mm_cmpeq_ps(torque.lanes,
+                                                          _mm_setzero_ps())) &
+                             minusZeros) != 0)) {
+                zerosCount = true;
+                ExactTorques(lever, pressure, pushForce, touching,
+                             suspensionTorques, tiltTorques);
+                torque = firstTorque;
+                for (std::size_t index = 0u; index < WheelCount; ++index) {
+                    if ((touching & (1u << index)) != 0u) {
+                        torque = (torque + suspensionTorques[index]) +
+                                 tiltTorques[index];
+                    }
+                }
+            }
+            // The next step reads the feedback to the side and forwards.
+            // Upwards it is summed up when the car gets it.
+            const __m128 low = _mm_unpacklo_ps(sideLocal.x, sideLocal.z);
+            const __m128 high = _mm_unpackhi_ps(sideLocal.x, sideLocal.z);
+            const __m128 before = feedback.lanes;
+            __m128 sum = _mm_shuffle_ps(before, before, _MM_SHUFFLE(3, 3, 2, 0));
+            sum = Add(sum, low);
+            sum = Add(sum, _mm_movehl_ps(low, low));
+            sum = Add(sum, high);
+            sum = Add(sum, _mm_movehl_ps(high, high));
+            feedback.lanes = _mm_unpacklo_ps(
+                    sum, _mm_shuffle_ps(before, before, _MM_SHUFFLE(3, 3, 1, 1)));
+            lateUpwards_ = true;
+            latePressure_.all = pressure;
+            lateSideY_.all = sideLocal.y;
         } else {
             // ApplyModel6DirtSlide, which each wheel brings about for all.
+            zerosCount = true;
+            ExactTorques(lever, pressure, pushForce, touching,
+                         suspensionTorques, tiltTorques);
+            Vector sideLocals[4];
+            Vector pressures[4];
+            Turned(sideLocal, sideLocals);
+            Turned({_mm_setzero_ps(), pressure, _mm_setzero_ps()}, pressures);
             const bool brakes = brake > LowSpeedGateThreshold;
             const bool slides = !freewheels && gas > LowSpeedGateThreshold &&
                                 !brakes;
@@ -1473,7 +1917,7 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
                 slides3[1] = Vector::Of(slideForces.rear);
                 worldSlides[0] = rotation_.Transform(slides3[0]);
                 worldSlides[1] = rotation_.Transform(slides3[1]);
-                Turned({leverX, leverY, leverZ}, levers);
+                Turned(lever, levers);
             }
             for (std::size_t index = 0u; index < WheelCount; ++index) {
                 force = force + suspensionForces[index];
@@ -1510,13 +1954,21 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
         const bool reverse = car.engine.useLowSpeedGateB;
         const float roll =
                 -SignNonNegative(speedX) *
-                compiled.rolloverLateralFromSpeedRatio.EvaluateSpeed(
-                        (speedX * speedX) / (std::fabs(speedZ) + 1.0f));
-        torque = torque + (noX + noY + rotation_.z * roll);
+                Evaluate(rollover_, (speedX * speedX) /
+                                            (std::fabs(speedZ) + 1.0f));
+        Vector ofZeros = Vector::Zero();
+        if (FV_LIKELY(!zerosCount)) {
+            torque = torque + rotation_.z * roll;
+        } else {
+            const Vector noX = rotation_.x * 0.0f;
+            torque = torque +
+                     (noX + rotation_.y * 0.0f + rotation_.z * roll);
+            ofZeros = noX + rotation_.z * 0.0f;
+        }
 
         const float sideLimit = maxSideFriction * groundW;
         float assist = 0.0f;
-        {
+        if (steering != 0.0f) {
             const float length = VehicleSqrt(Dot(speed, speed));
             if (length < 0.7f) {
                 assist = 0.0f;
@@ -1566,28 +2018,39 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
                     Pick(front, All(frontAxle.halfTrack),
                          All(rearAxle.halfTrack)));
         const Vector up = rotation_.y;
-        torque = torque + (up * Vector{_mm_shuffle_ps(yaws, yaws, 0x00)} + noXz);
-        torque = torque + (up * Vector{_mm_shuffle_ps(yaws, yaws, 0x55)} + noXz);
-        torque = torque + (up * Vector{_mm_shuffle_ps(yaws, yaws, 0xaa)} + noXz);
-        torque = torque + (up * Vector{_mm_shuffle_ps(yaws, yaws, 0xff)} + noXz);
+        const Vector pulls[4] = {
+                up * Vector{_mm_shuffle_ps(yaws, yaws, 0x00)},
+                up * Vector{_mm_shuffle_ps(yaws, yaws, 0x55)},
+                up * Vector{_mm_shuffle_ps(yaws, yaws, 0xaa)},
+                up * Vector{_mm_shuffle_ps(yaws, yaws, 0xff)}};
+        if (FV_LIKELY(!zerosCount)) {
+            for (const Vector &pull : pulls) {
+                torque = torque + pull;
+            }
+        } else {
+            for (const Vector &pull : pulls) {
+                torque = torque + (pull + ofZeros);
+            }
+        }
 
-        float limitTotal = 0.0f;
-        float requestedTotal = 0.0f;
+        float slipAccelMix = 1.0f;
         if (slips) {
+            float limitTotal = 0.0f;
+            float requestedTotal = 0.0f;
             for (std::size_t index = 0u; index < WheelCount; ++index) {
                 const Axle &axle = shape_.isFront[index] ? frontAxle : rearAxle;
                 limitTotal += axle.limit;
                 requestedTotal += axle.requested;
             }
+            car.UpdateSlipMemory(tick_, 1);
+            slipAccelMix = car.ComputeSlipAccelerationBlend(
+                    &tuning, tick_, limitTotal, requestedTotal);
         }
-        car.UpdateSlipMemory(tick_, slips ? 1 : 0);
-        const float slipAccelMix = car.ComputeSlipAccelerationBlend(
-                &tuning, tick_, limitTotal, requestedTotal);
 
         // Model6DriveForce.
         const float gearAcceleration = reverse
                 ? compiled.rearGearAcceleration.Evaluate(speedKmh)
-                : compiled.acceleration.Evaluate(speedKmh);
+                : atSpeed.each[3];
         const float turboForce =
                 car.turbo.type != CSceneVehicleCar::ETurboType_Inactive
                 ? gearAcceleration * car.turbo.impulseScale
@@ -1595,10 +2058,14 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
         float acceleration = 0.0f;
         if (car.gearedDrive.engineState !=
             CSceneVehicleCarEngineControlState_GearShift) {
-            acceleration = (1.0f - slipAccelMix) *
-                                   (tuning.slipResponse.slippingAccelScale *
-                                    atSpeed.each[3]) +
-                           gearAcceleration * slipAccelMix;
+            // Without a slip the other curve would be taken zero times.
+            acceleration = slipAccelMix == 1.0f && gearAcceleration > 0.0f
+                    ? gearAcceleration
+                    : (1.0f - slipAccelMix) *
+                                      (tuning.slipResponse.slippingAccelScale *
+                                       compiled.slippingAcceleration.Evaluate(
+                                               speedKmh)) +
+                              gearAcceleration * slipAccelMix;
         }
         const float steeringSlowdown = tuning.steering.slowDownScale *
                 std::fabs(steering) * atSpeed.each[2] *
@@ -1730,12 +2197,29 @@ FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::Step(const float dt) {
     }
     angular_ = turnedSpeed;
     transposed_ = rotation_.Transposed();
-    inverseInertia_ = {
-            rotation_.Transform(bodyInertia_.Transform(transposed_.x)),
-            rotation_.Transform(bodyInertia_.Transform(transposed_.y)),
-            rotation_.Transform(bodyInertia_.Transform(transposed_.z))};
+    TurnInertia();
     PublishPose();
     return true;
+}
+
+// The same operations twice: with AVX2 they need fewer moves.
+FV_E019_HOT_NOINLINE bool OptimizedCpuFlatCar::StepWithSse2(const float dt) {
+    return DoStep(dt);
+}
+#if FV_FLAT_HAS_TARGETS
+__attribute__((hot, noinline, target("avx2"))) bool
+OptimizedCpuFlatCar::StepWithAvx2(const float dt) {
+    return DoStep(dt);
+}
+#endif
+
+bool OptimizedCpuFlatCar::Step(const float dt) {
+#if FV_FLAT_HAS_TARGETS
+    if (FV_LIKELY(hasAvx2_)) {
+        return StepWithAvx2(dt);
+    }
+#endif
+    return StepWithSse2(dt);
 }
 
 // ComputeAirControl for a car that left the ground not long ago.
@@ -1970,7 +2454,6 @@ GM_INLINE bool OptimizedCpuFlatCar::RespondToStatic(
     const CHmsCorpus *const peer = sideA ? collision.CorpusB() : a;
     const CHmsItem::SHmsCollisionGroupPair &pair =
             collision.CollisionGroupPair();
-    // Contacts with one body mostly follow each other.
     if (peer != knownPeer_ || &pair != knownPair_ || sideA != knownSideA_) {
         if ((!sideA && collision.CorpusB() != corpus_) || !pair.solveImpulse ||
             peer->Dynamics() != nullptr ||
@@ -2235,7 +2718,21 @@ void OptimizedCpuFlatCar::WritePending(void) {
     }
 }
 
-// ComputeSynthetizedReplacement's sum, one replacement further.
+// ComputeSynthetizedReplacement's sum, one replacement further. Before the
+// first it is minus zero, which nothing is changed by.
+GM_INLINE OptimizedCpuVector3 OptimizedCpuFlatCar::SumWith(Vector replacement,
+                                                           Vector sum) {
+    const float projection = Dot(replacement, sum);
+    if (projection > 0.0f) {
+        const float square = Dot(sum, sum);
+        if (VectorEpsilonSquared < square) {
+            const float clamped = square < projection ? square : projection;
+            sum = sum - sum * (clamped / square);
+        }
+    }
+    return sum + replacement;
+}
+
 GM_INLINE void OptimizedCpuFlatCar::AddReplacement(Vector replacement) {
     if (FV_UNLIKELY(replacementCount_ >= MaximumPending ||
                     !replacementsSummed_)) {
@@ -2248,20 +2745,8 @@ GM_INLINE void OptimizedCpuFlatCar::AddReplacement(Vector replacement) {
     } else {
         pending_[replacementCount_] = replacement;
     }
-    if (replacementCount_++ == 0u) {
-        replacementSum_ = replacement;
-        return;
-    }
-    const float projection = Dot(replacement, replacementSum_);
-    if (projection > 0.0f) {
-        const float square = Dot(replacementSum_, replacementSum_);
-        if (VectorEpsilonSquared < square) {
-            const float clamped = square < projection ? square : projection;
-            replacementSum_ =
-                    replacementSum_ - replacementSum_ * (clamped / square);
-        }
-    }
-    replacementSum_ = replacementSum_ + replacement;
+    ++replacementCount_;
+    replacementSum_ = SumWith(replacement, replacementSum_);
 }
 
 // A handler may do anything and sees the objects. What is only looked at stays
@@ -2283,31 +2768,290 @@ FV_E019_NOINLINE void OptimizedCpuFlatCar::RespondToOther(
     replacementsSummed_ = false;
     OptimizedCpuRespondToCollision(collision);
     Load();
+    ForgetGuesses();
+}
+
+void OptimizedCpuFlatCar::ForgetGuesses(void) {
     knownPeer_ = nullptr;
+    peerCount_ = 0u;
+    for (Guess &guess : guesses_) {
+        guess.tree = this;
+    }
+}
+
+// Whether the car may meet the other body in RespondToWheel.
+GM_INLINE bool OptimizedCpuFlatCar::IsPlainPeer(
+        const SHmsPhysicalCollision &collision) {
+    const CHmsCorpus *const other = collision.CorpusB();
+    const CHmsItem::SHmsCollisionGroupPair &pair =
+            collision.CollisionGroupPair();
+    if (collision.CorpusA() != corpus_) {
+        return false;
+    }
+    for (std::uint32_t index = 0u; index < peerCount_; ++index) {
+        if (peers_[index].corpus == other && peers_[index].pair == &pair) {
+            return true;
+        }
+    }
+    if (!pair.solveImpulse || other->Dynamics() != nullptr ||
+        other->WantsAbsorbContactForCollisionResponse() != 0 ||
+        other->Item()->DynamicTypeForSolveImpulse() >= dynamicType_ ||
+        !pair.ContactHandlerEnabledForResponse(
+                pair.ContactSideForCollisionResponse(
+                        corpus_->Item()
+                                ->CollisionGroupForCollisionResponse()))) {
+        return false;
+    }
+    if (peerCount_ == peers_.size()) {
+        peerCount_ = 0u;
+    }
+    peers_[peerCount_++] = {other, &pair};
+    return true;
+}
+
+// False when the contact is not one of a wheel with a usual material.
+FV_E019_NOINLINE bool OptimizedCpuFlatCar::GuessAgain(
+        u32 place, const SHmsPhysicalCollision &collision) {
+    Guess &guess = guesses_[place];
+    guess.tree = this;
+    if (collision.materialB == EPlugSurfaceMaterialId_Water ||
+        collision.materialB == EPlugSurfaceMaterialId_GolfBall ||
+        !IsPlainPeer(collision)) {
+        return false;
+    }
+    for (std::size_t index = 0u; index < WheelCount; ++index) {
+        if (shape_.tree[index] == collision.TreeA()) {
+            guess.tree = shape_.tree[index];
+            guess.peer = {collision.CorpusB(), &collision.CollisionGroupPair()};
+            guess.impact = shape_.isFront[index]
+                    ? &car_->contacts.frontWheelImpactBucket
+                    : &car_->contacts.rearWheelImpactBucket;
+            guess.wheel = static_cast<std::uint32_t>(index);
+            guess.material = collision.materialB;
+            const CSceneVehicleCarTuningContactResponse &response =
+                    tuning_->contactResponse;
+            guess.restitution =
+                    -(guess.material == EPlugSurfaceMaterialId_Metal
+                              ? response.wheelContactImpulseMetal
+                              : response.wheelContactImpulseOther) -
+                    1.0f;
+            return true;
+        }
+    }
+    return false;
+}
+
+GM_INLINE OptimizedCpuFlatCar::Moving OptimizedCpuFlatCar::LoadMoving(
+        void) const {
+    return {linear_.ZXY(),
+            angular_,
+            replacementSum_,
+            feedbackImpulse_,
+            {rotation_.x.ZXY(), rotation_.y.ZXY(), rotation_.z.ZXY()},
+            Vector::Repeat(inverseMass_),
+            nullptr,
+            replacementCount_,
+            0u};
+}
+
+GM_INLINE void OptimizedCpuFlatCar::StoreMoving(const Moving &moving) {
+    linear_ = moving.linear.YZX();
+    angular_ = moving.angular;
+    replacementSum_ = moving.replacementSum;
+    feedbackImpulse_ = moving.impulses;
+    replacementCount_ = moving.replacementCount;
+    if (moving.wheelContacts != 0u) {
+        CSceneVehicleCar::SContacts &contacts = car_->contacts;
+        contacts.lastWheelContactMaterial = moving.lastWheel->material;
+        contacts.wheelContactCount += moving.wheelContacts;
+        refreshMemory_ = true;
+    }
+}
+
+// The limits of an impulse, where the rough bounds do not exclude them.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::LimitSpeeds(
+        Moving &moving, Vector linear, Vector angular) const {
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning_->contactResponse;
+    const auto square = [](Vector turned) {
+        const Vector products = turned * turned;
+        return (products.Y() + products.Z()) + products.X();
+    };
+    const float squareBefore = square(moving.linear);
+    const float squareAfter = square(linear);
+    moving.linear = squareBefore < squareAfter &&
+                    response.pointImpulseLinearSpeedGrowthLimitSq <
+                            squareAfter - squareBefore
+            ? Vector::Zero()
+            : linear;
+    const float angularSquare = Dot(angular, angular);
+    const float maximum = response.pointImpulseAngularSpeedMax;
+    moving.angular = angularSquare > maximum * maximum
+            ? angular * Binary32::FromDouble(
+                                static_cast<double>(maximum) /
+                                static_cast<double>(VehicleSqrt(angularSquare)))
+            : angular;
+}
+
+// RespondToStatic for nearly all contacts there are, as
+// OptimizedCpuCarStep::RespondToWheel: a wheel that stands on a body. The chain
+// from a speed over an impulse to the next speed is what the time goes to. All
+// else has to be little and to stand where the chain's waiting hides it. False
+// when the contact is another one and nothing happened.
+GM_INLINE bool OptimizedCpuFlatCar::RespondToWheel(
+        const SHmsPhysicalCollision &collision, u32 place, Moving &moving) {
+    constexpr float SineOfQuarterPi = 0.70710677f;
+    const Vector normal =
+            transposed_.Transform(Vector::Of(collision.impulseNormal));
+    Vector replacement =
+            transposed_.Transform(Vector::Of(collision.separation).Negated());
+    const float replacementY = replacement.Y();
+    if (!(std::fabs(normal.X()) < SineOfQuarterPi) || !(replacementY > 0.0f)) {
+        return false;
+    }
+    const Guess &guess = guesses_[place];
+    if (FV_UNLIKELY(collision.TreeA() != guess.tree ||
+                    collision.CorpusB() != guess.peer.corpus ||
+                    &collision.CollisionGroupPair() != guess.peer.pair ||
+                    collision.materialB != guess.material) &&
+        !GuessAgain(place, collision)) {
+        return false;
+    }
+
+    const Vector worldPoint = Vector::Of(collision.contactPoint);
+    Vector point = transposed_.Transform(worldPoint - position_);
+
+    // The first cross product without its last turn: the lanes are z, x and y.
+    const Vector arm = worldPoint - worldCenter_;
+    const Vector worldSpeed =
+            moving.linear + (moving.angular * arm.YZX() -
+                             moving.angular.YZX() * arm);
+    Vector speed = (transposed_.x * worldSpeed.RepeatY() +
+                    transposed_.y * worldSpeed.RepeatZ()) +
+                   transposed_.z * worldSpeed.RepeatX();
+    float speedAlongNormal = Dot(normal, speed);
+
+    float &impact = normal.Y() > 0.2f ? *guess.impact
+                                      : car_->contacts.bodyImpactBucket;
+    impact = impact + std::fabs(speedAlongNormal);
+    moving.lastWheel = &guess;
+    moving.wheelContacts++;
+
+    const std::size_t index = guess.wheel;
+    touching_ |= 1u << index;
+    sampleCount_[index]++;
+    material_[index] = static_cast<std::uint8_t>(guess.material);
+    peer_[index] = guess.peer.corpus;
+    peerTransposed_[index] = startTransposed_;
+    point_[index] = point.lanes;
+
+    // ApplyFollowAbsorbReplacement.
+    const float room = absorb_.each[index] - absorbMaximum_;
+    const bool springs = !(room <= replacementY);
+    const float absorbed = room < replacementY ? room : replacementY;
+    const __m128 sum = Add(normal_[index], WithoutLast(normal.lanes).lanes);
+    const __m128 last = _mm_castsi128_ps(_mm_setr_epi32(0, 0, 0, -1));
+    const __m128 larger = _mm_cmplt_ps(sum, All(absorbed));
+    normal_[index] = Pick(_mm_and_ps(last, larger), All(absorbed), sum);
+    replacement = replacement - Vector::Of(0.0f, absorbed, 0.0f);
+    replacement = rotation_.Transform(replacement);
+    moving.replacementSum = SumWith(replacement, moving.replacementSum);
+    pending_[moving.replacementCount++] = replacement;
+
+    if (!(speedAlongNormal < 0.0f)) {
+        return true;
+    }
+    if (springs) {
+        // ApplyFollowAbsorbImpulse: the suspension takes the vertical part.
+        const float verticalSpeed = normal.Y() * speedAlongNormal;
+        if (verticalSpeed < 0.0f) {
+            speed = speed - Vector::Of(0.0f, verticalSpeed, 0.0f);
+            speedAlongNormal = Dot(normal, speed);
+            if (!(speedAlongNormal < 0.0f)) {
+                return true;
+            }
+            const GmVec3 &rest = shape_.rest[index].translation;
+            point = Vector::Of(rest.x, wheelY_.each[index], rest.z);
+        }
+    }
+
+    // ComputeAndApplyContactImpulse.
+    const Vector lever = point - center_;
+    const Vector angularUnit = Cross(lever, normal) * plainInertia_;
+    const float effectiveInverseMass =
+            inverseMass_ + Dot(normal, Cross(angularUnit, lever));
+    const Vector impulse = normal * (guess.restitution * speedAlongNormal /
+                                     effectiveInverseMass);
+    moving.impulses = impulse + moving.impulses;
+    // The lanes are z, x and y again.
+    const Vector worldImpulse =
+            (moving.rotationZxy.x * impulse.RepeatX() +
+             moving.rotationZxy.y * impulse.RepeatY()) +
+            moving.rotationZxy.z * impulse.RepeatZ();
+    const Vector worldLever =
+            (rotation_.Transform(point) + position_) - worldCenter_;
+
+    const Vector change = worldImpulse * moving.inverseMasses;
+    const Vector linear = moving.linear + change;
+    const Vector torque = worldLever.YZX() * worldImpulse -
+                          worldLever.ZXY() * worldImpulse.ZXY();
+    const Vector angular = moving.angular +
+                           inverseInertia_.Transform(torque) * angularScales_;
+    if (FV_UNLIKELY(!Vector::AreWithin(change, changeMost_, linear, linearMost_,
+                                       angular, angularMost_))) {
+        LimitSpeeds(moving, linear, angular);
+        return true;
+    }
+    moving.linear = linear;
+    moving.angular = angular;
+    return true;
+}
+
+// The contacts from one on without what RespondToWheel asks for, one by one.
+// Null places are the buffer's own order.
+FV_E019_NOINLINE void OptimizedCpuFlatCar::RespondToRest(
+        CHmsCollisionBuffer &collisions, const unsigned char *places, u32 from,
+        u32 count) {
+    for (u32 index = from; index < count; index++) {
+        const SHmsPhysicalCollision &collision =
+                *collisions.PhysicalCollisionAtOrNull(
+                        places == nullptr ? index : places[index]);
+        if (!RespondToStatic(collision)) {
+            RespondToOther(collision);
+        }
+    }
 }
 
 FV_E019_HOT_NOINLINE void OptimizedCpuFlatCar::Respond(
         CHmsCollisionBuffer &collisions, bool stepsFollow) {
     replacementCount_ = 0u;
+    replacementSum_ = Vector::Zero().Negated();
     replacementsSummed_ = true;
-    knownPeer_ = nullptr;
-    knownPair_ = nullptr;
     const u32 count = collisions.PhysicalCollisionCount();
-    if (count != 0u) {
-        std::array<const SHmsPhysicalCollision *, MaximumShortSort> order;
-        const bool isShort = count <= MaximumShortSort;
-        if (isShort) {
-            ShortSortOrder(collisions, count, order);
-        } else {
-            collisions.SortForCollisionResponse();
-        }
-        for (u32 index = 0u; index < count; index++) {
-            const SHmsPhysicalCollision &collision =
-                    isShort ? *order[index]
-                            : *collisions.PhysicalCollisionAtOrNull(index);
-            if (!RespondToStatic(collision)) {
-                RespondToOther(collision);
+    if (FV_UNLIKELY(count > MaximumShortSort)) {
+        collisions.SortForCollisionResponse();
+        RespondToRest(collisions, nullptr, 0u, count);
+    } else if (count != 0u) {
+        static_assert(MaximumShortSort <=
+                      std::tuple_size_v<decltype(guesses_)>);
+        const SHmsPhysicalCollision *const first =
+                collisions.PhysicalCollisionAtOrNull(0u);
+        ShortOrder order;
+        const unsigned char *const places =
+                ShortSortOrder(first, count, order);
+        u32 answered = 0u;
+        if (FV_LIKELY(plainWheels_)) {
+            Moving moving = LoadMoving();
+            while (answered < count &&
+                   FV_LIKELY(RespondToWheel(first[places[answered]],
+                                            places[answered], moving))) {
+                ++answered;
             }
+            StoreMoving(moving);
+        }
+        // Where one contact is another one, most of the step's are.
+        if (FV_UNLIKELY(answered != count)) {
+            RespondToRest(collisions, places, answered, count);
         }
     }
 

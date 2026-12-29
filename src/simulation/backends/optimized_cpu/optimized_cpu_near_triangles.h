@@ -110,15 +110,18 @@ public:
     void AddRecord(const GmBoxAligned &bounds,
                    const GmVec3 &room,
                    u32 recordIndex);
-    // The triangles of a mesh that meet the region. The query is a box around
-    // the region in the mesh's space, with the margins; its half size is
-    // another one for needles.
-    void AddMesh(
+    // Another one after each Clear and Reset.
+    u32 Revision(void) const noexcept { return revision_; }
+    const GmVec3 &Minimum(void) const noexcept { return minimum_; }
+    const GmVec3 &Maximum(void) const noexcept { return maximum_; }
+    // Those of these triangles of a mesh that meet the region.
+    void AddTriangles(
             u32 recordIndex,
-            const OptimizedCpuCertifiedStaticMeshPacket &mesh,
-            const OptimizedCpuNearMargins &margins,
-            const GmBoxAligned &query,
-            const GmVec3 &needleQueryHalf);
+            const GmIso4 &meshIso,
+            const OptimizedCpuStaticMeshNearTriangle *triangles,
+            const u32 *numbers,
+            std::size_t count,
+            const OptimizedCpuNearMargins &margins);
     bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
 
     std::size_t Size(void) const noexcept { return found_.size; }
@@ -130,11 +133,10 @@ private:
     void Close(void) noexcept;
 
     bool available_ = false;
+    u32 revision_ = 0u;
     GmVec3 minimum_{};
     GmVec3 maximum_{};
     OptimizedCpuNearFaces found_;
-    // For the search in one mesh.
-    std::vector<u32> meshNumbers_;
 };
 
 // The ellipsoids of a packet, in the world's space.
@@ -149,8 +151,10 @@ struct alignas(32) OptimizedCpuNearLanes {
     OptimizedCpuPacketFloatLanes longestSquare;
     OptimizedCpuPacketFloatLanes minimum[3u];
     OptimizedCpuPacketFloatLanes maximum[3u];
-    // The box around all of them.
+    // The box around all of them, each corner with a fourth value in a place for
+    // a vector register: nothing of use, and boxReach.
     GmVec3 minimumOfAll;
+    float unused;
     GmVec3 maximumOfAll;
     // How far any box that the ordinary collision takes of a lane reaches from
     // the lane's center, however the car is turned; 0 if all of them are the
@@ -207,6 +211,12 @@ std::size_t FindOptimizedCpuNearContacts(
 // For queries in this region of the world.
 OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
         const GmIso4 &meshIso,
+        const GmVec3 &minimum,
+        const GmVec3 &maximum) noexcept;
+// With its OptimizedCpuRotationSkew, which has to be small enough.
+OptimizedCpuNearMargins OptimizedCpuNearMarginsOf(
+        const GmIso4 &meshIso,
+        float skew,
         const GmVec3 &minimum,
         const GmVec3 &maximum) noexcept;
 

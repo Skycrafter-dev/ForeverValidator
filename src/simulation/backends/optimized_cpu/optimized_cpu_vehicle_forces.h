@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 
@@ -132,6 +133,10 @@ public:
     }
     // Does the work that is left now.
     void FinishWheels(void);
+    // The rotations that the wheels are seen in.
+    void TurnedWheels(float steering,
+                      float yawDenominator,
+                      std::array<GmMat3, 4u> &rotations) const;
 
 private:
     friend struct OptimizedCpuFlatCar;

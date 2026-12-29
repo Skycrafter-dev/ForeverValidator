@@ -10,11 +10,6 @@ class OptimizedCpuStaticMeshTriangleSidecar;
 struct GmIso4;
 struct SPlugSurfaceLocatedPair;
 
-struct OptimizedCpuEllipsoidMeshPacketLane {
-    const LocatedGmSurf *ellipsoid = nullptr;
-    CGmCollisionBuffer *collisionBuffer = nullptr;
-};
-
 // The instructions the eight-lane collision packets run on: AVX2 with the 32
 // registers of AVX-512 (the same instructions, fewer trips to memory), AVX2, AVX (no
 // AVX2: Sandy Bridge, Ivy Bridge, Bulldozer), SSE2 (every x86-64 processor),
@@ -29,15 +24,6 @@ inline OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
 inline bool OptimizedCpuEllipsoidMeshPacketAvailable(void) noexcept {
     return OptimizedCpuPacketIsaInUse() != OptimizedCpuPacketIsa::Scalar;
 }
-bool GmCollision_EllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
-        const OptimizedCpuEllipsoidMeshPacketLane *lanes,
-        std::size_t laneCount,
-        std::uint32_t activeMask,
-        const LocatedGmSurf &mesh,
-        const GmIso4 &meshInverse,
-        const OptimizedCpuStaticMeshTriangleSidecar &triangles,
-        std::uint32_t *hitMask) noexcept;
-
 int GmCollision_Sphere_Mesh_OptimizedCpuNativeBinary32(
         const LocatedGmSurf &sphere,
         const LocatedGmSurf &mesh,
