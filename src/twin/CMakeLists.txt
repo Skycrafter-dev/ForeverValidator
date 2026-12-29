@@ -610,6 +610,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME forevervalidator-twin-lane-slices-${part} COMMAND forevervalidator-twin-lane-slices-tests part=${part}/4)
         set_tests_properties(forevervalidator-twin-lane-slices-${part} PROPERTIES TIMEOUT 60)
     endforeach()
+
+    # The GPU engine's collision with the lane's list of near triangles against its walk of the tree, on the processor.
+    add_executable(forevervalidator-twin-near-list-tests "${TW_REPO_ROOT}/tests/twin/twin_near_list_tests.cpp")
+    target_include_directories(forevervalidator-twin-near-list-tests PRIVATE "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS} "${TW_SRC}/gpu")
+    forevervalidator_configure_target(forevervalidator-twin-near-list-tests)
+    target_compile_options(forevervalidator-twin-near-list-tests PRIVATE -fno-strict-aliasing -w)
+    add_test(NAME forevervalidator-twin-near-list COMMAND forevervalidator-twin-near-list-tests)
+    set_tests_properties(forevervalidator-twin-near-list PROPERTIES TIMEOUT 60)
 endif()
 
 add_executable(forevervalidator-twin-stunt-packet-tests "${TW_REPO_ROOT}/tests/twin_stunt_packet_tests.cpp")
