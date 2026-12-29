@@ -5,6 +5,7 @@
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_search_executor.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+#include "simulation/runtime/replay_simulation_session.h"
 
 #include <cuda_runtime_api.h>
 
@@ -12,7 +13,6 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,46 +20,27 @@ namespace {
 
 using namespace forevervalidator::simulation;
 
-// The states bit for bit, but for the unused bytes between their fields: a
-// GPU leaves in those what its registers held.
+// The states as the rest of the program reads them, every value bit for bit.
+// (Not their memory: a GPU leaves in the unused bytes between the fields what
+// its registers held.)
 bool SameState(const CudaCandidateState &left, const CudaCandidateState &right) {
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_clear_padding)
-#define FOREVERVALIDATOR_CLEARS_PADDING 1
-#endif
-#endif
-#if defined(FOREVERVALIDATOR_CLEARS_PADDING)
-    const auto a = std::make_unique<CudaCandidateState>(left);
-    const auto b = std::make_unique<CudaCandidateState>(right);
-    __builtin_clear_padding(a.get());
-    __builtin_clear_padding(b.get());
-    const auto *x = reinterpret_cast<const unsigned char *>(a.get());
-    const auto *y = reinterpret_cast<const unsigned char *>(b.get());
-    std::size_t different = 0u, first = 0u;
-    for (std::size_t index = 0u; index < sizeof(left); ++index) {
-        if (x[index] != y[index] && different++ == 0u) {
-            first = index;
-        }
+    ReplaySimulationInstanceClone a, b;
+    const CudaStateConversionResult decodedLeft =
+            DecodeCudaCandidateState(left, &a);
+    if (decodedLeft != DecodeCudaCandidateState(right, &b)) {
+        return false;
     }
-    if (different != 0u) {
-        const auto offset = [&](const auto &member) {
-            return reinterpret_cast<const unsigned char *>(&member) - x;
-        };
-        std::cerr << different << " bytes of the state differ, the first at "
-                  << first << " (stunts from " << offset(a->stunts)
-                  << ", their events from " << offset(a->stuntEvents) << ")\n";
+    if (decodedLeft != CudaStateConversionResult::Success) {
+        std::cerr << "the captured states cannot be read\n";
+        return false;
     }
-    return different == 0u;
-#else
-    // (this compiler cannot tell them: the plain search's part, which has
-    // passed with them, and the stunts' results)
-    return std::memcmp(static_cast<const CudaCandidatePhysicsState *>(&left),
-                       static_cast<const CudaCandidatePhysicsState *>(&right),
-                       sizeof(CudaCandidatePhysicsState)) == 0 &&
-            left.stunts.stuntsScore == right.stunts.stuntsScore &&
-            left.stunts.stuntChain == right.stunts.stuntChain &&
-            left.stuntEvents.count == right.stuntEvents.count;
-#endif
+    return left.candidateId == right.candidateId &&
+            left.finishTime.present == right.finishTime.present &&
+            (!left.finishTime.present ||
+             std::memcmp(&left.finishTime.value, &right.finishTime.value,
+                         sizeof(left.finishTime.value)) == 0) &&
+            ReplaySimulationInstanceSemanticHash(a) ==
+                    ReplaySimulationInstanceSemanticHash(b);
 }
 
 bool SameResult(const CudaSearchBatchExecution &left,
