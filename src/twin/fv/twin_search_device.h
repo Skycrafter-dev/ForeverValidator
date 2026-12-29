@@ -29,6 +29,7 @@ struct DeviceSlot {
     std::uint32_t evaluationTick, eventCount, mutationCount;
     std::uint32_t job;     // kSlotPose / kSlotHost: the job whose result the slot takes
     std::uint32_t first;   // the first changed tick
+    std::uint32_t windowsMet;   // JudgeState::windowsMet
     std::uint8_t status, flags, valid, preciseFinish;
 };
 enum : std::uint8_t {
@@ -59,6 +60,9 @@ public:
     bool Rebase(const MutationProgram &program, std::int64_t branchTimeMs, const std::uint32_t *actionBits, std::uint32_t ticks,
                 const std::uint32_t *snap, std::uint32_t snapCount, const tw::gpu::JudgeState &initial, std::string *error);
     void SetSets(int sets);
+    // The map has scripts, which hear every input: the generation makes their lists too (Heard), and no two slots share a job.
+    // Before the first Reserve.
+    void SetScripts();
     // Every set's buffers for chunks of up to `slots` (allocation synchronizes the device: before a batch's first launch).
     bool Reserve(std::size_t slots, std::string *error);
 
@@ -72,6 +76,7 @@ public:
     const tw::gpu::SearchJob *Jobs(int set) const;
     const std::uint32_t *Controls(int set) const;
     const std::uint32_t *JobCount(int set) const;
+    tw::gpu::ScriptRun Heard(int set) const;   // inputsAt and inputs (SetScripts)
     // After the lane kernel (same stream): every slot's outcome to the host (and, for Pose, the jobs' results).
     // Nothing while *open (device memory, SearchEngine::LanesOpen): the lanes left jobs, and Finish comes again after them.
     bool Finish(int set, void *stream, const tw::gpu::SearchResult *results, const unsigned long long *open, bool pose, std::string *error);

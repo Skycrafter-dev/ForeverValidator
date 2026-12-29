@@ -245,22 +245,22 @@ elseif(FOREVERVALIDATOR_BUILD_TWIN_GPU)
     endif()
 endif()
 
+# the session judge's FV targets (gpu/tw_gpu_judge.cuh): FV's evaluator code with its CUDA qualifiers, extracted at
+# build time (FV source only, no FV header)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(TW_JUDGE_EXTRACT "${CMAKE_CURRENT_BINARY_DIR}/generated/twin_cuda_judge_extract.inc")
+set(TW_CUDA_BACKEND_DIR "${TW_REPO_ROOT}/src/simulation/backends/cuda")
+add_custom_command(
+    OUTPUT "${TW_JUDGE_EXTRACT}"
+    COMMAND "${Python3_EXECUTABLE}" "${TW_SRC}/fv/extract_cuda_search.py" --judge
+            "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.cu" "${TW_JUDGE_EXTRACT}"
+    DEPENDS "${TW_SRC}/fv/extract_cuda_search.py" "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.cu"
+            "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.h" "${TW_CUDA_BACKEND_DIR}/cuda_search_winner_selection.cuh"
+            "${TW_CUDA_BACKEND_DIR}/cuda_custom_volume.cuh"
+    COMMENT "Extracting FV CUDA search evaluator code for the twin GPU judge"
+    VERBATIM)
+add_custom_target(tw_judge_extract DEPENDS "${TW_JUDGE_EXTRACT}")
 if(FOREVERVALIDATOR_BUILD_TWIN_GPU)
-    # the session judge's FV targets (gpu/tw_gpu_judge.cuh): FV's evaluator code with its CUDA qualifiers, extracted at
-    # build time (FV source only, no FV header)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    set(TW_JUDGE_EXTRACT "${CMAKE_CURRENT_BINARY_DIR}/generated/twin_cuda_judge_extract.inc")
-    set(TW_CUDA_BACKEND_DIR "${TW_REPO_ROOT}/src/simulation/backends/cuda")
-    add_custom_command(
-        OUTPUT "${TW_JUDGE_EXTRACT}"
-        COMMAND "${Python3_EXECUTABLE}" "${TW_SRC}/fv/extract_cuda_search.py" --judge
-                "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.cu" "${TW_JUDGE_EXTRACT}"
-        DEPENDS "${TW_SRC}/fv/extract_cuda_search.py" "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.cu"
-                "${TW_CUDA_BACKEND_DIR}/cuda_search_executor.h" "${TW_CUDA_BACKEND_DIR}/cuda_search_winner_selection.cuh"
-                "${TW_CUDA_BACKEND_DIR}/cuda_custom_volume.cuh"
-        COMMENT "Extracting FV CUDA search evaluator code for the twin GPU judge"
-        VERBATIM)
-    add_custom_target(tw_judge_extract DEPENDS "${TW_JUDGE_EXTRACT}")
     add_dependencies(tw_gpu tw_judge_extract)
     target_include_directories(tw_gpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src")
@@ -513,18 +513,20 @@ set_source_files_properties(${TW_CORE_SOURCES} TARGET_DIRECTORY forevervalidator
     COMPILE_OPTIONS "${TW_CORE_FLAGS}")
 target_link_libraries(forevervalidator_core PRIVATE "$<LINK_ONLY:tw_isa>" "$<LINK_ONLY:tw_engine>" "$<LINK_ONLY:tw_collide>" "$<LINK_ONLY:tw_race>"
     "$<LINK_ONLY:tw_car>" "$<LINK_ONLY:tw_world>" "$<LINK_ONLY:tw_model>")
+# the GPU session's per-candidate work on the device (fv/twin_search_device.cu): FV's mutation functions with their
+# CUDA qualifiers, extracted at build time like the host copy
+set(TW_SEARCH_EXTRACT_DEVICE "${TW_GENERATED_DIR}/twin_cuda_search_extract_device.inc")
+add_custom_command(
+    OUTPUT "${TW_SEARCH_EXTRACT_DEVICE}"
+    COMMAND "${Python3_EXECUTABLE}" "${TW_SRC}/fv/extract_cuda_search.py" --device
+            "${TW_CUDA_SEARCH_SOURCE}" "${TW_SEARCH_EXTRACT_DEVICE}"
+    DEPENDS "${TW_SRC}/fv/extract_cuda_search.py" "${TW_CUDA_SEARCH_SOURCE}"
+    COMMENT "Extracting FV CUDA search mutation code for the twin search on the device"
+    VERBATIM)
+add_custom_target(tw_search_extract_device DEPENDS "${TW_SEARCH_EXTRACT_DEVICE}")
 if(FOREVERVALIDATOR_BUILD_TWIN_GPU)
-    # the GPU session's per-candidate work on the device (fv/twin_search_device.cu): FV's mutation functions with their
-    # CUDA qualifiers, extracted at build time like the host copy
-    set(TW_SEARCH_EXTRACT_DEVICE "${TW_GENERATED_DIR}/twin_cuda_search_extract_device.inc")
-    add_custom_command(
-        OUTPUT "${TW_SEARCH_EXTRACT_DEVICE}"
-        COMMAND "${Python3_EXECUTABLE}" "${TW_SRC}/fv/extract_cuda_search.py" --device
-                "${TW_CUDA_SEARCH_SOURCE}" "${TW_SEARCH_EXTRACT_DEVICE}"
-        DEPENDS "${TW_SRC}/fv/extract_cuda_search.py" "${TW_CUDA_SEARCH_SOURCE}"
-        COMMENT "Extracting FV CUDA search mutation code for the twin search on the device"
-        VERBATIM)
-    add_library(tw_gpu_search STATIC "${TW_SRC}/fv/twin_search_device.cu" "${TW_SEARCH_EXTRACT_DEVICE}")
+    add_library(tw_gpu_search STATIC "${TW_SRC}/fv/twin_search_device.cu")
+    add_dependencies(tw_gpu_search tw_search_extract_device)
     target_include_directories(tw_gpu_search PRIVATE "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src"
         "${TW_GENERATED_DIR}" "${TW_SRC}/fv")
     target_link_libraries(tw_gpu_search PUBLIC tw_gpu)
@@ -569,6 +571,32 @@ target_include_directories(forevervalidator-twin-search-tests PRIVATE
 target_link_libraries(forevervalidator-twin-search-tests PRIVATE forevervalidator_core)
 forevervalidator_configure_target(forevervalidator-twin-search-tests)
 add_test(NAME forevervalidator-twin-search COMMAND forevervalidator-twin-search-tests)
+
+# The device's candidate generation on the processor, against the host's.
+add_executable(forevervalidator-twin-search-device-tests "${TW_REPO_ROOT}/tests/twin/twin_search_device_tests.cpp")
+add_dependencies(forevervalidator-twin-search-device-tests tw_search_extract_device)
+target_include_directories(forevervalidator-twin-search-device-tests PRIVATE
+    "${TW_REPO_ROOT}" "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS} "${TW_SRC}")
+target_link_libraries(forevervalidator-twin-search-device-tests PRIVATE forevervalidator_core)
+forevervalidator_configure_target(forevervalidator-twin-search-device-tests)
+if(NOT MSVC)
+    target_compile_options(forevervalidator-twin-search-device-tests PRIVATE -Wno-unknown-pragmas -Wno-unused-function)
+endif()
+add_test(NAME forevervalidator-twin-search-device COMMAND forevervalidator-twin-search-device-tests)
+set_tests_properties(forevervalidator-twin-search-device PROPERTIES TIMEOUT 60)
+
+# The cards' Distance measurement and their checkpoint and distance judges on the processor, against FV's.
+add_executable(forevervalidator-twin-distance-tests "${TW_REPO_ROOT}/tests/twin/twin_distance_tests.cpp")
+add_dependencies(forevervalidator-twin-distance-tests tw_judge_extract)
+target_include_directories(forevervalidator-twin-distance-tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${TW_REPO_ROOT}/include" "${TW_REPO_ROOT}/src" ${TW_INCLUDE_DIRS} "${TW_SRC}/gpu" "${TW_SRC}")
+target_link_libraries(forevervalidator-twin-distance-tests PRIVATE forevervalidator_core)
+forevervalidator_configure_target(forevervalidator-twin-distance-tests)
+if(NOT MSVC)
+    target_compile_options(forevervalidator-twin-distance-tests PRIVATE -fno-strict-aliasing -w)
+endif()
+add_test(NAME forevervalidator-twin-distance COMMAND forevervalidator-twin-distance-tests)
+set_tests_properties(forevervalidator-twin-distance PROPERTIES TIMEOUT 60)
 
 # The GPU engine's lane runner on the processor (coroutines: ucontext), its batches cut into launches.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

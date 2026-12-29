@@ -10,6 +10,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include <cstring>
 
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
@@ -181,6 +183,8 @@ __device__ inline Path PathTo(const unsigned char *bytes, double x, double y, do
 #endif
 #undef FV_VOLUME_HD
 
+#include "tw_gpu_distance.cuh"
+
 // ---- the twin state as the evaluator's state (TwinPhysics::ReadFull) ----
 __device__ inline void SetBody(CHmsDyna::CHmsStateDyna &b, const float pos[3], const float vel[3], const float ang[3],
                                const float q[4]) {
@@ -216,6 +220,24 @@ __device__ inline void ReadScripts(const model::TwinState &s, const dev::Scripte
         memcpy(&pose, scripts.wheelRest[i], sizeof pose);
         pose.translation.y = __fsub_rn(pose.translation.y, s.absorb[i]);
     }
+}
+
+// The race's part of the state.
+__device__ __forceinline__ void ReadRace(const model::TwinState &s, std::uint32_t cpLastSlot, const JudgeConfig &c, CudaCandidatePhysicsState &state) {
+    state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
+    state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
+    state.race.replayPlayMode = c.playMode;
+    ReplayRaceProgress &r = state.race.progress;
+    r.checkpointCount = s.cpCount;
+    r.finishCount = s.finishCount;
+    r.lastPrepareTimeMs = s.tickMs;
+    r.lastAcceptedBlockId = cpLastSlot;
+    r.currentLapCheckpointCount = s.lapCpCount;
+    r.totalCheckpointEventCount = s.cpEvents;
+    r.completedLapCount = s.laps;
+    r.requiredLapCount = c.requiredLaps;
+    r.requiredCheckpointCount = c.requiredCheckpoints;
+    r.raceCompleted = s.raceCompleted != 0u;
 }
 
 // scripts: the car on a map with scripts, else null (never looked at without kScripts).
@@ -258,20 +280,7 @@ __device__ inline void ReadState(const model::TwinState &s, const PreviousTick &
     state.vehicle.turbo.type2Phase = s.trbPhase;
     state.vehicle.turbo.impulseScale = s.trbScale;
     state.vehicle.gearedDrive.burnoutPhase = static_cast<CSceneVehicleCarBurnoutPhase>(s.brnPhase);
-    state.race.checkpointSlotsPassed.words[0] = s.cpSlots[0];
-    state.race.checkpointSlotsPassed.words[1] = s.cpSlots[1];
-    state.race.replayPlayMode = c.playMode;
-    ReplayRaceProgress &r = state.race.progress;
-    r.checkpointCount = s.cpCount;
-    r.finishCount = s.finishCount;
-    r.lastPrepareTimeMs = s.tickMs;
-    r.lastAcceptedBlockId = cpLastSlot;
-    r.currentLapCheckpointCount = s.lapCpCount;
-    r.totalCheckpointEventCount = s.cpEvents;
-    r.completedLapCount = s.laps;
-    r.requiredLapCount = c.requiredLaps;
-    r.requiredCheckpointCount = c.requiredCheckpoints;
-    r.raceCompleted = s.raceCompleted != 0u;
+    ReadRace(s, cpLastSlot, c, state);
     if constexpr (kScripts) ReadScripts(s, *scripts, state);
 }
 
@@ -322,6 +331,97 @@ __device__ inline void RememberValues(const JudgeConfig &c, const model::TwinSta
     ReadPreviousValues(e, state, previous.values);
 }
 
+// 1: a candidate that can no longer beat the batch's incumbent in time ends at once, and a distance is only measured where it can
+// count (below); 0: every candidate to its end
+#ifndef TW_GPU_PRUNE_TARGETS
+#define TW_GPU_PRUNE_TARGETS 1
+#endif
+// 1: checkpoint and distance targets without conditions read only what they need of the state; 0: all of it
+#ifndef TW_GPU_LEAN_TARGETS
+#define TW_GPU_LEAN_TARGETS 1
+#endif
+constexpr double kNotReached = 1e12;   // Distance: a score from here on is a distance, below it the time the target was reached
+
+// Whether the tick at publicTime and every later one can only give a worse time than the batch's incumbent. The session's
+// choice among a batch's candidates and the incumbent (Execute: the best pick, the count of improvements, both only of scores
+// at least as good as the incumbent's) is then the same without this candidate's result.
+__device__ __forceinline__ bool TooLate(const JudgeConfig &c, CudaSearchEvaluatorKind kind, std::int64_t publicTime) {
+    if (TW_GPU_PRUNE_TARGETS == 0 || c.incumbentValid == 0u || c.maximize != 0u) return false;
+    const double time = static_cast<double>(publicTime);
+    switch (kind) {
+    case CudaSearchEvaluatorKind::Distance:
+    case CudaSearchEvaluatorKind::CheckpointEvent:
+    case CudaSearchEvaluatorKind::ConditionTimeEarliest: return time > c.incumbentScore;
+    case CudaSearchEvaluatorKind::VolumeEntry:
+    case CudaSearchEvaluatorKind::CustomVolumeEntry:   // (a time within the tick; the entry speed option has no time)
+        return (c.optionFlags & CudaSearchEntrySpeed) == 0u && time - static_cast<double>(c.tickDurationMs) > c.incumbentScore;
+    default: return false;
+    }
+}
+
+// Distance at a tick that did not reach the target (EvaluateState's case and the judge's rest), measured only where it can be
+// better than the judge's best and not worse than the incumbent.
+__device__ inline void MeasureDistance(const JudgeConfig &c, const CudaSearchEvaluatorConfiguration &e, const CudaCandidatePhysicsState &state,
+                                       std::int64_t publicTime, JudgeState &j) {
+    const std::uint32_t index = j.evaluationIndex++;
+    double limit = j.valid != 0u ? j.score : 1e301;
+    if (TW_GPU_PRUNE_TARGETS != 0 && c.incumbentValid != 0u) {
+        if (c.incumbentScore < kNotReached) return;   // it reached the target: no distance beats that
+        limit = fmin(limit, c.incumbentScore);
+    }
+    const double before = 1e12 + distance_target::EventsBeforeTarget(e, state.race.progress) * 1e6;
+    const DistanceFast *fast = static_cast<const DistanceFast *>(c.distanceFast);
+    const double cutoff = limit - before + 1e-3;   // (scores are 1e-4 apart)
+    const GmVec3 &size = state.raceClips.carScale;
+    const double distance =
+            fast != nullptr && state.raceClips.car == 0u && size.x == 1.0f && size.y == 1.0f && size.z == 1.0f
+                    ? CarDistanceWithin(e, *fast, state.race.checkpointSlotsPassed, state.body.current.position, state.body.current.rotationQuat,
+                                        cutoff)
+                    : distance_target::CarDistance(e, state.race.checkpointSlotsPassed, state.body.current.position,
+                                                   state.body.current.rotationQuat, state.raceClips.car, size, state.raceClips.blockClockMs);
+    if (distance >= 1e300 || !(distance < cutoff)) return;
+    const double score = before + distance;
+    if (j.valid != 0u && !(score < j.score)) return;
+    j.score = score;
+    j.timeMs = static_cast<double>(publicTime);
+    j.detail0 = distance;
+    j.detail1 = 0.0;
+    j.evaluationTick = index;
+    j.valid = 1u;
+    j.preciseFinish = 0u;
+}
+
+// OnTickTargets for the checkpoint and distance targets without conditions, windowed rules or a history.
+__device__ inline std::uint8_t OnTickLean(const JudgeConfig &c, const CudaSearchEvaluatorConfiguration &e, const model::TwinState &s,
+                                          const PreviousTick &previous, std::uint32_t cpLastSlot, std::int64_t publicTime, JudgeState &j) {
+    CudaCandidatePhysicsState state;
+    ReadRace(s, cpLastSlot, c, state);
+    const bool distance = e.kind == CudaSearchEvaluatorKind::Distance;
+    const CheckpointProgressBefore before{previous.counters[0], previous.counters[1], previous.counters[2], previous.counters[3]};
+    if (CheckpointEventAccepted(e, state, before, nullptr)) {   // (DistanceTargetReached is the same)
+        if (!distance || !j.valid || static_cast<double>(publicTime) < j.score) {
+            DeviceSample sample;
+            sample.score = static_cast<double>(publicTime);
+            sample.timeMs = static_cast<double>(publicTime);
+            SetBest(j, sample, j.evaluationIndex);
+        }
+        return kJudgeDone;
+    }
+    if (!distance) {
+        ++j.evaluationIndex;
+        return state.race.progress.raceCompleted ? kJudgeDone : kJudgeContinue;
+    }
+    state.body.current.position = {s.pos[0], s.pos[1], s.pos[2]};
+    state.body.current.rotationQuat = {s.quat[0], s.quat[1], s.quat[2], s.quat[3]};
+    const float scale = c.clips != nullptr && c.clips->scales != nullptr ? c.clips->scales[s.raceClips.setup] : 1.0f;
+    state.raceClips.carScale = {scale, scale, scale};
+    state.raceClips.car = c.clips != nullptr && c.clips->models != nullptr ? static_cast<std::uint16_t>(c.clips->models[s.raceClips.setup]) : 0u;
+    state.raceClips.blockClockMs =
+            c.clips != nullptr && c.clips->blocks != nullptr ? model::BlockClockOf(*c.clips->blocks, s.raceClips.blockTicks) : 0u;
+    MeasureDistance(c, e, state, publicTime, j);
+    return kJudgeContinue;
+}
+
 // TickJudge::OnTick for the targets above (the kernel's order); scripted: the job's objective scores then metric
 // values (2 x CudaSearchMaximumScriptedObjectives doubles); history: the job's latest ticks (JobHistory).
 template <bool kScripts = false>
@@ -347,8 +447,16 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         }
         return kJudgeDone;
     }
+    if (j.targetDone == 0u && TooLate(c, kind, publicTime)) return Invalid(j);
     if (publicTime < c.evaluationStartTimeMs && e.conditionWindowCount == 0u &&
         e.temporalConditionReads == 0u) return kJudgeContinue;
+    if constexpr (TW_GPU_LEAN_TARGETS != 0 && !kScripts) {
+        if ((kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) && history == nullptr &&
+            e.conditionWindowCount == 0u && c.conditionCount == 0u && c.maximize == 0u && !recordedStuntFinish &&
+            publicTime >= c.evaluationStartTimeMs) {
+            return OnTickLean(c, e, s, previous, cpLastSlot, publicTime, j);
+        }
+    }
     CudaCandidatePhysicsState state;
     ReadState<kScripts>(s, previous, cpLastSlot, c, state, scripts);
     // the tick's inputs as the car took them (not twin state: the control word's)
@@ -427,6 +535,10 @@ __device__ inline std::uint8_t OnTickTargets(const JudgeConfig &c, std::uint32_t
         }
         ++j.evaluationIndex;
         return completed ? Settle(e, j) : kJudgeContinue;
+    }
+    if (TW_GPU_LEAN_TARGETS != 0 && kind == CudaSearchEvaluatorKind::Distance && c.maximize == 0u) {
+        MeasureDistance(c, e, state, publicTime, j);
+        return kJudgeContinue;
     }
     const bool finishTime = kind == CudaSearchEvaluatorKind::FinishTime;
     bool reported = j.reported != 0u;
