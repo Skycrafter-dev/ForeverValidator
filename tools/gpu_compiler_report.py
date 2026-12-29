@@ -335,9 +335,10 @@ class Cuda:
             wanted = [k for k in pieces.entries() if "cub" not in k[:12] and self.o.wants(engine, k)]
             jobs = []
             for k in wanted:
-                piece = whole.with_name("%s-%s.ptx" % (whole.stem, hashlib.sha256(k.encode()).hexdigest()[:8]))
+                text = pieces.cut(k)
+                piece = whole.with_name("%s-%s.ptx" % (whole.stem, hashlib.sha256(text.encode()).hexdigest()[:8]))
                 if not piece.exists():
-                    piece.write_text(pieces.cut(k))
+                    piece.write_text(text)
                 jobs.append(pool.submit(self.one, piece, arch, False, cap))
             return [r for j in jobs for r in j.result()]
         # separable: every file for itself, then linked: only then the whole stack is known
@@ -564,7 +565,7 @@ def main():
                     try:
                         rows = (cuda if nvidia else hip).kernels(engine, target[3:] if nvidia else target, pool, cap)
                     except Exception as error:   # one kernel that does not compile must not hide the others
-                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)[:3000]))
+                        failures.append("%s %s%s: %s" % (target, engine, " cap %d" % cap if cap else "", str(error)[:700]))
                         continue
                     names = demangle({r["name"] for r in rows} | {n for r in rows for n in r["parts"]})
                     for r in rows:
