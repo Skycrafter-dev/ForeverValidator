@@ -35,7 +35,18 @@ public:
                 ? result
                 : CIcos(input);
     }
-    static SineCosine SineAndCosine(float input) noexcept {
+    static GM_INLINE SineCosine SineAndCosine(float input) noexcept {
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+        SineCosine result;
+        if (FV_LIKELY(std::fabs(input) >= SmallestFastInput &&
+                      std::fabs(input) <= LargestSmallAngle &&
+                      RoundSmall(input, result))) {
+            return result;
+        }
+#endif
+        return SineAndCosineOfAny(input);
+    }
+    static SineCosine SineAndCosineOfAny(float input) noexcept {
         if (input == 0.0f) {
             return {0.0f, 1.0f};
         }
@@ -49,7 +60,15 @@ public:
         }
         return {CIsin(input), CIcos(input)};
     }
-    static float Arcsine(float input) noexcept {
+    static GM_INLINE float Arcsine(float input) noexcept {
+        float result;
+        return FV_LIKELY(std::fabs(input) >= SmallestFastInput &&
+                         std::fabs(input) <= LargestSmallSine &&
+                         Round<0x10000u>(SmallArcsine(input), result))
+                ? result
+                : ArcsineOfAny(input);
+    }
+    static float ArcsineOfAny(float input) noexcept {
         const float magnitude = std::fabs(input);
         if (magnitude >= SmallestFastInput && magnitude < 1.0f) {
             const float radical = OptimizedCpuBinary32SqrtX86Sse2(
@@ -75,6 +94,9 @@ private:
     // Far above the inputs whose results are subnormal floats.
     static constexpr float SmallestFastInput = 1.0e-30f;
     static constexpr float LargestFastAngle = 1000000.0f;
+    // Up to these the polynomials are shorter.
+    static constexpr float LargestSmallSine = 0.25f;
+    static constexpr float LargestSmallAngle = 0.26f;
 
     struct ReducedAngle {
         double value;
@@ -167,12 +189,75 @@ private:
         return aroundOne ? QuarterPi + result : result;
     }
 
+    // The arctangent of the sine over the cosine, which was rounded to a float.
+    // That moves the angle a little, by the sine times how much more it is.
+    // Neither the root nor a division holds up the polynomial, which is fitted
+    // to 44 bits. How much more the cosine is only counts in its first bits.
+    static GM_INLINE double SmallArcsine(float input) noexcept {
+        const double sine = static_cast<double>(input);
+        const double cosine = static_cast<double>(
+                OptimizedCpuBinary32SqrtX86Sse2(
+                        (1.0f + input) * (1.0f - input)));
+        const double square = sine * sine;
+        const double fourth = square * square;
+        const double tail =
+                (0.1666666666661904 + square * 0.07500000054825545) +
+                fourth * ((0.04464275518321344 +
+                           square * 0.030388851325984664) +
+                          fourth * (0.022162152978502183 +
+                                    square * 0.02024681502672182));
+        const double more = (cosine * cosine - (1.0 - square)) *
+                ((0.5 + square * 0.25) + fourth * 0.1875);
+        return sine + sine * (square * tail - more);
+    }
+
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    // The sine and the cosine of a small angle in two lanes, fitted to 48 bits.
+    // False close to the middle between two floats.
+    static GM_INLINE bool RoundSmall(float input,
+                                     SineCosine &result) noexcept {
+        const __m128d angle = _mm_set1_pd(static_cast<double>(input));
+        const __m128d one = _mm_set1_pd(1.0);
+        const __m128d square = _mm_mul_pd(angle, angle);
+        const __m128d fourth = _mm_mul_pd(square, square);
+        const auto line = [&](double sine, double sineRise, double cosine,
+                              double cosineRise) noexcept {
+            return _mm_add_pd(
+                    _mm_setr_pd(sine, cosine),
+                    _mm_mul_pd(square, _mm_setr_pd(sineRise, cosineRise)));
+        };
+        const __m128d tail = _mm_add_pd(
+                line(-0.16666666666666258, 0.008333333331400227,
+                     -0.4999999999999551, 0.04166666664540579),
+                _mm_mul_pd(fourth,
+                           line(-0.00019841255542119506,
+                                2.752346889687219e-06, -0.001388887316205405,
+                                2.4764355974933072e-05)));
+        const __m128d start = _mm_move_sd(one, angle);
+        const __m128d values = _mm_add_pd(
+                start, _mm_mul_pd(_mm_mul_pd(start, square), tail));
+        const __m128 rounded = _mm_cvtpd_ps(values);
+        result.sine = _mm_cvtss_f32(rounded);
+        result.cosine = _mm_cvtss_f32(
+                _mm_shuffle_ps(rounded, rounded, _MM_SHUFFLE(1, 1, 1, 1)));
+        constexpr int Margin = 0x2000;
+        const __m128i fromMiddle = _mm_and_si128(
+                _mm_sub_epi32(_mm_castpd_si128(values),
+                              _mm_set1_epi32(0x10000000 - Margin)),
+                _mm_setr_epi32(0x1fffffff, 0, 0x1fffffff, 0));
+        return (_mm_movemask_pd(_mm_castsi128_pd(_mm_shuffle_epi32(
+                        _mm_cmpgt_epi32(fromMiddle,
+                                        _mm_set1_epi32(2 * Margin)),
+                        _MM_SHUFFLE(2, 2, 0, 0))))) == 3;
+    }
+#endif
+
     // False close to the middle between two floats: the 29 bits a float has no
     // room for then say little about where the exact result lies.
+    template<std::uint64_t Margin = 0x2000u>
     static bool Round(double value, float &result) noexcept {
         constexpr std::uint64_t LostBits = 0x1fffffffull;
         constexpr std::uint64_t Middle = 0x10000000ull;
-        constexpr std::uint64_t Margin = 0x2000ull;
         std::uint64_t bits = 0u;
         std::memcpy(&bits, &value, sizeof(bits));
         result = static_cast<float>(value);

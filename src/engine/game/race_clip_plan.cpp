@@ -597,12 +597,34 @@ std::int32_t RaceClipPlan::ClipAt(const GmVec3 &position) const {
     return race_clips::ClipAt(Tables(), position);
 }
 
+bool RaceClipPlan::IsNearBox(const GmVec3 &point) const {
+    return boxReaches.size() != boxes.size() ||
+           std::any_of(boxReaches.begin(), boxReaches.end(),
+                       [&](const BoxReach &reach) {
+                           const GmVec3 offset{point.x - reach.center.x,
+                                               point.y - reach.center.y,
+                                               point.z - reach.center.z};
+                           return !(race_clips::Dot(offset, offset) >
+                                    reach.radiusSquared);
+                       });
+}
+
 RaceCarUpdate RaceClipPlan::Advance(const GmIso4 &car, float speedKmh,
                                     std::uint32_t raceTimeMs,
                                     RaceClipProgress &progress,
                                     RaceClipBody &body) const {
-    return AdvanceRaceClips(Tables(), car, speedKmh, raceTimeMs, progress,
-                            body);
+    const RaceClipTables tables = Tables();
+    // Most cars are in no trigger and nowhere near one. A speed that is not a
+    // number counts as one that a trigger changed.
+    const bool isSpeedKnown = body.speed.x == body.speed.x &&
+                              body.speed.y == body.speed.y &&
+                              body.speed.z == body.speed.z;
+    if (tables.boxCount != 0u && progress.started == 0u &&
+        progress.waited == 0u && isSpeedKnown &&
+        !IsNearBox(race_clips::CarPoint(tables, car, progress.setup))) {
+        return {};
+    }
+    return AdvanceRaceClips(tables, car, speedKmh, raceTimeMs, progress, body);
 }
 
 void RaceClipPlan::Reset(RaceClipProgress &progress) const {
@@ -864,6 +886,38 @@ bool NeedsFrames(const TMUnlimiterClips &triggers) {
             });
 }
 
+RaceClipPlan::BoxReach ReachOf(const RaceTriggerBox &box) {
+    using race_clips::Dot;
+    const GmMat3 &axes = box.location.rotation;
+    const GmVec3 &from = box.location.translation;
+    const GmVec3 &center = box.center;
+    const auto isUnit = [](const GmVec3 &axis) {
+        return std::fabs(Dot(axis, axis) - 1.0f) < 0.001f;
+    };
+    const auto isUpright = [](const GmVec3 &a, const GmVec3 &b) {
+        return std::fabs(Dot(a, b)) < 0.001f;
+    };
+    RaceClipPlan::BoxReach reach;
+    reach.center = {
+            from.x + axes.basisX.x * center.x + axes.basisY.x * center.y +
+                    axes.basisZ.x * center.z,
+            from.y + axes.basisX.y * center.x + axes.basisY.y * center.y +
+                    axes.basisZ.y * center.z,
+            from.z + axes.basisX.z * center.x + axes.basisY.z * center.y +
+                    axes.basisZ.z * center.z};
+    const float radius =
+            std::sqrt(Dot(box.halfSize, box.halfSize)) * 1.01f + 1.0f;
+    reach.radiusSquared =
+            isUnit(axes.basisX) && isUnit(axes.basisY) &&
+                            isUnit(axes.basisZ) &&
+                            isUpright(axes.basisX, axes.basisY) &&
+                            isUpright(axes.basisX, axes.basisZ) &&
+                            isUpright(axes.basisY, axes.basisZ)
+                    ? radius * radius
+                    : std::numeric_limits<float>::infinity();
+    return reach;
+}
+
 RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
                          const GmVec3 &cellSize,
                          const VehicleSimulationDefinition &vehicle,
@@ -952,7 +1006,10 @@ RaceClipPlan TriggerPlan(const TMUnlimiterClips &triggers,
         box.groupCount = static_cast<std::uint32_t>(plan.boxGroups.size()) -
                          box.firstGroup;
         box.block = block.block;
-        if (box.groupCount != 0u) plan.boxes.push_back(box);
+        if (box.groupCount != 0u) {
+            plan.boxes.push_back(box);
+            plan.boxReaches.push_back(ReachOf(box));
+        }
     }
     const bool frames = NeedsFrames(triggers);
     if ((plan.boxes.empty() && !frames) ||

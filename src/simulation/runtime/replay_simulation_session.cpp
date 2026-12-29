@@ -2191,8 +2191,19 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
                         SelectOptimizedCpuBinary32MathPathForActiveExecution();
         if (binary32MathPath == forevervalidator::simulation::
                                         OptimizedCpuBinary32MathPath::X86Sse2) {
-            ReplaySimulationStepExecution execution;
+            // The path was chosen for an environment that rounds as it does.
+            Binary32::NativeSqrtScope nativeSqrtScope;
+            std::optional<ReplaySimulationStepExecution> step;
             for (std::size_t index = begin; index < begin + count; ++index) {
+                index += impl->instance.runtime->RunPlainTicks(
+                        controlTicks.data() + index, begin + count - index);
+                if (index == begin + count) {
+                    break;
+                }
+                if (!step.has_value()) {
+                    step.emplace();
+                }
+                ReplaySimulationStepExecution &execution = *step;
                 const ReplayControlTick &tick = controlTicks[index];
                 impl->instance.runtime->
                         StepOptimizedCpuNativeBinary32(tick, execution);
@@ -2303,7 +2314,8 @@ ReplaySimulationSession::CurrentState() const {
     if (!impl->instance.runtime) {
         return std::nullopt;
     }
-    ReplaySimulationStateView result;
+    std::optional<ReplaySimulationStateView> view(std::in_place);
+    ReplaySimulationStateView &result = *view;
     result.frame = impl->instance.runtime->CurrentFrame();
     result.controls = impl->instance.runtime->CurrentControls();
     result.race = impl->instance.runtime->RaceProgress();
@@ -2362,7 +2374,7 @@ ReplaySimulationSession::CurrentState() const {
     result.wheelContact = condition.wheelGroundContact;
     result.wheelSliding = condition.wheelSliding;
     result.wheelSurface = condition.wheelSurface;
-    return result;
+    return view;
 }
 
 

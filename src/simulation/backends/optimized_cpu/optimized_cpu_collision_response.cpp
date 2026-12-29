@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <typeinfo>
 #include <vector>
 
@@ -19,7 +20,9 @@
 #include "engine/scene/plug_solid.h"
 #include "engine/scene/scene_vehicle_car_internal.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_body_turn.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_contact_order.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
 #if defined(_MSC_VER)
@@ -30,76 +33,11 @@
 #define FV_NOINLINE
 #endif
 
+using forevervalidator::simulation::CompleteTurn;
+using forevervalidator::simulation::MaximumShortSort;
+using forevervalidator::simulation::ShortSortOrder;
+
 namespace {
-
-// What SHmsPhysicalCollision::CompareForCollisionResponseSort answers.
-GM_INLINE int CompareCollisions(const SHmsPhysicalCollision &left,
-                                const SHmsPhysicalCollision &right) {
-    const auto differs = [](float a, float b, int &result) {
-        if (a == b) {
-            return false;
-        }
-        result = b < a ? -1 : 1;
-        return true;
-    };
-    int result = 1;
-    if (differs(left.contactPoint.x, right.contactPoint.x, result) ||
-        differs(left.contactPoint.y, right.contactPoint.y, result) ||
-        differs(left.contactPoint.z, right.contactPoint.z, result) ||
-        differs(left.impulseNormal.x, right.impulseNormal.x, result) ||
-        differs(left.impulseNormal.y, right.impulseNormal.y, result) ||
-        differs(left.impulseNormal.z, right.impulseNormal.z, result) ||
-        differs(left.separation.x, right.separation.x, result) ||
-        differs(left.separation.y, right.separation.y, result) ||
-        differs(left.separation.z, right.separation.z, result)) {
-        return result;
-    }
-    return !left.sphereMergePrimary && right.sphereMergePrimary ? -1 : 1;
-}
-
-constexpr std::size_t MaximumShortSort = 8u;
-
-// SortForCollisionResponse's order of up to MaximumShortSort collisions.
-GM_INLINE void ShortSortOrder(
-        CHmsCollisionBuffer &buffer,
-        u32 count,
-        std::array<const SHmsPhysicalCollision *, MaximumShortSort> &order) {
-    if (count == 1u) {
-        order[0] = buffer.PhysicalCollisionAtOrNull(0u);
-        return;
-    }
-    // Nearly always the first coordinates all differ and tell the order.
-    // Without a branch, as no two orders follow from each other.
-    const SHmsPhysicalCollision *const first =
-            buffer.PhysicalCollisionAtOrNull(0u);
-    u32 places = 0u;
-    for (u32 index = 0u; index < count; index++) {
-        const float own = first[index].contactPoint.x;
-        u32 place = 0u;
-        for (u32 other = 0u; other < count; other++) {
-            place += own < first[other].contactPoint.x ? 1u : 0u;
-        }
-        order[place] = first + index;
-        places |= 1u << place;
-    }
-    if (places == (1u << count) - 1u) {
-        return;
-    }
-    for (u32 index = 0u; index < count; index++) {
-        order[index] = buffer.PhysicalCollisionAtOrNull(index);
-    }
-    for (u32 high = count; high-- > 1u;) {
-        u32 selected = 0u;
-        for (u32 cursor = 1u; cursor <= high; cursor++) {
-            if (CompareCollisions(*order[cursor], *order[selected]) > 0) {
-                selected = cursor;
-            }
-        }
-        const SHmsPhysicalCollision *const last = order[selected];
-        order[selected] = order[high];
-        order[high] = last;
-    }
-}
 
 GM_INLINE const GmMat3 &RotationOf(const CHmsCorpus &corpus) {
     const CHmsDyna *const dyna = corpus.Dynamics();
@@ -312,6 +250,10 @@ FV_NOINLINE void RespondToCollision(const SHmsPhysicalCollision &collision) {
 
 }  // namespace
 
+void OptimizedCpuRespondToCollision(const SHmsPhysicalCollision &collision) {
+    RespondToCollision(collision);
+}
+
 using forevervalidator::simulation::Cross;
 using forevervalidator::simulation::Dot;
 using forevervalidator::simulation::OptimizedCpuBinary32SqrtX86Sse2;
@@ -438,7 +380,8 @@ GM_INLINE void OptimizedCpuCarStep::AbsorbWithWheel(
         state.rejectedNormalContact = true;
     }
 
-    writeRotationTransposed
+    OptimizedCpuColumns3::Of(dyna->WriteState().rotation)
+            .Transposed()
             .Transform(OptimizedCpuVector3::Of(
                                contact.peer->LocalLocation().rotation.basisZ) *
                        contact.peer->ForwardLength())
@@ -615,25 +558,36 @@ GM_INLINE void OptimizedCpuCarStep::StoreSpeeds(void) const {
     pose.angular.Store(dyna->CurrentState().angularSpeed);
 }
 
-// ComputeSynthetizedReplacement's sum, one replacement further.
+// ComputeSynthetizedReplacement's sum, one replacement further. Without a
+// branch but for the first: there is a division either way, and which contact
+// lies deeper does not follow from anything.
+GM_INLINE OptimizedCpuVector3 OptimizedCpuCarStep::SumWith(Vector replacement,
+                                                           Vector sum) {
+    const float projection = Dot(replacement, sum);
+    if (projection > 0.0f) {
+        const float square = Dot(sum, sum);
+        if (VectorEpsilonSquared < square) {
+            const float clamped = square < projection ? square : projection;
+            sum = sum - sum * (clamped / square);
+        }
+    }
+    return sum + replacement;
+}
+
 GM_INLINE void OptimizedCpuCarStep::AddReplacement(Vector replacement) {
     GmVec3 pending;
     replacement.Store(pending);
     dyna->AddReplacement(pending);
-    if (replacementCount++ == 0u) {
-        replacementSum = replacement;
-        return;
+    replacementSum = SumWith(replacement, replacementSum);
+}
+
+void OptimizedCpuCarStep::ListReplacements(void) {
+    for (u32 index = 0u; index < replacementCount; index++) {
+        GmVec3 pending;
+        replacements[index].Store(pending);
+        dyna->AddReplacement(pending);
     }
-    const float projection = Dot(replacement, replacementSum);
-    if (projection > 0.0f) {
-        const float square = Dot(replacementSum, replacementSum);
-        if (VectorEpsilonSquared < square) {
-            const float clamped = square < projection ? square : projection;
-            replacementSum =
-                    replacementSum - replacementSum * (clamped / square);
-        }
-    }
-    replacementSum = replacementSum + replacement;
+    replacementCount = 0u;
 }
 
 bool OptimizedCpuCarStep::Begin(CHmsCorpus &body) {
@@ -673,16 +627,50 @@ bool OptimizedCpuCarStep::Begin(CHmsCorpus &body) {
     for (u32 index = 0u; index < wheelCount; index++) {
         wheelTrees[index] = car->wheels[index].surfaceHandler.Tree();
     }
+    Forget();
     direct = true;
     return true;
+}
+
+void OptimizedCpuCarStep::EndTick(bool isSeen) {
+    if (isSeen) {
+        car->AfterContacts();
+    } else {
+        car->AfterUnseenContacts();
+    }
+}
+
+void OptimizedCpuCarStep::Forget(void) {
+    peerCount = 0u;
+    solidLoaded = false;
+    for (Guess &guess : guesses) {
+        guess.wheel = nullptr;
+    }
 }
 
 GM_INLINE void OptimizedCpuCarStep::LoadSolid(void) {
     inverseSolidMass = 1.0f / solid->mass;
     impulseInertia = OptimizedCpuColumns3::Of(solid->impulseInertia);
     solidCenter = OptimizedCpuVector3::Of(solid->localCenterOfMass);
-    writeRotationTransposed =
-            OptimizedCpuColumns3::Of(dyna->WriteState().rotation).Transposed();
+    const GmMat3 &inertia = solid->impulseInertia;
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning->contactResponse;
+    const float scale = response.pointImpulseAngularScale;
+    const float yScale = response.pointImpulseAngularYScale;
+    // Zeros of the inertia only decide about the sign of a zero that is added
+    // to the inverse mass. Two factors go together when one of them is one.
+    plainWheels = inertia.basisX.y == 0.0f && inertia.basisX.z == 0.0f &&
+                  inertia.basisY.x == 0.0f && inertia.basisY.z == 0.0f &&
+                  inertia.basisZ.x == 0.0f && inertia.basisZ.y == 0.0f &&
+                  (scale == 1.0f || yScale == 1.0f);
+    plainInertia = OptimizedCpuVector3::Of(
+            inertia.basisX.x, inertia.basisY.y, inertia.basisZ.z);
+    angularScales = OptimizedCpuVector3::Of(scale, scale * yScale, scale);
+    absorbMaximum = tuning->suspension.damperModulationMaxAbsorb;
+    if (!(absorbMaximum >= -ScalarEpsilon)) {
+        absorbMaximum = -std::numeric_limits<float>::infinity();
+    }
+    solidLoaded = true;
 }
 
 GM_INLINE void OptimizedCpuCarStep::Load(void) {
@@ -703,6 +691,7 @@ GM_INLINE void OptimizedCpuCarStep::Load(void) {
 // way.
 FV_NOINLINE void OptimizedCpuCarStep::RespondToOther(
         const SHmsPhysicalCollision &collision) {
+    metOther = true;
     if (direct) {
         StoreSpeeds();
     }
@@ -714,13 +703,270 @@ FV_NOINLINE void OptimizedCpuCarStep::RespondToOther(
     }
 }
 
-void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions) {
+GM_INLINE const OptimizedCpuCarStep::Peer *OptimizedCpuCarStep::TurnPeer(
+        Peer &peer) {
+    if (peer.step != step) {
+        peer.step = step;
+        OptimizedCpuColumns3::Of(dyna->WriteState().rotation)
+                .Transposed()
+                .Transform(peer.worldForward)
+                .Store(peer.forward);
+    }
+    return &peer;
+}
+
+GM_INLINE const OptimizedCpuCarStep::Peer *OptimizedCpuCarStep::FindPeer(
+        const SHmsPhysicalCollision &collision) {
+    const CHmsCorpus *const other = collision.CorpusB();
+    const CHmsItem::SHmsCollisionGroupPair &pair =
+            collision.CollisionGroupPair();
+    if (collision.CorpusA() != corpus) {
+        return nullptr;
+    }
+    for (u32 index = 0u; index < peerCount; index++) {
+        if (peers[index].corpus == other && peers[index].pair == &pair) {
+            return TurnPeer(peers[index]);
+        }
+    }
+    return AddPeer(collision);
+}
+
+FV_NOINLINE const OptimizedCpuCarStep::Peer *OptimizedCpuCarStep::AddPeer(
+        const SHmsPhysicalCollision &collision) {
+    const CHmsCorpus *const other = collision.CorpusB();
+    const CHmsItem::SHmsCollisionGroupPair &pair =
+            collision.CollisionGroupPair();
+    if (!pair.solveImpulse || other->Dynamics() != nullptr ||
+        other->WantsAbsorbContactForCollisionResponse() != 0 ||
+        other->Item()->DynamicTypeForSolveImpulse() >= dynamicType ||
+        !pair.ContactHandlerEnabledForResponse(
+                pair.ContactSideForCollisionResponse(
+                        corpus->Item()
+                                ->CollisionGroupForCollisionResponse()))) {
+        return nullptr;
+    }
+    if (peerCount == peers.size()) {
+        peerCount = 0u;
+    }
+    Peer &peer = peers[peerCount++];
+    peer.corpus = other;
+    peer.pair = &pair;
+    peer.worldForward = OptimizedCpuVector3::Of(
+                                other->LocalLocation().rotation.basisZ) *
+                        other->ForwardLength();
+    peer.id = other->Id();
+    peer.step = step - 1u;
+    return TurnPeer(peer);
+}
+
+// False when the contact is not one of a wheel with a usual material.
+FV_NOINLINE bool OptimizedCpuCarStep::GuessAgain(
+        u32 place, const SHmsPhysicalCollision &collision) {
+    Guess &guess = guesses[place];
+    guess.wheel = nullptr;
+    if (collision.materialB == EPlugSurfaceMaterialId_Water ||
+        collision.materialB == EPlugSurfaceMaterialId_GolfBall) {
+        return false;
+    }
+    for (u32 index = 0u; index < wheelCount; index++) {
+        if (wheelTrees[index] == collision.TreeA()) {
+            CSceneVehicleCar::SSimulationWheel &wheel = car->wheels[index];
+            guess.tree = wheelTrees[index];
+            guess.wheel = &wheel;
+            guess.isFront = IsFrontVehicleWheel(wheel.axle);
+            guess.material = collision.materialB;
+            const CSceneVehicleCarTuningContactResponse &response =
+                    tuning->contactResponse;
+            guess.restitution =
+                    -(guess.material == EPlugSurfaceMaterialId_Metal
+                              ? response.wheelContactImpulseMetal
+                              : response.wheelContactImpulseOther) -
+                    1.0f;
+            return true;
+        }
+    }
+    return false;
+}
+
+GM_INLINE OptimizedCpuCarStep::Moving OptimizedCpuCarStep::LoadMoving(
+        void) const {
+    return {pose.linear.ZXY(), pose.angular, replacementSum,
+            Vector::Of(car->forceAccumulators.impulse)};
+}
+
+GM_INLINE void OptimizedCpuCarStep::StoreMoving(const Moving &moving) {
+    pose.linear = moving.linear.YZX();
+    pose.angular = moving.angular;
+    replacementSum = moving.replacementSum;
+    moving.impulses.Store(car->forceAccumulators.impulse);
+}
+
+// RespondToStatic for nearly all contacts there are: a wheel that stands on a
+// body. The chain from a speed over an impulse to the next speed is what the
+// time goes to. All else has to be little and to stand where the chain's
+// waiting hides it. False when the contact is another one and nothing happened.
+GM_INLINE bool OptimizedCpuCarStep::RespondToWheel(
+        const SHmsPhysicalCollision &collision, u32 place, Moving &moving) {
+    constexpr float SineOfQuarterPi = 0.70710677f;
+    place &= static_cast<u32>(guesses.size()) - 1u;
+    Guess &guess = guesses[place];
+    if ((collision.TreeA() != guess.tree || guess.wheel == nullptr ||
+         collision.materialB != guess.material) &&
+        !GuessAgain(place, collision)) {
+        return false;
+    }
+    const Peer *const peer = FindPeer(collision);
+    if (peer == nullptr || !plainWheels) {
+        return false;
+    }
+
+    const Vector normal = pose.rotationTransposed.Transform(
+            Vector::Of(collision.impulseNormal));
+    Vector replacement = pose.rotationTransposed.Transform(
+            Vector::Of(collision.separation).Negated());
+    const float replacementY = replacement.Y();
+    if (!(std::fabs(normal.X()) < SineOfQuarterPi) || !(replacementY > 0.0f)) {
+        return false;
+    }
+    const Vector worldPoint = Vector::Of(collision.contactPoint);
+    Vector point =
+            pose.rotationTransposed.Transform(worldPoint - pose.position);
+
+    // The first cross product without its last turn: the lanes are z, x and y.
+    const Vector arm = worldPoint - pose.worldCenter;
+    const Vector worldSpeed =
+            moving.linear + (moving.angular * arm.YZX() -
+                             moving.angular.YZX() * arm);
+    Vector speed = (pose.rotationTransposed.x * worldSpeed.RepeatY() +
+                    pose.rotationTransposed.y * worldSpeed.RepeatZ()) +
+                   pose.rotationTransposed.z * worldSpeed.RepeatX();
+    float speedAlongNormal = Dot(normal, speed);
+
+    CSceneVehicleCar::SContacts &contacts = car->contacts;
+    float &impact = !(normal.Y() > 0.2f) ? contacts.bodyImpactBucket
+            : guess.isFront             ? contacts.frontWheelImpactBucket
+                                        : contacts.rearWheelImpactBucket;
+    impact = impact + std::fabs(speedAlongNormal);
+    contacts.lastWheelContactMaterial = guess.material;
+    car->airControl.refreshMemory = true;
+    contacts.wheelContactCount++;
+
+    CSceneVehicleCar::SSimulationWheel &wheel = *guess.wheel;
+    CSceneVehicleCar::SSimulationWheel::SRealTimeState &state =
+            wheel.realTimeState;
+    state.contactPresent = true;
+    state.contactNormalSampleCount++;
+    (Vector::Of(state.accumulatedContactNormal) + normal)
+            .Store(state.accumulatedContactNormal);
+    state.contactMaterial = guess.material;
+    state.peerZAxisInCarLocal = peer->forward;
+    state.peerCorpusId = peer->id;
+    point.Store(state.latestContactPoint);
+
+    // ApplyFollowAbsorbReplacement.
+    const float room = state.damperAbsorb - absorbMaximum;
+    const bool springs = !(room <= replacementY);
+    const float absorbed = room < replacementY ? room : replacementY;
+    state.maxReplacementY = absorbed > state.maxReplacementY
+            ? absorbed
+            : state.maxReplacementY;
+    replacement = replacement - Vector::Of(0.0f, absorbed, 0.0f);
+    replacement = pose.rotation.Transform(replacement);
+    moving.replacementSum = SumWith(replacement, moving.replacementSum);
+    if (FV_UNLIKELY(replacementCount == replacements.size())) {
+        ListReplacements();
+    }
+    replacements[replacementCount++] = replacement;
+
+    if (!(speedAlongNormal < 0.0f)) {
+        return true;
+    }
+    if (springs) {
+        // ApplyFollowAbsorbImpulse: the suspension takes the vertical part.
+        const float verticalSpeed = normal.Y() * speedAlongNormal;
+        if (verticalSpeed < 0.0f) {
+            speed = speed - Vector::Of(0.0f, verticalSpeed, 0.0f);
+            speedAlongNormal = Dot(normal, speed);
+            if (!(speedAlongNormal < 0.0f)) {
+                return true;
+            }
+            point = Vector::Of(wheel.surfaceHandler.CurrentPose().translation);
+        }
+    }
+
+    // ComputeAndApplyContactImpulse.
+    const Vector lever = point - solidCenter;
+    const Vector angularUnit = Cross(lever, normal) * plainInertia;
+    const float effectiveInverseMass =
+            inverseSolidMass + Dot(normal, Cross(angularUnit, lever));
+    const Vector impulse =
+            normal * (guess.restitution * speedAlongNormal /
+                      effectiveInverseMass);
+    moving.impulses = impulse + moving.impulses;
+    // The lanes are z, x and y again.
+    const Vector worldImpulse = (rotationZxy.x * impulse.RepeatX() +
+                                 rotationZxy.y * impulse.RepeatY()) +
+                                rotationZxy.z * impulse.RepeatZ();
+    const Vector worldLever =
+            (pose.rotation.Transform(point) + pose.position) -
+            pose.worldCenter;
+
+    const CSceneVehicleCarTuningContactResponse &response =
+            tuning->contactResponse;
+    const Vector linearBefore = moving.linear;
+    moving.linear =
+            linearBefore + worldImpulse * Vector::Repeat(pose.inverseMass);
+    const auto square = [](Vector turned) {
+        const Vector products = turned * turned;
+        return (products.Y() + products.Z()) + products.X();
+    };
+    const float squareBefore = square(linearBefore);
+    const float squareAfter = square(moving.linear);
+    if (FV_UNLIKELY(response.pointImpulseLinearSpeedGrowthLimitSq <
+                    squareAfter - squareBefore) &&
+        squareBefore < squareAfter) {
+        moving.linear = Vector::Zero();
+    }
+
+    const Vector torque = worldLever.YZX() * worldImpulse -
+                          worldLever.ZXY() * worldImpulse.ZXY();
+    moving.angular = moving.angular +
+                     pose.inverseInertia.Transform(torque) * angularScales;
+    const float angularSquare = Dot(moving.angular, moving.angular);
+    const float maximum = response.pointImpulseAngularSpeedMax;
+    if (FV_UNLIKELY(angularSquare > maximum * maximum)) {
+        moving.angular =
+                moving.angular *
+                Binary32::FromDouble(
+                        static_cast<double>(maximum) /
+                        static_cast<double>(OptimizedCpuBinary32SqrtX86Sse2(
+                                angularSquare)));
+    }
+    return true;
+}
+
+FV_NOINLINE void OptimizedCpuCarStep::RespondToRare(
+        const SHmsPhysicalCollision &collision) {
+    ListReplacements();
+    if (!direct || !RespondToStatic(collision)) {
+        RespondToOther(collision);
+    }
+}
+
+void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions,
+                                  bool keep) {
+    replacementSum = Vector::Zero().Negated();
     replacementCount = 0u;
     replacementsSummed = true;
+    keepReplacements = keep;
     const u32 count = collisions.PhysicalCollisionCount();
     if (count == 0u) {
         return;
     }
+    if (!solidLoaded) {
+        LoadSolid();
+    }
+    step++;
     std::array<const SHmsPhysicalCollision *, MaximumShortSort> order;
     const bool isShort = count <= MaximumShortSort;
     if (isShort) {
@@ -728,36 +974,46 @@ void OptimizedCpuCarStep::Respond(CHmsCollisionBuffer &collisions) {
     } else {
         collisions.SortForCollisionResponse();
     }
-    LoadSolid();
+    rotationZxy = {pose.rotation.x.ZXY(), pose.rotation.y.ZXY(),
+                   pose.rotation.z.ZXY()};
+    Moving moving = LoadMoving();
     for (u32 index = 0u; index < count; index++) {
         const SHmsPhysicalCollision &collision =
                 isShort ? *order[index]
                         : *collisions.PhysicalCollisionAtOrNull(index);
-        if (!direct || !RespondToStatic(collision)) {
-            RespondToOther(collision);
+        if (FV_UNLIKELY(!direct || !RespondToWheel(collision, index, moving))) {
+            if (direct) {
+                StoreMoving(moving);
+            }
+            RespondToRare(collision);
+            if (direct) {
+                moving = LoadMoving();
+            }
         }
     }
     if (direct) {
+        StoreMoving(moving);
         StoreSpeeds();
     }
 }
 
 // DoPostCollisionDynamic.
 void OptimizedCpuCarStep::Settle(void) {
+    if (keepReplacements || !replacementsSummed) {
+        ListReplacements();
+    }
     if (!replacementsSummed) {
         dyna->DoPostCollisionDynamic();
         return;
     }
+    constexpr float Remaining = 0.01f;
     Vector replacement = Vector::Zero();
-    if (replacementCount != 0u) {
-        constexpr float Remaining = 0.01f;
-        const float square = Dot(replacementSum, replacementSum);
-        if (Remaining * Remaining < square) {
-            const float inverseLength =
-                    1.0f / OptimizedCpuBinary32SqrtX86Sse2(square);
-            replacement = replacementSum -
-                          (replacementSum * inverseLength) * Remaining;
-        }
+    const float square = Dot(replacementSum, replacementSum);
+    if (Remaining * Remaining < square) {
+        const float inverseLength =
+                1.0f / OptimizedCpuBinary32SqrtX86Sse2(square);
+        replacement = replacementSum -
+                      (replacementSum * inverseLength) * Remaining;
     }
     (pose.position + replacement).Store(dyna->CurrentState().position);
 }
@@ -781,97 +1037,6 @@ void CHmsZoneDynamic::ComputeCollisionResponseOptimizedCpu() {
 }
 
 namespace {
-
-using Turn = OptimizedCpuBodyPose::Turn;
-
-#if FOREVERVALIDATOR_INLINE_X86_BINARY32
-#define FV_PICK(vector, a, b, c, d) \
-    _mm_shuffle_ps(vector, vector, _MM_SHUFFLE(d, c, b, a))
-
-// The rotation after dt: the quaternion's lanes are w, x, y and z.
-GM_INLINE void CompleteTurn(Turn &turn) {
-    const __m128 quat = _mm_loadu_ps(&turn.from.w);
-    const __m128 speed = turn.angularSpeed.lanes;
-    const __m128 first = _mm_xor_ps(
-            _mm_mul_ps(FV_PICK(quat, 1, 0, 0, 2), FV_PICK(speed, 0, 0, 1, 0)),
-            _mm_setr_ps(-0.0f, 0.0f, 0.0f, 0.0f));
-    const __m128 second = _mm_xor_ps(
-            _mm_mul_ps(FV_PICK(quat, 2, 3, 3, 1), FV_PICK(speed, 1, 1, 0, 1)),
-            _mm_setr_ps(-0.0f, 0.0f, -0.0f, -0.0f));
-    const __m128 third = _mm_xor_ps(
-            _mm_mul_ps(FV_PICK(quat, 3, 2, 1, 0), FV_PICK(speed, 2, 2, 2, 2)),
-            _mm_setr_ps(-0.0f, -0.0f, 0.0f, 0.0f));
-    const __m128 derivative =
-            _mm_mul_ps(_mm_add_ps(_mm_add_ps(first, second), third),
-                       _mm_set1_ps(0.5f));
-    const __m128 turned =
-            _mm_add_ps(_mm_mul_ps(derivative, _mm_set1_ps(turn.dt)), quat);
-    const __m128 squares = _mm_mul_ps(turned, turned);
-    const float lengthSquared = _mm_cvtss_f32(_mm_add_ss(
-            _mm_add_ss(_mm_add_ss(squares, FV_PICK(squares, 1, 1, 1, 1)),
-                       _mm_movehl_ps(squares, squares)),
-            FV_PICK(squares, 3, 3, 3, 3)));
-    const __m128 unit = _mm_mul_ps(
-            turned, _mm_set1_ps(OptimizedCpuInverseSqrt(lengthSquared)));
-
-    // GmMat3::Set. The lanes of xyz are x, y, z and w.
-    const __m128 xyz = FV_PICK(unit, 1, 2, 3, 0);
-    const __m128 twice = _mm_mul_ps(xyz, _mm_set1_ps(2.0f));
-    const __m128 squared = _mm_mul_ps(xyz, twice);
-    const __m128 mixed =
-            _mm_mul_ps(FV_PICK(xyz, 1, 0, 0, 3), FV_PICK(twice, 2, 2, 1, 3));
-    const __m128 withW = _mm_mul_ps(FV_PICK(unit, 0, 0, 0, 0), twice);
-    const __m128 diagonal = _mm_sub_ps(
-            _mm_sub_ps(_mm_set1_ps(1.0f), FV_PICK(squared, 1, 0, 0, 3)),
-            FV_PICK(squared, 2, 2, 1, 3));
-    const __m128 sum = _mm_add_ps(mixed, withW);
-    const __m128 difference = _mm_sub_ps(mixed, withW);
-    _mm_storeu_ps(&turn.quat.w, unit);
-    turn.rotation.x.lanes = _mm_shuffle_ps(
-            _mm_shuffle_ps(diagonal, sum, _MM_SHUFFLE(2, 2, 0, 0)), difference,
-            _MM_SHUFFLE(1, 1, 2, 0));
-    turn.rotation.y.lanes = _mm_shuffle_ps(
-            _mm_shuffle_ps(difference, diagonal, _MM_SHUFFLE(1, 1, 2, 2)), sum,
-            _MM_SHUFFLE(0, 0, 2, 0));
-    turn.rotation.z.lanes = _mm_shuffle_ps(
-            _mm_shuffle_ps(sum, difference, _MM_SHUFFLE(0, 0, 1, 1)), diagonal,
-            _MM_SHUFFLE(2, 2, 2, 0));
-}
-
-#undef FV_PICK
-#else
-GM_INLINE void CompleteTurn(Turn &turn) {
-    const GmQuat quat = turn.from;
-    const float speedX = turn.angularSpeed.X();
-    const float speedY = turn.angularSpeed.Y();
-    const float speedZ = turn.angularSpeed.Z();
-    const float half = 0.5f;
-    const float derivativeW =
-            ((-speedX * quat.x - speedY * quat.y) - quat.z * speedZ) * half;
-    const float derivativeX =
-            ((quat.w * speedX + speedY * quat.z) - quat.y * speedZ) * half;
-    const float derivativeY =
-            ((speedY * quat.w - quat.z * speedX) + speedZ * quat.x) * half;
-    const float derivativeZ =
-            ((quat.y * speedX - speedY * quat.x) + quat.w * speedZ) * half;
-    const GmQuat turned = {
-            derivativeW * turn.dt + quat.w,
-            derivativeX * turn.dt + quat.x,
-            derivativeY * turn.dt + quat.y,
-            derivativeZ * turn.dt + quat.z,
-    };
-    const float lengthSquared =
-            ((turned.x * turned.x + turned.w * turned.w) +
-             turned.y * turned.y) +
-            turned.z * turned.z;
-    const float inverseLength = OptimizedCpuInverseSqrt(lengthSquared);
-    turn.quat = {turned.w * inverseLength, turned.x * inverseLength,
-                 turned.y * inverseLength, turned.z * inverseLength};
-    GmMat3 rotation;
-    rotation.Set(turn.quat);
-    turn.rotation = OptimizedCpuColumns3::Of(rotation);
-}
-#endif
 
 GM_INLINE bool IsSame(const GmQuat &left, const GmQuat &right) {
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32

@@ -3275,12 +3275,12 @@ struct PhysicsSandbox::Impl {
                             controlPlan->replacementBegin - cursor);
                 }
             }
-            const ReplaySimulationTimelineResult advanced =
+            ReplaySimulationTimelineResult advanced =
                     session->AdvanceIncremental(*ticks, localBegin, chunk);
             if (advanced.result != ReplaySimulationRunResult::Success) {
                 return advanced;
             }
-            aggregate = advanced;
+            aggregate = std::move(advanced);
             cursor += chunk;
             remaining -= chunk;
         }
@@ -3477,7 +3477,8 @@ struct PhysicsSandbox::Impl {
         }
         view.respawnCount = state->respawnCount;
         view.stuntsScore = state->stuntsScore;
-        return PhysicsSandboxResult<PhysicsSandboxStateView>::Success(view);
+        return PhysicsSandboxResult<PhysicsSandboxStateView>::Success(
+                std::move(view));
     }
 };
 

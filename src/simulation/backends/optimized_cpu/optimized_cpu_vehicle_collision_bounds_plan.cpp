@@ -6,6 +6,7 @@
 
 #include "engine/rendering/plug_tree.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_vector_box.h"
 
 namespace forevervalidator::simulation {
 
@@ -59,67 +60,6 @@ inline void TurnCertifiedBox(GmBoxAligned &output,
 
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
 
-// A box as two vectors, whose fourth lanes mean nothing.
-struct VectorBox {
-    __m128 center;
-    __m128 halfExtents;
-};
-
-inline VectorBox LoadBox(const GmBoxAligned &box) noexcept {
-    const __m128 low = _mm_loadu_ps(&box.center.x);
-    const __m128 high = _mm_loadu_ps(&box.center.z);
-    return {low, _mm_shuffle_ps(high, high, _MM_SHUFFLE(3, 3, 2, 1))};
-}
-
-inline void SetTreeBox(CPlugTree &tree, const VectorBox &box) noexcept {
-    const __m128 middle = _mm_shuffle_ps(
-            box.center, box.halfExtents, _MM_SHUFFLE(0, 0, 2, 2));
-    GmBoxAligned bounds;
-    _mm_storeu_ps(
-            &bounds.center.x,
-            _mm_shuffle_ps(box.center, middle, _MM_SHUFFLE(2, 0, 1, 0)));
-    _mm_storel_pi(
-            reinterpret_cast<__m64 *>(&bounds.halfExtents.y),
-            _mm_shuffle_ps(box.halfExtents, box.halfExtents,
-                           _MM_SHUFFLE(3, 3, 2, 1)));
-    tree.SetTreeBounds(bounds);
-}
-
-// The union as GmBoxAligned's, which keeps the first of two equal ends.
-inline VectorBox UniteBoxes(const VectorBox &merged,
-                            const VectorBox &other) noexcept {
-    const __m128 half = _mm_set1_ps(0.5f);
-    const __m128 minimum = _mm_min_ps(
-            _mm_sub_ps(other.center, other.halfExtents),
-            _mm_sub_ps(merged.center, merged.halfExtents));
-    const __m128 maximum = _mm_max_ps(
-            _mm_add_ps(other.center, other.halfExtents),
-            _mm_add_ps(merged.center, merged.halfExtents));
-    return {_mm_mul_ps(_mm_add_ps(minimum, maximum), half),
-            _mm_mul_ps(_mm_sub_ps(maximum, minimum), half)};
-}
-
-inline VectorBox TransformBox(const VectorBox &box,
-                              const GmIso4 &transform) noexcept {
-    const auto turn = [](__m128 value, __m128 x, __m128 y, __m128 z) noexcept {
-        const __m128 xy = _mm_add_ps(
-                _mm_mul_ps(x, _mm_shuffle_ps(value, value, 0x00)),
-                _mm_mul_ps(y, _mm_shuffle_ps(value, value, 0x55)));
-        return _mm_add_ps(
-                xy, _mm_mul_ps(z, _mm_shuffle_ps(value, value, 0xaa)));
-    };
-    const __m128 sign = _mm_set1_ps(-0.0f);
-    const __m128 last = _mm_loadu_ps(&transform.rotation.basisZ.z);
-    const __m128 translation =
-            _mm_shuffle_ps(last, last, _MM_SHUFFLE(0, 3, 2, 1));
-    const __m128 x = _mm_loadu_ps(&transform.rotation.basisX.x);
-    const __m128 y = _mm_loadu_ps(&transform.rotation.basisY.x);
-    const __m128 z = _mm_loadu_ps(&transform.rotation.basisZ.x);
-    return {_mm_add_ps(turn(box.center, x, y, z), translation),
-            turn(box.halfExtents, _mm_andnot_ps(sign, x),
-                 _mm_andnot_ps(sign, y), _mm_andnot_ps(sign, z))};
-}
-
 inline bool HasSameBits(const GmMat3 &left, const GmMat3 &right) noexcept {
     const auto differs = [](const float *a, const float *b) noexcept {
         return _mm_xor_si128(
@@ -136,7 +76,27 @@ inline bool HasSameBits(const GmMat3 &left, const GmMat3 &right) noexcept {
                    _mm_cmpeq_epi8(difference, _mm_setzero_si128())) == 0xffff;
 }
 
+inline bool HasSamePlace(const GmIso4 &left, const GmIso4 &right) noexcept {
+    const float *const a = &left.rotation.basisX.x;
+    const float *const b = &right.rotation.basisX.x;
+    __m128i equal = _mm_set1_epi32(-1);
+    for (std::size_t first = 0u; first < 12u; first += 4u) {
+        equal = _mm_and_si128(
+                equal,
+                _mm_cmpeq_epi32(
+                        _mm_loadu_si128(
+                                reinterpret_cast<const __m128i *>(a + first)),
+                        _mm_loadu_si128(
+                                reinterpret_cast<const __m128i *>(b + first))));
+    }
+    return _mm_movemask_epi8(equal) == 0xffff;
+}
+
 #else
+
+inline bool HasSamePlace(const GmIso4 &left, const GmIso4 &right) noexcept {
+    return std::memcmp(&left, &right, sizeof(GmIso4)) == 0;
+}
 
 inline void TransformCertifiedBox(GmBoxAligned &output,
                                   const GmBoxAligned &source,
@@ -205,19 +165,26 @@ inline void AddCertifiedBox(GmBoxAligned &merged,
 
 }  // namespace
 
-bool OptimizedCpuVehicleCollisionBoundsPlan::TryBuild(
-        CPlugTree &root) noexcept {
+void OptimizedCpuVehicleCollisionBoundsPlan::Build(CPlugTree &root) noexcept {
     OptimizedCpuVehicleCollisionBoundsPlan candidate;
+    if (!candidate.TryCollectChildren(root)) {
+        candidate.childCount_ = 0u;
+    }
+    candidate.root_ = &root;
+    candidate.revision_ = revision_ + 1u;
+    *this = candidate;
+}
+
+bool OptimizedCpuVehicleCollisionBoundsPlan::TryCollectChildren(
+        CPlugTree &root) noexcept {
     const std::size_t childCount = root.GetChildCount();
     if (typeid(root) != typeid(CPlugTree) ||
         root.Visual() != nullptr || root.Surface() != nullptr ||
         childCount < 2u || childCount > MaxChildCount) {
-        Clear();
         return false;
     }
 
-    candidate.root_ = &root;
-    candidate.childCount_ = childCount;
+    childCount_ = childCount;
     for (std::size_t childIndex = 0u;
          childIndex < childCount;
          ++childIndex) {
@@ -226,28 +193,46 @@ bool OptimizedCpuVehicleCollisionBoundsPlan::TryBuild(
         CPlugSurfaceGeom *geometry =
                 surface != nullptr ? surface->GeometryNode() : nullptr;
         if (child == nullptr || typeid(*child) != typeid(CPlugTree) ||
-            child->GetChildCount() != 0u || child->Visual() != nullptr ||
+            child->Visual() != nullptr ||
             surface == nullptr || geometry == nullptr ||
             !geometry->Bounds().IsValidForPlugTreeRefresh()) {
-            Clear();
             return false;
         }
-        candidate.children_[childIndex] = {
-            child,
-            surface,
-            geometry,
-            geometry->Bounds(),
-            GmMat3{},
-            GmBoxAligned{},
-            false,
-        };
+        Child &entry = children_[childIndex];
+        entry.tree = child;
+        entry.surface = surface;
+        entry.geometry = geometry;
+        entry.geometryBounds = geometry->Bounds();
+        entry.firstLeaf = static_cast<std::uint8_t>(leafCount_);
+        for (u32 index = 0u; index < child->GetChildCount(); ++index) {
+            CPlugTree *leaf = child->GetChild(index);
+            if (leaf == nullptr || typeid(*leaf) != typeid(CPlugTree) ||
+                leaf->GetChildCount() != 0u || leaf->Visual() != nullptr ||
+                leaf->Surface() == nullptr ||
+                leaf->Surface()->GeometryNode() == nullptr ||
+                !leaf->Surface()->GeometryNode()->Bounds()
+                         .IsValidForPlugTreeRefresh() ||
+                leafCount_ == MaxLeafCount) {
+                return false;
+            }
+            leaves_[leafCount_++].tree = leaf;
+        }
+        entry.endLeaf = static_cast<std::uint8_t>(leafCount_);
     }
-    *this = candidate;
     return true;
 }
 
 bool OptimizedCpuVehicleCollisionBoundsPlan::TryRefresh(void) const noexcept {
-    if (!IsAvailable() || root_->GetChildCount() != childCount_ ||
+    if (!IsAvailable()) {
+        return false;
+    }
+    // The leaves of a child can have another size, which it finds out itself.
+    if (childCount_ == 0u || leafCount_ != 0u) {
+        root_->UpdateBoundingBox(0);
+        isWaiting_ = false;
+        return true;
+    }
+    if (root_->GetChildCount() != childCount_ ||
         root_->Visual() != nullptr || root_->Surface() != nullptr) {
         return false;
     }
@@ -275,13 +260,41 @@ bool OptimizedCpuVehicleCollisionBoundsPlan::TryRefresh(void) const noexcept {
     return true;
 }
 
-void OptimizedCpuVehicleCollisionBoundsPlan::
-RefreshRuntimeCertified(void) const noexcept {
-    RefreshUnchecked();
+// Makes its box and those of its leaves again if one of them has moved since.
+const GmBoxAligned &OptimizedCpuVehicleCollisionBoundsPlan::BoxWithLeaves(
+        const Child &child) const noexcept {
+    bool isSame = child.turned &&
+                  HasSamePlace(child.tree->LocalIso(), child.place);
+    for (std::size_t leaf = child.firstLeaf; leaf < child.endLeaf; ++leaf) {
+        isSame = isSame && HasSamePlace(leaves_[leaf].tree->LocalIso(),
+                                        leaves_[leaf].place);
+    }
+    if (isSame) {
+        child.tree->SetTreeBounds(child.turnedBounds);
+        for (std::size_t leaf = child.firstLeaf; leaf < child.endLeaf;
+             ++leaf) {
+            leaves_[leaf].tree->SetTreeBounds(leaves_[leaf].box);
+        }
+        return child.turnedBounds;
+    }
+    child.tree->UpdateBoundingBox(0);
+    child.place = child.tree->LocalIso();
+    child.turnedBounds = child.tree->Box();
+    child.turned = true;
+    for (std::size_t leaf = child.firstLeaf; leaf < child.endLeaf; ++leaf) {
+        leaves_[leaf].place = leaves_[leaf].tree->LocalIso();
+        leaves_[leaf].box = leaves_[leaf].tree->Box();
+    }
+    return child.turnedBounds;
 }
 
 void OptimizedCpuVehicleCollisionBoundsPlan::RefreshUnchecked(
         void) const noexcept {
+    isWaiting_ = false;
+    if (childCount_ == 0u) {
+        root_->UpdateBoundingBox(0);
+        return;
+    }
 #if FOREVERVALIDATOR_INLINE_X86_BINARY32
     VectorBox merged{};
     for (std::size_t childIndex = 0u;
@@ -289,25 +302,30 @@ void OptimizedCpuVehicleCollisionBoundsPlan::RefreshUnchecked(
          ++childIndex) {
         const Child &child = children_[childIndex];
         VectorBox childBounds;
-        if (child.tree->HasLocalTransform()) {
-            const GmIso4 &transform = child.tree->LocalIso();
-            if (!child.turned ||
-                !HasSameBits(transform.rotation, child.rotation)) {
-                child.rotation = transform.rotation;
-                TurnCertifiedBox(child.turnedBounds,
-                                 child.geometryBounds,
-                                 child.rotation);
-                child.turned = true;
-            }
-            const __m128 last = _mm_loadu_ps(&transform.rotation.basisZ.z);
-            childBounds = LoadBox(child.turnedBounds);
-            childBounds.center = _mm_add_ps(
-                    childBounds.center,
-                    _mm_shuffle_ps(last, last, _MM_SHUFFLE(0, 3, 2, 1)));
+        if (child.firstLeaf != child.endLeaf) {
+            // The body, which seldom moves in its car.
+            childBounds = LoadBox(BoxWithLeaves(child));
         } else {
-            childBounds = LoadBox(child.geometryBounds);
+            if (child.tree->HasLocalTransform()) {
+                const GmIso4 &transform = child.tree->LocalIso();
+                if (!child.turned ||
+                    !HasSameBits(transform.rotation, child.rotation)) {
+                    child.rotation = transform.rotation;
+                    TurnCertifiedBox(child.turnedBounds,
+                                     child.geometryBounds,
+                                     child.rotation);
+                    child.turned = true;
+                }
+                const __m128 last = _mm_loadu_ps(&transform.rotation.basisZ.z);
+                childBounds = LoadBox(child.turnedBounds);
+                childBounds.center = _mm_add_ps(
+                        childBounds.center,
+                        _mm_shuffle_ps(last, last, _MM_SHUFFLE(0, 3, 2, 1)));
+            } else {
+                childBounds = LoadBox(child.geometryBounds);
+            }
+            SetTreeBox(*child.tree, childBounds);
         }
-        SetTreeBox(*child.tree, childBounds);
         merged = childIndex == 0u ? childBounds
                                   : UniteBoxes(merged, childBounds);
     }
@@ -322,7 +340,9 @@ void OptimizedCpuVehicleCollisionBoundsPlan::RefreshUnchecked(
          ++childIndex) {
         const Child &child = children_[childIndex];
         GmBoxAligned childBounds;
-        if (child.tree->HasLocalTransform()) {
+        if (child.firstLeaf != child.endLeaf) {
+            childBounds = BoxWithLeaves(child);
+        } else if (child.tree->HasLocalTransform()) {
             TransformCertifiedBox(
                     childBounds, child.geometryBounds, child.tree->LocalIso());
         } else {
@@ -349,6 +369,9 @@ void OptimizedCpuVehicleCollisionBoundsPlan::RefreshUnchecked(
 void OptimizedCpuVehicleCollisionBoundsPlan::Clear(void) noexcept {
     root_ = nullptr;
     childCount_ = 0u;
+    ++revision_;
+    mayWait_ = false;
+    isWaiting_ = false;
 }
 
 }  // namespace forevervalidator::simulation

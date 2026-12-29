@@ -107,11 +107,23 @@ static_assert(offsetof(OptimizedCpuStaticMeshNearTriangle, plane) ==
 static_assert(offsetof(OptimizedCpuStaticMeshTrianglePlane, slack) ==
               3u * sizeof(float));
 
+// What the collision with a triangle takes, by its cell.
+struct alignas(64) OptimizedCpuStaticMeshPacketTriangle {
+    std::array<GmVec3, 3> vertices{};
+    // Shifted to where a contact has it.
+    u32 material = 0u;
+    // The cell's.
+    GmBoxAligned bounds{};
+};
+static_assert(sizeof(OptimizedCpuStaticMeshPacketTriangle) == 64u);
+
 struct OptimizedCpuStaticMeshTriangleHierarchyView {
     const GmMeshOctreeCell *cells = nullptr;
     // Each cell's parent (the root's is itself).
     const u32 *parents = nullptr;
     const OptimizedCpuStaticMeshPacketCell *packetCells = nullptr;
+    // As many as cells; those of cells without a triangle are empty.
+    const OptimizedCpuStaticMeshPacketTriangle *packetTriangles = nullptr;
     const OptimizedCpuStaticMeshPacketGroup *packetGroups = nullptr;
     std::size_t count = 0u;
     std::size_t packetGroupCount = 0u;
@@ -119,6 +131,9 @@ struct OptimizedCpuStaticMeshTriangleHierarchyView {
     // A box that meets a cell's by more than this meets those of all its
     // parents, too.
     float parentMargin = 0.0f;
+    // A box that holds a point of a triangle, farther inside than this, meets
+    // the boxes of the triangle's cell and of all its parents.
+    float pointMargin = 0.0f;
     // The largest slack of a triangle.
     float slack = 0.0f;
 };
@@ -183,6 +198,7 @@ public:
         result->cells = sourceCells_;
         result->parents = parentCells_.data();
         result->packetCells = packetCells_.data();
+        result->packetTriangles = packetTriangles_.data();
         result->packetGroups = packetGroups_.empty()
                 ? nullptr
                 : packetGroups_.data();
@@ -190,6 +206,7 @@ public:
         result->packetGroupCount = packetGroups_.size();
         result->maximumTraversalDepth = maximumTraversalDepth_;
         result->parentMargin = parentMargin_;
+        result->pointMargin = pointMargin_;
         result->slack = slack_;
         return true;
     }
@@ -210,9 +227,11 @@ private:
     std::size_t sourceCellCount_ = 0u;
     std::size_t maximumTraversalDepth_ = 0u;
     float parentMargin_ = 0.0f;
+    float pointMargin_ = 0.0f;
     float slack_ = 0.0f;
     std::vector<u32> parentCells_;
     std::vector<OptimizedCpuStaticMeshPacketCell> packetCells_;
+    std::vector<OptimizedCpuStaticMeshPacketTriangle> packetTriangles_;
     std::vector<OptimizedCpuStaticMeshPacketGroup> packetGroups_;
     std::vector<OptimizedCpuStaticMeshSiblingGroup> siblingGroups_;
     OptimizedCpuNearBoxTree nearTree_;

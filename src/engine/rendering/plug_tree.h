@@ -102,6 +102,8 @@ struct CPlugTree : CPlug {
     void SetUseLocation(int useLocation);
     void SetLocation(const GmIso4 &location);
     void SetTranslation(const GmVec3 &translation);
+    // For a tree whose location was set before and changes a little.
+    GmIso4 &LocationToMove(void) { return localIso; }
     virtual CPlugTree *GetPlugFromId(const CMwId &id);
     virtual CPlugTree *GetPlugFromModelId(const CMwId &modelId);
     CPlugTree *GetChildFromId(const CMwId &id) const;

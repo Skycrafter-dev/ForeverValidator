@@ -29,6 +29,7 @@ public:
     void OnWheelSurfaceUpdated(
             CSceneVehicleCar &car,
             CSceneVehicleCar::SSimulationWheel &wheel) override;
+    void OnWheelSurfacesUpdated(CSceneVehicleCar &car) override;
     bool PreservesVehicleDynamics(void) const noexcept override {
         return true;
     }

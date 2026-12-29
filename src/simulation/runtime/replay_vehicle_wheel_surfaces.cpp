@@ -174,6 +174,15 @@ void ReplayVehicleWheelSurfaces::OnWheelSurfaceUpdated(
     MarkWheelSurfaceUpdated(&car, &wheel);
 }
 
+void ReplayVehicleWheelSurfaces::OnWheelSurfacesUpdated(
+        CSceneVehicleCar &car) {
+    for (u32 index = 0u; index < car.WheelGetCount(); ++index) {
+        if (WheelSurfaceBinding *binding = BindingAt(index)) {
+            binding->movedByUpdateSurface = true;
+        }
+    }
+}
+
 ReplayVehicleWheelSurfaces::RuntimeClone
 ReplayVehicleWheelSurfaces::CaptureRuntimeClone() const {
     RuntimeClone clone;

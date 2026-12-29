@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
@@ -41,6 +42,7 @@ double PowerOfTwo(int exponent) {
 }
 
 double AtanUnit(double value) {
+    constexpr double SumTolerance = 1.0 / (std::uint64_t{1} << 55u);
     bool aroundOne = value > 0.4142135623730950488;
     double reduced = aroundOne ? (value - 1.0) / (value + 1.0) : value;
     const double square = reduced * reduced;
@@ -48,7 +50,12 @@ double AtanUnit(double value) {
     double result = reduced;
     for (unsigned termIndex = 1u; termIndex <= 24u; termIndex++) {
         power *= -square;
-        result += power / static_cast<double>(termIndex * 2u + 1u);
+        const double term = power / static_cast<double>(termIndex * 2u + 1u);
+        // Neither it nor the smaller ones after it can change the sum.
+        if (std::fabs(term) < std::fabs(result) * SumTolerance) {
+            break;
+        }
+        result += term;
     }
     return aroundOne ? kQuarterPi + result : result;
 }

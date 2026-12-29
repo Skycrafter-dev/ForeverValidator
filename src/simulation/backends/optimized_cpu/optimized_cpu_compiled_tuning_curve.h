@@ -55,6 +55,19 @@ public:
         const float blend = (input - current_.position) / current_.span;
         return (1.0f - blend) * current_.value + blend * current_.nextValue;
     }
+    // The line that Evaluate reads for the inputs above one bound and up to
+    // another one, as (1 - b) * value + b * nextValue with
+    // b = (input - position) / span. No input is in the piece of an input that
+    // has none.
+    struct Piece {
+        float above;
+        float upTo;
+        float position;
+        float span;
+        float value;
+        float nextValue;
+    };
+    float Evaluate(float input, Piece &piece) const noexcept;
     FV_CURVE_INLINE float EvaluateSpeed(float speed) const noexcept {
         return Evaluate(ConvertSpeedToKmh(speed));
     }

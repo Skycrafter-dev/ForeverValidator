@@ -22,6 +22,8 @@
 // whose end is hard to foresee.
 struct OptimizedCpuPacketMaskLanes {
     std::uint8_t lanes[256u][8u];
+    // The bit of each of them.
+    std::uint8_t bits[256u][8u];
     std::uint8_t counts[256u];
 };
 
@@ -30,6 +32,8 @@ constexpr OptimizedCpuPacketMaskLanes MakeOptimizedCpuPacketMaskLanes(void) {
     for (unsigned int mask = 0u; mask < 256u; ++mask) {
         for (std::uint8_t lane = 0u; lane < 8u; ++lane) {
             if ((mask & (1u << lane)) != 0u) {
+                table.bits[mask][table.counts[mask]] =
+                        static_cast<std::uint8_t>(1u << lane);
                 table.lanes[mask][table.counts[mask]++] = lane;
             }
         }
@@ -80,6 +84,17 @@ FV_PACKET_AVX_INLINE __m256i cmpgt_epi32(__m256i left, __m256i right) {
                 _mm_cmpgt_epi32(high_half(left), high_half(right)));
 }
 
+FV_PACKET_AVX_INLINE __m256i subs_epi16(__m256i left, __m256i right) {
+    return join(_mm_subs_epi16(low_half(left), low_half(right)),
+                _mm_subs_epi16(high_half(left), high_half(right)));
+}
+
+template <int Count>
+FV_PACKET_AVX_INLINE __m256i slli_epi32(__m256i value) {
+    return join(_mm_slli_epi32(low_half(value), Count),
+                _mm_slli_epi32(high_half(value), Count));
+}
+
 template <int Count>
 FV_PACKET_AVX_INLINE __m256i srli_epi32(__m256i value) {
     return join(_mm_srli_epi32(low_half(value), Count),
@@ -95,6 +110,15 @@ FV_PACKET_AVX_INLINE __m256i srai_epi32(__m256i value) {
 FV_PACKET_AVX_INLINE int movemask_epi8(__m256i value) {
     return static_cast<int>(static_cast<std::uint32_t>(_mm_movemask_epi8(low_half(value))) |
                             (static_cast<std::uint32_t>(_mm_movemask_epi8(high_half(value))) << 16u));
+}
+
+// Eight bytes as integers.
+FV_PACKET_AVX_INLINE __m256i lanes_epi32(const std::uint64_t &bytes) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i words = _mm_unpacklo_epi8(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i *>(&bytes)), zero);
+    return join(_mm_unpacklo_epi16(words, zero),
+                _mm_unpackhi_epi16(words, zero));
 }
 
 // AVX2's vpermps: the values of these lanes.
@@ -191,6 +215,10 @@ FV_PACKET_SSE2_INLINE F8 load_ps(const float *values) {
     return {_mm_load_ps(values), _mm_load_ps(values + 4)};
 }
 
+FV_PACKET_SSE2_INLINE F8 loadu_ps(const float *values) {
+    return {_mm_loadu_ps(values), _mm_loadu_ps(values + 4)};
+}
+
 FV_PACKET_SSE2_INLINE void store_ps(float *values, F8 value) {
     _mm_store_ps(values, value.low);
     _mm_store_ps(values + 4, value.high);
@@ -215,6 +243,45 @@ FV_PACKET_SSE2_INLINE __m128 castps256_ps128(F8 value) {
 
 FV_PACKET_SSE2_INLINE F8 join_ps(__m128 low, __m128 high) {
     return {low, high};
+}
+
+// Four values at each of two places.
+FV_PACKET_SSE2_INLINE F8 loadu2_ps(const float *low, const float *high) {
+    return {_mm_loadu_ps(low), _mm_loadu_ps(high)};
+}
+
+FV_PACKET_SSE2_INLINE void storeu2_ps(float *low, float *high, F8 value) {
+    _mm_storeu_ps(low, value.low);
+    _mm_storeu_ps(high, value.high);
+}
+
+FV_PACKET_SSE2_INLINE F8 unpacklo_ps(F8 left, F8 right) {
+    return {_mm_unpacklo_ps(left.low, right.low),
+            _mm_unpacklo_ps(left.high, right.high)};
+}
+
+FV_PACKET_SSE2_INLINE F8 unpackhi_ps(F8 left, F8 right) {
+    return {_mm_unpackhi_ps(left.low, right.low),
+            _mm_unpackhi_ps(left.high, right.high)};
+}
+
+// The first or the last two values of each half, left's before right's.
+FV_PACKET_SSE2_INLINE F8 movelh_ps(F8 left, F8 right) {
+    return {_mm_movelh_ps(left.low, right.low),
+            _mm_movelh_ps(left.high, right.high)};
+}
+
+FV_PACKET_SSE2_INLINE F8 movehl_ps(F8 left, F8 right) {
+    return {_mm_movehl_ps(right.low, left.low),
+            _mm_movehl_ps(right.high, left.high)};
+}
+
+// Eight bytes as integers.
+FV_PACKET_SSE2_INLINE I8 lanes_epi32(const std::uint64_t &bytes) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i words = _mm_unpacklo_epi8(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i *>(&bytes)), zero);
+    return {_mm_unpacklo_epi16(words, zero), _mm_unpackhi_epi16(words, zero)};
 }
 
 // AVX2's vpermps: the values of these lanes.
@@ -336,6 +403,19 @@ FV_PACKET_SSE2_INLINE I8 cmpeq_epi32(I8 left, I8 right) {
 
 FV_PACKET_SSE2_INLINE I8 cmpgt_epi32(I8 left, I8 right) {
     return {_mm_cmpgt_epi32(left.low, right.low), _mm_cmpgt_epi32(left.high, right.high)};
+}
+
+FV_PACKET_SSE2_INLINE I8 cvtps_epi32(F8 value) {
+    return {_mm_cvtps_epi32(value.low), _mm_cvtps_epi32(value.high)};
+}
+
+FV_PACKET_SSE2_INLINE I8 subs_epi16(I8 left, I8 right) {
+    return {_mm_subs_epi16(left.low, right.low), _mm_subs_epi16(left.high, right.high)};
+}
+
+template <int Count>
+FV_PACKET_SSE2_INLINE I8 slli_epi32(I8 value) {
+    return {_mm_slli_epi32(value.low, Count), _mm_slli_epi32(value.high, Count)};
 }
 
 template <int Count>

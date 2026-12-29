@@ -108,6 +108,7 @@ void ReplayVehicleSimulation::InstallActiveTuning() {
 
 void ReplayVehicleSimulation::PrepareRaceClips(const RaceClipPlan &plan) {
   scripts_.reset();
+  scriptTuning_.reset();
   for (const std::unique_ptr<Vehicle> &vehicle : vehicles_) {
     vehicle->car.SetContactObserver(nullptr);
   }
@@ -290,12 +291,18 @@ void ReplayVehicleSimulation::InstallScriptTuning(std::uint32_t setup) {
     vehicle_->tuningContainer.SetActiveTuning(TuningOf(setup));
     return;
   }
+  if (scriptTuning_ != nullptr &&
+      scriptTuningNumber_ == scripts_->TuningNumber()) {
+    vehicle_->tuningContainer.SetActiveTuning(scriptTuning_->tuning);
+    return;
+  }
   auto tuning = std::make_unique<ClipTuning>();
   tuning->tuning.ResetToDefaults();
   tuning->unusedStruct.ResetSimulationState();
   tuning->installation.Install(*written, tuning->tuning, tuning->unusedStruct);
   vehicle_->tuningContainer.SetActiveTuning(tuning->tuning);
   scriptTuning_ = std::move(tuning);
+  scriptTuningNumber_ = scripts_->TuningNumber();
 }
 
 bool ReplayVehicleSimulation::RunAction(std::uint32_t action,

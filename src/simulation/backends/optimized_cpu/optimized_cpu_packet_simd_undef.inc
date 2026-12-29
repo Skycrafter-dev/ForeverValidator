@@ -2,6 +2,7 @@
 
 #undef V4_blend_ps
 #undef V4_cmp_ps
+#undef V4_fmadd_ps
 #undef V8F
 #undef V8I
 #undef V8_add_ps
@@ -17,10 +18,23 @@
 #undef V8_cmpeq_epi32
 #undef V8_cmpgt_epi32
 #undef V8_div_ps
+#undef V8_fmadd_ps
+#undef V8_fmsub_ps
+#undef V8_fnmadd_ps
+#undef V8_cvtps_epi32
+#undef V8_subs_epi16
+#undef V8_slli_epi32
 #undef V8_join_ps
+#undef V8_lanes_epi32
 #undef V8_load_ps
+#undef V8_loadu2_ps
+#undef V8_loadu_ps
+#undef V8_low_ps
+#undef V8_high_ps
 #undef V8_max_ps
 #undef V8_min_ps
+#undef V8_movehl_ps
+#undef V8_movelh_ps
 #undef V8_movemask_epi8
 #undef V8_movemask_ps
 #undef V8_mul_ps
@@ -38,6 +52,9 @@
 #undef V8_srai_epi32
 #undef V8_srli_epi32
 #undef V8_store_ps
+#undef V8_storeu2_ps
 #undef V8_storeu_ps
 #undef V8_sub_ps
+#undef V8_unpackhi_ps
+#undef V8_unpacklo_ps
 #undef V8_xor_ps

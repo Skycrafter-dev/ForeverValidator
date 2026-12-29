@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -25,27 +26,41 @@ constexpr float OptimizedCpuNearRotationTolerance = 1.0e-5f;
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd.h"
 
 namespace near_avx2 {
+#define FV_PACKET_WIDENS_BYTES
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2")))
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
+#undef FV_PACKET_LAMBDA
 #undef FV_PACKET_TARGET
+#undef FV_PACKET_WIDENS_BYTES
 }  // namespace near_avx2
 
+// Every processor with AVX-512 has FMA and POPCNT.
 namespace near_avx512 {
-#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
-#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,avx512vl,avx512dq")))
+#define FV_PACKET_FUSED
+#define FV_PACKET_MASKS
+#define FV_PACKET_WIDENS_BYTES
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
+#define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx2,fma,popcnt,avx512vl,avx512dq")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
+#undef FV_PACKET_LAMBDA
 #undef FV_PACKET_TARGET
+#undef FV_PACKET_FUSED
+#undef FV_PACKET_MASKS
+#undef FV_PACKET_WIDENS_BYTES
 }  // namespace near_avx512
 
 namespace near_avx {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("avx")))
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("avx")))
 #define FV_PACKET_AVX_INTEGERS
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
@@ -53,16 +68,19 @@ namespace near_avx {
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_AVX_INTEGERS
 #undef FV_PACKET_INLINE
+#undef FV_PACKET_LAMBDA
 #undef FV_PACKET_TARGET
 }  // namespace near_avx
 
 namespace near_sse2 {
 #define FV_PACKET_INLINE inline __attribute__((always_inline, target("sse2")))
+#define FV_PACKET_LAMBDA __attribute__((always_inline, target("sse2")))
 #define FV_PACKET_TARGET __attribute__((hot, noinline, target("sse2")))
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_sse2.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles_kernel.inc"
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
 #undef FV_PACKET_INLINE
+#undef FV_PACKET_LAMBDA
 #undef FV_PACKET_TARGET
 }  // namespace near_sse2
 
@@ -70,33 +88,28 @@ namespace near_sse2 {
 
 #if FV_NEAR_HAS_X86_PACKET
 
-void PlaceMeshTriangles(
-        const GmIso4 &meshIso,
-        const OptimizedCpuStaticMeshNearTriangle *triangles,
-        const u32 *numbers,
-        std::size_t count,
-        u32 recordIndex,
-        const OptimizedCpuNearMargins &margins,
-        const GmVec3 &regionMinimum,
-        const GmVec3 &regionMaximum,
-        OptimizedCpuNearTriangleSet::Addition *addition) noexcept {
-    const auto place = [&] {
-        switch (OptimizedCpuPacketIsaInUse()) {
-        case OptimizedCpuPacketIsa::Avx512:
-            return near_avx512::PlaceMeshTriangles;
-        case OptimizedCpuPacketIsa::Avx2:
-            return near_avx2::PlaceMeshTriangles;
-        case OptimizedCpuPacketIsa::Avx:
-            return near_avx::PlaceMeshTriangles;
-        case OptimizedCpuPacketIsa::Sse2:
-        case OptimizedCpuPacketIsa::Scalar:
-            break;
-        }
-        return near_sse2::PlaceMeshTriangles;
-    }();
-    place(meshIso, triangles, numbers, count, recordIndex, margins,
-          regionMinimum, regionMaximum, addition);
+// The search calls one of these for each instruction set.
+template <typename Function>
+Function *NearForSetInUse(Function *avx512,
+                          Function *avx2,
+                          Function *avx,
+                          Function *sse2) noexcept {
+    switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return avx512;
+    case OptimizedCpuPacketIsa::Avx2:
+        return avx2;
+    case OptimizedCpuPacketIsa::Avx:
+        return avx;
+    case OptimizedCpuPacketIsa::Sse2:
+    case OptimizedCpuPacketIsa::Scalar:
+        break;
+    }
+    return sse2;
 }
+#define FV_NEAR_FOR_SET_IN_USE(function)                         \
+    NearForSetInUse(near_avx512::function, near_avx2::function,  \
+                    near_avx::function, near_sse2::function)
 #endif
 
 }  // namespace
@@ -112,23 +125,8 @@ std::size_t FindOptimizedCpuNearBoxes(
     if (numbers->size() < room) {
         numbers->resize(room);
     }
-    u32 *const place = numbers->data();
-    switch (OptimizedCpuPacketIsaInUse()) {
-    case OptimizedCpuPacketIsa::Avx512:
-        return near_avx512::FindNearBoxes(
-                tree, query, needleHalfExtents, targets, place);
-    case OptimizedCpuPacketIsa::Avx2:
-        return near_avx2::FindNearBoxes(
-                tree, query, needleHalfExtents, targets, place);
-    case OptimizedCpuPacketIsa::Avx:
-        return near_avx::FindNearBoxes(
-                tree, query, needleHalfExtents, targets, place);
-    case OptimizedCpuPacketIsa::Sse2:
-    case OptimizedCpuPacketIsa::Scalar:
-        break;
-    }
-    return near_sse2::FindNearBoxes(
-            tree, query, needleHalfExtents, targets, place);
+    return FV_NEAR_FOR_SET_IN_USE(FindNearBoxes)(
+            tree, query, needleHalfExtents, targets, numbers->data());
 #else
     (void)tree;
     (void)query;
@@ -141,17 +139,25 @@ std::size_t FindOptimizedCpuNearBoxes(
 
 void OptimizedCpuNearTriangleSet::Clear(void) noexcept {
     available_ = false;
-    size_ = 0u;
-    meshes_.clear();
+    found_.size = 0u;
 }
 
 void OptimizedCpuNearTriangleSet::Reset(
         const GmVec3 &minimum, const GmVec3 &maximum) noexcept {
-    size_ = 0u;
-    meshes_.clear();
     minimum_ = minimum;
     maximum_ = maximum;
     available_ = true;
+    found_.size = 0u;
+    const float lowest[3u] = {minimum.x, minimum.y, minimum.z};
+    const float highest[3u] = {maximum.x, maximum.y, maximum.z};
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        const float middle = (lowest[axis] + highest[axis]) * 0.5f;
+        const float half =
+                std::max(highest[axis] - middle, middle - lowest[axis]);
+        found_.middle[axis] = middle;
+        found_.steps[axis] =
+                OptimizedCpuNearFaces::FarthestStep / std::max(half, 0.01f);
+    }
 }
 
 bool OptimizedCpuNearTriangleSet::Covers(
@@ -162,75 +168,65 @@ bool OptimizedCpuNearTriangleSet::Covers(
            minimum.z >= minimum_.z && maximum.z <= maximum_.z;
 }
 
-OptimizedCpuNearTriangle OptimizedCpuNearTriangleSet::At(
-        std::size_t index) const noexcept {
-    const auto vector = [&](Row x, Row y, Row z) {
-        return GmVec3{Values(x)[index], Values(y)[index], Values(z)[index]};
-    };
-    OptimizedCpuNearTriangle result;
-    result.minimum = vector(MinimumX, MinimumY, MinimumZ);
-    result.maximum = vector(MaximumX, MaximumY, MaximumZ);
-    result.normal = vector(NormalX, NormalY, NormalZ);
-    result.distance = Values(Distance)[index];
-    result.margin = Values(Margin)[index];
-    result.recordIndex = recordIndices_[index];
-    result.cellIndex = cellIndices_[index];
-    return result;
-}
-
 void OptimizedCpuNearTriangleSet::MakeRoomFor(std::size_t count) {
-    // Eight more for what is written at once, and eight that nothing meets.
-    const std::size_t needed = size_ + count + 16u;
-    if (needed <= room_) {
+    // Eight more for what is written at once; the search looks at 64 at once.
+    const std::size_t needed = found_.size + count + 8u;
+    if (needed <= found_.room) {
         return;
     }
-    const std::size_t room = (std::max(needed, 2u * room_) + 7u) / 8u * 8u;
-    std::vector<EightValues> values(room / 8u * RowCount);
-    for (std::size_t row = 0u; row < RowCount; ++row) {
-        std::copy_n(ValuesOf(values_, room_, row), size_,
-                    reinterpret_cast<float *>(values.data()) + room * row);
+    const std::size_t room =
+            (std::max(needed, 2u * found_.room) + 63u) / 64u * 64u;
+    std::vector<OptimizedCpuNearFaces::SixtyFourEnds> scan(room / 64u * 6u);
+    for (std::size_t row = 0u; row < 6u && found_.size != 0u; ++row) {
+        std::copy_n(found_.ScanEnds(row), found_.size,
+                    scan.data()->data() + room * row);
     }
-    recordIndices_.resize(room);
-    cellIndices_.resize(room);
-    numbers_.resize(room);
-    edgesAreMade_.resize(room);
-    edges_.resize(room);
-    values_ = std::move(values);
-    room_ = room;
+    found_.faces.resize(room);
+    found_.scan = std::move(scan);
+    found_.room = room;
 }
 
 void OptimizedCpuNearTriangleSet::Close(void) noexcept {
-    std::fill_n(PlaceIn(MinimumX), 8u, std::numeric_limits<float>::infinity());
+    // Nothing meets the places after the last, as far as the search looks.
+    std::fill(found_.ScanEnds(0u) + found_.size,
+              found_.ScanEnds(0u) + (found_.size + 31u) / 32u * 32u,
+              static_cast<std::int8_t>(OptimizedCpuNearFaces::EmptyEnds >> 24));
 }
 
-OptimizedCpuNearTriangleSet::Source OptimizedCpuNearTriangleSet::SourceOf(
-        std::size_t index) const noexcept {
-    const u32 recordIndex = recordIndices_[index];
-    const AddedMesh *mesh = &meshes_.back();
-    while (mesh->recordIndex != recordIndex) {
-        --mesh;
-    }
-    return {&mesh->iso, &mesh->triangles[numbers_[index]]};
-}
-
-void OptimizedCpuNearTriangleSet::Add(
-        const OptimizedCpuNearTriangle &triangle) {
+void OptimizedCpuNearTriangleSet::AddRecord(
+        const GmBoxAligned &bounds, const GmVec3 &room, u32 recordIndex) {
     MakeRoomFor(1u);
-    const auto put = [&](Row x, const GmVec3 &value) {
-        *PlaceIn(x) = value.x;
-        *PlaceIn(x + 1u) = value.y;
-        *PlaceIn(x + 2u) = value.z;
-    };
-    put(MinimumX, triangle.minimum);
-    put(MaximumX, triangle.maximum);
-    put(NormalX, triangle.normal);
-    *PlaceIn(Distance) = triangle.distance;
-    *PlaceIn(Margin) = triangle.margin;
-    recordIndices_[size_] = triangle.recordIndex;
-    cellIndices_[size_] = triangle.cellIndex;
-    edgesAreMade_[size_] = 1u;
-    edges_[size_] = {};
-    ++size_;
+    OptimizedCpuNearFace &face = found_.faces[found_.size];
+    // It has no plane and no edges: every lane that meets the box may touch it.
+    face = {};
+    face.recordIndex = recordIndex;
+    face.cellIndex = OptimizedCpuNearFace::WholeRecord;
+    face.behind = OptimizedCpuNearFaces::BehindEverything;
+    const float centers[3u] = {
+        bounds.center.x, bounds.center.y, bounds.center.z};
+    const float halves[3u] = {bounds.halfExtents.x + room.x,
+                              bounds.halfExtents.y + room.y,
+                              bounds.halfExtents.z + room.z};
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        // Outward by more than the roundings of both sides.
+        const auto end = [&](float distance) {
+            const float steps = distance * found_.steps[axis];
+            return static_cast<std::int32_t>(
+                    steps > -32000.0f ? std::min(steps, 32700.0f)
+                                      : -32000.0f) - 3;
+        };
+        const float middle = found_.middle[axis];
+        const std::int32_t lower = end((centers[axis] - halves[axis]) - middle);
+        const std::int32_t upper = end(middle - (centers[axis] + halves[axis]));
+        face.ends[axis] = static_cast<std::int32_t>(
+                (static_cast<std::uint32_t>(lower) & 0xffffu) |
+                (static_cast<std::uint32_t>(upper) << 16u));
+        found_.ScanEnds(axis)[found_.size] =
+                static_cast<std::int8_t>(lower >> 8);
+        found_.ScanEnds(axis + 3u)[found_.size] =
+                static_cast<std::int8_t>(upper >> 8);
+    }
+    ++found_.size;
     Close();
 }
 
@@ -238,18 +234,7 @@ bool PrepareOptimizedCpuNearLanes(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         OptimizedCpuNearLanes *lanes) noexcept {
 #if FV_NEAR_HAS_X86_PACKET
-    switch (OptimizedCpuPacketIsaInUse()) {
-    case OptimizedCpuPacketIsa::Avx512:
-        return near_avx512::PrepareNearLanes(prepared, lanes);
-    case OptimizedCpuPacketIsa::Avx2:
-        return near_avx2::PrepareNearLanes(prepared, lanes);
-    case OptimizedCpuPacketIsa::Avx:
-        return near_avx::PrepareNearLanes(prepared, lanes);
-    case OptimizedCpuPacketIsa::Sse2:
-    case OptimizedCpuPacketIsa::Scalar:
-        break;
-    }
-    return near_sse2::PrepareNearLanes(prepared, lanes);
+    return FV_NEAR_FOR_SET_IN_USE(PrepareNearLanes)(prepared, lanes);
 #else
     (void)prepared;
     (void)lanes;
@@ -257,30 +242,32 @@ bool PrepareOptimizedCpuNearLanes(
 #endif
 }
 
+bool PlaceOptimizedCpuNearStar(
+        OptimizedCpuNearStar *star,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept {
+#if FV_NEAR_HAS_X86_PACKET
+    return FV_NEAR_FOR_SET_IN_USE(PlaceNearStar)(star, prepared, lanes);
+#else
+    (void)star;
+    (void)prepared;
+    (void)lanes;
+    return false;
+#endif
+}
+
 std::size_t FindOptimizedCpuNearContacts(
-        OptimizedCpuNearTriangleSet &set,
+        const OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
-        u32 *triangleIndices,
         OptimizedCpuPacketTriangle *contacts) noexcept {
 #if FV_NEAR_HAS_X86_PACKET
-    switch (OptimizedCpuPacketIsaInUse()) {
-    case OptimizedCpuPacketIsa::Avx512:
-        return near_avx512::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
-    case OptimizedCpuPacketIsa::Avx2:
-        return near_avx2::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
-    case OptimizedCpuPacketIsa::Avx:
-        return near_avx::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
-    case OptimizedCpuPacketIsa::Sse2:
-    case OptimizedCpuPacketIsa::Scalar:
-        break;
-    }
-    return near_sse2::FindNearContacts(set, prepared, lanes, triangleIndices, contacts);
+    return FV_NEAR_FOR_SET_IN_USE(FindNearContacts)(
+            set.Faces(), prepared, lanes, contacts);
 #else
     (void)set;
     (void)prepared;
     (void)lanes;
-    (void)triangleIndices;
     (void)contacts;
     return 0u;
 #endif
@@ -317,28 +304,6 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
     return margins;
 }
 
-OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
-        const GmBoxAligned &bounds,
-        const GmVec3 &room,
-        u32 recordIndex) noexcept {
-    OptimizedCpuNearTriangle result;
-    result.minimum = {
-        bounds.center.x - bounds.halfExtents.x - room.x,
-        bounds.center.y - bounds.halfExtents.y - room.y,
-        bounds.center.z - bounds.halfExtents.z - room.z,
-    };
-    result.maximum = {
-        bounds.center.x + bounds.halfExtents.x + room.x,
-        bounds.center.y + bounds.halfExtents.y + room.y,
-        bounds.center.z + bounds.halfExtents.z + room.z,
-    };
-    // It has no plane: every lane that meets the box may touch it.
-    result.margin = 1.0e6f;
-    result.recordIndex = recordIndex;
-    result.cellIndex = OptimizedCpuNearTriangle::WholeRecord;
-    return result;
-}
-
 void OptimizedCpuNearTriangleSet::AddMesh(
         u32 recordIndex,
         const OptimizedCpuCertifiedStaticMeshPacket &mesh,
@@ -355,20 +320,9 @@ void OptimizedCpuNearTriangleSet::AddMesh(
         return;
     }
     MakeRoomFor(count);
-    meshes_.push_back({recordIndex, mesh.meshIso, triangles});
-    Addition addition;
-    for (std::size_t row = 0u; row < RowCount; ++row) {
-        addition.values[row] = PlaceIn(row);
-    }
-    addition.recordIndices = recordIndices_.data() + size_;
-    addition.cellIndices = cellIndices_.data() + size_;
-    addition.numbers = numbers_.data() + size_;
-    addition.count = 0u;
-    PlaceMeshTriangles(mesh.meshIso, triangles, meshNumbers_.data(), count,
-                       recordIndex, margins,
-                       minimum_, maximum_, &addition);
-    std::fill_n(edgesAreMade_.data() + size_, addition.count, std::uint8_t{0u});
-    size_ += addition.count;
+    FV_NEAR_FOR_SET_IN_USE(AddNearTriangles)(
+            mesh.meshIso, triangles, meshNumbers_.data(), count, recordIndex,
+            margins, &found_);
     Close();
 #else
     (void)recordIndex;
@@ -379,4 +333,5 @@ void OptimizedCpuNearTriangleSet::AddMesh(
 #endif
 }
 
+#undef FV_NEAR_FOR_SET_IN_USE
 #undef FV_NEAR_HAS_X86_PACKET

@@ -64,7 +64,14 @@ struct RaceClipPlan {
     GmInt3 cellCount{0, 0, 0};
     std::vector<std::int32_t> clipAtCell;
 
+    // A ball around a trigger's box, somewhat larger than it.
+    struct BoxReach {
+        GmVec3 center{0.0f, 0.0f, 0.0f};
+        float radiusSquared = 0.0f;
+    };
+
     std::vector<RaceTriggerBox> boxes;
+    std::vector<BoxReach> boxReaches;  // for each of them
     std::vector<std::uint32_t> boxGroups;
     std::vector<RaceTriggerGroup> groups;
     // The point of the car that has to be in a box: this far above its origin.
@@ -103,6 +110,8 @@ struct RaceClipPlan {
     bool resetsBeforeRespawn = false;
     RaceClipTables Tables() const;
     std::int32_t ClipAt(const GmVec3 &position) const;
+    // False if no trigger's box holds the point.
+    bool IsNearBox(const GmVec3 &point) const;
 
     // The end of a race tick. Changes the car's body; the caller does what
     // else has to be done to the car.

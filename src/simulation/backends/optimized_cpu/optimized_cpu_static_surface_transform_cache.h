@@ -11,6 +11,7 @@
 #include "engine/core/cmw_nod.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/geometry/plug_surface.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_car_tick.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
@@ -87,11 +88,19 @@ public:
         return directLaneStar_;
     }
 
+    // Whether every shape hangs below the root or below one that does, the
+    // body: so are all cars but Stadium's, whose shapes all hang below the
+    // root. The root itself has none, and each of the others has a place.
+    bool IsBodyAndLeaves(void) const noexcept { return bodyAndLeaves_; }
+    // The node of the body, or the root if nothing hangs below another shape.
+    std::size_t BodyNodeIndex(void) const noexcept { return bodyNode_; }
+
 private:
     bool TryAppendTree(const CPlugTree &tree,
                        std::uint8_t parentNodeIndex,
                        u32 *nextTemporalSlotOrdinal) noexcept;
     bool HasDirectLaneStarTopology(void) const noexcept;
+    void FindBodyAndLeaves(void) noexcept;
 
     const CPlugTree *sourceRoot_ = nullptr;
     std::array<Node, MaxNodeCount> nodes_{};
@@ -102,6 +111,8 @@ private:
     std::size_t operationCount_ = 0u;
     std::uint32_t sphereLanes_ = 0u;
     bool directLaneStar_ = false;
+    bool bodyAndLeaves_ = false;
+    std::uint8_t bodyNode_ = 0u;
 };
 
 class OptimizedCpuStaticSurfaceTransformGroup {
@@ -172,6 +183,9 @@ public:
             NearContacts *result) const noexcept;
     bool WholeTreeBoundsOverlapAnySurface(
             const GmBoxAligned &movingBounds) const noexcept;
+    // The part of it that does not depend on the place.
+    bool BroadPhaseArithmeticIsBoundedFor(
+            const CPlugTree &movingTree) const noexcept;
     bool BroadPhaseArithmeticIsBoundedFor(
             const CPlugTree &movingTree,
             const GmIso4 &movingIso) const noexcept;
@@ -236,7 +250,7 @@ private:
     // The largest OptimizedCpuNearLanes::boxReach that they are for.
     mutable float nearBoxReach_ = 0.0f;
     mutable GmVec3 lastPacketCorner_{};
-    mutable std::vector<u32> nearIndices_;
+    mutable std::vector<u32> nearRecords_;
     mutable std::vector<OptimizedCpuPacketTriangle> nearContacts_;
 };
 
@@ -302,6 +316,11 @@ public:
     // One to eight ellipsoids and spheres.
     const OptimizedCpuMovingEllipsoidPacketPlan *MovingShapesPlanFor(
             const CPlugTree &movingTree) const noexcept;
+    // The same, made anew if the last one was for another tree, whose plan is
+    // gone then. The boxes of the tree are up to date.
+    const OptimizedCpuMovingEllipsoidPacketPlan *MakeMovingShapesPlanFor(
+            const CPlugTree &movingTree) const noexcept;
+    OptimizedCpuCarTick &CarTick(void) const noexcept { return carTick_; }
 
 private:
     const CHmsCollisionManagerSZone *sourceZone_ = nullptr;
@@ -311,7 +330,8 @@ private:
                CHmsCollisionManager_GroupCount> groups_{};
     OptimizedCpuMeshSidecars triangleSidecars_;
     std::vector<const GmSurfMesh *> unavailableTriangleSidecarMeshes_;
-    OptimizedCpuMovingEllipsoidPacketPlan movingEllipsoidPacketPlan_;
+    mutable OptimizedCpuMovingEllipsoidPacketPlan movingEllipsoidPacketPlan_;
+    mutable OptimizedCpuCarTick carTick_;
 };
 
 // Focused differential hook for the fixed-width direct-star collector. This

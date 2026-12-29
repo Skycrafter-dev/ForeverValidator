@@ -18,6 +18,7 @@ struct CHmsCorpus;
 namespace forevervalidator::simulation {
 
 struct OptimizedCpuCompiledVehicleTuning;
+struct OptimizedCpuFlatCar;
 
 // What a step does to the wheels that only the end of the tick shows: the next
 // step would do it again. The last step of a tick does it for all of them.
@@ -90,6 +91,35 @@ public:
         lateWheels_.sizeMayChange = mayChange;
     }
 
+    // The bounds of the car's tree in a tick whose steps keep to this path and
+    // that no script interrupts, or null.
+    const OptimizedCpuVehicleCollisionBoundsPlan *BoundsOfTick(
+            void) const noexcept {
+        return scripts_.calls == nullptr && tickCorpus_ != nullptr &&
+                       collisionBoundsPlan_.IsFor(collisionTree_)
+                ? &collisionBoundsPlan_
+                : nullptr;
+    }
+    bool SizeMayChange(void) const noexcept {
+        return lateWheels_.sizeMayChange;
+    }
+    CHmsCorpus *TickCorpus(void) const noexcept { return tickCorpus_; }
+    // Whether nothing changes what the car is made of while the race runs.
+    void SetCarStaysTheSame(bool staysTheSame) noexcept {
+        carStaysTheSame_ = staysTheSame;
+    }
+    OptimizedCpuFlatCar &FlatCar(void) noexcept { return *flatCar_; }
+    // Brings the car's objects up to date. Its block goes on from there until
+    // the next BeginTick.
+    void StoreCar(void);
+    // What the steps left of the car that is only looked at: works it out, or
+    // forgets it because the car gets another state.
+    void SettleCar(void);
+    bool HasCarView(void) const noexcept;
+    void DiscardCarView(void) noexcept;
+    // Lets it wait while the car is in another state, and brings it back.
+    void SwapCarView(void) noexcept;
+
     bool IsTickEligible(void) const noexcept { return tickEligible_; }
     bool WouldUseSpecializationFor(
             const CHmsItem *item) const noexcept;
@@ -104,6 +134,8 @@ public:
     void FinishWheels(void);
 
 private:
+    friend struct OptimizedCpuFlatCar;
+
     bool CompileTuning(CSceneVehicleCar &car,
                        const CSceneVehicleCarTuning &tuning) noexcept;
     void BeginAfterScripts(const CHmsCorpus &corpus);
@@ -129,8 +161,10 @@ private:
     std::uint32_t scriptCalls_ = 0u;
     OptimizedCpuVehicleTickBody tickBody_;
     // The car's corpus in a tick that takes this path.
-    const CHmsCorpus *tickCorpus_ = nullptr;
+    CHmsCorpus *tickCorpus_ = nullptr;
     OptimizedCpuVehicleLateWheels lateWheels_;
+    std::unique_ptr<OptimizedCpuFlatCar> flatCar_;
+    bool carStaysTheSame_ = false;
 };
 
 }  // namespace forevervalidator::simulation

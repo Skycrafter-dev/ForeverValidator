@@ -193,6 +193,18 @@ void CSceneVehicleCar::AfterContacts() {
   UpdateMaterialFeedback();
 }
 
+void CSceneVehicleCar::AfterUnseenContacts() {
+  GmVec3 linearSpeed;
+  HmsItem()->GetLinearSpeed(linearSpeed);
+  frameHistory.physicsCurrent.forwardSpeed = linearSpeed.z;
+  if (contacts.bodyContactCount != 0) {
+    // A tick without a body contact keeps bodyContactZPositive.
+    UpdateBodyContactSnapshot();
+  }
+  ResetContactAccumulators();
+  UpdateMaterialFeedback();
+}
+
 void CSceneVehicleCar::ComputeVehicleGroundMaterialVals(
     CSceneVehicleMaterial::SBlendableVals &out, int &hasMaterial) {
   hasMaterial = 0;

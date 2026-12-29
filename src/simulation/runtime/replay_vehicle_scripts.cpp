@@ -397,7 +397,8 @@ ReplayVehicleScripts::Tuning(std::uint32_t setup) {
     const scripts::ScriptFacts &facts = plan_.scripts->facts;
     const std::uint32_t *values =
             Host(facts.tunings - facts.hostMemory);
-    std::vector<std::uint32_t> of{setup, changed};
+    std::vector<std::uint32_t> &of = nextTuningOf_;
+    of.assign({setup, changed});
     for (std::uint32_t index = 0u; index < facts.tuningCount; ++index) {
         const bool own = (changed >> index & 1u) != 0u;
         of.push_back(own ? values[index] : 0u);
@@ -424,7 +425,8 @@ ReplayVehicleScripts::Tuning(std::uint32_t setup) {
             *TuningCurve(offsets[index], tuning_) = Curve(values[index]);
         }
     }
-    tuningOf_ = std::move(of);
+    tuningOf_.swap(of);
+    ++tuningNumber_;
     return &tuning_;
 }
 

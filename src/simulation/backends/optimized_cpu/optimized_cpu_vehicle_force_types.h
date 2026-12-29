@@ -327,6 +327,7 @@ struct OptimizedCpuCompiledVehicleTuning {
     OptimizedCpuCompiledTuningCurve feedbackSurface;
     OptimizedCpuCompiledTuningCurve feedbackRamp0;
     OptimizedCpuCompiledTuningCurve feedbackRamp1;
+    OptimizedCpuCompiledTuningCurve airControlZScale;
     // Only cars that are not from Stadium read these.
     OptimizedCpuCompiledTuningCurve rolloverLateral;
     OptimizedCpuCompiledTuningCurve rolloverLateralCoef;
@@ -360,6 +361,8 @@ struct OptimizedCpuCompiledVehicleTuning {
                      tuning.visual.wheelSteerAngleFromSpeedCurve) &&
                visit(compiled.feedbackSurface,
                      tuning.feedback.surfaceCurve) &&
+               visit(compiled.airControlZScale,
+                     tuning.bodyAirResponse.airControlZScaleCurve) &&
                visit(compiled.rolloverLateral,
                      tuning.rolloverLateralFromSpeedCurve) &&
                visit(compiled.rolloverLateralCoef,

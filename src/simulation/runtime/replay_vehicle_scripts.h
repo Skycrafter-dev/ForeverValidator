@@ -75,6 +75,8 @@ public:
     // What scripts wrote over numbers of the car's tuning, null when they
     // wrote nothing; the same pointer as long as the numbers are the same.
     const ReplayVehicleTuningDefinition *Tuning(std::uint32_t setup);
+    // Another one each time these numbers are not those of the last call.
+    std::uint32_t TuningNumber() const { return tuningNumber_; }
     // What they wrote over the materials of the car, vehicle_material::Words
     // for each, null when they wrote nothing.
     const std::uint32_t *Materials() const;
@@ -114,6 +116,8 @@ private:
 
     ReplayVehicleTuningDefinition tuning_{};
     std::vector<std::uint32_t> tuningOf_;  // the setup and what scripts wrote
+    std::vector<std::uint32_t> nextTuningOf_;
+    std::uint32_t tuningNumber_ = 0u;
 };
 
 #endif

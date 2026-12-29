@@ -3,18 +3,22 @@
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 #include "simulation/backends/cuda/cuda_backend.h"
 #include "simulation/backends/cuda/cuda_vehicle_cpu_reference.h"
+#include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_finish_time_estimator.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <new>
+#include <typeinfo>
 #include <utility>
 
+#include "engine/core/binary32_math.h"
 #include "engine/physics/geometry/gm_surface.h"
 #include "engine/rendering/plug_tree.h"
 #include "engine/physics/dynamics/hms_item.h"
 #include "engine/physics/collision/gm_collision_buffer.h"
 #include "simulation/backends/simulation_backend.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 #include "simulation/runtime/replay_environment.h"
 #include "simulation/replay/replay_map_scene.h"
@@ -522,6 +526,41 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     enum class Scenery : std::uint8_t { Still, Moving };
     Scenery scenery = Scenery::Moving;
     bool recordContactChecks = false;
+    // What RunPlainTicks has found out for its ticks. Holds until something
+    // else than they changes the race.
+    struct PlainTicks {
+        OptimizedCpuCarStep step;
+        bool isReady = false;
+        // No curve has changed while the latest revision is this one.
+        std::uint64_t curveRevision = 0u;
+        // The ticks that go the general way before it is asked again.
+        std::uint32_t refused = 0u;
+        // Whether the zone is open for such ticks. It stays so from call to
+        // call. Meanwhile the boxes of the car's tree wait, and the car's block
+        // has what its objects have, so that all else has to call EndPlainTicks
+        // before it reads the one or changes the other.
+        bool isOpen = false;
+    };
+    PlainTicks plain;
+
+    void OpenPlainTicks(void) {
+        if (!plain.isOpen) {
+            world.Zone().OpenOptimizedCpuPlainTicks(
+                    *optimizedCpuStaticTransforms, optimizedCpuVehicleForces);
+            plain.isOpen = true;
+        }
+    }
+    void ClosePlainTicks(void) {
+        if (plain.isOpen) {
+            plain.isOpen = false;
+            world.Zone().CloseOptimizedCpuPlainTicks(
+                    *optimizedCpuStaticTransforms, optimizedCpuVehicleForces);
+        }
+    }
+    void EndPlainTicks(void) {
+        ClosePlainTicks();
+        plain.isReady = false;
+    }
     std::vector<GmIso4> contactCheckShapes;
     std::vector<ReplaySimulationRuntime::ContactCheckBody> contactCheckBodies;
 
@@ -537,6 +576,34 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         const auto found =
                 std::equal_range(more.begin(), more.end(), timeMs);
         return 1u + static_cast<std::uint32_t>(found.second - found.first);
+    }
+
+    // While the car runs through its finish again, what its steps have left of
+    // its view waits. The state it comes back to is one of CapturePhysicsClone.
+    class CarViewWait {
+    public:
+        explicit CarViewWait(State &state) noexcept : state_(state) {
+            state_.optimizedCpuVehicleForces.SwapCarView();
+        }
+        ~CarViewWait() {
+            state_.optimizedCpuVehicleForces.DiscardCarView();
+            state_.optimizedCpuVehicleForces.SwapCarView();
+        }
+        CarViewWait(const CarViewWait &) = delete;
+        CarViewWait &operator=(const CarViewWait &) = delete;
+
+    private:
+        State &state_;
+    };
+
+    // Works out what the steps have left of the car's view, with the rounding
+    // of the steps whoever asks.
+    void SettleCar(void) {
+        if (!optimizedCpuVehicleForces.HasCarView()) {
+            return;
+        }
+        const tmnf::simulation::DeterministicExecutionScope scope;
+        optimizedCpuVehicleForces.SettleCar();
     }
 
     void Respawn(const ReplayControlTick &tick,
@@ -573,6 +640,22 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
         vehicle.RunScriptFrames(tick.timeMs, body,
                                 FramesAfter(tick.timeMs - tick.periodMs));
         environment.SetGravity(vehicle.Gravity());
+    }
+
+    // What is read of the car's frames after a native tick.
+    void ShowFrames(ReplaySimulationStepExecution &execution) noexcept {
+        const CHmsDyna &dyna = body.Dyna();
+        execution.simulatedFrame.position = dyna.CurrentState().position;
+        execution.writeFrame.rotation = dyna.WriteState().rotation;
+        execution.writeFrame.position = dyna.WriteState().position;
+    }
+
+    void UpdateStunts(const CSceneVehicleCar &car,
+                      const ReplayControlTick &tick,
+                      const ReplaySimulationStepExecution &execution) {
+        race.SetReplayStuntSimulationState(BuildReplayStuntSimulationState(
+                execution, car.ReplayPhysicsState(), tick));
+        race.UpdateStunts();
     }
 
     void AfterScriptedStep(const ReplayControlTick &tick,
@@ -654,15 +737,16 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver,
     std::vector<GmVec3> finishPlaces;
     bool repeatingFinishTicks = false;
 
-    // Whether the coming tick can only finish the race from here on.
-    bool FinishMayBeNear() noexcept {
+    // Whether nothing but the finish is left of the race.
+    bool FinishIsNext() const noexcept {
         const ReplayRaceProgress &progress = race.Progress();
-        if (progress.currentLapCheckpointCount <
-                    progress.requiredCheckpointCount ||
-            (progress.requiredLapCount != 0u &&
-             progress.completedLapCount + 1u < progress.requiredLapCount)) {
-            return false;
-        }
+        return progress.currentLapCheckpointCount >=
+                       progress.requiredCheckpointCount &&
+               (progress.requiredLapCount == 0u ||
+                progress.completedLapCount + 1u >= progress.requiredLapCount);
+    }
+
+    bool IsNearFinish() noexcept {
         const GmVec3 &position = body.Dyna().CurrentState().position;
         for (const GmVec3 &place : finishPlaces) {
             if (std::fabs(position.x - place.x) < FinishNearDistance &&
@@ -723,7 +807,9 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
         const ReplayControlTick &firstTick,
         std::uint32_t validationSeed) {
     State &state = *state_;
+    state.EndPlainTicks();
     state.optimizedCpuVehicleForces.Reset();
+    state.plain.refused = 0u;
     state.finishTime.reset();
     state.captureFinishTransition = false;
     state.finishTransitionFound = false;
@@ -787,6 +873,8 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
              state.vehicle.ScriptsRunInStep()});
     state.optimizedCpuVehicleForces.SetSizeMayChange(
             state.vehicle.ScriptsChangeSize());
+    state.optimizedCpuVehicleForces.SetCarStaysTheSame(
+            !state.vehicle.HasRaceClips());
     state.firstStep = true;
     state.phase = Phase::Idle;
     return ReplaySimulationRunResult::Success;
@@ -795,6 +883,7 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
 void ReplaySimulationRuntime::PrepareOptimizedCpuStaticTransforms(
         OptimizedCpuMeshSidecars *kept) noexcept {
     State &state = *state_;
+    state.EndPlainTicks();
     state.optimizedCpuStaticTransforms.reset();
     if (!forevervalidator::simulation::UsesOptimizedCpuFoundation(
                 state.backend) ||
@@ -821,6 +910,10 @@ CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept {
     State &state = *state_;
     if (state.optimizedCpuStaticTransforms != nullptr) {
         CPlugTree *movingTree = state.body.Corpus().CollisionTree();
+        if (!state.optimizedCpuStaticTransforms->IsCertifiedFor(
+                    state.world.CollisionZone())) {
+            state.EndPlainTicks();
+        }
         state.optimizedCpuStaticTransforms->CertifyForRuntimeAdvance(
                 state.world.CollisionZone(), movingTree);
     }
@@ -842,11 +935,13 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
 ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
         const ReplayControlTick &tick) {
     State &state = *state_;
+    state.SettleCar();
     ReplaySimulationStepExecution execution;
     if (state.definition == nullptr || state.phase != Phase::Idle) {
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return execution;
     }
+    state.EndPlainTicks();
     state.race.ClearAcceptedCheckpointEvents();
     const bool finishPreCaptured =
             !state.captureFinishTransition &&
@@ -909,6 +1004,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOnProcessor(
 ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         const ReplayControlTick &tick) {
     State &state = *state_;
+    state.SettleCar();
     ReplaySimulationStepExecution execution;
     if (state.definition == nullptr || state.phase != Phase::Idle) {
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
@@ -918,6 +1014,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         !state.definition->optimizedCpuStadiumSpecializationsEnabled) {
         return Step(tick);
     }
+    state.EndPlainTicks();
     state.race.ClearAcceptedCheckpointEvents();
     const bool finishPreCaptured =
             !state.captureFinishTransition &&
@@ -1007,9 +1104,18 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return;
     }
+    state.EndPlainTicks();
     execution.result = ReplaySimulationRunResult::Success;
     execution.respawnExecutedCount = 0u;
     state.race.ClearAcceptedCheckpointEvents();
+    if (state.firstStep || state.scenery != State::Scenery::Still ||
+        state.stuntsEnabled || tick.actions.establishRaceSpawn ||
+        tick.actions.suppressVehicleForceCallbacks ||
+        tick.actions.resetAtRaceStart ||
+        tick.actions.enableStuntsSimulation ||
+        tick.actions.respawnAtCheckpointCount != 0u) {
+        state.SettleCar();
+    }
     const bool finishPreCaptured =
             !state.captureFinishTransition &&
             !state.race.Progress().raceCompleted &&
@@ -1063,19 +1169,9 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
                 state.optimizedCpuVehicleForces);
     }
     state.body.Dyna().SetContactCheckObserver(nullptr);
-    // Only these are read of the two.
-    execution.simulatedFrame.position =
-            state.body.Dyna().CurrentState().position;
-    execution.writeFrame.rotation = state.body.Dyna().WriteState().rotation;
-    execution.writeFrame.position = state.body.Dyna().WriteState().position;
+    state.ShowFrames(execution);
     if (state.stuntsEnabled) {
-        const CSceneVehicleCar::SVehicleCarState &physics =
-                car.ReplayPhysicsState();
-        const ReplayStuntSimulationState stuntState =
-                BuildReplayStuntSimulationState(
-                        execution, physics, tick);
-        state.race.SetReplayStuntSimulationState(stuntState);
-        state.race.UpdateStunts();
+        state.UpdateStunts(car, tick, execution);
     }
     if (state.scenery != State::Scenery::Still) {
         state.vehicle.RunRaceClips(tick.timeMs, state.body);
@@ -1086,20 +1182,188 @@ void ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
     state.firstStep = false;
     state.phase = Phase::Idle;
     if (finishPreCaptured && state.race.Progress().raceCompleted &&
-        !state.finishTickSnapshot.race.progress.raceCompleted &&
-        RepeatFinishTicks()) {
-        const std::uint8_t finishPath =
-                state.optimizedCpuStaticTransforms != nullptr &&
-                        state.optimizedCpuStaticTransforms->IsCertifiedFor(
-                                state.world.CollisionZone())
-                ? FinishProbeOptimizedCpuNativeBinary32Cached
-                : FinishProbeOptimizedCpuNativeBinary32;
-        EstimateFinishTime(
-                tick, finishPath,
-                state.finishTickSnapshot.runtime,
-                state.finishTickSnapshot.race);
+        !state.finishTickSnapshot.race.progress.raceCompleted) {
+        EstimateFinishTimeAfter(tick);
     }
     execution.finishTime = state.finishTime;
+}
+
+// After the native tick that finished the race, with the ticks before it kept.
+void ReplaySimulationRuntime::EstimateFinishTimeAfter(
+        const ReplayControlTick &tick) {
+    State &state = *state_;
+    if (!RepeatFinishTicks()) {
+        return;
+    }
+    const std::uint8_t finishPath =
+            state.optimizedCpuStaticTransforms != nullptr &&
+                    state.optimizedCpuStaticTransforms->IsCertifiedFor(
+                            state.world.CollisionZone())
+            ? FinishProbeOptimizedCpuNativeBinary32Cached
+            : FinishProbeOptimizedCpuNativeBinary32;
+    EstimateFinishTime(
+            tick, finishPath,
+            state.finishTickSnapshot.runtime,
+            state.finishTickSnapshot.race);
+}
+
+namespace {
+
+// How many ticks see what a tick leaves behind for them: a tick's state of the
+// car as it is shown holds the one before, too.
+constexpr std::size_t SeenTicks = 2u;
+
+bool OnlyDrives(const ReplayRaceTransitionActions &actions) noexcept {
+    return !actions.establishRaceSpawn &&
+           !actions.suppressVehicleForceCallbacks &&
+           !actions.resetAtRaceStart && actions.respawnAtCheckpointCount == 0u;
+}
+
+}  // namespace
+
+// Does what each tick does before its steps and finds out whether the coming
+// ticks need none of it.
+bool ReplaySimulationRuntime::BeginPlainTicks() {
+    constexpr std::uint32_t RefusedTicks = 64u;
+    State &state = *state_;
+    State::PlainTicks &plain = state.plain;
+    state.EndPlainTicks();
+    if (plain.refused != 0u) {
+        --plain.refused;
+        return false;
+    }
+    plain.refused = RefusedTicks;
+    CSceneVehicleCar &car = state.vehicle.Car();
+    car.EnsurePhysicsCallbacks(1, 1);
+    CHmsItem *item = car.HmsItem();
+    CHmsCorpus &corpus = state.body.Corpus();
+    if (item != &state.body.Item() || corpus.Item() != item) {
+        return false;
+    }
+    state.world.InstallEnvironment(
+            state.environment, state.definition->environment, true);
+    state.world.InstallSimulationTimeAsCurrent();
+    state.body.InstallPhysicalParameters(state.body.CaptureDynaParameters());
+    state.optimizedCpuVehicleForces.BeginTick(
+            car,
+            forevervalidator::simulation::
+                    OptimizedCpuBinary32MathPath::X86Sse2,
+            item->CallbackGet(CHmsItem::ECallback_ComputeForces));
+    if (state.optimizedCpuVehicleForces.TickCorpus() != &corpus ||
+        !state.world.Zone().BeginOptimizedCpuPlainTicks(corpus, plain.step)) {
+        return false;
+    }
+    plain.curveRevision = CFuncKeys::LatestStorageRevision();
+    plain.refused = 0u;
+    plain.isReady = true;
+    return true;
+}
+
+std::size_t ReplaySimulationRuntime::RunPlainTicks(
+        const ReplayControlTick *ticks, std::size_t count) {
+    State &state = *state_;
+    if (count == 0u || state.definition == nullptr ||
+        state.phase != Phase::Idle || state.firstStep ||
+        state.scenery != State::Scenery::Still || state.recordContactChecks ||
+        state.captureFinishTransition ||
+        state.optimizedCpuStaticTransforms == nullptr ||
+        !state.optimizedCpuStaticTransforms->IsCertifiedFor(
+                state.world.CollisionZone()) ||
+        !OnlyDrives(ticks[0].actions)) {
+        return 0u;
+    }
+    // As StepOptimizedCpuNativeBinary32Cached has it for each tick.
+    Binary32::NativeSqrtScope nativeSqrtScope;
+    if (state.plain.isReady && state.plain.curveRevision ==
+                                       CFuncKeys::LatestStorageRevision()) {
+        // Another race may have been current since.
+        state.world.InstallSimulationTimeAsCurrent();
+    } else if (!BeginPlainTicks()) {
+        return 0u;
+    }
+    OptimizedCpuCarStep &step = state.plain.step;
+    CSceneVehicleCar &car = state.vehicle.Car();
+    CHmsCorpus &corpus = state.body.Corpus();
+    const ReplayRaceProgress &progress = state.race.Progress();
+    // An exception leaves the race as it is, but no tick may follow like that.
+    struct Opened {
+        State &state;
+        bool isDone = false;
+        ~Opened(void) {
+            if (!isDone) {
+                state.EndPlainTicks();
+            }
+        }
+    } opened{state};
+    state.OpenPlainTicks();
+    std::optional<ReplaySimulationStepExecution> stuntFrames;
+    if (state.stuntsEnabled) {
+        stuntFrames.emplace();
+    }
+    bool finishIsNext = state.FinishIsNext();
+    // The ticks from here on are not in finishTicks yet.
+    std::size_t firstUnkept = 0u;
+    const auto keepTicks = [&](std::size_t end) {
+        state.finishTicks.insert(
+                state.finishTicks.end(), ticks + firstUnkept, ticks + end);
+        firstUnkept = end;
+    };
+
+    std::size_t done = 0u;
+    while (done != count && OnlyDrives(ticks[done].actions)) {
+        const ReplayControlTick &tick = ticks[done];
+        state.race.ClearAcceptedCheckpointEvents();
+        const bool wasCompleted = progress.raceCompleted;
+        if (!wasCompleted) {
+            const std::size_t kept =
+                    state.finishTicks.size() + (done - firstUnkept);
+            if (kept == 0u || kept >= FinishKeepTicks ||
+                (finishIsNext && state.IsNearFinish())) {
+                CaptureFinishTickSnapshot();
+                firstUnkept = done;
+            }
+        } else {
+            firstUnkept = done + 1u;
+        }
+        state.phase = Phase::Stepping;
+        state.vehicle.PreparePlainStep(tick);
+        state.world.SetSimulationTimeOfCurrent(tick);
+        const bool isSeen = count - done <= SeenTicks ||
+                            stuntFrames.has_value();
+        const bool goesOn = state.world.Zone().PhysicsStep2OptimizedCpuPlain(
+                *state.optimizedCpuStaticTransforms,
+                state.optimizedCpuVehicleForces,
+                corpus,
+                step,
+                isSeen);
+        if (stuntFrames.has_value()) {
+            state.ShowFrames(*stuntFrames);
+            state.UpdateStunts(car, tick, *stuntFrames);
+        }
+        state.phase = Phase::Idle;
+        ++done;
+        if (goesOn) {
+            continue;
+        }
+        // Anything may be otherwise now.
+        state.EndPlainTicks();
+        if (!wasCompleted && progress.raceCompleted) {
+            keepTicks(done);
+            if (!state.finishTickSnapshot.race.progress.raceCompleted) {
+                EstimateFinishTimeAfter(tick);
+            }
+            opened.isDone = true;
+            return done;
+        }
+        if (!BeginPlainTicks()) {
+            break;
+        }
+        state.OpenPlainTicks();
+        finishIsNext = state.FinishIsNext();
+    }
+    keepTicks(done);
+    opened.isDone = true;
+    return done;
 }
 
 // Keeps what the finish time's estimate needs of the state before this tick.
@@ -1108,20 +1372,29 @@ bool ReplaySimulationRuntime::KeepFinishTick(const ReplayControlTick &tick) {
     if (state.repeatingFinishTicks) {
         return false;
     }
-    if (state.finishTicks.empty() ||
-        state.finishTicks.size() >= FinishKeepTicks || state.stuntsEnabled ||
-        state.vehicle.HasRaceClips() ||
-        !state.definition->blockPeriodsMs.empty() ||
-        state.FinishMayBeNear()) {
-        state.finishTicks.clear();
-        if (!CaptureRuntimeClone(state.finishTickSnapshot.runtime)) {
+    // A state that is gone back to has the speed limit of the car's setup, not
+    // one that a script gave it.
+    if (state.finishTicks.empty() || state.vehicle.HasScripts() ||
+        state.finishTicks.size() >= FinishKeepTicks ||
+        (state.FinishIsNext() && state.IsNearFinish())) {
+        if (!CaptureFinishTickSnapshot()) {
             return false;
         }
-        state.race.CaptureFinishTickClone(state.finishTickSnapshot.race);
-        state.finishTickRandomState =
-                tmnf::simulation::CaptureGameRandomState();
     }
     state.finishTicks.push_back(tick);
+    return true;
+}
+
+bool ReplaySimulationRuntime::CaptureFinishTickSnapshot() {
+    State &state = *state_;
+    state.finishTicks.clear();
+    // Ticks that follow each other keep some of the car's state to themselves.
+    state.optimizedCpuVehicleForces.StoreCar();
+    if (!CapturePhysicsClone(state.finishTickSnapshot.runtime)) {
+        return false;
+    }
+    state.race.CaptureFinishTickClone(state.finishTickSnapshot.race);
+    state.finishTickRandomState = tmnf::simulation::CaptureGameRandomState();
     return true;
 }
 
@@ -1132,7 +1405,8 @@ bool ReplaySimulationRuntime::RepeatFinishTicks() {
     if (state.finishTicks.size() <= 1u) {
         return true;
     }
-    std::optional<RuntimeClone> finalRuntime = CaptureRuntimeClone();
+    std::optional<RuntimeClone> finalRuntime = CapturePhysicsClone();
+    const State::CarViewWait wait{state};
     CTrackManiaRace::RuntimeClone finalRace =
             state.race.CaptureRuntimeClone();
     const std::uint32_t finalRandomState =
@@ -1178,6 +1452,7 @@ bool ReplaySimulationRuntime::ProbeFinishSubstep(
     if (state.phase != Phase::Idle || !(dt > 0.0f)) {
         return false;
     }
+    state.EndPlainTicks();
 
     CSceneVehicleCar &car = state.vehicle.Car();
     CHmsItem *item = car.HmsItem();
@@ -1259,7 +1534,8 @@ void ReplaySimulationRuntime::EstimateFinishTime(
         RuntimeClone preTickRuntime,
         CTrackManiaRace::RuntimeClone preTickRace) {
     State &state = *state_;
-    std::optional<RuntimeClone> finalRuntime = CaptureRuntimeClone();
+    std::optional<RuntimeClone> finalRuntime = CapturePhysicsClone();
+    const State::CarViewWait wait{state};
     if (!finalRuntime.has_value()) {
         return;
     }
@@ -1382,6 +1658,7 @@ bool ReplaySimulationRuntime::StepPhysicsKernelReferenceForTesting(
     if (state.definition == nullptr || state.phase != Phase::Idle) {
         return false;
     }
+    state.EndPlainTicks();
     CSceneVehicleCar &car = state.vehicle.Car();
     car.EnableAbsorbContactCallback(1);
     car.EnablePhysicsUpdates(true);
@@ -1405,6 +1682,7 @@ bool ReplaySimulationRuntime::StepPhysicsKernelReferenceForTesting(
 }
 
 void ReplaySimulationRuntime::SetRecordContactChecks(bool record) {
+    state_->EndPlainTicks();
     state_->recordContactChecks = record;
     state_->contactCheckShapes.clear();
     state_->contactCheckBodies.clear();
@@ -1448,12 +1726,14 @@ std::array<ReplaySimulationRuntime::WheelShape, 4> ReplaySimulationRuntime::Curr
         const CPlugTree *tree = wheel.surfaceHandler.Tree();
         const CPlugSurface *surface = tree != nullptr ? tree->Surface() : nullptr;
         const GmSurf *geometry = surface != nullptr ? surface->Geometry() : nullptr;
-        if (const auto *sphere = dynamic_cast<const GmSurfSphere *>(geometry)) {
-            const float radius = std::fabs(sphere->radius);
+        if (geometry == nullptr) continue;
+        if (typeid(*geometry) == typeid(GmSurfEllipsoid)) {
+            const auto &ellipsoid = static_cast<const GmSurfEllipsoid &>(*geometry);
+            result[index].radii = GmVec3{std::fabs(ellipsoid.radii.x), std::fabs(ellipsoid.radii.y),
+                                         std::fabs(ellipsoid.radii.z)};
+        } else if (typeid(*geometry) == typeid(GmSurfSphere)) {
+            const float radius = std::fabs(static_cast<const GmSurfSphere &>(*geometry).radius);
             result[index].radii = GmVec3{radius, radius, radius};
-        } else if (const auto *ellipsoid = dynamic_cast<const GmSurfEllipsoid *>(geometry)) {
-            result[index].radii = GmVec3{std::fabs(ellipsoid->radii.x), std::fabs(ellipsoid->radii.y),
-                                         std::fabs(ellipsoid->radii.z)};
         } else {
             continue;
         }
@@ -1564,6 +1844,22 @@ bool ReplaySimulationRuntime::CaptureRuntimeClone(
     if (state_->phase != Phase::Idle || state_->definition == nullptr) {
         return false;
     }
+    state_->SettleCar();
+    return CapturePhysicsClone(clone);
+}
+
+std::optional<ReplaySimulationRuntime::RuntimeClone>
+ReplaySimulationRuntime::CapturePhysicsClone() const {
+    RuntimeClone clone;
+    if (state_->phase != Phase::Idle || state_->definition == nullptr ||
+        !CapturePhysicsClone(clone)) {
+        return std::nullopt;
+    }
+    return clone;
+}
+
+bool ReplaySimulationRuntime::CapturePhysicsClone(
+        RuntimeClone &clone) const {
     clone.world = state_->world.CaptureRuntimeClone();
     state_->body.CaptureRuntimeClone(clone.body);
     state_->vehicle.CaptureRuntimeClone(clone.vehicle);
@@ -1581,6 +1877,7 @@ ReplaySimulationRuntime::CaptureVehiclePrefixReferenceForTesting(
         !(dt > 0.0f)) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     std::optional<RuntimeClone> before = CaptureRuntimeClone();
     if (!before.has_value()) {
         return std::nullopt;
@@ -1600,6 +1897,7 @@ ReplaySimulationRuntime::CaptureVehicleForceReferenceForTesting(
         !(dt > 0.0f)) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     std::optional<RuntimeClone> before = CaptureRuntimeClone();
     if (!before.has_value()) {
         return std::nullopt;
@@ -1623,6 +1921,7 @@ ReplaySimulationRuntime::CaptureCollisionSubstepReferenceForTesting(
         !(dt > 0.0f)) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     std::optional<RuntimeClone> before = CaptureRuntimeClone();
     if (!before.has_value()) {
         return std::nullopt;
@@ -1664,6 +1963,7 @@ ReplaySimulationRuntime::CapturePreCollisionReferenceForTesting(
         !(dt > 0.0f)) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     std::optional<RuntimeClone> before = CaptureRuntimeClone();
     if (!before.has_value()) return std::nullopt;
     CSceneVehicleCar &car = state.vehicle.Car();
@@ -1696,6 +1996,7 @@ ReplaySimulationRuntime::CaptureForcePassReferenceForTesting(float dt) {
         !(dt > 0.0f)) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     std::optional<RuntimeClone> before = CaptureRuntimeClone();
     if (!before.has_value()) return std::nullopt;
     CSceneVehicleCar &car = state.vehicle.Car();
@@ -1726,6 +2027,7 @@ ReplaySimulationRuntime::CaptureCollisionReferenceForTesting(void) {
     if (state.phase != Phase::Idle || state.definition == nullptr) {
         return std::nullopt;
     }
+    state.EndPlainTicks();
     try {
         CHmsCollisionBuffer buffer;
         state.world.CollisionZone().
@@ -1755,6 +2057,7 @@ ApplyCollisionResponseReferenceForTesting(void) {
     if (state.phase != Phase::Idle || state.definition == nullptr) {
         return false;
     }
+    state.EndPlainTicks();
     state.world.InstallSimulationTimeAsCurrent();
     CHmsCollisionBuffer buffer;
     state.world.CollisionZone().
@@ -1770,6 +2073,7 @@ bool ReplaySimulationRuntime::PrepareStepForTesting(
     if (state.phase != Phase::Idle || state.definition == nullptr) {
         return false;
     }
+    state.EndPlainTicks();
     state.race.ClearAcceptedCheckpointEvents();
     if (!state.firstStep) {
         state.vehicle.PrepareStep(tick, state.body);
@@ -1791,7 +2095,10 @@ bool ReplaySimulationRuntime::PrepareRuntimeCloneRestore(
 
 void ReplaySimulationRuntime::RestoreRuntimeClone(
         RuntimeClone clone) noexcept {
+    state_->EndPlainTicks();
+    state_->optimizedCpuVehicleForces.DiscardCarView();
     state_->finishTicks.clear();
+    state_->plain.refused = 0u;
     state_->world.RestoreRuntimeClone(clone.world);
     state_->body.RestoreRuntimeClone(std::move(clone.body));
     state_->vehicle.RestoreRuntimeClone(clone.vehicle);

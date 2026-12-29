@@ -10,6 +10,7 @@ namespace tmnf::simulation {
 namespace {
 
 constexpr unsigned int DeterministicMxcsr = 0x1f80u;
+constexpr unsigned int MxcsrFlags = 0x3fu;
 thread_local unsigned int ActiveExecutionScopeCount = 0u;
 
 }  // namespace
@@ -20,6 +21,24 @@ DeterministicExecutionScope::DeterministicExecutionScope() {
         return;
     }
 
+#if defined(__x86_64__)
+    // Mostly the environment is the deterministic one already, but for flags.
+    // To load one waits for all calculations before.
+    savedMxcsr_ = _mm_getcsr();
+    if ((savedMxcsr_ & ~MxcsrFlags) == DeterministicMxcsr &&
+        std::fegetround() == FE_TONEAREST) {
+        savedCommandBuffer_ = CMwCmdBufferCore::Current();
+        savedRandomState_ = CaptureGameRandomState();
+        savedFlags_ = std::fetestexcept(FE_ALL_EXCEPT);
+        onlyFlagsChange_ = true;
+        environmentCaptured_ = true;
+        ResetGameRandomSequence();
+        ++ActiveExecutionScopeCount;
+        ownsActiveScope_ = true;
+        established_ = true;
+        return;
+    }
+#endif
     if (std::fegetenv(&savedEnvironment_) != 0) {
         return;
     }
@@ -79,13 +98,26 @@ bool DeterministicExecutionScope::Restore() noexcept {
     if (environmentCaptured_) {
         RestoreGameRandomState(savedRandomState_);
         CMwCmdBufferCore::RestoreCurrent(savedCommandBuffer_);
-        if (std::fesetenv(&savedEnvironment_) != 0) {
+        if (onlyFlagsChange_) {
+#if defined(__x86_64__)
+            if (_mm_getcsr() != savedMxcsr_) {
+                _mm_setcsr(savedMxcsr_);
+            }
+            // Those of x87.
+            const int raised = std::fetestexcept(FE_ALL_EXCEPT) & ~savedFlags_;
+            if (raised != 0 && std::feclearexcept(raised) != 0) {
+                success = false;
+            }
+#endif
+        } else if (std::fesetenv(&savedEnvironment_) != 0) {
             success = false;
         }
 #if defined(__i386__) || defined(__x86_64__)
-        _mm_setcsr(savedMxcsr_);
-        if (_mm_getcsr() != savedMxcsr_) {
-            success = false;
+        if (!onlyFlagsChange_) {
+            _mm_setcsr(savedMxcsr_);
+            if (_mm_getcsr() != savedMxcsr_) {
+                success = false;
+            }
         }
 #endif
     }

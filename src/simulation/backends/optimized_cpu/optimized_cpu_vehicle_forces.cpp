@@ -17,6 +17,7 @@
 #include "engine/physics/world/hms_zone.h"
 #include "engine/scene/scene_vehicle_car_internal.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_branch_hints.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_flat_car.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_force_types.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_handling.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_math.h"
@@ -515,9 +516,7 @@ struct OptimizedCpuVehicleForceAccess {
         }
 #endif
         if (late.surfacesMoved && car.wheelSurfaceObserver != nullptr) {
-            for (Wheel &wheel : car.wheels) {
-                car.wheelSurfaceObserver->OnWheelSurfaceUpdated(car, wheel);
-            }
+            car.wheelSurfaceObserver->OnWheelSurfacesUpdated(car);
         }
         late.Clear();
     }
@@ -1492,8 +1491,8 @@ struct OptimizedCpuVehicleForceAccess {
 
 namespace forevervalidator::simulation {
 
-OptimizedCpuVehicleForceContext::OptimizedCpuVehicleForceContext(void) =
-        default;
+OptimizedCpuVehicleForceContext::OptimizedCpuVehicleForceContext(void)
+    : flatCar_(std::make_unique<OptimizedCpuFlatCar>()) {}
 
 OptimizedCpuVehicleForceContext::~OptimizedCpuVehicleForceContext(void) =
         default;
@@ -1506,6 +1505,7 @@ void OptimizedCpuVehicleForceContext::BeginTick(
     tickCorpus_ = nullptr;
     stepsFollow_ = false;
     lateWheels_.Clear();
+    flatCar_->ForgetTick();
     if (scripts_.calls != nullptr) {
         scriptCalls_ = *scripts_.calls;
     }
@@ -1533,6 +1533,7 @@ void OptimizedCpuVehicleForceContext::BeginTick(
             car_ != &car || item_ != item || tuning_ != tuning ||
             collisionTree_ != collisionTree;
     if (identityChanged) {
+        flatCar_->Forget();
         car_ = &car;
         item_ = item;
         tuning_ = tuning;
@@ -1561,7 +1562,7 @@ void OptimizedCpuVehicleForceContext::BeginTick(
     if (stableEligible_ && !collisionBoundsPlanAttempted_) {
         collisionBoundsPlanAttempted_ = true;
         if (collisionTree_ != nullptr) {
-            (void)collisionBoundsPlan_.TryBuild(*collisionTree_);
+            collisionBoundsPlan_.Build(*collisionTree_);
         }
     }
     lateWheels_.surfacesMayWait = wheelSurfaceObserverPreservesDynamics_;
@@ -1597,6 +1598,7 @@ bool OptimizedCpuVehicleForceContext::CompileTuning(
                 car, tuning, *compiledTuning_)) {
         return true;
     }
+    flatCar_->Forget();
     try {
         compiledTuning_ =
                 std::make_unique<OptimizedCpuCompiledVehicleTuning>();
@@ -1613,6 +1615,7 @@ bool OptimizedCpuVehicleForceContext::CompileTuning(
 }
 
 void OptimizedCpuVehicleForceContext::Reset(void) noexcept {
+    flatCar_->Forget();
     car_ = nullptr;
     item_ = nullptr;
     tuning_ = nullptr;
@@ -1655,6 +1658,7 @@ bool OptimizedCpuVehicleForceContext::TryComputeOwnerForces(
     if (corpus == nullptr || corpus != tickCorpus_) {
         return false;
     }
+    flatCar_->Settle();
     // The kernels' shortcuts hold for every speed a race reaches.
     const GmVec3 &speed = corpus->Dynamics()->CurrentState().linearSpeed;
     if (!std::isfinite(speed.x) || !std::isfinite(speed.y) ||
@@ -1698,6 +1702,30 @@ FV_E019_NOINLINE void OptimizedCpuVehicleForceContext::BeginAfterScripts(
     stepsFollow_ = stepsFollow;
 }
 
+void OptimizedCpuVehicleForceContext::StoreCar(void) {
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    if (flatCar_->IsOn()) {
+        flatCar_->Sync();
+        return;
+    }
+#endif
+    FinishWheels();
+}
+
+bool OptimizedCpuVehicleForceContext::HasCarView(void) const noexcept {
+    return flatCar_->HasNotes();
+}
+
+void OptimizedCpuVehicleForceContext::SettleCar(void) { flatCar_->Settle(); }
+
+void OptimizedCpuVehicleForceContext::DiscardCarView(void) noexcept {
+    flatCar_->Discard();
+}
+
+void OptimizedCpuVehicleForceContext::SwapCarView(void) noexcept {
+    flatCar_->SwapNotes();
+}
+
 void OptimizedCpuVehicleForceContext::FinishWheels(void) {
     if (!lateWheels_.IsClear()) {
         OptimizedCpuVehicleForceAccess::FinishLateWheels(*car_, lateWheels_);
@@ -1710,7 +1738,8 @@ void CHmsZoneDynamic::ComputeCorpusForcesOptimizedCpuVehicle(
         CHmsCorpus *corpus,
         float dt,
         forevervalidator::simulation::
-                OptimizedCpuVehicleForceContext &context) {
+                OptimizedCpuVehicleForceContext &context,
+        bool keepsPlaceOnly) {
     CHmsDyna *dyna = corpus->Dynamics();
     if (dyna == 0) {
         return;
@@ -1718,7 +1747,11 @@ void CHmsZoneDynamic::ComputeCorpusForcesOptimizedCpuVehicle(
 
     CHmsDynaParams *dynaParams = &dyna->Parameters();
 
-    dyna->ValidateDynamicState();
+    if (keepsPlaceOnly) {
+        dyna->KeepPlace();
+    } else {
+        dyna->ValidateDynamicState();
+    }
 
     if (corpus->Item()->GetProperties().kinematicOnly) {
         context.FinishWheels();

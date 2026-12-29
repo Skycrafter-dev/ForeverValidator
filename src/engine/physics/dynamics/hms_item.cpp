@@ -239,6 +239,8 @@ void CHmsCorpus::SetLocation(
     corpus->localIso = location;
     if (corpus->Dynamics() != nullptr) {
         corpus->Dynamics()->SetLocation(location);
+    } else if (corpus->collisionManagerZone != nullptr) {
+        corpus->collisionManagerZone->NoteBodiesChanged();
     }
 }
 
@@ -246,6 +248,8 @@ void CHmsCorpus::SetTranslation(const GmVec3 &translation) {
     localIso.SetTranslation(translation);
     if (dyna != nullptr) {
         dyna->SetTranslation(translation);
+    } else if (collisionManagerZone != nullptr) {
+        collisionManagerZone->NoteBodiesChanged();
     }
 }
 

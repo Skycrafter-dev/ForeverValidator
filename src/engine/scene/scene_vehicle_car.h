@@ -24,6 +24,9 @@ class CSceneVehicleCarWheelSurfaceObserver;
 struct OptimizedCpuVehicleForceAccess;
 struct OptimizedCpuCarStep;
 struct CudaVehicleCpuReferenceAccess;
+namespace forevervalidator::simulation {
+struct OptimizedCpuFlatCar;
+}
 struct RaceScriptCarAccess;
 
 class CSceneVehicleCarContactObserver {
@@ -270,6 +273,7 @@ private:
   friend struct OptimizedCpuVehicleForceAccess;
   friend struct OptimizedCpuVehicleHandlingAccess;
   friend struct OptimizedCpuCarStep;
+  friend struct forevervalidator::simulation::OptimizedCpuFlatCar;
   friend struct CudaVehicleCpuReferenceAccess;
   friend struct RaceScriptCarAccess;
 
@@ -313,6 +317,9 @@ public:
   virtual void VehicleFreeWheelingSet(int isFreeWheeling);
   void BeginRaceSimulation(void);
   void AfterContacts(void);
+  // The part of AfterContacts that outlasts the next two calls of it, for a
+  // tick that they follow before anybody looks.
+  void AfterUnseenContacts(void);
   void ComputeForces(float dt);
   virtual void OtherUpdateAsync(void);
   virtual void OtherVehicleForces(void);
@@ -790,6 +797,8 @@ public:
   virtual void
   OnWheelSurfaceUpdated(CSceneVehicleCar &car,
                         CSceneVehicleCar::SSimulationWheel &wheel) = 0;
+  // All of the car's wheels.
+  virtual void OnWheelSurfacesUpdated(CSceneVehicleCar &car);
 };
 
 inline unsigned long CSceneVehicleCar::WheelGetCount(void) const {

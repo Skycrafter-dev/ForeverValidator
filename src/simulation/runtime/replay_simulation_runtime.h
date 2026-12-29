@@ -2,6 +2,7 @@
 #define TMNF_REPLAY_SIMULATION_RUNTIME_H
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -91,6 +92,13 @@ public:
     void StepOptimizedCpuNativeBinary32(
             const ReplayControlTick &tick,
             ReplaySimulationStepExecution &execution);
+    // StepOptimizedCpuNativeBinary32 for as many of these ticks as possible,
+    // back to back: ticks that only drive, in a race with one car and still
+    // blocks, with nobody that looks before the last of them is done. Says how
+    // many it has done.
+    std::size_t RunPlainTicks(
+            const ReplayControlTick *ticks,
+            std::size_t count);
     void PrepareOptimizedCpuStaticTransforms(
             OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;
@@ -167,6 +175,9 @@ public:
     Phase CurrentPhase() const noexcept;
 
 private:
+    // CaptureRuntimeClone without what is only looked at, which can be old.
+    bool CapturePhysicsClone(RuntimeClone &clone) const;
+    std::optional<RuntimeClone> CapturePhysicsClone() const;
     void EstimateFinishTime(
             const ReplayControlTick &tick,
             std::uint8_t physicsPath,
@@ -174,7 +185,10 @@ private:
             CTrackManiaRace::RuntimeClone preTickRace);
     bool ProbeFinishSubstep(float dt, std::uint8_t physicsPath);
     bool KeepFinishTick(const ReplayControlTick &tick);
+    bool CaptureFinishTickSnapshot();
     bool RepeatFinishTicks();
+    void EstimateFinishTimeAfter(const ReplayControlTick &tick);
+    bool BeginPlainTicks();
 
     struct State;
     std::unique_ptr<State> state_;

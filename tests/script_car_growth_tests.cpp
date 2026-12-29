@@ -118,6 +118,42 @@ std::optional<std::uint64_t> Hash(const PhysicsSandbox &sandbox) {
     return ReplaySimulationInstanceSemanticHash(*clone);
 }
 
+// States with cars of different sizes, kept and gone back to in any order, with
+// all ticks after them in one call.
+bool SameAfterRestores(PhysicsSandbox &reference, PhysicsSandbox &optimized) {
+    constexpr Vector3 KeptSizes[] = {{1.0f, 1.0f, 1.0f}, {2.0f, 2.0f, 2.0f},
+                                     {1.3f, 1.6f, 1.1f}, {1.7f, 1.2f, 1.9f}};
+    constexpr std::size_t Order[] = {0u, 1u, 0u, 3u, 2u, 1u, 3u, 0u, 2u, 2u, 1u};
+    std::vector<PhysicsSandboxState> expectedStates;
+    std::vector<PhysicsSandboxState> states;
+    for (const Vector3 &size : KeptSizes) {
+        if (!Resize(reference, size) || !Resize(optimized, size)) return false;
+        auto expected = reference.CaptureState();
+        auto got = optimized.CaptureState();
+        if (!expected || !got) return Fail("no state");
+        expectedStates.push_back(std::move(expected).Value());
+        states.push_back(std::move(got).Value());
+    }
+    std::uint32_t number = 0u;
+    for (const std::size_t kept : Order) {
+        const std::uint32_t ticks = 1u + 23u * (number++ % 4u);
+        if (!reference.RestoreState(expectedStates[kept]) ||
+            !optimized.RestoreState(states[kept]) ||
+            !reference.AdvanceTicks(ticks) || !optimized.AdvanceTicks(ticks)) {
+            return Fail("cannot go on from a kept state");
+        }
+        const auto expectedHash = Hash(reference);
+        const auto hash = Hash(optimized);
+        if (!expectedHash || !hash) return Fail("no state");
+        if (*expectedHash != *hash) {
+            return Fail("the engines differ " + std::to_string(ticks) +
+                        " ticks after a kept state with size " +
+                        std::to_string(KeptSizes[kept].x));
+        }
+    }
+    return true;
+}
+
 bool SameOnBothEngines(const std::string &packs, const std::string &path) {
     auto reference = Load(packs, path, SimulationBackend::Reference);
     auto optimized = Load(packs, path, SimulationBackend::OptimizedCpu);
@@ -154,7 +190,7 @@ bool SameOnBothEngines(const std::string &packs, const std::string &path) {
             }
         }
     }
-    return true;
+    return SameAfterRestores(*reference, *optimized);
 }
 
 }  // namespace

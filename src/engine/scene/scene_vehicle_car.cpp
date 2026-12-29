@@ -183,6 +183,14 @@ void CSceneVehicleCar::ClearWheelSurfaceObserver(void) {
   wheelSurfaceObserver = nullptr;
 }
 
+void CSceneVehicleCarWheelSurfaceObserver::OnWheelSurfacesUpdated(
+    CSceneVehicleCar &car) {
+  const u32 wheelCount = car.WheelGetCount();
+  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
+    OnWheelSurfaceUpdated(car, car.WheelAt(wheelIndex));
+  }
+}
+
 bool CSceneVehicleCar::WheelSurfaceObserverPreservesDynamics(void) const
     noexcept {
   return wheelSurfaceObserver == nullptr ||

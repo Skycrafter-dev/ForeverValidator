@@ -75,6 +75,12 @@ struct CHmsDyna {
     void ClearCollisionReplacements(void);
     void ValidateDynamicState(
             void);
+    // The part of it that the forces and the contacts read.
+    void KeepPlace(void) {
+        writeState.rotationQuat = currentState.rotationQuat;
+        writeState.rotation = currentState.rotation;
+        writeState.position = currentState.position;
+    }
     void CopyStateToTemp(
             void);
     void CopyTempToState(
@@ -193,6 +199,7 @@ struct CHmsDyna {
         ~ContactCheckObserver() = default;
     };
     void SetContactCheckObserver(ContactCheckObserver *observer) { contactCheckObserver_ = observer; }
+    bool HasContactCheckObserver(void) const { return contactCheckObserver_ != nullptr; }
 
 private:
     ContactCheckObserver *contactCheckObserver_ = nullptr;

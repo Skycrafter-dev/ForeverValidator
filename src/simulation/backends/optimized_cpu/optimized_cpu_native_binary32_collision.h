@@ -21,8 +21,14 @@ struct OptimizedCpuEllipsoidMeshPacketLane {
 // or none (the lanes one at a time). Each gives the same results bit for bit.
 // FOREVERVALIDATOR_CPU=avx2 | avx | sse2 | scalar asks for a lower one (tests).
 enum class OptimizedCpuPacketIsa { Scalar, Sse2, Avx, Avx2, Avx512 };
-OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept;
-bool OptimizedCpuEllipsoidMeshPacketAvailable(void) noexcept;
+inline OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
+    // None while the program is starting.
+    extern const OptimizedCpuPacketIsa OptimizedCpuPacketIsaFound;
+    return OptimizedCpuPacketIsaFound;
+}
+inline bool OptimizedCpuEllipsoidMeshPacketAvailable(void) noexcept {
+    return OptimizedCpuPacketIsaInUse() != OptimizedCpuPacketIsa::Scalar;
+}
 bool GmCollision_EllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary32WithStaticCache(
         const OptimizedCpuEllipsoidMeshPacketLane *lanes,
         std::size_t laneCount,

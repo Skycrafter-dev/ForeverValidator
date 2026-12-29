@@ -192,6 +192,24 @@ float OptimizedCpuCompiledTuningCurve::EvaluateElsewhere(
     return Evaluate(input);
 }
 
+float OptimizedCpuCompiledTuningCurve::Evaluate(
+        float input, Piece &piece) const noexcept {
+    const float result = Evaluate(input);
+    if (!(input > current_.above) || !(input <= current_.upTo)) {
+        piece = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        return result;
+    }
+    piece = {current_.above, current_.upTo,  current_.position,
+             current_.span,  current_.value, current_.nextValue};
+    if (current_.isFlat) {
+        // Whatever the input, b is zero and the value stays.
+        piece.position = -std::numeric_limits<float>::max();
+        piece.span = std::numeric_limits<float>::infinity();
+        piece.nextValue = -0.0f;
+    }
+    return result;
+}
+
 void OptimizedCpuCompiledTuningCurve::RaiseInexactStatus(void) noexcept {
     std::feraiseexcept(FE_INEXACT);
 }

@@ -28,6 +28,8 @@ private:
 #if defined(__i386__) || defined(__x86_64__)
     unsigned int savedMxcsr_ = 0u;
 #endif
+    int savedFlags_ = 0;
+    bool onlyFlagsChange_ = false;
     bool environmentCaptured_ = false;
     bool established_ = false;
     bool restored_ = false;

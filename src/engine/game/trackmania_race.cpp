@@ -419,10 +419,10 @@ void CTrackManiaRace::CaptureStuntClone(RuntimeClone &clone) const {
     clone.replayStuntsTimeLimitMs = replayStuntsTimeLimitMs_;
     clone.replayStuntsRaceStartTimeMs = replayStuntsRaceStartTimeMs_;
     clone.replayStuntState = replayStuntState_;
-    clone.replayStuntInputHistory = replayStuntInputHistory_;
-    clone.replayStuntInputHistorySize = replayStuntInputHistorySize_;
-    clone.replayStuntLocationHistory = replayStuntLocationHistory_;
-    clone.replayStuntLocationHistorySize = replayStuntLocationHistorySize_;
+    replayStuntInputHistory_.CopyTo(clone.replayStuntInputHistory);
+    clone.replayStuntInputHistorySize = replayStuntInputHistory_.Size();
+    replayStuntLocationHistory_.CopyTo(clone.replayStuntLocationHistory);
+    clone.replayStuntLocationHistorySize = replayStuntLocationHistory_.Size();
     clone.replayStuntPreviousLocation = replayStuntPreviousLocation_;
     clone.replayStuntTakeoffLocation = replayStuntTakeoffLocation_;
     clone.replayStuntRotation = replayStuntRotation_;
@@ -450,9 +450,9 @@ bool CTrackManiaRace::PrepareRuntimeCloneRestore(
         stuntEvents_.reserve(clone.stuntEvents.size());
         acceptedCheckpointEvents_.reserve(clone.acceptedCheckpointEvents.size());
         return clone.replayStuntInputHistorySize <=
-                       replayStuntInputHistory_.size() &&
+                       ReplayStuntInputHistoryCount &&
                clone.replayStuntLocationHistorySize <=
-                       replayStuntLocationHistory_.size();
+                       ReplayStuntLocationHistoryCount;
     } catch (const std::bad_alloc &) {
         return false;
     }
@@ -475,10 +475,10 @@ void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
     replayStuntsTimeLimitMs_ = clone.replayStuntsTimeLimitMs;
     replayStuntsRaceStartTimeMs_ = clone.replayStuntsRaceStartTimeMs;
     replayStuntState_ = clone.replayStuntState;
-    replayStuntInputHistory_ = clone.replayStuntInputHistory;
-    replayStuntInputHistorySize_ = clone.replayStuntInputHistorySize;
-    replayStuntLocationHistory_ = clone.replayStuntLocationHistory;
-    replayStuntLocationHistorySize_ = clone.replayStuntLocationHistorySize;
+    replayStuntInputHistory_.Set(clone.replayStuntInputHistory,
+                                 clone.replayStuntInputHistorySize);
+    replayStuntLocationHistory_.Set(clone.replayStuntLocationHistory,
+                                    clone.replayStuntLocationHistorySize);
     replayStuntPreviousLocation_ = clone.replayStuntPreviousLocation;
     replayStuntTakeoffLocation_ = clone.replayStuntTakeoffLocation;
     replayStuntRotation_ = clone.replayStuntRotation;

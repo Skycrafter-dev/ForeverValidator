@@ -7,6 +7,7 @@
 #include "engine/game/surface_material.h"
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/scene/scene_vehicle_car.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_body_turn.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vector3.h"
 
 struct CHmsCollisionBuffer;
@@ -15,20 +16,16 @@ struct CPlugPhysicalParameters;
 struct CPlugTree;
 struct SHmsPhysicalCollision;
 
+// Answers one collision as the general way does, with what the objects hold.
+void OptimizedCpuRespondToCollision(const SHmsPhysicalCollision &collision);
+
 // A body's place and speeds after its integration.
 struct OptimizedCpuBodyPose {
     using Vector = forevervalidator::simulation::OptimizedCpuVector3;
     using Columns = forevervalidator::simulation::OptimizedCpuColumns3;
 
-    // The rotation the body will have after dt if nothing else turns it.
-    // Calculated before the forces are, so that it is there when they are.
-    struct Turn {
-        GmQuat from;
-        Vector angularSpeed;
-        float dt;
-        GmQuat quat;
-        Columns rotation;
-    };
+    using Turn = forevervalidator::simulation::OptimizedCpuBodyTurn;
+
     Turn turn;
 
     Columns rotation;
@@ -54,13 +51,23 @@ struct OptimizedCpuCarStep {
     bool Begin(CHmsCorpus &body);
     // False when a contact's handler changed that.
     bool Direct(void) const { return direct; }
+    // Whether a contact went the general way since Begin was called for a run
+    // of ticks: its handler may have changed more than the car's state.
+    bool MetOther(void) const { return metOther; }
+    void ForgetOther(void) { metOther = false; }
     // Before the forces of a substep.
     void TurnEarly(float dt);
     // After them.
     void Integrate(float dt);
-    // After the contacts were found.
-    void Respond(CHmsCollisionBuffer &collisions);
+    // After the contacts were found. Whether the replacements stay in the
+    // body's list, which only the state after a tick shows.
+    void Respond(CHmsCollisionBuffer &collisions, bool keepReplacements);
     void Settle(void);
+    // After somebody was called who can change the map or the car's numbers.
+    void Forget(void);
+    // What the car does after a tick's contacts. An unseen tick leaves what the
+    // next one replaces.
+    void EndTick(bool isSeen);
 
 private:
     struct Contact {
@@ -74,8 +81,41 @@ private:
         bool sideA;
     };
 
+    // A body that does not move and has no handler of its own, while the car is
+    // side A.
+    struct Peer {
+        const CHmsCorpus *corpus = nullptr;
+        const void *pair = nullptr;
+        // Its forward axis by its length, in the world and to the car as it
+        // stood before the step.
+        Vector worldForward;
+        GmVec3 forward;
+        CHmsCorpusId id;
+        u32 step = 0u;
+    };
+
     void Load(void);
     void LoadSolid(void);
+    const Peer *FindPeer(const SHmsPhysicalCollision &collision);
+    const Peer *AddPeer(const SHmsPhysicalCollision &collision);
+    const Peer *TurnPeer(Peer &peer);
+    bool GuessAgain(u32 place, const SHmsPhysicalCollision &collision);
+    // What goes from contact to contact. The linear speed's lanes are z, x and
+    // y.
+    struct Moving {
+        Vector linear;
+        Vector angular;
+        Vector replacementSum;
+        Vector impulses;
+    };
+    Moving LoadMoving(void) const;
+    void StoreMoving(const Moving &moving);
+    bool RespondToWheel(const SHmsPhysicalCollision &collision,
+                        u32 place,
+                        Moving &moving);
+    void RespondToRare(const SHmsPhysicalCollision &collision);
+    void ListReplacements(void);
+    static Vector SumWith(Vector replacement, Vector sum);
     void StoreSpeeds(void) const;
     bool RespondToStatic(const SHmsPhysicalCollision &collision);
     void RespondToOther(const SHmsPhysicalCollision &collision);
@@ -101,19 +141,47 @@ private:
     u32 wheelCount = 0u;
     std::array<const CPlugTree *, MaximumWheels> wheelTrees;
     bool direct = false;
+    bool metOther = false;
     bool plainAngularScales = false;
+    // The impulse of a wheel's contact needs no more than RespondToWheel does.
+    bool plainWheels = false;
+    bool solidLoaded = false;
+    // What the last contacts were with, by their places: mostly it is the same
+    // again.
+    struct Guess {
+        const CPlugTree *tree = nullptr;
+        CSceneVehicleCar::SSimulationWheel *wheel = nullptr;
+        bool isFront = false;
+        EPlugSurfaceMaterialId material = EPlugSurfaceMaterialId_Concrete;
+        // Minus the strength of an impulse from the material, less one.
+        float restitution = 0.0f;
+    };
+    std::array<Guess, 8u> guesses;
+    std::array<Peer, 8u> peers;
+    u32 peerCount = 0u;
+    u32 step = 0u;
 
     OptimizedCpuBodyPose pose;
-    Columns writeRotationTransposed;
     Columns impulseInertia;
     Vector solidCenter;
+    // The rotation with the lanes z, x and y.
+    Columns rotationZxy;
+    // The diagonal of the inertia and the two scales of turned speeds in one.
+    Vector plainInertia;
+    Vector angularScales;
+    // How far a wheel gives way. Below all numbers when it is without limit.
+    float absorbMaximum;
     float inverseSolidMass;
 
     // What ComputeSynthetizedReplacement has after the replacements so far,
-    // when all of them came from here.
+    // when all of them came from here. Before the first it is the zero that
+    // nothing is changed by.
     Vector replacementSum;
-    u32 replacementCount = 0u;
     bool replacementsSummed = false;
+    bool keepReplacements = false;
+    // The last ones, which the body's list does not have yet.
+    u32 replacementCount = 0u;
+    std::array<Vector, 8u> replacements;
 };
 
 #endif

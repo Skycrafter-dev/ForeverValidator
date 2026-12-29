@@ -28,6 +28,9 @@ struct CHmsCorpus {
     const GmIso4 &LocalLocation(void) const { return localIso; }
     void RestoreLocalLocation(const GmIso4 &location) noexcept {
         localIso = location;
+        if (dyna == nullptr && collisionManagerZone != nullptr) {
+            collisionManagerZone->NoteBodiesChanged();
+        }
     }
     // How long the forward axis counts for a boost. Not part of the location.
     void SetForwardLength(float length) { forwardLength_ = length; }

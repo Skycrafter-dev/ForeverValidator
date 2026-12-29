@@ -69,14 +69,14 @@ struct CHmsCollisionBuffer : CGmCollisionBuffer {
     SHmsPhysicalCollision &AddPhysicalCollision(void);
     void AddPhysicalCollision(const SHmsPhysicalCollision &collision);
     // Writes the contact once, in its place.
-    void AddPhysicalCollision(
+    SHmsPhysicalCollision &AddPhysicalCollision(
             const GmCollision &collision,
             CHmsCorpus *corpusA,
             CPlugTree *treeA,
             CHmsCorpus *corpusB,
             CPlugTree *treeB,
             const CHmsItem::SHmsCollisionGroupPair *groupPair) {
-        collisions.emplace_back(
+        return collisions.emplace_back(
                 collision, corpusA, treeA, corpusB, treeB, groupPair);
     }
     u32 PhysicalCollisionCount() const {
@@ -87,6 +87,9 @@ struct CHmsCollisionBuffer : CGmCollisionBuffer {
     }
     const SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index) const {
         return index < collisions.size() ? &collisions[index] : nullptr;
+    }
+    void KeepFirst(u32 count) {
+        collisions.erase(collisions.begin() + count, collisions.end());
     }
     void SortForCollisionResponse(void);
     void TransformMeshCollisionsToWorldForGmSurf(u32 firstNew, const GmIso4 &meshIso);

@@ -323,7 +323,8 @@ bool BuildPacketGroups(
 float ParentMarginOf(
         const std::vector<GmMeshOctreeCell> &cells,
         const std::vector<std::uint8_t> &depths,
-        std::size_t maximumDepth) {
+        std::size_t maximumDepth,
+        double roundings) {
     struct Reach {
         double minimum[3u];
         double maximum[3u];
@@ -362,11 +363,34 @@ float ParentMarginOf(
         }
         outside = std::max(outside, reach.outside);
     }
-    constexpr double Roundings = 32.0;
     constexpr double QueryReach = 16.0;
     return static_cast<float>(
-            outside + (farthest + QueryReach) * Roundings *
+            outside + (farthest + QueryReach) * roundings *
                     std::numeric_limits<float>::epsilon());
+}
+
+// How far a corner of the triangle sticks out of the box.
+double FarthestOutside(
+        const OptimizedCpuStaticMeshTriangleData &triangle,
+        const GmBoxAligned &box) {
+    double outside = 0.0;
+    for (const GmVec3 &vertex : triangle.vertices) {
+        const double ways[3u] = {
+            std::fabs(static_cast<double>(vertex.x) - box.center.x) -
+                    box.halfExtents.x,
+            std::fabs(static_cast<double>(vertex.y) - box.center.y) -
+                    box.halfExtents.y,
+            std::fabs(static_cast<double>(vertex.z) - box.center.z) -
+                    box.halfExtents.z,
+        };
+        for (const double way : ways) {
+            if (!std::isfinite(way)) {
+                return std::numeric_limits<double>::infinity();
+            }
+            outside = std::max(outside, way);
+        }
+    }
+    return outside;
 }
 
 std::vector<OptimizedCpuStaticMeshSiblingGroup> BuildSiblingGroups(
@@ -592,7 +616,7 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         rebuilt.sourceCellCount_ = cells.size();
         rebuilt.maximumTraversalDepth_ = maximumTraversalDepth;
         rebuilt.parentMargin_ = ParentMarginOf(
-                cells, traversalDepths, maximumTraversalDepth);
+                cells, traversalDepths, maximumTraversalDepth, 32.0);
         rebuilt.packetCells_.resize(cells.size());
         rebuilt.parentCells_.resize(cells.size());
         std::vector<u32> path(maximumTraversalDepth + 1u);
@@ -660,6 +684,33 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             }
         }
 
+        rebuilt.packetTriangles_.resize(cells.size());
+        double outside = 0.0;
+        for (std::size_t cellIndex = 0u;
+             cellIndex < cells.size();
+             ++cellIndex) {
+            if (!cells[cellIndex].ContainsTriangle()) {
+                continue;
+            }
+            const OptimizedCpuStaticMeshTriangleData &triangle =
+                    rebuilt.triangles_[cells[cellIndex].TriangleIndex()];
+            rebuilt.packetTriangles_[cellIndex] = {
+                triangle.vertices,
+                static_cast<u32>(triangle.material.Index()) << 16u,
+                cells[cellIndex].Bounds(),
+            };
+            outside = std::max(
+                    outside,
+                    FarthestOutside(triangle, cells[cellIndex].Bounds()));
+        }
+        // The tests' own roundings are three of the sizes of the boxes; the
+        // collision's places of the corners are off by less than 20 of the
+        // coordinates.
+        rebuilt.pointMargin_ =
+                static_cast<float>(outside * 1.001) +
+                ParentMarginOf(cells, traversalDepths, maximumTraversalDepth,
+                               24.0);
+
         rebuilt.siblingGroups_ = BuildSiblingGroups(cells);
         std::vector<OptimizedCpuNearBoxTree::Entry> nearBoxes;
         for (std::size_t cellIndex = 0u;
@@ -704,9 +755,11 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     sourceCellCount_ = 0u;
     maximumTraversalDepth_ = 0u;
     parentMargin_ = 0.0f;
+    pointMargin_ = 0.0f;
     slack_ = 0.0f;
     parentCells_.clear();
     packetCells_.clear();
+    packetTriangles_.clear();
     packetGroups_.clear();
     siblingGroups_.clear();
     nearTree_.Clear();

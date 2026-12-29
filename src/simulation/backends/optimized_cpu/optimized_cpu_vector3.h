@@ -4,6 +4,7 @@
 // Three floats that are calculated together, each as it would be alone. The
 // fourth lane holds what the inputs left there and is never stored.
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -45,6 +46,10 @@ struct OptimizedCpuVector3 {
         const __m128i equal = _mm_cmpeq_epi32(_mm_castps_si128(lanes),
                                               _mm_castps_si128(other.lanes));
         return (_mm_movemask_ps(_mm_castsi128_ps(equal)) & 7) == 7;
+    }
+    GM_INLINE bool IsFinite(void) const noexcept {
+        const __m128 none = _mm_sub_ps(lanes, lanes);
+        return (_mm_movemask_ps(_mm_cmpeq_ps(none, _mm_setzero_ps())) & 7) == 7;
     }
     GM_INLINE float X(void) const noexcept { return _mm_cvtss_f32(lanes); }
     GM_INLINE float Y(void) const noexcept {
@@ -107,6 +112,9 @@ struct OptimizedCpuVector3 {
         return Binary32::HaveSameEncoding(x, other.x) &&
                Binary32::HaveSameEncoding(y, other.y) &&
                Binary32::HaveSameEncoding(z, other.z);
+    }
+    GM_INLINE bool IsFinite(void) const noexcept {
+        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
     }
     GM_INLINE float X(void) const noexcept { return x; }
     GM_INLINE float Y(void) const noexcept { return y; }

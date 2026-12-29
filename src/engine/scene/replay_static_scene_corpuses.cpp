@@ -136,6 +136,10 @@ void ReplayStaticCorpus::SetCollision(bool enabled) {
     CPlugTree *tree = body_.CollisionTree();
     if (tree != nullptr && (CountCollidingSurfaces(*tree).count != 0u) != enabled) {
         SetSurfaceCollision(*tree, enabled);
+        if (CHmsCollisionManager::SZone *zone =
+                    body_.Corpus().RegisteredCollisionManagerZone()) {
+            zone->NoteBodiesChanged();
+        }
     }
 }
 

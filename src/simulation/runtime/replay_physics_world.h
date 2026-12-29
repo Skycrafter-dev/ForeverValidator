@@ -39,6 +39,10 @@ public:
     void ForgetEnvironment() noexcept { installedForceCallbacks_.reset(); }
     void AddVehicleBody(CHmsCorpus &corpus);
     void SetSimulationTime(const ReplayControlTick &tick);
+    // The same once this world's clock is the current one.
+    void SetSimulationTimeOfCurrent(const ReplayControlTick &tick) {
+        commandBuffer_.SetSimulationTime(tick.periodMs, tick.timeMs);
+    }
     void InstallSimulationTimeAsCurrent() {
         commandBuffer_.InstallAsCurrent();
     }

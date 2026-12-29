@@ -43,6 +43,10 @@ public:
         }
     }
 
+    bool Includes(const CHmsCorpus &source, const CHmsCorpus &target) const {
+        return Find(source, target) != nullptr;
+    }
+
     bool IsEnabled(const CHmsCorpus &source,
                    const CHmsCorpus &target) const {
         const Pair *pair = Find(source, target);

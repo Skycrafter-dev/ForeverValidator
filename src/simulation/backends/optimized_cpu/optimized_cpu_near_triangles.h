@@ -30,31 +30,62 @@
 // Those only have to meet the box of the triangle's cell, which holds for more
 // than what the ellipsoid touches (OptimizedCpuNearLooseness): no test here
 // leaves such a triangle out.
-struct OptimizedCpuNearTriangle {
-    // Its box, with the margin.
-    GmVec3 minimum{};
-    GmVec3 maximum{};
-    // Its plane: points with Dot(normal, point) == distance. The collision
-    // only takes centers in front of it.
-    GmVec3 normal{};
-    float distance = 0.0f;
-    float margin = 0.0f;
-    u32 recordIndex = 0u;
-    // In the hierarchy of the record's mesh; WholeRecord for a record whose
-    // surface only the ordinary collision handles (its box is the record's).
-    u32 cellIndex = 0u;
-
+//
+// All of it is about one triangle, relative to the region's middle.
+struct alignas(64) OptimizedCpuNearFace {
+    // For cellIndex: a record whose surface only the ordinary collision
+    // handles. Its box is the record's.
     static constexpr u32 WholeRecord = 0xffffffffu;
-};
 
-// Across a triangle's edges in its plane, out of it, and as far as
-// Dot(normal, point) reaches on them; zero for an edge without a length. By the
-// edge, whose fourth place is not used.
-struct alignas(16) OptimizedCpuNearEdges {
-    std::array<float, 4u> normalsX{};
-    std::array<float, 4u> normalsY{};
-    std::array<float, 4u> normalsZ{};
-    std::array<float, 4u> distances{};
+    // By axis: the box's lower end in the low half, its upper end's negative in
+    // the high half, in steps and rounded outward.
+    std::array<std::int32_t, 3u> ends;
+    u32 recordIndex;
+    // The normal, and the plane's distance with the margin. The collision only
+    // takes centers in front of the plane.
+    std::array<float, 4u> plane;
+    // xx, yy, 2xy, 2xz and 2yz of the normal.
+    std::array<float, 5u> products;
+    // How far behind the plane with the margin a center may be: twice that.
+    float behind;
+    // In the hierarchy of the record's mesh.
+    u32 cellIndex;
+    u32 unused;
+    // Across each edge in the plane, out of the triangle, and as far as the
+    // triangle reaches that way, with the margin; all zero for an edge without
+    // a length.
+    std::array<std::array<float, 4u>, 3u> edges;
+    std::array<float, 4u> unusedToo;
+};
+static_assert(sizeof(OptimizedCpuNearFace) == 128u);
+
+// Triangles in the order of the records and of their meshes' cells, relative to
+// the middle of a region. Among them are places without one, whose box nothing
+// meets.
+struct OptimizedCpuNearFaces {
+    // The region reaches this many steps from its middle.
+    static constexpr float FarthestStep = 32000.0f;
+    // Of an empty place on an axis: beyond every lane's.
+    static constexpr std::int32_t EmptyEnds = 0x7ff07ff0;
+    // For what may be touched from anywhere.
+    static constexpr float BehindEverything = 2.0e6f;
+
+    // The upper bytes of the ends, by their half and then by axis, each in a
+    // row of its own.
+    std::int8_t *ScanEnds(std::size_t row) noexcept {
+        return scan.data()->data() + room * row;
+    }
+    const std::int8_t *ScanEnds(std::size_t row) const noexcept {
+        return scan.data()->data() + room * row;
+    }
+
+    struct alignas(64) SixtyFourEnds : std::array<std::int8_t, 64u> {};
+    std::vector<OptimizedCpuNearFace> faces;
+    std::vector<SixtyFourEnds> scan;
+    std::size_t room = 0u;
+    std::size_t size = 0u;
+    std::array<float, 3u> middle{};
+    std::array<float, 3u> steps{};
 };
 
 // How far off the exact collision with a mesh at some place can be.
@@ -68,30 +99,17 @@ struct OptimizedCpuNearMargins {
     float reach = 0.0f;
 };
 
-// Triangles in the order of the records and of their meshes' cells, complete
-// for every query inside the region. Among them are places without one, whose
-// box nothing meets, and so are the eight after the last.
+// The triangles that meet a region of the world, complete for every query inside
+// it.
 class OptimizedCpuNearTriangleSet {
 public:
-    // The values of OptimizedCpuNearTriangle, each in a row of its own.
-    enum Row : std::size_t {
-        MinimumX,
-        MinimumY,
-        MinimumZ,
-        MaximumX,
-        MaximumY,
-        MaximumZ,
-        NormalX,
-        NormalY,
-        NormalZ,
-        Distance,
-        Margin,
-        RowCount,
-    };
-
     void Clear(void) noexcept;
     void Reset(const GmVec3 &minimum, const GmVec3 &maximum) noexcept;
-    void Add(const OptimizedCpuNearTriangle &triangle);
+    // A record that only the ordinary collision handles. The room is what its
+    // queries reach farther out than the region on every axis.
+    void AddRecord(const GmBoxAligned &bounds,
+                   const GmVec3 &room,
+                   u32 recordIndex);
     // The triangles of a mesh that meet the region. The query is a box around
     // the region in the mesh's space, with the margins; its half size is
     // another one for needles.
@@ -103,65 +121,10 @@ public:
             const GmVec3 &needleQueryHalf);
     bool Covers(const GmVec3 &minimum, const GmVec3 &maximum) const noexcept;
 
-    std::size_t Size(void) const noexcept { return size_; }
-    OptimizedCpuNearTriangle At(std::size_t index) const noexcept;
-    // Aligned for eight at once.
-    const float *Values(Row row) const noexcept {
-        return ValuesOf(values_, room_, row);
-    }
-    const u32 *RecordIndices(void) const noexcept {
-        return recordIndices_.data();
-    }
-    const u32 *CellIndices(void) const noexcept { return cellIndices_.data(); }
-    // Few triangles are asked for their edges, so the search that asks makes
-    // them, and only then.
-    bool EdgesAreMade(std::size_t index) const noexcept {
-        return edgesAreMade_[index] != 0u;
-    }
-    const OptimizedCpuNearEdges &EdgesOf(std::size_t index) const noexcept {
-        return edges_[index];
-    }
-    void SetEdges(std::size_t index,
-                  const OptimizedCpuNearEdges &edges) noexcept {
-        edges_[index] = edges;
-        edgesAreMade_[index] = 1u;
-    }
-    // The triangle in its mesh, and where that is.
-    struct Source {
-        const GmIso4 *iso;
-        const OptimizedCpuStaticMeshNearTriangle *triangle;
-    };
-    Source SourceOf(std::size_t index) const noexcept;
-
-    // Where a search adds triangles of a mesh, after the last one. It may write
-    // eight at once.
-    struct Addition {
-        std::array<float *, RowCount> values;
-        u32 *recordIndices;
-        u32 *cellIndices;
-        // In the mesh's order.
-        u32 *numbers;
-        std::size_t count;
-    };
+    std::size_t Size(void) const noexcept { return found_.size; }
+    const OptimizedCpuNearFaces &Faces(void) const noexcept { return found_; }
 
 private:
-    struct alignas(32) EightValues {
-        std::array<float, 8u> values;
-    };
-    struct AddedMesh {
-        u32 recordIndex;
-        GmIso4 iso;
-        const OptimizedCpuStaticMeshNearTriangle *triangles;
-    };
-
-    static const float *ValuesOf(const std::vector<EightValues> &values,
-                                 std::size_t room,
-                                 std::size_t row) noexcept {
-        return reinterpret_cast<const float *>(values.data()) + room * row;
-    }
-    float *PlaceIn(std::size_t row) noexcept {
-        return reinterpret_cast<float *>(values_.data()) + room_ * row + size_;
-    }
     void MakeRoomFor(std::size_t count);
     // After the last triangle.
     void Close(void) noexcept;
@@ -169,23 +132,21 @@ private:
     bool available_ = false;
     GmVec3 minimum_{};
     GmVec3 maximum_{};
-    std::size_t size_ = 0u;
-    std::size_t room_ = 0u;
-    std::vector<EightValues> values_;
-    std::vector<u32> recordIndices_;
-    std::vector<u32> cellIndices_;
-    std::vector<u32> numbers_;
-    std::vector<std::uint8_t> edgesAreMade_;
-    std::vector<OptimizedCpuNearEdges> edges_;
-    std::vector<AddedMesh> meshes_;
+    OptimizedCpuNearFaces found_;
     // For the search in one mesh.
     std::vector<u32> meshNumbers_;
 };
 
 // The ellipsoids of a packet, in the world's space.
 struct alignas(32) OptimizedCpuNearLanes {
-    // The x, y and z of each half axis.
-    OptimizedCpuPacketFloatLanes axes[3u][3u];
+    // The sum of the squares of the half axes h, h times its transposed: xx - zz,
+    // yy - zz, xy, xz, yz, and zz with some room. With them each reaches along
+    // a unit vector n no farther than the root of
+    //     nx^2 (xx - zz) + ny^2 (yy - zz) +
+    //     2 nx ny xy + 2 nx nz xz + 2 ny nz yz + zz.
+    OptimizedCpuPacketFloatLanes shape[6u];
+    // Of the longest radius, with some room.
+    OptimizedCpuPacketFloatLanes longestSquare;
     OptimizedCpuPacketFloatLanes minimum[3u];
     OptimizedCpuPacketFloatLanes maximum[3u];
     // The box around all of them.
@@ -202,13 +163,45 @@ bool PrepareOptimizedCpuNearLanes(
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         OptimizedCpuNearLanes *lanes) noexcept;
 
+// The eight ellipsoids of a Stadium car, each a leaf of one tree: their places
+// in it and its own place. The leaves mostly just move against it, and what
+// depends on how they are turned stays from pass to pass.
+struct alignas(32) OptimizedCpuNearStar {
+    // The axes of the tree and its origin in the world; the fourth of each means
+    // nothing.
+    float root[4u][4u];
+    std::array<const GmIso4 *, 8u> places;
+    // The leaves that are where the tree is; their places are not used.
+    std::uint32_t atRoot = 0u;
+
+    // Of the leaves' turns, as they were when they were last taken: the first
+    // eight values of each place, and by the leaf's axis and the tree's.
+    bool areTaken = false;
+    // They are rotations.
+    bool areAllowed = false;
+    // The leaves that are turned against the tree, and whether all of them are
+    // turned the same way.
+    std::uint32_t turned = 0u;
+    bool areTurnedAlike = false;
+    // Set from the start: a search compares with them before it knows.
+    OptimizedCpuPacketFloatLanes taken[8u]{};
+    OptimizedCpuPacketFloatLanes turns[3u][3u]{};
+};
+
+// The leaves' places in the world, bit for bit as the ordinary collision makes
+// them, and all of the lanes. False as above.
+bool PlaceOptimizedCpuNearStar(
+        OptimizedCpuNearStar *star,
+        OptimizedCpuPreparedEllipsoidMeshPacket *prepared,
+        OptimizedCpuNearLanes *lanes) noexcept;
+
 // The triangles that a lane of the packet can touch, in order; returns how
-// many. The output has room for Size() of them, the scratch for eight more.
+// many. The lanes are within the set's region, and the output has room for one
+// more than Size().
 std::size_t FindOptimizedCpuNearContacts(
-        OptimizedCpuNearTriangleSet &set,
+        const OptimizedCpuNearTriangleSet &set,
         const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
         const OptimizedCpuNearLanes &lanes,
-        u32 *triangleIndices,
         OptimizedCpuPacketTriangle *contacts) noexcept;
 
 // For queries in this region of the world.
@@ -223,12 +216,5 @@ OptimizedCpuNearMargins OptimizedCpuNearMarginsFor(
 // farther out than the region by these shares of half its size.
 constexpr float OptimizedCpuNearLooseness = 0.74f;
 constexpr float OptimizedCpuNearRecordLooseness = 2.01f;
-
-// A record that only the ordinary collision handles. The room is what its
-// queries reach farther out than the region on every axis.
-OptimizedCpuNearTriangle MakeOptimizedCpuNearRecord(
-        const GmBoxAligned &bounds,
-        const GmVec3 &room,
-        u32 recordIndex) noexcept;
 
 #endif

@@ -16,8 +16,10 @@ public:
     virtual void AfterCollisionSubstep(CHmsCorpus &corpus, float dt) = 0;
 };
 class OptimizedCpuStaticSurfaceTransformCache;
+struct OptimizedCpuCarStep;
 namespace forevervalidator::simulation {
 class OptimizedCpuVehicleForceContext;
+struct OptimizedCpuFlatCar;
 }
 
 struct CHmsZone {
@@ -83,11 +85,14 @@ struct CHmsZoneDynamic : CHmsZone {
     void ComputeCorpusForces(
             CHmsCorpus *corpus,
             float dt);
+    // Before a step whose tick's end replaces the write state, keepsPlaceOnly
+    // leaves all of it but the place as it was.
     void ComputeCorpusForcesOptimizedCpuVehicle(
             CHmsCorpus *corpus,
             float dt,
             forevervalidator::simulation::
-                    OptimizedCpuVehicleForceContext &context);
+                    OptimizedCpuVehicleForceContext &context,
+            bool keepsPlaceOnly = false);
     void AddCorpus(CHmsCorpus *corpus) override;
     void RemoveCorpus(CHmsCorpus *corpus) override;
     void SolveImpulse(
@@ -113,6 +118,33 @@ struct CHmsZoneDynamic : CHmsZone {
             const OptimizedCpuStaticSurfaceTransformCache &transforms,
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext &context);
+    // Whether this body is the only one that moves, no observer hears of its
+    // steps and it takes the direct way. Holds until a contact goes the general
+    // way. Prepares the collisions for all ticks until then.
+    bool BeginOptimizedCpuPlainTicks(
+            CHmsCorpus &corpus,
+            OptimizedCpuCarStep &car);
+    // Around ticks of that body that follow each other. In between its objects
+    // may be behind.
+    void OpenOptimizedCpuPlainTicks(
+            const OptimizedCpuStaticSurfaceTransformCache &transforms,
+            forevervalidator::simulation::
+                    OptimizedCpuVehicleForceContext &context);
+    void CloseOptimizedCpuPlainTicks(
+            const OptimizedCpuStaticSurfaceTransformCache &transforms,
+            forevervalidator::simulation::
+                    OptimizedCpuVehicleForceContext &context);
+    // PhysicsStep2OptimizedCpuNativeBinary32Cached for that body. An unseen
+    // tick leaves what the next one replaces: the states before the tick, what
+    // the wheels show and, if the car is in its block, its objects. False when
+    // Begin has to be asked again.
+    bool PhysicsStep2OptimizedCpuPlain(
+            const OptimizedCpuStaticSurfaceTransformCache &transforms,
+            forevervalidator::simulation::
+                    OptimizedCpuVehicleForceContext &context,
+            CHmsCorpus &corpus,
+            OptimizedCpuCarStep &car,
+            bool isSeen);
 
 private:
     void NotifyBeforeCollisionSubstep(CHmsCorpus &corpus, float dt) {
@@ -131,6 +163,23 @@ private:
             bool nativeBinary32,
             forevervalidator::simulation::
                     OptimizedCpuVehicleForceContext *vehicleForceContext);
+
+    // One tick of a body with dynamics, in as many steps as its speed asks for.
+    template <typename Detect, typename ComputeForces>
+    void StepOptimizedCpuCachedBody(
+            CHmsCorpus &corpus,
+            float dt,
+            u32 substeps,
+            const Detect &detectCollisions,
+            const ComputeForces &computeForces,
+            OptimizedCpuCarStep &car,
+            bool isSeen,
+            forevervalidator::simulation::OptimizedCpuFlatCar *flat);
+
+    forevervalidator::simulation::OptimizedCpuFlatCar *TryBeginFlatCar(
+            CHmsCorpus &corpus,
+            forevervalidator::simulation::
+                    OptimizedCpuVehicleForceContext *context);
 
     // How the last tick was split into steps.
     struct StepPlan {

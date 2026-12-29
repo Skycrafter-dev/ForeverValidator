@@ -82,17 +82,18 @@ FV_PACKET_INLINE bool DirectLaneBoxValuesAreBounded(
 FV_PACKET_INLINE void DirectLaneTranspose(
         const std::array<const float *, EllipsoidPacketWidth> &places,
         V8F (&values)[4u]) noexcept {
-    __m128 low[4u];
-    __m128 high[4u];
-    for (std::size_t index = 0u; index < 4u; ++index) {
-        low[index] = _mm_loadu_ps(places[index]);
-        high[index] = _mm_loadu_ps(places[index + 4u]);
-    }
-    _MM_TRANSPOSE4_PS(low[0u], low[1u], low[2u], low[3u]);
-    _MM_TRANSPOSE4_PS(high[0u], high[1u], high[2u], high[3u]);
-    for (std::size_t index = 0u; index < 4u; ++index) {
-        values[index] = V8_join_ps(low[index], high[index]);
-    }
+    const V8F a = V8_loadu2_ps(places[0u], places[4u]);
+    const V8F b = V8_loadu2_ps(places[1u], places[5u]);
+    const V8F c = V8_loadu2_ps(places[2u], places[6u]);
+    const V8F d = V8_loadu2_ps(places[3u], places[7u]);
+    const V8F lowAb = V8_unpacklo_ps(a, b);
+    const V8F lowCd = V8_unpacklo_ps(c, d);
+    const V8F highAb = V8_unpackhi_ps(a, b);
+    const V8F highCd = V8_unpackhi_ps(c, d);
+    values[0u] = V8_movelh_ps(lowAb, lowCd);
+    values[1u] = V8_movehl_ps(lowAb, lowCd);
+    values[2u] = V8_movelh_ps(highAb, highCd);
+    values[3u] = V8_movehl_ps(highAb, highCd);
 }
 
 // The boxes of the star's lanes in the world; false if the packed arithmetic
@@ -172,104 +173,6 @@ bool DirectLaneStarBoundsPacked(
     V8_store_ps(bounds->extentY, transformedHalfY);
     V8_store_ps(bounds->extentZ, transformedHalfZ);
     return true;
-}
-
-// The places and the radii of the star's ellipsoids: what the mesh packet
-// needs before it makes contacts. The buffers and materials are left out.
-FV_DIRECT_LANE_TARGET
-void PrepareDirectLaneStarPacked(
-        const GmIso4 &rootLocation,
-        const OptimizedCpuMovingEllipsoidPacketPlan &movingPlan,
-        OptimizedCpuPreparedEllipsoidMeshPacket *prepared) noexcept {
-    const auto *planNodes = movingPlan.NodeData();
-    const auto *planLanes = movingPlan.LaneData();
-    std::array<const float *, EllipsoidPacketWidth> places;
-    std::array<const GmVec3 *, EllipsoidPacketWidth> radii;
-    std::uint32_t rootMask = 0u;
-    for (std::size_t laneIndex = 0u;
-         laneIndex < EllipsoidPacketWidth;
-         ++laneIndex) {
-        const OptimizedCpuMovingEllipsoidPacketPlan::Node &node =
-                planNodes[laneIndex + 1u];
-        places[laneIndex] = reinterpret_cast<const float *>(
-                node.usesLocalTransform ? &node.tree->LocalIso()
-                                        : &rootLocation);
-        if (!node.usesLocalTransform) {
-            rootMask |= 1u << laneIndex;
-        }
-        radii[laneIndex] = &static_cast<const GmSurfEllipsoid &>(
-                *planLanes[laneIndex].surface->Geometry()).radii;
-    }
-    static_assert(sizeof(GmIso4) == 12u * sizeof(float));
-    V8F local[3u][4u];
-    for (V8F (&values)[4u] : local) {
-        DirectLaneTranspose(places, values);
-        for (const float *&place : places) {
-            place += 4;
-        }
-    }
-
-    const V8I bitValues = V8_setr_epi32(
-            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80);
-    const V8F atRoot = V8_castsi256_ps(V8_cmpeq_epi32(
-            V8_and_si256(V8_set1_epi32(static_cast<int>(rootMask)), bitValues),
-            bitValues));
-    // The local transform and then the root's, or the root's alone.
-    const GmMat3 &rotation = rootLocation.rotation;
-    const GmVec3 *const rootBases[4u] = {
-        &rotation.basisX, &rotation.basisY, &rotation.basisZ,
-        &rootLocation.translation};
-    OptimizedCpuPacketFloatLanes *const world[4u][3u] = {
-        {&prepared->worldXx, &prepared->worldYx, &prepared->worldZx},
-        {&prepared->worldXy, &prepared->worldYy, &prepared->worldZy},
-        {&prepared->worldXz, &prepared->worldYz, &prepared->worldZz},
-        {&prepared->worldTx, &prepared->worldTy, &prepared->worldTz},
-    };
-    for (std::size_t basis = 0u; basis < 4u; ++basis) {
-        const V8F x = local[basis * 3u / 4u][basis * 3u % 4u];
-        const V8F y = local[(basis * 3u + 1u) / 4u][(basis * 3u + 1u) % 4u];
-        const V8F z = local[(basis * 3u + 2u) / 4u][(basis * 3u + 2u) % 4u];
-        V8F worldX = DirectLaneDot3(
-                x, y, z,
-                rotation.basisX.x, rotation.basisY.x, rotation.basisZ.x);
-        V8F worldY = DirectLaneDot3(
-                x, y, z,
-                rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y);
-        V8F worldZ = DirectLaneDot3(
-                x, y, z,
-                rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z);
-        if (basis == 3u) {
-            worldX = V8_add_ps(worldX, V8_set1_ps(rootBases[3u]->x));
-            worldY = V8_add_ps(worldY, V8_set1_ps(rootBases[3u]->y));
-            worldZ = V8_add_ps(worldZ, V8_set1_ps(rootBases[3u]->z));
-        }
-        const GmVec3 &root = *rootBases[basis];
-        V8_store_ps(world[basis][0u]->values.data(),
-                    V8_blendv_ps(worldX, V8_set1_ps(root.x), atRoot));
-        V8_store_ps(world[basis][1u]->values.data(),
-                    V8_blendv_ps(worldY, V8_set1_ps(root.y), atRoot));
-        V8_store_ps(world[basis][2u]->values.data(),
-                    V8_blendv_ps(worldZ, V8_set1_ps(root.z), atRoot));
-    }
-
-    const V8F one = V8_set1_ps(1.0f);
-#define FV_DIRECT_LANE_RADII(axis) \
-    V8_join_ps(_mm_setr_ps(radii[0u]->axis, radii[1u]->axis, \
-                           radii[2u]->axis, radii[3u]->axis), \
-               _mm_setr_ps(radii[4u]->axis, radii[5u]->axis, \
-                           radii[6u]->axis, radii[7u]->axis))
-    const V8F radiiX = FV_DIRECT_LANE_RADII(x);
-    const V8F radiiY = FV_DIRECT_LANE_RADII(y);
-    const V8F radiiZ = FV_DIRECT_LANE_RADII(z);
-#undef FV_DIRECT_LANE_RADII
-    V8_store_ps(prepared->radiiX.values.data(), radiiX);
-    V8_store_ps(prepared->radiiY.values.data(), radiiY);
-    V8_store_ps(prepared->radiiZ.values.data(), radiiZ);
-    V8_store_ps(prepared->inverseRadiiX.values.data(), V8_div_ps(one, radiiX));
-    V8_store_ps(prepared->inverseRadiiY.values.data(), V8_div_ps(one, radiiY));
-    V8_store_ps(prepared->inverseRadiiZ.values.data(), V8_div_ps(one, radiiZ));
-    prepared->laneCount = EllipsoidPacketWidth;
-    prepared->preparedMask = 0xffu;
 }
 
 FV_DIRECT_LANE_TARGET

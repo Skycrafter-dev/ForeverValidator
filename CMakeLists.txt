@@ -847,6 +847,38 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
     endforeach()
 
+    add_executable(forevervalidator-optimized-cpu-kernel-near-search-tests
+        tests/optimized_cpu_near_search_tests.cpp)
+    target_include_directories(
+        forevervalidator-optimized-cpu-kernel-near-search-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-optimized-cpu-kernel-near-search-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-optimized-cpu-kernel-near-search-tests)
+    foreach(instructions avx512 avx2 avx sse2)
+        add_test(NAME forevervalidator-optimized-cpu-near-search-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-kernel-near-search-tests)
+        set_tests_properties(
+            forevervalidator-optimized-cpu-near-search-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
+    add_executable(forevervalidator-optimized-cpu-box-edge-tests
+        tests/optimized_cpu_box_edge_tests.cpp)
+    target_include_directories(forevervalidator-optimized-cpu-box-edge-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-optimized-cpu-box-edge-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-optimized-cpu-box-edge-tests)
+    foreach(instructions avx512 avx2 avx sse2 scalar)
+        add_test(NAME forevervalidator-optimized-cpu-box-edges-${instructions}
+                 COMMAND forevervalidator-optimized-cpu-box-edge-tests)
+        set_tests_properties(forevervalidator-optimized-cpu-box-edges-${instructions}
+            PROPERTIES ENVIRONMENT "FOREVERVALIDATOR_CPU=${instructions}")
+    endforeach()
+
     add_executable(forevervalidator-cuda-state-layout-tests
         tests/cuda_state_layout_tests.cpp)
     target_include_directories(

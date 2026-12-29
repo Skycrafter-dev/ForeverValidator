@@ -58,6 +58,14 @@ public:
             bool staticSceneReady);
     void PrepareStep(const ReplayControlTick &tick,
                      ReplayVehicleBody &body);
+    // PrepareStep for a race without clips, for a tick that follows another one
+    // and only drives.
+    void PreparePlainStep(const ReplayControlTick &tick) {
+        ApplyControls(tick.controls);
+        if (tick.actions.enableRaceSimulation) {
+            vehicle_->car.BeginRaceSimulation();
+        }
+    }
     // Lets the clip or the triggers at the car's place change it, after every
     // step.
     void RunRaceClips(std::uint32_t timeMs, ReplayVehicleBody &body);
@@ -244,6 +252,7 @@ private:
             forevervalidator::scripts::ScriptWaypoint::Nothing;
     // The car with the numbers that scripts wrote, once they did.
     std::unique_ptr<ClipTuning> scriptTuning_;
+    std::uint32_t scriptTuningNumber_ = 0u;  // ReplayVehicleScripts' of it
     GmVec3 gravity_{0.0f, -10.0f, 0.0f};
     std::optional<std::uint32_t> raceStartTimeMs_;
     bool missesControls_ = false;  // those of the next tick
