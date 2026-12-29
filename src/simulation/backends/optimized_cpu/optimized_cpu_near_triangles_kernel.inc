@@ -53,6 +53,22 @@ FV_PACKET_INLINE std::size_t NearCountOf(std::uint32_t lanes) {
 #endif
 }
 
+FV_PACKET_INLINE std::size_t NearCountOfWord(std::uint64_t word) {
+#if defined(FV_PACKET_WIDENS_BYTES)
+    return static_cast<std::size_t>(
+            _mm_popcnt_u32(static_cast<std::uint32_t>(word)) +
+            _mm_popcnt_u32(static_cast<std::uint32_t>(word >> 32u)));
+#else
+    constexpr std::uint64_t Twos = 0x5555555555555555u;
+    constexpr std::uint64_t Fours = 0x3333333333333333u;
+    constexpr std::uint64_t Bytes = 0x0f0f0f0f0f0f0f0fu;
+    word -= (word >> 1u) & Twos;
+    word = (word & Fours) + ((word >> 2u) & Fours);
+    word = (word + (word >> 4u)) & Bytes;
+    return static_cast<std::size_t>((word * 0x0101010101010101u) >> 56u);
+#endif
+}
+
 // The numbers of these lanes, counted from the first, in order; it writes eight
 // whatever there are.
 FV_PACKET_INLINE void NearStoreNumbers(
@@ -1104,56 +1120,121 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
     const V8F squaredRadius = NearLoad(lanes.longestSquare);
     const V8F zero = V8_setzero_ps();
 
+    const auto height = [&](const std::array<float, 4u> &plane)
+            FV_PACKET_LAMBDA {
+        return V8_fmadd_ps(
+                V8_set1_ps(plane[2u]), center.z,
+                V8_fmadd_ps(V8_set1_ps(plane[1u]), center.y,
+                            V8_fmsub_ps(V8_set1_ps(plane[0u]), center.x,
+                                        V8_set1_ps(plane[3u]))));
+    };
+    // By their signs: the lanes whose boxes do not come to the triangle's, and
+    // those that are not in front of its plane.
+    const auto outside = [&](const OptimizedCpuNearFace &face, V8F above)
+            FV_PACKET_LAMBDA {
+        const V8I apart = NearAnyNegative(
+                V8_subs_epi16(endsX, NearEveryInt(face.ends[0u])),
+                V8_subs_epi16(endsY, NearEveryInt(face.ends[1u])),
+                V8_subs_epi16(endsZ, NearEveryInt(face.ends[2u])));
+        const V8F inFront = V8_add_ps(above, V8_set1_ps(face.behind));
+        return V8_or_ps(inFront, V8_castsi256_ps(apart));
+    };
+    // And those that are farther than the ellipsoid reaches, or than the ball
+    // around it: a contact is at a point of it that the ellipsoid holds, no
+    // farther from the center than the longest radius and no nearer than the
+    // way to the plane and, within it, to an edge that the center is outside
+    // of. Either of the two decides by its sign.
+    const auto farther = [&](const OptimizedCpuNearFace &face, V8F gap)
+            FV_PACKET_LAMBDA {
+        V8F reach = V8_fmadd_ps(V8_set1_ps(face.products[0u]), shape0, shape5);
+        reach = V8_fmadd_ps(V8_set1_ps(face.products[1u]), shape1, reach);
+        reach = V8_fmadd_ps(V8_set1_ps(face.products[2u]), shape2, reach);
+        reach = V8_fmadd_ps(V8_set1_ps(face.products[3u]), shape3, reach);
+        reach = V8_fmadd_ps(V8_set1_ps(face.products[4u]), shape4, reach);
+        const V8F beside = V8_max_ps(
+                V8_max_ps(height(face.edges[0u]), height(face.edges[1u])),
+                V8_max_ps(height(face.edges[2u]), zero));
+        return V8_or_ps(V8_fnmadd_ps(gap, gap, reach),
+                        V8_fnmadd_ps(gap, gap,
+                                     V8_fnmadd_ps(beside, beside,
+                                                  squaredRadius)));
+    };
+
+    // From this many triangles on, the ways to the edges are left for a second
+    // loop: most triangles are out before. For fewer, the end of one more loop
+    // that the processor does not foresee costs more.
+    constexpr std::size_t Many = 16u;
+    constexpr std::size_t MaximumWords = 16u;
     std::size_t found = 0u;
-    for (std::size_t first = 0u; first < set.size; first += 64u) {
-        std::uint64_t left = NearScan(car, set, first);
-        if (first + 32u < set.size) {
-            left |= static_cast<std::uint64_t>(NearScan(car, set, first + 32u))
-                    << 32u;
+    for (std::size_t start = 0u; start < set.size;
+         start += 64u * MaximumWords) {
+        const std::size_t end = std::min(set.size, start + 64u * MaximumWords);
+        std::uint64_t words[MaximumWords];
+        std::size_t firsts[MaximumWords];
+        std::size_t used = 0u;
+        std::size_t candidates = 0u;
+        for (std::size_t first = start; first < end; first += 64u) {
+            std::uint64_t left = NearScan(car, set, first);
+            if (first + 32u < end) {
+                left |= static_cast<std::uint64_t>(
+                                NearScan(car, set, first + 32u))
+                        << 32u;
+            }
+            words[used] = left;
+            firsts[used] = first;
+            used += left != 0u ? 1u : 0u;
+            candidates += NearCountOfWord(left);
         }
-        for (; left != 0u; left &= left - 1u) {
+        if (candidates < Many) {
+            for (std::size_t word = 0u; word < used; ++word) {
+                for (std::uint64_t left = words[word]; left != 0u;
+                     left &= left - 1u) {
+                    const OptimizedCpuNearFace &face =
+                            set.faces[firsts[word] +
+                                      static_cast<std::size_t>(
+                                              __builtin_ctzll(left))];
+                    const V8F above = height(face.plane);
+                    const std::uint32_t laneMask = static_cast<std::uint32_t>(
+                            V8_movemask_ps(V8_or_ps(
+                                    farther(face, V8_max_ps(above, zero)),
+                                    outside(face, above)))) ^ 0xffu;
+                    contacts[found] = {face.recordIndex, face.cellIndex,
+                                       laneMask, 0u};
+                    found += laneMask != 0u ? 1u : 0u;
+                }
+            }
+            continue;
+        }
+        // The ball without the edges leaves out only what it leaves out with
+        // them: a square less, rounded or not, is no larger. So the same lanes
+        // are left in the end.
+        std::size_t kept = found;
+        for (std::size_t word = 0u; word < used; ++word) {
+            for (std::uint64_t left = words[word]; left != 0u;
+                 left &= left - 1u) {
+                const std::size_t number =
+                        firsts[word] +
+                        static_cast<std::size_t>(__builtin_ctzll(left));
+                const OptimizedCpuNearFace &face = set.faces[number];
+                const V8F above = height(face.plane);
+                const V8F gap = V8_max_ps(above, zero);
+                const std::uint32_t laneMask = static_cast<std::uint32_t>(
+                        V8_movemask_ps(V8_or_ps(
+                                V8_fnmadd_ps(gap, gap, squaredRadius),
+                                outside(face, above)))) ^ 0xffu;
+                contacts[kept].recordIndex = static_cast<u32>(number);
+                contacts[kept].laneMask = laneMask;
+                kept += laneMask != 0u ? 1u : 0u;
+            }
+        }
+        for (std::size_t at = found; at < kept; ++at) {
             const OptimizedCpuNearFace &face =
-                    set.faces[first +
-                              static_cast<std::size_t>(__builtin_ctzll(left))];
-            const V8I apart = NearAnyNegative(
-                    V8_subs_epi16(endsX, NearEveryInt(face.ends[0u])),
-                    V8_subs_epi16(endsY, NearEveryInt(face.ends[1u])),
-                    V8_subs_epi16(endsZ, NearEveryInt(face.ends[2u])));
-            const auto height = [&](const std::array<float, 4u> &plane)
-                    FV_PACKET_LAMBDA {
-                return V8_fmadd_ps(
-                        V8_set1_ps(plane[2u]), center.z,
-                        V8_fmadd_ps(
-                                V8_set1_ps(plane[1u]), center.y,
-                                V8_fmsub_ps(V8_set1_ps(plane[0u]), center.x,
-                                            V8_set1_ps(plane[3u]))));
-            };
-            // In front of the plane, and no farther than the ellipsoid reaches.
-            const V8F above = height(face.plane);
-            const V8F inFront = V8_add_ps(above, V8_set1_ps(face.behind));
-            V8F reach = V8_fmadd_ps(V8_set1_ps(face.products[0u]), shape0,
-                                    shape5);
-            reach = V8_fmadd_ps(V8_set1_ps(face.products[1u]), shape1, reach);
-            reach = V8_fmadd_ps(V8_set1_ps(face.products[2u]), shape2, reach);
-            reach = V8_fmadd_ps(V8_set1_ps(face.products[3u]), shape3, reach);
-            reach = V8_fmadd_ps(V8_set1_ps(face.products[4u]), shape4, reach);
-            // And the ball around the ellipsoid comes to the triangle: a
-            // contact is at a point of it that the ellipsoid holds, no farther
-            // from the center than the longest radius and no nearer than the
-            // way to the plane and, within it, to an edge that the center is
-            // outside of.
-            const V8F beside = V8_max_ps(
-                    V8_max_ps(height(face.edges[0u]), height(face.edges[1u])),
-                    V8_max_ps(height(face.edges[2u]), zero));
-            const V8F gap = V8_max_ps(above, zero);
-            // Either of the two decides by its sign.
-            const V8F closer = V8_or_ps(
-                    V8_fnmadd_ps(gap, gap, reach),
-                    V8_fnmadd_ps(gap, gap,
-                                 V8_fnmadd_ps(beside, beside, squaredRadius)));
-            const std::uint32_t laneMask = static_cast<std::uint32_t>(
-                    V8_movemask_ps(V8_or_ps(V8_or_ps(closer, inFront),
-                                            V8_castsi256_ps(apart)))) ^ 0xffu;
+                    set.faces[contacts[at].recordIndex];
+            const V8F gap = V8_max_ps(height(face.plane), zero);
+            const std::uint32_t laneMask =
+                    contacts[at].laneMask &
+                    ~static_cast<std::uint32_t>(
+                            V8_movemask_ps(farther(face, gap)));
             contacts[found] = {face.recordIndex, face.cellIndex, laneMask, 0u};
             found += laneMask != 0u ? 1u : 0u;
         }
