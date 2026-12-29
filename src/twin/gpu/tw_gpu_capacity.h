@@ -25,12 +25,20 @@ constexpr bool ScratchSizeSafe(std::size_t bytesPerThread) {
     constexpr std::size_t kRound = 1024u, kSpacing = 4096u;
     return bytesPerThread != 0u && (bytesPerThread * 32u + kRound - 1u) / kRound * kRound % kSpacing != 0u;
 }
-// The scratch the second of two entries adds: enough to leave an unsafe range, too little to reach the next one. 64 because a
+// The scratch each further entry adds: enough to leave an unsafe range, too little to reach the next one. 64 because a
 // kernel that holds an object aligned to 64 bytes (the scripts') has its size rounded to that: 32 more could change nothing.
 constexpr std::size_t kScratchShift = 64u;
-// The entry to run, of a plain one and a shifted one with these sizes: 0, 1, or -1 (neither is safe).
-constexpr int SafeScratchEntry(std::size_t plain, std::size_t shifted) {
-    return ScratchSizeSafe(plain) ? 0 : ScratchSizeSafe(shifted) ? 1 : -1;
+// Three entries: without any shift, with one and with two. The rounding can turn the first shift into 128 bytes, from one
+// unsafe range to the next (the scripts' kernel on gfx1100 and gfx1101 with the Windows compiler: 21376 and 21504). The two
+// shifted ones hold the same objects at the same places within 64 bytes, so they are 64 apart and one of them is safe.
+constexpr int kScratchEntries = 3;
+// The first entry with a safe size, or -1 (none).
+template <std::size_t N>
+constexpr int SafeScratchEntry(const std::size_t (&bytesPerThread)[N]) {
+    for (std::size_t k = 0u; k < N; ++k) {
+        if (ScratchSizeSafe(bytesPerThread[k])) return static_cast<int>(k);
+    }
+    return -1;
 }
 
 }  // namespace tw::gpu

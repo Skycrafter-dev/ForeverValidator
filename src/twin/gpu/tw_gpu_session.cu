@@ -709,8 +709,9 @@ struct LaneJobs {
 // the world's pointers, are constant-bank operands instead of generic loads through a pointer)
 // kShift: bytes of scratch a thread added for nothing but their size. On AMD the lanes keep about 16 KB a thread there, and
 // some sizes are up to 3 times slower with the very same code, or hold the card until the driver resets the display
-// (ScratchSizeSafe). Any edit of the judge moves the size, and it differs from one AMD target to the next: so there are two
-// entries (RunLanes, all of the code, is one function they share), and LanesKernel takes a safe one or none.
+// (ScratchSizeSafe). Any edit of the judge moves the size, and it differs from one AMD target to the next: so there are
+// kScratchEntries entries, and LanesKernel takes a safe one or none. (RunLanes, all of the code, is one function they share,
+// except on maps with scripts, where the compiler puts a copy in each.)
 template <int kMap, std::size_t kShift>
 __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const TW_GRID_CONSTANT JudgeConfig c, const SearchJob *jobs, std::uint32_t n,
                                   const model::TwinState *starts, const std::uint32_t *controls, SearchResult *results,
@@ -736,23 +737,24 @@ __global__ void SearchLanesKernel(const TW_GRID_CONSTANT DevPacks packs, const T
 }
 
 using LanesEntry = decltype(&SearchLanesKernel<kMapPlain, 0u>);
-// The lanes' entry for the current device (SearchLanesKernel); an error when neither has a safe size.
+// The lanes' entry for the current device (SearchLanesKernel); an error when none has a safe size.
 template <int kMap>
 bool LanesKernel(LanesEntry *entry, std::string *error) {
     *entry = &SearchLanesKernel<kMap, 0u>;
 #if defined(__HIPCC__)
-    const LanesEntry entries[] = {&SearchLanesKernel<kMap, 0u>, &SearchLanesKernel<kMap, kScratchShift>};
-    std::size_t bytes[2] = {};
-    for (int k = 0; k < 2; ++k) {
+    const LanesEntry entries[kScratchEntries] = {&SearchLanesKernel<kMap, 0u>, &SearchLanesKernel<kMap, kScratchShift>,
+                                                 &SearchLanesKernel<kMap, 2u * kScratchShift>};
+    std::size_t bytes[kScratchEntries] = {};
+    for (int k = 0; k < kScratchEntries; ++k) {
         cudaFuncAttributes a{};
         if (!Check(cudaFuncGetAttributes(&a, entries[k]), "lanes kernel", error)) return false;
         bytes[k] = a.localSizeBytes > 0 ? static_cast<std::size_t>(a.localSizeBytes) : 0u;
     }
-    const int safe = SafeScratchEntry(bytes[0], bytes[1]);
+    const int safe = SafeScratchEntry(bytes);
     if (safe < 0) {
         *error = std::string(kMap == kMapPlain ? "lanes kernel" : kMap == kMapSetups ? "lanes kernel (clips change the setup)"
-                             : kMap == kMapScripts ? "lanes kernel (map with scripts)" : "lanes kernel (map with clips)") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + " and " +
-                 std::to_string(bytes[1]) + " bytes a thread)";
+                             : kMap == kMapScripts ? "lanes kernel (map with scripts)" : "lanes kernel (map with clips)") + ": no safe scratch size on this GPU (" + std::to_string(bytes[0]) + ", " +
+                 std::to_string(bytes[1]) + " and " + std::to_string(bytes[2]) + " bytes a thread)";
         return false;
     }
     *entry = entries[safe];
