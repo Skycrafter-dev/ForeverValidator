@@ -336,6 +336,9 @@ class Cuda:
             jobs = []
             for k in wanted:
                 text = pieces.cut(k)
+                if cap:   # (ptxas follows the launch bounds in the file, not its own option)
+                    text = re.sub(r"(?m)^\s*\.(minnctapersm|maxnreg)\s+\d+\s*$", "", text)
+                    text = re.sub(r"(?m)(^\.maxntid [^\n]*$)", r"\1\n.maxnreg %d" % cap, text)
                 piece = whole.with_name("%s-%s.ptx" % (whole.stem, hashlib.sha256(text.encode()).hexdigest()[:8]))
                 if not piece.exists():
                     piece.write_text(text)
