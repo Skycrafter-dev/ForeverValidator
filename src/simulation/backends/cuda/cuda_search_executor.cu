@@ -71,14 +71,20 @@ namespace {
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
 #endif
 #if !defined(FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// (Turing runs at most 16: past that ptxas knows no bound at all)
+#define FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS 16u
+#else
 #define FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS 17u
+#endif
 #endif
 constexpr std::uint32_t SimulationBlockSize =
         FOREVERVALIDATOR_SEARCH_BLOCK_SIZE;
 constexpr std::uint32_t GenerationBlockSize = 128u;
 // One kernel for every batch size: within 1% of a 16-block (more registers)
 // build on full GPUs, and a third faster on small batches (warp-coherent
-// acceleration). Measured on Stadium, 4k-32k candidates.
+// acceleration). Measured on Stadium, 4k-32k candidates. (On sm_86, too,
+// ptxas ignores a bound of 17, so there the measured one had none.)
 constexpr std::uint32_t SimulationKernelMinimumBlocksPerSm =
         FOREVERVALIDATOR_SEARCH_MINIMUM_BLOCKS;
 // The state before one of the last unfinished ticks is kept, so that exact
