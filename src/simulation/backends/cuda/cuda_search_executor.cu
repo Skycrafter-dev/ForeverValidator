@@ -6319,7 +6319,7 @@ struct CudaSearchExecutor::Impl {
                 static_cast<std::uint64_t>(SurfaceHitCapacity) *
                         (sizeof(CudaCollisionSurfaceHit) +
                          sizeof(CudaCollisionMeshRange)) +
-                static_cast<std::uint64_t>(MeshCellHitCapacity) *
+                static_cast<std::uint64_t>(NearCellStorageWords) *
                         sizeof(std::uint32_t) +
                 static_cast<std::uint64_t>(CollisionCapacity) *
                         sizeof(std::uint16_t);
