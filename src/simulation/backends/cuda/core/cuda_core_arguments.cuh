@@ -7,6 +7,8 @@ constexpr std::uint32_t ResumeColdUntil = ResumeCold - 1u;
 constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) == ResumeCold; }
 
 constexpr std::uint32_t CoreBlockSize = 32u;
+// Behind a car's record: the region that its list of triangles is good for, and where the list is (nearlist::Mine).
+constexpr std::uint32_t CoreMineWords = sizeof(nearlist::Mine) / 4u;
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).
@@ -55,10 +57,14 @@ struct CoreArguments {
     const std::uint32_t *cancellation;
     SliceLimits limits;
     std::uint32_t *running;
+    // The cars at hand, 'lanes' of them: block k's from launch to launch. Their records (ResumeRecord's words, then CoreMineWords),
+    // whose attempts they are, and how many of the batch's attempts have been taken.
+    std::uint32_t lanes;
     std::uint32_t *resumeWords;
-    CandidatePool pool;
+    std::uint32_t *who;
+    std::uint32_t *taken;
     BaselineSnapshots snapshots;
-    // the candidates that the present kernel has to go on with: how many, then which
+    // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
 };
 static_assert(sizeof(CoreArguments) <= 4096u);

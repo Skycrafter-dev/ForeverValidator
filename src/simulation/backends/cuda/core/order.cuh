@@ -1,6 +1,7 @@
-// The cars' contacts put in the order of the answer (nearlist::Order's result, for a warp whose cars have at most 16 each; Order takes the others).
-// A car's first values and tags stay in registers; its places are ranked by all pairs at once; memory is read side by side, not one after another.
+// The cars' contacts put in the order of the answer, all 32 cars of a warp in step: first those go that belong to a face's own contact, then the rest are sorted by exchanges
+// in registers, then equal ones are asked in turn. Shared memory: Block::touch alone.
 #pragma once
+#include <utility>
 namespace nearlist {
 // What the merging looks at: a contact's normal and the face that it was found on.
 struct Facing { GmVec3 normal, face; };
@@ -52,10 +53,15 @@ __device__ __forceinline__ void SwapOrdered(Sorted &s, std::uint32_t left, std::
 #ifdef NEAR_SETTLED   // (counted in a test)
 inline long long settled = 0;
 #endif
+// How many contacts were found for the caller's car.
+template <class B> __device__ __forceinline__ auto FoundOf(const B &b, int) -> decltype(b.touches[0]) { return b.touches[threadIdx.x]; }
+template <class B> __device__ __forceinline__ std::uint32_t FoundOf(const B &b, long) { return b.place[threadIdx.x].touches; }
+constexpr std::uint32_t GoneTag = 1u << 31u;
+
 // Rare: contacts that the sort finds equal but the answer does not. The game's sort keeps no order among them: where they end depends on how all of the car's contacts
 // were found, and on every step of the sort. Those of a shape together, first the shapes that met something of a lower rank (OrderContactBlocks); of a shape the faces' own
-// first, each part as the walk through the scene comes to them. A tag of 1 << 31: gone.
-__device__ __noinline__ static void Settle(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t count) {
+// first, each part as the walk through the scene comes to them. Gone are those from 'stay' on, and tags with GoneTag.
+__device__ __noinline__ static void Settle(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t count, std::uint32_t stay) {
     const std::uint32_t lane = threadIdx.x;
 #ifdef NEAR_SETTLED
     ++settled;
@@ -69,10 +75,10 @@ __device__ __noinline__ static void Settle(const CudaPackedSceneHeader *scene, B
         const Touch *const t = back->touch + (tag >> 4u & (MostContacts - 1u));
         if (t->record < least[s]) { least[s] = t->record; rank[s] = places[t->surface].contactRank; }
     }
-    for (std::uint32_t i = 0u; i < count; ++i) {
+    for (std::uint32_t i = 0u; i < stay; ++i) {
         const std::uint32_t tag = back->tag[i][lane].what, s = tag >> 1u & 7u, it = tag >> 4u & (MostContacts - 1u);
         if (tag >> 31u != 0u) continue;
-        const std::uint64_t its = static_cast<std::uint64_t>(rank[s]) << 16u | s << 12u | ((tag & 1u) != 0u ? 0u : 1u << 11u) | back->touch[it].record;
+        const std::uint64_t its = static_cast<std::uint64_t>(rank[s]) << 32u | s << 29u | ((tag & 1u) != 0u ? 0u : 1u << 28u) | back->touch[it].record;
         std::uint32_t j = kept++;
         for (; j != 0u && key[j - 1u] > its; --j) { key[j] = key[j - 1u]; at[j] = at[j - 1u]; }
         key[j] = its; at[j] = it;
@@ -81,53 +87,39 @@ __device__ __noinline__ static void Settle(const CudaPackedSceneHeader *scene, B
     if (kept > 8u) cd::SortManyForResponse(sorted); else if (kept > 1u) cd::SortFewForResponse(sorted);
     for (std::uint32_t i = 0u; i < kept; ++i) if (i < ContactsInShared) b.touch[i][lane] = static_cast<std::uint16_t>(at[i]); else back->order[i][lane] = at[i];
 }
-static_assert(MostRecords <= 1u << 11u);
 
-// 5. A contact that is no face's own goes if it belongs to one of the same shape (MergeShapeContacts); the rest in the order of the answer. Returns how many; NoList: the present way.
-__device__ __noinline__ static std::uint32_t Order(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict) {
-    constexpr std::uint32_t Gone = 1u << 31u;
-    const std::uint32_t lane = threadIdx.x, found = b.touches[lane], count = found <= ContactsOfCar ? found : 0u, longest = MostOf(count);
-    const auto firstAt = [&](std::uint32_t i) { if (i < ContactsInShared) return b.first[i][lane]; return back->tag[i][lane].first; };
-    std::uint32_t faces = 0u, others = 0u;  // the shapes that have such contacts
-    for (std::uint32_t i = 0u; i < longest; ++i) {
-        if (i < count) {
-            const Back::Tag tag = back->tag[i][lane];
-            if (i < ContactsInShared) b.first[i][lane] = tag.first;
-            const std::uint32_t shape = 1u << (tag.what >> 1u & 7u);
-            if ((tag.what & 1u) != 0u) faces |= shape; else others |= shape;
-        }
-    }
-    NEAR_ROUND(8, longest); NEAR_ROUND(9, longest * longest);
+__device__ __forceinline__ bool Merges(const Facing &one, const Facing &other) { return cd::NearlyEqual(one.face, other.face) || cd::SphereNormalAlignment < cd::Dot(one.normal, other.normal); }
+
+// Cars with many contacts, which is rare. 'merges': the contacts that go have still to be found; or they are those from 'stay' on. Returns how many are left.
+__device__ __noinline__ static std::uint32_t OrderMany(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict, std::uint32_t found, std::uint32_t stay, bool merges) {
+    const std::uint32_t lane = threadIdx.x, count = stay, longest = MostOf(count);
     std::uint32_t kept = count;
-    if (__any_sync(0xffffffffu, (faces & others) != 0u)) {
+    if (merges) {
+        std::uint32_t faces = 0u;  // the shapes that have contacts of a face's own
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            const std::uint32_t t = back->tag[i][lane].what;
+            if ((t & 1u) != 0u) faces |= 1u << (t >> 1u & 7u);
+        }
         for (std::uint32_t i = 0u; i < longest; ++i) {
             const std::uint32_t t = i < count ? back->tag[i][lane].what : 1u;
             if ((t & 1u) == 0u && (faces >> (t >> 1u & 7u) & 1u) != 0u) {
-                const Touch one = ReadBack(back->touch + (t >> 4u));
+                const Facing one = FacingOf(back->touch + (t >> 4u));
                 bool gone = false;
                 for (std::uint32_t j = 0u; j < count && !gone; ++j) {
                     const std::uint32_t o = back->tag[j][lane].what;
-                    if ((o & 1u) != 0u && ((o ^ t) & 14u) == 0u) {
-                        const Touch other = ReadBack(back->touch + (o >> 4u));
-                        gone = cd::NearlyEqual(one.face, other.face) || cd::SphereNormalAlignment < cd::Dot(one.normal, other.normal);
-                    }
+                    if ((o & 1u) != 0u && ((o ^ t) & 14u) == 0u) gone = Merges(one, FacingOf(back->touch + (o >> 4u)));
                 }
-                if (gone) {
-                    if (i < ContactsInShared) b.first[i][lane] = -INFINITY;
-                    back->tag[i][lane] = {-INFINITY, Gone | t};
-                    --kept;
-                }
+                if (gone) { back->tag[i][lane] = {-INFINITY, GoneTag | t}; --kept; }
             }
         }
     }
-    const bool unknown = found > ContactsOfCar;
     bool settles = false;
     for (std::uint32_t i = 0u; i < longest; ++i) {
-        const float x = i < count ? firstAt(i) : -INFINITY;
+        const float x = i < count ? back->tag[i][lane].first : -INFINITY;
         std::uint32_t rank = 0u, equal = 0u;
         for (std::uint32_t j = 0u; j < longest; ++j) {
             if (j < count) {
-                const float y = firstAt(j);
+                const float y = back->tag[j][lane].first;
                 rank += y > x ? 1u : 0u;   // (the greatest first)
                 equal += y == x ? 1u : 0u;
             }
@@ -136,7 +128,7 @@ __device__ __noinline__ static std::uint32_t Order(const CudaPackedSceneHeader *
             const std::uint32_t it = back->tag[i][lane].what >> 4u;
             if (equal > 1u) {
                 for (std::uint32_t j = 0u; j < count; ++j) {
-                    if (j != i && firstAt(j) == x) {
+                    if (j != i && back->tag[j][lane].first == x) {
                         // (asked the same way round from both sides)
                         const std::uint32_t its = back->tag[j][lane].what >> 4u, low = i < j ? it : its, high = i < j ? its : it, said = BeforeOf(back->touch + low, back->touch + high, strict);
                         if (said == 2u) settles = true;
@@ -149,108 +141,137 @@ __device__ __noinline__ static std::uint32_t Order(const CudaPackedSceneHeader *
         }
     }
     if (__any_sync(0xffffffffu, settles)) {
-        if (settles && !unknown) Settle(scene, b, back, count);
+        if (settles) Settle(scene, b, back, found, count);
     }
-    return unknown ? NoList : kept;
+    return kept;
 }
 
+// Batcher's sort by exchanges of N = 8 or 16 values.
+template <std::uint32_t N> struct Exchanges {
+    std::uint8_t low[64]{}, high[64]{};
+    std::uint32_t count = 0u;
+    constexpr Exchanges() {
+        for (std::uint32_t p = 1u; p < N; p *= 2u)
+            for (std::uint32_t k = p; k >= 1u; k /= 2u)
+                for (std::uint32_t j = k % p; j + k < N; j += 2u * k)
+                    for (std::uint32_t i = 0u; i < k && i + j + k < N; ++i)
+                        if ((i + j) / (2u * p) == (i + j + k) / (2u * p)) { low[count] = static_cast<std::uint8_t>(i + j); high[count] = static_cast<std::uint8_t>(i + j + k); ++count; }
+    }
+};
+template <std::uint32_t N> struct Network { static constexpr Exchanges<N> of{}; };
+template <std::uint32_t Low, std::uint32_t High> __device__ __forceinline__ void Exchange(float *x, std::uint32_t *at) {   // the greater one to the front
+    const float a = x[Low], c = x[High];
+    const std::uint32_t i = at[Low], j = at[High];
+    const bool turned = c > a;
+    x[Low] = turned ? c : a; x[High] = turned ? a : c;
+    at[Low] = turned ? j : i; at[High] = turned ? i : j;
+}
+template <std::uint32_t N, std::size_t... I> __device__ __forceinline__ void ExchangeAll(float *x, std::uint32_t *at, std::index_sequence<I...>) {
+    (Exchange<Network<N>::of.low[I], Network<N>::of.high[I]>(x, at), ...);
+}
+// The first 'stay' contacts of each car, at most Most, by their first values; then the equal ones.
 template <std::uint32_t Most>
-__device__ __forceinline__ std::uint32_t OrderFew(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t count, bool strict) {
-    constexpr std::uint32_t Every = 0xffffffffu, Words = (Most * (Most - 1u) / 2u + 31u) / 32u;
+__device__ __forceinline__ void OrderFew(const CudaPackedSceneHeader *scene, Block &b, Back *back, std::uint32_t found, std::uint32_t stay, bool strict) {
+    static_assert(Most <= ContactsInShared);
+    constexpr std::uint32_t Every = 0xffffffffu;
     const std::uint32_t lane = threadIdx.x;
-    std::uint32_t (*const what)[32] = reinterpret_cast<std::uint32_t (*)[32]>(b.first);   // (the tags, for whoever needs one by its number)
     float x[Most];
-    std::uint32_t shapes[2] = {0u, 0u}, faces = 0u;   // four bits each; a bit each
-    {
-        Back::Tag tag[Most];
+    std::uint32_t at[Most];
 #pragma unroll
-        for (std::uint32_t i = 0u; i < Most; ++i) { tag[i] = {-INFINITY, 1u}; if (i < count) tag[i] = back->tag[i][lane]; }
-#pragma unroll
-        for (std::uint32_t i = 0u; i < Most; ++i) {
-            x[i] = tag[i].first;
-            what[i][lane] = tag[i].what;
-            shapes[i / 8u] |= (tag[i].what >> 1u & 7u) << (4u * (i % 8u));
-            faces |= (tag[i].what & 1u) << i;
-        }
+    for (std::uint32_t i = 0u; i < Most; ++i) {
+        x[i] = -INFINITY; at[i] = 0u;
+        if (i < stay) { const Back::Tag tag = back->tag[i][lane]; x[i] = tag.first; at[i] = tag.what; }
     }
-    const std::uint32_t all = (1u << count) - 1u;
-    faces &= all;
-    // A contact that is no face's own goes if it belongs to one of the same shape (MergeShapeContacts).
-    std::uint32_t asked = all & ~faces, gone = 0u;
-    if (faces == 0u) asked = 0u;
-    std::uint32_t with = 0u, one = 0u;   // the faces that 'one' has still to be held against
-    for (;;) {
-        while (asked != 0u && with == 0u) {
-            one = cd::LowestBit(asked);
-            const std::uint32_t its = shapes[one / 8u] >> (4u * (one % 8u)) & 7u, same = its * 0x11111111u;
-            // (a nibble of zero: a contact of the same shape)
-            const std::uint32_t low = shapes[0] ^ same, high = shapes[1] ^ same;
-            const auto zeros = [](std::uint32_t v) { v = ~((v & 0x77777777u) + 0x77777777u) & 0x88888888u; v >>= 3u; v = (v | v >> 3u) & 0x03030303u; v = (v | v >> 6u) & 0x000f000fu; return (v | v >> 12u) & 0xffu; };
-            with = (zeros(low) | (Most > 8u ? zeros(high) << 8u : 0u)) & faces;
-            if (with == 0u) asked &= asked - 1u;
-        }
-        if (!__any_sync(Every, with != 0u)) break;
-        if (with != 0u) {
-            const Facing mine = FacingOf(back->touch + (what[one][lane] >> 4u)), other = FacingOf(back->touch + (what[cd::LowestBit(with)][lane] >> 4u));
-            with &= with - 1u;
-            const bool goes = cd::NearlyEqual(mine.face, other.face) || cd::SphereNormalAlignment < cd::Dot(mine.normal, other.normal);
-            if (goes) { gone |= 1u << one; with = 0u; }
-            if (with == 0u) asked &= asked - 1u;
-        }
+    ExchangeAll<Most>(x, at, std::make_index_sequence<Network<Most>::of.count>{});
+    std::uint32_t equal = 0u;   // a bit: the same first value as the next one
+#pragma unroll
+    for (std::uint32_t i = 0u; i < Most; ++i) {
+        b.touch[i][lane] = static_cast<std::uint16_t>(at[i] >> 4u);
+        if (i + 1u < Most) equal |= x[i] == x[i + 1u] ? 1u << i : 0u;
     }
-#pragma unroll
-    for (std::uint32_t i = 0u; i < Most; ++i) if ((gone >> i & 1u) != 0u) x[i] = -INFINITY;
-    // How many come before each: the greater first values. Four bits each.
-    std::uint32_t rank[2] = {0u, 0u}, ties[Words] = {};
-#pragma unroll
-    for (std::uint32_t i = 1u; i < Most; ++i) {
-#pragma unroll
-        for (std::uint32_t j = 0u; j < i; ++j) {
-            const bool behind = x[j] > x[i], same = x[j] == x[i] && x[i] != -INFINITY;
-            if (i / 8u == j / 8u) rank[i / 8u] += behind ? 1u << (4u * (i % 8u)) : 1u << (4u * (j % 8u));
-            else { rank[i / 8u] += behind ? 1u << (4u * (i % 8u)) : 0u; rank[j / 8u] += behind ? 0u : 1u << (4u * (j % 8u)); }
-            const std::uint32_t pair = i * (i - 1u) / 2u + j;
-            if (same) ties[pair / 32u] |= 1u << (pair % 32u);
-        }
-    }
-    // (where two were the same the earlier one was put behind; that also holds for those that are not there, which are behind all)
+    equal &= stay > 1u ? (1u << (stay - 1u)) - 1u : 0u;
+    if (!__any_sync(Every, equal != 0u)) return;
+    std::uint32_t asked = equal;
     bool settles = false;
+    do {
+        if (asked != 0u) {
+            const std::uint32_t i = cd::LowestBit(asked), left = b.touch[i][lane], right = b.touch[i + 1u][lane];
+            const std::uint32_t said = BeforeOf(back->touch + left, back->touch + right, strict);
+            asked &= asked - 1u;
+            if (said == 0u) {
+                b.touch[i][lane] = static_cast<std::uint16_t>(right); b.touch[i + 1u][lane] = static_cast<std::uint16_t>(left);
+                asked |= equal & ((1u << i >> 1u) | 2u << i);   // (its neighbours have to be asked again)
+            } else if (said == 2u) {
+                settles = true; asked = 0u;
+            }
+        }
+    } while (__any_sync(Every, asked != 0u));
+    if (__any_sync(Every, settles)) {
+        if (settles) Settle(scene, b, back, found, stay);
+    }
+}
+
+// The contacts of all cars of a warp, in the order of the answer: Block::touch, the 17th and later ones in Back::order. Returns how many; NoList: too many. 'strict': see BeforeOf.
+__device__ __forceinline__ std::uint32_t OrderAll(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict) {
+    constexpr std::uint32_t Every = 0xffffffffu;
+    const std::uint32_t lane = threadIdx.x, all = FoundOf(b, 0), found = all <= ContactsOfCar ? all : 0u, longest = MostOf(found);
+    std::uint32_t stay = found;
+    bool merged = longest <= 32u;
+    if (merged && longest > 1u) {
+        // A contact that is no face's own goes if it belongs to one of the same shape (MergeShapeContacts).
+        std::uint32_t faces = 0u, bits[3] = {0u, 0u, 0u}, withFaces = 0u, withOthers = 0u;
+        for (std::uint32_t from = 0u; from < longest; from += 8u) {
+            std::uint32_t what[8];
 #pragma unroll
-    for (std::uint32_t w = 0u; w < Words; ++w) {
-        for (;;) {
-            const bool tied = ties[w] != 0u;
-            if (!__any_sync(Every, tied)) break;
-            if (tied) {
-                const std::uint32_t pair = 32u * w + cd::LowestBit(ties[w]), i = static_cast<std::uint32_t>(0.5f + sqrtf(2.0f * static_cast<float>(pair) + 0.25f)), j = pair - i * (i - 1u) / 2u;
-                ties[w] &= ties[w] - 1u;
-                if (i < count && ((gone >> i | gone >> j) & 1u) == 0u) {
-                    const std::uint32_t first = BeforeOf(back->touch + (what[j][lane] >> 4u), back->touch + (what[i][lane] >> 4u), strict);
-                    settles = settles || first == 2u;
-                    if (first == 1u) { rank[i / 8u] += 1u << (4u * (i % 8u)); rank[j / 8u] -= 1u << (4u * (j % 8u)); }
+            for (std::uint32_t k = 0u; k < 8u; ++k) what[k] = from + k < found ? back->tag[from + k][lane].what : 0u;
+            std::uint32_t f = 0u, s0 = 0u, s1 = 0u, s2 = 0u;
+#pragma unroll
+            for (std::uint32_t k = 0u; k < 8u; ++k) {
+                const std::uint32_t w = what[k], shape = from + k < found ? 1u << (w >> 1u & 7u) : 0u;
+                f |= (w & 1u) << k; s0 |= (w >> 1u & 1u) << k; s1 |= (w >> 2u & 1u) << k; s2 |= (w >> 3u & 1u) << k;
+                if ((w & 1u) != 0u) withFaces |= shape; else withOthers |= shape;
+            }
+            faces |= f << from; bits[0] |= s0 << from; bits[1] |= s1 << from; bits[2] |= s2 << from;
+        }
+        std::uint32_t shapes = withFaces & withOthers;
+        if (__any_sync(Every, shapes != 0u)) {
+            const std::uint32_t there = found >= 32u ? Every : (1u << found) - 1u;
+            std::uint32_t asked = 0u, its = 0u, with = 0u, gone = 0u;   // of the shape at hand: the contacts still to be asked, the faces; the faces that the first one asked has still to be held against
+            do {
+                if (with == 0u && asked == 0u && shapes != 0u) {
+                    const std::uint32_t s = cd::LowestBit(shapes);
+                    shapes &= shapes - 1u;
+                    const std::uint32_t same = there & (bits[0] ^ ((s & 1u) - 1u)) & (bits[1] ^ ((s >> 1u & 1u) - 1u)) & (bits[2] ^ ((s >> 2u) - 1u));
+                    its = same & faces; asked = same & ~faces;
+                    with = its;
+                }
+                if (with != 0u) {
+                    const std::uint32_t one = cd::LowestBit(asked), face = cd::LowestBit(with);
+                    const std::uint32_t mine = back->tag[one][lane].what >> 4u, other = back->tag[face][lane].what >> 4u;
+                    const bool goes = Merges(FacingOf(back->touch + mine), FacingOf(back->touch + other));
+                    if (goes) gone |= 1u << one;
+                    with &= with - 1u;
+                    if (goes || with == 0u) { asked &= asked - 1u; with = asked != 0u ? its : 0u; }
+                }
+            } while (__any_sync(Every, (with | shapes) != 0u));
+            // Those that stay to the front, in the places of those that go.
+            stay = found - static_cast<std::uint32_t>(__popc(gone));
+            const std::uint32_t front = stay >= 32u ? Every : (1u << stay) - 1u;
+            std::uint32_t holes = gone & front, movers = there & ~gone & ~front;
+            while (__any_sync(Every, holes != 0u)) {
+                if (holes != 0u) {
+                    Back::Tag *const to = &back->tag[cd::LowestBit(holes)][lane], *const of = &back->tag[cd::LowestBit(movers)][lane];
+                    const Back::Tag a = *to, c = *of;
+                    *to = c; *of = a;
+                    holes &= holes - 1u; movers &= movers - 1u;
                 }
             }
         }
     }
-    __syncwarp();
-#pragma unroll
-    for (std::uint32_t i = 0u; i < Most; ++i) {
-        const std::uint32_t at = rank[i / 8u] >> (4u * (i % 8u)) & 15u;
-        if (i < count && (gone >> i & 1u) == 0u) b.touch[at][lane] = static_cast<std::uint16_t>(what[i][lane] >> 4u);
-    }
-    if (__any_sync(Every, settles)) {
-        if (settles) {
-            for (std::uint32_t bits = gone; bits != 0u; bits &= bits - 1u) back->tag[cd::LowestBit(bits)][lane].what |= 1u << 31u;
-            Settle(scene, b, back, count);
-        }
-    }
-    return count - __popc(gone);
-}
-
-// 'strict': a wheel of the car stands on a turbo.
-__device__ __forceinline__ std::uint32_t OrderAll(const CudaPackedSceneHeader *scene, Block &b, Back *back, bool strict) {
-    const std::uint32_t found = b.touches[threadIdx.x], longest = MostOf(found);
-    if (longest > 16u) return Order(scene, b, back, strict);
-    if (longest > 8u) return OrderFew<16u>(scene, b, back, found, strict);
-    return OrderFew<8u>(scene, b, back, found, strict);
+    const std::uint32_t most = MostOf(stay);
+    if (!merged || most > 16u) stay = OrderMany(scene, b, back, strict, found, stay, !merged);
+    else if (most > 8u) OrderFew<16u>(scene, b, back, found, stay, strict);
+    else if (most > 0u) OrderFew<8u>(scene, b, back, found, stay, strict);
+    return all > ContactsOfCar ? NoList : stay;
 }
 }  // namespace nearlist

@@ -6,7 +6,7 @@
 
 #if !defined(FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 12
+#define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 16
 #else
 #define FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS 4
 #endif
@@ -108,7 +108,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         return false;
     }
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
-    const std::uint32_t stride = a.pool.resumeStride, eventCount = a.eventCounts[slot];
+    const std::uint32_t stride = a.lanes, eventCount = a.eventCounts[slot];
     const std::uint64_t candidateId = a.firstCandidateId + slot;
     std::uint32_t *const to = a.resumeWords + lane;
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
@@ -153,12 +153,20 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 
 }  // namespace
 
+// How many cars of a warp have to be missing before it takes new ones.
+#if !defined(FOREVERVALIDATOR_CORE_REFILL)
+#define FOREVERVALIDATOR_CORE_REFILL 1
+#endif
+
+// The cars of a warp go through the loop together, one substep a round. Each has its own attempt and its own tick: a car whose
+// tick has fewer substeps than its neighbour's begins the next one, and one whose attempt is over takes the next of the batch.
+// When the time is up the ticks that have begun are finished, and the cars wait in their records for the next launch.
 __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS) void SimulateSearchCoreKernel(const CoreArguments a) {
-    constexpr std::uint32_t NoGroup = UINT32_MAX;
-    constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
+    constexpr std::uint32_t Everyone = 0xffffffffu;
+    constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>(), MineAt = SimulationResumeWords<CudaCandidatePhysicsState>();
+    constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
     __shared__ nearlist::Block near;
-    __shared__ std::uint32_t group;
-    const std::uint32_t thread = threadIdx.x, stride = a.pool.resumeStride;
+    const std::uint32_t lane = blockIdx.x * CoreBlockSize + threadIdx.x, stride = a.lanes;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
@@ -173,176 +181,206 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
     const cuda::core::NearMemory memory{a.nearScene, a.nearBack};
-    bool over = false, worked = false;
-    for (;;) {
-        if (thread == 0u) {
-            if (over) {
-                if (*reinterpret_cast<volatile std::uint32_t *>(a.pool.taken) - *a.pool.takenBefore < a.pool.blocks) *a.running = 1u;
-                group = NoGroup;
-            } else {
-                group = atomicAdd(a.pool.taken, 1u) - *a.pool.takenBefore;
-                group = group < a.pool.blocks ? (group + *a.pool.takenBefore) % a.pool.blocks : NoGroup;
-            }
+
+    // The car at hand.
+    cuda::core::LaneState itsState;
+    CudaCandidatePhysicsState &state = itsState.state;
+    SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
+    CudaCandidatePhysicsState &judged = judgedStorage.value;
+    std::uint32_t *const words = a.resumeWords + 2u * static_cast<std::size_t>(stride) + lane;
+    std::uint32_t *const mineWords = a.resumeWords + MineAt * static_cast<std::size_t>(stride) + lane;
+    SearchStateStorage<CandidateInputCursor> cursorStorage;
+    CandidateInputCursor &inputCursor = cursorStorage.value;
+    CudaSearchInputEvent nextEvent{};
+    DeviceControlState controlState;
+    DeviceSample localBest;
+    experimental::VelocityHold velocityHold;
+    std::uint32_t slot = 0u, evaluationIndex = 0u, flags = 0u, tickIndex = 0u, firstTick = 0u, eventCount = 0u;
+    std::int64_t nextEventTimeMs = 0;
+    bool hasNextEvent = false, evaluatorReported = false, raceCompleted = false;
+    CudaCarKept kept;
+    struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
+    cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+    // The tick at hand.
+    GmVec3 previousPosition{}, previousVelocity{};
+    double checkDistance = 1e300;
+    std::uint32_t checks = 0u;
+    DistanceCheckObserver observer;
+    bool judging = false;
+
+    const auto stateBool = [&](std::size_t offset) { return (words[(offset / 4u) * stride] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
+    bool has = false;       // there is a car
+    bool waits = false;     // it waits for the present kernel
+    bool empty = false;     // the batch has no more
+    // (its list: a region that holds nothing)
+    const auto forget = [&]() { mineWords[static_cast<std::size_t>(offsetof(nearlist::Mine, upper) / 4u) * stride] = __float_as_uint(-INFINITY); };
+    const auto ends = [&](const DeviceSample &best) {
+        a.candidateBestSamples[slot + 1u] = best;
+        a.resumeWords[lane] = ResumeOver;
+        has = false;
+    };
+    const auto leaves = [&]() {   // to the present kernel, up to the end of this tick
+#if defined(CORE_SAYS_SAMPLES)
+        ++coreCounts.why[car.why & 15u];
+#endif
+        a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
+        a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
+        *a.running = 1u;
+        forget();
+        has = false;
+        waits = true;
+    };
+    // The batch's next attempt, into this lane's record.
+    const auto take = [&]() -> bool {
+        while (!empty) {
+            const std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
+            if (next >= a.candidateCount) { empty = true; break; }
+            slot = a.snapshots.count == 0u ? next : a.snapshots.order[next];
+            if (!a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot)) continue;
+            a.who[lane] = slot;
+            a.resumeWords[lane] = ResumePaused;
+            forget();
+            return true;
         }
-        __syncthreads();
-        const std::uint32_t lane = group * CoreBlockSize + thread;
-        if (group == NoGroup) return;
-        __syncthreads();
-        const std::uint32_t slot = lane >= a.candidateCount ? 0u : a.snapshots.count == 0u ? lane : a.snapshots.order[lane];
-        std::uint32_t progress = lane < a.candidateCount && a.activeCandidates[slot] ? a.resumeWords[lane] : ResumeOver;
-        bool runs = progress != ResumeOver;
-        if (runs && *reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u) {
-            if (progress != ResumePaused && !IsCold(progress)) runs = BeginCoreCandidate(a, lane, slot);
-            // (what it had found so far)
-            if (runs) {
-                constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
+        return false;
+    };
+    const auto load = [&]() {
+        tickIndex = firstTick = a.resumeWords[stride + lane];
+        MoveCoreState<false>(words, stride, state);
+        ResumeRecord<false> record(a.resumeWords, stride, lane, 2u + StateWords);
+        TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        if (kind == CudaSearchEvaluatorKind::Distance) {
+            ResumeRecord<false> whole(a.resumeWords, stride, lane, 2u);
+            whole.Transfer(judged);
+        }
+        ResumeRecord<false> list(a.resumeWords, stride, lane, MineAt);
+        list.Transfer(car.mine);
+        hasNextEvent = (flags & 1u) != 0u;
+        evaluatorReported = (flags & 2u) != 0u;
+        raceCompleted = stateBool(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted));
+        eventCount = a.eventCounts[slot];
+        nextEventTimeMs = nextEvent.timeMs;
+        car.left = 0u;
+        kept = CudaCarKept{};   // (another car's)
+        has = true;
+        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive))) leaves();
+    };
+
+    {
+        const std::uint32_t progress = a.resumeWords[lane];
+        const bool cold = IsCold(progress), paused = progress == ResumePaused;
+        if (*reinterpret_cast<volatile const std::uint32_t *>(a.cancellation) != 0u) {
+            // (what each had found so far)
+            slot = a.who[lane];
+            for (bool one = cold || paused || take(); one; one = take()) {
                 ResumeRecord<false> record(a.resumeWords, stride, lane, BestAt);
                 DeviceSample best;
                 record.Transfer(best);
                 a.statuses[slot] = DeviceCandidateStatus::Cancelled;
                 a.candidateBestSamples[slot + 1u] = best;
+                a.resumeWords[lane] = ResumeOver;
             }
-            a.resumeWords[lane] = ResumeOver;
-            runs = false;
+            return;
         }
-        if (runs && IsCold(progress)) {   // (the present kernel had no time for it)
+        if (cold) {   // (the present kernel had no time for it)
             a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
             *a.running = 1u;
-            runs = false;
+            waits = true;
         }
-        if (runs && progress != ResumePaused) {
-            runs = BeginCoreCandidate(a, lane, slot);
-            a.resumeWords[lane] = runs ? ResumePaused : ResumeOver;
-        }
-        if (!__any_sync(0xffffffffu, runs)) continue;
-        worked = true;
+        if (paused) { slot = a.who[lane]; load(); }
+    }
 
-        // From the record.
-        cuda::core::LaneState itsState;
-        CudaCandidatePhysicsState &state = itsState.state;
-        SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
-        CudaCandidatePhysicsState &judged = judgedStorage.value;
-        std::uint32_t *const words = a.resumeWords + 2u * static_cast<std::size_t>(stride) + lane;
-        SearchStateStorage<CandidateInputCursor> cursorStorage;
-        CandidateInputCursor &inputCursor = cursorStorage.value;
-        CudaSearchInputEvent nextEvent{};
-        DeviceControlState controlState;
-        DeviceSample localBest;
-        experimental::VelocityHold velocityHold;
-        std::uint32_t evaluationIndex = 0u, flags = 0u, tickIndex = 0u;
-        if (runs) {
-            tickIndex = a.resumeWords[stride + lane];
-            MoveCoreState<false>(words, stride, state);
-            ResumeRecord<false> record(a.resumeWords, stride, lane, 2u + StateWords);
-            TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-            if (kind == CudaSearchEvaluatorKind::Distance) {
-                ResumeRecord<false> whole(a.resumeWords, stride, lane, 2u);
-                whole.Transfer(judged);
-            }
+    bool stops = false;
+    for (std::uint32_t round = 0u;; ++round) {
+        if (!stops && round != 0u) {
+            stops = round >= a.limits.ticks || (a.limits.time != 0u && (round & 3u) == 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time));
         }
-        bool hasNextEvent = (flags & 1u) != 0u, evaluatorReported = (flags & 2u) != 0u;
-        const bool raceCompleted = runs && words[static_cast<std::size_t>(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted) / 4u) * stride] >>
-                        (8u * (offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted) & 3u)) & 0xffu;
-        const std::uint32_t firstTick = tickIndex, eventCount = runs ? a.eventCounts[slot] : 0u;
-        const std::uint64_t candidateId = a.firstCandidateId + slot;
-        std::int64_t nextEventTimeMs = nextEvent.timeMs;
-        CudaCarKept kept;
-        struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
-        cuda::core::Lane<decltype(sums)> car{state, sums, kept};
-        const auto ends = [&](const DeviceSample &best) {
-            a.candidateBestSamples[slot + 1u] = best;
-            a.resumeWords[lane] = ResumeOver;
-            runs = false;
-        };
-        const auto leaves = [&]() {   // to the present kernel, up to the end of this tick
-#if defined(CORE_SAYS_SAMPLES)
-            ++coreCounts.why[car.why & 15u];
-#endif
-            a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
-            a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
-            *a.running = 1u;
-            runs = false;
-        };
-        if (runs && !(words[static_cast<std::size_t>(offsetof(CudaCandidatePhysicsState, body.dynamicActive) / 4u) * stride] >> (8u * (offsetof(CudaCandidatePhysicsState, body.dynamicActive) & 3u)) & 0xffu)) leaves();
-
-        for (std::uint32_t ran = 0u; __any_sync(0xffffffffu, runs); ++ran) {
-            if (ran != 0u) {
-                if (ran >= a.limits.ticks) break;
-                if (a.limits.time != 0u && (ran & 3u) == 0u && __any_sync(0xffffffffu, SliceTimer() - started >= a.limits.time)) { over = true; break; }
+        if (!stops) {
+            const std::uint32_t missing = __popc(__ballot_sync(Everyone, !has && !waits && !empty));
+            if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, has))) {
+                if (!has && !waits && take()) load();
             }
-            if (runs && tickIndex >= a.timelineTickCount) ends(localBest);
+            if (has && car.left == 0u && tickIndex >= a.timelineTickCount) ends(localBest);
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
-            if (runs && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
-            const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
-            CudaControlTick tick{};
-            bool judged_ = false;
-            if (runs) {
+            if (has && car.left == 0u && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
+            if (has && car.left == 0u) {
+                const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
                 while (hasNextEvent && nextEventTimeMs <= suffixTime) {
                     ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
                     hasNextEvent = inputCursor.Next(&nextEvent);
                     nextEventTimeMs = nextEvent.timeMs;
                 }
-                tick = a.baselineTicks[tickIndex];
+                CudaControlTick tick = a.baselineTicks[tickIndex];
                 tick.controls = ControlsFromState(controlState);
-                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u) leaves();
-                judged_ = runs && judges && publicTime >= a.evaluationStartTimeMs;
-            }
-            const GmVec3 previousPosition = state.body.current.position, previousVelocity = state.body.current.linearSpeed;
-            double checkDistance = 1e300;
-            std::uint32_t checks = 0u;
-            DistanceCheckObserver observer;
-            if (runs && judged_ && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
-                observer = {a.evaluator, configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
-                            a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
-            }
-            const CoreLook look{observer, judged};
-            const bool made = car.Tick(scene, configuration, Constants().car, Constants().answer, memory, near, tick, runs, look);
-            if (runs && !made) leaves();
-#if defined(CORE_SAYS_SAMPLES)
-            if (runs) SayCoreTick("core", slot, tickIndex, state);
-            if (runs) SayUnsaved(words, stride, state);
-            if (runs) ++coreCounts.ticks;
-#endif
-            if (runs) {
-                if (publicTime >= a.evaluationStartTimeMs) {
-                    if (judged_) {
-                        look.Place(state);
-                        DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
-                                                            static_cast<double>(publicTime), 0u, &evaluatorReported, checks != 0u ? &checkDistance : nullptr);
-                        if (holdVelocity && sample.valid) {
-                            sample.valid = velocityHold.Observe(tickIndex, static_cast<std::uint32_t>(a.evaluator->values[7]), a.evaluator->values[8], sample.score);
-                        }
-                        sample.candidateId = candidateId;
-                        sample.candidateSlot = slot;
-                        sample.evaluationTick = evaluationIndex;
-                        sample.eventCount = eventCount;
-                        sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
-                        sample.mutation = true;
-                        if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u) {
+                    leaves();
+                } else {
+                    judging = judges && publicTime >= a.evaluationStartTimeMs;
+                    previousPosition = state.body.current.position;
+                    previousVelocity = state.body.current.linearSpeed;
+                    checks = 0u;
+                    checkDistance = 1e300;
+                    observer = {};
+                    if (judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
+                        observer = {a.evaluator, configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
+                                    a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
-                    ++evaluationIndex;
-                    if ((entersOnce && evaluatorReported) || (kind == CudaSearchEvaluatorKind::CheckpointEvent && raceCompleted)) ends(localBest);
+                    car.Begin(configuration, tick);
                 }
-                ++tickIndex;
             }
         }
-        if (runs) {
-            constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
-            std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
-            made += tickIndex - firstTick;
-            words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
-            words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
-            a.resumeWords[stride + lane] = tickIndex;
-            MoveCoreState<true>(words, stride, state);
-            flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
-            ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
-            TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-            *a.running = 1u;
+        const bool goes = has && car.left != 0u;
+        if (!__any_sync(Everyone, goes)) {
+            if (stops || !__any_sync(Everyone, has || (!waits && !empty))) break;
+            continue;
         }
-        // (over at a tick limit too: a block with a candidate left stops, as the present kernel's)
-        over = over || __any_sync(0xffffffffu, runs) || (a.limits.time != 0u && __any_sync(0xffffffffu, SliceTimer() - started >= a.limits.time));
-        __syncthreads();
+        const CoreLook look{observer, judged};
+        car.Pass(scene, configuration, Constants().car, Constants().answer, memory, near, has, look);
+        if (goes && !has) leaves();
+        if (goes && has && car.left == 0u) {   // its tick is over
+#if defined(CORE_SAYS_SAMPLES)
+            SayCoreTick("core", slot, tickIndex, state);
+            SayUnsaved(words, stride, state);
+            ++coreCounts.ticks;
+#endif
+            const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
+            if (publicTime >= a.evaluationStartTimeMs) {
+                if (judging) {
+                    look.Place(state);
+                    DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
+                                                        static_cast<double>(publicTime), 0u, &evaluatorReported, checks != 0u ? &checkDistance : nullptr);
+                    if (holdVelocity && sample.valid) {
+                        sample.valid = velocityHold.Observe(tickIndex, static_cast<std::uint32_t>(a.evaluator->values[7]), a.evaluator->values[8], sample.score);
+                    }
+                    sample.candidateId = a.firstCandidateId + slot;
+                    sample.candidateSlot = slot;
+                    sample.evaluationTick = evaluationIndex;
+                    sample.eventCount = eventCount;
+                    sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
+                    sample.mutation = true;
+                    if (StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+                }
+                ++evaluationIndex;
+                if ((entersOnce && evaluatorReported) || (kind == CudaSearchEvaluatorKind::CheckpointEvent && raceCompleted)) ends(localBest);
+            }
+            ++tickIndex;
+        }
     }
+    if (has) {
+        constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
+        std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
+        made += tickIndex - firstTick;
+        words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
+        words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
+        a.resumeWords[stride + lane] = tickIndex;
+        MoveCoreState<true>(words, stride, state);
+        flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
+        ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
+        TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        ResumeRecord<true> list(a.resumeWords, stride, lane, MineAt);
+        list.Transfer(car.mine);
+    }
+    if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.running = 1u;
 }
 
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }

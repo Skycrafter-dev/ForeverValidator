@@ -3,6 +3,9 @@
 // covered here says so in 'why', and the car takes that tick on the present kernel, from a state kept before.
 #pragma once
 #include "simulation/backends/cuda/cuda_physics_step.cuh"
+#ifndef NEAR_STACK
+#define NEAR_STACK 344   // (a warp has 5.3 KB of shared memory then: 16 of them on a multiprocessor of an RTX 40 or 50)
+#endif
 #include "simulation/backends/cuda/core/near.cuh"
 #include "simulation/backends/cuda/core/respond.cuh"
 #include "simulation/backends/cuda/core/order.cuh"
@@ -53,7 +56,7 @@ struct Lane {
             for (std::uint32_t attempt = 0u; attempt < 2u; ++attempt) {   // (the second time only what is next to the car)
                 const GmVec3 travel = collision::detail::Scale(state.body.current.linearSpeed, ticksMs * (0.001f * (attempt == 0u ? NEAR_AHEAD : 0.0f)));
                 const float margin = attempt == 0u ? 0.1f : 0.03f;
-                nl::MakeLists(scene, memory.scene.nodes, memory.scene.order, memory.scene.root, car.reach, car.flatness, block, back, alive,
+                nl::MakeLists(scene, memory.scene.nodes, memory.scene.root, car.reach, car.flatness, block, back, alive,
                               {lower.x + fminf(travel.x, 0.0f) - margin, lower.y + fminf(travel.y, 0.0f) - margin, lower.z + fminf(travel.z, 0.0f) - margin},
                               {upper.x + fmaxf(travel.x, 0.0f) + margin, upper.y + fmaxf(travel.y, 0.0f) + margin, upper.z + fmaxf(travel.z, 0.0f) + margin}, fresh);
                 if (block.failed == 0u) break;
@@ -74,46 +77,51 @@ struct Lane {
         return count;
     }
 
-    // All 32 threads of the block call it, those without a car or whose car waits with 'runs' false. Returns whether the car
-    // has made the tick; if not, 'why' says why and the state is worth nothing.
-    template <typename Look>
-    __device__ __forceinline__ bool Tick(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const NearMemory &memory, nl::Block &block,
-                                         const CudaControlTick &tick, bool runs, const Look &look) {
-        const race_scripts::NoRaceScripts scripts{};
+    // Substeps that the car's tick still has, its first one's number, and their length.
+    std::uint32_t left = 0u, substeps = 0u;
+    float split = 0.0f, remaining = 0.0f;
+
+    // A car's tick begins: the car alone.
+    __device__ __forceinline__ void Begin(const CudaPackedStaticConfigurationHeader *configuration, const CudaControlTick &tick) {
         auto &body = state.body;
-        std::uint32_t left = 0u;
-        float split = 0.0f, remaining = 0.0f;
-        if (runs) {
-            state.world.schemePeriodMs = tick.periodMs;
-            state.world.tickTimeMs = tick.timeMs;
-            state.race.player.eventPrepared = false;   // (race::OnTriggerContact)
-            if (!state.firstStep) transition::PrepareStep(state, tick, configuration, kept.bodyConstants);
-            state.vehicle.mobil.absorbContactEnabled = true;
-            state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
-            const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
-            const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
-            const float linearLength = exact::Sqrt((linear.y * linear.y + linear.x * linear.x) + linear.z * linear.z);
-            const float angularLength = exact::Sqrt((angular.x * angular.x + angular.y * angular.y) + angular.z * angular.z);
-            left = exact::TruncateToUint32Modulo(exact::Divide((linearLength + angularLength) * dt, body.parameters.maxStepDistance)) + 1u;
-            if (left > 1000u) left = 1000u;
-            split = left > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(left)) : dt;
-            remaining = dt;
-        }
-        const std::uint32_t substeps = left;
-        while (__any_sync(0xffffffffu, left != 0u)) {
-            if (left != 0u) {
-                const float step = left == 1u ? remaining : split;
-                if (physics::ForcePass<true, CudaHandlingSpecialization::GearedDriveWater, false>(state, configuration, step, left == substeps, &kept) != vehicle::ForceStatus::Success) {
-                    left = 0u; runs = false; why = ForcesLeave;
-                } else {
-                    dynamics::PreCollision<true>(body, scratch, step);
-                    if constexpr (Look::Looks) look(state);
-                }
+        state.world.schemePeriodMs = tick.periodMs;
+        state.world.tickTimeMs = tick.timeMs;
+        state.race.player.eventPrepared = false;   // (race::OnTriggerContact)
+        if (!state.firstStep) transition::PrepareStep(state, tick, configuration, kept.bodyConstants);
+        state.vehicle.mobil.absorbContactEnabled = true;
+        state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+        const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
+        const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
+        const float linearLength = exact::Sqrt((linear.y * linear.y + linear.x * linear.x) + linear.z * linear.z);
+        const float angularLength = exact::Sqrt((angular.x * angular.x + angular.y * angular.y) + angular.z * angular.z);
+        left = exact::TruncateToUint32Modulo(exact::Divide((linearLength + angularLength) * dt, body.parameters.maxStepDistance)) + 1u;
+        if (left > 1000u) left = 1000u;
+        split = left > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(left)) : dt;
+        remaining = dt;
+        substeps = left;
+    }
+
+    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has': there
+    // is a car; false afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
+    template <typename Look>
+    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
+        [[maybe_unused]] const race_scripts::NoRaceScripts scripts{};
+        auto &body = state.body;
+        const bool counted = left != 0u;
+        if (left != 0u) {
+            const float step = left == 1u ? remaining : split;
+            if (physics::ForcePass<true, CudaHandlingSpecialization::GearedDriveWater, false>(state, configuration, step, left == substeps, &kept) != vehicle::ForceStatus::Success) {
+                left = 0u; has = false; why = ForcesLeave;
+            } else {
+                dynamics::PreCollision<true>(body, scratch, step);
+                if constexpr (Look::Looks) look(state);
             }
-            __syncthreads();
-            const std::uint32_t found = Contacts(scene, itsCar, memory, block, runs, left != 0u, static_cast<float>(tick.periodMs));
-            if (left != 0u && found == nl::NoList) { left = 0u; runs = false; }
-            nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+        }
+        __syncthreads();
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u, static_cast<float>(state.world.schemePeriodMs));
+        if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
+        nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+        __syncwarp();
 #if defined(CORE_CHECK_CONTACTS)
             if (left != 0u) {
                 auto its = std::make_unique<collision::CudaCollisionScratch>();
@@ -126,7 +134,7 @@ struct Lane {
                 nl::RespondTogether(scene, answer, *now, copy);
                 static std::atomic<int> said{0};
                 if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
-                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", tick.timeMs, threadIdx.x, before.size(), found);
+                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, threadIdx.x, before.size(), found);
                     for (std::size_t i = 0; i < before.size(); ++i) { const auto &c = before[i]; std::fprintf(stderr, "  found shape %u mat %u at %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.separation.x, c.separation.y, c.separation.z); }
                     for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][threadIdx.x] : touches.back->order[i][threadIdx.x]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
                     for (std::size_t i = 0; i < its->collisionCount; ++i) { const auto &c = its->collisions[i]; std::fprintf(stderr, "  old shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
@@ -134,23 +142,20 @@ struct Lane {
                 }
             }
 #endif
-            __syncwarp();
-            if (left != 0u) {
-                if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; runs = false; why = ResponseLeaves; }
-                else if (state.race.player.eventPrepared) { left = 0u; runs = false; why = EventHere; }
-            }
-            __syncwarp();
-            if (left != 0u) {
-                dynamics::PostCollision<true>(body, touches);
-                remaining -= split;
-                --left;
+        if (left != 0u) {
+            if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
+            else if (state.race.player.eventPrepared) { left = 0u; has = false; why = EventHere; }
+        }
+        __syncwarp();
+        if (left != 0u) {
+            dynamics::PostCollision<true>(body, touches);
+            remaining -= split;
+            --left;
+            if (left == 0u) {   // the tick ends
+                vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
+                state.firstStep = false;
             }
         }
-        if (runs) {
-            vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
-            state.firstStep = false;
-        }
-        return runs;
     }
 };
 

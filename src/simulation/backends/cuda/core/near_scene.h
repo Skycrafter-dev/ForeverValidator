@@ -108,6 +108,7 @@ inline Built MakeScene(const void *packed) {
         }
     }
     if (order >= 1u << 27u) return bad("too many triangles");
+    for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) out.ground[4u * i + 2u] = out.order[i];
     if (!top.empty()) out.root = Build(top, 0u, top.size(), out.nodes);
     return out;
 }
