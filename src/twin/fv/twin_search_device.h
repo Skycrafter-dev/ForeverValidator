@@ -29,6 +29,7 @@ struct DeviceSlot {
     std::uint32_t evaluationTick, eventCount, mutationCount;
     std::uint32_t job;     // kSlotPose / kSlotHost: the job whose result the slot takes
     std::uint32_t first;   // the first changed tick
+    std::uint32_t windowsMet;   // JudgeState::windowsMet
     std::uint8_t status, flags, valid, preciseFinish;
 };
 enum : std::uint8_t {
