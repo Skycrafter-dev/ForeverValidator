@@ -357,9 +357,7 @@ u32 OptimizedCpuStaticBvh::BuildNode(u32 begin, u32 end, u32 depth) {
 }
 
 bool OptimizedCpuStaticBvh::CandidateSpanFor(
-        const GmBoxAligned &query,
-        OptimizedCpuStaticUniformGrid::CandidateSpan *result) const
-        noexcept {
+        const GmBoxAligned &query, Span *result) const noexcept {
     if (result == nullptr || nodes_.empty() || !IsUsableBounds(query)) {
         return false;
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -164,6 +165,16 @@ struct CHmsCollisionManager {
         int ComputeCollision(
                 const SPlugTreeLocatedPair &pair);
         SHmsSphereBufferContact *EnsureTreeSphereContact(CPlugTree *tree);
+        // The same with a cache entry of the caller's choice, so that trees
+        // that are asked for together don't push one another out.
+        SHmsSphereBufferContact *EnsureTreeSphereContact(CPlugTree *tree,
+                                                         std::size_t slot) {
+            TreeSphereContactCacheEntry &cached = sphereContactCache[slot];
+            if (tree == nullptr || cached.tree != tree) {
+                cached = {tree, EnsureTreeSphereContact(tree)};
+            }
+            return cached.contact;
+        }
         void AddSphereContactOnce(SHmsSphereBufferContact *sphereContact);
         void MergeQueuedSphereContacts(CHmsCollisionBuffer &collisionBuffer);
         void BeginReplayStaticCollisionPass(
@@ -208,6 +219,14 @@ struct CHmsCollisionManager {
                 u32 &nextTemporalSlotOrdinal,
                 const OptimizedCpuStaticSurfaceTransformGroup &transforms);
         void DetectCollisionBetween(CHmsCorpus *a, CHmsCorpus *b);
+        void SetActiveCorpusPair(CHmsCorpus *a, CHmsCorpus *b) {
+            activeCorpusA = a;
+            activeCorpusB = b;
+        }
+        CHmsCorpus *ActiveCorpusA(void) const { return activeCorpusA; }
+        const CHmsItem::SHmsCollisionGroupPair *ActiveCollisionGroupPair(void) const {
+            return activeCollisionGroupPair;
+        }
         void DetectCollisionsCorpus(
                 CHmsCollisionBuffer &collisionBuffer,
                 CHmsCorpus *corpus);

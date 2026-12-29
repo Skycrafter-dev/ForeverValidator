@@ -341,6 +341,3 @@ void CSceneVehicleTunings::SetActiveTuning(
   activeTuning_ = std::ref(activeTuning);
 }
 
-CSceneVehicleCarTuning *CSceneVehicleTunings::ActiveTuning(void) const {
-  return activeTuning_.has_value() ? &activeTuning_->get() : nullptr;
-}

@@ -21,7 +21,7 @@
 
 namespace forevervalidator::simulation {
 
-struct alignas(16) OptimizedCpuStaticBoundsPacket8 {
+struct alignas(32) OptimizedCpuStaticBoundsPacket8 {
     float centerX[8];
     float centerY[8];
     float centerZ[8];

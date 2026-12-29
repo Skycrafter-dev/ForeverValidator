@@ -153,34 +153,6 @@ float CSceneVehicleCar::BurnoutExitAcceleration(const CSceneVehicleCarTuning *tu
   return deltaSq * tuning->gearedDrive.burnout.exitBonusAccelScale;
 }
 
-void CSceneVehicleCar::UpdateGearDirection(const GmVec3 &linearSpeed) {
-  const float gate = LowSpeedGateThreshold;
-  if (gearedDrive.burnoutPhase != CSceneVehicleCarBurnoutPhase_Inactive) {
-    engine.useLowSpeedGateB = false;
-    return;
-  }
-
-  if (controls.lowSpeedGateB > gate &&
-      linearSpeed.z < reverseGearSpeedThreshold &&
-      std::fabs(linearSpeed.x) < 2.0f) {
-    engine.useLowSpeedGateB = true;
-  }
-  if (controls.lowSpeedGateA > gate &&
-      (linearSpeed.z > 0.0f || std::fabs(linearSpeed.x) > 2.0f)) {
-    engine.useLowSpeedGateB = false;
-  }
-  if (controls.lowSpeedGateA < gate && controls.lowSpeedGateB < gate) {
-    if (linearSpeed.z > 0.0f || std::fabs(linearSpeed.z) < 2.0f) {
-      engine.useLowSpeedGateB = false;
-    } else {
-      engine.useLowSpeedGateB = true;
-    }
-  }
-  if (linearSpeed.z > 0.0f && turbo.type != ETurboType_Inactive) {
-    engine.useLowSpeedGateB = false;
-  }
-}
-
 GmVec3 CSceneVehicleCar::BuildBurnoutRadiusSeed(const GmVec3 &bodyCenter) {
   float zero = 0.0f;
   float zExtra = (WaterState().boxLocal.halfExtents.y * zero) +
@@ -528,52 +500,6 @@ float CSceneVehicleCarTuning::GearedSteerAssistRamp(
   float angle80 = (speed / steering.assistFullSpeed) * SceneVehicleMath::HalfPi;
   float angle = angle80;
   return CIsin(angle);
-}
-
-void CSceneVehicleCar::UpdateSlipMemory(u32 tick, int slipSeen) {
-  if (slipSeen == 0) {
-    return;
-  }
-
-  slipMemory.lastTick = tick;
-  if (!slipMemory.active) {
-    slipMemory.startTick = tick;
-  }
-  slipMemory.elapsedTicks = tick - slipMemory.startTick;
-}
-
-float CSceneVehicleCar::ComputeSlipAccelerationBlend(
-    const CSceneVehicleCarTuning *tuning, u32 tick, float accumulatedSideForceLimit,
-    float accumulatedRequestedSideForce) {
-  if (tick != slipMemory.lastTick ||
-      !(accumulatedSideForceLimit > ScalarEpsilon)) {
-    return 1.0f;
-  }
-
-  float slip = (accumulatedRequestedSideForce - accumulatedSideForceLimit) /
-               accumulatedSideForceLimit / tuning->gearedDrive.slipRatioScale;
-  return 1.0f - ClampZeroOne(slip);
-}
-
-float CSceneVehicleCar::ComputeSlippingWheelDriveScale(
-    const CSceneVehicleCarTuning *tuning) {
-  float penalty = 1.0f;
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    if (wheel->realTimeState.slipping) {
-      penalty *= tuning->gearedDrive.perSlippingWheelAccelScale;
-    }
-  }
-  return penalty;
-}
-
-void CSceneVehicleCar::MarkAllWheelsSlipping() {
-  u32 wheelCount = WheelGetCount();
-  for (u32 wheelIndex = 0; wheelIndex < wheelCount; wheelIndex++) {
-    CSceneVehicleCar::SSimulationWheel *wheel = &WheelAt(wheelIndex);
-    wheel->realTimeState.slipping = true;
-  }
 }
 
 CSceneVehicleCar::OpposingLongitudinalResult

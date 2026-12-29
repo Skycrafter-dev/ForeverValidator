@@ -43,14 +43,16 @@ To BitCopy(const From &value) noexcept {
 #if FOREVERVALIDATOR_HAS_X86_SSE2_BINARY32_PATH
 
 #define FOREVERVALIDATOR_TARGET_SSE2 __attribute__((target("sse2")))
-#define FOREVERVALIDATOR_NOINLINE __attribute__((noinline))
 
 constexpr unsigned int MxcsrControlMask = 0xffc0u;
 constexpr unsigned int DeterministicMxcsrControl = 0x1f80u;
+#if !FOREVERVALIDATOR_INLINE_X86_BINARY32
+#define FOREVERVALIDATOR_NOINLINE __attribute__((noinline))
 constexpr std::uint64_t DoubleSignMask = 0x8000000000000000ull;
 constexpr std::uint64_t MaximumFloatAsDoubleBits = 0x47efffffe0000000ull;
 constexpr std::uint32_t PositiveInfinityBits = 0x7f800000u;
 constexpr std::uint32_t NegativeZeroBits = 0x80000000u;
+#endif
 
 bool CpuHasSse2() noexcept {
 #if defined(__x86_64__)
@@ -69,7 +71,11 @@ FOREVERVALIDATOR_TARGET_SSE2 unsigned int ReadMxcsrSse2() noexcept {
 
 }  // namespace
 
-#if FOREVERVALIDATOR_HAS_X86_SSE2_BINARY32_PATH
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+
+// Both leaves are inline in the header.
+
+#elif FOREVERVALIDATOR_HAS_X86_SSE2_BINARY32_PATH
 
 FOREVERVALIDATOR_TARGET_SSE2 FOREVERVALIDATOR_NOINLINE
 float OptimizedCpuBinary32FromDoubleX86Sse2(double value) noexcept {
@@ -94,7 +100,6 @@ float OptimizedCpuBinary32SqrtX86Sse2(float value) noexcept {
 }
 
 #undef FOREVERVALIDATOR_NOINLINE
-#undef FOREVERVALIDATOR_TARGET_SSE2
 
 #else
 
@@ -156,4 +161,5 @@ float OptimizedCpuBinary32Sqrt(
 
 }  // namespace forevervalidator::simulation
 
+#undef FOREVERVALIDATOR_TARGET_SSE2
 #undef FOREVERVALIDATOR_HAS_X86_SSE2_BINARY32_PATH

@@ -2,10 +2,6 @@
 #include <chrono>
 #include <cstdint>
 
-const unsigned long &CMwTimer::GetTickTime(void) const {
-    return tickTime_;
-}
-
 void CMwTimer::Reset(void) {
     tickTime_ = 0ul;
 }
@@ -17,10 +13,6 @@ void CMwTimer::SetTickTime(unsigned long tickTime) {
 
 unsigned long CMwTimerAdapter::GetSchemePeriod(void) const {
     return schemePeriod_;
-}
-
-const unsigned long &CMwTimerAdapter::GetTickTime(void) const {
-    return timer_.GetTickTime();
 }
 
 void CMwTimerAdapter::Reset(void) {

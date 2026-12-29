@@ -42,80 +42,10 @@ void GmMat3::SetLine(unsigned long index, const GmVec3 &value) {
     Basis(AxisFromIndex(index)) = value;
 }
 
-void GmMat3::Set(const GmMat3 &rhs) {
-    *this = rhs;
-}
-
-void GmMat3::SetIdentity(void) {
-    basisX = {1.0f, 0.0f, 0.0f};
-    basisY = {0.0f, 1.0f, 0.0f};
-    basisZ = {0.0f, 0.0f, 1.0f};
-}
-
-void GmMat3::Set(GmQuat quaternion) {
-    const float twoX = quaternion.x * 2.0f;
-    const float twoY = quaternion.y * 2.0f;
-    const float twoZ = quaternion.z * 2.0f;
-    const float xw2 = quaternion.w * twoX;
-    const float yw2 = quaternion.w * twoY;
-    const float zw2 = quaternion.w * twoZ;
-    const float xx2 = quaternion.x * twoX;
-    const float xy2 = quaternion.x * twoY;
-    const float xz2 = quaternion.x * twoZ;
-    const float yy2 = quaternion.y * twoY;
-    const float yz2 = quaternion.y * twoZ;
-    const float zz2 = quaternion.z * twoZ;
-
-    basisX = {
-            (1.0f - yy2) - zz2,
-            xy2 + zw2,
-            xz2 - yw2,
-    };
-    basisY = {
-            xy2 - zw2,
-            (1.0f - xx2) - zz2,
-            yz2 + xw2,
-    };
-    basisZ = {
-            xz2 + yw2,
-            yz2 - xw2,
-            (1.0f - xx2) - yy2,
-    };
-}
-
-void GmMat3::Mult(float scale) {
-    basisX = GmMath::Scale(basisX, scale);
-    basisY = GmMath::Scale(basisY, scale);
-    basisZ = GmMath::Scale(basisZ, scale);
-}
-
 void GmMat3::Transpose(void) {
     std::swap(basisX.y, basisY.x);
     std::swap(basisX.z, basisZ.x);
     std::swap(basisY.z, basisZ.y);
-}
-
-void GmMat3::SetTranspose(const GmMat3 &rhs) {
-    const GmMat3 source = rhs;
-    basisX = source.Row(GmAxis::X);
-    basisY = source.Row(GmAxis::Y);
-    basisZ = source.Row(GmAxis::Z);
-}
-
-void GmMat3::SetMult(const GmMat3 &lhs, const GmMat3 &rhs) {
-    *this = GmMath::Compose(lhs, rhs);
-}
-
-void GmMat3::Mult(const GmMat3 &rhs) {
-    *this = GmMath::Compose(*this, rhs);
-}
-
-void GmMat3::LeftMult(const GmMat3 &lhs) {
-    *this = GmMath::Compose(lhs, *this);
-}
-
-void GmMat3::MultTranspose(const GmMat3 &rhs) {
-    *this = GmMath::MultiplyByTranspose(*this, rhs);
 }
 
 void GmMat3::RotateX(float angle) {

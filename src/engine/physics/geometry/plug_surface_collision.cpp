@@ -33,11 +33,6 @@ int CPlugSurface::UsesSphereContactBuffer(void) const {
     return surface != nullptr && surface->UsesSphereContactBuffer();
 }
 
-EPlugSurfaceMaterialId CPlugSurface::SurfaceMaterialIdFromLocalIndex(
-        GmLocalMaterialIndex localIndex) const {
-    return MaterialAt(localIndex.Index())->SurfaceMaterialId();
-}
-
 int GmSurf::ComputeCollision(
         const LocatedGmSurf &aRef,
         const LocatedGmSurf &bRef,

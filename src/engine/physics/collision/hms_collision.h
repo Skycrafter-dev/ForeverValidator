@@ -12,6 +12,20 @@ struct CHmsCorpus;
 struct CPlugTree;
 
 struct SHmsPhysicalCollision : GmCollision {
+    SHmsPhysicalCollision(void) = default;
+    SHmsPhysicalCollision(
+            const GmCollision &collision,
+            CHmsCorpus *corpusA,
+            CPlugTree *sourceTreeA,
+            CHmsCorpus *corpusB,
+            CPlugTree *sourceTreeB,
+            const CHmsItem::SHmsCollisionGroupPair *groupPair) :
+        GmCollision(collision),
+        a(corpusA),
+        treeA(sourceTreeA),
+        b(corpusB),
+        treeB(sourceTreeB),
+        collisionGroupPair(groupPair) {}
     int CompareForCollisionResponseSort(const SHmsPhysicalCollision &other) const;
     void NegateContactGeometryForBodyB();
     void BindCollisionActors(
@@ -54,9 +68,26 @@ struct CHmsCollisionBuffer : CGmCollisionBuffer {
     void Clear(void);
     SHmsPhysicalCollision &AddPhysicalCollision(void);
     void AddPhysicalCollision(const SHmsPhysicalCollision &collision);
-    u32 PhysicalCollisionCount() const;
-    SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index);
-    const SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index) const;
+    // Writes the contact once, in its place.
+    void AddPhysicalCollision(
+            const GmCollision &collision,
+            CHmsCorpus *corpusA,
+            CPlugTree *treeA,
+            CHmsCorpus *corpusB,
+            CPlugTree *treeB,
+            const CHmsItem::SHmsCollisionGroupPair *groupPair) {
+        collisions.emplace_back(
+                collision, corpusA, treeA, corpusB, treeB, groupPair);
+    }
+    u32 PhysicalCollisionCount() const {
+        return static_cast<u32>(collisions.size());
+    }
+    SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index) {
+        return index < collisions.size() ? &collisions[index] : nullptr;
+    }
+    const SHmsPhysicalCollision *PhysicalCollisionAtOrNull(u32 index) const {
+        return index < collisions.size() ? &collisions[index] : nullptr;
+    }
     void SortForCollisionResponse(void);
     void TransformMeshCollisionsToWorldForGmSurf(u32 firstNew, const GmIso4 &meshIso);
     void TransformEllipsoidMeshCollisionsToWorldForGmSurf(u32 firstNew,
@@ -68,7 +99,7 @@ private:
     std::vector<SHmsPhysicalCollision> collisions;
 };
 
-struct SHmsSphereBufferContact : CHmsCollisionBuffer {
+struct SHmsSphereBufferContact final : CHmsCollisionBuffer {
     SHmsSphereBufferContact(void);
     void MergeAndAddToCollisions(
             CHmsCollisionBuffer &target);
@@ -99,3 +130,9 @@ struct CHmsPhysicalContact {
         return peerCollisionTree;
     }
 };
+
+inline void CHmsCollisionBuffer::Clear(void) {
+    collisions.clear();
+}
+
+

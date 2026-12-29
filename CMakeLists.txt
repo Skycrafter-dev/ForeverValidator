@@ -8,6 +8,11 @@ option(FOREVERVALIDATOR_BUILD_TESTS "Build ForeverValidator public tests" OFF)
 option(FOREVERVALIDATOR_ENABLE_RELEASE_IPO
        "Enable interprocedural optimization (GCC LTO, Clang ThinLTO) in Release builds"
        ON)
+set(FOREVERVALIDATOR_PROFILE "OFF" CACHE STRING
+    "Profile feedback in Release builds: GENERATE builds a binary that records what it runs, USE optimizes for that record")
+set_property(CACHE FOREVERVALIDATOR_PROFILE PROPERTY STRINGS OFF GENERATE USE)
+set(FOREVERVALIDATOR_PROFILE_DIR "${CMAKE_BINARY_DIR}/profile" CACHE PATH
+    "Folder of the recorded profile")
 option(FOREVERVALIDATOR_ENABLE_CUDA
        "Build the optional NVIDIA CUDA simulation backend" OFF)
 option(FOREVERVALIDATOR_ENABLE_HIP
@@ -89,6 +94,17 @@ elseif(FOREVERVALIDATOR_ENABLE_RELEASE_IPO)
         "non-IPO build")
 endif()
 
+set(FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS "")
+set(FOREVERVALIDATOR_PROFILE_LINK_OPTIONS "")
+if(FOREVERVALIDATOR_PROFILE STREQUAL "GENERATE" OR
+   FOREVERVALIDATOR_PROFILE STREQUAL "USE")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/profile_feedback.cmake")
+elseif(FOREVERVALIDATOR_PROFILE)
+    message(FATAL_ERROR
+        "FOREVERVALIDATOR_PROFILE must be OFF, GENERATE or USE, not "
+        "\"${FOREVERVALIDATOR_PROFILE}\"")
+endif()
+
 file(GLOB_RECURSE FOREVERVALIDATOR_CORE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/format/*.cpp"
@@ -126,6 +142,15 @@ function(forevervalidator_configure_target target)
             "$<$<COMPILE_LANGUAGE:CXX>:-frandom-seed=forevervalidator>"
             "$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.>")
     endif()
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_COMPILE_OPTIONS)
+        target_compile_options(${target} PRIVATE
+            "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:${option}>")
+    endforeach()
+    # Whatever links the libraries needs these too.
+    foreach(option IN LISTS FOREVERVALIDATOR_PROFILE_LINK_OPTIONS)
+        target_link_options(${target} PUBLIC
+            "$<$<CONFIG:Release>:${option}>")
+    endforeach()
 endfunction()
 
 add_library(forevervalidator_core STATIC ${FOREVERVALIDATOR_CORE_SOURCES})
@@ -815,7 +840,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(forevervalidator-optimized-cpu-contact-tests)
     # (the instruction set is chosen once for a process)
-    foreach(instructions avx2 avx sse2 scalar)
+    foreach(instructions avx512 avx2 avx sse2 scalar)
         add_test(NAME forevervalidator-optimized-cpu-contacts-${instructions}
                  COMMAND forevervalidator-optimized-cpu-contact-tests)
         set_tests_properties(forevervalidator-optimized-cpu-contacts-${instructions}

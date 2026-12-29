@@ -168,18 +168,17 @@ bool CSceneVehicleWaterZone::AcceptsRegion(
         const GmVec2 &sample,
         float lowerY,
         float upperY) const {
-    if (!enabled) {
+    if (!enabled || !(surfaceHeight > lowerY)) {
         return false;
     }
 
     const bool isInside = waterMap.IsInside(sample);
     const unsigned char water =
             static_cast<unsigned char>(WaterOccupancy::Water);
-    if (!isInside && waterMap.OutsideValue() == water &&
-        surfaceHeight > lowerY) {
+    if (!isInside && waterMap.OutsideValue() == water) {
         return true;
     }
-    if (!(upperY > secondaryCullHeight) || !(surfaceHeight > lowerY)) {
+    if (!(upperY > secondaryCullHeight)) {
         return false;
     }
     return waterMap.GetValue(sample) == water;

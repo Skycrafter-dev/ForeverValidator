@@ -6,6 +6,7 @@
 
 #include "engine/core/gm_types.h"
 struct SHmsPhysicalCollision;
+struct OptimizedCpuBodyPose;
 
 struct CHmsDynaParams {
     float mass; // inverse used by IntegrateStep/AddImpulse.
@@ -115,6 +116,14 @@ struct CHmsDyna {
             float dt) const;
     void DoPreCollisionDynamic(
             float dt);
+    void DoPreCollisionDynamicOptimizedCpu(
+            float dt);
+    // The same, telling the new place. Takes a turn that was calculated
+    // before, if it still is the right one.
+    void DoPreCollisionDynamicOptimizedCpu(
+            float dt,
+            OptimizedCpuBodyPose &pose,
+            bool turnedEarly);
     void AddImpulse(
             const GmVec3 &impulse,
             const GmVec3 &point);
@@ -196,3 +205,5 @@ private:
     bool isDynamicActive = false;
     EDynamicType dynamicType = EDynamicType_LinearOnly;
 };
+
+#include "engine/physics/dynamics/hms_dyna_inline.h"

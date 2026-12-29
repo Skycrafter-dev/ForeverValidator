@@ -55,20 +55,6 @@ void CHmsItem::CallbackSet(ECallback type, CCallback *callback) {
     }
 }
 
-CHmsItem::CCallback *CHmsItem::CallbackGet(ECallback type) const {
-    switch (type) {
-    case ECallback_ComputeForces:
-        return computeForcesCallback;
-    case ECallback_AfterContacts:
-        return afterContactsCallback;
-    case ECallback_AbsorbContact:
-        return absorbContactCallback;
-    case ECallback_Count:
-        return nullptr;
-    }
-    return nullptr;
-}
-
 void CHmsItem::RunComputeForcesCallback(float dt) {
     if (computeForcesCallback != nullptr) {
         computeForcesCallback->ComputeForces(this, dt);
@@ -79,10 +65,6 @@ void CHmsItem::RunAfterContactsCallback(void) {
     if (afterContactsCallback != nullptr) {
         afterContactsCallback->AfterContacts(this);
     }
-}
-
-int CHmsItem::WantsAbsorbContactCallback(void) const {
-    return absorbContactCallback != nullptr ? 1 : 0;
 }
 
 int CHmsItem::RunAbsorbContactCallback(CHmsPhysicalContact *contact) {
@@ -97,16 +79,8 @@ void CHmsItem::SetProperties(const Properties &newProperties) {
     properties = newProperties;
 }
 
-const CHmsItem::Properties &CHmsItem::GetProperties(void) const {
-    return properties;
-}
-
 void CHmsItem::SetSceneMobilOwner(CSceneMobil *owner) {
     sceneMobilOwner = owner;
-}
-
-CSceneMobil *CHmsItem::SceneMobilOwner(void) const {
-    return sceneMobilOwner;
 }
 
 void CHmsItem::ApplyBlockMobilDefaults(void) {
@@ -231,14 +205,6 @@ EHmsCorpusCat CHmsItem::GetCorpusCat() {
                    : EHmsCorpusCat_Dormant;
 }
 
-CHmsCorpus *CHmsItem::CorpusAt(u32 index) const {
-    return corpuses[index];
-}
-
-u32 CHmsItem::CorpusCount(void) const {
-    return static_cast<u32>(corpuses.size());
-}
-
 bool CHmsItem::HasPortals(void) const {
     return !portals.empty();
 }
@@ -329,10 +295,6 @@ void CHmsItem::SetSolid(CPlugSolid *solid) {
     }
     this->solid.MwSetNod(solid);
     RefreshCorpusesFromSolid();
-}
-
-CPlugSolid *CHmsItem::Solid(void) const {
-    return solid.Get();
 }
 
 void CHmsItem::SetLocation(

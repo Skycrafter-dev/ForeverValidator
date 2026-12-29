@@ -86,11 +86,6 @@ void CPlugTree::SetUseLocation(int useLocation) {
     state_.locationDirty = true;
 }
 
-void CPlugTree::SetLocation(const GmIso4 &location) {
-    this->localIso = location;
-    state_.locationDirty = true;
-}
-
 void CPlugTree::SetTranslation(const GmVec3 &translation) {
     this->localIso.translation.x = translation.x;
     this->localIso.translation.y = translation.y;

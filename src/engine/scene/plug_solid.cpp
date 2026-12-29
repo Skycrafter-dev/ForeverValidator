@@ -128,10 +128,6 @@ void CPlugSolid::CreateDefaultData(void) {
     useModel = true;
 }
 
-CPlugTree *CPlugSolid::CollisionTree(void) const {
-    return collisionTree_.get();
-}
-
 CPlugSolid *CPlugSolid::CreateModelInstance(void) {
     auto clone = std::make_unique<CPlugSolid>();
     clone->SetModel(this);

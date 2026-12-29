@@ -1,6 +1,8 @@
 #ifndef TMNF_REPLAY_PHYSICS_WORLD_H
 #define TMNF_REPLAY_PHYSICS_WORLD_H
 
+#include <optional>
+
 #include "simulation/control/replay_control_timeline.h"
 #include "simulation/runtime/replay_environment_definition.h"
 #include "engine/physics/collision/hms_collision_manager.h"
@@ -33,6 +35,8 @@ public:
             ReplayEnvironment &environment,
             const ReplayEnvironmentDefinition &definition,
             bool vehicleForceCallbacksEnabled);
+    // Before the environment is built anew.
+    void ForgetEnvironment() noexcept { installedForceCallbacks_.reset(); }
     void AddVehicleBody(CHmsCorpus &corpus);
     void SetSimulationTime(const ReplayControlTick &tick);
     void InstallSimulationTimeAsCurrent() {
@@ -66,6 +70,8 @@ private:
     CMwCmdBufferCore commandBuffer_;
     ReplayMapScene *mapScene_ = nullptr;
     std::uint32_t blockClockMs_ = 0u;
+    // How the environment was installed last. Nothing else changes it.
+    std::optional<bool> installedForceCallbacks_;
 };
 
 #endif

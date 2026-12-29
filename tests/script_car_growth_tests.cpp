@@ -1,5 +1,6 @@
-// A car that a map's script makes larger as it drives, on both CPU engines: the
-// same state after every tick, bit for bit.
+// A car that a map's script makes larger as it drives, along all axes alike or
+// each by itself, on both CPU engines: the same state after every tick, bit for
+// bit.
 //
 //   script_car_growth_tests FOLDER   the replays' folder, packs from
 //                                    FOREVERVALIDATOR_TEST_PACKS (not set:
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <utility>
@@ -37,6 +39,14 @@ constexpr const char *ReplayFileName =
 constexpr std::uint32_t GrowTicks = 50u;
 constexpr std::uint32_t Sizes = 20u;
 constexpr float Growth = 0.05f;
+// Then these, that differ along the car's x, y and z.
+constexpr Vector3 UnevenSizes[] = {
+        {2.0f, 1.0f, 1.0f}, {1.0f, 1.5f, 1.0f}, {1.0f, 1.0f, 2.5f},
+        {0.5f, 1.25f, 3.0f}, {1.0f, 1.0f, 1.0f}};
+
+bool Same(const Vector3 &left, const Vector3 &right) {
+    return left.x == right.x && left.y == right.y && left.z == right.z;
+}
 
 bool Fail(const std::string &problem) {
     std::cerr << "a car that grows: " << problem << '\n';
@@ -79,11 +89,7 @@ std::optional<PhysicsSandbox> Load(const std::string &packs,
     return sandbox;
 }
 
-bool HasSize(const Vector3 &scale, float size) {
-    return scale.x == size && scale.y == size && scale.z == size;
-}
-
-bool Resize(PhysicsSandbox &sandbox, float size) {
+bool Resize(PhysicsSandbox &sandbox, const Vector3 &size) {
     auto captured = sandbox.CaptureState();
     if (!captured) return Fail(captured.Error().diagnostic);
     PhysicsSandboxState state = std::move(captured).Value();
@@ -95,7 +101,7 @@ bool Resize(PhysicsSandbox &sandbox, float size) {
             (Access::Definition(sandbox)->raceClips.scripts->facts.hostMemory -
              scripts::MemoryBase + scripts::host_memory::CarScale) / 4u;
     if (place + 3u > memory.size()) return Fail("no place for the size");
-    const float sizes[] = {size, size, size};
+    const float sizes[] = {size.x, size.y, size.z};
     std::memcpy(memory.data() + place, sizes, sizeof(sizes));
     if (!Access::ReplaceRuntimeClone(state, changed)) {
         return Fail("the state cannot be changed");
@@ -117,8 +123,12 @@ bool SameOnBothEngines(const std::string &packs, const std::string &path) {
     auto optimized = Load(packs, path, SimulationBackend::OptimizedCpu);
     if (!reference || !optimized) return false;
 
-    for (std::uint32_t number = 0u; number <= Sizes; ++number) {
-        const float size = 1.0f + Growth * static_cast<float>(number);
+    for (std::uint32_t number = 0u; number <= Sizes + std::size(UnevenSizes);
+         ++number) {
+        const float even = 1.0f + Growth * static_cast<float>(number);
+        const Vector3 size = number <= Sizes
+                ? Vector3{even, even, even}
+                : UnevenSizes[number - Sizes - 1u];
         if (number != 0u &&
             (!Resize(*reference, size) || !Resize(*optimized, size))) {
             return false;
@@ -128,8 +138,8 @@ bool SameOnBothEngines(const std::string &packs, const std::string &path) {
             const auto got = optimized->AdvanceTicks(1u);
             if (!expected) return Fail(expected.Error().diagnostic);
             if (!got) return Fail(got.Error().diagnostic);
-            if (!HasSize(expected.Value().carScale, size) ||
-                !HasSize(got.Value().carScale, size)) {
+            if (!Same(expected.Value().carScale, size) ||
+                !Same(got.Value().carScale, size)) {
                 return Fail("it does not have the size it was given");
             }
             const auto expectedHash = Hash(*reference);
@@ -138,7 +148,9 @@ bool SameOnBothEngines(const std::string &packs, const std::string &path) {
             if (*expectedHash != *hash) {
                 return Fail("the engines differ " + std::to_string(tick) +
                             " ticks after the car got size " +
-                            std::to_string(size));
+                            std::to_string(size.x) + ' ' +
+                            std::to_string(size.y) + ' ' +
+                            std::to_string(size.z));
             }
         }
     }

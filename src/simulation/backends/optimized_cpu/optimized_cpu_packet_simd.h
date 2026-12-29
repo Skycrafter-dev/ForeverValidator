@@ -17,6 +17,29 @@
 #define FV_PACKET_AVX_INLINE inline __attribute__((always_inline, target("avx")))
 #define FV_PACKET_SSE2_INLINE inline __attribute__((always_inline, target("sse2")))
 
+// The lanes of each mask in order and how many they are. Whoever takes eight
+// lanes at once and goes on by the count needs no loop over the mask's bits,
+// whose end is hard to foresee.
+struct OptimizedCpuPacketMaskLanes {
+    std::uint8_t lanes[256u][8u];
+    std::uint8_t counts[256u];
+};
+
+constexpr OptimizedCpuPacketMaskLanes MakeOptimizedCpuPacketMaskLanes(void) {
+    OptimizedCpuPacketMaskLanes table{};
+    for (unsigned int mask = 0u; mask < 256u; ++mask) {
+        for (std::uint8_t lane = 0u; lane < 8u; ++lane) {
+            if ((mask & (1u << lane)) != 0u) {
+                table.lanes[mask][table.counts[mask]++] = lane;
+            }
+        }
+    }
+    return table;
+}
+
+inline constexpr OptimizedCpuPacketMaskLanes OptimizedCpuPacketLanesOf =
+        MakeOptimizedCpuPacketMaskLanes();
+
 namespace fv_packet_avx_integers {
 
 FV_PACKET_AVX_INLINE __m256i join(__m128i low, __m128i high) {
@@ -72,6 +95,17 @@ FV_PACKET_AVX_INLINE __m256i srai_epi32(__m256i value) {
 FV_PACKET_AVX_INLINE int movemask_epi8(__m256i value) {
     return static_cast<int>(static_cast<std::uint32_t>(_mm_movemask_epi8(low_half(value))) |
                             (static_cast<std::uint32_t>(_mm_movemask_epi8(high_half(value))) << 16u));
+}
+
+// AVX2's vpermps: the values of these lanes.
+FV_PACKET_AVX_INLINE __m256 pick_ps(__m256 values, __m256i lanes) {
+    const __m256 low = _mm256_permutevar_ps(
+            _mm256_permute2f128_ps(values, values, 0x00), lanes);
+    const __m256 high = _mm256_permutevar_ps(
+            _mm256_permute2f128_ps(values, values, 0x11), lanes);
+    const __m256i upper = join(_mm_slli_epi32(low_half(lanes), 29),
+                               _mm_slli_epi32(high_half(lanes), 29));
+    return _mm256_blendv_ps(low, high, _mm256_castsi256_ps(upper));
 }
 
 }  // namespace fv_packet_avx_integers
@@ -162,6 +196,11 @@ FV_PACKET_SSE2_INLINE void store_ps(float *values, F8 value) {
     _mm_store_ps(values + 4, value.high);
 }
 
+FV_PACKET_SSE2_INLINE void storeu_ps(float *values, F8 value) {
+    _mm_storeu_ps(values, value.low);
+    _mm_storeu_ps(values + 4, value.high);
+}
+
 FV_PACKET_SSE2_INLINE I8 castps_si256(F8 value) {
     return {_mm_castps_si128(value.low), _mm_castps_si128(value.high)};
 }
@@ -172,6 +211,23 @@ FV_PACKET_SSE2_INLINE F8 castsi256_ps(I8 value) {
 
 FV_PACKET_SSE2_INLINE __m128 castps256_ps128(F8 value) {
     return value.low;
+}
+
+FV_PACKET_SSE2_INLINE F8 join_ps(__m128 low, __m128 high) {
+    return {low, high};
+}
+
+// AVX2's vpermps: the values of these lanes.
+FV_PACKET_SSE2_INLINE F8 pick_ps(F8 values, I8 lanes) {
+    alignas(16) float from[8];
+    alignas(16) int index[8];
+    store_ps(from, values);
+    _mm_store_si128(reinterpret_cast<__m128i *>(index), lanes.low);
+    _mm_store_si128(reinterpret_cast<__m128i *>(index + 4), lanes.high);
+    return {_mm_setr_ps(from[index[0]], from[index[1]],
+                        from[index[2]], from[index[3]]),
+            _mm_setr_ps(from[index[4]], from[index[5]],
+                        from[index[6]], from[index[7]])};
 }
 
 // AVX's blendv: right where the mask's sign bit is set, else left.

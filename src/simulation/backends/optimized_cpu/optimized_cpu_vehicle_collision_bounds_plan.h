@@ -44,6 +44,11 @@ private:
         CPlugSurface *surface = nullptr;
         CPlugSurfaceGeom *geometry = nullptr;
         GmBoxAligned geometryBounds{};
+        // The box turned by the last rotation of the leaf, which only moves on
+        // most steps.
+        mutable GmMat3 rotation{};
+        mutable GmBoxAligned turnedBounds{};
+        mutable bool turned = false;
     };
 
     CPlugTree *root_ = nullptr;

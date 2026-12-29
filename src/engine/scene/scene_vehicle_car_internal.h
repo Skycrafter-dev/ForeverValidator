@@ -163,3 +163,5 @@ inline float SignOfDriveSideForce(float value) {
 }
 
 } // namespace SceneVehicleCarDynamics
+
+#include "engine/scene/scene_vehicle_car_inline.h"

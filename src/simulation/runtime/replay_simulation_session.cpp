@@ -2191,11 +2191,11 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
                         SelectOptimizedCpuBinary32MathPathForActiveExecution();
         if (binary32MathPath == forevervalidator::simulation::
                                         OptimizedCpuBinary32MathPath::X86Sse2) {
+            ReplaySimulationStepExecution execution;
             for (std::size_t index = begin; index < begin + count; ++index) {
                 const ReplayControlTick &tick = controlTicks[index];
-                const ReplaySimulationStepExecution execution =
-                        impl->instance.runtime->
-                                StepOptimizedCpuNativeBinary32(tick);
+                impl->instance.runtime->
+                        StepOptimizedCpuNativeBinary32(tick, execution);
                 if (execution.result != ReplaySimulationRunResult::Success) {
                     result.result = execution.result;
                     return result;

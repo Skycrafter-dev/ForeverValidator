@@ -233,3 +233,66 @@ private:
     CCallbackAfterContacts *afterContactsCallback = nullptr;
     CCallbackAbsorbContact *absorbContactCallback = nullptr;
 };
+
+inline CHmsItem::CCallback *CHmsItem::CallbackGet(ECallback type) const {
+    switch (type) {
+    case ECallback_ComputeForces:
+        return computeForcesCallback;
+    case ECallback_AfterContacts:
+        return afterContactsCallback;
+    case ECallback_AbsorbContact:
+        return absorbContactCallback;
+    case ECallback_Count:
+        return nullptr;
+    }
+    return nullptr;
+}
+
+inline int CHmsItem::WantsAbsorbContactCallback(void) const {
+    return absorbContactCallback != nullptr ? 1 : 0;
+}
+
+inline const CHmsItem::Properties &CHmsItem::GetProperties(void) const {
+    return properties;
+}
+
+inline CSceneMobil *CHmsItem::SceneMobilOwner(void) const {
+    return sceneMobilOwner;
+}
+
+inline CHmsCorpus *CHmsItem::CorpusAt(u32 index) const {
+    return corpuses[index];
+}
+
+inline u32 CHmsItem::CorpusCount(void) const {
+    return static_cast<u32>(corpuses.size());
+}
+
+inline CPlugSolid *CHmsItem::Solid(void) const {
+    return solid.Get();
+}
+
+inline u32 CHmsItem::CollisionGroup(void) const {
+    return static_cast<u32>(properties.collisionGroup);
+}
+
+inline u32 CHmsItem::CollisionGroupForCollisionResponse(void) const {
+    return static_cast<u32>(properties.collisionGroup);
+}
+
+inline bool CHmsItem::SHmsCollisionGroupPair::ContactHandlerEnabledForResponse(
+        CHmsCollisionContactSide side) const {
+    return side == CHmsCollisionContactSide_GroupA ? contactHandlerForGroupA
+                                                   : contactHandlerForGroupB;
+}
+
+inline CHmsCollisionContactSide
+CHmsItem::SHmsCollisionGroupPair::ContactSideForCollisionResponse(
+        u32 itemCollisionGroup) const {
+    return itemCollisionGroup != groupA ? CHmsCollisionContactSide_GroupB
+                                        : CHmsCollisionContactSide_GroupA;
+}
+
+inline u32 CHmsItem::DynamicTypeForSolveImpulse(void) const {
+    return static_cast<u32>(properties.dynamicType);
+}

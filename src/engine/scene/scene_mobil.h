@@ -151,3 +151,9 @@ private:
 
     void SetModel(CSceneMobil *model);
 };
+
+inline CHmsItem *CSceneMobil::HmsItem(void) const {
+    return attachedPhysicsItem != nullptr
+            ? attachedPhysicsItem
+            : hmsItem.get();
+}

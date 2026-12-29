@@ -151,6 +151,7 @@ void ReplayVehicleSimulation::OnWaypoint(RaceWaypoint waypoint,
   if (scripts_ == nullptr) {
     return;
   }
+  ++scriptCallsInStep_;
   if (scripts_->Runs()) {
     // The script's own doing; it raises the event.
     passed_ = waypoint == RaceWaypoint::Finish ? ScriptWaypoint::Finish
@@ -175,6 +176,7 @@ bool ReplayVehicleSimulation::TakeContact(CHmsPhysicalContact &contact) {
   if (scriptBody_ == nullptr || contact.peer == nullptr) {
     return false;
   }
+  ++scriptCallsInStep_;
   RaceScriptContact seen;
   seen.material = contact.ownMaterial;
   seen.normal = contact.localImpulseNormal;
@@ -526,6 +528,17 @@ bool ReplayVehicleSimulation::DrawFrame(std::uint32_t timeMs,
   }
   FinishUpdate(update);
   return update.carChangeCount != 0u;
+}
+
+bool ReplayVehicleSimulation::ScriptsRunInStep() const {
+  using forevervalidator::scripts::ScriptEvent;
+  if (scripts_ == nullptr) {
+    return false;
+  }
+  const RaceScriptPlan &plan = scripts_->Plan();
+  return plan.Handles(ScriptEvent::VehicleCollision) ||
+         plan.Handles(ScriptEvent::CheckPoint) ||
+         plan.Handles(ScriptEvent::Lap) || plan.Handles(ScriptEvent::Finish);
 }
 
 bool ReplayVehicleSimulation::HearsInputs() const {

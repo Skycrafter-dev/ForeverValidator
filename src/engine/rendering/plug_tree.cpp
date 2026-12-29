@@ -22,10 +22,6 @@ void GmBoxAligned::SetInvalidForPlugTree(void) {
     halfExtents.z = -1.0f;
 }
 
-const CPlugTree::SFlags &CPlugTree::State(void) const {
-    return state_;
-}
-
 void CPlugTree::ApplyLoadedState(const SFlags &state) {
     state_ = state;
 }
@@ -61,10 +57,6 @@ bool CPlugTree::IsShadowCaster(void) const {
 
 bool CPlugTree::IsVisible(void) const {
     return state_.visible;
-}
-
-bool CPlugTree::UsesLocation(void) const {
-    return state_.usesLocation;
 }
 
 void CPlugTree::SetIsPickableVisual(int enabled) {
@@ -260,10 +252,6 @@ const CMwId &CPlugTree::ModelNodeId(void) const {
 
 const CMwId &CPlugTree::PlugId(void) const {
     return id;
-}
-
-void CPlugTree::SetTreeBounds(const GmBoxAligned &bounds) {
-    box = bounds;
 }
 
 int CPlugTree::HasShader(void) const {

@@ -48,14 +48,6 @@ void CMwCmdBufferCore::SetSimulationTime(
     timer_.ConfigureSimulation(schemePeriod, tickTime);
 }
 
-CMwTimerAdapter &CMwCmdBufferCore::Timer(void) {
-    return timer_;
-}
-
-const CMwTimerAdapter &CMwCmdBufferCore::Timer(void) const {
-    return timer_;
-}
-
 CMwCmdBuffer &CMwCmdBufferCore::CommandBufferForScheme(
         unsigned long schemeLocation) {
     std::unique_ptr<CMwCmdBuffer> &buffer = schemeBuffers_[schemeLocation];

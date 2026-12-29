@@ -239,6 +239,8 @@ public:
     }
     // A script passes a block, as if the car touched its trigger.
     void TriggerWaypoint(u32 raceBlockId);
+    // Where the map has blocks that finish a lap.
+    std::vector<GmVec3> FinishPlaces() const;
     // The body of the map that a contact is with, null for another.
     const ReplayStaticCorpus *FindBody(const CHmsCorpus *body) const;
     // The body of a block, null for one that has none.
@@ -256,10 +258,14 @@ public:
                              CHmsPhysicalContact &contact) override;
     RuntimeClone CaptureRuntimeClone() const;
     void CaptureRuntimeClone(RuntimeClone &clone) const;
+    // What a tick's finish estimate goes back to: all but the stunts' state of
+    // a race without stunts, which nothing reads.
+    void CaptureFinishTickClone(RuntimeClone &clone) const;
     bool PrepareRuntimeCloneRestore(const RuntimeClone &clone);
     void RestoreRuntimeClone(RuntimeClone clone) noexcept;
 
 private:
+    void CaptureStuntClone(RuntimeClone &clone) const;
     static constexpr std::size_t ReplayStuntInputHistoryCount = 32u;
     static constexpr std::size_t ReplayStuntLocationHistoryCount = 20u;
 

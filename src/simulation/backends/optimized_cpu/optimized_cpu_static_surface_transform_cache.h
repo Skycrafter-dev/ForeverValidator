@@ -11,8 +11,8 @@
 #include "engine/core/cmw_nod.h"
 #include "engine/physics/collision/hms_collision_manager.h"
 #include "engine/physics/geometry/plug_surface.h"
-#include "simulation/backends/optimized_cpu/optimized_cpu_box_parents.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_near_triangles.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_bvh.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_scene_fingerprint.h"
 
@@ -37,6 +37,7 @@ public:
         CPlugSurface *surface = nullptr;
         std::uint8_t nodeIndex = 0u;
         u32 temporalSlotOrdinal = 0u;
+        bool isSphere = false;
     };
 
     enum class OperationKind : std::uint8_t {
@@ -77,6 +78,11 @@ public:
         return operationCount_;
     }
 
+    // One bit for each lane that is a sphere and not an ellipsoid.
+    std::uint32_t SphereLanes(void) const noexcept {
+        return sphereLanes_;
+    }
+
     bool IsDirectLaneStar(void) const noexcept {
         return directLaneStar_;
     }
@@ -94,6 +100,7 @@ private:
     std::size_t nodeCount_ = 0u;
     std::size_t laneCount_ = 0u;
     std::size_t operationCount_ = 0u;
+    std::uint32_t sphereLanes_ = 0u;
     bool directLaneStar_ = false;
 };
 
@@ -133,26 +140,36 @@ public:
         return packet.IsAvailable() ? &packet : nullptr;
     }
 
-    // Whether bounds that meet a record's meet those of all records around it.
-    bool RecordsAroundMeet(const GmBoxAligned &movingBounds,
-                           u32 recordIndex) const noexcept {
-        return recordParents_.AllMeet(
-                movingBounds, sourceRecords_, recordIndex);
+    // The game walks down a hierarchy of boxes to a record's, so a box that
+    // only just meets the record's own may miss one of those around it by a
+    // rounding. One that meets these smaller bounds meets all of them.
+    const GmBoxAligned &SureBoundsAt(u32 recordIndex) const noexcept {
+        return recordParents_[recordIndex].sureBounds;
     }
-
-    // Moving bounds of up to InnerQueryHalfExtent that meet this need no such
-    // question.
-    static constexpr float InnerQueryHalfExtent = OptimizedCpuBoxParents<
-            CHmsCollisionManagerSColOctreeCell>::InnerQueryHalfExtent;
-    GmBoxAligned InnerBoundsAt(u32 recordIndex) const noexcept {
-        return recordParents_.InnerBox(sourceRecords_, recordIndex);
+    // The innermost record around this one that a box may miss though it meets
+    // this one's: the box is not well inside of it. Itself if there is none.
+    u32 ParentToAskOf(u32 recordIndex) const noexcept {
+        return recordParents_[recordIndex].parentToAsk;
     }
+    // For a box that meets the record's own.
+    bool IsReachedBy(const GmBoxAligned &movingBounds,
+                     u32 recordIndex) const noexcept;
 
     bool TemporalCandidateSpanFor(
             const CPlugTree &movingTree,
             u32 temporalSlotOrdinal,
             const GmBoxAligned &movingBounds,
             TemporalCandidateSpan *result) const noexcept;
+    // The triangles of all static surfaces that a lane of the packet can touch,
+    // by record and cell; valid until the next call.
+    struct NearContacts {
+        const OptimizedCpuPacketTriangle *data = nullptr;
+        std::size_t size = 0u;
+    };
+    bool NearContactsFor(
+            const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+            const OptimizedCpuNearLanes &lanes,
+            NearContacts *result) const noexcept;
     bool WholeTreeBoundsOverlapAnySurface(
             const GmBoxAligned &movingBounds) const noexcept;
     bool BroadPhaseArithmeticIsBoundedFor(
@@ -178,10 +195,23 @@ private:
             const CPlugTree &movingTree,
             bool *entryTagMatches) const noexcept;
 
+    struct RecordParent {
+        GmBoxAligned sureBounds{};
+        u32 parentToAsk = 0u;
+    };
+
+    void CollectRecordParents(void);
+    void CollectSurfaceRecords(
+            const GmBoxAligned &bounds, std::vector<u32> *recordIndices) const;
+    void CollectNearTriangles(
+            const GmVec3 &packetMinimum,
+            const GmVec3 &packetMaximum,
+            float boxReach) const;
+
     const CHmsCollisionManagerSGroup *sourceGroup_ = nullptr;
     const CHmsCollisionManagerSColOctreeCell *sourceRecords_ = nullptr;
     std::size_t sourceRecordCount_ = 0u;
-    OptimizedCpuBoxParents<CHmsCollisionManagerSColOctreeCell> recordParents_;
+    std::vector<RecordParent> recordParents_;
     std::vector<GmIso4> inverses_;
     std::vector<const OptimizedCpuStaticMeshTriangleSidecar *>
             triangleSidecars_;
@@ -201,6 +231,13 @@ private:
     mutable std::array<TemporalCandidateEntry, 64u>
             ordinalTemporalCandidates_{};
     mutable std::vector<TemporalCandidateEntry> temporalCandidates_;
+    // The triangles around the car and on its way, which every pass searches.
+    mutable OptimizedCpuNearTriangleSet nearTriangles_;
+    // The largest OptimizedCpuNearLanes::boxReach that they are for.
+    mutable float nearBoxReach_ = 0.0f;
+    mutable GmVec3 lastPacketCorner_{};
+    mutable std::vector<u32> nearIndices_;
+    mutable std::vector<OptimizedCpuPacketTriangle> nearContacts_;
 };
 
 // The triangle grids of a map's meshes. They depend on the mesh alone and take
@@ -259,7 +296,11 @@ public:
             const CHmsCollisionManagerSGroup &group) const noexcept;
     std::optional<OptimizedCpuStaticSceneFingerprint>
             CaptureSourceFingerprintForTesting(void) const noexcept;
+    // For the collision packets: two ellipsoids or more and nothing else.
     const OptimizedCpuMovingEllipsoidPacketPlan *MovingEllipsoidPacketPlanFor(
+            const CPlugTree &movingTree) const noexcept;
+    // One to eight ellipsoids and spheres.
+    const OptimizedCpuMovingEllipsoidPacketPlan *MovingShapesPlanFor(
             const CPlugTree &movingTree) const noexcept;
 
 private:

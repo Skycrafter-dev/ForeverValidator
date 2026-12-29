@@ -109,83 +109,6 @@ bool HasValidStaticMeshTopology(
     return true;
 }
 
-bool AxisContains(float parentCenter,
-                  float parentHalf,
-                  float childCenter,
-                  float childHalf) {
-    if (!std::isfinite(parentCenter) || !std::isfinite(parentHalf) ||
-        !std::isfinite(childCenter) || !std::isfinite(childHalf) ||
-        parentHalf < 0.0f || childHalf < 0.0f) {
-        return false;
-    }
-    const double scale = std::fabs(static_cast<double>(parentCenter)) +
-                         parentHalf +
-                         std::fabs(static_cast<double>(childCenter)) +
-                         childHalf + 1.0;
-    const double slack = 16.0 * std::numeric_limits<float>::epsilon() * scale;
-    return static_cast<double>(parentCenter) - parentHalf - slack <=
-                   static_cast<double>(childCenter) - childHalf &&
-           static_cast<double>(childCenter) + childHalf <=
-                   static_cast<double>(parentCenter) + parentHalf + slack;
-}
-
-bool BoundsContain(const GmBoxAligned &parent,
-                   const GmBoxAligned &child) {
-    return AxisContains(parent.center.x,
-                        parent.halfExtents.x,
-                        child.center.x,
-                        child.halfExtents.x) &&
-           AxisContains(parent.center.y,
-                        parent.halfExtents.y,
-                        child.center.y,
-                        child.halfExtents.y) &&
-           AxisContains(parent.center.z,
-                        parent.halfExtents.z,
-                        child.center.z,
-                        child.halfExtents.z);
-}
-
-bool HasGridCompatibleHierarchy(
-        const std::vector<GmMeshOctreeCell> &cells) {
-    if (cells.empty() || cells.front().SubtreeEntryCount() != cells.size()) {
-        return false;
-    }
-    struct Parent {
-        std::size_t end;
-        const GmBoxAligned *bounds;
-    };
-    std::vector<Parent> parents;
-    parents.reserve(32u);
-    for (std::size_t cellIndex = 0u;
-         cellIndex < cells.size();
-         ++cellIndex) {
-        while (!parents.empty() && cellIndex == parents.back().end) {
-            parents.pop_back();
-        }
-        if (!parents.empty() &&
-            !BoundsContain(*parents.back().bounds,
-                           cells[cellIndex].Bounds())) {
-            return false;
-        }
-        const u32 subtreeCount = cells[cellIndex].SubtreeEntryCount();
-        if (cells[cellIndex].ContainsTriangle() && subtreeCount != 1u) {
-            return false;
-        }
-        if (subtreeCount > 1u) {
-            const std::size_t end = cellIndex + subtreeCount;
-            if (end > cells.size() ||
-                (!parents.empty() && end > parents.back().end)) {
-                return false;
-            }
-            parents.push_back({end, &cells[cellIndex].Bounds()});
-        }
-    }
-    while (!parents.empty() && parents.back().end == cells.size()) {
-        parents.pop_back();
-    }
-    return parents.empty();
-}
-
 bool BuildTraversalDepths(
         const GmMeshOctreeCell *cells,
         std::size_t count,
@@ -395,6 +318,121 @@ bool BuildPacketGroups(
     return true;
 }
 
+// How far a cell's box sticks out of its parents' at most, and room for the
+// rounding of the tests with them.
+float ParentMarginOf(
+        const std::vector<GmMeshOctreeCell> &cells,
+        const std::vector<std::uint8_t> &depths,
+        std::size_t maximumDepth) {
+    struct Reach {
+        double minimum[3u];
+        double maximum[3u];
+        double outside;
+    };
+    std::vector<Reach> path(maximumDepth + 1u);
+    double farthest = 0.0;
+    double outside = 0.0;
+    for (std::size_t cellIndex = 0u; cellIndex < cells.size(); ++cellIndex) {
+        const GmBoxAligned &bounds = cells[cellIndex].Bounds();
+        const double center[3u] = {
+            bounds.center.x, bounds.center.y, bounds.center.z};
+        const double half[3u] = {
+            bounds.halfExtents.x, bounds.halfExtents.y, bounds.halfExtents.z};
+        const std::size_t depth = depths[cellIndex];
+        Reach &reach = path[depth];
+        reach.outside = 0.0;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            reach.minimum[axis] = center[axis] - half[axis];
+            reach.maximum[axis] = center[axis] + half[axis];
+            farthest = std::max(
+                    farthest, std::fabs(center[axis]) + half[axis]);
+            if (!std::isfinite(center[axis]) || !std::isfinite(half[axis])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            if (depth != 0u) {
+                const Reach &parent = path[depth - 1u];
+                reach.outside = std::max(
+                        {reach.outside,
+                         parent.minimum[axis] - reach.minimum[axis],
+                         reach.maximum[axis] - parent.maximum[axis]});
+            }
+        }
+        if (depth != 0u) {
+            reach.outside += path[depth - 1u].outside;
+        }
+        outside = std::max(outside, reach.outside);
+    }
+    constexpr double Roundings = 32.0;
+    constexpr double QueryReach = 16.0;
+    return static_cast<float>(
+            outside + (farthest + QueryReach) * Roundings *
+                    std::numeric_limits<float>::epsilon());
+}
+
+std::vector<OptimizedCpuStaticMeshSiblingGroup> BuildSiblingGroups(
+        const std::vector<GmMeshOctreeCell> &cells) {
+    using Group = OptimizedCpuStaticMeshSiblingGroup;
+    constexpr float Infinity = std::numeric_limits<float>::infinity();
+    std::vector<Group> groups;
+    // Where the number of each inner cell's first group belongs.
+    std::vector<std::pair<std::size_t, std::size_t>> places(cells.size());
+    for (std::size_t parent = 0u; parent < cells.size(); ++parent) {
+        if (cells[parent].ContainsTriangle()) {
+            continue;
+        }
+        if (parent != 0u) {
+            const auto [group, lane] = places[parent];
+            groups[group].indices[lane] = static_cast<u32>(groups.size());
+        }
+        const std::size_t end = parent + cells[parent].SubtreeEntryCount();
+        std::size_t lane = Group::Width;
+        for (std::size_t child = parent + 1u; child < end;
+             child += cells[child].SubtreeEntryCount()) {
+            const bool last =
+                    child + cells[child].SubtreeEntryCount() == end;
+            if (lane == Group::Width || (lane == Group::Width - 1u && !last)) {
+                if (lane != Group::Width) {
+                    Group &full = groups.back();
+                    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                        full.centers[axis][lane] = 0.0f;
+                        full.halfExtents[axis][lane] = Infinity;
+                    }
+                    full.triangleIndices[lane] = Group::Inner;
+                    full.indices[lane] = static_cast<u32>(groups.size());
+                    full.lanes |= 1u << lane;
+                }
+                Group empty;
+                for (std::size_t axis = 0u; axis < 3u; ++axis) {
+                    empty.centers[axis].fill(0.0f);
+                    empty.halfExtents[axis].fill(0.0f);
+                }
+                empty.triangleIndices.fill(Group::Inner);
+                empty.indices.fill(0u);
+                empty.lanes = 0u;
+                groups.push_back(empty);
+                lane = 0u;
+            }
+            Group &group = groups.back();
+            group.lanes |= 1u << lane;
+            const GmBoxAligned &bounds = cells[child].Bounds();
+            group.centers[0u][lane] = bounds.center.x;
+            group.centers[1u][lane] = bounds.center.y;
+            group.centers[2u][lane] = bounds.center.z;
+            group.halfExtents[0u][lane] = bounds.halfExtents.x;
+            group.halfExtents[1u][lane] = bounds.halfExtents.y;
+            group.halfExtents[2u][lane] = bounds.halfExtents.z;
+            if (cells[child].ContainsTriangle()) {
+                group.triangleIndices[lane] = cells[child].TriangleIndex();
+                group.indices[lane] = static_cast<u32>(child);
+            } else {
+                places[child] = {groups.size() - 1u, lane};
+            }
+            ++lane;
+        }
+    }
+    return groups;
+}
+
 OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         const OptimizedCpuStaticMeshTriangleData &triangle) noexcept {
     struct Edge {
@@ -418,9 +456,10 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
         first.x * second.y - first.y * second.x,
     };
     const double area = std::sqrt(cross.SquaredLength());
-    const double longest = std::sqrt(std::max(
+    const auto [shortestSquared, longestSquared] = std::minmax(
             {first.SquaredLength(), second.SquaredLength(),
-             edge(1u, 2u).SquaredLength()}));
+             edge(1u, 2u).SquaredLength()});
+    const double longest = std::sqrt(longestSquared);
     // No car reaches farther from a triangle that it touches.
     constexpr double Reach = 8.0;
     constexpr double Unlimited = 1.0e8;
@@ -432,26 +471,58 @@ OptimizedCpuStaticMeshTrianglePlane PlaneOf(
                         static_cast<float>(cross.z / area)};
         plane.slack = static_cast<float>(std::min(
                 Unlimited, 1.0 + (longest + Reach) * longest / area));
+        // A sphere takes the mesh's own normal instead, and the edges' normals
+        // across it, but an edge shorter than this has none. What the normal
+        // is off by moves its contacts away from the triangle, the more the
+        // narrower it is.
+        const double off = Edge{
+                triangle.normal.x - cross.x / area,
+                triangle.normal.y - cross.y / area,
+                triangle.normal.z - cross.z / area}.SquaredLength();
+        const double moved = 4.0 * std::sqrt(off) * (longest + Reach) *
+                std::max(1.0, longestSquared / area);
+        constexpr double Unnoticed = 0.00025;
+        constexpr double Largest = 0.01;
+        constexpr double ShortestSquared = 4.0 *
+                static_cast<double>(
+                        PhysicsTolerance::SurfaceDirectionLengthSquared);
+        if (!(moved < Largest * (longest + Reach)) ||
+            shortestSquared < ShortestSquared) {
+            plane.slack = static_cast<float>(Unlimited);
+        } else if (moved > Unnoticed) {
+            // Queries reach a metre or more, and the margins allow for 16
+            // roundings per metre.
+            plane.slack = static_cast<float>(std::min(
+                    Unlimited,
+                    plane.slack +
+                            moved / (16.0 *
+                                     std::numeric_limits<float>::epsilon() *
+                                     (1.0 + longest))));
+        }
     }
     return plane;
 }
 
 }  // namespace
 
-float OptimizedCpuMeshPointMargin(
-        const GmIso4 &meshIso, float extent) noexcept {
-    const GmVec3 &x = meshIso.rotation.basisX;
-    const GmVec3 &y = meshIso.rotation.basisY;
-    const GmVec3 &z = meshIso.rotation.basisZ;
+float OptimizedCpuRotationSkew(const GmMat3 &rotation) noexcept {
+    const GmVec3 &x = rotation.basisX;
+    const GmVec3 &y = rotation.basisY;
+    const GmVec3 &z = rotation.basisZ;
     float skew = std::fabs(x.Dot(x) - 1.0f);
     skew = std::max(skew, std::fabs(y.Dot(y) - 1.0f));
     skew = std::max(skew, std::fabs(z.Dot(z) - 1.0f));
     skew = std::max(skew, std::fabs(x.Dot(y)));
     skew = std::max(skew, std::fabs(x.Dot(z)));
     skew = std::max(skew, std::fabs(y.Dot(z)));
-    // A mirrored mesh would turn its triangles' fronts around.
-    if (!(skew < OptimizedCpuRotationTolerance) ||
-        !(x.Cross(y).Dot(z) > 0.0f)) {
+    return x.Cross(y).Dot(z) > 0.0f ? skew
+                                    : std::numeric_limits<float>::infinity();
+}
+
+float OptimizedCpuMeshPointMargin(
+        const GmIso4 &meshIso, float extent) noexcept {
+    const float skew = OptimizedCpuRotationSkew(meshIso.rotation);
+    if (!(skew < OptimizedCpuRotationTolerance)) {
         return 0.0f;
     }
     // The collision's points in the mesh's and the ellipsoid's space are off
@@ -520,7 +591,11 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
         rebuilt.sourceTriangleCount_ = triangles.size();
         rebuilt.sourceCellCount_ = cells.size();
         rebuilt.maximumTraversalDepth_ = maximumTraversalDepth;
+        rebuilt.parentMargin_ = ParentMarginOf(
+                cells, traversalDepths, maximumTraversalDepth);
         rebuilt.packetCells_.resize(cells.size());
+        rebuilt.parentCells_.resize(cells.size());
+        std::vector<u32> path(maximumTraversalDepth + 1u);
         for (std::size_t cellIndex = 0u;
              cellIndex < cells.size();
              ++cellIndex) {
@@ -530,6 +605,9 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             packet.bounds = source.Bounds();
             packet.subtreeEntryCount = source.SubtreeEntryCount();
             packet.depth = traversalDepths[cellIndex];
+            path[packet.depth] = static_cast<u32>(cellIndex);
+            rebuilt.parentCells_[cellIndex] =
+                    path[packet.depth == 0u ? 0u : packet.depth - 1u];
             if (source.ContainsTriangle()) {
                 packet.triangleIndex = source.TriangleIndex();
                 packet.containsTriangle = 1u;
@@ -543,54 +621,12 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             Clear();
             return false;
         }
-        rebuilt.traversalDepths_ = std::move(traversalDepths);
         if (triangles.size() > rebuilt.triangles_.max_size()) {
             Clear();
             return false;
         }
         rebuilt.triangles_.resize(triangles.size());
         rebuilt.planes_.resize(triangles.size());
-
-        std::vector<OptimizedCpuStaticUniformGrid::Entry> gridEntries;
-        gridEntries.reserve(triangles.size());
-        rebuilt.directTrianglePostings_.reserve(triangles.size());
-        for (std::size_t cellIndex = 0u;
-             cellIndex < cells.size();
-             ++cellIndex) {
-            if (cells[cellIndex].ContainsTriangle()) {
-                const u32 postingIndex = static_cast<u32>(
-                        rebuilt.directTrianglePostings_.size());
-                rebuilt.directTrianglePostings_.push_back({
-                    cells[cellIndex].Bounds(),
-                    cells[cellIndex].TriangleIndex(),
-                });
-                rebuilt.directTriangleCells_.push_back(
-                        static_cast<u32>(cellIndex));
-                gridEntries.push_back({
-                    postingIndex,
-                    cells[cellIndex].Bounds(),
-                });
-            }
-        }
-        rebuilt.cellParents_.Build(cells.data(), cells.size());
-        bool gridAvailable = false;
-        if (HasGridCompatibleHierarchy(cells)) {
-            gridAvailable = rebuilt.triangleGrid_.TryBuild(
-                    gridEntries,
-                    rebuilt.directTrianglePostings_.size(),
-                    65536u);
-        }
-        if (!gridAvailable) {
-            std::vector<OptimizedCpuStaticBvh::Entry> bvhEntries;
-            bvhEntries.reserve(gridEntries.size());
-            for (const OptimizedCpuStaticUniformGrid::Entry &entry :
-                 gridEntries) {
-                bvhEntries.push_back({entry.sourceIndex, entry.bounds});
-            }
-            rebuilt.triangleBvh_.TryBuild(
-                    bvhEntries,
-                    rebuilt.directTrianglePostings_.size());
-        }
 
         for (std::size_t triangleIndex = 0u;
              triangleIndex < triangles.size();
@@ -606,6 +642,8 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
             cached.normal = source.normal;
             cached.material = source.material;
             rebuilt.planes_[triangleIndex] = PlaneOf(cached);
+            rebuilt.slack_ = std::max(
+                    rebuilt.slack_, rebuilt.planes_[triangleIndex].slack);
             for (u32 edgeIndex = 0u; edgeIndex < 3u; ++edgeIndex) {
                 const u32 nextIndex = edgeIndex == 2u
                         ? 0u
@@ -621,6 +659,28 @@ bool OptimizedCpuStaticMeshTriangleSidecar::TryBuild(
                         cached.edgeDirections[edgeIndex].Cross(cached.normal);
             }
         }
+
+        rebuilt.siblingGroups_ = BuildSiblingGroups(cells);
+        std::vector<OptimizedCpuNearBoxTree::Entry> nearBoxes;
+        for (std::size_t cellIndex = 0u;
+             cellIndex < cells.size();
+             ++cellIndex) {
+            if (cells[cellIndex].ContainsTriangle()) {
+                const u32 triangleIndex = cells[cellIndex].TriangleIndex();
+                const OptimizedCpuStaticMeshTrianglePlane &plane =
+                        rebuilt.planes_[triangleIndex];
+                rebuilt.nearTriangles_.push_back({
+                    rebuilt.triangles_[triangleIndex].vertices,
+                    plane,
+                    static_cast<u32>(cellIndex),
+                });
+                nearBoxes.push_back({
+                    cells[cellIndex].Bounds(),
+                    plane.slack > OptimizedCpuOrdinarySlack,
+                });
+            }
+        }
+        rebuilt.nearTree_.Build(nearBoxes);
 
         *this = std::move(rebuilt);
         if (!floatingEnvironment.Restore()) {
@@ -643,16 +703,16 @@ void OptimizedCpuStaticMeshTriangleSidecar::Clear(void) noexcept {
     sourceTriangleCount_ = 0u;
     sourceCellCount_ = 0u;
     maximumTraversalDepth_ = 0u;
-    traversalDepths_.clear();
+    parentMargin_ = 0.0f;
+    slack_ = 0.0f;
+    parentCells_.clear();
     packetCells_.clear();
     packetGroups_.clear();
+    siblingGroups_.clear();
+    nearTree_.Clear();
+    nearTriangles_.clear();
     triangles_.clear();
     planes_.clear();
-    directTrianglePostings_.clear();
-    directTriangleCells_.clear();
-    cellParents_.Clear();
-    triangleGrid_.Clear();
-    triangleBvh_.Clear();
 }
 
 bool OptimizedCpuStaticMeshTriangleSidecar::IsFor(
@@ -670,7 +730,6 @@ bool OptimizedCpuStaticMeshTriangleSidecar::IsFor(
            sourceVertexCount_ == vertices.size() &&
            sourceTriangleCount_ == triangles.size() &&
            sourceCellCount_ == cells.size() &&
-           traversalDepths_.size() == cells.size() &&
            packetCells_.size() == cells.size() &&
            triangles_.size() == triangles.size();
 }

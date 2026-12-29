@@ -1,20 +1,5 @@
 #include "engine/core/gm_types.h"
 #include "engine/physics/geometry/geometry_helpers.h"
-void GmIso4::Set(const GmMat3 &newRotation,
-                 const GmVec3 &newTranslation) {
-    rotation = newRotation;
-    translation = newTranslation;
-}
-
-void GmIso4::SetTranslation(const GmVec3 &newTranslation) {
-    translation = newTranslation;
-}
-
-void GmIso4::SetIdentity(void) {
-    rotation.SetIdentity();
-    translation = {};
-}
-
 void GmIso4::Inverse(void) {
     SetInverse(*this);
 }
@@ -29,32 +14,6 @@ void GmIso4::SetNUScaleTrans(const GmVec3 &scale,
                              const GmVec3 &newTranslation) {
     rotation.SetDiagonal(scale.x, scale.y, scale.z);
     translation = newTranslation;
-}
-
-void GmIso4::SetInverse(const GmIso4 &rhs) {
-    GmMat3 inverseRotation;
-    inverseRotation.SetTranspose(rhs.rotation);
-    const GmVec3 inverseTranslation = GmMath::TransformDirection(
-            inverseRotation,
-            GmMath::Negate(rhs.translation));
-    Set(inverseRotation, inverseTranslation);
-}
-
-void GmIso4::SetMult(const GmIso4 &lhs, const GmIso4 &rhs) {
-    const GmIso4 left = lhs;
-    const GmIso4 right = rhs;
-    rotation = GmMath::Compose(left.rotation, right.rotation);
-    translation = GmMath::TransformPoint(right, left.translation);
-}
-
-void GmIso4::Mult(const GmIso4 &rhs) {
-    SetMult(*this, rhs);
-}
-
-void GmIso4::MultInverse(const GmIso4 &rhs) {
-    GmIso4 inverse;
-    inverse.SetInverse(rhs);
-    Mult(inverse);
 }
 
 void GmIso4::UScaleSetInverse(const GmIso4 &rhs) {
@@ -85,10 +44,6 @@ void GmIso4::NUScaleSetInverse(const GmIso4 &rhs) {
             inverseRotation,
             GmMath::Negate(rhs.translation));
     Set(inverseRotation, inverseTranslation);
-}
-
-void GmIso4::LeftMult(const GmIso4 &lhs) {
-    SetMult(lhs, *this);
 }
 
 void GmIso4::RotateX(float angle) {

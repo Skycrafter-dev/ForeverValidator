@@ -47,3 +47,7 @@ private:
     float exclusionEllipsoidRadius_ = 0.0f;
     bool useModel = true;
 };
+
+inline CPlugTree *CPlugSolid::CollisionTree(void) const {
+    return collisionTree_.get();
+}

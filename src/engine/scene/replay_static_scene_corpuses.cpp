@@ -219,9 +219,8 @@ bool ReplayStaticCorpus::IsCheckpoint() const {
            checkpointIdentity->raceRole == BlockRaceRole::Checkpoint;
 }
 
-bool ReplayStaticCorpus::OwnsCheckpointBlock(
-        const CGameCtnBlock *block) const {
-    return IsCheckpoint() && checkpointTrigger.OwnsBlock(block);
+const CGameCtnBlock *ReplayStaticCorpus::TriggerBlock() const {
+    return checkpointTrigger.BlockOwner();
 }
 
 bool ReplayStaticCorpus::OwnsTreeInAncestry(
@@ -233,6 +232,7 @@ void ReplayStaticCorpusCollection::Clear() {
     moving_.clear();
     mainBodies_.clear();
     byBody_.clear();
+    triggerBlocks_.clear();
     corpuses.clear();
 }
 
@@ -316,25 +316,14 @@ u32 ReplayStaticCorpusCollection::Count() const {
 const GmIso4 *
 ReplayStaticCorpusCollection::SpawnIsoForCheckpointBlock(
         const CGameCtnBlock *block) const {
-    for (const std::unique_ptr<ReplayStaticCorpus> &corpus :
-         corpuses) {
-        if (const GmIso4 *spawn = corpus->SpawnIsoForCheckpointBlock(block)) {
-            return spawn;
-        }
-    }
-    return nullptr;
+    const auto found = triggerBlocks_.find(block);
+    return found != triggerBlocks_.end() ? found->second.spawnIso : nullptr;
 }
 
 u32 ReplayStaticCorpusCollection::RaceBlockIdForCheckpointBlock(
         const CGameCtnBlock *block) const {
-    for (const std::unique_ptr<ReplayStaticCorpus> &corpus :
-         corpuses) {
-        const u32 id = corpus->RaceBlockIdForCheckpointBlock(block);
-        if (id != 0u) {
-            return id;
-        }
-    }
-    return 0u;
+    const auto found = triggerBlocks_.find(block);
+    return found != triggerBlocks_.end() ? found->second.raceBlockId : 0u;
 }
 
 u32 ReplayStaticCorpusCollection::CheckpointCount() const {
@@ -369,25 +358,34 @@ CGameCtnBlock *ReplayStaticCorpusCollection::CheckpointBlock(
 std::optional<u32>
 ReplayStaticCorpusCollection::CheckpointSlotForBlock(
         const CGameCtnBlock *block) const {
-    u32 slot = 0u;
-    for (const std::unique_ptr<ReplayStaticCorpus> &corpus : corpuses) {
-        if (!corpus->IsCheckpoint()) {
-            continue;
-        }
-        if (corpus->OwnsCheckpointBlock(block)) {
-            return slot;
-        }
-        ++slot;
-    }
-    return std::nullopt;
+    const auto found = triggerBlocks_.find(block);
+    return found != triggerBlocks_.end() ? found->second.checkpointSlot
+                                         : std::nullopt;
 }
 
 u32 ReplayStaticCorpusCollection::InstallRaceTriggerHooks(
         ReplayCheckpointContactObserver &observer) {
     u32 installed = 0u;
+    u32 checkpointSlot = 0u;
+    triggerBlocks_.clear();
     for (const std::unique_ptr<ReplayStaticCorpus> &corpus :
          corpuses) {
         installed += corpus->InstallRaceTriggerHook(observer);
+        if (const CGameCtnBlock *block = corpus->TriggerBlock()) {
+            TriggerBlock &facts = triggerBlocks_[block];
+            // The first trigger of a block that has an answer gives it.
+            if (facts.raceBlockId == 0u) {
+                facts.raceBlockId =
+                        corpus->RaceBlockIdForCheckpointBlock(block);
+            }
+            if (facts.spawnIso == nullptr) {
+                facts.spawnIso = corpus->SpawnIsoForCheckpointBlock(block);
+            }
+            if (corpus->IsCheckpoint() && !facts.checkpointSlot) {
+                facts.checkpointSlot = checkpointSlot;
+            }
+        }
+        if (corpus->IsCheckpoint()) ++checkpointSlot;
     }
     return installed;
 }

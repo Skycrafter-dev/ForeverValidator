@@ -16,11 +16,6 @@ u32 CSceneVehicleMaterialContainer::MaterialCount(void) const {
     return static_cast<u32>(materials.size());
 }
 
-CSceneVehicleMaterial *CSceneVehicleMaterialContainer::MaterialAt(
-        u32 index) const {
-    return materials[index].get();
-}
-
 void CSceneVehicleMaterial::Configure(
         const SBlendableVals &blendableValues,
         float contactPeriodX,

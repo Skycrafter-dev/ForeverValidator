@@ -6,7 +6,10 @@
 #include "engine/physics/dynamics/hms_corpus.h"
 #include "engine/physics/dynamics/hms_dyna.h"
 #include "engine/physics/world/hms_zone.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_binary32_math.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_car_step.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 
 namespace {
 
@@ -26,6 +29,13 @@ u32 CachedPhysicsStepSubstepCount(
     const float speedSum = linearSpeedLength + angularSpeedLength;
     const float scaled = (speedSum * dt) / maxStepDistance;
     return Binary32::TruncateToUint32Modulo(scaled) + 1u;
+}
+
+float CachedPhysicsStepLength(float lengthSquared, bool nativeBinary32) {
+    return nativeBinary32
+            ? forevervalidator::simulation::OptimizedCpuBinary32SqrtX86Sse2(
+                      lengthSquared)
+            : CIsqrt(lengthSquared);
 }
 
 }  // namespace
@@ -50,8 +60,10 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
         }
     };
     const auto computeForces =
-            [this, vehicleForceContext](CHmsCorpus *corpus, float dt) {
+            [this, vehicleForceContext](
+                    CHmsCorpus *corpus, float dt, bool stepsFollow) {
         if (vehicleForceContext != nullptr) {
+            vehicleForceContext->SetStepsFollow(stepsFollow);
             ComputeCorpusForcesOptimizedCpuVehicle(
                     corpus, dt, *vehicleForceContext);
         } else {
@@ -64,8 +76,8 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
     for (u32 corpusIndex = 0; corpusIndex < corpusCount; corpusIndex++) {
         CHmsCorpus *corpus = dynamicCorpuses_[corpusIndex];
         if (!corpus->IsExcludedFromInitialForcePass()) {
-            computeForces(corpus, dt);
-            corpus->Dynamics()->DoPreCollisionDynamic(dt);
+            computeForces(corpus, dt, false);
+            corpus->Dynamics()->DoPreCollisionDynamicOptimizedCpu(dt);
         }
     }
     collisionManagerZone_->PrepareCollisions();
@@ -90,7 +102,7 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
                 collisionBuffer_.Clear();
                 detectCollisions(
                         *collisionManagerZone, collisionBuffer_, corpus);
-                ComputeCollisionResponse();
+                ComputeCollisionResponseOptimizedCpu();
                 continue;
             }
             if (!dyna->IsDynamicActive()) {
@@ -104,10 +116,16 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
             dyna->GetLinearSpeed(linearSpeed);
             dyna->GetAngularSpeed(angularSpeed);
 
-            float linearSpeedLength =
-                    linearSpeed.PhysicsStep2LinearSpeedLength();
-            float angularSpeedLength =
-                    angularSpeed.PhysicsStep2AngularSpeedLength();
+            float linearSpeedLength = CachedPhysicsStepLength(
+                    (linearSpeed.y * linearSpeed.y +
+                     linearSpeed.x * linearSpeed.x) +
+                            linearSpeed.z * linearSpeed.z,
+                    nativeBinary32);
+            float angularSpeedLength = CachedPhysicsStepLength(
+                    (angularSpeed.x * angularSpeed.x +
+                     angularSpeed.y * angularSpeed.y) +
+                            angularSpeed.z * angularSpeed.z,
+                    nativeBinary32);
             u32 substeps = CachedPhysicsStepSubstepCount(
                     linearSpeedLength,
                     angularSpeedLength,
@@ -116,36 +134,55 @@ void CHmsZoneDynamic::PhysicsStep2OptimizedCpuCachedImpl(
             if (substeps > CachedPhysicsStepMaxSubsteps) {
                 substeps = CachedPhysicsStepMaxSubsteps;
             }
-
-            float remainingDt = dt;
-            if (substeps > 1) {
-                float splitDt =
-                        ((dt) / Binary32::FromUnsignedInteger((substeps)));
-                for (u32 remainingSplitCount = substeps - 1;
-                     remainingSplitCount != 0;
-                     remainingSplitCount--) {
-                    NotifyBeforeCollisionSubstep(*corpus, splitDt);
-                    computeForces(corpus, splitDt);
-                    dyna->DoPreCollisionDynamic(splitDt);
-                    collisionBuffer_.Clear();
-                    detectCollisions(
-                            *collisionManagerZone, collisionBuffer_, corpus);
-                    ComputeCollisionResponse();
-                    dyna->DoPostCollisionDynamic();
-                    NotifyAfterCollisionSubstep(*corpus, splitDt);
-                    remainingDt = ((remainingDt) - (splitDt));
-                }
+            // A step distance below zero, which a map can set, may count none.
+            if (substeps == 0u) {
+                substeps = 1u;
             }
 
-            NotifyBeforeCollisionSubstep(*corpus, remainingDt);
-            computeForces(corpus, remainingDt);
-            dyna->DoPreCollisionDynamic(remainingDt);
-            collisionBuffer_.Clear();
-            detectCollisions(
-                    *collisionManagerZone, collisionBuffer_, corpus);
-            ComputeCollisionResponse();
-            dyna->DoPostCollisionDynamic();
-            NotifyAfterCollisionSubstep(*corpus, remainingDt);
+            OptimizedCpuCarStep car;
+            car.Begin(*corpus);
+            const auto runSubstep = [&](float substepDt, bool stepsFollow) {
+                NotifyBeforeCollisionSubstep(*corpus, substepDt);
+                if (car.Direct()) {
+                    car.TurnEarly(substepDt);
+                    computeForces(corpus, substepDt, stepsFollow);
+                    car.Integrate(substepDt);
+                } else {
+                    computeForces(corpus, substepDt, stepsFollow);
+                    dyna->DoPreCollisionDynamicOptimizedCpu(substepDt);
+                }
+                collisionBuffer_.Clear();
+                detectCollisions(
+                        *collisionManagerZone, collisionBuffer_, corpus);
+                if (car.Direct()) {
+                    car.Respond(collisionBuffer_);
+                    car.Settle();
+                } else {
+                    ComputeCollisionResponseOptimizedCpu();
+                    dyna->DoPostCollisionDynamic();
+                }
+                NotifyAfterCollisionSubstep(*corpus, substepDt);
+            };
+
+            // Most ticks are split like the one before. Read from there, the
+            // steps' length does not wait for this tick's square roots: only
+            // the comparison does.
+            StepPlan &plan = optimizedCpuStepPlan_;
+            if (plan.count != substeps || !(plan.dt == dt)) {
+                plan.dt = dt;
+                plan.count = substeps;
+                plan.splitDt = dt / Binary32::FromUnsignedInteger(substeps);
+                plan.lastDt = dt;
+                for (u32 index = 1u; index < substeps; index++) {
+                    plan.lastDt = plan.lastDt - plan.splitDt;
+                }
+            }
+            for (u32 remainingSplitCount = plan.count - 1u;
+                 remainingSplitCount != 0u;
+                 remainingSplitCount--) {
+                runSubstep(plan.splitDt, true);
+            }
+            runSubstep(plan.lastDt, false);
             dyna->CopyTempToState();
         }
     }

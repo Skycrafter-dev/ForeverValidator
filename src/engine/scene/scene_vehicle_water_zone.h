@@ -14,6 +14,7 @@ public:
     bool AcceptsRegion(const GmVec2 &sample,
                        float lowerY,
                        float upperY) const;
+    bool IsEnabled(void) const { return enabled; }
     float SurfaceHeight(void) const { return surfaceHeight; }
 
 private:

@@ -30,10 +30,8 @@ namespace {
 
 constexpr std::size_t PacketWidth =
         OptimizedCpuPreparedEllipsoidMeshPacket::Width;
-// Archived TMNF Stadium meshes in the broad replay corpus peak at depth 20.
-// Deeper valid meshes remain exact through the scalar fallback because the
-// certified depth is rejected before any packet collision is emitted.
-constexpr std::size_t PacketTraversalCapacity = 24u;
+constexpr std::size_t PacketTraversalCapacity =
+        OptimizedCpuPreparedEllipsoidMeshPacket::TraversalCapacity;
 
 bool IsFiniteTransform(const GmIso4 &transform) noexcept {
     const float values[] = {
@@ -142,6 +140,75 @@ bool BuildPreparedPacket(
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd.h"
 
+// Lanes of ellipsoids with a triangle each.
+struct PacketPairs {
+    // Eight of each; those after the count are valid, but no pairs.
+    const std::uint8_t *lanes;
+    const u32 *triangleIndices;
+    std::size_t count;
+    const OptimizedCpuStaticMeshTriangleSidecar *mesh;
+
+    const OptimizedCpuStaticMeshTriangleData &Triangle(
+            std::size_t pair) const noexcept {
+        return mesh->TriangleAt(triangleIndices[pair]);
+    }
+};
+
+// What the pairs of a packet touch: x, y and z.
+struct alignas(32) PacketPairContacts {
+    using Values = std::array<float, PacketWidth>;
+    Values normal[3u];
+    Values separation[3u];
+    Values point[3u];
+    Values extra[3u];
+};
+
+// Each contact is written once, with its materials and owners. Returns the
+// lanes that have one.
+__attribute__((noinline, flatten)) std::uint32_t WritePairContacts(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &setup,
+        const OptimizedCpuPacketContactOwners &owners,
+        const PacketPairs &pairs,
+        const PacketPairContacts &contacts,
+        std::uint32_t hitBits,
+        std::uint32_t faceBits) noexcept {
+    const auto vector = [](const PacketPairContacts::Values (&values)[3u],
+                           std::size_t pair) {
+        return GmVec3{
+                values[0u][pair], values[1u][pair], values[2u][pair]};
+    };
+    std::uint32_t hitLanes = 0u;
+    for (std::uint32_t left = hitBits; left != 0u; left &= left - 1u) {
+        const std::size_t pair =
+                static_cast<std::size_t>(__builtin_ctz(left));
+        const u32 lane = pairs.lanes[pair];
+        const GmLocalMaterialIndex movingMaterial = setup.materials[lane];
+        const GmLocalMaterialIndex staticMaterial =
+                pairs.Triangle(pair).material;
+        owners.buffers[lane]->AddPhysicalCollision(
+                GmCollision{
+                    vector(contacts.separation, pair),
+                    vector(contacts.normal, pair),
+                    vector(contacts.point, pair),
+                    movingMaterial,
+                    staticMaterial,
+                    owners.surfaces[lane]->SurfaceMaterialIdFromLocalIndex(
+                            movingMaterial),
+                    owners.staticSurface->SurfaceMaterialIdFromLocalIndex(
+                            staticMaterial),
+                    (faceBits & (1u << pair)) != 0u,
+                    vector(contacts.extra, pair),
+                },
+                owners.movingCorpus,
+                owners.trees[lane],
+                owners.staticCorpus,
+                owners.staticTree,
+                owners.groupPair);
+        hitLanes |= 1u << lane;
+    }
+    return hitLanes;
+}
+
 // The packet once per instruction set (the processor picks one:
 // OptimizedCpuPacketIsaInUse).
 namespace packet_avx2 {
@@ -153,6 +220,16 @@ namespace packet_avx2 {
 #undef FV_PACKET_TARGET
 #undef FV_PACKET_INLINE
 }  // namespace packet_avx2
+
+namespace packet_avx512 {
+#define FV_PACKET_TARGET __attribute__((target("avx2,avx512vl,avx512dq")))
+#define FV_PACKET_INLINE inline __attribute__((always_inline, target("avx2,avx512vl,avx512dq")))
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_avx.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_ellipsoid_mesh_packet_kernel.inc"
+#include "simulation/backends/optimized_cpu/optimized_cpu_packet_simd_undef.inc"
+#undef FV_PACKET_TARGET
+#undef FV_PACKET_INLINE
+}  // namespace packet_avx512
 
 namespace packet_avx {
 #define FV_PACKET_TARGET __attribute__((target("avx")))
@@ -186,12 +263,37 @@ bool RunPacket(
         const OptimizedCpuStaticMeshTriangleHierarchyView &hierarchy,
         std::uint32_t *hitMask) noexcept {
     switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return packet_avx512::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
     case OptimizedCpuPacketIsa::Avx2:
         return packet_avx2::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
     case OptimizedCpuPacketIsa::Avx:
         return packet_avx::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
     case OptimizedCpuPacketIsa::Sse2:
         return packet_sse2::RunPacket(prepared, activeMask, meshIso, meshInverse, triangles, hierarchy, hitMask);
+    case OptimizedCpuPacketIsa::Scalar:
+        break;
+    }
+    return false;
+}
+
+bool RunPacketTriangles(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        const OptimizedCpuPacketContactOwners &owners,
+        std::uint32_t *hitMask) noexcept {
+    switch (OptimizedCpuPacketIsaInUse()) {
+    case OptimizedCpuPacketIsa::Avx512:
+        return packet_avx512::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, owners, hitMask);
+    case OptimizedCpuPacketIsa::Avx2:
+        return packet_avx2::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, owners, hitMask);
+    case OptimizedCpuPacketIsa::Avx:
+        return packet_avx::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, owners, hitMask);
+    case OptimizedCpuPacketIsa::Sse2:
+        return packet_sse2::RunPacketTriangles(prepared, activeMask, mesh, triangles, triangleCount, owners, hitMask);
     case OptimizedCpuPacketIsa::Scalar:
         break;
     }
@@ -213,8 +315,8 @@ unsigned long long EnabledProcessorStates(void) noexcept {
 
 }  // namespace
 
-// The best instruction set the processor and the system have (AVX needs the
-// system to save its registers), lowered by FOREVERVALIDATOR_CPU.
+// The best instruction set the processor and the system have (AVX and AVX-512
+// need the system to save their registers), lowered by FOREVERVALIDATOR_CPU.
 OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
 #if FV_E031_HAS_X86_PACKET
     static const OptimizedCpuPacketIsa isa = []() noexcept {
@@ -227,19 +329,33 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
         constexpr int OsXsave = 1 << 27;
         constexpr int Avx = 1 << 28;
         constexpr unsigned long long XmmAndYmmState = 0x6ull;
+        constexpr unsigned long long Avx512State = 0xe6ull;
         if ((registers[2] & (OsXsave | Avx)) == (OsXsave | Avx) &&
             (EnabledProcessorStates() & XmmAndYmmState) == XmmAndYmmState) {
             best = OptimizedCpuPacketIsa::Avx;
             if (highest >= 7) {
                 __cpuidex(registers, 7, 0);
-                constexpr int Avx2 = 1 << 5;
-                if ((registers[1] & Avx2) != 0) best = OptimizedCpuPacketIsa::Avx2;
+                constexpr unsigned int Avx2 = 1u << 5;
+                constexpr unsigned int Avx512 =
+                        (1u << 16) | (1u << 17) | (1u << 31);  // F, DQ, VL
+                const unsigned int features =
+                        static_cast<unsigned int>(registers[1]);
+                if ((features & Avx2) != 0u) {
+                    best = (features & Avx512) == Avx512 &&
+                                   (EnabledProcessorStates() & Avx512State) ==
+                                           Avx512State
+                            ? OptimizedCpuPacketIsa::Avx512
+                            : OptimizedCpuPacketIsa::Avx2;
+                }
             }
         }
 #else
         __builtin_cpu_init();
         if (__builtin_cpu_supports("avx2") != 0) {
-            best = OptimizedCpuPacketIsa::Avx2;
+            best = __builtin_cpu_supports("avx512vl") != 0 &&
+                           __builtin_cpu_supports("avx512dq") != 0
+                    ? OptimizedCpuPacketIsa::Avx512
+                    : OptimizedCpuPacketIsa::Avx2;
         } else if (__builtin_cpu_supports("avx") != 0) {
             best = OptimizedCpuPacketIsa::Avx;
         }
@@ -250,7 +366,8 @@ OptimizedCpuPacketIsa OptimizedCpuPacketIsaInUse(void) noexcept {
                     std::strcmp(asked, "scalar") == 0 ? OptimizedCpuPacketIsa::Scalar
                     : std::strcmp(asked, "sse2") == 0 ? OptimizedCpuPacketIsa::Sse2
                     : std::strcmp(asked, "avx") == 0  ? OptimizedCpuPacketIsa::Avx
-                                                      : OptimizedCpuPacketIsa::Avx2;
+                    : std::strcmp(asked, "avx2") == 0 ? OptimizedCpuPacketIsa::Avx2
+                                                      : OptimizedCpuPacketIsa::Avx512;
             if (limit < best) best = limit;
         }
         return best;
@@ -350,6 +467,29 @@ bool GmCollision_PreparedEllipsoidPacket_Mesh_InlineMathOptimizedCpuNativeBinary
             mesh.hierarchy,
             hitMask);
 #else
+    return false;
+#endif
+}
+
+bool GmCollision_PreparedEllipsoidPacket_Triangles_InlineMathOptimizedCpuNativeBinary32WithCertifiedStaticMesh(
+        const OptimizedCpuPreparedEllipsoidMeshPacket &prepared,
+        std::uint32_t activeMask,
+        const OptimizedCpuCertifiedStaticMeshPacket &mesh,
+        const OptimizedCpuPacketTriangle *triangles,
+        std::size_t triangleCount,
+        const OptimizedCpuPacketContactOwners &owners,
+        std::uint32_t *hitMask) noexcept {
+    *hitMask = 0u;
+#if FV_E031_HAS_X86_PACKET
+    return RunPacketTriangles(
+            prepared, activeMask, mesh, triangles, triangleCount, owners, hitMask);
+#else
+    (void)prepared;
+    (void)activeMask;
+    (void)mesh;
+    (void)triangles;
+    (void)triangleCount;
+    (void)owners;
     return false;
 #endif
 }
