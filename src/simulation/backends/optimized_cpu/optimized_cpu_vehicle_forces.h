@@ -113,6 +113,8 @@ public:
     // Brings the car's objects up to date. Its block goes on from there until
     // the next BeginTick.
     void StoreCar(void);
+    // The car's body alone, between ticks that run back to back.
+    void ShowBody(void);
     // What the steps left of the car that is only looked at: works it out, or
     // forgets it because the car gets another state.
     void SettleCar(void);

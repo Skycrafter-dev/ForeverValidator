@@ -43,6 +43,7 @@
 #include "simulation/runtime/replay_deterministic_execution.h"
 #include "simulation/runtime/replay_simulation_definition.h"
 #include "simulation/runtime/replay_simulation_session.h"
+#include "simulation/runtime/replay_tick_recorder.h"
 #include "simulation/backends/gpu_memory_budget.h"
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
@@ -3130,6 +3131,74 @@ struct PhysicsSandboxState::Impl {
     std::uint32_t runtimeCloneSchema = 0u;
 };
 
+namespace {
+
+// What PhysicsSandboxTicks has of a tick, too.
+void WriteDrive(PhysicsSandboxStateView &view, const ReplayDynaFrameState &frame,
+                const ReplayVehicleControlState &controls, const ReplayRaceProgress &race) {
+    view.car.rotationX = frame.rotationQuaternion.x;
+    view.car.rotationY = frame.rotationQuaternion.y;
+    view.car.rotationZ = frame.rotationQuaternion.z;
+    view.car.rotationW = frame.rotationQuaternion.w;
+    view.car.position = ToPublicVector(frame.position);
+    view.car.linearSpeed = ToPublicVector(frame.linearSpeed);
+    view.car.angularSpeed = ToPublicVector(frame.angularSpeed);
+    view.car.force = ToPublicVector(frame.force);
+    view.car.torque = ToPublicVector(frame.torque);
+    view.car.localSpeed = ToPublicVector(frame.LocalSpeed());
+    view.accelerate = controls.lowSpeedGateA;
+    view.brake = controls.lowSpeedGateB;
+    view.steering = controls.steering;
+    view.checkpointsCollected = race.checkpointCount;
+    view.checkpointsTotal = race.requiredCheckpointCount;
+    view.currentLapCheckpoints = race.currentLapCheckpointCount;
+    view.completedLaps = race.completedLapCount;
+    view.totalLaps = race.requiredLapCount;
+    view.raceCompleted = race.raceCompleted;
+    view.raceGivenUp = race.raceGivenUp;
+    view.body = {ToPublicVector(frame.rotation.basisX), ToPublicVector(frame.rotation.basisY),
+                 ToPublicVector(frame.rotation.basisZ), ToPublicVector(frame.position)};
+}
+
+PhysicsSandboxAcceptedCheckpointEvent ToPublicEvent(
+        const ReplayAcceptedCheckpointEvent &event, std::uint64_t tick, std::uint64_t timeMs) {
+    return {event.checkpointSlot, event.checkpointIndex, event.lap, event.eventIndex, tick, timeMs, event.finish};
+}
+
+void WriteFinishTime(PhysicsSandboxStateView &view, const std::optional<FinishTimeEstimate> &finishTime,
+                     const std::optional<std::uint32_t> &finishTimeMs, std::uint32_t prestartDurationMs) {
+    view.finishTime.reset();
+    view.finishTimeMs.reset();
+    if (finishTime.has_value()) {
+        const std::uint64_t prestartNs =
+                static_cast<std::uint64_t>(
+                        prestartDurationMs) *
+                1000000u;
+        view.finishTime = *finishTime;
+        view.finishTime->lowerBoundNs =
+                view.finishTime->lowerBoundNs >= prestartNs
+                ? view.finishTime->lowerBoundNs - prestartNs
+                : 0u;
+        view.finishTime->upperBoundNs =
+                view.finishTime->upperBoundNs >= prestartNs
+                ? view.finishTime->upperBoundNs - prestartNs
+                : 0u;
+        view.finishTime->estimatedNs =
+                view.finishTime->estimatedNs >= prestartNs
+                ? view.finishTime->estimatedNs - prestartNs
+                : 0u;
+        view.finishTimeMs = static_cast<std::uint32_t>(
+                view.finishTime->estimatedNs / 1000000u);
+    } else if (finishTimeMs.has_value()) {
+        view.finishTimeMs = *finishTimeMs >=
+                        prestartDurationMs
+                ? *finishTimeMs - prestartDurationMs
+                : 0u;
+    }
+}
+
+}  // namespace
+
 struct PhysicsSandbox::Impl {
     Impl(AssetProviders providers, PhysicsSandboxOptions sandboxOptions)
         : validationState(std::move(providers)), options(sandboxOptions),
@@ -3359,7 +3428,8 @@ struct PhysicsSandbox::Impl {
     }
 
     ReplaySimulationRunResult AdvanceControlPlan(
-            std::size_t begin, std::size_t count) {
+            std::size_t begin, std::size_t count,
+            ReplayTickRecorder *recorder = nullptr) {
         if (!controlPlan || !session || begin > controlPlan->Size() ||
             count > controlPlan->Size() - begin) {
             return ReplaySimulationRunResult::InvalidControlTimeline;
@@ -3392,7 +3462,7 @@ struct PhysicsSandbox::Impl {
                 }
             }
             const ReplaySimulationRunResult advanced = session->AdvanceTicks(
-                    ticks->data() + localBegin, chunk, localBegin);
+                    ticks->data() + localBegin, chunk, localBegin, recorder);
             if (advanced != ReplaySimulationRunResult::Success) {
                 return advanced;
             }
@@ -3494,16 +3564,7 @@ struct PhysicsSandbox::Impl {
         view.vehicleModel = ToPublicVehicleModel(route.vehicleModel);
         view.playMode = ToPublicPlayMode(
                 challengeMetadata.playMode.value_or(EChallengePlayMode::Race));
-        const ReplayDynaFrameState &frame = state->frame;
-        view.car.rotationX = frame.rotationQuaternion.x;
-        view.car.rotationY = frame.rotationQuaternion.y;
-        view.car.rotationZ = frame.rotationQuaternion.z;
-        view.car.rotationW = frame.rotationQuaternion.w;
-        view.car.position = ToPublicVector(frame.position);
-        view.car.linearSpeed = ToPublicVector(frame.linearSpeed);
-        view.car.angularSpeed = ToPublicVector(frame.angularSpeed);
-        view.car.force = ToPublicVector(frame.force);
-        view.car.torque = ToPublicVector(frame.torque);
+        WriteDrive(view, state->frame, state->controls, state->race);
         view.car.signedSpeed = state->signedSpeed;
         view.car.turbo = state->turbo;
         view.car.cameraFlightTransition = state->cameraFlightTransition;
@@ -3512,7 +3573,6 @@ struct PhysicsSandbox::Impl {
         view.car.wheelContact = state->wheelContact;
         view.car.wheelHasSurface = state->wheelHasSurface;
         view.car.cameraSupportUp = ToPublicVector(state->cameraSupportUp);
-        view.car.localSpeed = ToPublicVector(state->localSpeed);
         view.car.freeWheeling = state->freeWheeling;
         view.car.lateralContact = state->lateralContact;
         view.car.sliding = state->sliding;
@@ -3524,24 +3584,11 @@ struct PhysicsSandbox::Impl {
         view.car.burnoutPhase = state->burnoutPhase;
         view.car.wheelSliding = state->wheelSliding;
         view.car.wheelSurface = state->wheelSurface;
-        view.accelerate = state->controls.lowSpeedGateA;
-        view.brake = state->controls.lowSpeedGateB;
-        view.steering = state->controls.steering;
-        view.checkpointsCollected = state->race.checkpointCount;
-        view.checkpointsTotal = state->race.requiredCheckpointCount;
-        view.currentLapCheckpoints = state->race.currentLapCheckpointCount;
-        view.completedLaps = state->race.completedLapCount;
-        view.totalLaps = state->race.requiredLapCount;
-        view.raceCompleted = state->race.raceCompleted;
-        view.raceGivenUp = state->race.raceGivenUp;
         view.acceptedCheckpointEvents.clear();
         view.acceptedCheckpointEvents.reserve(state->acceptedCheckpointEvents.size());
         for (const auto &event : state->acceptedCheckpointEvents) {
-            view.acceptedCheckpointEvents.push_back({event.checkpointSlot, event.checkpointIndex,
-                    event.lap, event.eventIndex, view.tick, view.timeMs, event.finish});
+            view.acceptedCheckpointEvents.push_back(ToPublicEvent(event, view.tick, view.timeMs));
         }
-        view.body = {ToPublicVector(state->frame.rotation.basisX), ToPublicVector(state->frame.rotation.basisY),
-                     ToPublicVector(state->frame.rotation.basisZ), ToPublicVector(state->frame.position)};
         for (std::size_t wheel = 0u; wheel < view.wheelShapes.size(); ++wheel) {
             const GmIso4 *pose = nullptr;
             GmVec3 radii{};
@@ -3582,34 +3629,7 @@ struct PhysicsSandbox::Impl {
                                       ToPublicVector(iso.translation)});
             }
         }
-        view.finishTime.reset();
-        view.finishTimeMs.reset();
-        if (state->finishTime.has_value()) {
-            const std::uint64_t prestartNs =
-                    static_cast<std::uint64_t>(
-                            options.prestartDurationMs) *
-                    1000000u;
-            view.finishTime = *state->finishTime;
-            view.finishTime->lowerBoundNs =
-                    view.finishTime->lowerBoundNs >= prestartNs
-                    ? view.finishTime->lowerBoundNs - prestartNs
-                    : 0u;
-            view.finishTime->upperBoundNs =
-                    view.finishTime->upperBoundNs >= prestartNs
-                    ? view.finishTime->upperBoundNs - prestartNs
-                    : 0u;
-            view.finishTime->estimatedNs =
-                    view.finishTime->estimatedNs >= prestartNs
-                    ? view.finishTime->estimatedNs - prestartNs
-                    : 0u;
-            view.finishTimeMs = static_cast<std::uint32_t>(
-                    view.finishTime->estimatedNs / 1000000u);
-        } else if (state->finishTimeMs.has_value()) {
-            view.finishTimeMs = *state->finishTimeMs >=
-                            options.prestartDurationMs
-                    ? *state->finishTimeMs - options.prestartDurationMs
-                    : 0u;
-        }
+        WriteFinishTime(view, state->finishTime, state->finishTimeMs, options.prestartDurationMs);
         view.respawnCount = state->respawnCount;
         view.stuntsScore = state->stuntsScore;
         return std::nullopt;
@@ -5403,6 +5423,93 @@ PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
                     std::move(*error));
         }
         return PhysicsSandboxResult<std::uint64_t>::Success(state.timeMs);
+    } catch (const std::bad_alloc &) {
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
+                SandboxError(PhysicsSandboxErrorCode::AllocationFailed,
+                             "allocation failed during sandbox advance"));
+    } catch (...) {
+        return PhysicsSandboxResult<std::uint64_t>::Failure(
+                SandboxError(PhysicsSandboxErrorCode::UnexpectedFailure,
+                             "unexpected sandbox advance failure"));
+    }
+}
+
+struct PhysicsSandboxTicks::Impl {
+    ReplayTickRecorder recorder;
+    // Before the first of the ticks.
+    std::uint64_t tick = 0u;
+    std::uint32_t tickDurationMs = 0u;
+    std::uint32_t prestartDurationMs = 0u;
+};
+
+PhysicsSandboxTicks::PhysicsSandboxTicks() noexcept = default;
+PhysicsSandboxTicks::PhysicsSandboxTicks(PhysicsSandboxTicks &&) noexcept = default;
+PhysicsSandboxTicks &PhysicsSandboxTicks::operator=(PhysicsSandboxTicks &&) noexcept = default;
+PhysicsSandboxTicks::~PhysicsSandboxTicks() = default;
+
+std::size_t PhysicsSandboxTicks::Size() const noexcept {
+    return impl_ ? impl_->recorder.size : 0u;
+}
+
+void PhysicsSandboxTicks::Read(std::size_t index, PhysicsSandboxStateView &state) const {
+    if (index >= Size()) {
+        return;
+    }
+    const ReplayTickRecorder &recorder = impl_->recorder;
+    const ReplayTickRecorder::Tick &tick = recorder.ticks[index];
+    state.tick = impl_->tick + index + 1u;
+    state.timeMs = state.tick * impl_->tickDurationMs;
+    WriteDrive(state, tick.frame, tick.controls, tick.race);
+    if (tick.race.raceCompleted) {
+        WriteFinishTime(state, recorder.finishTime, recorder.finishTimeMs, impl_->prestartDurationMs);
+    } else {
+        state.finishTime.reset();
+        state.finishTimeMs.reset();
+    }
+    state.acceptedCheckpointEvents.clear();
+    for (const ReplayTickRecorder::Event &event : recorder.events) {
+        if (event.tick == index) {
+            state.acceptedCheckpointEvents.push_back(ToPublicEvent(event.event, state.tick, state.timeMs));
+        }
+    }
+}
+
+PhysicsSandboxResult<std::uint64_t> PhysicsSandbox::AdvanceTicks(
+        std::uint32_t count, PhysicsSandboxTicks &ticks) noexcept {
+    try {
+        if (!impl_ || !impl_->loaded || count == 0u ||
+            !impl_->controlPlan || impl_->cursor < impl_->prestartTicks ||
+            impl_->cursor > impl_->controlPlan->Size() ||
+            count > impl_->controlPlan->Size() - impl_->cursor) {
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::InvalidRequest,
+                                 "invalid sandbox tick advance"));
+        }
+        if (!ticks.impl_) {
+            ticks.impl_ = std::make_unique<PhysicsSandboxTicks::Impl>();
+        }
+        PhysicsSandboxTicks::Impl &kept = *ticks.impl_;
+        kept.recorder.Begin(count);
+        kept.tick = impl_->cursor - impl_->prestartTicks;
+        kept.tickDurationMs = impl_->options.tickDurationMs;
+        kept.prestartDurationMs = impl_->options.prestartDurationMs;
+        tmnf::simulation::DeterministicExecutionScope deterministicScope;
+        if (!deterministicScope.Established()) {
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
+                                 "deterministic execution mode is unavailable"));
+        }
+        const ReplaySimulationRunResult result =
+                impl_->AdvanceControlPlan(impl_->cursor, count, &kept.recorder);
+        if (result != ReplaySimulationRunResult::Success ||
+            !deterministicScope.Restore() || kept.recorder.size != count) {
+            return PhysicsSandboxResult<std::uint64_t>::Failure(
+                    SandboxError(PhysicsSandboxErrorCode::SimulationFailed,
+                                 "sandbox tick advance failed"));
+        }
+        impl_->cursor += count;
+        return PhysicsSandboxResult<std::uint64_t>::Success(
+                (kept.tick + count) * kept.tickDurationMs);
     } catch (const std::bad_alloc &) {
         return PhysicsSandboxResult<std::uint64_t>::Failure(
                 SandboxError(PhysicsSandboxErrorCode::AllocationFailed,

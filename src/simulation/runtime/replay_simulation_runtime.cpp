@@ -1,4 +1,5 @@
 #include "simulation/runtime/replay_simulation_runtime.h"
+#include "simulation/runtime/replay_tick_recorder.h"
 
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_forces.h"
 #include "simulation/backends/cuda/cuda_backend.h"
@@ -1378,10 +1379,29 @@ void ReplaySimulationRuntime::RunNextPlainTick(const ReplayControlTick &tick) {
     guard.isDone = true;
 }
 
+void ReplaySimulationRuntime::RecordTick(ReplayTickRecorder &recorder) {
+    State &state = *state_;
+    state.optimizedCpuVehicleForces.ShowBody();
+    const std::size_t index = recorder.size++;
+    ReplayTickRecorder::Tick &tick = recorder.ticks[index];
+    tick.frame = CurrentFrame();
+    tick.controls = CurrentControls();
+    tick.race = state.race.Progress();
+    for (const ReplayAcceptedCheckpointEvent &event :
+         state.race.AcceptedCheckpointEvents()) {
+        recorder.events.push_back({index, event});
+    }
+    if (tick.race.raceCompleted && !recorder.finishTimeMs.has_value()) {
+        recorder.finishTimeMs = FinishTimeMs();
+        recorder.finishTime = FinishTime();
+    }
+}
+
 // Whoever calls holds a NativeSqrtScope, as
 // StepOptimizedCpuNativeBinary32Cached has it for each tick.
 std::size_t ReplaySimulationRuntime::RunPlainTicks(
-        const ReplayControlTick *ticks, std::size_t count) {
+        const ReplayControlTick *ticks, std::size_t count,
+        ReplayTickRecorder *recorder) {
     State &state = *state_;
     if (count == 1u && state.plain.isOpen && state.plain.isReady &&
         state.phase == Phase::Idle && !state.stuntsEnabled &&
@@ -1389,6 +1409,9 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         state.plain.curveRevision == CFuncKeys::LatestStorageRevision() &&
         OnlyDrives(ticks[0].actions)) {
         RunNextPlainTick(ticks[0]);
+        if (recorder != nullptr) {
+            RecordTick(*recorder);
+        }
         return 1u;
     }
     if (count == 0u || state.definition == nullptr ||
@@ -1468,6 +1491,9 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
         state.phase = Phase::Idle;
         ++done;
         if (goesOn) {
+            if (recorder != nullptr) {
+                RecordTick(*recorder);
+            }
             continue;
         }
         // Anything may be otherwise now.
@@ -1477,8 +1503,14 @@ std::size_t ReplaySimulationRuntime::RunPlainTicks(
             if (!state.finishTickSnapshot.race.progress.raceCompleted) {
                 EstimateFinishTimeAfter(tick);
             }
+            if (recorder != nullptr) {
+                RecordTick(*recorder);
+            }
             opened.isDone = true;
             return done;
+        }
+        if (recorder != nullptr) {
+            RecordTick(*recorder);
         }
         if (!BeginPlainTicks()) {
             break;

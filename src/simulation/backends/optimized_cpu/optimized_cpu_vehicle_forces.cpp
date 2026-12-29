@@ -1732,6 +1732,12 @@ void OptimizedCpuVehicleForceContext::StoreCar(void) {
     FinishWheels();
 }
 
+void OptimizedCpuVehicleForceContext::ShowBody(void) {
+#if FOREVERVALIDATOR_INLINE_X86_BINARY32
+    flatCar_->ShowBody();
+#endif
+}
+
 bool OptimizedCpuVehicleForceContext::HasCarView(void) const noexcept {
     return flatCar_->HasNotes();
 }

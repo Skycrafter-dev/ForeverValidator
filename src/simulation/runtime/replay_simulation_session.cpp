@@ -1,4 +1,5 @@
 #include "simulation/runtime/replay_simulation_session.h"
+#include "simulation/runtime/replay_tick_recorder.h"
 #include "simulation/backends/twin/twin_backend.h"
 
 #include "engine/game/game_random_sequence.h"
@@ -2202,23 +2203,32 @@ ReplaySimulationRunResult ReplaySimulationSession::StartIncremental(
 ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
         const std::vector<ReplayControlTick> &controlTicks,
         std::size_t begin,
-        std::size_t count) {
+        std::size_t count,
+        ReplayTickRecorder *recorder) {
     if (begin > controlTicks.size() || count > controlTicks.size() - begin) {
         return {};
     }
-    return AdvanceIncremental(controlTicks.data() + begin, count, begin);
+    return AdvanceIncremental(
+            controlTicks.data() + begin, count, begin, recorder);
 }
 
 ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
         const ReplayControlTick *controlTicks,
         std::size_t count,
-        std::size_t firstTick) {
+        std::size_t firstTick,
+        ReplayTickRecorder *recorder) {
     if (!impl->instance.runtime) {
         return ReplaySimulationRunResult::InvalidControlTimeline;
     }
     if (impl->RunsOnGpu()) {
-        return AdvanceIncremental(controlTicks, count, firstTick).result;
+        return AdvanceIncremental(controlTicks, count, firstTick, recorder)
+                .result;
     }
+    const auto record = [&] {
+        if (recorder != nullptr) {
+            impl->instance.runtime->RecordTick(*recorder);
+        }
+    };
     if (impl->backend == forevervalidator::SimulationBackend::OptimizedCpu) {
         impl->instance.runtime->
                 CertifyOptimizedCpuStaticTransformsForAdvance();
@@ -2232,7 +2242,7 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
             std::optional<ReplaySimulationStepExecution> step;
             for (std::size_t index = 0u; index < count; ++index) {
                 index += impl->instance.runtime->RunPlainTicks(
-                        controlTicks + index, count - index);
+                        controlTicks + index, count - index, recorder);
                 if (index == count) {
                     break;
                 }
@@ -2248,6 +2258,7 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
                 }
                 impl->instance.incrementalRespawnCount +=
                         execution.respawnExecutedCount;
+                record();
             }
         } else {
             for (std::size_t index = 0u; index < count; ++index) {
@@ -2259,6 +2270,7 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
                 }
                 impl->instance.incrementalRespawnCount +=
                         execution.respawnExecutedCount;
+                record();
             }
         }
     } else if (impl->backend ==
@@ -2275,6 +2287,7 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
             }
             impl->instance.incrementalRespawnCount +=
                     execution.respawnExecutedCount;
+            record();
         }
     } else {
         for (std::size_t index = 0u; index < count; ++index) {
@@ -2286,6 +2299,7 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
             }
             impl->instance.incrementalRespawnCount +=
                     execution.respawnExecutedCount;
+            record();
         }
     }
     return ReplaySimulationRunResult::Success;
@@ -2294,12 +2308,17 @@ ReplaySimulationRunResult ReplaySimulationSession::AdvanceTicks(
 ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
         const ReplayControlTick *controlTicks,
         std::size_t count,
-        std::size_t firstTick) {
+        std::size_t firstTick,
+        ReplayTickRecorder *recorder) {
     ReplaySimulationTimelineResult result;
     if (!impl->instance.runtime) {
         return result;
     }
     if (impl->RunsOnGpu()) {
+        // A recorder is for processor backends only.
+        if (recorder != nullptr) {
+            return result;
+        }
         std::vector<ReplayControlTick> cudaTicks;
         try {
             cudaTicks.assign(
@@ -2324,7 +2343,7 @@ ReplaySimulationTimelineResult ReplaySimulationSession::AdvanceIncremental(
         return impl->ExecuteCudaTimeline(
                 cudaTicks, impl->incrementalValidationSeed, firstTick);
     }
-    result.result = AdvanceTicks(controlTicks, count, firstTick);
+    result.result = AdvanceTicks(controlTicks, count, firstTick, recorder);
     if (result.result != ReplaySimulationRunResult::Success) {
         return result;
     }
@@ -2421,16 +2440,9 @@ bool ReplaySimulationSession::ReadCurrentState(
     result.cameraSupportUp = camera.cameraSupportUp;
     const CSceneVehicleCar::SConditionState condition =
             impl->instance.runtime->CurrentConditionState();
-    // The car's velocity in its own axes, from its body as the GPU and twin
-    // conditions compute it: the vehicle's frame history held 0 here, on
-    // every CPU backend (car.localvel read 0 everywhere).
-    const auto alongAxis = [&](const GmVec3 &axis) {
-        return result.frame.linearSpeed.x * axis.x + result.frame.linearSpeed.y * axis.y +
-               result.frame.linearSpeed.z * axis.z;
-    };
-    result.localSpeed = GmVec3{alongAxis(result.frame.rotation.basisX),
-                               alongAxis(result.frame.rotation.basisY),
-                               alongAxis(result.frame.rotation.basisZ)};
+    // (the vehicle's frame history held 0 here, on every CPU backend:
+    // car.localvel read 0 everywhere)
+    result.localSpeed = result.frame.LocalSpeed();
     result.freeWheeling = condition.freeWheeling;
     result.lateralContact = condition.lateralContact;
     result.sliding = condition.sliding;

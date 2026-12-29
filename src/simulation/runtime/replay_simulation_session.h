@@ -26,6 +26,7 @@
 #include "simulation/backends/vulkan/vulkan_search_executor.h"
 #include "engine/scene/static_scene_model.h"
 #include "engine/game/trackmania_race.h"
+struct ReplayTickRecorder;
 struct ReplaySimulationTimelineResult {
     ReplaySimulationRunResult result =
             ReplaySimulationRunResult::InvalidControlTimeline;
@@ -194,21 +195,25 @@ public:
             const ReplaySimulationDefinition &simulationDefinition,
             const ReplayControlTick &firstTick,
             std::uint32_t validationSeed);
+    // With a recorder, on a processor: what each of the ticks has left too.
     ReplaySimulationTimelineResult AdvanceIncremental(
             const std::vector<ReplayControlTick> &controlTicks,
             std::size_t begin,
-            std::size_t count);
+            std::size_t count,
+            ReplayTickRecorder *recorder = nullptr);
     // The same for ticks that need not lie in a plan. firstTick is the number
     // of the first one, which the GPU backends ask for.
     ReplaySimulationTimelineResult AdvanceIncremental(
             const ReplayControlTick *controlTicks,
             std::size_t count,
-            std::size_t firstTick);
+            std::size_t firstTick,
+            ReplayTickRecorder *recorder = nullptr);
     // The same without a look at the race afterwards.
     ReplaySimulationRunResult AdvanceTicks(
             const ReplayControlTick *controlTicks,
             std::size_t count,
-            std::size_t firstTick);
+            std::size_t firstTick,
+            ReplayTickRecorder *recorder = nullptr);
     std::optional<ReplaySimulationStateView> CurrentState() const;
     // The same into ones that may hold an earlier state of this session, whose
     // memory is used again. False if there is no state.

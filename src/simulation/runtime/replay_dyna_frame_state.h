@@ -19,6 +19,16 @@ struct ReplayDynaFrameState {
         location.Set(rotation, position);
         return location;
     }
+    // The car's velocity in its own axes, as the GPU and twin conditions
+    // compute it.
+    GmVec3 LocalSpeed() const {
+        const auto alongAxis = [this](const GmVec3 &axis) {
+            return linearSpeed.x * axis.x + linearSpeed.y * axis.y +
+                   linearSpeed.z * axis.z;
+        };
+        return GmVec3{alongAxis(rotation.basisX), alongAxis(rotation.basisY),
+                      alongAxis(rotation.basisZ)};
+    }
 };
 
 #endif

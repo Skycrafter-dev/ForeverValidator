@@ -22,6 +22,7 @@ class CTrackManiaRace;
 class OptimizedCpuMeshSidecars;
 class ReplayMapScene;
 struct ReplaySimulationDefinition;
+struct ReplayTickRecorder;
 
 struct ReplaySimulationStepExecution {
     ReplaySimulationRunResult result = ReplaySimulationRunResult::Success;
@@ -98,9 +99,12 @@ public:
     // many it has done.
     std::size_t RunPlainTicks(
             const ReplayControlTick *ticks,
-            std::size_t count);
+            std::size_t count,
+            ReplayTickRecorder *recorder = nullptr);
     // What a step would tell of the last tick that RunPlainTicks has done.
     void ShowPlainTick(ReplaySimulationStepExecution &execution) const;
+    // What the tick that is just done has left.
+    void RecordTick(ReplayTickRecorder &recorder);
     void PrepareOptimizedCpuStaticTransforms(
             OptimizedCpuMeshSidecars *kept) noexcept;
     void CertifyOptimizedCpuStaticTransformsForAdvance(void) noexcept;

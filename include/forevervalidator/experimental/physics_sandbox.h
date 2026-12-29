@@ -1172,6 +1172,31 @@ struct PhysicsSandboxCudaSearchBatch {
     std::vector<PhysicsSandboxCudaScoringReading> bestScoringReadings;
 };
 
+// Ticks that ran back to back, for a caller that looks at each of them but
+// only at what is at hand while the car drives on: that is much faster than
+// a state after every tick.
+class PhysicsSandboxTicks {
+public:
+    PhysicsSandboxTicks() noexcept;
+    PhysicsSandboxTicks(PhysicsSandboxTicks &&) noexcept;
+    PhysicsSandboxTicks &operator=(PhysicsSandboxTicks &&) noexcept;
+    ~PhysicsSandboxTicks();
+
+    std::size_t Size() const noexcept;
+    // Puts into a state what the tick has of it: tick, timeMs, the car's
+    // position, rotation, linearSpeed, angularSpeed, force, torque and
+    // localSpeed, body, accelerate, brake, steering, checkpointsCollected,
+    // checkpointsTotal, currentLapCheckpoints, completedLaps, totalLaps,
+    // raceCompleted, raceGivenUp, finishTimeMs, finishTime and
+    // acceptedCheckpointEvents. The rest of the state stays as it is.
+    void Read(std::size_t index, PhysicsSandboxStateView &state) const;
+
+private:
+    friend class PhysicsSandbox;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class PhysicsSandbox {
 public:
     PhysicsSandbox(PhysicsSandbox &&) noexcept;
@@ -1208,6 +1233,10 @@ public:
     // used again. Gives its race time; after a failure the view is anything.
     PhysicsSandboxResult<std::uint64_t> AdvanceTicks(
             std::uint32_t count, PhysicsSandboxStateView &state) noexcept;
+    // The same with each of the ticks, on a CPU backend. The sandbox is at
+    // the last one, as if they had run without being looked at.
+    PhysicsSandboxResult<std::uint64_t> AdvanceTicks(
+            std::uint32_t count, PhysicsSandboxTicks &ticks) noexcept;
     PhysicsSandboxResult<PhysicsSandboxStateView> AdvanceTicks(
             std::uint32_t count) noexcept;
     PhysicsSandboxResult<PhysicsSandboxState> CaptureState() const noexcept;

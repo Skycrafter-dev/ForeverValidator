@@ -1,0 +1,48 @@
+#ifndef TMNF_VALIDATOR_REPLAY_TICK_RECORDER_H
+#define TMNF_VALIDATOR_REPLAY_TICK_RECORDER_H
+
+#include "engine/game/trackmania_race.h"
+#include "simulation/control/replay_control_timeline.h"
+#include "simulation/runtime/replay_dyna_frame_state.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <forevervalidator/validation.h>
+
+// What ticks that run back to back leave behind for somebody who looks at
+// them afterwards: the car's body, its controls and the race's progress, but
+// not what costs more to work out than to calculate on.
+struct ReplayTickRecorder {
+    struct Tick {
+        ReplayDynaFrameState frame{};
+        ReplayVehicleControlState controls{};
+        ReplayRaceProgress race{};
+    };
+    struct Event {
+        std::size_t tick = 0u;
+        ReplayAcceptedCheckpointEvent event{};
+    };
+
+    void Begin(std::size_t count) {
+        if (ticks.size() < count) {
+            ticks.resize(count);
+        }
+        size = 0u;
+        events.clear();
+        finishTimeMs.reset();
+        finishTime.reset();
+    }
+
+    // At least as long as the ticks to come; the first size of them are done.
+    std::vector<Tick> ticks;
+    std::size_t size = 0u;
+    std::vector<Event> events;
+    // Of the first tick that has the race completed.
+    std::optional<std::uint32_t> finishTimeMs;
+    std::optional<forevervalidator::FinishTimeEstimate> finishTime;
+};
+
+#endif

@@ -124,6 +124,12 @@ struct OptimizedCpuFlatCar {
     // for the body before a tick whose start is seen.
     void BeginRunTick(bool isSeen);
     void EndRunTick(void);
+    // After it, for somebody who looks at the car's body alone.
+    void ShowBody(void) {
+        if (on_ && stepped_) {
+            StoreBody();
+        }
+    }
     // Whether a contact went the general way since Begin.
     bool MetOther(void) const noexcept { return metOther_; }
     GmVec3 LinearSpeed(void) const;
