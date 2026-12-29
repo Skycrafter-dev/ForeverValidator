@@ -2151,7 +2151,6 @@ __device__ inline bool PlaceNearTriangle(
         const GmIso4 &toWorld,
         const GmVec3 *normal,  // the mesh's own, where a sphere asks for it
         const GmBoxAligned &region,
-        float farthest,
         float reach,
         float flatness,
         float distanceStep,
@@ -2178,15 +2177,20 @@ __device__ inline bool PlaceNearTriangle(
     triangle.corners[2] = Add(start, edge02);
     // From the shape's center to the triangle's first corner at most.
     const float far = length(start) + length(region.halfExtents);
-    // How far the exact collision's distance may be from the one here. First the
-    // way into the mesh's space and here: a turn and a step are off by 4 halves
-    // of an epsilon of the sizes in it on each axis (once for the center, twice
-    // for the surface's place). All of a triangle and a shape goes the same way.
-    // Then each corner's own way into the unit sphere's space, which also tilts
-    // the plane, as do the products of the edges there, where a flat ellipsoid
-    // makes the triangle longer. (2e-5: that the shapes' turns are no exact ones)
+    // How far the exact collision's distances may be from those here, where there
+    // is a contact: then a point of the triangle is within reach of the center.
+    // First the way into the mesh's space and here: a turn and a step are off by
+    // 4 halves of an epsilon of the sizes in it on each axis (once for the
+    // center, twice for the surface's place). All of a triangle and a shape goes
+    // the same way. Then each corner's own way into the unit sphere's space.
+    // What that does to the plane and the edges at the center is each corner's
+    // share of it: 1 at most in the triangle, and as much more next to it as the
+    // way there is of the triangle's height. Last the products of the edges
+    // there, where a flat ellipsoid makes them longer: they tilt the plane
+    // around the first corner. (2e-5: that the shapes' turns are no exact ones)
     const float common = 4.0f * FloatEpsilon *
-            (1.0f + 3.0f * farthest + 3.0f * size(toWorld.translation));
+            (1.0f + size(region.center) + size(region.halfExtents) +
+             3.0f * size(toWorld.translation));
     const float corner = 7.0f * FloatEpsilon *
             (2.0f * fmaxf(fmaxf(size(leaf.vertices[0]),
                                 size(leaf.vertices[1])),
@@ -2194,18 +2198,22 @@ __device__ inline bool PlaceNearTriangle(
              far);
     const float length01 = length(edge01);
     const float length02 = length(edge02);
-    const float tilt = corner * (length01 + length02) +
-            4.0f * FloatEpsilon * flatness * length01 * length02;
+    const float sides = 2.0f * (length01 + length02);
+    const float tilt = 4.0f * FloatEpsilon * flatness * length01 * length02;
     if (!(crossLength > 1.0e-12f)) return true;
     const float perLength = exact::Divide(1.0f, crossLength);
-    const float off = common + corner + 2.0e-5f * far + tilt * far * perLength;
+    const float own = 5.0e-5f * reach + 2.0e-6f * far +
+            corner * (3.0f + 2.0f * reach * sides * perLength) +
+            tilt * far * perLength;
+    const float off = common + own;
     const GmVec3 direction = Scale(cross, perLength);
     if (normal != nullptr) {
-        const GmVec3 own = TransformDirection(toWorld.rotation, *normal);
-        if (!(size(Subtract(own, direction)) * far < 0.0005f)) return true;
+        const GmVec3 given = TransformDirection(toWorld.rotation, *normal);
+        if (!(size(Subtract(given, direction)) * far < 0.0005f)) return true;
     }
-    // (twice: once for the exact collision, once for the comparison here)
-    triangle.room = 2.0f * off + 0.002f;
+    // (twice what is not counted for both already: once for the exact collision,
+    // once for the comparison here)
+    triangle.room = common + 2.0f * own + 0.001f;
     if (!(off < 0.9f * NearPlaneRoundings)) return true;
     const float distance = Dot(direction, start);
     const float across = (fabsf(direction.x) * region.halfExtents.x +
@@ -2312,6 +2320,9 @@ __device__ inline bool ReachesPlane(
     return !(beyond * beyond > ((x * x + y * y) + z * z) * 1.0001f);
 }
 
+// (A sphere comes with its radius squared if that is more: so far away the exact
+// collision still takes the end of an edge, EmitEndpointB.)
+//
 // False only if the exact collision finds no contact: that takes a point of the
 // triangle in the shape, and the center before the plane. Where the shape is the
 // unit sphere, it is before the plane by more than 1, behind it, or one of the
@@ -2402,6 +2413,10 @@ __device__ __noinline__ inline bool CollectNearCells(
     for (std::uint32_t index = 0u; index < shapeCount; ++index) {
         const GmVec3 half = shapes[index].localBounds.halfExtents;
         reach = fmaxf(reach, exact::Sqrt(Dot(half, half)));
+        if (shapes[index].surfaceType ==
+            static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere)) {
+            reach = fmaxf(reach, half.y * half.y);
+        }
     }
     scratch.nearReach = reach * 1.0001f;
     GmBoxAligned region = {
@@ -2574,7 +2589,7 @@ __device__ __noinline__ inline bool CollectNearCells(
                     }
                     if (!PlaceNearTriangle(leaf, place.localToWorld,
                                      spheres ? &normal : nullptr, region,
-                                     farthest, reach, flatness,
+                                     reach, flatness,
                                      planeStepsPerMeter, triangle, plane)) {
                         continue;
                     }
@@ -2824,16 +2839,16 @@ __device__ inline bool DetectNearCells(
             const std::uint32_t shift = (shapeIndex & 3u) * 8u;
             if ((anyFound[half] >> shift & 0xffu) != 0u) {
                 const CudaVehicleCollisionShape &shape = shapes[shapeIndex];
+                const bool sphere =
+                        !EightOrderedEllipsoids &&
+                        shape.surfaceType ==
+                                static_cast<std::uint32_t>(
+                                        GmSurf::EGmSurfType::Sphere);
+                GmVec3 radii = ShapeRadii(shape, sphere);
+                if (sphere) radii = Scale(radii, fmaxf(radii.y, 1.0f));
                 const NearShape near = PlaceNearShape(
                         ShapeWorldPose(shapeIndex, shapes, candidate, bodyPose),
-                        ShapeRadii(
-                                shape,
-                                !EightOrderedEllipsoids &&
-                                        shape.surfaceType ==
-                                                static_cast<std::uint32_t>(
-                                                        GmSurf::EGmSurfType::
-                                                                Sphere)),
-                        scratch);
+                        radii, scratch);
                 while (tryCount < NearTryCapacity) {
                     // To the next triangle whose plane the shape reaches.
                     std::uint32_t cell = UINT32_MAX;

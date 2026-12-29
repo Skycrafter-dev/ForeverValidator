@@ -4588,6 +4588,10 @@ __global__ __launch_bounds__(
     // candidate's inputs and results.
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ std::uint32_t block;
+    __shared__ std::uint32_t paused;
+    // (a candidate of this block's ran in this launch)
+    __shared__ std::uint32_t worked;
     const auto simulate = [&](const std::uint32_t lane) -> bool {
     const std::uint32_t slot =
             snapshots.count == 0u ? lane : snapshots.order[lane];
@@ -4602,6 +4606,7 @@ __global__ __launch_bounds__(
         if (progress == ResumeOver) return false;
         resumed = progress == ResumePaused;
     }
+    worked = 1u;
     const std::uint64_t candidateId = firstCandidateId + slot;
     const CudaSearchInputEvent *events =
             candidateEvents == nullptr
@@ -5139,18 +5144,19 @@ __global__ __launch_bounds__(
     return false;
     };
 
-    __shared__ std::uint32_t block;
-    __shared__ std::uint32_t paused;
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
+            if (first) worked = 0u;
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
             } else if (!first &&
                        (paused != 0u ||
-                        (limits.time != 0u &&
+                        (limits.time != 0u && worked != 0u &&
                          SliceTimer() - started >= limits.time))) {
-                // (others may be left that no block has taken)
+                // (others may be left that no block has taken. One that has
+                // only seen finished candidates goes on: so a launch with
+                // none left sees them all and says so)
                 if (paused != 0u ||
                     *reinterpret_cast<volatile std::uint32_t *>(pool.taken) -
                                     *pool.takenBefore < pool.blocks) {
@@ -6354,9 +6360,13 @@ struct CudaSearchExecutor::Impl {
     // has no more blocks than the GPU runs at once (CandidatePool).
     std::uint32_t ScratchLanes(std::uint32_t candidates) const {
         if (FOREVERVALIDATOR_SEARCH_POOL == 0) return candidates;
-        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                candidates, static_cast<std::uint64_t>(ResidentBlocks()) *
-                                    SimulationBlockSize));
+        // (whole blocks: the last one, too, takes blocks full of candidates)
+        const std::uint64_t blocks = (static_cast<std::uint64_t>(candidates) +
+                                      SimulationBlockSize - 1u) /
+                SimulationBlockSize;
+        return static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(blocks, ResidentBlocks()) *
+                SimulationBlockSize);
     }
 
     // How many times the GPU's fill of blocks a launch of so many is.
