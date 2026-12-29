@@ -2168,8 +2168,14 @@ OptimizedCpuCarTick::FindContactsInSurroundings(
     }
     shapes.contacts.Forget();
     bool isAlone = true;
+    static_assert(std::tuple_size_v<decltype(surroundings_.plainAgainsts)> ==
+                  2u);
+    std::uint32_t lanesOfFirst = 0u;
     for (std::size_t plain = 0u; plain < surroundings_.plainCount; ++plain) {
         const Against &against = *surroundings_.plainAgainsts[plain];
+        if (plain != 0u && !zone.HasQueuedSphereContacts()) {
+            lanesOfFirst = shapes.contacts.Lanes();
+        }
         OptimizedCpuStaticSurfaceTransformGroup::NearContacts contacts;
         // The search may take larger shapes than the exact test.
         against.transforms->NearContactsWithin(
@@ -2181,17 +2187,13 @@ OptimizedCpuCarTick::FindContactsInSurroundings(
         const bool isDone = CollideWithNearTriangles<true>(
                 contacts, &car, against.groupPair, *shapesPlan_,
                 *against.transforms, against.target->staticTrees, *this, pass);
-        if (zone.HasQueuedSphereContacts()) {
-            // More than the packets hold.
+        if (!isDone) {
             for (SHmsSphereBufferContact *const contact :
                  zone.sphereBufferContacts) {
                 contact->Clear();
                 contact->queuedForMerge = false;
             }
             zone.sphereBufferContacts.clear();
-            return nullptr;
-        }
-        if (!isDone) {
             // Those of the group before may be there, if it did not leave room.
             for (std::size_t lane = 0u; plain != 0u && lane < 8u; ++lane) {
                 shapes.owners.buffers[lane]->Clear();
@@ -2205,6 +2207,25 @@ OptimizedCpuCarTick::FindContactsInSurroundings(
         MakeEmptySpace(root.rotation, root.position, *flat);
     }
     rest.SetPlace(rotation, position);
+    if (FV_UNLIKELY(zone.HasQueuedSphereContacts())) {
+        // More than the packets hold. Those of the first group may have waited
+        // for the second one's: its lanes go first.
+        pass.contacts.Flush();
+        std::stable_partition(
+                zone.sphereBufferContacts.begin(),
+                zone.sphereBufferContacts.end(),
+                [&](const SHmsSphereBufferContact *contact) {
+                    for (std::uint32_t left = lanesOfFirst; left != 0u;
+                         left &= left - 1u) {
+                        if (shapes.owners.buffers[static_cast<std::size_t>(
+                                    __builtin_ctz(left))] == contact) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+        return nullptr;
+    }
     return &shapes.contacts;
 }
 

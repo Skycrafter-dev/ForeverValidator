@@ -57,6 +57,7 @@
 #include "engine/rendering/plug_tree.h"
 #include "engine/scene/plug_solid.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_car_tick.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_contact_order.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_static_surface_transform_cache.h"
 #include "simulation/backends/optimized_cpu/optimized_cpu_vehicle_collision_bounds_plan.h"
 #include "simulation/runtime/replay_deterministic_execution.h"
@@ -599,7 +600,9 @@ std::unique_ptr<GmSurfMesh> MakeMesh(Random &random, std::uint32_t treeKind, Tri
     return mesh;
 }
 
-void AddMesh(Map &map, CPlugTree &root, std::unique_ptr<GmSurfMesh> mesh, const GmIso4 &location) {
+// Several copies stand for blocks in the same place.
+void AddMesh(Map &map, CPlugTree &root, std::unique_ptr<GmSurfMesh> mesh, const GmIso4 &location,
+             std::uint32_t copies = 1u) {
     for (u32 index = 0u; index < mesh->TriangleCount(); ++index) {
         Triangle triangle;
         for (std::size_t corner = 0u; corner < 3u; ++corner) {
@@ -619,12 +622,14 @@ void AddMesh(Map &map, CPlugTree &root, std::unique_ptr<GmSurfMesh> mesh, const 
     for (u32 material = 0u; material < 4u; ++material) {
         surface->SetMaterialAt(material, &Material(material));
     }
-    auto tree = std::make_unique<CPlugTree>();
-    tree->SetSurface(surface);
-    tree->SetCollisionEnabled(true);
-    tree->SetUseLocation(1);
-    tree->SetLocation(location);
-    root.AddOwnedChild(std::move(tree));
+    for (; copies > 0u; --copies) {
+        auto tree = std::make_unique<CPlugTree>();
+        tree->SetSurface(surface);
+        tree->SetCollisionEnabled(true);
+        tree->SetUseLocation(1);
+        tree->SetLocation(location);
+        root.AddOwnedChild(std::move(tree));
+    }
 }
 
 void PlaceMap(Random &random, Map &map, std::unique_ptr<CPlugTree> root) {
@@ -658,7 +663,7 @@ bool MakeRoundMap(Random &random, Map &map) {
     return true;
 }
 
-bool MakeMap(Random &random, Triangles kind, Map &map) {
+bool MakeMap(Random &random, Triangles kind, Map &map, std::uint32_t copies = 1u) {
     if (kind == Triangles::Round) {
         return MakeRoundMap(random, map);
     }
@@ -686,7 +691,7 @@ bool MakeMap(Random &random, Triangles kind, Map &map) {
         }
         location.translation = ToGame(middle + RandomVector(random, 2.0, 1.0, 2.0) -
                                       Turned(location.rotation, FromGame(mesh->Vertex(0u))));
-        AddMesh(map, *root, std::move(mesh), location);
+        AddMesh(map, *root, std::move(mesh), location, copies);
     }
     PlaceMap(random, map, std::move(root));
     return true;
@@ -905,6 +910,8 @@ struct Totals {
     std::uint64_t different = 0u;
     // Of the places, those whose contacts came from the packets.
     std::uint64_t plain = 0u;
+    // Those with more than the packets hold.
+    std::uint64_t queued = 0u;
     // Lists of contacts that are alike whose order was known.
     std::uint64_t ordered = 0u;
 };
@@ -1162,6 +1169,34 @@ void RunAlike(std::uint64_t seed, Totals &totals) {
                                   : Values[random.Below(6u)];
     };
     const auto vector = [&value] { return GmVec3{value(), value(), value()}; };
+    // More than a list holds, by their objects.
+    for (int number = 0; number < 40; ++number) {
+        CHmsCollisionBuffer sorted;
+        const std::uint32_t count = 9u + random.Below(90u);
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            SHmsPhysicalCollision contact;
+            contact.separation = {value(), 0.0f, 0.0f};
+            contact.impulseNormal = {0.0f, value(), 0.0f};
+            contact.contactPoint = {random.OneIn(2u) ? value() : static_cast<float>(index), value(),
+                                    0.0f};
+            contact.sphereMergePrimary = random.OneIn(2u);
+            contact.localMaterialA =
+                    GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(index));
+            sorted.AddPhysicalCollision(contact);
+        }
+        forevervalidator::simulation::LongOrder order;
+        const unsigned char *const places = forevervalidator::simulation::LongSortOrder(
+                sorted.PhysicalCollisionAtOrNull(0u), count, order);
+        sorted.SortForCollisionResponse();
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            if (places == nullptr ||
+                sorted.PhysicalCollisionAtOrNull(index)->localMaterialA.Index() != places[index]) {
+                ++totals.different;
+                std::cerr << "seed " << seed << ": " << count << " contacts in another order\n";
+                break;
+            }
+        }
+    }
     auto contacts = std::make_unique<OptimizedCpuPassContacts>();
     for (int number = 0; number < 200; ++number) {
         contacts->Forget();
@@ -1243,7 +1278,7 @@ void RunAlike(std::uint64_t seed, Totals &totals) {
         const bool isKnown = OptimizedCpuPassContacts::OrderOf(list, order) != nullptr;
         totals.ordered += isKnown ? 1u : 0u;
         if (!IsListOf(list, owners, expected) || !IsInOrder(list, owners, expected) ||
-            (!isKnown && list.count <= 8u && !HasNaN(expected))) {
+            (!isKnown && !HasNaN(expected))) {
             if (++totals.different <= 20u) {
                 std::cerr << "seed " << seed << " list " << number << ": " << list.count
                           << " contacts in another order than the reference's\n";
@@ -1255,9 +1290,12 @@ void RunAlike(std::uint64_t seed, Totals &totals) {
 
 bool RunTicks(std::uint64_t seed, Totals &totals) {
     Random random(seed ^ 0x7469636bu);
+    // Some maps have many blocks in one place.
+    Random stacks(seed ^ 0x73746163u);
+    const std::uint32_t copies = stacks.OneIn(4u) ? 2u + stacks.Below(12u) : 1u;
     Map map;
     Car car;
-    if (!MakeMap(random, Triangles::Any, map)) {
+    if (!MakeMap(random, Triangles::Any, map, copies)) {
         std::cerr << "seed " << seed << " (ticks): no map\n";
         return false;
     }
@@ -1466,7 +1504,10 @@ bool RunTicks(std::uint64_t seed, Totals &totals) {
                 tick.shapes.contacts.MergeInto(tick.shapes.owners, found);
             }
 #endif
-            if (plain == nullptr) {
+            if (plain == nullptr && zone.HasQueuedSphereContacts()) {
+                ++totals.queued;
+                zone.MergeQueuedSphereContacts(found);
+            } else if (plain == nullptr) {
                 zone.DetectCollisionsCorpusOptimizedCpuNativeBinary32Cached(
                         found, &corpus, cache);
             }
@@ -1541,6 +1582,7 @@ int main(int argc, char **argv) {
     }
     std::cout << totals.places << " places, " << totals.touching << " with contacts, "
               << totals.plain << " answered from the packets, "
+              << totals.queued << " with more than they hold, "
               << totals.ordered << " lists of contacts like each other, "
               << totals.different << " with other contacts than the reference\n";
     return complete && totals.different == 0u ? 0 : 1;

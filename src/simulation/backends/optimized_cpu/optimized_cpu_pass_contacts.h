@@ -167,6 +167,14 @@ public:
     }
     void Keep(void) noexcept { ++count_; }
     bool HaveMoved(void) const noexcept { return movedLanes_ != 0u; }
+    // Of all that are here.
+    std::uint32_t Lanes(void) const noexcept {
+        std::uint32_t lanes = movedLanes_;
+        for (std::size_t index = 0u; index < count_; ++index) {
+            lanes |= packets_[index].hitLanes;
+        }
+        return lanes;
+    }
 
     // All to the buffers of their lanes; returns the lanes.
     std::uint32_t MoveToLaneBuffers(
@@ -192,8 +200,8 @@ public:
     // The places of a list's contacts in the order of the response, by all that
     // SHmsPhysicalCollision::CompareForCollisionResponseSort looks at. Where
     // that leaves two alike, as on blocks that share a side, their order depends
-    // on the one in which merging would write them: null if there are too many
-    // for it, or a NaN is among the values.
+    // on the one in which merging would write them. Null if a NaN is among the
+    // values.
     using Order = std::array<unsigned char, MaximumListed>;
     static const unsigned char *OrderOf(const List &list,
                                         Order &order) noexcept;

@@ -5,6 +5,7 @@
 #include <new>
 
 #include "engine/physics/geometry/physics_tolerances.h"
+#include "simulation/backends/optimized_cpu/optimized_cpu_contact_order.h"
 
 #if FOREVERVALIDATOR_OPTIMIZED_CPU_PASS_CONTACTS
 
@@ -277,9 +278,8 @@ std::uint32_t OptimizedCpuPassContacts::HitsLeft(
     return hits;
 }
 
-// What SortForCollisionResponse does with up to its cutoff of contacts, which is
-// all of them here: it looks for the last one again and again and exchanges it
-// with the one that stands there. So two alike do not keep the order in which
+// What SortForCollisionResponse does. Up to its cutoff of contacts it looks for
+// the last one again and again and exchanges it with the one that stands there. So two alike do not keep the order in which
 // merging would write them; it is where all this begins. ranks: how many contacts
 // go before each by the values. After its like comes also the one that is looked
 // at later, but for an edge's after a face's.
@@ -287,15 +287,12 @@ const unsigned char *OptimizedCpuPassContacts::OrderOfAlike(
         const List &list,
         const std::array<std::uint32_t, MaximumListed> &ranks,
         Order &order) const noexcept {
-    constexpr std::size_t Cutoff = 8u;
-    if (list.count > Cutoff) {
-        return nullptr;
-    }
+    using namespace forevervalidator::simulation;
     std::array<std::uint32_t, MaximumListed> turns{};
     TurnsOf(list, turns);
     // The place in the list below the number by which it is compared.
     constexpr std::uint32_t Places = 15u;
-    std::array<std::uint32_t, Cutoff> items{};
+    std::array<std::uint32_t, MaximumListed> items{};
     for (std::size_t index = 0u; index < list.count; ++index) {
         const Entry &entry = list.entries[index];
         std::uint32_t turn = 0u;
@@ -305,6 +302,21 @@ const unsigned char *OptimizedCpuPassContacts::OrderOfAlike(
         const std::uint32_t isOfFace = entry.packet->faces >> entry.pair & 1u;
         items[turn] = (ranks[index] * 2u + isOfFace) * (Places + 1u) +
                 static_cast<std::uint32_t>(index);
+    }
+    if (list.count > MaximumShortSort) {
+        for (std::size_t place = 0u; place < list.count; ++place) {
+            order[place] = static_cast<unsigned char>(place);
+        }
+        SortPlacesAsResponse(
+                order.data(), list.count,
+                [&items](std::size_t left, std::size_t right) {
+                    return (items[left] | Places) >= items[right];
+                });
+        for (std::size_t place = 0u; place < list.count; ++place) {
+            order[place] = static_cast<unsigned char>(
+                    items[order[place]] & Places);
+        }
+        return order.data();
     }
     for (std::size_t high = list.count - 1u; high != 0u; --high) {
         std::uint32_t last = items[0u];

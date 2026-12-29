@@ -252,8 +252,9 @@ public:
     // car within its surroundings, of which one group has triangles, and not
     // where it was in the last pass. It is Stadium's or one whose shapes hang at
     // its body and at the root. They stay in the packets, with
-    // shapes.owners, until the next pass. Null, and nothing has happened, for
-    // every other pass.
+    // shapes.owners, until the next pass. Null for every other pass. Then
+    // nothing has happened, or the contacts are all there but more than the
+    // packets hold: the zone has them queued, to be merged.
     FV_TICK_CALL const OptimizedCpuPassContacts *FindContactsOfPlainCar(
             CHmsCollisionManagerSZone &zone,
             CHmsCorpus &car,

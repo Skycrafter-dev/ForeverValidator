@@ -4923,8 +4923,13 @@ FV_E019_HOT_NOINLINE void OptimizedCpuFlatCar::Respond(
     BeginAnswer();
     const u32 count = collisions.PhysicalCollisionCount();
     if (FV_UNLIKELY(count > MaximumShortSort)) {
-        collisions.SortForCollisionResponse();
-        RespondToRest(collisions, nullptr, 0u, count);
+        LongOrder order;
+        const unsigned char *const places = LongSortOrder(
+                collisions.PhysicalCollisionAtOrNull(0u), count, order);
+        if (places == nullptr) {
+            collisions.SortForCollisionResponse();
+        }
+        RespondToRest(collisions, places, 0u, count);
     } else if (count != 0u) {
         static_assert(MaximumShortSort <=
                       std::tuple_size_v<decltype(guesses_)>);

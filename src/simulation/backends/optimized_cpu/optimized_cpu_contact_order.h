@@ -195,6 +195,136 @@ GM_INLINE const unsigned char *ShortSortOrder(
     return AnyShortSortOrder(first, count, order);
 }
 
+// What SortForCollisionResponse does, on the places of more than MaximumShortSort
+// things instead of on the things. isAfter: whether the first one's comparison
+// with the second one is larger than zero; it is never zero, so where that sort
+// goes on as long as it is, this one takes its first step and stops.
+template <typename IsAfter>
+GM_INLINE void SortPlacesAsResponse(unsigned char *places, std::size_t count,
+                                    const IsAfter &isAfter) {
+    constexpr std::size_t StackSize = 30u;
+    std::array<std::size_t, StackSize> lowStack;
+    std::array<std::size_t, StackSize> highStack;
+    std::size_t stackDepth = 0u;
+    std::size_t low = 0u;
+    std::size_t high = count - 1u;
+    for (;;) {
+        const std::size_t size = high - low + 1u;
+        if (size <= MaximumShortSort) {
+            for (; high > low; --high) {
+                std::size_t selected = low;
+                for (std::size_t cursor = low + 1u; cursor <= high; ++cursor) {
+                    if (isAfter(places[cursor], places[selected])) {
+                        selected = cursor;
+                    }
+                }
+                std::swap(places[selected], places[high]);
+            }
+        } else {
+            std::size_t middle = low + size / 2u;
+            if (isAfter(places[low], places[middle])) {
+                std::swap(places[low], places[middle]);
+            }
+            if (isAfter(places[low], places[high])) {
+                std::swap(places[low], places[high]);
+            }
+            if (isAfter(places[middle], places[high])) {
+                std::swap(places[middle], places[high]);
+            }
+            std::size_t lowCursor = low;
+            std::size_t highCursor = high;
+            for (;;) {
+                if (middle > lowCursor) {
+                    do {
+                        ++lowCursor;
+                    } while (lowCursor < middle &&
+                             !isAfter(places[lowCursor], places[middle]));
+                }
+                if (middle <= lowCursor) {
+                    do {
+                        ++lowCursor;
+                    } while (lowCursor <= high &&
+                             !isAfter(places[lowCursor], places[middle]));
+                }
+                do {
+                    --highCursor;
+                } while (highCursor > middle &&
+                         isAfter(places[highCursor], places[middle]));
+                if (highCursor < lowCursor) {
+                    break;
+                }
+                std::swap(places[lowCursor], places[highCursor]);
+                if (middle == highCursor) {
+                    middle = lowCursor;
+                } else if (middle == lowCursor) {
+                    middle = highCursor;
+                }
+            }
+            ++highCursor;
+            if (middle < highCursor) {
+                --highCursor;
+            }
+            if (middle >= highCursor) {
+                --highCursor;
+            }
+            if (highCursor - low >= high - lowCursor) {
+                if (low < highCursor) {
+                    lowStack[stackDepth] = low;
+                    highStack[stackDepth] = highCursor;
+                    ++stackDepth;
+                }
+                if (lowCursor < high) {
+                    low = lowCursor;
+                    continue;
+                }
+            } else {
+                if (lowCursor < high) {
+                    lowStack[stackDepth] = lowCursor;
+                    highStack[stackDepth] = high;
+                    ++stackDepth;
+                }
+                if (low < highCursor) {
+                    high = highCursor;
+                    continue;
+                }
+            }
+        }
+        if (stackDepth == 0u) {
+            return;
+        }
+        --stackDepth;
+        low = lowStack[stackDepth];
+        high = highStack[stackDepth];
+    }
+}
+
+constexpr std::size_t MaximumLongSort = 255u;
+using LongOrder = std::array<unsigned char, MaximumLongSort>;
+
+// The order of the response for more collisions than ShortSortOrder takes, as
+// their places. Null if they are too many. Mostly the first coordinates tell.
+FV_CONTACT_ORDER_NOINLINE const unsigned char *LongSortOrder(
+        const SHmsPhysicalCollision *first, u32 count, LongOrder &order) {
+    if (count > MaximumLongSort) {
+        return nullptr;
+    }
+    std::array<float, MaximumLongSort> firstCoordinates;
+    for (u32 index = 0u; index < count; index++) {
+        firstCoordinates[index] = first[index].contactPoint.x;
+        order[index] = static_cast<unsigned char>(index);
+    }
+    SortPlacesAsResponse(
+            order.data(), count,
+            [&](std::size_t left, std::size_t right) {
+                const float own = firstCoordinates[left];
+                const float other = firstCoordinates[right];
+                return own == other
+                        ? CompareCollisions(first[left], first[right]) > 0
+                        : !(other < own);
+            });
+    return order.data();
+}
+
 }  // namespace forevervalidator::simulation
 
 #undef FV_CONTACT_ORDER_NOINLINE

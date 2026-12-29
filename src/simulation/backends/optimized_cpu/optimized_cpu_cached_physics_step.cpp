@@ -193,6 +193,9 @@ FV_CACHED_STEP_NOINLINE void CHmsZoneDynamic::FinishOptimizedCpuCachedStep(
             if (contacts != nullptr) {
                 carTick.shapes.contacts.MergeInto(
                         carTick.shapes.owners, collisionBuffer_);
+            } else if (collisionManagerZone_->HasQueuedSphereContacts()) {
+                collisionManagerZone_->MergeQueuedSphereContacts(
+                        collisionBuffer_);
             } else
 #endif
             {
