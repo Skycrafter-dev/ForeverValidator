@@ -1146,10 +1146,11 @@ FV_PACKET_TARGET std::size_t FindNearContacts(
                     V8_max_ps(height(face.edges[0u]), height(face.edges[1u])),
                     V8_max_ps(height(face.edges[2u]), zero));
             const V8F gap = V8_max_ps(above, zero);
-            const V8F closer = V8_fnmadd_ps(
-                    gap, gap,
-                    V8_min_ps(reach, V8_fnmadd_ps(beside, beside,
-                                                  squaredRadius)));
+            // Either of the two decides by its sign.
+            const V8F closer = V8_or_ps(
+                    V8_fnmadd_ps(gap, gap, reach),
+                    V8_fnmadd_ps(gap, gap,
+                                 V8_fnmadd_ps(beside, beside, squaredRadius)));
             const std::uint32_t laneMask = static_cast<std::uint32_t>(
                     V8_movemask_ps(V8_or_ps(V8_or_ps(closer, inFront),
                                             V8_castsi256_ps(apart)))) ^ 0xffu;
