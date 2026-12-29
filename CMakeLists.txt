@@ -460,9 +460,10 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
             CUDA_STANDARD_REQUIRED ON
             CUDA_EXTENSIONS OFF
             CUDA_SEPARABLE_COMPILATION ON
-            CUDA_RESOLVE_DEVICE_SYMBOLS ON
-            POSITION_INDEPENDENT_CODE
-                "$<BOOL:$<TARGET_PROPERTY:forevervalidator_core,POSITION_INDEPENDENT_CODE>>")
+            CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+        # Position-independent as forevervalidator_core is: both follow
+        # CMAKE_POSITION_INDEPENDENT_CODE (the property takes no generator
+        # expression, so a shared module could not link this library).
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
             get_target_property(architectures forevervalidator_core
                 CUDA_ARCHITECTURES)
