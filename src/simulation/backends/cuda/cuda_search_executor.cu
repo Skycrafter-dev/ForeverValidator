@@ -4393,7 +4393,8 @@ __global__ __launch_bounds__(
             incumbent.preciseFinish;
     if (!resumed &&
         (!ValidPackedInputs(sceneData, configurationData) ||
-         branchState->schemaVersion != CudaCandidateState::SchemaVersion)) {
+         branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+         branchState->vehicle.wheels.count != cuda::facts::WheelCount(branchState->vehicle))) {
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
         if (sliced) {
@@ -4532,7 +4533,8 @@ __global__ __launch_bounds__(
                     state, tick,
                     static_cast<const
                             CudaPackedStaticConfigurationHeader *>(
-                            configurationData));
+                            configurationData),
+                    candidateScratch.carKept.bodyConstants);
         }
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled =

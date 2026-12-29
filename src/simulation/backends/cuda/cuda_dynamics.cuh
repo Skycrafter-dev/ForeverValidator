@@ -250,13 +250,10 @@ __device__ inline void IntegrateStep(
         }
     }
 
-    destination.inverseInertiaWorld =
-            detail::Transpose(destination.rotation);
     destination.inverseInertiaWorld = detail::Compose(
-            destination.inverseInertiaWorld,
-            body.parameters.bodyInertiaLike);
-    destination.inverseInertiaWorld = detail::Compose(
-            destination.inverseInertiaWorld,
+            detail::Compose(
+                    detail::Transpose(destination.rotation),
+                    body.parameters.bodyInertiaLike),
             destination.rotation);
 }
 
@@ -493,6 +490,19 @@ __device__ inline void RefreshBodyParameters(
                     vehicleContactFeedbackScale;
     candidate.body.parameters.localCenterOfMass =
             candidate.body.physicalParameters.localCenterOfMass;
+}
+
+// The same for what may have changed since the first time: a respawn takes the
+// damping, and the forces set the other two.
+__device__ inline void RefreshVaryingBodyParameters(
+        CudaCandidatePhysicsState &candidate) {
+    candidate.body.parameters.linearDampingScale =
+            candidate.body.physicalParameters.linearFluidFriction;
+    candidate.body.parameters.angularDampingScale =
+            candidate.body.physicalParameters.physicalResponseCoefA;
+    candidate.body.parameters.forceScale =
+            candidate.body.physicalParameters.
+                    vehicleContactFeedbackScale;
 }
 
 }  // namespace forevervalidator::simulation::cuda::dynamics

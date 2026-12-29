@@ -55,7 +55,8 @@ __device__ inline void BeginForcePass(
     if constexpr (Seen) {
         body.write = body.current;
     } else {
-        CopyPlace(body.current, body.write);
+        // (only a car on a turbo asks how it was turned: MakeVehicleContact)
+        body.write.rotation = body.current.rotation;
     }
     GmVec3 accumulatedForce{};
     const float fieldScale =

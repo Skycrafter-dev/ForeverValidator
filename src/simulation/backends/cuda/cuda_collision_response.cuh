@@ -22,7 +22,7 @@ struct ContactCandidate {
         Motion current;
         const CHmsDyna::CHmsStateDyna &write;
         const CHmsDynaParams &parameters;
-        bool &dynamicActive;
+        bool dynamicActive;
         const std::uint32_t &dynamicType;
     } body;
     CudaVehicleState &vehicle;
@@ -56,6 +56,7 @@ struct Contact {
     std::uint32_t peerCorpusId = 0u;
     std::uint32_t wheelIndex = UINT32_MAX;
     bool accepted = true;
+    bool peerIsAsked = true;  // for peerZAxis and peerCorpusId
 };
 
 __device__ inline GmVec3 TransposeDirection(
@@ -106,7 +107,7 @@ __device__ __forceinline__ ContactCandidate TakeCandidate(
         CudaCandidatePhysicsState &candidate) {
     ContactCandidate taken{
             {{}, candidate.body.write, candidate.body.parameters,
-             candidate.body.dynamicActive, candidate.body.dynamicType},
+             false, candidate.body.dynamicType},
             candidate.vehicle, InverseMass(candidate),
             WorldCenterOfMass(candidate)};
     dynamics::LoadMotion(candidate.body.current, taken.body.current);
@@ -184,12 +185,13 @@ __device__ inline Contact MakeVehicleContact(
     contact.wheelIndex = WheelIndexForShape(
             shape, candidate);
     // Only read of a wheel that stands on a turbo.
-    if (Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE ||
-        TurnsOnTurbo(contact.peerMaterial) ||
-        (contact.wheelIndex != UINT32_MAX &&
-         TurnsOnTurbo(static_cast<std::uint32_t>(
-                 candidate.vehicle.wheels.values[contact.wheelIndex].
-                         realTime.contactMaterial)))) {
+    contact.peerIsAsked = Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE ||
+            TurnsOnTurbo(contact.peerMaterial) ||
+            (contact.wheelIndex != UINT32_MAX &&
+             TurnsOnTurbo(static_cast<std::uint32_t>(
+                     candidate.vehicle.wheels.values[contact.wheelIndex].
+                             realTime.contactMaterial)));
+    if (contact.peerIsAsked) {
         contact.peerZAxis = TransposeDirection(
                 candidate.body.write.rotation,
                 actor.boostAxis);
@@ -777,10 +779,12 @@ __device__ inline void AbsorbWheel(
     }
     contact.accepted = false;
     wheel.realTime.latestContactPoint = contact.localPoint;
-    wheel.realTime.peerZAxisInCarLocal =
-            contact.peerZAxis;
-    wheel.realTime.peerCorpusId =
-            CHmsCorpusId::FromValue(contact.peerCorpusId);
+    if (contact.peerIsAsked) {
+        wheel.realTime.peerZAxisInCarLocal =
+                contact.peerZAxis;
+        wheel.realTime.peerCorpusId =
+                CHmsCorpusId::FromValue(contact.peerCorpusId);
+    }
     if (::forevervalidator::simulation::cuda::facts::
                 WheelForceMode(configuration) !=
         static_cast<std::uint32_t>(
@@ -947,8 +951,10 @@ __device__ inline Status Respond(
     const auto finish = [&]() {
         if constexpr (InRegisters) {
             dynamics::StoreSpeeds(taken.body.current, candidate.body.current);
+            if (taken.body.dynamicActive) candidate.body.dynamicActive = true;
         }
     };
+    const bool absorbsContacts = candidate.vehicle.mobil.absorbContactEnabled;
     bool overflow = false;
     for (std::uint32_t index = 0u;
         index < scratch.collisionCount; ++index) {
@@ -1006,7 +1012,7 @@ __device__ inline Status Respond(
                         contact.replacement;
             }
         }
-        bool absorbs = candidate.vehicle.mobil.absorbContactEnabled;
+        bool absorbs = absorbsContacts;
         if constexpr (Scripts::Runs) {
             absorbs = absorbs &&
                     !scripts.TakeContact(
@@ -1025,7 +1031,7 @@ __device__ inline Status Respond(
             }
         }
         const GmVec3 worldReplacement =
-                candidate.vehicle.mobil.absorbContactEnabled
+                absorbsContacts
                 ? response_detail::LocalToWorldSideA(
                           working.body.current.rotation,
                           contact.replacement)
@@ -1037,7 +1043,7 @@ __device__ inline Status Respond(
                     OverflowReason::CollisionReplacementCapacity;
             return Status::Overflow;
         }
-        if (candidate.vehicle.mobil.absorbContactEnabled &&
+        if (absorbsContacts &&
             !contact.accepted) {
             continue;
         }

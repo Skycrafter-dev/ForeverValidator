@@ -369,7 +369,8 @@ __device__ inline void IntegrateWheelSuspension(
         const CudaPackedStaticConfigurationHeader *configuration,
         std::uint32_t wheelIndex,
         float dt,
-        bool newTick) {
+        bool newTick,
+        bool seen) {
     const ReplayVehicleTuningSuspension &tuning =
             configuration->tuning.suspension;
     const GmIso4 &restPose =
@@ -427,7 +428,7 @@ __device__ inline void IntegrateWheelSuspension(
     default:
         break;
     }
-    wheel.surfaceMovedByUpdate = true;
+    if (seen) wheel.surfaceMovedByUpdate = true;
 }
 
 template <
@@ -485,7 +486,8 @@ __device__ inline void IntegrateVehiclePrefix(
             IntegrateWheelSuspension(
                     vehicle.wheels.values[index],
                     configuration, index, dt,
-                    Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE || newTick);
+                    Seen || !FOREVERVALIDATOR_GPU_WORK_ONCE || newTick,
+                    Seen);
         }
     }
     if (wheel_detail::IntegrateEngine(vehicle)) {

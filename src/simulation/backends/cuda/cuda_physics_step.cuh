@@ -33,7 +33,7 @@ __device__ inline vehicle::ForceStatus ForcePass(
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt,
         bool newTick = true,
-        std::uint32_t *curveKeys = nullptr) {
+        CudaCarKept *kept = nullptr) {
     environment::BeginForcePass<Seen>(
             candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
@@ -43,18 +43,18 @@ __device__ inline vehicle::ForceStatus ForcePass(
             ReuseWheelPassInvariants,
             Handling,
             Seen>(
-            candidate, configuration, dt, newTick, curveKeys);
+            candidate, configuration, dt, newTick, kept);
 }
 
-// The candidate's CudaCollisionSearchScratch::curveKeys.
+// The candidate's CudaCollisionSearchScratch::carKept.
 template <typename Scratch>
-__device__ __forceinline__ auto CurveKeysOf(Scratch &scratch, int)
-        -> decltype(&scratch.curveKeys[0]) {
-    return scratch.curveKeys;
+__device__ __forceinline__ auto KeptOf(Scratch &scratch, int)
+        -> decltype(&scratch.carKept) {
+    return &scratch.carKept;
 }
 
 template <typename Scratch>
-__device__ __forceinline__ std::uint32_t *CurveKeysOf(Scratch &, long) {
+__device__ __forceinline__ CudaCarKept *KeptOf(Scratch &, long) {
     return nullptr;
 }
 
@@ -86,7 +86,7 @@ __device__ inline Status CollisionSubstep(
                     Handling,
                     Seen>(
                     candidate, configuration, dt, newTick,
-                    CurveKeysOf(scratch, 0));
+                    KeptOf(scratch, 0));
     if (forceStatus != vehicle::ForceStatus::Success) {
         return static_cast<Status>(
                 static_cast<std::uint32_t>(
@@ -227,7 +227,10 @@ __device__ inline Status Step(
         if constexpr (Seen) {
             candidate.body.write = candidate.body.temporary;
         } else {
-            CopyPlace(candidate.body.temporary, candidate.body.write);
+            // (magnets and a change of the car read it)
+            if (configuration->raceClips.setupCount != 0u) {
+                CopyPlace(candidate.body.temporary, candidate.body.write);
+            }
         }
     }
     if (candidate.vehicle.mobil.physicsUpdatesEnabled) {

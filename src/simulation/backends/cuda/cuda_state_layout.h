@@ -150,8 +150,10 @@ struct CudaVehicleState {
 namespace cuda::facts {
 
 __device__ inline std::uint32_t WheelCount(
-        const CudaVehicleState &vehicle) {
-    return vehicle.wheels.count;
+        const CudaVehicleState &) {
+    // Every car has OfficialVehicleWheelCount wheels; the kernels refuse a state
+    // with another number. A constant spares a load at every wheel.
+    return 4u;
 }
 
 }  // namespace cuda::facts

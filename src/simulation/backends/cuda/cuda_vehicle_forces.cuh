@@ -86,7 +86,7 @@ __device__ __forceinline__ const dynamics::RegisterMotion &Began(
 // (and the same for the whole candidate itself)
 __device__ __forceinline__ const CHmsDyna::CHmsStateDyna &Began(
         const CudaCandidatePhysicsState &candidate) {
-    return candidate.body.write;
+    return candidate.body.current;
 }
 __device__ __forceinline__ void Load(CudaCandidatePhysicsState &) {}
 __device__ __forceinline__ void Store(const CudaCandidatePhysicsState &) {}
@@ -749,27 +749,27 @@ __device__ inline void CreateFakeContacts(
             return;
         }
         const GmVec3 worldPoint = {
-                (Began(candidate).rotation.basisX.x *
+                (candidate.body.current.rotation.basisX.x *
                          restTranslation.x +
-                 Began(candidate).rotation.basisY.x *
+                 candidate.body.current.rotation.basisY.x *
                          restTranslation.y) +
-                        Began(candidate).rotation.basisZ.x *
+                        candidate.body.current.rotation.basisZ.x *
                                 restTranslation.z +
-                        Began(candidate).position.x,
-                (Began(candidate).rotation.basisX.y *
+                        candidate.body.current.position.x,
+                (candidate.body.current.rotation.basisX.y *
                          restTranslation.x +
-                 Began(candidate).rotation.basisY.y *
+                 candidate.body.current.rotation.basisY.y *
                          restTranslation.y) +
-                        Began(candidate).rotation.basisZ.y *
+                        candidate.body.current.rotation.basisZ.y *
                                 restTranslation.z +
-                        Began(candidate).position.y,
-                (Began(candidate).rotation.basisX.z *
+                        candidate.body.current.position.y,
+                (candidate.body.current.rotation.basisX.z *
                          restTranslation.x +
-                 Began(candidate).rotation.basisY.z *
+                 candidate.body.current.rotation.basisY.z *
                          restTranslation.y) +
-                        Began(candidate).rotation.basisZ.z *
+                        candidate.body.current.rotation.basisZ.z *
                                 restTranslation.z +
-                        Began(candidate).position.z,
+                        candidate.body.current.position.z,
         };
         const std::uint32_t pixelX = FakeContactTextureIndex(
                 worldPoint.x, material->fakeContactPeriodX,
@@ -802,14 +802,9 @@ __device__ inline void CreateFakeContacts(
         contact.peerCorpusId = 0u;
         contact.wheelIndex = index;
         contact.accepted = true;
-        const GmVec3 peerAxis =
-                wheel.realTime.peerZAxisInCarLocal;
-        const CHmsCorpusId peerId =
-                wheel.realTime.peerCorpusId;
+        contact.peerIsAsked = false;  // (they stay as they are)
         collision::response_detail::AbsorbWheel<Seen>(
                 candidate, configuration, contact);
-        wheel.realTime.peerZAxisInCarLocal = peerAxis;
-        wheel.realTime.peerCorpusId = peerId;
     }
 }
 
@@ -1560,11 +1555,11 @@ __device__ inline void ClearContactScratch(
          index < facts::WheelCount(vehicle); ++index) {
         auto &wheel = vehicle.wheels.values[index].realTime;
         wheel.contactPresent = false;
-        wheel.latestContactPoint = {};
         wheel.accumulatedContactNormal = {};
         wheel.contactMaterial =
                 EPlugSurfaceMaterialId_Concrete;
         if constexpr (Seen) {
+            wheel.latestContactPoint = {};  // (only read with a contact)
             wheel.contactNormalSampleCount = 0u;
             wheel.rejectedNormalContact = false;
         }
@@ -2800,7 +2795,7 @@ __device__ FOREVERVALIDATOR_GPU_RARE void EnterCircularBurnout(
     }
 
     const GmVec3 bodyCenter =
-            candidate.body.physicalParameters.localCenterOfMass;
+            candidate.body.parameters.localCenterOfMass;
     const GmBoxAligned &waterBox = vehicle.water.boxLocal;
     float zExtra =
             waterBox.halfExtents.y * 0.0f +
@@ -2825,7 +2820,7 @@ __device__ FOREVERVALIDATOR_GPU_RARE void EnterCircularBurnout(
             tangent, tangent, VectorEpsilonSquared);
 
     drive.burnoutContactNormal = TransformDirection(
-            drive.frameIso.rotation,
+            candidate.body.current.rotation,
             drive.burnoutContactNormal);
     if (drive.burnoutContactNormal.y < 0.75f) {
         drive.burnoutPhase =
@@ -2847,12 +2842,12 @@ __device__ FOREVERVALIDATOR_GPU_RARE void EnterCircularBurnout(
                 CSceneVehicleCarBurnoutPhase_Inactive;
     } else {
         const GmVec3 tangentWorld = TransformDirection(
-                drive.frameIso.rotation, tangent);
+                candidate.body.current.rotation, tangent);
         GmVec3 bodyCenterWorld = TransformDirection(
-                drive.frameIso.rotation, bodyCenter);
-        bodyCenterWorld.x += drive.frameIso.translation.x;
-        bodyCenterWorld.y += drive.frameIso.translation.y;
-        bodyCenterWorld.z += drive.frameIso.translation.z;
+                candidate.body.current.rotation, bodyCenter);
+        bodyCenterWorld.x += candidate.body.current.position.x;
+        bodyCenterWorld.y += candidate.body.current.position.y;
+        bodyCenterWorld.z += candidate.body.current.position.z;
         const float targetRadius = SpeedCurve(
                 candidate, configuration,
                 CudaTuningCurveId::BurnoutRadiusFromSpeed,
@@ -2912,7 +2907,7 @@ __device__ FOREVERVALIDATOR_GPU_RARE void ApplyCircularBurnout(
             normalSum, {0.0f, 1.0f, 0.0f},
             VectorEpsilonSquared);
     const GmVec3 worldNormal = TransformDirection(
-            drive.frameIso.rotation, averageNormal);
+            candidate.body.current.rotation, averageNormal);
     const float normalDrift = fabsf(SignedAngle(
             worldNormal, drive.burnoutContactNormal));
     if (normalDrift >
@@ -2923,12 +2918,12 @@ __device__ FOREVERVALIDATOR_GPU_RARE void ApplyCircularBurnout(
     }
 
     const GmVec3 bodyCenter =
-            candidate.body.physicalParameters.localCenterOfMass;
-    const GmMat3 &frameRotation = drive.frameIso.rotation;
+            candidate.body.parameters.localCenterOfMass;
+    const GmMat3 &frameRotation = candidate.body.current.rotation;
     const GmVec3 negativeTranslation = {
-            -drive.frameIso.translation.x,
-            -drive.frameIso.translation.y,
-            -drive.frameIso.translation.z,
+            -candidate.body.current.position.x,
+            -candidate.body.current.position.y,
+            -candidate.body.current.position.z,
     };
     const GmVec3 localCenter = {
             dynamics::detail::Dot(
@@ -3273,10 +3268,12 @@ __device__ inline ForceStatus ComputeModel6Ground(
         Model6Result &result) {
     CudaVehicleState &vehicle = candidate.vehicle;
     const std::uint32_t tick = candidate.world.tickTimeMs;
-    vehicle.gearedDrive.frameIso.rotation =
-            Began(candidate).rotation;
-    vehicle.gearedDrive.frameIso.translation =
-            Began(candidate).position;
+    if constexpr (Seen) {
+        vehicle.gearedDrive.frameIso.rotation =
+                Began(candidate).rotation;
+        vehicle.gearedDrive.frameIso.translation =
+                Began(candidate).position;
+    }
     vehicle.controls.noGroundFrictionGuard =
             waterActive != 0;
     const DirtSlide slide = FindDirtSlide(
@@ -3351,13 +3348,13 @@ __device__ inline ForceStatus ComputeModel6Ground(
         }
         const GmVec3 lever = {
                 wheel.realTime.latestContactPoint.x -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.x,
                 wheel.realTime.latestContactPoint.y -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.y,
                 wheel.realTime.latestContactPoint.z -
-                        candidate.body.physicalParameters.
+                        candidate.body.parameters.
                                 localCenterOfMass.z,
         };
         GmVec3 sideAxis = {
@@ -3527,7 +3524,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
         if (linearSpeed.z <
                     cuda::facts::Tuning(configuration).gearedDrive.burnout.
                             donutSpeedLow &&
-            vehicle.gearedDrive.frameIso.rotation.basisY.y >
+            Began(candidate).rotation.basisY.y >
                     0.75f) {
             vehicle.gearedDrive.burnoutPhase =
                     CSceneVehicleCarBurnoutPhase_TimedSpin;
@@ -3754,7 +3751,7 @@ __device__ inline ForceStatus ComputeModel6Ground(
                             cuda::facts::Tuning(configuration).feedback.
                                     forceDivisor *
                             linearSpeed.z &&
-            vehicle.gearedDrive.frameIso.rotation.basisY.y >
+            Began(candidate).rotation.basisY.y >
                     0.75f) {
             vehicle.gearedDrive.burnoutStartTick = tick;
             vehicle.gearedDrive.burnoutPhase =
@@ -3836,7 +3833,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
         const CudaPackedStaticConfigurationHeader *configuration,
         float dt,
         bool newTick = true,
-        std::uint32_t *curveKeys = nullptr) {
+        CudaCarKept *kept = nullptr) {
     CudaVehicleState &vehicle = candidate.vehicle;
     GmVec3 savedForce;
     GmVec3 savedImpulse;
@@ -3871,7 +3868,16 @@ __device__ inline ForceStatus ComputeForcesModel6(
             ? 0.0f
             : cuda::facts::Tuning(configuration).bodyAirResponse.
                       airborneSolidFeedback0;
-    dynamics::RefreshBodyParameters(candidate);
+    if (!Seen && kept != nullptr && kept->bodyConstants) {
+        dynamics::RefreshVaryingBodyParameters(candidate);
+    } else {
+        dynamics::RefreshBodyParameters(candidate);
+        if (!Seen && FOREVERVALIDATOR_GPU_WORK_ONCE && kept != nullptr) {
+            // (race clips change them)
+            kept->bodyConstants =
+                    configuration->raceClips.setupCount == 0u;
+        }
+    }
 
     auto taken = [&]() {
         if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
@@ -3879,9 +3885,9 @@ __device__ inline ForceStatus ComputeForcesModel6(
                     {{}, candidate.body.parameters,
                      candidate.body.physicalParameters},
                     vehicle, candidate.world, candidate, {}};
-            if (curveKeys != nullptr) {
-                registers.curveKeys.words[0] = curveKeys[0];
-                registers.curveKeys.words[1] = curveKeys[1];
+            if (kept != nullptr) {
+                registers.curveKeys.words[0] = kept->curveKeys[0];
+                registers.curveKeys.words[1] = kept->curveKeys[1];
             }
             force_detail::Load(registers);
             return registers;
@@ -3903,7 +3909,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
             working.body, working.body.current.angularSpeed);
     const GmVec3 currentForce = force_detail::WorldToLocal(
             working.body, working.body.current.force);
-    vehicle.engine.lowSpeedFeedbackForce = 0.0f;
+    if constexpr (Seen) vehicle.engine.lowSpeedFeedbackForce = 0.0f;
     force_detail::ApplyFrictionForces<Handling, Seen>(
             working, configuration, linearSpeed);
     force_detail::ClampLinearSpeed(working, linearSpeed);
@@ -4019,7 +4025,7 @@ __device__ inline ForceStatus ComputeForcesModel6(
                     configuration, index);
         }
     }
-    if (anyContact) {
+    if (Seen && anyContact) {
         vehicle.engine.lowSpeedFeedbackForce =
                 -vehicle.controls.lowSpeedGateB *
                         vehicle.engine.
@@ -4063,9 +4069,9 @@ __device__ inline ForceStatus ComputeForcesModel6(
     force_detail::ClearContactScratch<Seen>(vehicle);
     force_detail::Store(working);
     if constexpr (FOREVERVALIDATOR_GPU_BODY_IN_REGISTERS) {
-        if (curveKeys != nullptr) {
-            curveKeys[0] = taken.curveKeys.words[0];
-            curveKeys[1] = taken.curveKeys.words[1];
+        if (kept != nullptr) {
+            kept->curveKeys[0] = taken.curveKeys.words[0];
+            kept->curveKeys[1] = taken.curveKeys.words[1];
         }
     }
     return ForceStatus::Success;
