@@ -578,8 +578,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # the runner copies the car's state as uint4 words, which the GPU compilers allow: here as for the rest of Twin's sources
     # (GCC 11 -O3 else reads fields from before such a copy); #pragma unroll
     target_compile_options(forevervalidator-twin-lane-slices-tests PRIVATE -fno-strict-aliasing -Wno-unknown-pragmas)
-    add_test(NAME forevervalidator-twin-lane-slices COMMAND forevervalidator-twin-lane-slices-tests)
-    set_tests_properties(forevervalidator-twin-lane-slices PROPERTIES TIMEOUT 60)
+    foreach(part RANGE 1 4)
+        add_test(NAME forevervalidator-twin-lane-slices-${part} COMMAND forevervalidator-twin-lane-slices-tests part=${part}/4)
+        set_tests_properties(forevervalidator-twin-lane-slices-${part} PROPERTIES TIMEOUT 60)
+    endforeach()
 endif()
 
 add_executable(forevervalidator-twin-stunt-packet-tests "${TW_REPO_ROOT}/tests/twin_stunt_packet_tests.cpp")

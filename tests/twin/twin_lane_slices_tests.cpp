@@ -2,6 +2,7 @@
 // coroutine, a warp's collective operations a rendezvous of its 32 lanes, with a toy car. A batch cut into launches of any
 // length must run every tick of every job exactly once, in order, and end: with and without parking, with blocks that start
 // late, with finishes, and with more launches queued than needed. (The car itself is checked on the GPUs.)
+// [part=1/4]: every fourth batch, starting with the first. Without it, all of them.
 #include <ucontext.h>
 
 #include <cstddef>
@@ -350,13 +351,19 @@ bool Run(const Setup &c, unsigned long long sliceTime, unsigned planned, std::ve
 }
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    unsigned part = 1u, parts = 1u;
+    if (argc > 2 || (argc == 2 && (std::sscanf(argv[1], "part=%u/%u", &part, &parts) != 2 || part < 1u || part > parts))) {
+        std::fprintf(stderr, "part=1/4 to part=4/4, or nothing for every batch\n");
+        return 2;
+    }
     const Setup setups[] = {
             {1u, 40u, 4u, 0u, 3u},   {31u, 25u, 4u, 4u, 3u},  {200u, 30u, 4u, 0u, 3u},  {200u, 30u, 4u, 4u, 3u},
             {500u, 60u, 4u, 4u, 9u}, {500u, 60u, 2u, 4u, 9u}, {900u, 12u, 3u, 4u, 2u},  {300u, 90u, 1u, 3u, 9u},
             {200u, 30u, 4u, 4u, 3u, true}, {500u, 60u, 2u, 4u, 9u, true},
     };
-    unsigned runs = 0u, most = 0u;
+    unsigned batch = 0u, runs = 0u, most = 0u;
+    const auto mine = [&] { return batch++ % parts == part - 1u; };
     const auto check = [&](const Setup &c, const std::vector<ToyResult> &whole, unsigned long long time, unsigned planned) {
         std::vector<ToyResult> cut;
         unsigned launches = 0u;
@@ -376,7 +383,7 @@ int main() {
         for (const unsigned long long time : {0ull, 1ull, 3000ull, 20000ull, 77777ull, 300000ull, 1ull << 60}) {
             for (const unsigned planned : {1u, 3u}) {
                 if (time == 0ull && planned != 1u) continue;
-                if (!check(c, whole, time, planned)) return 1;
+                if (mine() && !check(c, whole, time, planned)) return 1;
             }
         }
     }
@@ -386,9 +393,11 @@ int main() {
         const auto pick = [&h](unsigned n) { return (h = Mix(h, n)) % n; };
         Setup c{1u + pick(260u), 1u + pick(20u), 1u + pick(4u), pick(4u), 1u + pick(9u), k % 2u == 1u};
         const unsigned long long time = 1ull + pick(60000u);
+        const unsigned planned = 1u + pick(2u);
+        if (!mine()) continue;
         if (!Run({c.jobs, c.ticks, c.resident, 0u, c.maxRounds, c.clips}, 0ull, 1u, &whole, &launches)) return 1;
-        if (!check(c, whole, time, 1u + pick(2u))) return 1;
+        if (!check(c, whole, time, planned)) return 1;
     }
-    std::printf("PASS %u batches, up to %u launches each\n", runs, most);
+    std::printf("PASS %u of %u batches, up to %u launches each\n", runs, batch, most);
     return 0;
 }
