@@ -97,6 +97,12 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
             '    result.diagnostic = buffer;',
         )
     if source.name == "cuda_search_executor.cu":
+        # the core kernel (cuda/core) is written for warps of 32
+        output = replace_once(
+            output,
+            "#define FOREVERVALIDATOR_SEARCH_CORE 1",
+            "#define FOREVERVALIDATOR_SEARCH_CORE 0",
+        )
         output = replace_once(
             output,
             '#include "simulation/backends/hip/generated/hip_search_executor.h"',

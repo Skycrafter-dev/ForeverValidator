@@ -178,6 +178,11 @@ __device__ inline void OnTriggerContact(
                         BlockRaceRole::None)) {
         return;
     }
+#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
+    // (the present kernel makes such a tick: core/cuda_search_core.cuh)
+    candidate.race.player.eventPrepared = true;
+    return;
+#endif
     candidate.race.preparedEventTimeMs =
             candidate.world.tickTimeMs;
     candidate.race.player.eventPrepared = true;
