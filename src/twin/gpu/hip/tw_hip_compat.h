@@ -60,6 +60,7 @@ __device__ inline void *memset(void *dst, int value, size_t size) { return __bui
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
 #define cudaEventDestroy hipEventDestroy
 #define cudaEventElapsedTime hipEventElapsedTime
+#define cudaErrorNotReady hipErrorNotReady
 #define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
