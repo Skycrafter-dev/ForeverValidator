@@ -458,6 +458,7 @@ __device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::S
 template <typename State>
 __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity, const HipPackedStaticConfigurationHeader *configuration, State &state, HipCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const HipPackedStaticConfigurationHeader *whole = nullptr, bool goes = true) {
     if constexpr (!AnyCar) whole = configuration;   // (the wide core: with the water's grid, which may be too large for the constants)
+    Keep(dt);   // (one number: not the choice between two step lengths made anew for every wheel)
     auto &body = state.body; auto &current = body.current; auto &v = state.vehicle; auto &wheels = v.wheels.values;
     const auto &tuning = configuration->tuning; const auto &drive = tuning.gearedDrive;
     constexpr float Epsilon = 1.0e-5f, Threshold = 0.1f;
