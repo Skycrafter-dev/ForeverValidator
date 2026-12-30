@@ -62,6 +62,7 @@ public:
             Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
         nobody = static_cast<std::uint32_t>(2u * count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
+        reached = plan.Reached();
         plan.pieces = {}; plan.flat = {}; plan.names = {}; plan.faces = {};
         plan.maker.pieces = {}; plan.maker.bricks = {};
         Clear();
@@ -96,7 +97,7 @@ public:
 
     // How it is filled (for measurements: other numbers).
     static double Said(const char *name, double usual) { const char *const said = std::getenv(name); return said != nullptr ? std::atof(said) : usual; }
-    static double Ahead() { static const double metres = Said("FOREVERVALIDATOR_CORE_MAP_AHEAD", 48.0); return metres; }
+    static double Ahead() { static const double metres = Said("FOREVERVALIDATOR_CORE_MAP_AHEAD", 16.0); return metres; }
     static double Rings() { static const double rings = Said("FOREVERVALIDATOR_CORE_MAP_RINGS", 1.0); return rings; }
 
     // Before a launch: the blocks that cars asked for in the ones that are over. False: something failed, the table is not to be used any more.
@@ -166,7 +167,7 @@ private:
     DeviceAllocation<nearlist::FillWanted> wantedNow;
     std::array<Poll, Polls> polls;
     std::uint32_t nextPoll = 0u, made = nearlist::FirstBlock, empty = 0u, nobody = 0u, usedNow[2] = {};
-    std::vector<bool> there;
+    std::vector<bool> there, reached;
     std::vector<GmVec3> run;   // the baseline's places, close to each other
     bool full = false, exhausted = false;
     std::uint32_t asked = 0u, renewals = 0u, launches = 0u, renewedAt = 0u;
@@ -179,7 +180,7 @@ private:
     void Clear() {
         made = nearlist::FirstBlock; empty = 0u; full = false; usedNow[0] = usedNow[1] = 0u; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
-        for (std::size_t at = 0u; at < none.size(); ++at) if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock;   // (no car is to wait for it)
+        for (std::size_t at = 0u; at < none.size(); ++at) if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; else if (!reached[at]) { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
         Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
     }
     void Forget() { Do(LaunchMapForget(bricks.Get(), static_cast<std::uint32_t>(bricks.Count()))); }
