@@ -7177,7 +7177,8 @@ struct CudaSearchExecutor::Impl {
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics;
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
-    std::size_t CoreSharedBytes() const { return coreStep > 1u ? nearlist::SharedBytesOf(coreStep) : 0u; }
+    bool coreSmallBlocks = false;   // (before Volta a block has 48 KB of shared memory at the most)
+    std::size_t CoreSharedBytes() const { return coreStep > 1u ? nearlist::SharedBytesOf(coreStep, coreSmallBlocks) : 0u; }
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
     std::uint32_t coreRoot = 0u;
@@ -7277,6 +7278,7 @@ struct CudaSearchExecutor::Impl {
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         std::string ignored;
+        coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
@@ -7768,7 +7770,7 @@ struct CudaSearchExecutor::Impl {
             *warpsOfBlock = most <= 16u * CoreBlockSize ? std::max(1u, most / CoreBlockSize) : 1u;
             blockSize = *warpsOfBlock * CoreBlockSize;
             if (*warpsOfBlock > 1u) {
-                sharedBytes = nearlist::SharedBytesOf(*warpsOfBlock);
+                sharedBytes = nearlist::SharedBytesOf(*warpsOfBlock, properties.major < 7);
                 error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sharedBytes));
             }
         }
