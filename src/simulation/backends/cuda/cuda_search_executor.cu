@@ -5217,22 +5217,86 @@ __device__ void StoreCaptureState(
 }
 
 // The blocks of a batch's candidates, taken one after the other by the
-// launch's blocks, of which the GPU runs all at once. One that a slice's end
-// stops is held by its launch block, which goes on with it in the next slice
-// and takes another once it is over. So every slice fills the GPU, whatever
-// the batch's size; the candidates with the most ticks to run (those that
-// begin first, see StartKeys) are over before the last are taken, which
-// leaves few to run alone in the end; and the scratch memory and the records
-// between two slices are one lane's of the GPU instead of one candidate's.
+// launch's blocks, of which the GPU runs all at once. The candidates that a
+// slice's end stops are put into groups anew for the next one
+// (GroupKey), whose first launch blocks go on with them; the others, and
+// each that is done with its own, take the next. So every slice fills the
+// GPU, whatever the batch's size; the candidates with the most ticks to run
+// (those that begin first, see StartKeys) are over before the last are taken,
+// which leaves few to run alone in the end; and the scratch memory and the
+// records between two slices are one lane's of the GPU instead of one
+// candidate's.
 struct CandidatePool {
     // how many were taken
     std::uint32_t *taken = nullptr;
-    // of each launch block: the one it holds, plus 1 (0: none)
-    std::uint32_t *held = nullptr;
     // (0: no pool, each block of the launch has its own)
     std::uint32_t blocks = 0u;
     std::uint32_t resumeStride = 0u;
+    // Whose record each worker goes on with (UINT32_MAX: none), and the lane
+    // that each record is of.
+    const std::uint32_t *order = nullptr;
+    const std::uint32_t *lanes = nullptr;
+    // For the next slice: the records, their lanes and keys (UINT32_MAX: no
+    // record).
+    std::uint32_t *nextWords = nullptr;
+    std::uint32_t *nextLanes = nullptr;
+    std::uint32_t *nextKeys = nullptr;
 };
+
+// The order that groups of 32 are made in between two slices: cars that take
+// the same number of steps in a tick, and are near each other. They meet the
+// same ground, so that what one of the 32 has to do most others have too.
+// It changes no result.
+__device__ std::uint32_t GroupKey(const CudaCandidatePhysicsState &state) {
+    const auto &body = state.body.current;
+    const auto length = [](const GmVec3 &v) {
+        return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    };
+    const float steps = (length(body.linearSpeed) + length(body.angularSpeed)) *
+            0.01f / state.body.parameters.maxStepDistance;
+    // (also for one that is nowhere)
+    std::uint32_t key = steps > 0.0f
+            ? (steps < 14.0f ? static_cast<std::uint32_t>(steps) : 14u) : 0u;
+    // in eighths of a metre, bit by bit in turn; places 2 km apart are one
+    const auto place = [](float value) {
+        const float eighths = value * 8.0f;
+        return eighths > -1e9f && eighths < 1e9f
+                ? static_cast<std::uint32_t>(
+                          static_cast<std::int32_t>(eighths)) : 0u;
+    };
+    const std::uint32_t x = place(body.position.x);
+    const std::uint32_t z = place(body.position.z);
+    for (std::uint32_t bit = 14u; bit-- != 0u;) {
+        key = key << 2u | (x >> bit & 1u) << 1u | (z >> bit & 1u);
+    }
+    return key;
+}
+
+#if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS)
+// Every worker's record in the order of the keys, by counting those before
+// it: at most so many together, so that a large GPU does not count for long.
+constexpr std::uint32_t GroupTogether = 512u * 32u;
+__global__ void GroupLanesKernel(
+        const std::uint32_t *__restrict__ keys,
+        std::uint32_t laneCount,
+        std::uint32_t *__restrict__ order) {
+    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= laneCount) return;
+    const std::uint32_t key = keys[lane];
+    if (key == UINT32_MAX) return;
+    const std::uint32_t begin = lane / GroupTogether * GroupTogether;
+    const std::uint32_t end = begin + GroupTogether < laneCount
+            ? begin + GroupTogether : laneCount;
+    std::uint32_t before = 0u;
+    for (std::uint32_t other = begin; other < lane; ++other) {
+        before += keys[other] <= key ? 1u : 0u;
+    }
+    for (std::uint32_t other = lane + 1u; other < end; ++other) {
+        before += keys[other] < key ? 1u : 0u;
+    }
+    order[begin + before] = lane;
+}
+#endif
 
 // Every candidate's experimental::TemporalHistory, each in `wordStride` words
 // (none for programs that read only the current and previous tick).
@@ -5321,18 +5385,18 @@ __global__ __launch_bounds__(
     const bool sliced = resumedLaunch || limits.Any();
     // Runs one candidate, whole or within the slice's limits; whether it is
     // to go on in a later slice. The worker (this thread) has the scratch
-    // memory and, with a pool, the record between two slices (without one the
-    // lane has it, which is then the same), and the slot the candidate's
-    // inputs and results.
+    // memory, and the slot the candidate's inputs and results. `from` has the
+    // record of the slice before; without a pool it is the lane's own.
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
     __shared__ std::uint32_t block;
-    // (the block was held from the slice before)
+    // (the block goes on with candidates of the slice before)
     __shared__ std::uint32_t held;
     __shared__ std::uint32_t paused;
     // (a candidate of this block's ran in this launch)
     __shared__ std::uint32_t worked;
-    const auto simulate = [&](const std::uint32_t lane) -> bool {
+    const auto simulate = [&](const std::uint32_t lane,
+                              const std::uint32_t from) -> bool {
     const std::uint32_t slot =
             snapshots.count == 0u ? lane : snapshots.order[lane];
     if (!activeCandidates[slot]) {
@@ -5341,8 +5405,12 @@ __global__ __launch_bounds__(
     // a slice after the candidate's first resumes it where the one before
     // left it
     bool resumed = resumedLaunch;
-    if (pool.blocks != 0u) resumed = held != 0u;
-    if (resumed && resumeWords[worker] == ResumeOver) return false;
+    if (pool.blocks != 0u) {
+        resumed = held != 0u;
+    } else if (resumed && resumeWords[worker] == ResumeOver) {
+        return false;
+    }
+    const bool recordsEnd = sliced && pool.blocks == 0u;
     worked = 1u;
     const std::uint64_t candidateId = firstCandidateId + slot;
     const CudaSearchInputEvent *events =
@@ -5374,7 +5442,7 @@ __global__ __launch_bounds__(
          branchState->vehicle.wheels.count != cuda::facts::WheelCount(branchState->vehicle))) {
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
-        if (sliced) {
+        if (recordsEnd) {
             resumeWords[worker] = ResumeOver;
         }
         return false;
@@ -5439,7 +5507,7 @@ __global__ __launch_bounds__(
                                   static_cast<std::size_t>(snapshot) *
                                           snapshots.recordWords,
                 resumed ? pool.resumeStride : 1u,
-                resumed ? worker : 0u);
+                resumed ? from : 0u);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
@@ -5472,7 +5540,7 @@ __global__ __launch_bounds__(
                 cancellation) != 0u) {
         statuses[slot] = DeviceCandidateStatus::Cancelled;
         candidateBestSamples[slot + 1u] = localBest;
-        if (sliced) resumeWords[worker] = ResumeOver;
+        if (recordsEnd) resumeWords[worker] = ResumeOver;
         return false;
     }
     if (!resumed && finishCheckpointTicks != nullptr) {
@@ -5481,7 +5549,7 @@ __global__ __launch_bounds__(
     auto scripts = cuda::race_scripts::OpenLaunch<Scripted>(
             state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
-    if (sliced) {
+    if (recordsEnd) {
         resumeWords[worker] = ResumeOver;
     }
     bool paused = false;
@@ -5874,12 +5942,19 @@ __global__ __launch_bounds__(
         }
     }
     if (paused) {
-        ResumeRecord<true> record(resumeWords, pool.resumeStride, worker);
+        ResumeRecord<true> record(
+                pool.blocks != 0u ? pool.nextWords : resumeWords,
+                pool.resumeStride, worker);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
                 evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
-        resumeWords[worker] = ResumePaused;
+        if (pool.blocks != 0u) {
+            pool.nextLanes[worker] = lane;
+            pool.nextKeys[worker] = GroupKey(state);
+        } else {
+            resumeWords[worker] = ResumePaused;
+        }
         return true;
     }
     if (configuredEvaluator.conditionWindowCount != 0u &&
@@ -5893,14 +5968,15 @@ __global__ __launch_bounds__(
     for (bool first = true;; first = false) {
         if (threadIdx.x == 0u) {
             if (first) worked = 0u;
+            if (first) held = 0u;
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
             } else if (!first && paused != 0u) {
                 *running = 1u;
                 block = UINT32_MAX;
-            } else if (first && pool.held[blockIdx.x] != 0u) {
-                block = pool.held[blockIdx.x] - 1u;
+            } else if (first && pool.order[worker] != UINT32_MAX) {
+                block = blockIdx.x;
                 held = 1u;
             } else {
                 held = 0u;
@@ -5919,14 +5995,18 @@ __global__ __launch_bounds__(
                     }
                 }
                 if (over || block >= pool.blocks) block = UINT32_MAX;
-                pool.held[blockIdx.x] = block + 1u;
             }
             paused = 0u;
         }
         __syncthreads();
         if (block == UINT32_MAX) return;
-        const std::uint32_t lane = block * blockDim.x + threadIdx.x;
-        if (lane < candidateCount && simulate(lane)) paused = 1u;
+        std::uint32_t lane = block * blockDim.x + threadIdx.x;
+        std::uint32_t from = worker;
+        if (held != 0u) {
+            from = pool.order[worker];
+            lane = from != UINT32_MAX ? pool.lanes[from] : UINT32_MAX;
+        }
+        if (lane < candidateCount && simulate(lane, from)) paused = 1u;
         __syncthreads();
     }
 }
@@ -6789,9 +6869,10 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t snapshotInterval = 0u;
     std::uint32_t lastStartTick = 0u;
     // How many candidates have scratch memory at once (ScratchLanes), and
-    // CandidatePool's count and what its launch blocks hold.
+    // CandidatePool's count and lists: the lanes twice, the order, the keys.
     std::uint32_t scratchLanes = 0u;
     DeviceAllocation<std::uint32_t> poolTaken;
+    DeviceAllocation<std::uint32_t> poolLanes;
     DeviceAllocation<DeviceSample> reducedBest;
     DeviceAllocation<ChunkBest> chunkBests;
     DeviceAllocation<cuda::collision::CudaCollisionSearchTile>
@@ -6900,6 +6981,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(snapshotWords);
         ADD_BYTES(snapshotRunning);
         ADD_BYTES(poolTaken);
+        ADD_BYTES(poolLanes);
         ADD_BYTES(reducedBest);
         ADD_BYTES(chunkBests);
         ADD_BYTES(collisionScratch);
@@ -7173,12 +7255,13 @@ struct CudaSearchExecutor::Impl {
         return limits;
     }
 
-    // The words of simulationResume for this many lanes.
+    // The words of simulationResume for this many lanes: the records that a
+    // slice reads, and those it writes.
     std::size_t SimulationResumeSlots(std::size_t lanes) const {
         if (!Sliced()) {
             return 0u;
         }
-        return lanes *
+        return 2u * lanes *
                 (SimulatesStunts()
                          ? SimulationResumeWords<CudaSearchStuntState>()
                          : SimulationResumeWords<CudaCandidatePhysicsState>());
@@ -7447,6 +7530,7 @@ struct CudaSearchExecutor::Impl {
         DeviceAllocation<std::uint32_t> nextMeshCellScratch;
         DeviceAllocation<std::uint16_t> nextResponseOrderScratch;
         DeviceAllocation<std::uint32_t> nextSimulationResume;
+        DeviceAllocation<std::uint32_t> nextPoolLanes;
         DeviceAllocation<std::uint32_t> nextScriptWords;
         DeviceAllocation<std::uint64_t> nextTemporalHistories;
         if (!nextCandidateBestSamples.Allocate(winnerSlots) ||
@@ -7506,6 +7590,7 @@ struct CudaSearchExecutor::Impl {
             !nextMeshCellScratch.Allocate(meshCellSlots) ||
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
+            !nextPoolLanes.Allocate(4u * static_cast<std::size_t>(lanes)) ||
             !nextSimulationResume.Allocate(
                     newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
             !nextTemporalHistories.Allocate(candidates * TemporalWords()) ||
@@ -7560,6 +7645,7 @@ struct CudaSearchExecutor::Impl {
             responseOrderScratch =
                     std::move(nextResponseOrderScratch);
             simulationResume = std::move(nextSimulationResume);
+            poolLanes = std::move(nextPoolLanes);
         }
         scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
@@ -7746,6 +7832,31 @@ struct CudaSearchExecutor::Impl {
         CandidatePool pool;
         BaselineSnapshots snapshots;
     };
+
+    // Before a batch's slice of that number: its groups of candidates, and
+    // where it reads the records of the one before and writes its own.
+    void GroupLanes(SimulationLaunch &launch, std::uint32_t slice) {
+        const std::size_t lanes = scratchLanes;
+        std::uint32_t *order = poolLanes.Get() + 2u * lanes;
+        std::uint32_t *keys = poolLanes.Get() + 3u * lanes;
+        const std::size_t before = slice & 1u;
+        const std::size_t after = 1u - before;
+        cudaMemsetAsync(order, 0xff, lanes * sizeof(std::uint32_t));
+        if (slice != 0u) {
+            GroupLanesKernel
+                    <<<(scratchLanes - 1u) / GenerationBlockSize + 1u,
+                       GenerationBlockSize>>>(keys, scratchLanes, order);
+        }
+        cudaMemsetAsync(keys, 0xff, lanes * sizeof(std::uint32_t));
+        const std::size_t recordWords =
+                Sliced() ? lanes * SimulationRecordWords() : 0u;
+        launch.resumeWords = simulationResume.Get() + before * recordWords;
+        launch.pool.nextWords = simulationResume.Get() + after * recordWords;
+        launch.pool.order = order;
+        launch.pool.lanes = poolLanes.Get() + before * lanes;
+        launch.pool.nextLanes = poolLanes.Get() + after * lanes;
+        launch.pool.nextKeys = keys;
+    }
 
     cudaError_t LaunchSimulation(const SimulationLaunch &launch,
                                  bool resumed,
@@ -8256,7 +8367,6 @@ struct CudaSearchExecutor::Impl {
         error = cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
         if (pooled) {
             simulation.pool.taken = poolTaken.Get();
-            simulation.pool.held = poolTaken.Get() + 1u;
             simulation.pool.blocks = simulationBlocks;
         }
         if (recording && error == cudaSuccess) {
@@ -8270,9 +8380,13 @@ struct CudaSearchExecutor::Impl {
                     CudaFailure("preparing the CUDA simulation", error);
             return result;
         }
+        std::uint32_t slices = 0u;
         const auto launchSimulation = [&](bool resumed,
                                           const SliceLimits &limits,
                                           std::uint32_t *running) {
+            if (pooled) {
+                GroupLanes(simulation, slices++);
+            }
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
@@ -9527,7 +9641,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->startKeys.Allocate(candidates) ||
             !impl->startCounts.Allocate(StartKeys::MostBins + 1u) ||
             !impl->batchTally.Allocate(1u) ||
-            !impl->poolTaken.Allocate(1u + impl->ResidentBlocks()) ||
+            !impl->poolTaken.Allocate(1u) ||
             !impl->reducedBest.Allocate(1u) ||
             !impl->chunkBests.Allocate((candidates - 1u) / ChunkSize + 1u) ||
             !impl->collisionScratch.Allocate(collisionTileSlots) ||
@@ -9537,6 +9651,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->meshRangeScratch.Allocate(meshRangeSlots) ||
             !impl->meshCellScratch.Allocate(meshCellSlots) ||
             !impl->responseOrderScratch.Allocate(collisionSlots) ||
+            !impl->poolLanes.Allocate(4u * lanes) ||
             !impl->simulationResume.Allocate(
                     impl->SimulationResumeSlots(lanes)) ||
             !impl->temporalHistories.Allocate(candidates * impl->TemporalWords()) ||
