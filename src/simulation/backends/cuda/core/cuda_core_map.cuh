@@ -29,23 +29,24 @@ class CoreMap {
 public:
     static constexpr std::uint32_t Batch = 256u, Polls = 3u, FirstRoom = 1024u;
     static constexpr std::size_t MostBytes = std::size_t{512} << 20, MostPlaces = std::size_t{1} << 24;
+    static constexpr double PieceBytes = 480.0;   // (of a piece in all that is made of it at the beginning: 'fixed')
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
     bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
-        const double aside = path.size() > 1u ? 64.0 : 600.0;
-        double region[6] = {1.0e30, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30};
-        for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const double v = a == 0 ? at.x : a == 1 ? at.y : at.z, more = a == 1 ? 60.0 : aside; region[a] = std::min(region[a], v - more); region[3 + a] = std::max(region[3 + a], v + more); }
-        double all = 1.0;
-        for (int a = 0; a < 3; ++a) {
-            if (!(region[a] >= -1.0e6) || !(region[3 + a] <= 1.0e6)) return false;
-            region[a] = std::floor(region[a] / nearlist::BlockSize) * nearlist::BlockSize; region[3 + a] = std::ceil(region[3 + a] / nearlist::BlockSize) * nearlist::BlockSize; all *= (region[3 + a] - region[a]) / nearlist::BlockSize;
+        std::size_t available = 0u, total = 0u;
+        if (cudaMemGetInfo(&available, &total) != cudaSuccess || path.empty()) return false;
+        limit = std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u);
+        // All of the map, or as wide a part of it round the run as takes no more than a third of the memory.
+        const nearlist::MapAround around(scene, near);
+        const double most = path.size() > 1u ? Said("FOREVERVALIDATOR_CORE_MAP_ASIDE", 1.0e6) : 600.0; double region[6]; bool found = false;
+        for (const double aside : {1.0e6, 256.0, 128.0, 64.0}) {
+            const std::size_t its = around.Region(path, std::min(aside, most), region); double all = 1.0; bool sane = true;
+            for (int a = 0; a < 3; ++a) { sane = sane && region[a] >= -1.0e6 && region[3 + a] <= 1.0e6; all *= (region[3 + a] - region[a]) / nearlist::BlockSize; }
+            if (sane && all <= double(MostPlaces) && all * 4.0 + double(its) * PieceBytes <= double(limit) / 3.0) { found = true; break; }
         }
-        if (all > double(MostPlaces)) return false;
+        if (!found) return false;
         plan.Prepare(scene, near, car, region);
         if (!plan.good || plan.pieces.empty() || plan.pieces.size() >= std::size_t{1} << 23) return false;
-        std::size_t available = 0u, total = 0u;
-        if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
-        limit = std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u);
         const std::size_t count = plan.pieces.size(), places = Places();
         if (!pieces.Allocate(count) || !flat.Allocate(count + 1u) || !named.Allocate(2u * count + 2u) || !faces.Allocate(2u * count + 2u) || !bricks.Allocate(places) || !used.Allocate(2u) || !wanted.Allocate(1u + nearlist::WantedMost) || !slots.Allocate(std::size_t{1} << 17) ||
             !others.Allocate(std::size_t{Batch} * nearlist::CellsOfBlock) || !wantedNow.Allocate(Batch) || !candidatesNow.Allocate(std::size_t{Batch} * nearlist::MostCandidates)) return false;
@@ -62,7 +63,7 @@ public:
             Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
         nobody = static_cast<std::uint32_t>(2u * count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
-        reached = plan.Reached();
+        reached = plan.Reached(); plan.Rims(around.surfaces, reached);
         plan.pieces = {}; plan.flat = {}; plan.names = {}; plan.faces = {};
         plan.maker.pieces = {}; plan.maker.bricks = {};
         Clear();
@@ -180,7 +181,7 @@ private:
     void Clear() {
         made = nearlist::FirstBlock; empty = 0u; full = false; usedNow[0] = usedNow[1] = 0u; there.assign(Places(), false);
         std::vector<std::uint32_t> none(Places(), 0u);
-        for (std::size_t at = 0u; at < none.size(); ++at) if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; else if (!reached[at]) { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
+        for (std::size_t at = 0u; at < none.size(); ++at) if (reached[at]) { if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock; } else { none[at] = nearlist::EmptyBlock; there[at] = true; ++empty; }   // (no car is to wait for these)
         Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
     }
     void Forget() { Do(LaunchMapForget(bricks.Get(), static_cast<std::uint32_t>(bricks.Count()))); }

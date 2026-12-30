@@ -139,6 +139,43 @@ struct FillKey {
     }
 };
 
+// What there is of a map, to choose from it the part that its table is for: the boxes of all surfaces and of all triangles, in the world.
+struct MapAround {
+    struct Box { float low[3], high[3]; };
+    std::vector<Box> surfaces, triangles;
+    MapAround(const void *packed, const Built &near) {
+        if (!near.good || near.root == NoNode) return;
+        const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(static_cast<const char *>(packed) + h.surfacePlaces.offset);
+        const auto *all = reinterpret_cast<const Piece *>(near.nodes.data());
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> todo{{near.root, NoSurface}};
+        while (!todo.empty()) {
+            const auto [at, of] = todo.back(); todo.pop_back(); const Node &node = near.nodes[at];
+            for (int k = 0; k < 8; ++k) {
+                const std::uint32_t child = node.child[k]; if (child == NoNode) continue;
+                const std::uint32_t surface = of == NoSurface ? node.surface[k] : of;
+                if (of == NoSurface && surface != NoSurface) surfaces.push_back({{node.lowX[k], node.lowY[k], node.lowZ[k]}, {node.highX[k], node.highY[k], node.highZ[k]}});
+                if ((child & LeafBit) == 0u) { todo.push_back({child, surface}); continue; }
+                const Piece &p = all[child & ~LeafBit]; const GmIso4 &w = places[surface].localToWorld; const auto &r = w.rotation; Box b{{1.0e30f, 1.0e30f, 1.0e30f}, {-1.0e30f, -1.0e30f, -1.0e30f}};
+                for (const GmVec3 &v : p.corners) { const float c[3] = {r.basisX.x * v.x + r.basisY.x * v.y + r.basisZ.x * v.z + w.translation.x, r.basisX.y * v.x + r.basisY.y * v.y + r.basisZ.y * v.z + w.translation.y, r.basisX.z * v.x + r.basisY.z * v.y + r.basisZ.z * v.z + w.translation.z}; for (int a = 0; a < 3; ++a) { b.low[a] = std::min(b.low[a], c[a]); b.high[a] = std::max(b.high[a], c[a]); } }
+                triangles.push_back(b);
+            }
+        }
+    }
+    static bool Wide(const Box &b) { double d = 0.0; for (int a = 0; a < 3; ++a) d += (double(b.high[a]) - b.low[a]) * (double(b.high[a]) - b.low[a]); return !(d < 400.0 * 400.0); }   // (as TableMaker::Prepare)
+    // The part 'aside' round the path (or all there is, if that is less), in whole blocks: the path with 24 m round it, and round the outermost triangles enough that nothing reaches the rim (TableMaker::Aside and a block). How many triangles are in it.
+    std::size_t Region(const std::vector<GmVec3> &path, double aside, double (&region)[6]) const {
+        double from[6] = {1.0e30, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30}, map[6] = {1.0e30, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30};
+        for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const double v = a == 0 ? at.x : a == 1 ? at.y : at.z; from[a] = std::min(from[a], v); from[3 + a] = std::max(from[3 + a], v); }
+        for (const Box &b : triangles) if (!Wide(b)) for (int a = 0; a < 3; ++a) { map[a] = std::min(map[a], double(b.low[a])); map[3 + a] = std::max(map[3 + a], double(b.high[a])); }
+        for (int a = 0; a < 3; ++a) {
+            const double low = std::min(from[a] - 24.0, std::max(from[a] - aside, map[a] - TableMaker::Aside - 2.0 * BlockSize)), high = std::max(from[3 + a] + 24.0, std::min(from[3 + a] + aside, map[3 + a] + TableMaker::Aside + 2.0 * BlockSize));
+            region[a] = std::floor(low / BlockSize) * BlockSize; region[3 + a] = std::ceil(high / BlockSize) * BlockSize;
+        }
+        std::size_t count = 0u; for (const Box &b : triangles) { bool out = false; for (int a = 0; a < 3; ++a) out = out || b.low[a] > region[3 + a] + TableMaker::Aside || b.high[a] < region[a] - TableMaker::Aside; count += out ? 0u : 1u; }
+        return count;
+    }
+};
+
 // The host's part: the pieces round the run, and which of them reach a block.
 struct MapFillPlan {
     TableMaker maker;   // (its pieces, index and reaches; its own cells stay empty)
@@ -192,6 +229,25 @@ struct MapFillPlan {
     }
     void Place(std::uint32_t at, std::int32_t (&xyz)[3]) const { const auto &s = maker.table.size; xyz[0] = std::int32_t(at % s[0]); xyz[1] = std::int32_t(at / s[0] % s[1]); xyz[2] = std::int32_t(at / s[0] / s[1]); }
     bool Rim(std::uint32_t at) const { std::int32_t p[3]; Place(at, p); const auto &s = maker.table.size; for (int a = 0; a < 3; ++a) if (p[a] <= 0 || p[a] + 1 >= std::int32_t(s[a])) return true; return false; }
+    // The places at the rim stand for all that is outside of the region behind them, too (LookUp). Those behind which nothing is, no surface's box within TableMaker::Aside, are as good as empty: a car that has left the map goes on there.
+    // The box is what the exact path asks first, and Aside is more than a car reaches from any of its points. At 0 of x and z all is refused: there is what is no number, too (a height that is none, LookUp sees itself).
+    void Rims(const std::vector<MapAround::Box> &surfaces, std::vector<bool> &reached) const {
+        const MapTable &t = maker.table; const auto &size = t.size;
+        const auto mark = [&](std::int64_t x, std::int64_t y, std::int64_t z) { reached[std::size_t(x) + size[0] * (std::size_t(y) + std::size_t(size[1]) * std::size_t(z))] = true; };
+        for (std::int64_t y = 0; y < size[1]; ++y) { for (std::int64_t z = 0; z < size[2]; ++z) mark(0, y, z); for (std::int64_t x = 0; x < size[0]; ++x) mark(x, y, 0); }
+        for (const MapAround::Box &b : surfaces) {
+            std::int64_t l[3], h[3];
+            for (int a = 0; a < 3; ++a) {
+                const double most = double(size[a]) - 1.0, from = std::floor((b.low[a] - TableMaker::Aside - t.origin[a]) / BlockSize - 1.0e-3), to = std::floor((b.high[a] + TableMaker::Aside - t.origin[a]) / BlockSize + 1.0e-3);
+                l[a] = !(from > 0.0) ? 0 : std::int64_t(std::min(from, most)); h[a] = !(to < most) ? std::int64_t(most) : std::int64_t(std::max(to, 0.0));
+            }
+            for (std::int64_t z = l[2]; z <= h[2]; ++z) for (std::int64_t y = l[1]; y <= h[1]; ++y) {
+                if (z == 0 || z + 1 == size[2] || y == 0 || y + 1 == size[1]) { for (std::int64_t x = l[0]; x <= h[0]; ++x) mark(x, y, z); continue; }
+                if (l[0] == 0) mark(0, y, z);
+                if (h[0] + 1 == size[0]) mark(h[0], y, z);
+            }
+        }
+    }
     // The blocks that a piece reaches (as Candidates says it): all others are empty, and that is known without asking for them one by one.
     std::vector<bool> Reached() const {
         const auto &size = maker.table.size; std::vector<bool> reached(std::size_t(size[0]) * size[1] * size[2], false);

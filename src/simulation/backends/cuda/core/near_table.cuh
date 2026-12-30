@@ -82,17 +82,18 @@ struct TableSearch : Search {
     struct Cells { std::uint32_t wheel[4], body; float from[3]; bool waits; };   // (from: where the boxes of the body's block are counted from; waits: a block is not there yet)
     __device__ __forceinline__ bool LookUp(const MapTable &m, const GmIso4 &pose, const float (&wheelY)[4], bool turn, Cells &cells) const {
         const GmMat3 &r = pose.rotation; const GmVec3 &t = pose.translation;
-        std::uint32_t block[5], in[5], place[5];
+        std::uint32_t block[5], in[5], place[5]; float height = 0.0f;
 #pragma unroll
         for (std::uint32_t h = 0u; h < 5u; ++h) {
             const float cx = h < 4u ? car.hot.x[h & 3u] : m.middle[0], cy = h < 4u ? wheelY[h & 3u] : m.middle[1], cz = h < 4u ? car.hot.z[h & 3u] : m.middle[2];
             const float per = static_cast<float>(1u << (h < 4u ? WheelBits : BodyBits)) / BlockSize;
-            const auto axis = [&](float x, float y, float z, float at, float origin, std::uint32_t size) {   // (what is outside, or no number, falls into a block at the rim, which is never filled)
-                const float g = (fmaf(cz, z, fmaf(cy, y, fmaf(cx, x, at))) - origin) * per;
+            float its = 0.0f;
+            const auto axis = [&](float x, float y, float z, float at, float origin, std::uint32_t size) {   // (what is outside falls into a block at the rim, which is empty or never filled; no number is 0, and at 0 of x and z nothing is known: MapFillPlan::Rims)
+                const float g = (fmaf(cz, z, fmaf(cy, y, fmaf(cx, x, at))) - origin) * per; its = g;
                 const std::uint32_t c = static_cast<std::uint32_t>(fmaxf(g, 0.0f)), most = (size << (h < 4u ? WheelBits : BodyBits)) - 1u;
                 return c < most ? c : most;
             };
-            const std::uint32_t x = axis(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, m.origin[0], m.size[0]), y = axis(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, m.origin[1], m.size[1]), z = axis(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, m.origin[2], m.size[2]);
+            const std::uint32_t x = axis(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, m.origin[0], m.size[0]), y = axis(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, m.origin[1], m.size[1]); if (h == 4u) height = its; const std::uint32_t z = axis(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, m.origin[2], m.size[2]);
             const std::uint32_t bits = h < 4u ? WheelBits : BodyBits, low = (1u << bits) - 1u;
             place[h] = (x >> bits) + m.size[0] * ((y >> bits) + m.size[1] * (z >> bits));
             in[h] = (x & low) | (y & low) << bits | (z & low) << 2u * bits;
@@ -132,7 +133,7 @@ struct TableSearch : Search {
                 if (slot < WantedMost) m.wanted[1u + slot] = place[h];
             }
         }
-        const bool known = (most < TooMany << 24u) & ((cells.wheel[0] >> 24u) + (cells.wheel[1] >> 24u) + (cells.wheel[2] >> 24u) + (cells.wheel[3] >> 24u) <= MostWheels);   // (more of the wheels' pieces than there is room for at once: the other way)
+        const bool known = (most < TooMany << 24u) & (height == height) & ((cells.wheel[0] >> 24u) + (cells.wheel[1] >> 24u) + (cells.wheel[2] >> 24u) + (cells.wheel[3] >> 24u) <= MostWheels);   // (more of the wheels' pieces than there is room for at once: the other way)
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
         if (turn) ++(known ? byTable : byLists);
 #endif

@@ -118,6 +118,7 @@ struct TableMaker {
         }
         if (!(low.x <= high.x)) return;
         for (const double v : {low.x, low.y, low.z, high.x, high.y, high.z}) most = std::fmax(most, std::fabs(v));
+        if (region != nullptr) for (int a = 0; a < 6; ++a) most = std::fmax(most, std::fabs(region[a]));   // (there are cars on a floor under the whole world, too)
         // (what floats can be off by, u = 2^-24, where a shape's place is taken against a plane: n . t, three products and two sums, 3 u |n| |t|, less n . point, rounded once and once more, and |t| <= 1.74 'most': together less than 9 u 'most'. A place in the world itself: 5 u 'most', and the boxes' steps.)
         added = 9.0 * 5.97e-8 * (most + 10.0); slack = 0.002 + 1.0e-6 * most;
         const double lows[3] = {low.x, low.y, low.z}, highs[3] = {high.x, high.y, high.z}; std::uint64_t number = 1u;
