@@ -185,20 +185,21 @@ struct Lane {
         const race_scripts::NoRaceScripts scripts{};
 #endif
         auto &body = state.body;
-        if (left != 0u && !held) {
+        const bool goes = left != 0u && !held;   // (asked within the forces and the response, so that the warp's lanes part at one place there and not at two)
+        {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = nl::MoveAnyCar(state, Numbers(scripts), kept, step, left == substeps);
+            const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, left == substeps);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
-                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
+            const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
+                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole, goes);
 #else
-            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, nullptr, nullptr, goes);
 #endif
             if (!moved) {
                 left = 0u; has = false; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
-                look(state);
+                if (goes) look(state);
             }
         }
         __syncthreads();
@@ -228,18 +229,22 @@ struct Lane {
                 }
             }
 #endif
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_WIDE)
+        if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = false; why = ResponseLeaves; }
+        // (a finish: the present kernel keeps what its refinement needs)
+        else if (finishes && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
+#else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
-#elif defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+#else   // (race clips change the car's numbers: from the car as it is)
             const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
-#else
-            const nl::Answer &its = answer;
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = false; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
         }
+#endif
         __syncwarp();
         if (answers && left != 0u) {
             dynamics::PostCollision<true>(body, touches);

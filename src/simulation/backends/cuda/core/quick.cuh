@@ -46,4 +46,10 @@ __device__ __forceinline__ float DivideBy(float left, float right, float inverse
 }
 __device__ __forceinline__ float Divide(float left, float right) { return DivideBy(left, right, Inverse(right)); }
 }  // namespace quick
+// The compiler takes this for a number that it does not know: it keeps it instead of working it out again wherever it is used.
+__device__ __forceinline__ void Keep([[maybe_unused]] float &number) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+f"(number));
+#endif
+}
 }  // namespace nearlist
