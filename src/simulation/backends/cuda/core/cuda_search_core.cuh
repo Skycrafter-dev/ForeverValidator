@@ -101,28 +101,30 @@ __device__ __forceinline__ void CopyQuads(const std::uint32_t *from, std::uint32
 #pragma unroll 1
     for (; q < quads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(from)[q];
 }
-constexpr bool LoadedWith(std::uint32_t first, std::uint32_t quad) { return quad >= first && quad < first + LoadsTogether; }
+// (of a state's quads about half are wanted)
+constexpr std::uint32_t QuadsTogether = 2u * LoadsTogether;
+constexpr bool LoadedWith(std::uint32_t first, std::uint32_t quad) { return quad >= first && quad < first + QuadsTogether; }
 // Of a record the quads that are a car's own.
 template <std::uint32_t First>
 __device__ __forceinline__ void CopyOwnQuads(const std::uint32_t *from, std::uint32_t *to) {
-    uint4 quads[LoadsTogether];
-#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(from)[index];
+    uint4 quads[QuadsTogether];
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) quads[(index) % QuadsTogether] = reinterpret_cast<const uint4 *>(from)[index];
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
-#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = quads[(index) % LoadsTogether];
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = quads[(index) % QuadsTogether];
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
-    if constexpr (First + LoadsTogether < CoreStateQuads) CopyOwnQuads<First + LoadsTogether>(from, to);
+    if constexpr (First + QuadsTogether < CoreStateQuads) CopyOwnQuads<First + QuadsTogether>(from, to);
 }
 // The members in the quads First, First + 1, ...
 template <std::uint32_t First>
 __device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const std::uint32_t *rest, CudaCandidatePhysicsState &s) {
-    uint4 quads[LoadsTogether];
+    uint4 quads[QuadsTogether];
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
-#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(its)[index];
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % QuadsTogether] = reinterpret_cast<const uint4 *>(its)[index];
 #else
-#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % QuadsTogether] = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
 #endif
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
-    const auto loaded = [&](std::uint32_t offset) { return Component(quads[(8u + offset) / 16u % LoadsTogether], (2u + offset / 4u) & 3u); };
+    const auto loaded = [&](std::uint32_t offset) { return Component(quads[(8u + offset) / 16u % QuadsTogether], (2u + offset / 4u) & 3u); };
     const auto load = [&](auto &member, std::uint32_t offset) {
         using T = std::remove_reference_t<decltype(member)>;
         if constexpr (sizeof(T) == 8u) { const std::uint64_t v = loaded(offset) | std::uint64_t(loaded(offset + 4u)) << 32u; member = static_cast<T>(v); }
@@ -138,7 +140,7 @@ __device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const st
 #define CORE_NEED(offset, member) if constexpr (LoadedWith(First, (8u + offset) / 16u)) load(s.member, offset);
 #endif
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
-    if constexpr (First + LoadsTogether < CoreStateQuads) LoadCoreQuads<First + LoadsTogether>(its, rest, s);
+    if constexpr (First + QuadsTogether < CoreStateQuads) LoadCoreQuads<First + QuadsTogether>(its, rest, s);
 }
 template <bool Saving>
 __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidatePhysicsState &s, const std::uint32_t *rest = nullptr) {
