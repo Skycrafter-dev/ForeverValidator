@@ -203,21 +203,24 @@ private:
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     }
     void Launch(const std::vector<nearlist::FillWanted> &now, const std::vector<std::uint32_t> &candidates) {
-        // (room for what so many blocks may hold; if it is not enough, the lists that don't fit say TooMany)
-        static_cast<void>(Room(named, std::size_t{usedNow[0]} + now.size() * 4096u, usedNow[0], std::size_t{1} << 24));
-        static_cast<void>(Room(bodyList, 4u * std::size_t{usedNow[1]} + now.size() * 1024u, 4u * std::size_t{usedNow[1]}, std::size_t{1} << 26));
         Do(cudaMemcpy(wantedNow.Get(), now.data(), now.size() * sizeof(nearlist::FillWanted), cudaMemcpyHostToDevice));
         if (!candidates.empty()) Do(cudaMemcpy(candidatesNow.Get(), candidates.data(), candidates.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
-        Do(cudaMemsetAsync(slots.Get(), 0, slots.Bytes()));
         nearlist::FillArguments a{};
-        a.pieces = pieces.Get(); a.names = named.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.bodyList = bodyList.Get(); a.named = named.Get(); a.used = used.Get();
-        a.mostNamed = static_cast<std::uint32_t>(named.Count()); a.mostBodies = static_cast<std::uint32_t>(bodyList.Count() / 4u); a.nobody = firstNamed - 2u;
+        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = firstNamed - 2u;
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
         a.slots = slots.Get(); a.slotMask = static_cast<std::uint32_t>(slots.Count() - 1u); a.others = others.Get();
-        if (error == cudaSuccess) Do(LaunchMapFill(a));
-        if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
-        if (usedNow[0] > a.mostNamed || usedNow[1] > a.mostBodies) full = true;
+        const std::uint32_t before[2] = {usedNow[0], usedNow[1]};
+        for (bool again = false;; again = true) {
+            a.names = named.Get(); a.named = named.Get(); a.bodyList = bodyList.Get(); a.mostNamed = static_cast<std::uint32_t>(named.Count()); a.mostBodies = static_cast<std::uint32_t>(bodyList.Count() / 4u);
+            Do(cudaMemsetAsync(slots.Get(), 0, slots.Bytes()));
+            if (error == cudaSuccess) Do(LaunchMapFill(a));
+            if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
+            if (error != cudaSuccess || (usedNow[0] <= a.mostNamed && usedNow[1] <= a.mostBodies)) return;
+            // The lists had no room: once more with what they want, or else those that didn't fit say TooMany.
+            if (again || !Room(named, usedNow[0], before[0], std::size_t{1} << 24) || !Room(bodyList, 4u * std::size_t{usedNow[1]}, 4u * std::size_t{before[1]}, std::size_t{1} << 26)) { full = true; return; }
+            Do(cudaMemcpy(used.Get(), before, sizeof before, cudaMemcpyHostToDevice));
+        }
     }
 };
 
