@@ -55,8 +55,13 @@ struct Lane {
     CudaCandidatePhysicsState &state;
     Sums &scratch;
     CudaCarKept &kept;
+    // (What functions of their own get the address of lies outside: the compiler keeps the rest in registers then, and not all of it in memory.)
+    race::CoreTriggers &triggers;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    ScriptRun &scripts;
+    ReplayScriptInputs &scriptInputs;   // (the tick's)
+#endif
     nl::Mine mine;
-    race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
     // need of each (null: there is one set, and it is in the constant memory).
@@ -65,10 +70,6 @@ struct Lane {
     std::uint32_t clipBodies = 0u;
     const nl::Drive *itsDrive = nullptr;   // (for the tick)
     nl::ClipCar itsClips{};                // (the same if they are in the constant memory: NearMemory::clips)
-#endif
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    ScriptRun scripts;
-    ReplayScriptInputs scriptInputs;   // (the tick's)
 #endif
     std::uint32_t why = 0u;
     // What every round asks, in one word: apart, each is read from the stack again, and the warp waits for each.
@@ -210,7 +211,7 @@ struct Lane {
         {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
+            const bool moved = !goes || nl::MoveAnyhow(state, Numbers(scripts), kept, step, first != 0u);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
             const nl::ClipCars &clips = memory.clips;
             const char *const base = reinterpret_cast<const char *>(&drive);
@@ -223,7 +224,12 @@ struct Lane {
             const auto *const numbers = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(base + header);
             GmVec3 gravity = its.gravity;
             if (clips.table != 0u && numbers->raceClips.gravityVaries != 0u) gravity = state.raceClips.gravity;
-            const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
+            const bool moved = clipDrives != nullptr ? !goes || [&] {
+                CudaCarKept itsKept = kept; const nl::Drive *drives = itsDrive;
+                const bool does = nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, itsKept, drives, step, first != 0u);
+                kept = itsKept; itsDrive = drives;
+                return does;
+            }()
                                                      : nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, clips.table != 0u ? memory.whole + state.raceClips.setup : memory.whole, goes);
 #else
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, nullptr, nullptr, goes);
@@ -275,7 +281,10 @@ struct Lane {
             const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
             const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(base + (clips ? itsClips.answer : static_cast<std::uint32_t>(reinterpret_cast<const char *>(&answer) - base)));
             if (!known) {
-                if (!RespondAnyhow(scene, *Own(configuration), state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
+                nl::Touches itsTouches = touches; CudaCarKept itsKept = kept;
+                const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
+                kept = itsKept;
+                if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
                 else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
             } else
 #endif

@@ -881,6 +881,7 @@ private:
     }
 
     FV_SCRIPT_CALL void Execute();
+    FV_SCRIPT_HD std::uint32_t ExecuteCommon(std::uint32_t left);
     FV_SCRIPT_CALL void ExecuteRare(const ScriptOp &op);
     FV_SCRIPT_HD void CallHost(const ScriptOp &op, std::uint32_t words) {
         host_.Call(*this, op.value, op.second);

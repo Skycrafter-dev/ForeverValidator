@@ -111,11 +111,16 @@ public:
                 rotation.basisX.y, rotation.basisY.y, rotation.basisZ.y,
                 rotation.basisX.z, rotation.basisY.z, rotation.basisZ.z,
                 position.x,        position.y,        position.z};
+        // (all are read before the first is written: a graphics card waits for
+        // them once then)
+        std::uint32_t last[Words];
         for (std::uint32_t word = 0u; word < Words; ++word) {
-            std::uint32_t &last =
-                    Host(host::CarPlaces + 4u * (Words + word));
-            Host(host::CarPlaces + 4u * word) = last;
-            last = forevervalidator::scripts::math::BitsOf(place[word]);
+            last[word] = Host(host::CarPlaces + 4u * (Words + word));
+        }
+        for (std::uint32_t word = 0u; word < Words; ++word) {
+            Host(host::CarPlaces + 4u * word) = last[word];
+            Host(host::CarPlaces + 4u * (Words + word)) =
+                    forevervalidator::scripts::math::BitsOf(place[word]);
         }
     }
 

@@ -614,9 +614,14 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     std::int64_t nextEventTimeMs = 0;
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
-    cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+    cuda::race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     cuda::core::ScriptsAtHand scriptsAtHand;
+    cuda::core::ScriptRun scripts;
+    ReplayScriptInputs scriptInputs;
+    cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers, scripts, scriptInputs};
+#else
+    cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     car.firstConfiguration = whole;
@@ -669,7 +674,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
         flags = (flags & ~3u) | (car.hasNextEvent ? 1u : 0u) | (car.evaluatorReported ? 2u : 0u);
-        MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        CudaSearchInputEvent event = nextEvent; std::uint32_t index = evaluationIndex, bits = flags;   // (copies: what has no address stays in registers)
+        MoveCoreRest<true>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
         if (CoreWide && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsAt + w] = its[CoreStuntsNow + w];
     };
     const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
@@ -715,7 +721,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
-        MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        {
+            CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
+            MoveCoreRest<false>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
+            nextEvent = event; evaluationIndex = index; flags = bits;
+        }
         // (the quads that are not the car's own, and its race)
         const bool partial = !CoreWide && (flags & CorePartial) != 0u;
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;

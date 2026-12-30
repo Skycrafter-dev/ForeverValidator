@@ -363,6 +363,14 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConf
     kept.wheels = left ? 31u | turbos : 0u;
     return true;
 }
+// (What 'kept' is stays in the caller's registers: only a copy has an address.)
+template <typename State>
+__device__ __forceinline__ bool MoveAnyhow(State &state, const CudaPackedStaticConfigurationHeader *configuration, CudaCarKept &kept, float dt, bool newTick) {
+    CudaCarKept its = kept;
+    const bool moved = MoveAnyCar(state, configuration, its, dt, newTick);
+    kept = its;
+    return moved;
+}
 __device__ __noinline__ static std::uint32_t PixelAt(float coordinate, float period, std::uint32_t dimension) { return cfor::FakeContactTextureIndex(coordinate, period, dimension); }
 template <typename State>
 __device__ __noinline__ void TouchTurbo(State &state, const CudaPackedStaticConfigurationHeader *configuration, std::uint32_t tick) { cfor::ProcessTurboContacts(state.vehicle, configuration, tick); }
@@ -542,7 +550,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = goes && car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
                            odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
-        if (!plain) return !goes || MoveAnyCar(state, whole, kept, dt, newTick);
+        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick);
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass
