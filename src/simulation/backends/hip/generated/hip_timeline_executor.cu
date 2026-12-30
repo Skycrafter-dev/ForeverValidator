@@ -24,6 +24,9 @@
 #include "simulation/backends/hip/generated/hip_vehicle_powertrain.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_transitions.cuh"
 #include "simulation/backends/hip/generated/hip_vehicle_wheels.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "simulation/backends/hip/hip_scratch_guard.h"
+#endif
 
 namespace forevervalidator::simulation {
 namespace {
@@ -722,6 +725,18 @@ HipTimelineBatchResult ExecuteHipTimelineBatch(
                 ? HipScriptKernelAs<std::remove_const_t<decltype(unscripted)>>(
                           HipScriptTimelineKernel())
                 : unscripted;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (!hip_scratch::Safe(
+                    {{"timeline", reinterpret_cast<const void *>(execute)},
+                     {"timeline finish refinement",
+                      scripts != nullptr ? HipScriptTimelineFinishKernel()
+                                         : reinterpret_cast<const void *>(
+                                                   RefineFinishTimesKernel<false>)}},
+                    &result.diagnostic)) {
+            result.status = HipTimelineStatus::DeviceFailure;
+            return result;
+        }
+#endif
         hipResult = runToTheEnd([&]() {
             execute<<<blocks, Threads>>>(
                     deviceScene, deviceStaticConfiguration,

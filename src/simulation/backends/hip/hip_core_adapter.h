@@ -4,7 +4,7 @@
 #ifndef FOREVERVALIDATOR_HIP_CORE_ADAPTER_H
 #define FOREVERVALIDATOR_HIP_CORE_ADAPTER_H
 
-#include "simulation/backends/hip/hip_scratch_size.h"
+#include "simulation/backends/hip/hip_scratch_guard.h"
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
