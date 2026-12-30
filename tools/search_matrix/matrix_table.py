@@ -7,8 +7,7 @@
 ratio: simulated ticks per second against the plain search on the first map with a "plain" row, same engine and
 asked batch. window: the same against the plain velocity search in the row's own window (what the kind itself costs,
 without what the place on the map costs). atts: attempts per second against that same window's plain search. A row
-under 0.70 is a cliff (marked *). M ticks/s/TFLOPS uses 19.18 (RTX 5060); --tflops N changes it. --all shows the
-rows' path too.
+under 0.70 is a cliff (marked *). M ticks/s/TFLOPS uses 19.18 (RTX 5060); --tflops N changes it.
 """
 import json, sys
 from collections import defaultdict
