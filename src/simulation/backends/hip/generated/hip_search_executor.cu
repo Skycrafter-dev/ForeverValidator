@@ -7508,7 +7508,7 @@ struct HipSearchExecutor::Impl {
     DeviceAllocation<nearlist::Ground> coreGround;
 #if FOREVERVALIDATOR_CORE_MAP
     // What the map table is made from, until the first launch has asked for one (CoreMapUse), and the one that it got.
-    struct CoreMapSource { std::vector<std::uint64_t> scene; std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
+    struct CoreMapSource { std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
     std::uint32_t coreLaunches = 0u;   // of the batch at hand
@@ -7567,12 +7567,13 @@ struct HipSearchExecutor::Impl {
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         HipPackedSceneHeader head{};
         if (hipMemcpy(&head, configuration.deviceScene, sizeof head, hipMemcpyDeviceToHost) != hipSuccess || head.movers.count != 0u) return refuse("moving blocks");
-        std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
-        if (hipMemcpy(scene.data(), configuration.deviceScene, head.totalSize, hipMemcpyDeviceToHost) != hipSuccess ||
-            hipMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, hipMemcpyDeviceToHost) != hipSuccess) return refuse("copying");
+        std::vector<std::uint64_t> car((packed.totalSize + 7u) / 8u);
+        if (hipMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, hipMemcpyDeviceToHost) != hipSuccess) return refuse("copying");
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
-        const std::shared_ptr<const CoreScene> made = CoreScene::Of(scene);
+        const std::shared_ptr<const CoreScene> made = CoreScene::Of(head, [&](std::vector<std::uint64_t> &words) { return hipMemcpy(words.data(), configuration.deviceScene, head.totalSize, hipMemcpyDeviceToHost) == hipSuccess; });
+        if (made == nullptr) return refuse("copying");
+        const std::vector<std::uint64_t> &scene = made->scene;
         const nearlist::Built &built = made->built;
         coreWide = coreWide || made->skewed;
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
@@ -7647,7 +7648,7 @@ struct HipSearchExecutor::Impl {
         std::uint64_t its[2] = {};
         MixCore(its, &coreConstants->car, sizeof coreConstants->car);
         key.car = its[0] ^ its[1];
-        coreMapSource.reset(new CoreMapSource{std::move(scene), made, key});
+        coreMapSource.reset(new CoreMapSource{made, key});
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -7668,7 +7669,7 @@ struct HipSearchExecutor::Impl {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
-            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->made->built, coreConstants->car, path); });
+            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->made->scene.data(), source->made->built, coreConstants->car, path); });
             if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path, cancelled)) coreMap.Give(true);
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);

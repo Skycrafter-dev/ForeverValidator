@@ -8,18 +8,22 @@ inline void MixCore(std::uint64_t (&hash)[2], const void *data, std::size_t byte
         hash[0] = (hash[0] ^ word) * 0xff51afd7ed558ccdull; hash[0] ^= hash[0] >> 32u; hash[1] = (hash[1] + word + 1u) * 0xd6e8feb86659fd93ull; hash[1] ^= hash[1] >> 29u;
     }
 }
-// The core's scene of a map (MakeScene): the last one is kept, a promoted best's session needs the same.
+// The core's scene of a map (MakeScene), and the map as the card has it: the last one is kept, a promoted best's session needs the same. The header tells them apart: it has a hash of all that the sections hold
+// (nothing moves in the core's maps). The whole of it back from the card and hashed anew was most of what a session's making took.
 struct CoreScene {
-    std::uint64_t hash[2] = {}; std::size_t words = 0u; nearlist::Built built; bool skewed = false;
-    static std::shared_ptr<const CoreScene> Of(const std::vector<std::uint64_t> &scene) {
+    CudaPackedSceneHeader head{}; std::vector<std::uint64_t> scene; std::uint64_t hash[2] = {}; nearlist::Built built; bool skewed = false;
+    // copy(words): all of it from the card, false if that failed (none, then).
+    template <typename Copy>
+    static std::shared_ptr<const CoreScene> Of(const CudaPackedSceneHeader &head, Copy &&copy) {
         static std::mutex mutex; static std::shared_ptr<const CoreScene> last;
-        std::uint64_t hash[2] = {}; MixCore(hash, scene.data(), scene.size() * sizeof(scene[0]));
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            if (last != nullptr && last->hash[0] == hash[0] && last->hash[1] == hash[1] && last->words == scene.size()) return last;
+            if (last != nullptr && std::memcmp(&last->head, &head, sizeof head) == 0) return last;
         }
         const auto made = std::make_shared<CoreScene>();
-        made->hash[0] = hash[0]; made->hash[1] = hash[1]; made->words = scene.size(); made->built = nearlist::MakeScene(scene.data(), &made->skewed);
+        made->head = head; made->scene.resize((head.totalSize + 7u) / 8u);
+        if (!copy(made->scene)) return nullptr;
+        MixCore(made->hash, made->scene.data(), made->scene.size() * sizeof(made->scene[0])); made->built = nearlist::MakeScene(made->scene.data(), &made->skewed);
         const std::lock_guard<std::mutex> lock(mutex);
         last = made;
         return made;
