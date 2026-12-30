@@ -48,6 +48,10 @@ inline float __double2float_rn(double value) {
     return static_cast<float>(value);
 }
 
+struct uint4 {   // (the cards load 16 bytes at a time)
+    std::uint32_t x, y, z, w;
+};
+
 }  // namespace forevervalidator::simulation
 
 #endif
