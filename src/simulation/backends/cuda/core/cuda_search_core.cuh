@@ -72,6 +72,15 @@ template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t B
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
 
+#if defined(CORE_SAYS_SAMPLES)
+// The stand-in for a card on the processor: what lies in an object before a part of it is loaded. Two runs with other values there (FOREVERVALIDATOR_CORE_FILL)
+// have to tell the same.
+inline void CoreFill(void *at, std::size_t size) {
+    static const std::uint32_t fill = std::getenv("FOREVERVALIDATOR_CORE_FILL") != nullptr ? static_cast<std::uint32_t>(std::strtoul(std::getenv("FOREVERVALIDATOR_CORE_FILL"), nullptr, 0)) : 0xe7e7e7e7u;
+    for (std::size_t w = 0u; w < size / 4u; ++w) static_cast<std::uint32_t *>(at)[w] = fill;
+}
+#endif
+
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
 // its: the car's record, 16 bytes aligned; the state is behind its two first words. rest: the record that has the quads which are not its own.
 __device__ __forceinline__ std::uint32_t Component(const uint4 &q, std::uint32_t index) { return index == 0u ? q.x : index == 1u ? q.y : index == 2u ? q.z : q.w; }
@@ -122,7 +131,7 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
-        std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
+        CoreFill(&s, sizeof s);
 #endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
 #define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
@@ -335,7 +344,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         for (std::uint32_t q = 0u; q < CoreStateQuads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(there)[q];
     } else {
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
-        std::memset(to, 0xe7, 16u * CoreStateQuads);
+        CoreFill(to, 16u * CoreStateQuads);
 #endif
 #define CORE_QUAD(index) if constexpr (CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
@@ -574,15 +583,20 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             windowsMet = flags >> 8u & 0xffffu;
         }
         if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) {
-            // (a distance looks at the car's place, the race and the car's kind only: the race and all behind it)
+            // (a distance looks at the car's place, where its wheels are on it, the race and the car's kind only: that, the race and all behind it)
             constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, After = Race + sizeof judged.race / 4u;
 #if defined(CORE_SAYS_SAMPLES)
-            std::memset(static_cast<void *>(&judged), 0xe7, sizeof judged);
+            CoreFill(&judged, sizeof judged);
 #endif
             auto *const to = reinterpret_cast<std::uint32_t *>(&judged);
             if (judgesAll) {
                 cuda::race::LoadWords(words, to, StateWords);
             } else {
+                using Wheel = std::remove_reference_t<decltype(judged.vehicle.wheels.values[0])>;
+                constexpr std::uint32_t Count = offsetof(CudaCandidatePhysicsState, vehicle.wheels.count) / 4u,
+                                        Pose = (offsetof(CudaCandidatePhysicsState, vehicle.wheels.values) + offsetof(Wheel, currentPose)) / 4u;
+                to[Count] = rest[2u + Count];
+                for (std::uint32_t w = 0u; w < 4u; ++w) cuda::race::LoadWords(rest + 2u + Pose + w * sizeof(Wheel) / 4u, to + Pose + w * sizeof(Wheel) / 4u, sizeof(GmIso4) / 4u);
                 cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
