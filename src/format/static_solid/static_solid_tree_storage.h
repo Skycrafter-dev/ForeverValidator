@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <deque>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "format/static_solid/static_solid_archive_identity.h"
@@ -75,4 +76,11 @@ private:
 
     std::deque<TreeRecord> trees;
     std::vector<ChildSlots> childSlots;
+    // By NumberOf: every link of the graph looks for its trees.
+    std::unordered_map<std::uint64_t, u32> firstTreeOfNode;
+
+    static std::uint64_t NumberOf(
+            CGameCtnReplayStaticSolidArchiveNodeIdentity node) {
+        return std::uint64_t{node.ArchiveId()} << 32u | node.ArchiveIndex();
+    }
 };

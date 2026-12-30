@@ -68,6 +68,7 @@ void StaticSolidTreeStorage::ChildSlots::
 void StaticSolidTreeStorage::Clear() {
     trees.clear();
     childSlots.clear();
+    firstTreeOfNode.clear();
 }
 
 int StaticSolidTreeStorage::Allocate(
@@ -89,7 +90,19 @@ int StaticSolidTreeStorage::Allocate(
 int StaticSolidTreeStorage::ConstructTree(
         u32 treeIndex,
         const CGameCtnReplayStaticSolidArchiveNode &node) {
-    return treeIndex < trees.size() ? trees[treeIndex].Construct(node) : 0;
+    if (treeIndex >= trees.size() || !trees[treeIndex].Construct(node)) {
+        return 0;
+    }
+    try {
+        const auto known = firstTreeOfNode.emplace(
+                NumberOf(trees[treeIndex].Node()), treeIndex);
+        if (!known.second) {
+            known.first->second = std::min(known.first->second, treeIndex);
+        }
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    return 1;
 }
 
 int StaticSolidTreeStorage::AllocateChildren(
@@ -154,12 +167,11 @@ StaticSolidTreeStorage::TreeForNode(
 
 u32 StaticSolidTreeStorage::TreeIndexForNode(
         CGameCtnReplayStaticSolidArchiveNodeIdentity tree) const {
-    for (u32 i = 0u; i < trees.size(); i++) {
-        if (trees[i].Node().Matches(tree)) {
-            return i;
-        }
-    }
-    return UINT32_MAX;
+    const auto found = firstTreeOfNode.find(NumberOf(tree));
+    return found != firstTreeOfNode.end() &&
+                           trees[found->second].Node().Matches(tree)
+            ? found->second
+            : UINT32_MAX;
 }
 
 u32 StaticSolidTreeStorage::TreeCount() const {
