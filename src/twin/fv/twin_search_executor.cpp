@@ -2625,8 +2625,7 @@ private:
 #if FOREVERVALIDATOR_TWIN_GPU
     // Pose's near-best ticks judged again on the host (the device's own judge; FV's evaluator there needs none)
     bool RejudgesPose() const { return config_.evaluator.kind == CudaSearchEvaluatorKind::Pose && !gpuTargets_; }
-    // Whether the candidates of a search with FV's evaluator code on the device are made there too: not on a Stunts map, whose jobs
-    // need their inputs' times from the host.
+    // Whether the candidates of a search with FV's evaluator code on the device are made there too.
     // TW_GPU_GEN_TARGETS=0 (at compile time) or FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS=0: on the host.
 #ifndef TW_GPU_GEN_TARGETS
 #define TW_GPU_GEN_TARGETS 1
@@ -2644,7 +2643,7 @@ private:
             const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS");
             return TW_GPU_GEN_TARGETS != 0 && (v == nullptr || std::strcmp(v, "0") != 0);
         }();
-        return on && !stuntsBranch_ && (!scriptStart_ || GeneratesForScripts());
+        return on && (!scriptStart_ || GeneratesForScripts());
     }
     // The per-candidate work on the device for the current program, baseline and snapshots; engine: the GPU engine's job
     // sets and buffers too (at InitGpu; a promoted baseline keeps them).
@@ -2655,7 +2654,7 @@ private:
             actionBits[t] = TwinPhysics::ToTwinControl(ReplayVehicleControlState{}, source_.timeline[source_.branchCursor + t].actions);
         }
         // (programs that read the iteration: every candidate runs from the branch, no prefix is judged once for all)
-        const std::uint32_t snapCount = snapControls_.empty() || perCandidatePrefix_ ? 0u
+        const std::uint32_t snapCount = snapControls_.empty() || perCandidatePrefix_ || stuntsBranch_ ? 0u
                                                               : static_cast<std::uint32_t>(std::min(snapControls_.size(), snapStates_.size()));
         DeviceSample none{};
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
@@ -2676,15 +2675,28 @@ private:
         fresh.Export(&initial);
         // a job set per batch in flight: this one and those run ahead (2 at least: a batch's chunks alternate)
         const int sets = std::max(2, static_cast<int>(gpuAhead_ ? gpuDepth_ : 0u) + 1);
+        // a Stunts map: what the ticks of every attempt share, and the keys' times at the branch
+        const auto setStunts = [&](twin_search::DeviceGeneration &g) {
+            if (!stuntsBranch_) return true;
+            std::vector<tw::stunts::TickInputs> shared(timelineTickCount_);
+            for (std::uint32_t t = 0u; t < timelineTickCount_; ++t) {
+                shared[t] = ToStuntInputs(source_.timeline[source_.branchCursor + t], ReplayStuntInputState{});
+                if (!RecordedFinishEnds()) shared[t].recordedFinish = false;
+            }
+            const ReplayStuntInputState keys = StuntsFromState(program_.mutableBoundaryControls, config_.prestartDurationMs);
+            return g.SetStunts(shared.data(), ToStuntInputs(ReplayControlTick{}, keys).inputLastChangeTimeMs, config_.prestartDurationMs, error);
+        };
         if (!engine && gpuGen_) {   // a promoted baseline: the generator's buffers stay
             if (!gpuGen_->Rebase(program_, config_.branchTimeMs, actionBits.data(), timelineTickCount_, snapControls_.data(), snapCount,
-                                 initial, error)) {
+                                 initial, error) ||
+                !setStunts(*gpuGen_)) {
                 return false;
             }
         } else {
             auto g = std::make_unique<twin_search::DeviceGeneration>();
             if (!g->Init(program_, config_.branchTimeMs, actionBits.data(), timelineTickCount_, snapControls_.data(), snapCount, initial,
-                         RejudgesPose(), error)) {
+                         RejudgesPose(), error) ||
+                !setStunts(*g)) {
                 return false;
             }
             gpuGen_ = std::move(g);
@@ -2701,6 +2713,10 @@ private:
         // batches in one chunk
         const std::uint32_t group = gpuAhead_ && kind != CudaSearchEvaluatorKind::FinishTime ? gpuGroup_ : 1u;
         const std::uint64_t groupSlots = static_cast<std::uint64_t>(config_.maximumBatchSize) * group;
+        if (stuntsBranch_ && engine) {   // an attempt's points take 4 KB: batches past the memory for them in parts
+            const std::size_t slots = gpu_->MaximumStuntSlots(sets);
+            if (slots < groupSlots) gpuChunk_ = static_cast<std::uint32_t>(gpuChunk_ == 0u ? slots : std::min<std::size_t>(slots, gpuChunk_));
+        }
         const std::uint32_t most = static_cast<std::uint32_t>(std::max<std::uint64_t>(
                 1u, std::min<std::uint64_t>(gpuChunk_ == 0u ? groupSlots : std::min<std::uint64_t>(gpuChunk_, groupSlots), groupSlots)));
         if (!gpuGen_->Reserve(most, error) || (engine && !gpu_->ReserveJobs(most, error))) return false;
@@ -3368,7 +3384,7 @@ private:
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
                                static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, objectives, &error) ||
             !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after,
-                                 gpuGen_->Heard(set)) ||
+                                 gpuGen_->Heard(set), gpuGen_->Stunts(set)) ||
             !DevOutcomes(set, &error)) {
             throw std::runtime_error(error);
         }

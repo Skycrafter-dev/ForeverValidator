@@ -1,5 +1,6 @@
 // Twin search (GPU engine): a batch's per-candidate host work on the device (see twin_search_device.h).
 #include "twin_search_device.h"
+#include "../common/twin_stunt_tick.h"
 // TW_SEARCH_DEVICE_ON_PROCESSOR: a processor's test brings CUDA's words and takes the kernels' code without what starts them
 // (tests/twin/twin_search_device_tests.cpp).
 #ifndef TW_SEARCH_DEVICE_ON_PROCESSOR
@@ -997,6 +998,9 @@ struct GenParams {
     // the tick's inputs * 16 + their count; rows of `capacity` inputs
     std::uint32_t *heardAt;
     tw::gpu::ScriptInput *heard;
+    // a Stunts map (else null): each slot's changes of a key, as StuntRun::changes; rows of capacity + 1
+    tw::gpu::StuntChange *stuntChanges;
+    std::uint32_t stuntPrestartMs;
     // scripted targets (else 0 and null): the objectives after each tick of the prefix, the slots' own
     std::uint32_t objectives;
     const double *prefixObjectives;
@@ -1030,6 +1034,16 @@ __device__ __forceinline__ void AddHeard(tw::gpu::ScriptInput *list, std::uint32
         list[i] = input;
         return;
     }
+}
+
+// ApplyControlEvent's time of a key's last change, as StuntsFromState gives it to the points.
+__device__ __forceinline__ void AddStuntChange(tw::gpu::StuntChange *list, std::uint32_t &count, std::uint32_t tick,
+                                               const CudaSearchInputEvent &event, std::int64_t originMs, std::uint32_t prestartMs) {
+    const int index = cuda_search_detail::StuntActionIndex(event.action);
+    if (index < 0) return;
+    const std::int64_t time = static_cast<std::int64_t>(prestartMs) + originMs + event.timeMs;
+    list[count++] = tw::gpu::StuntChange{tick * 8u + static_cast<std::uint32_t>(index),
+                                         time <= 0 ? 0u : time >= UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(time)};
 }
 
 // CandidateGenerator::Generate (twin_search_candidates.cpp) on the device: GenerateSearchCandidatesKernel's
@@ -1164,7 +1178,9 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                 std::uint32_t next = 0u, first = 0u;
                 bool differ = false;
                 const std::size_t heardRow = static_cast<std::size_t>(s) * P.capacity;
-                std::uint32_t heardAll = 0u;
+                std::uint32_t heardAll = 0u, stuntChanges = 0u;
+                tw::gpu::StuntChange *stuntRow =
+                        P.stuntChanges != nullptr ? P.stuntChanges + static_cast<std::size_t>(s) * (P.capacity + 1u) : nullptr;
                 for (std::uint32_t t = 0u; t < P.ticks; ++t) {
                     std::uint32_t heardNow = 0u;
                     const std::int64_t publicTime = P.branchTimeMs + static_cast<std::int64_t>(t + 1u) * P.tickDurationMs;
@@ -1172,6 +1188,7 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                     while (next < eventCount && events[next].timeMs <= suffixTime) {
                         cuda_search_detail::ApplyControlEvent(control, events[next], P.mutableFromTimeMs);
                         if (P.heard != nullptr) AddHeard(P.heard + heardRow + heardAll, heardNow, events[next]);
+                        if (stuntRow != nullptr) AddStuntChange(stuntRow, stuntChanges, t, events[next], P.mutableFromTimeMs, P.stuntPrestartMs);
                         ++next;
                     }
                     const auto c = cuda_search_detail::ControlsFromState(control);
@@ -1189,6 +1206,7 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                         else differ = true;
                     }
                 }
+                if (stuntRow != nullptr) stuntRow[stuntChanges] = tw::gpu::StuntChange{UINT32_MAX, 0u};
                 d.first = first;
                 // the shared prefix's judge (PrepareSlot)
                 if (first > 0u && P.prefixStop < first) {
@@ -1681,18 +1699,20 @@ inline std::uint32_t Blocks(std::size_t n) { return static_cast<std::uint32_t>((
 
 struct DeviceGeneration::Dev {
     // the session
-    Buffer base, modifiers, segments, smoothWeights, actionBits, snap;
+    Buffer base, modifiers, segments, smoothWeights, actionBits, snap, stuntTicks;
     GenParams params{};
     std::uint32_t gen = 0u;   // generator threads per set
     bool pose = false;        // Pose: the jobs' results to the host too
     bool scripts = false;     // SetScripts
     bool allRun = false;      // SetAllRun
+    bool stunts = false;      // SetStunts
+    std::uint32_t stuntStartMs[6] = {};
     std::uint32_t objectives = 0u;   // SetObjectives
     struct Set {
         Buffer mt, events, temporary, passBaseline, eligible;
         Buffer controls, first, slots, counters, prefix;
         Buffer order, orderTmp, head, rank, jobs, sortTemp, scanTemp, sums;
-        Buffer heardAt, heard;
+        Buffer heardAt, heard, stuntChanges;
         Buffer prefixObjectives, slotObjectives;
         HostBuffer hSlots, hResults, hCounters, hObjectives;
         cudaEvent_t g0 = nullptr, g1 = nullptr, g2 = nullptr;   // the generation's kernels, the outcomes copied (trace)
@@ -1863,6 +1883,18 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
 void DeviceGeneration::SetSets(int sets) { dev_->used = std::max(2, std::min(sets, tw::gpu::SearchEngine::kMaxSets)); }
 
 void DeviceGeneration::SetScripts() { dev_->scripts = true; }
+bool DeviceGeneration::SetStunts(const tw::stunts::TickInputs *ticks, const std::uint32_t *startMs, std::uint32_t prestartMs,
+                                 std::string *error) {
+    Dev &d = *dev_;
+    const std::size_t bytes = sizeof(tw::stunts::TickInputs) * d.params.ticks;
+    if (!d.stuntTicks.Fit(std::max<std::size_t>(bytes, 16u), error) ||
+        (bytes != 0u && !Check(cudaMemcpy(d.stuntTicks.p, ticks, bytes, cudaMemcpyHostToDevice), "upload", error)))
+        return false;
+    std::copy_n(startMs, 6, d.stuntStartMs);
+    d.params.stuntPrestartMs = prestartMs;
+    d.stunts = d.allRun = true;
+    return true;
+}
 void DeviceGeneration::SetAllRun() { dev_->allRun = true; }
 void DeviceGeneration::SetObjectives(std::uint32_t count) { dev_->objectives = count; }
 
@@ -1920,6 +1952,7 @@ bool DeviceGeneration::Reserve(std::size_t slots, std::string *error) {
         if (d.scripts && (!s.heardAt.Fit(sizeof(std::uint32_t) * ticks * slots, error) ||
                           !s.heard.Fit(sizeof(tw::gpu::ScriptInput) * cap * slots, error)))
             return false;
+        if (d.stunts && !s.stuntChanges.Fit(sizeof(tw::gpu::StuntChange) * (cap + 1u) * slots, error)) return false;
         if (d.objectives != 0u && (!s.prefixObjectives.Fit(sizeof(double) * tw::gpu::kScriptedDoubles * ticks, error) ||
                                    !s.slotObjectives.Fit(sizeof(double) * 2u * d.objectives * slots, error) ||
                                    !s.hObjectives.Fit(sizeof(double) * 2u * d.objectives * slots, error)))
@@ -1981,6 +2014,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
     P.counters = s.counters.As<std::uint32_t>();
     P.heardAt = d.scripts ? s.heardAt.As<std::uint32_t>() : nullptr;
     P.heard = d.scripts ? s.heard.As<tw::gpu::ScriptInput>() : nullptr;
+    P.stuntChanges = d.stunts ? s.stuntChanges.As<tw::gpu::StuntChange>() : nullptr;
     P.objectives = d.objectives;
     P.prefixObjectives = s.prefixObjectives.As<const double>();
     P.slotObjectives = s.slotObjectives.As<double>();
@@ -2053,6 +2087,17 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
 
 const SearchJob *DeviceGeneration::Jobs(int set) const { return dev_->sets[set].jobs.As<SearchJob>(); }
 const std::uint32_t *DeviceGeneration::Controls(int set) const { return dev_->sets[set].controls.As<std::uint32_t>(); }
+tw::gpu::StuntRun DeviceGeneration::Stunts(int set) const {
+    tw::gpu::StuntRun run;
+    const Dev &d = *dev_;
+    if (!d.stunts) return run;
+    run.ticks = d.stuntTicks.As<const tw::stunts::TickInputs>();
+    run.changes = d.sets[set].stuntChanges.As<const tw::gpu::StuntChange>();
+    run.tickCount = d.params.ticks;
+    run.stride = d.params.capacity + 1u;
+    std::copy_n(d.stuntStartMs, 6, run.startMs);
+    return run;
+}
 tw::gpu::ScriptRun DeviceGeneration::Heard(int set) const {
     tw::gpu::ScriptRun run;
     if (dev_->scripts) run.inputsAt = dev_->sets[set].heardAt.As<std::uint32_t>(), run.inputs = dev_->sets[set].heard.As<tw::gpu::ScriptInput>();
@@ -2105,7 +2150,7 @@ std::size_t DeviceGeneration::SetBytes() const {
     const Dev::Set &s = dev_->sets[0];
     return s.mt.bytes + s.events.bytes + s.temporary.bytes + s.passBaseline.bytes + s.eligible.bytes + s.controls.bytes + s.first.bytes +
            s.slots.bytes + s.counters.bytes + s.prefix.bytes + s.order.bytes + s.orderTmp.bytes + s.head.bytes + s.rank.bytes + s.jobs.bytes +
-           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes + s.heardAt.bytes + s.heard.bytes;
+           s.sortTemp.bytes + s.scanTemp.bytes + s.sums.bytes + s.heardAt.bytes + s.heard.bytes + s.stuntChanges.bytes;
 }
 std::uint32_t DeviceGeneration::GeneratorThreads() const { return dev_->gen; }
 std::uint32_t DeviceGeneration::JobsRun(int set) const { return dev_->sets[set].hCounters.As<std::uint32_t>()[1]; }

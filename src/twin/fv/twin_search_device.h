@@ -63,6 +63,10 @@ public:
     // The map has scripts, which hear every input: the generation makes their lists too (Heard), and no two slots share a job.
     // Before the first Reserve.
     void SetScripts();
+    // A Stunts map: ticks[t] what every slot's tick t shares, startMs the keys' last changes at the branch (as
+    // cuda_search_detail::StuntsFromState with prestartMs). The generation lists each slot's changes (Stunts). After Init and after
+    // every Rebase; SetAllRun with it (the same controls may come from other keys).
+    bool SetStunts(const tw::stunts::TickInputs *ticks, const std::uint32_t *startMs, std::uint32_t prestartMs, std::string *error);
     // Every slot runs, also those with the same controls (their programs read the iteration). Before the first batch.
     void SetAllRun();
     // Scripted targets with so many objectives: the slots' outcomes have theirs (Objectives). Before the first Reserve.
@@ -83,6 +87,7 @@ public:
     const std::uint32_t *Controls(int set) const;
     const std::uint32_t *JobCount(int set) const;
     tw::gpu::ScriptRun Heard(int set) const;   // inputsAt and inputs (SetScripts)
+    tw::gpu::StuntRun Stunts(int set) const;   // (SetStunts)
     // After the lane kernel (same stream): every slot's outcome to the host (and, for Pose, the jobs' results).
     // Nothing while *open (device memory, SearchEngine::LanesOpen): the lanes left jobs, and Finish comes again after them.
     // scripted: the jobs' objectives (SearchEngine::DeviceScripted), null without.
