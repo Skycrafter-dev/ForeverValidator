@@ -252,12 +252,12 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     };
-    const auto cold = [&]() {   // the record is as this tick begins: the present kernel makes it
+    const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
 #if defined(CORE_SAYS_SAMPLES)
         ++coreCounts.why[car.why & 15u];
 #endif
         atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
-        a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
+        a.resumeWords[lane] = ResumeCold | (last + 1u);
         a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
         has = false;
         waits = true;
@@ -295,7 +295,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
         has = true;
-        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold();
+        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold(tickIndex);
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
     const auto leaves = [&]() {
@@ -338,7 +338,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             if (has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
-                cold();
+                cold(tickIndex);
             }
             if (has && car.left == 0u && tickIndex >= a.timelineTickCount) ends(localBest);
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
@@ -356,7 +356,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                 }
                 CudaControlTick tick = a.baselineTicks[tickIndex];
                 tick.controls = ControlsFromState(controlState);
-                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u) {
+                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u
+#if defined(FOREVERVALIDATOR_CORE_TEST_LEAVES)
+                    || (tickIndex + slot) % FOREVERVALIDATOR_CORE_TEST_LEAVES == 5u   // (a test of the way over the present kernel)
+#endif
+                    ) {
                     car.why = 0u;
                     leaves();
                 } else {
@@ -436,6 +440,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
     }
     if (has) save();
+    // (no time was left to drive up to that tick once more: or it might never come to it)
+    if (has && until != UINT32_MAX) cold(until);
     if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();
     }
