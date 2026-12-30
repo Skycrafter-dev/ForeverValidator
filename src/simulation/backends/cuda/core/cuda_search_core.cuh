@@ -39,7 +39,7 @@ constexpr bool CoreWide = true;
 constexpr bool CoreWide = false;
 #endif
 // (the wide core once more without conditions, programs, stunts and clips: other cars on a plain search)
-#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS) && !defined(FOREVERVALIDATOR_CORE_PLAIN_TARGET)
 constexpr bool CoreRich = true;
 #else
 constexpr bool CoreRich = false;
@@ -941,9 +941,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
         std::int64_t stuntPoints = -1;
-        if constexpr (CoreRich) {
+        if constexpr (CoreRich || CoreScripted) {
             if (car.goes && !gone && car.left == 0u) {
-                if (a.stunts) {
+                if (CoreRich && a.stunts) {
                     if (!EndTickWithStunts(its, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
                         a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
                         ends(localBest);
