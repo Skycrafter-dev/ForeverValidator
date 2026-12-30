@@ -47,7 +47,41 @@ int main() {
             volume.customVolumeVertices[i][1] = std::sin(angle);
         }
         check(-2, 0, 1, 2, 0, 1, 0.25);
-        std::cout << "custom volume: concavity, caps, tangency, planes, origin, 256 vertices passed\n";
+        // Turned: its own x, y and z along (0, 0, -1), (0.6, 0.8, 0) and
+        // (0.8, -0.6, 0). The same move, turned with it, enters it alike.
+        volume = {};
+        volume.values[3] = 2.0;
+        volume.customVolumeVertexCount = 6u;
+        for (unsigned i = 0; i < 6; ++i)
+            for (unsigned j = 0; j < 2; ++j) volume.customVolumeVertices[i][j] = polygon[i][j];
+        const double origin[3]{100, 200, 300};
+        const double axes[3][3]{{0, 0, -1}, {0.6, 0.8, 0}, {0.8, -0.6, 0}};
+        for (unsigned i = 0; i < 3; ++i) {
+            volume.values[i] = origin[i];
+            for (unsigned j = 0; j < 3; ++j)
+                volume.values[CudaSearchTurnedVolumeAxes + 3u * i + j] = axes[i][j];
+        }
+        auto checkTurned = [&](double ax, double ay, double az,
+                               double bx, double by, double bz, double expected) {
+            const double from[3]{ax, ay, az}, to[3]{bx, by, bz};
+            double a[3], b[3];
+            for (unsigned j = 0; j < 3; ++j) {
+                a[j] = b[j] = origin[j];
+                for (unsigned i = 0; i < 3; ++i) {
+                    a[j] += from[i] * axes[i][j];
+                    b[j] += to[i] * axes[i][j];
+                }
+            }
+            check(a[0], a[1], a[2], b[0], b[1], b[2], expected);
+        };
+        for (const std::uint32_t speed : {0u, CudaSearchEntrySpeed}) {
+            volume.optionFlags = CudaSearchTurnedVolume | speed;
+            checkTurned(-1, 2, 1, 5, 2, 1, 1.0 / 6.0);
+            checkTurned(2, 2, 1, 3, 3, 1, -1);
+            checkTurned(0.5, 0.5, -1, 0.5, 0.5, 3, 0.25);
+            checkTurned(-1, 2, 3, 5, 2, 3, -1);
+        }
+        std::cout << "custom volume: concavity, caps, tangency, planes, origin, 256 vertices, turned passed\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

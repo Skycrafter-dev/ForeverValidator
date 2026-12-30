@@ -222,6 +222,10 @@ inline constexpr std::uint32_t HipSearchMaximumDistanceMotionKeys = 1024u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t HipSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t HipSearchEntrySpeed = 0x100u;
+// CustomVolumeEntry: turned about its origin, its x, y and z axes at
+// values[HipSearchTurnedVolumeAxes].
+inline constexpr std::uint32_t HipSearchTurnedVolume = 0x200u;
+inline constexpr std::uint32_t HipSearchTurnedVolumeAxes = 4u;
 
 struct HipSearchScriptedObjective {
     std::uint32_t kind = 0u;
