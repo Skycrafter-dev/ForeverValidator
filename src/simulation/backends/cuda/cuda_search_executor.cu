@@ -7080,6 +7080,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
+    DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
@@ -7148,14 +7149,19 @@ struct CudaSearchExecutor::Impl {
         std::memcpy(coreConstants->configuration, car.data(), std::min(kept, CoreConstants::Room));
         nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
         if (!nearlist::MakeCar(car.data(), coreConstants->car, any)) return refuse("the car");
-        // (the cars that race clips put in its place have to look the same to the contacts)
-        for (std::uint32_t setup = 1u; setup < packed.raceClips.setupCount; ++setup) {
-            const auto other = std::make_unique<std::pair<nearlist::Car, nearlist::AnyShapes>>(), first = std::make_unique<std::pair<nearlist::Car, nearlist::AnyShapes>>();
-            if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, other->first, &other->second) ||
-                !nearlist::MakeCar(car.data(), first->first, &first->second) || std::memcmp(&other->first, &first->first, sizeof(nearlist::Car)) != 0 ||
-                std::memcmp(&other->second, &first->second, sizeof(nearlist::AnyShapes)) != 0) {
-                return refuse("clips that change the car's shapes");
-            }
+        // The cars that race clips put in its place, if they do not look the same to the contacts. (The lists are made for the largest.)
+        std::vector<nearlist::Kind> kinds;
+        for (std::uint32_t setup = 0u; setup < packed.raceClips.setupCount; ++setup) {
+            kinds.emplace_back();
+            std::memset(static_cast<void *>(&kinds.back()), 0, sizeof(nearlist::Kind));
+            nearlist::Car &its = kinds.back().car, &usual = coreConstants->car;
+            if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
+            for (std::uint32_t i = 0u; i < 8u; ++i) if (its.shape[i].wheel != usual.shape[i].wheel || its.shape[i].material != usual.shape[i].material) return refuse("clips that put the wheels elsewhere among the car's shapes");
+            usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
+        }
+        if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
+            if (kinds.size() > 65535u) return refuse("clips with too many cars");
+            kinds.clear();
         }
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
@@ -7168,14 +7174,15 @@ struct CudaSearchExecutor::Impl {
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) ||
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
             !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             return refuse("memory");
         }
         usesCore = true;
@@ -7293,6 +7300,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreOrder);
         ADD_BYTES(coreGround);
         ADD_BYTES(coreDrives);
+        ADD_BYTES(coreKinds);
         ADD_BYTES(coreNear);
         ADD_BYTES(coreCold);
         ADD_BYTES(coreRecords);
@@ -8283,6 +8291,7 @@ struct CudaSearchExecutor::Impl {
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
+        a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
