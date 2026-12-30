@@ -997,6 +997,10 @@ struct GenParams {
     // the tick's inputs * 16 + their count; rows of `capacity` inputs
     std::uint32_t *heardAt;
     tw::gpu::ScriptInput *heard;
+    // scripted targets (else 0 and null): the objectives after each tick of the prefix, the slots' own
+    std::uint32_t objectives;
+    const double *prefixObjectives;
+    double *slotObjectives;
 };
 
 // cuda::race_scripts::AddInput into a tick's list of `count` inputs.
@@ -1118,6 +1122,15 @@ __device__ __forceinline__ void JudgeInto(DeviceSlot &d, const JudgeState &j) {
     d.flags |= kSlotJudge;
 }
 
+// A slot's objectives from kScriptedDoubles of a job or a prefix tick.
+__device__ __forceinline__ void ObjectivesInto(double *slots, std::uint32_t slot, std::uint32_t count, const double *from) {
+    double *to = slots + static_cast<std::size_t>(slot) * 2u * count;
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        to[i] = from[i];
+        to[count + i] = from[tw::gpu::kScriptedDoubles / 2u + i];
+    }
+}
+
 // GenerateKernel's block, 3 a SM (at most 168 registers: with 2 a SM, 8,192 threads' 64 blocks took two waves on 30 SMs)
 constexpr std::uint32_t kGenBlock = 128u;
 
@@ -1180,9 +1193,11 @@ __device__ __forceinline__ void GenerateSlots(const GenParams &P, std::uint32_t 
                 // the shared prefix's judge (PrepareSlot)
                 if (first > 0u && P.prefixStop < first) {
                     JudgeInto(d, P.prefix[P.prefixStop]);
+                    if (P.objectives != 0u) ObjectivesInto(P.slotObjectives, s, P.objectives, P.prefixObjectives + tw::gpu::kScriptedDoubles * P.prefixStop);
                     d.status = P.stopStatus;
                 } else if (first == P.ticks) {
                     JudgeInto(d, P.prefix[first - 1u]);
+                    if (P.objectives != 0u) ObjectivesInto(P.slotObjectives, s, P.objectives, P.prefixObjectives + tw::gpu::kScriptedDoubles * (first - 1u));
                 } else {
                     d.flags |= kSlotPhysics;
                     firstKey = first;
@@ -1348,7 +1363,8 @@ __global__ void JobsKernel(const TW_GRID_CONSTANT GenParams P, const std::uint32
 }
 
 // Every physics slot takes its job's result.
-__global__ void ResultsKernel(DeviceSlot *slots, std::uint32_t n, const SearchResult *results, const unsigned long long *open, bool pose) {
+__global__ void ResultsKernel(DeviceSlot *slots, std::uint32_t n, const SearchResult *results, const unsigned long long *open, bool pose,
+                              const double *scripted, double *slotObjectives, std::uint32_t objectives) {
     if (*open != 0ull) return;   // jobs are left: launched again after them
     const std::uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s >= n) return;
@@ -1361,6 +1377,7 @@ __global__ void ResultsKernel(DeviceSlot *slots, std::uint32_t n, const SearchRe
         d.status = r.verdict == tw::gpu::kJudgeUnsupported ? 3u : 0u;
         if (pose) d.flags |= kSlotPose;
         else JudgeInto(d, r.judge);
+        if (objectives != 0u) ObjectivesInto(slotObjectives, s, objectives, scripted + tw::gpu::kScriptedDoubles * d.job);
     }
     slots[s] = d;
 }
@@ -1669,12 +1686,15 @@ struct DeviceGeneration::Dev {
     std::uint32_t gen = 0u;   // generator threads per set
     bool pose = false;        // Pose: the jobs' results to the host too
     bool scripts = false;     // SetScripts
+    bool allRun = false;      // SetAllRun
+    std::uint32_t objectives = 0u;   // SetObjectives
     struct Set {
         Buffer mt, events, temporary, passBaseline, eligible;
         Buffer controls, first, slots, counters, prefix;
         Buffer order, orderTmp, head, rank, jobs, sortTemp, scanTemp, sums;
         Buffer heardAt, heard;
-        HostBuffer hSlots, hResults, hCounters;
+        Buffer prefixObjectives, slotObjectives;
+        HostBuffer hSlots, hResults, hCounters, hObjectives;
         cudaEvent_t g0 = nullptr, g1 = nullptr, g2 = nullptr;   // the generation's kernels, the outcomes copied (trace)
         std::size_t slotsCap = 0u;
         std::uint32_t n = 0u;
@@ -1843,6 +1863,8 @@ bool DeviceGeneration::Init(const MutationProgram &program, std::int64_t branchT
 void DeviceGeneration::SetSets(int sets) { dev_->used = std::max(2, std::min(sets, tw::gpu::SearchEngine::kMaxSets)); }
 
 void DeviceGeneration::SetScripts() { dev_->scripts = true; }
+void DeviceGeneration::SetAllRun() { dev_->allRun = true; }
+void DeviceGeneration::SetObjectives(std::uint32_t count) { dev_->objectives = count; }
 
 bool DeviceGeneration::Rebase(const MutationProgram &program, std::int64_t branchTimeMs, const std::uint32_t *actionBits,
                               std::uint32_t ticks, const std::uint32_t *snap, std::uint32_t snapCount, const JudgeState &initial,
@@ -1898,6 +1920,10 @@ bool DeviceGeneration::Reserve(std::size_t slots, std::string *error) {
         if (d.scripts && (!s.heardAt.Fit(sizeof(std::uint32_t) * ticks * slots, error) ||
                           !s.heard.Fit(sizeof(tw::gpu::ScriptInput) * cap * slots, error)))
             return false;
+        if (d.objectives != 0u && (!s.prefixObjectives.Fit(sizeof(double) * tw::gpu::kScriptedDoubles * ticks, error) ||
+                                   !s.slotObjectives.Fit(sizeof(double) * 2u * d.objectives * slots, error) ||
+                                   !s.hObjectives.Fit(sizeof(double) * 2u * d.objectives * slots, error)))
+            return false;
         std::size_t sortBytes = 0u, scanBytes = 0u;
         SlotOrder order{nullptr, nullptr, 0u, 1u};
         if (!Check(cub::DeviceMergeSort::SortKeys(nullptr, sortBytes, static_cast<std::uint32_t *>(nullptr),
@@ -1929,7 +1955,7 @@ bool DeviceGeneration::Reserve(std::size_t slots, std::string *error) {
 
 bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, std::uint32_t n, bool baseline,
                                 std::uint32_t changedSegmentCount, const JudgeState *prefix, std::uint32_t prefixCount,
-                                std::uint32_t prefixStop, std::uint8_t stopStatus, std::string *error) {
+                                std::uint32_t prefixStop, std::uint8_t stopStatus, const double *prefixObjectives, std::string *error) {
     Dev &d = *dev_;
     if (!Reserve(n, error)) return false;
     Dev::Set &s = d.sets[set];
@@ -1955,6 +1981,14 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
     P.counters = s.counters.As<std::uint32_t>();
     P.heardAt = d.scripts ? s.heardAt.As<std::uint32_t>() : nullptr;
     P.heard = d.scripts ? s.heard.As<tw::gpu::ScriptInput>() : nullptr;
+    P.objectives = d.objectives;
+    P.prefixObjectives = s.prefixObjectives.As<const double>();
+    P.slotObjectives = s.slotObjectives.As<double>();
+    if (d.objectives != 0u && prefixCount > 0u &&
+        !Check(cudaMemcpyAsync(s.prefixObjectives.p, prefixObjectives, sizeof(double) * tw::gpu::kScriptedDoubles * std::min(prefixCount, d.params.ticks),
+                               cudaMemcpyHostToDevice, st),
+               "prefix objectives H2D", error))
+        return false;
     if (prefixCount > 0u && !Check(cudaMemcpyAsync(s.prefix.p, prefix, sizeof(JudgeState) * std::min(prefixCount, d.params.ticks),
                                                    cudaMemcpyHostToDevice, st),
                                    "prefix H2D", error))
@@ -2000,7 +2034,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         return false;
     }
     HeadsKernel<<<Blocks(n), kBlock, 0, st>>>(sorted, P.first, P.controls, P.ticks, P.counters, n,
-                                               s.head.As<std::uint32_t>(), !d.scripts);
+                                               s.head.As<std::uint32_t>(), !d.scripts && !d.allRun);
     if (own) {
         ScanWarpsKernel<<<Blocks(n), kBlock, 0, st>>>(s.head.As<const std::uint32_t>(), s.rank.As<std::uint32_t>(),
                                                       s.sums.As<std::uint32_t>(), n);
@@ -2027,12 +2061,17 @@ tw::gpu::ScriptRun DeviceGeneration::Heard(int set) const {
 const std::uint32_t *DeviceGeneration::JobCount(int set) const { return dev_->sets[set].counters.As<std::uint32_t>() + 1; }
 
 bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results, const unsigned long long *open, bool pose,
-                              std::string *error) {
+                              const double *scripted, std::string *error) {
     Dev::Set &s = dev_->sets[set];
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     s.pose = pose;
     if (s.n == 0u) return true;
-    ResultsKernel<<<Blocks(s.n), kBlock, 0, st>>>(s.slots.As<DeviceSlot>(), s.n, results, open, pose);
+    ResultsKernel<<<Blocks(s.n), kBlock, 0, st>>>(s.slots.As<DeviceSlot>(), s.n, results, open, pose, scripted,
+                                                 s.slotObjectives.As<double>(), dev_->objectives);
+    if (dev_->objectives != 0u &&
+        !Check(cudaMemcpyAsync(s.hObjectives.p, s.slotObjectives.p, sizeof(double) * 2u * dev_->objectives * s.n, cudaMemcpyDeviceToHost, st),
+               "objectives D2H", error))
+        return false;
     if (!Check(cudaGetLastError(), "results launch", error) ||
         !Check(cudaMemcpyAsync(s.hSlots.p, s.slots.p, sizeof(DeviceSlot) * s.n, cudaMemcpyDeviceToHost, st), "slots D2H", error) ||
         !Check(cudaMemcpyAsync(s.hCounters.p, s.counters.p, sizeof(std::uint32_t) * 4u, cudaMemcpyDeviceToHost, st), "counters D2H", error))
@@ -2047,6 +2086,7 @@ bool DeviceGeneration::Finish(int set, void *stream, const SearchResult *results
 }
 
 const DeviceSlot *DeviceGeneration::Slots(int set) const { return dev_->sets[set].hSlots.As<DeviceSlot>(); }
+const double *DeviceGeneration::Objectives(int set) const { return dev_->sets[set].hObjectives.As<double>(); }
 const SearchResult *DeviceGeneration::Results(int set) const { return dev_->sets[set].hResults.As<SearchResult>(); }
 std::uint32_t DeviceGeneration::PhysicsSlots(int set) const { return dev_->sets[set].hCounters.As<std::uint32_t>()[0]; }
 float DeviceGeneration::GenerationMs(int set) const {

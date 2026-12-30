@@ -1584,21 +1584,13 @@ private:
                     return TargetDone(publicTime);
                 }
                 const CHmsDyna::CHmsStateDyna &now = state.body.current;
-                const auto car = [](double timeMs, const GmVec3 &position, const GmVec3 &velocity, float x, float y,
-                                    float z, float w) {
-                    gate_entry::Car made;
-                    made.timeMs = timeMs;
-                    made.x = position.x, made.y = position.y, made.z = position.z;
-                    made.speedKmh = gate_entry::SpeedKmhOf(velocity.x, velocity.y, velocity.z);
-                    made.yawDeg = gate_entry::YawOf(x, y, z, w);
-                    return made;
-                };
-                const gate_entry::Car last = car(static_cast<double>(publicTime - c.tickDurationMs),
-                                                 {before.position[0], before.position[1], before.position[2]},
-                                                 {before.velocity[0], before.velocity[1], before.velocity[2]},
-                                                 before.quat[0], before.quat[1], before.quat[2], before.quat[3]);
-                gate_entry::Car here = car(static_cast<double>(publicTime), now.position, now.linearSpeed,
-                                           now.rotationQuat.x, now.rotationQuat.y, now.rotationQuat.z, now.rotationQuat.w);
+                const gate_entry::Car last{static_cast<double>(publicTime - c.tickDurationMs),
+                                           before.position[0], before.position[1], before.position[2],
+                                           {before.velocity[0], before.velocity[1], before.velocity[2]},
+                                           {before.quat[0], before.quat[1], before.quat[2], before.quat[3]}};
+                gate_entry::Car here{static_cast<double>(publicTime), now.position.x, now.position.y, now.position.z,
+                                     {now.linearSpeed.x, now.linearSpeed.y, now.linearSpeed.z},
+                                     {now.rotationQuat.x, now.rotationQuat.y, now.rotationQuat.z, now.rotationQuat.w}};
                 if (e_.fullState_) here.wheels = WheelsOnGround(state);
                 gate_entry::Settings settings;
                 settings.gates = reinterpret_cast<const gate_entry::Gate *>(c.evaluator.customVolumeVertices);
@@ -1730,6 +1722,9 @@ private:
             j->windowsMet = windowsMet_;
             if ((e_.config_.evaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 j->velocityHold = velocityHold_;
+            }
+            if constexpr (!std::is_same<J, PrefixJudge>::value) {   // (OnTickGates)
+                if (e_.config_.evaluator.kind == CudaSearchEvaluatorKind::GateEntry) std::memcpy(j->velocityHold.scores, &gates_, sizeof gates_);
             }
             for (int a = 0; a < 3; ++a) j->previous[a] = before_.position[a];
             if constexpr (std::is_same<J, PrefixJudge>::value) {
@@ -2624,9 +2619,8 @@ private:
 #if FOREVERVALIDATOR_TWIN_GPU
     // Pose's near-best ticks judged again on the host (the device's own judge; FV's evaluator there needs none)
     bool RejudgesPose() const { return config_.evaluator.kind == CudaSearchEvaluatorKind::Pose && !gpuTargets_; }
-    // Whether the candidates of a search with FV's evaluator code on the device are made there too: not where a job needs more from
-    // the host than its controls and the shared prefix's judge (stunts, scripted objectives, the latest ticks'
-    // history, programs that read the iteration) or a batch may have to run again with other tables (around walls).
+    // Whether the candidates of a search with FV's evaluator code on the device are made there too: not on a Stunts map, whose jobs
+    // need their inputs' times from the host.
     // TW_GPU_GEN_TARGETS=0 (at compile time) or FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS=0: on the host.
 #ifndef TW_GPU_GEN_TARGETS
 #define TW_GPU_GEN_TARGETS 1
@@ -2644,8 +2638,7 @@ private:
             const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN_TARGETS");
             return TW_GPU_GEN_TARGETS != 0 && (v == nullptr || std::strcmp(v, "0") != 0);
         }();
-        return on && !stuntsBranch_ && (!scriptStart_ || GeneratesForScripts()) && config_.evaluator.kind != CudaSearchEvaluatorKind::Scripted &&
-               TemporalWords() == 0u && !perCandidatePrefix_ && aroundWalls_ == nullptr;
+        return on && !stuntsBranch_ && (!scriptStart_ || GeneratesForScripts());
     }
     // The per-candidate work on the device for the current program, baseline and snapshots; engine: the GPU engine's job
     // sets and buffers too (at InitGpu; a promoted baseline keeps them).
@@ -2655,7 +2648,8 @@ private:
         for (std::uint32_t t = 0; t < timelineTickCount_; ++t) {
             actionBits[t] = TwinPhysics::ToTwinControl(ReplayVehicleControlState{}, source_.timeline[source_.branchCursor + t].actions);
         }
-        const std::uint32_t snapCount = snapControls_.empty() ? 0u
+        // (programs that read the iteration: every candidate runs from the branch, no prefix is judged once for all)
+        const std::uint32_t snapCount = snapControls_.empty() || perCandidatePrefix_ ? 0u
                                                               : static_cast<std::uint32_t>(std::min(snapControls_.size(), snapStates_.size()));
         DeviceSample none{};
         TickJudge fresh(*this, 0u, 0u, false, 0u, none);
@@ -2688,6 +2682,11 @@ private:
             }
             gpuGen_ = std::move(g);
             if (scriptStart_) gpuGen_->SetScripts();
+            if (perCandidatePrefix_) gpuGen_->SetAllRun();
+            if (gpuTargets_ && kind == CudaSearchEvaluatorKind::Scripted) {
+                gpuGen_->SetObjectives(config_.evaluator.scriptedObjectiveCount);
+                gpu_->SetScripted();
+            }
             if (engine && !gpu_->SetSets(sets, error)) return false;
             gpuGen_->SetSets(sets);
         }
@@ -2807,6 +2806,8 @@ private:
         if (const char *chunk = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_CHUNK"); chunk != nullptr && *chunk != '\0') {
             gpuChunk_ = static_cast<std::uint32_t>(std::strtoul(chunk, nullptr, 10));
         }
+        // (around walls a batch may have to run again with more of the tables' corners: none ahead of it)
+        if (aroundWalls_ != nullptr) gpuAhead_ = false;
         // the per-candidate host work on the device (twin_search_device.cu; FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN=host: on the
         // session's threads, as round 1)
         const char *gen = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_GEN");
@@ -3330,15 +3331,35 @@ private:
             j.reported = p.reported;
             j.targetDone = p.targetDone;
             j.windowsMet = p.windowsMet;
-            if ((jc.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
+            if (config_.evaluator.kind == CudaSearchEvaluatorKind::GateEntry) {
+                std::memcpy(j.velocityHold.scores, &p.gates, sizeof p.gates);   // (OnTickGates)
+            } else if ((jc.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u) {
                 j.velocityHold = p.velocityHold;
             }
             for (int a = 0; a < 3; ++a) j.previous[a] = p.previous[a];
         }
         const std::uint8_t stopStatus = prefixStopVerdict_ == TickJudge::Verdict::Unsupported ? 3u : 0u;
         void *stream = gpu_->Stream(set);
+        const std::uint32_t historyWords = gpuTargets_ ? TemporalWords() : 0u;
+        if (historyWords != 0u) {   // the histories the jobs go on from
+            const std::size_t rows = prefixHistory_ != nullptr ? prefixHistory_->Count() : 0u;
+            std::uint64_t *seeds = gpu_->TemporalSeeds(set, rows, false, &error);
+            if (seeds == nullptr) throw std::runtime_error(error);
+            if (rows != 0u) std::memcpy(seeds, prefixHistory_->ticks.data(), sizeof(std::uint64_t) * prefixHistory_->ticks.size());
+        }
+        double *objectives = nullptr;   // scripted: their objectives after each tick of the prefix
+        if (gpuTargets_ && config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted) {
+            objectives = gpu_->ScriptedSeeds(set, prefix_.size(), &error);
+            if (objectives == nullptr) throw std::runtime_error(error);
+            static_assert(tw::gpu::kScriptedDoubles == 2u * CudaSearchMaximumScriptedObjectives);
+            for (std::size_t i = 0; i < prefix_.size(); ++i) {
+                double *to = objectives + tw::gpu::kScriptedDoubles * i;
+                std::copy_n(prefix_[i].objectiveScores, CudaSearchMaximumScriptedObjectives, to);
+                std::copy_n(prefix_[i].metricValues, CudaSearchMaximumScriptedObjectives, to + CudaSearchMaximumScriptedObjectives);
+            }
+        }
         if (!gpuGen_->Generate(set, stream, b.first + lo, n, false, program_.changedSegmentCount, devPrefix_.data(),
-                               static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, &error) ||
+                               static_cast<std::uint32_t>(devPrefix_.size()), prefixStop_, stopStatus, objectives, &error) ||
             !gpu_->SubmitJobs(set, jc, gpuGen_->Jobs(set), gpuGen_->Controls(set), gpuGen_->JobCount(set), n, &error, after,
                                  gpuGen_->Heard(set)) ||
             !DevOutcomes(set, &error)) {
@@ -3351,7 +3372,7 @@ private:
     // The work after a set's lanes: its slots' outcomes to the host.
     bool DevOutcomes(int set, std::string *error) {
         if (!gpuGen_->Finish(set, gpu_->PostStream(set), gpu_->DeviceResults(set), gpu_->LanesOpen(set),
-                             RejudgesPose(), error)) return false;
+                             RejudgesPose(), gpu_->DeviceScripted(set), error)) return false;
         gpu_->MarkPost(set);
         return true;
     }
@@ -3394,6 +3415,8 @@ private:
         const std::uint32_t at = group ? part * b.count : 0u;   // the batch's first slot in the chunk's arrays
         const twin_search::DeviceSlot *d = gpuGen_->Slots(set) + at;
         const tw::gpu::SearchResult *results = gpuGen_->Results(set);
+        const std::uint32_t objectives = config_.evaluator.kind == CudaSearchEvaluatorKind::Scripted ? config_.evaluator.scriptedObjectiveCount : 0u;
+        const double *found = objectives != 0u ? gpuGen_->Objectives(set) + static_cast<std::size_t>(at) * 2u * objectives : nullptr;
         const std::uint32_t lo = group ? 0u : b.lo[k], n = group ? b.count : b.hi[k] - b.lo[k];
         const std::uint64_t first = b.first + static_cast<std::uint64_t>(at);
         const bool windows = config_.evaluator.conditionWindowCount != 0u;   // (TickJudge::Best)
@@ -3453,6 +3476,12 @@ private:
                             sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * evaluationTickCount_ + x.evaluationTick;
                             sample.mutation = true;
                             sample.preciseFinish = x.preciseFinish != 0u;
+                            if (objectives != 0u) {
+                                const double *its = found + static_cast<std::size_t>(i) * 2u * objectives;
+                                sample.scriptedObjectiveCount = objectives;
+                                std::copy_n(its, objectives, sample.objectiveScores);
+                                std::copy_n(its + objectives, objectives, sample.metricValues);
+                            }
                             if (reads && (x.flags & twin_search::kSlotPhysics) != 0u && r.status == SlotStatus::Success &&
                                 firstEvaluationTick + x.evaluationTick >= x.first) {
                                 r.gpuScoringStart = x.first;
@@ -4059,7 +4088,7 @@ private:
                 kept_.reset();
             }
             const bool devEarly =
-                    twinWorld_ && gpu_ && gpuGen_ && !config_.orderedAdmission &&
+                    twinWorld_ && gpu_ && gpuGen_ && !config_.orderedAdmission && aroundWalls_ == nullptr &&
                     !baseline && !recording && !checkBranching_ && DevEarly(count);
             if (devEarly && !kept) DevTake(first, count, incumbent, cancel, nullptr);
 #else

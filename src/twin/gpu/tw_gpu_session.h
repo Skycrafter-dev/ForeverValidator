@@ -88,6 +88,8 @@ struct JudgeConfig {                 // per batch
     const void *evaluator = nullptr;   // set by Submit
     const void *condition = nullptr;   // set by Submit
     double *scripted = nullptr;        // set by Submit
+    const double *scriptedSeeds = nullptr;   // set by SubmitJobs: the objectives after each tick of the shared prefix, which a job
+                                       // that starts at tick k > 0 goes on from (k - 1's); null: each job was given its own
     const ::tw::model::TwinRaceClips *clips = nullptr;   // set by Submit: the map's on the device, null without
     ScriptRun scripts;                 // set by Submit
     // Native Stunts: seed and metadata for this submission, one mutable
@@ -218,6 +220,11 @@ public:
     bool WriteTables(const unsigned char *host, std::size_t offset, std::size_t bytes, std::string *error);
     // Scripted targets: the jobs' objectives (kScriptedDoubles each) before the set's next Submit, after its Collect.
     double *Scripted(int set, std::size_t n, std::string *error);
+    // ... and for jobs built on the device (once, before ReserveJobs: SetScripted): the host memory of the next SubmitJobs'
+    // objectives after each of the shared prefix's `rows` ticks, and where that batch's jobs leave theirs.
+    void SetScripted();
+    double *ScriptedSeeds(int set, std::size_t rows, std::string *error);
+    const double *DeviceScripted(int set) const;
     // Programs that read the latest ticks (once, before Reserve): the words of a job's history.
     void SetTemporal(std::uint32_t words);
     // The host memory of the next Submit's seeds: `rows` histories (JudgeConfig::temporalSeeds), one per tick of the
