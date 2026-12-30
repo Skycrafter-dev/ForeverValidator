@@ -451,6 +451,7 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     endif()
     target_sources(forevervalidator_core PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_scripts.cu")
     target_link_libraries(forevervalidator_core PUBLIC CUDA::cudart)

@@ -580,18 +580,21 @@ struct Search {
     // 4. The exact collision.
     template <bool Kinds>
     __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, const Asked &it, const Place &where) {
+        Exact<Kinds>(from, pooled, it.hit >> 12u, it.pair & 7u, Named{where.surface & NoSurface, (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell});
+    }
+    template <bool Kinds>
+    __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, std::uint32_t whose, std::uint32_t hotShape, const Named &named) {
         const auto *const places = parts.places; const auto *const leaves = parts.leaves; const auto *const materials = parts.materials;
         bool found = false, trigger = false, listed = true, sphere = false;
         Touch touch;
-        std::uint32_t whose = 0u, s = 0u, material = 0u;
+        std::uint32_t s = 0u, material = 0u;
         cd::SphereContact contact;
         GmVec3 face, radii, inverseRadii, back1;
         GmIso4 toMesh, toWorld;
         {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
-            whose = it.hit >> 12u;
             const Car &own = CarOf<Kinds>(whose);
-            s = own.hot.shape[it.pair & 7u];
-            const std::uint32_t cell = (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell, surface = where.surface & NoSurface;
+            s = own.hot.shape[hotShape];
+            const std::uint32_t cell = named.cell, surface = named.surface;
             const Shape &shape = own.shape[s];
             const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, shape, s);
             radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
@@ -615,7 +618,7 @@ struct Search {
             touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
         }
         if constexpr (AnyCar) if (from + lane < pooled && (AnyOf<Kinds>(whose).spheres >> s & 1u) != 0u) {   // (a sphere: all of its contact here)
-            const std::uint32_t cell = (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell, surface = where.surface & NoSurface;
+            const std::uint32_t cell = named.cell, surface = named.surface;
             const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, CarOf<Kinds>(whose).shape[s], s);
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);

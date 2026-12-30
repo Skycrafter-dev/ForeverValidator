@@ -10,6 +10,9 @@
 #include "simulation/backends/cuda/core/cuda_core_scripts.cuh"
 #endif
 #include "simulation/backends/cuda/core/near.cuh"
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+#include "simulation/backends/cuda/core/near_table.cuh"
+#endif
 #include "simulation/backends/cuda/core/respond.cuh"
 #include "simulation/backends/cuda/core/order.cuh"
 #include "simulation/backends/cuda/core/move.cuh"
@@ -19,7 +22,7 @@ namespace forevervalidator::simulation::cuda::core {
 namespace nl = ::nearlist;
 
 // What ends a car's way here (0: nothing).
-enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves };
+enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };
 
 // (no constructor runs: it is copied in member by member, and stays in registers)
 union LaneState {
@@ -96,6 +99,25 @@ struct Lane {
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &, bool, bool turn) {
+        const std::uint32_t thread = nl::WarpLane();
+        nl::Back *const back = memory.back + nl::WarpAt();
+        const auto &w = state.vehicle.wheels.values;
+        const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
+        const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
+        const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
+        nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
+        nl::TableSearch::Cells cells;
+        const bool known = search.LookUp(memory.scene.map, pose, wheelY, turn, cells);
+        search.PublishPlace(pose, wheelY);
+        search.RunTable(memory.scene.map, pose, turn && known, cells);
+        const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
+        const std::uint32_t count = turn && known && search.room ? ordered : nl::NoList;
+        if (turn && count == nl::NoList) why = !known ? (cells.waits ? NoBlockYet : NoListHere) : !search.room ? NoRoomHere : UnknownOrder;
+        return count;
+    }
+#else
     __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &steps, bool alive, bool turn) {
         const std::uint32_t thread = nl::WarpLane();
         nl::Back *const back = memory.back + nl::WarpAt();
@@ -174,6 +196,7 @@ struct Lane {
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
         return count;
     }
+#endif
 
     // The length of the tick's substeps, and of the last one.
     float split = 0.0f, remaining = 0.0f;

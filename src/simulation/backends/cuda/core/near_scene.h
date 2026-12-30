@@ -52,12 +52,19 @@ struct Ground;
 #ifndef TABLE_WHEEL_BITS
 #define TABLE_WHEEL_BITS 4u   // (3u: cells of half a meter, for cards with little memory)
 #endif
-constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 1016u, WantedMost = 4095u;
+constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 2032u, WantedMost = 4095u;
 constexpr float BlockSize = 4.0f, BodyRoom = 0.02f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
 // A flat piece of the map, a triangle or two: n, n . point; its box in the world: the middle and half its size, 10 bits an axis in sixteenths of a meter (1023: as large as may be); the line between its two triangles (of one alone: its longest side), m and m . point,
-// m in the piece's plane and away from the first triangle. A plane or line that is less sure than BodyRoom has a shorter n or m, down to 0. Its triangles are named[piece * 2] and the next one.
+// m in the piece's plane and away from the first triangle. n is as long as makes BodyRoom the right allowance for the plane, down to 0; m is 0 where the line is less sure than BodyRoom. Its triangles are named[piece * 2] and the next one.
 struct alignas(16) FlatPiece { float plane[4], middle[3]; std::uint32_t half; float side[4]; };
+// The box of a piece of a body's list, for a first look at eight at a time: from the block's corner less BoxAside, in steps, x | y << 10 | z << 20, the lower side rounded down, the upper one up, with the highest bit of each ten set (BoxHigh).
+struct alignas(8) PieceBox { std::uint32_t low, high; };
+constexpr float BoxAside = 6.0f, StepsAMeter = 32.0f;
+constexpr std::uint32_t BoxHigh = 1u << 9u | 1u << 19u | 1u << 29u;
+// A cell of the body's: two planes, n and n . point; a car whose body is wholly before one of them (BodyRoom counted) can touch nothing that is behind it. The list is in four parts of whole eights: what only the first plane has behind it, what none has, what only the second has, what both have.
+// all: how many eights << 24 | from where on, in eights; parts: the lengths of the first three, 8 bits each. No plane is known: it is (0 0 0 1), and nothing is before it.
+struct alignas(16) BodyCell { float floor[2][4]; std::uint32_t all, parts, unused[2]; };
 // What the exact test wants of a triangle, for one that stands straight all of it. what: StandsStraight | 16: a trigger; corners and bounds in the mesh's axes, where 'what' says so with the other sign.
 struct alignas(16) MapFace {
     GmVec3 at; std::uint32_t what; GmVec3 center; std::uint32_t actor; GmVec3 half; std::uint32_t record;
@@ -67,9 +74,8 @@ struct alignas(16) MapFace {
 static_assert(sizeof(MapFace) == 128u);
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const FlatPiece *pieces; const std::uint32_t *lists;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's are counted in fours)
+    const std::uint32_t *wheelCells; const BodyCell *bodyCells; const Named *named; const FlatPiece *pieces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's have their own array, are counted in eights and have their boxes beside them)
     const MapFace *faces;     // (of named[n], in its place)
-    const float *planes;      // (four for each entry of 'lists', in its place: that piece's plane)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
     float middle[3];            // (in the car: the point whose cell the body asks)
 };

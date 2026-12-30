@@ -64,9 +64,9 @@
 #endif
 #include "simulation/backends/cuda/core/cuda_core_kernel.h"
 #include "simulation/backends/cuda/core/cuda_core_tick.cuh"
-#include "simulation/backends/cuda/core/map_fill.cuh"
 #if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS) && !defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
 #include "simulation/backends/cuda/core/cuda_car_order.cuh"
+#include "simulation/backends/cuda/core/map_fill.cuh"
 #endif
 #endif
 
@@ -7387,7 +7387,7 @@ struct CudaSearchExecutor::Impl {
     // each block's cars, and the candidates it leaves to the present kernel.
     bool usesCore = false;
     bool gearedDrive = false;   // every car's (force model 6)
-    SimulationKernelMetrics coreKernelMetrics;
+    SimulationKernelMetrics coreKernelMetrics, coreTableMetrics;   // (the second: the kernel that asks the map table)
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
     bool coreSmallBlocks = false;   // (before Volta a block has 48 KB of shared memory at the most)
     std::size_t CoreSharedBytes(std::uint32_t warps) const { return coreStep > 1u ? nearlist::SharedBytesOf(warps, coreSmallBlocks) : 0u; }
@@ -7421,6 +7421,7 @@ struct CudaSearchExecutor::Impl {
         return std::min(blocks, std::max(1u,
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
+    std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
     // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of.
     static std::uint32_t CoreLanes(std::size_t candidates) {
         return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
@@ -7505,10 +7506,14 @@ struct CudaSearchExecutor::Impl {
         if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
+#if FOREVERVALIDATOR_CORE_MAP
+        const bool tabled = !coreWide && !coreScripted && !clips && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CudaCoreTableSearchKernel() != nullptr &&
+                LoadSimulationKernelMetrics(CudaCoreTableSearchKernel(), properties, &coreTableMetrics, &ignored);
+#endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !coreNear.Allocate(std::max(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(UINT32_MAX)))) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7520,8 +7525,7 @@ struct CudaSearchExecutor::Impl {
         }
         usesCore = true;
 #if FOREVERVALIDATOR_CORE_MAP
-        // (the narrow core alone asks it)
-        if (coreWide || coreScripted || clips || std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") != nullptr) return;
+        if (!tabled) return;   // (the narrow core alone asks it)
         CoreMapUse::Key key;
         if (cudaGetDevice(&key.device) != cudaSuccess) return;
         std::memcpy(key.scene, made->hash, sizeof key.scene);
@@ -7556,7 +7560,7 @@ struct CudaSearchExecutor::Impl {
         }
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
-        scene.map = coreMap.Get()->Table();
+        if (!coreMap.Get()->Full()) scene.map = coreMap.Get()->Table();   // (else the launch goes by the lists)
     }
 #endif
 #endif
@@ -8833,8 +8837,9 @@ struct CudaSearchExecutor::Impl {
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
-        const std::uint32_t blockWarps = coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
-        const std::uint32_t blocks = blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
+        const bool byTable = a.nearScene.map.bricks != nullptr;
+        const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
+        const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
@@ -8887,18 +8892,19 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, coreScripted ? 2 : coreWide ? 1 : 0);
+            const std::pair<int, int> here(device, byTable ? 3 : coreScripted ? 2 : coreWide ? 1 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? SetCudaCoreTableConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreWide ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
-                                            std::index_sequence_for<CoreArguments>{}, CoreSharedBytes(blockWarps));
+            error = LaunchRuntimeKernelImpl(byTable ? CudaCoreTableSearchKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
+                                            std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
         if (error != cudaSuccess) return error;
 #if FOREVERVALIDATOR_CORE_MAP
@@ -9596,7 +9602,7 @@ struct CudaSearchExecutor::Impl {
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
-                    std::fprintf(stderr, "map table: %u blocks and %u empty ones, %u entries in lists, %.1f MB, %.1f ms to fill them%s\n", map->Blocks(), map->Empty(), map->Entries(),
+                    std::fprintf(stderr, "map table: cars waited %u times for a block; %u blocks and %u empty ones, %u entries in the wheels' lists, %u in the body's, %.1f MB, %.1f ms to fill them%s\n", whys[CoreWaited], map->Blocks(), map->Empty(), map->Entries(), map->BodyEntries(),
                                  map->Bytes() / 1048576.0, map->Milliseconds(), map->Full() ? ", FULL" : "");
                 }
 #endif

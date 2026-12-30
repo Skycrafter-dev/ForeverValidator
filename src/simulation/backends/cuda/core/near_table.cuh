@@ -1,0 +1,270 @@
+// The contacts of a warp's cars from the map table (near_scene.h, MapTable): a car asks the cells of its wheels' centers and of its middle, a sieve picks the triangles, and the exact collision is the lists' one (near.cuh).
+// For the kernel that has this way alone (cuda_search_core_table.cu): code that is there for the lists makes it slower even where it never runs.
+#pragma once
+#include "simulation/backends/cuda/core/near.cuh"
+namespace nearlist {
+__device__ __forceinline__ Named ReadNamed(const Named *from) {
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+    return *from;
+#else
+    const uint2 v = *reinterpret_cast<const uint2 *>(from);
+    return {v.x, v.y};
+#endif
+}
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+#define NEAR_TABLE(i, n) gTab[i] += (n)
+inline long gTab[8]; inline long gFloor[5]; inline long byTable = 0, byLists = 0;
+#else
+#define NEAR_TABLE(i, n) ((void)0)
+#endif
+struct TableSearch : Search {
+    // (what the exact test alone asks of a car)
+    __device__ __forceinline__ void PublishPlace(const GmIso4 &pose, const float (&wheelY)[4]) {
+        const GmMat3 &r = pose.rotation;
+        b.pose[lane][0] = make_float4(r.basisX.x, r.basisX.y, r.basisX.z, 0.0f);
+        b.pose[lane][1] = make_float4(r.basisY.x, r.basisY.y, r.basisY.z, 0.0f);
+        b.pose[lane][2] = make_float4(r.basisZ.x, r.basisZ.y, r.basisZ.z, 0.0f);
+        b.pose[lane][3] = make_float4(wheelY[0], wheelY[1], wheelY[2], wheelY[3]);
+        b.place[lane].x = pose.translation.x; b.place[lane].y = pose.translation.y; b.place[lane].z = pose.translation.z; b.place[lane].touches = 0u;
+    }
+    // The map table (maptable.md): the cells of the wheels' centers and of the car's middle. False: the table does not know them.
+    static constexpr std::uint32_t MostPieceNumber = 0x3ffffffu;
+    __device__ __forceinline__ static float PlaneRoomOf(std::uint32_t entry) { return fmaf(static_cast<float>(entry >> 30u), 0.75f * BodyRoom, BodyRoom); }   // (TableMaker::Entry)
+    template <std::uint32_t Of> struct Bits { static constexpr std::uint32_t Count = Of; };
+    static constexpr std::uint32_t MostWheels = 192u;
+    struct Cells { std::uint32_t wheel[4], body; float from[3]; bool waits; };   // (from: where the boxes of the body's block are counted from; waits: a block is not there yet)
+    __device__ __forceinline__ bool LookUp(const MapTable &m, const GmIso4 &pose, const float (&wheelY)[4], bool turn, Cells &cells) const {
+        const GmMat3 &r = pose.rotation; const GmVec3 &t = pose.translation;
+        std::uint32_t block[5], in[5], place[5];
+#pragma unroll
+        for (std::uint32_t h = 0u; h < 5u; ++h) {
+            const float cx = h < 4u ? car.hot.x[h & 3u] : m.middle[0], cy = h < 4u ? wheelY[h & 3u] : m.middle[1], cz = h < 4u ? car.hot.z[h & 3u] : m.middle[2];
+            const float per = static_cast<float>(1u << (h < 4u ? WheelBits : BodyBits)) / BlockSize;
+            const auto axis = [&](float x, float y, float z, float at, float origin, std::uint32_t size) {   // (what is outside, or no number, falls into a block at the rim, which is never filled)
+                const float g = (fmaf(cz, z, fmaf(cy, y, fmaf(cx, x, at))) - origin) * per;
+                const std::uint32_t c = static_cast<std::uint32_t>(fmaxf(g, 0.0f)), most = (size << (h < 4u ? WheelBits : BodyBits)) - 1u;
+                return c < most ? c : most;
+            };
+            const std::uint32_t x = axis(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, m.origin[0], m.size[0]), y = axis(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, m.origin[1], m.size[1]), z = axis(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, m.origin[2], m.size[2]);
+            const std::uint32_t bits = h < 4u ? WheelBits : BodyBits, low = (1u << bits) - 1u;
+            place[h] = (x >> bits) + m.size[0] * ((y >> bits) + m.size[1] * (z >> bits));
+            in[h] = (x & low) | (y & low) << bits | (z & low) << 2u * bits;
+            if (h == 4u) { cells.from[0] = static_cast<float>(x >> bits) * BlockSize + (m.origin[0] - BoxAside); cells.from[1] = static_cast<float>(y >> bits) * BlockSize + (m.origin[1] - BoxAside); cells.from[2] = static_cast<float>(z >> bits) * BlockSize + (m.origin[2] - BoxAside); }
+            block[h] = m.bricks[place[h]];
+        }
+        std::uint32_t most = 0u, missing = 0u;
+#pragma unroll
+        for (std::uint32_t h = 0u; h < 5u; ++h) {
+            std::uint32_t word;
+            if (h < 4u) word = m.wheelCells[block[h] * WheelCells + in[h]];
+            else {
+                // (the body before one of the cell's planes: what is behind that is left out)
+                const BodyCell its = cd::ReadScene(m.bodyCells + block[h] * BodyCells + in[h]); const Hot &hot = car.hot; std::uint32_t after[2];
+#pragma unroll
+                for (std::uint32_t f = 0u; f < 2u; ++f) {
+                    const float (&p)[4] = its.floor[f];
+                    const float nx = Dot3(p[0], p[1], p[2], r.basisX.x, r.basisX.y, r.basisX.z), ny = Dot3(p[0], p[1], p[2], r.basisY.x, r.basisY.y, r.basisY.z), nz = Dot3(p[0], p[1], p[2], r.basisZ.x, r.basisZ.y, r.basisZ.z), before = Dot3(p[0], p[1], p[2], t.x, t.y, t.z) - (p[3] + BodyRoom);
+                    const float xx = nx * nx, yy = ny * ny, zz = nz * nz, yz = ny * nz; std::uint32_t off = 0u;
+#pragma unroll
+                    for (std::uint32_t k = 0u; k < 4u; ++k) { const float (&s)[4] = hot.support[k]; const float beyond = fmaf(nz, hot.z[4u + k], fmaf(ny, hot.y[4u + k], fmaf(nx, hot.x[4u + k], before))); off |= __float_as_uint(beyond) | __float_as_uint(fmaf(beyond, beyond, -fmaf(yz, s[3], fmaf(zz, s[2], fmaf(yy, s[1], xx * s[0]))))); }
+                    after[f] = off >> 31u;
+                }
+                const std::uint32_t one = its.parts & 255u, none = its.parts >> 8u & 255u, two = its.parts >> 16u, all = its.all >> 24u, skip = after[0] != 0u ? 0u : one, length = after[0] != 0u ? (after[1] != 0u ? all : one + none) : after[1] != 0u ? none + two : none;
+                word = length << 24u | ((its.all & 0xffffffu) + skip);
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+                if (turn && word < TooMany << 24u) { gFloor[0] += its.all >> 24u; gFloor[1] += its.parts >> 8u & 255u; gFloor[2] += word >> 24u; gFloor[3] += after[0] & after[1]; ++gFloor[4]; }
+#endif
+            }
+            if (h < 4u) cells.wheel[h & 3u] = word; else cells.body = word;
+            most = word > most ? word : most; missing |= (block[h] <= 1u ? 1u : 0u) << h;
+        }
+        cells.waits = turn && missing != 0u;
+        if (cells.waits) for (std::uint32_t h = 0u; h < 5u; ++h) if ((missing >> h & 1u) != 0u) {   // (seldom)
+            const std::uint32_t x = place[h] % m.size[0], y = place[h] / m.size[0] % m.size[1], z = place[h] / m.size[0] / m.size[1];
+            if (x == 0u || y == 0u || z == 0u || x + 1u >= m.size[0] || y + 1u >= m.size[1] || z + 1u >= m.size[2]) cells.waits = false;   // (at the rim: never)
+            else if (atomicCAS(m.bricks + place[h], 0u, 1u) == 0u) {
+                const std::uint32_t slot = atomicAdd(m.wanted, 1u);
+                if (slot < WantedMost) m.wanted[1u + slot] = place[h];
+            }
+        }
+        const bool known = (most < TooMany << 24u) & ((cells.wheel[0] >> 24u) + (cells.wheel[1] >> 24u) + (cells.wheel[2] >> 24u) + (cells.wheel[3] >> 24u) <= MostWheels);   // (more of the wheels' pieces than there is room for at once: the other way)
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+        if (turn) ++(known ? byTable : byLists);
+#endif
+        return known;
+    }
+    // The table's way. Its pools in shared memory, words of 32 bits, the car << 27 in each: the eights of the body's lists (which), the pieces whose boxes meet the body's (the place in 'bodyLists'), the pairs (the place in 'lists' or 'bodyLists', the shape << 24),
+    // and the triangles for the exact test (the place in 'named', the shape << 24).
+    static constexpr std::uint32_t MostAsked = (sizeof(b.pair) + sizeof(b.hit)) / 4u, MostSifted = 224u, MostSure = 160u, MostPieces = 128u, MostEights = MostAsked - MostSifted - MostSure - MostPieces;
+    __device__ __forceinline__ void RunTable(const MapTable &m, const GmIso4 &pose, bool turn, const Cells &cells) {
+        std::uint32_t *const asked = reinterpret_cast<std::uint32_t *>(b.pair), *const sure = asked + MostSifted, *const pieces = sure + MostSure, *const eights = pieces + MostPieces;
+        const Hot &hot = car.hot;
+        // The box around the body in the world, in the steps of its cell's boxes.
+        {
+            const GmMat3 &r = pose.rotation; const GmVec3 &t = pose.translation;
+            const auto axis = [&](float x, float y, float z, float at, float from, std::uint32_t shift, std::uint32_t &least, std::uint32_t &most) {
+                const float xx = x * x, yy = y * y, zz = z * z, yz = y * z; float low = 1.0e9f, high = -1.0e9f;
+#pragma unroll
+                for (std::uint32_t k = 0u; k < 4u; ++k) {
+                    const float (&s)[4] = hot.support[k];
+                    const float middle = fmaf(z, hot.z[4u + k], fmaf(y, hot.y[4u + k], x * hot.x[4u + k])), square = fmaf(yz, s[3], fmaf(zz, s[2], fmaf(yy, s[1], xx * s[0]))), wide = square * NearRoot(square);
+                    low = fminf(low, middle - wide); high = fmaxf(high, middle + wide);
+                }
+                const auto step = [&](float place) { return static_cast<std::uint32_t>(fminf(fmaxf(place, 0.0f), 511.0f)); };
+                least |= step((at - from + low - 0.005f) * StepsAMeter) << shift; most |= step((at - from + high + 0.005f) * StepsAMeter + 1.0f) << shift;
+            };
+            std::uint32_t least = 0u, most = BoxHigh;
+            axis(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, cells.from[0], 0u, least, most); axis(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, cells.from[1], 10u, least, most); axis(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, cells.from[2], 20u, least, most);
+            b.pose[lane][0].w = __uint_as_float(least); b.pose[lane][1].w = __uint_as_float(most);
+        }
+        // What a thread still has to put into the pools.
+        std::uint32_t body = turn ? cells.body & 0xffffffu : 0u, bodyLeft = turn ? cells.body >> 24u : 0u, waits = turn ? (cells.wheel[0] >> 24u) + (cells.wheel[1] >> 24u) + (cells.wheel[2] >> 24u) + (cells.wheel[3] >> 24u) : 0u;
+        // Room for as much of it as there is: how many of this thread's, from where on.
+        const auto share = [&](std::uint32_t mine, std::uint32_t &all, std::uint32_t most, std::uint32_t &slot) {
+            mine = mine < 255u ? mine : 255u;
+            slot = Places<8u>(mine, all);
+            if (all > most) all = most;
+            const std::uint32_t left = slot < most ? most - slot : 0u;
+            return mine < left ? mine : left;
+        };
+        struct Listed { std::uint32_t it, entry; };
+        struct Eight { uint4 two[4]; };
+        std::uint32_t eight = 0u, allEights = 0u, piece = 0u, allPieces = 0u, sift = 0u, allSifted = 0u, tests = 0u, doneEights = 0u, donePieces = 0u, doneSifted = 0u;
+        const std::uint32_t me = 1u << lane;
+        // Words for a pool, in the threads' order. False: there is no room for all; those from the front that fit are in it, and 'done' says whose, till the round has come again.
+        const auto put = [&](auto bits, std::uint32_t its, std::uint32_t &pooled, std::uint32_t most, std::uint32_t &done, const auto &write) {
+            std::uint32_t with = pooled, to = Places<decltype(bits)::Count>(its, with);
+            if (with <= most) { write(to); pooled = with; done = 0u; return true; }
+            const bool fits = to + its <= most;
+            if (fits) write(to);
+            const std::uint32_t front = __ballot_sync(0xffffffffu, fits), end = __shfl_sync(0xffffffffu, to + its, front == 0u ? 0u : __popc(front) - 1);
+            if (front != 0u) pooled = end;
+            done |= front;
+            return false;
+        };
+        for (;;) {   // (nearly always once)
+            if (sift >= allSifted) {
+                sift = allSifted = 0u;
+                if (piece >= allPieces) {
+                    piece = allPieces = 0u;
+                    if (eight >= allEights) {
+                        std::uint32_t slot;
+                        eight = allEights = 0u;
+                        const std::uint32_t mine = share(bodyLeft, allEights, MostEights, slot);
+                        for (std::uint32_t k = 0u; k < mine; ++k) eights[slot + k] = body + k | lane << 27u;
+                        body += mine; bodyLeft -= mine;
+                        SyncWarp();
+                    }
+                    // 1. The body: eight pieces of its cell's list, whichever car's: whose boxes meet the body's.
+                    eight = Rounds(eight, allEights, [&](std::uint32_t i) { return eights[i]; }, [&](std::uint32_t it) { return cd::ReadScene(reinterpret_cast<const Eight *>(m.boxes) + (it & 0xffffffu)); },
+                        [&](std::uint32_t from, std::uint32_t it, const Eight &boxes) {
+                            const std::uint32_t whose = it >> 27u, least = __float_as_uint(b.pose[whose][0].w), most = __float_as_uint(b.pose[whose][1].w);
+                            std::uint32_t found = 0u;
+#pragma unroll
+                            for (std::uint32_t i = 0u; i < 4u; ++i) {
+                                const uint4 two = boxes.two[i];
+                                found |= ((((two.y - least) & (most - two.x) & BoxHigh) == BoxHigh ? 1u : 0u) | (((two.w - least) & (most - two.z) & BoxHigh) == BoxHigh ? 2u : 0u)) << (2u * i);
+                            }
+                            if (from + lane >= allEights || (doneEights & me) != 0u) found = 0u;
+                            NEAR_TABLE(0, from + lane < allEights && (doneEights & me) == 0u); if (lane == 0u) NEAR_TABLE(4, 1);
+                            return put(Bits<4u>{}, __popc(found), allPieces, MostPieces, doneEights, [&](std::uint32_t to) { for (; found != 0u; found &= found - 1u) pieces[to++] = (it << 3u & 0xffffffu) + cd::LowestBit(found) | whose << 27u; });
+                        });
+                    SyncWarp();
+                }
+                // 1b. Such a piece: which of the body's shapes reach its plane.
+                piece = Rounds(piece, allPieces, [&](std::uint32_t i) { const std::uint32_t it = pieces[i]; return Listed{it, m.bodyLists[it & 0xffffffu]}; }, [&](const Listed &it) { return *reinterpret_cast<const float4 *>(m.pieces[it.entry >> 1u & MostPieceNumber].plane); },
+                    [&](std::uint32_t from, const Listed &it, const float4 &p) {
+                        std::uint32_t found = 0u;
+                        if (from + lane < allPieces && (donePieces & me) == 0u) {
+                            const std::uint32_t whose = it.it >> 27u;
+                            const float4 *const p4 = b.pose[whose];
+                            const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose];
+                            const float nx = Dot3(p.x, p.y, p.z, r0.x, r0.y, r0.z), ny = Dot3(p.x, p.y, p.z, r1.x, r1.y, r1.z), nz = Dot3(p.x, p.y, p.z, r2.x, r2.y, r2.z), before = Dot3(p.x, p.y, p.z, t.x, t.y, t.z) - p.w;
+                            const float xx = nx * nx, yy = ny * ny, zz = nz * nz, yz = ny * nz, room = PlaneRoomOf(it.entry);
+#pragma unroll
+                            for (std::uint32_t k = 0u; k < 4u; ++k) {
+                                const float (&s)[4] = hot.support[k];
+                                const float off = fmaf(nz, hot.z[4u + k], fmaf(ny, hot.y[4u + k], fmaf(nx, hot.x[4u + k], before))), beyond = fmaxf(off - room, 0.0f), reach = fmaf(yz, s[3], fmaf(zz, s[2], fmaf(yy, s[1], xx * s[0])));
+                                const std::uint32_t out = __float_as_uint(off + room) | __float_as_uint(fmaf(-beyond, beyond, reach));   // (the signs: the center behind the plane, or farther before it than the shape reaches)
+                                found |= (~out >> 31u) << k;
+                            }
+                        }
+                        NEAR_TABLE(1, from + lane < allPieces && (donePieces & me) == 0u);
+                        return put(Bits<3u>{}, __popc(found), allSifted, MostSifted, donePieces, [&](std::uint32_t to) { for (; found != 0u; found &= found - 1u) asked[to++] = it.it | (4u + cd::LowestBit(found)) << 24u; });
+                    });
+                if (piece >= allPieces && eight >= allEights) {   // the wheels: every piece that their cells name, of as many cars as there is room for
+                    std::uint32_t all = allSifted, slot = Places<8u>(waits, all);
+                    const bool fits = slot + waits <= MostSifted;
+                    if (all > MostSifted) { const std::uint32_t front = __ballot_sync(0xffffffffu, fits); all = __shfl_sync(0xffffffffu, slot + waits, front == 0u ? 0u : __popc(front) - 1); if (front == 0u) all = allSifted; }
+                    allSifted = all;
+                    if (fits && waits != 0u) {
+                        const std::uint32_t n0 = cells.wheel[0] >> 24u, n1 = cells.wheel[1] >> 24u, n2 = cells.wheel[2] >> 24u, n3 = cells.wheel[3] >> 24u, a = n0 > n1 ? n0 : n1, c = n2 > n3 ? n2 : n3, most = a > c ? a : c, car = lane << 27u;
+                        std::uint32_t *const to0 = asked + slot, *const to1 = to0 + n0, *const to2 = to1 + n1, *const to3 = to2 + n2;
+                        const std::uint32_t w0 = (cells.wheel[0] & 0xffffffu) | car, w1 = (cells.wheel[1] & 0xffffffu) | 1u << 24u | car, w2 = (cells.wheel[2] & 0xffffffu) | 2u << 24u | car, w3 = (cells.wheel[3] & 0xffffffu) | 3u << 24u | car;
+#pragma unroll 1
+                        for (std::uint32_t k = 0u; k < most; ++k) {
+                            if (k < n0) to0[k] = w0 + k;
+                            if (k < n1) to1[k] = w1 + k;
+                            if (k < n2) to2[k] = w2 + k;
+                            if (k < n3) to3[k] = w3 + k;
+                        }
+                        waits = 0u;
+                    }
+                }
+                SyncWarp();
+            }
+            // 2. A shape and a piece. Where the ellipsoid cuts the piece's plane there is an ellipse, and what they touch in is in it: it is in a ball around the ellipse's middle, which has to reach the piece's box and one of its triangles.
+            sift = Rounds(sift, allSifted, [&](std::uint32_t i) { const std::uint32_t it = asked[i]; return Listed{it, ((it >> 26u & 1u) != 0u ? m.bodyLists : m.lists)[it & 0xffffffu]}; }, [&](const Listed &it) { return cd::ReadScene(m.pieces + (it.entry >> 1u & MostPieceNumber)); },
+                [&](std::uint32_t from, const Listed &its, const FlatPiece &p) {
+                    const std::uint32_t it = its.it;
+                    std::uint32_t found = 0u;
+                    if (from + lane < allSifted && (doneSifted & me) == 0u) {
+                        const std::uint32_t whose = it >> 27u, h = it >> 24u & 7u;
+                        const float4 *const p4 = b.pose[whose];
+                        const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose]; const float tx = t.x, ty = t.y, tz = t.z;
+                        const float cx = hot.x[h], cy = h < 4u ? reinterpret_cast<const float *>(p4 + 3)[h] : hot.y[h], cz = hot.z[h], widest = hot.widest[h];
+                        const float (&s)[4] = hot.sieve[h];
+                        const float nx = Dot3(p.plane[0], p.plane[1], p.plane[2], r0.x, r0.y, r0.z), ny = Dot3(p.plane[0], p.plane[1], p.plane[2], r1.x, r1.y, r1.z), nz = Dot3(p.plane[0], p.plane[1], p.plane[2], r2.x, r2.y, r2.z);
+                        const float off = fmaf(nz, cz, fmaf(ny, cy, fmaf(nx, cx, Dot3(p.plane[0], p.plane[1], p.plane[2], tx, ty, tz) - p.plane[3])));
+                        const float twist = 0.5f * s[3], sx = s[0] * nx, sy = fmaf(s[1], ny, twist * nz), sz = fmaf(s[2], nz, twist * ny);
+                        const float root = NearRoot(fmaf(sz, nz, fmaf(sy, ny, sx * nx)) + 1.0e-30f), per = root * root, by = off * per;   // (no plane is known: n is 0, and so is by)
+                        const float room = PlaneRoomOf(its.entry), more = h < 4u ? 0.0f : __uint_as_float((its.entry >> 27u & 7u) + 122u << 23u);   // (the entry of a wheel's list has none of these bits)
+                        const float beyond = fmaxf(fabsf(off) - room, 0.0f), left = 1.001f - beyond * beyond * per, loose = widest * room * root + more;
+                        const float ex = fmaf(-sx, by, cx), ey = fmaf(-sy, by, cy), ez = fmaf(-sz, by, cz);
+                        // (how far the ellipse reaches from its middle along a direction of the car's space, and whether that is as far as 'far')
+                        const auto reaches = [&](float x, float y, float z, float far) {
+                            const float along = fmaf(z, sz, fmaf(y, sy, x * sx)), wide = fmaf(-along * along, per, fmaf(y * z, s[3], fmaf(z * z, s[2], fmaf(y * y, s[1], x * x * s[0])))), least = fmaxf(far - loose, 0.0f);
+                            return least * least <= fmaf(wide, left, 1.0e-5f);
+                        };
+                        const auto half = [&](std::uint32_t axis) { const std::uint32_t v = p.half >> 10u * axis & 1023u; return v == 1023u ? 1.0e9f : static_cast<float>(v) * 0.0625f; };
+                        const float x = fmaf(ez, r2.x, fmaf(ey, r1.x, fmaf(ex, r0.x, tx))), y = fmaf(ez, r2.y, fmaf(ey, r1.y, fmaf(ex, r0.y, ty))), z = fmaf(ez, r2.z, fmaf(ey, r1.z, fmaf(ex, r0.z, tz)));
+                        const bool near = (off > -room) & (left > 0.0f) & reaches(r0.x, r1.x, r2.x, fabsf(x - p.middle[0]) - half(0u)) & reaches(r0.y, r1.y, r2.y, fabsf(y - p.middle[1]) - half(1u)) & reaches(r0.z, r1.z, r2.z, fabsf(z - p.middle[2]) - half(2u));
+                        const float side = Dot3(x, y, z, p.side[0], p.side[1], p.side[2]) - p.side[3];
+                        const bool both = reaches(Dot3(p.side[0], p.side[1], p.side[2], r0.x, r0.y, r0.z), Dot3(p.side[0], p.side[1], p.side[2], r1.x, r1.y, r1.z), Dot3(p.side[0], p.side[1], p.side[2], r2.x, r2.y, r2.z), fabsf(side) - BodyRoom);
+                        found = (near & ((side < 0.0f) | both) ? 1u : 0u) | (near & ((side >= 0.0f) | both) ? (its.entry & 1u) << 1u : 0u);
+                    }
+                    if (lane == 0u) NEAR_TABLE(6, 1); NEAR_TABLE(5, from + lane < allSifted && (doneSifted & me) == 0u);
+                    return put(Bits<2u>{}, __popc(found), tests, MostSure, doneSifted, [&](std::uint32_t to) {
+                        const std::uint32_t name = (its.entry & 0xfffffeu) | (it & 0xff000000u);
+                        if ((found & 1u) != 0u) sure[to++] = name;
+                        if ((found & 2u) != 0u) sure[to] = name + 1u;
+                    });
+                });
+            const bool full = sift < allSifted, more = full || piece < allPieces || eight < allEights || __any_sync(0xffffffffu, (bodyLeft | waits) != 0u);
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+            if (lane == 0u && (full || !more)) { gTab[2] += tests; gTab[3] += (tests + 31) / 32; }
+#endif
+            if (full || !more) {
+                SyncWarp();
+                Rounds(0u, tests, [&](std::uint32_t k) { return sure[k]; }, [&](std::uint32_t it) { return ReadNamed(m.named + (it & 0xffffffu)); },
+                       [&](std::uint32_t from, std::uint32_t it, const Named &named) { NEAR_COUNT(3); Exact<false>(from, tests, it >> 27u, it >> 24u & 7u, named); return true; });
+                tests = 0u;
+                SyncWarp();
+            }
+            if (!more) break;
+        }
+        SyncWarp();
+    }
+
+};
+}  // namespace nearlist
