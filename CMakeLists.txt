@@ -644,6 +644,21 @@ if(FOREVERVALIDATOR_BUILD_SEARCH_BENCH)
     endif()
 endif()
 
+option(FOREVERVALIDATOR_BUILD_CPU_MATRIX
+       "Build forevervalidator-cpu-matrix: the optimized CPU against stored Reference results, and its speed, per map" OFF)
+if(FOREVERVALIDATOR_BUILD_CPU_MATRIX)
+    add_executable(forevervalidator-cpu-matrix
+        tools/search_bench/cpu_matrix.cpp)
+    target_link_libraries(forevervalidator-cpu-matrix PRIVATE
+        forevervalidator_native
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-cpu-matrix)
+    if(FOREVERVALIDATOR_RELEASE_IPO_AVAILABLE)
+        set_property(TARGET forevervalidator-cpu-matrix PROPERTY
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
+endif()
+
 # Experimental twin engine (docs/twin/integration.md): twin libraries, the
 # "twin" backend in forevervalidator_core, experimental/twin.h, CTest tests.
 option(FOREVERVALIDATOR_BUILD_TWIN
