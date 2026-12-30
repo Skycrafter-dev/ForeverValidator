@@ -206,6 +206,10 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
 #define FOREVERVALIDATOR_CORE_ROUNDS 128
 #endif
+// 0: a launch ends when all cars had their turn, with blocks that wait for the last ones.
+#if !defined(FOREVERVALIDATOR_CORE_MORE)
+#define FOREVERVALIDATOR_CORE_MORE 1
+#endif
 // How many cars of a warp have to be missing before it takes new ones.
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
 #define FOREVERVALIDATOR_CORE_REFILL 1
@@ -245,12 +249,25 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
+    std::uint32_t warp = warps, idle = 0u;
     for (;;) {
-    std::uint32_t warp = warps;
+    __threadfence();   // (what this warp wrote is there before another may take its cars)
+    __syncwarp();
     if (threadIdx.x == 0u) {
-        if (!over && *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps) warp = atomicAdd(a.turns, 1u);
+        if (warp < warps) *reinterpret_cast<volatile std::uint32_t *>(a.busy + warp) = 0u;
+        warp = warps;
+        // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
+        // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
+        const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u;
+        for (std::uint32_t tries = 0u; !over && tries < 8u && warp == warps; ++tries) {
+            const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
+            if (turn == UINT32_MAX || (turn >= warps && !more)) break;
+            const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);
+            if (atomicCAS(a.busy + one, 0u, 1u) == 0u) warp = one;
+        }
     }
     warp = __shfl_sync(Everyone, warp, 0u);
+    __threadfence();
     if (warp >= warps) break;
     // (the record of the car at hand)
     const std::uint32_t place = warp * CoreBlockSize + threadIdx.x, lane = a.order != nullptr ? a.order[place] : place;
@@ -391,6 +408,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             waits = true;
         }
         if (paused) { slot = a.who[lane]; load(); }
+        idle = __any_sync(Everyone, paused) || *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? 0u : idle + 1u;
     }
 
     bool stops = false;
