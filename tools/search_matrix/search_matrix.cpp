@@ -622,7 +622,7 @@ struct Options {
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
     bool eachAfterBaseline = false;
     double seconds = 6.0, launchMs = 30.0;
-    std::string after;
+    std::string after, samples;
 };
 
 bool Matches(const std::vector<std::string> &names, const std::string &name) {
@@ -745,10 +745,28 @@ std::uint64_t Sum(const std::string &text, const std::string &what) {
     return sum;
 }
 
+bool HigherIsBetter(const Configuration &c) {
+    return std::visit([](const auto &e) {
+        using E = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<E, PhysicsSandboxCudaVelocityEvaluator> || std::is_same_v<E, PhysicsSandboxCudaStuntPointsEvaluator>) return true;
+        else if constexpr (std::is_same_v<E, PhysicsSandboxCudaVolumeEntryEvaluator> || std::is_same_v<E, PhysicsSandboxCudaCustomVolumeEntryEvaluator>) return e.entrySpeed;
+        else if constexpr (std::is_same_v<E, PhysicsSandboxCudaConditionTimeEvaluator>) return e.maximize;
+        else return false;
+    }, c.evaluator);
+}
+
 struct Failure { std::string message; bool memory = false; };
 
 // One row's search: the baseline, a warm-up batch, then the measured ones.
-std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSandbox &box, Configuration c, std::uint32_t batch, Measured &m) {
+std::optional<Failure> RunSearch(const Options &o, const std::string &label, const Kind &kind, PhysicsSandbox &box, Configuration c, std::uint32_t batch, Measured &m) {
+#if !defined(_WIN32)
+    // (a test build with the speed fleet's records patch appends every attempt's result there; others ignore it)
+    if (!o.samples.empty()) {
+        const std::string file = o.samples + "/" + label + "-" + kind.name + "-" + std::to_string(batch) + ".bin";
+        std::remove(file.c_str());
+        ::setenv("FOREVERVALIDATOR_SEARCH_SAMPLES", file.c_str(), 1);
+    }
+#endif
     Fnv hash;
     const auto failure = [](const PhysicsSandboxError &e) { return Failure{TextOf(e), IsMemory(e)}; };
     Said said(o.engine == "cuda" || o.engine == "hip");
@@ -1010,7 +1028,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
         std::uint32_t batch = asked != 0u ? asked : 131072u;
         for (;;) {
             Measured m;
-            const std::optional<Failure> f = RunSearch(o, kind, box, c, batch, m);
+            const std::optional<Failure> f = RunSearch(o, map.label, kind, box, c, batch, m);
             if (kind.mode == Mode::Promote) box.RestoreState(branch.Value());
             if (f) {
                 if (f->memory && asked == 0u && batch > 1024u) { batch /= 2u; continue; }
@@ -1045,7 +1063,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs).Number("host_generation_ms", m.hostGenerationMs)
                     .Number("host_physics_ms", m.hostPhysicsMs).Number("host_evaluation_ms", m.hostEvaluationMs)
                     .Number("improvements", double(m.improvements)).Number("promotions", m.promotions).Number("promotion_seconds", m.setupSeconds)
-                    .Number("around_walls_reruns", m.reruns).Number("first_batch_attempts", batch).Text("way", m.way).Raw("hashes", hashes + "]").Print();
+                    .Number("around_walls_reruns", m.reruns).Number("first_batch_attempts", batch).Number("higher_is_better", HigherIsBetter(c)).Text("way", m.way).Raw("hashes", hashes + "]").Print();
             break;
         }
     }
@@ -1114,6 +1132,7 @@ int main(int argc, char **argv) {
             else if (a[1] == 'e') o.each = std::uint32_t(std::atoi(v.c_str()));
             else if (a[1] == 'l') o.launchMs = std::atof(v.c_str());
             else if (a[1] == 'a') o.after = v;
+            else if (a[1] == 'S') o.samples = v;
             else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
         } else if (o.packs.empty()) o.packs = a;
         else if (o.engine.empty()) o.engine = a;
