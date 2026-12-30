@@ -186,10 +186,12 @@ inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCa
         CudaCandidatePhysicsState its = start;
         its.body.parameters.mass = h.dynaParameters.mass; its.body.parameters.bodyInertiaLike = h.dynaParameters.inverseBodyInertia;
         its.body.parameters.localCenterOfMass = h.dynaParameters.localCenterOfMass; its.vehicle.gearedDrive.wheelLongitudinalSpan = h.wheelLongitudinalSpan;
+        its.body.physicalParameters.physicalResponseCoefA = h.dynaParameters.angularDampingScale;   // (RefreshPhysicalParameters)
         const auto same = [&](const CudaCandidatePhysicsState &c) {
             const auto &p = c.body.parameters, &q = its.body.parameters;
             return std::memcmp(&p.mass, &q.mass, 4u) == 0 && std::memcmp(&p.bodyInertiaLike, &q.bodyInertiaLike, sizeof(GmMat3)) == 0 && std::memcmp(&p.localCenterOfMass, &q.localCenterOfMass, sizeof(GmVec3)) == 0 &&
-                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0;
+                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0 &&
+                   std::memcmp(&c.body.physicalParameters.physicalResponseCoefA, &its.body.physicalParameters.physicalResponseCoefA, 4u) == 0;
         };
         if (std::none_of(cars.begin(), cars.end(), same)) cars.push_back(its);
     }
@@ -854,7 +856,7 @@ __device__ __noinline__ bool MoveClipCar(const Drive *cars, std::uint32_t bodies
         its = nullptr;
         for (std::uint32_t body = 0u; body < bodies; ++body) {
             const Drive &car = cars[setup * bodies + body];
-            if (p.mass == car.mass && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
+            if (p.mass == car.mass && state.body.physicalParameters.physicalResponseCoefA == car.turnDamping && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
                 same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ)) { its = &car; break; }
         }
     }
