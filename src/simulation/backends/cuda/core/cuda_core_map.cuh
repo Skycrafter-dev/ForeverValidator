@@ -181,28 +181,24 @@ private:
     void Fill(const std::uint32_t *places, std::uint32_t count) {
         const auto began = std::chrono::steady_clock::now();
         std::vector<nearlist::FillWanted> now; std::vector<std::uint32_t> candidates;
-        for (std::uint32_t i = 0u; i < count || !now.empty(); ++i) {
-            if (i < count) {
-                const std::uint32_t at = places[i];
-                if (at >= there.size() || there[at] || plan.Rim(at)) continue;
-                const std::uint32_t first = static_cast<std::uint32_t>(candidates.size());
-                plan.Candidates(at, candidates);
-                std::uint32_t its = static_cast<std::uint32_t>(candidates.size()) - first, number = nearlist::EmptyBlock;
-                if (its != 0u) {
-                    if (made + 1u > wheelCells.Count() / nearlist::WheelCells && (!Room(wheelCells, std::size_t{made + 1u} * nearlist::WheelCells, std::size_t{made} * nearlist::WheelCells, SIZE_MAX) ||
-                        !Room(bodyCells, wheelCells.Count() / nearlist::WheelCells * nearlist::BodyCells, std::size_t{made} * nearlist::BodyCells, SIZE_MAX))) { full = true; count = 0u; candidates.resize(first); if (now.empty()) break; }
-                    else number = made++;
-                } else ++empty;
-                if (!full) {
-                    if (its > nearlist::MostCandidates) { candidates.resize(first); its = 0u; }
-                    there[at] = true;
-                    now.push_back({at, first, its, number});
-                }
-            }
-            if (now.size() < Batch && i + 1u < count) continue;
-            if (!now.empty()) Launch(now, candidates);
-            now.clear(); candidates.clear();
+        const auto launch = [&] { if (!now.empty()) Launch(now, candidates); now.clear(); candidates.clear(); };
+        for (std::uint32_t i = 0u; i < count && !full; ++i) {
+            const std::uint32_t at = places[i];
+            if (at >= there.size() || there[at] || plan.Rim(at)) continue;
+            const std::uint32_t first = static_cast<std::uint32_t>(candidates.size());
+            plan.Candidates(at, candidates);
+            std::uint32_t its = static_cast<std::uint32_t>(candidates.size()) - first, number = nearlist::EmptyBlock;
+            if (its != 0u) {
+                if (!Room(wheelCells, std::size_t{made + 1u} * nearlist::WheelCells, std::size_t{made} * nearlist::WheelCells, SIZE_MAX) ||
+                    !Room(bodyCells, wheelCells.Count() / nearlist::WheelCells * nearlist::BodyCells, std::size_t{made} * nearlist::BodyCells, SIZE_MAX)) { full = true; candidates.resize(first); break; }
+                number = made++;
+            } else ++empty;
+            if (its > nearlist::MostCandidates) { candidates.resize(first); its = 0u; }   // (its cells say TooMany)
+            there[at] = true;
+            now.push_back({at, first, its, number});
+            if (now.size() == Batch) launch();
         }
+        launch();
         milliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     }
     void Launch(const std::vector<nearlist::FillWanted> &now, const std::vector<std::uint32_t> &candidates) {
