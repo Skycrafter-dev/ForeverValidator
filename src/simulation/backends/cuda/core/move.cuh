@@ -163,6 +163,9 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     if (MakeSmall(h, CudaTuningCurveId::AirControlZScale, air) && !std::isfinite(air.bounds[0])) d.airZScale = air.at[0].value;
     else if (any == nullptr) return false;
     else any->curves |= MakeLong(h, CudaTuningCurveId::AirControlZScale, d.longAir) ? 16u : 4u;
+#if defined(CORE_SAYS_SAMPLES)
+    if (std::getenv("TL_CURVES")) { std::fprintf(stderr, "CURVES %x step %g mass %g\n", any ? any->curves : 99u, p.maxStepDistance, p.mass); for (auto c : {CudaTuningCurveId::SteerSlowDownFromSpeed, CudaTuningCurveId::LateralContactSlowDownFromSpeed, CudaTuningCurveId::AirControlZScale}) std::fprintf(stderr, " %u keys\n", unsigned(t.curves[static_cast<std::size_t>(c)].keyCount)); }
+#endif
     const auto *values = reinterpret_cast<const float *>(base + h.transmissionValues.offset);
     const auto fill = [&](CudaTransmissionArrayId id, float *to) { const auto &a = g.transmissionArrays[static_cast<std::size_t>(id)]; for (std::uint32_t i = 0u; i < 8u; ++i) to[i] = i < a.valueCount ? values[a.firstValue + i] : 0.0f; };
     fill(CudaTransmissionArrayId::GearSpeedRatio, d.ratio); fill(CudaTransmissionArrayId::UpshiftThreshold, d.up); fill(CudaTransmissionArrayId::DownshiftThreshold, d.down);
