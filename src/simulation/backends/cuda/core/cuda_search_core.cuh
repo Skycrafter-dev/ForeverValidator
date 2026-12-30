@@ -400,10 +400,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                 if (kind == CudaSearchEvaluatorKind::Distance) {
                     // (such a tick is measured at its end, as in the present kernel)
                     if (!SameSlots(judged.race.checkpointSlotsPassed, car.triggers.Race().checkpointSlotsPassed)) checks = 0u;
-                    judged.race = car.triggers.Race();
                 }
+                judged.race = car.triggers.Race();
+                const auto &before = car.triggers.Before();
                 reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
-                        RaceEventAccepted(*a.evaluator, car.triggers.Race(), car.triggers.Before(), scene);
+                        CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes}, scene);
             }
             if (reached) {
                 DeviceSample sample{};
