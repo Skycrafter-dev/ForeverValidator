@@ -6681,7 +6681,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords);
+        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     static constexpr std::size_t CoreRecordWords() {
         return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
@@ -7873,6 +7873,7 @@ struct CudaSearchExecutor::Impl {
         a.taken = coreCold.Get() + CoreLanes() + 3u;
         a.turns = a.taken + 1u;
         a.whys = a.turns + 1u;
+        a.busy = carOrder.Get() + CoreLanes() + cuda::carorder::ScratchWords;
         a.snapshots = launch.snapshots;
         a.cold = coreCold.Get();
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
@@ -7882,6 +7883,7 @@ struct CudaSearchExecutor::Impl {
         if (!resumed) {
             if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (4u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.busy, 0, a.lanes / CoreBlockSize * sizeof(std::uint32_t));
         }
         // Neighbours into one warp: they share their triangles, and their ticks have as many substeps.
         if (!resumed && error == cudaSuccess) error = cudaMemsetAsync(a.turns, 0x7f, sizeof(std::uint32_t));   // (a new order)

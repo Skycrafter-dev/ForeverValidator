@@ -31,17 +31,21 @@ __constant__ __align__(16) unsigned char coreConstants[sizeof(CoreConstants)];
 __device__ __forceinline__ const CoreConstants &Constants() { return *reinterpret_cast<const CoreConstants *>(coreConstants); }
 
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
+// its: the car's record, 16 bytes aligned; the state is behind its two first words.
+__device__ __forceinline__ std::uint32_t Component(const uint4 &q, std::uint32_t index) { return index == 0u ? q.x : index == 1u ? q.y : index == 2u ? q.z : q.w; }
 template <bool Saving>
-__device__ __forceinline__ void MoveCoreState(std::uint32_t *words, std::uint32_t stride, CudaCandidatePhysicsState &s) {
-    const auto word = [&](std::uint32_t offset) -> std::uint32_t & { return words[static_cast<std::size_t>(offset / 4u) * stride]; };
+__device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidatePhysicsState &s) {
+    uint4 quad{};   // (loads of 16 bytes: a car's words lie side by side)
+    const auto word = [&](std::uint32_t offset) -> std::uint32_t & { return its[2u + offset / 4u]; };
+    const auto loaded = [&](std::uint32_t offset) { return Component(quad, (2u + offset / 4u) & 3u); };
     const auto load = [&](auto &member, std::uint32_t offset) {
         using T = std::remove_reference_t<decltype(member)>;
-        if constexpr (sizeof(T) == 8u) { const std::uint64_t v = word(offset) | std::uint64_t(word(offset + 4u)) << 32u; member = static_cast<T>(v); }
-        else if constexpr (std::is_same_v<T, float>) member = __uint_as_float(word(offset));
-        else if constexpr (std::is_same_v<T, bool>) member = (word(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u;
-        else if constexpr (std::is_same_v<T, CHmsCorpusId>) member = CHmsCorpusId::FromValue(word(offset));
-        else if constexpr (sizeof(T) == 4u) member = static_cast<T>(word(offset));
-        else member = static_cast<T>(word(offset) >> (8u * (offset & 3u)));
+        if constexpr (sizeof(T) == 8u) { const std::uint64_t v = loaded(offset) | std::uint64_t(loaded(offset + 4u)) << 32u; member = static_cast<T>(v); }
+        else if constexpr (std::is_same_v<T, float>) member = __uint_as_float(loaded(offset));
+        else if constexpr (std::is_same_v<T, bool>) member = (loaded(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u;
+        else if constexpr (std::is_same_v<T, CHmsCorpusId>) member = CHmsCorpusId::FromValue(loaded(offset));
+        else if constexpr (sizeof(T) == 4u) member = static_cast<T>(loaded(offset));
+        else member = static_cast<T>(loaded(offset) >> (8u * (offset & 3u)));
     };
     const auto store = [&](const auto &member, std::uint32_t offset) {
         using T = std::remove_cv_t<std::remove_reference_t<decltype(member)>>;
@@ -57,7 +61,15 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *words, std::uint32_
 #define CORE_HOT(offset, member) store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
 #define CORE_ALL(offset, member) load(s.member, offset);
+#else
+#if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
+        std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
+#endif
+#define CORE_NEED(offset, member) load(s.member, offset);
+#endif
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     }
 }
@@ -129,6 +141,52 @@ __device__ __forceinline__ void CopyJudged(const CudaCandidatePhysicsState &from
     CORE_JUDGED_WHEEL(0); CORE_JUDGED_WHEEL(1); CORE_JUDGED_WHEEL(2); CORE_JUDGED_WHEEL(3);
 #undef CORE_JUDGED_WHEEL
 #undef CORE_JUDGED
+}
+
+// Objects one after another in a record, from word At on, 16 bytes at a time.
+template <bool Saving>
+struct CoreRest {
+    std::uint32_t *its;
+    template <std::uint32_t At, std::uint32_t Bytes, typename T>
+    __device__ __forceinline__ void Move(T &value) const {
+        constexpr std::uint32_t Words = (Bytes + 3u) / 4u;
+        unsigned char *const bytes = reinterpret_cast<unsigned char *>(&value);
+        const auto size = [](std::uint32_t w) { return Bytes - 4u * w < 4u ? Bytes - 4u * w : 4u; };
+#pragma unroll
+        for (std::uint32_t q = At / 4u; q <= (At + Words - 1u) / 4u; ++q) {
+            uint4 four{};
+            std::uint32_t part[4]{};
+            const bool whole = 4u * q >= At && 4u * q + 3u < At + Words;
+            if (!Saving) { four = reinterpret_cast<const uint4 *>(its)[q]; }
+#pragma unroll
+            for (std::uint32_t c = 0u; c < 4u; ++c) {
+                const std::uint32_t w = 4u * q + c - At;
+                if (w >= Words) continue;
+                if (!Saving) { const std::uint32_t one = Component(four, c); memcpy(bytes + 4u * w, &one, size(w)); }
+                else {
+                    memcpy(&part[c], bytes + 4u * w, size(w));
+                    if (!whole) its[4u * q + c] = part[c];
+                }
+            }
+            if (Saving && whole) reinterpret_cast<uint4 *>(its)[q] = {part[0], part[1], part[2], part[3]};
+        }
+    }
+};
+template <bool Saving>
+__device__ __noinline__ void MoveCoreRest(
+        std::uint32_t *its, CandidateInputCursor &inputCursor, CudaSearchInputEvent &nextEvent, DeviceControlState &controlState, DeviceSample &localBest,
+        experimental::VelocityHold &velocityHold, std::uint32_t &evaluationIndex, std::uint32_t &flags) {
+    constexpr std::uint32_t A = 2u + ResumeWords<CudaCandidatePhysicsState>(), B = A + ResumeWords<CandidateInputCursor>(), C = B + ResumeWords<CudaSearchInputEvent>(),
+                            D = C + ResumeWords<DeviceControlState>(), E = D + ResumeWords<DeviceSample>(), F = E + ResumeWords<experimental::VelocityHold>();
+    const CoreRest<Saving> rest{its};
+    rest.template Move<A, sizeof inputCursor>(inputCursor);
+    rest.template Move<B, sizeof nextEvent>(nextEvent);
+    rest.template Move<C, sizeof controlState>(controlState);
+    // (only programs as the target have more in it: the plain core leaves that as it was made)
+    rest.template Move<D, CoreWide ? sizeof localBest : offsetof(DeviceSample, objectiveScores)>(localBest);
+    rest.template Move<E, sizeof velocityHold>(velocityHold);
+    rest.template Move<F, 4u>(evaluationIndex);
+    rest.template Move<F + 1u, 4u>(flags);
 }
 
 // The rest of the tick loop, the words after the state's.
@@ -213,6 +271,10 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
 #define FOREVERVALIDATOR_CORE_ROUNDS 128
 #endif
+// 0: a launch ends when all cars had their turn, with blocks that wait for the last ones.
+#if !defined(FOREVERVALIDATOR_CORE_MORE)
+#define FOREVERVALIDATOR_CORE_MORE 1
+#endif
 // How many cars of a warp have to be missing before it takes new ones.
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
 #define FOREVERVALIDATOR_CORE_REFILL 1
@@ -253,12 +315,25 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
+    std::uint32_t warp = warps, idle = 0u;
     for (;;) {
-    std::uint32_t warp = warps;
+    __threadfence();   // (what this warp wrote is there before another may take its cars)
+    __syncwarp();
     if (threadIdx.x == 0u) {
-        if (!over && *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps) warp = atomicAdd(a.turns, 1u);
+        if (warp < warps) *reinterpret_cast<volatile std::uint32_t *>(a.busy + warp) = 0u;
+        warp = warps;
+        // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
+        // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
+        const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u;
+        for (std::uint32_t tries = 0u; !over && tries < 8u && warp == warps; ++tries) {
+            const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
+            if (turn == UINT32_MAX || (turn >= warps && !more)) break;
+            const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);
+            if (atomicCAS(a.busy + one, 0u, 1u) == 0u) warp = one;
+        }
     }
     warp = __shfl_sync(Everyone, warp, 0u);
+    __threadfence();
     if (warp >= warps) break;
     // (the record of the car at hand)
     const std::uint32_t place = warp * CoreBlockSize + threadIdx.x, lane = a.order != nullptr ? a.order[place] : place;
@@ -314,7 +389,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         constexpr std::uint32_t CursorAt = offsetof(CudaCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
         made += tickIndex - firstTick;
-        MoveCoreState<true>(words, stride, state);
+        MoveCoreState<true>(its, state);
         words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         its[1] = tickIndex;
@@ -323,8 +398,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         if (car.triggers.Here()) car.triggers.Save();
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
-        ResumeRecord<true> record(its, 1u, 0u, 2u + StateWords);
-        TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     };
     const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
 #if defined(CORE_SAYS_SAMPLES)
@@ -351,9 +425,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     };
     const auto load = [&]() {
         tickIndex = firstTick = its[1];
-        MoveCoreState<false>(words, stride, state);
-        ResumeRecord<false> record(its, 1u, 0u, 2u + StateWords);
-        TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        MoveCoreState<false>(its, state);
+        MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
         if constexpr (CoreWide) {
             targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
@@ -403,6 +476,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             waits = true;
         }
         if (paused) { slot = a.who[lane]; load(); }
+        idle = __any_sync(Everyone, paused) || *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? 0u : idle + 1u;
     }
 
     bool stops = false;
@@ -438,7 +512,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                 }
                 CudaControlTick tick = a.baselineTicks[tickIndex];
                 tick.controls = ControlsFromState(controlState);
-                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & CudaControlActionResetAtRaceStart) != 0u
+                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionEstablishRaceSpawn)) != 0u
 #if defined(FOREVERVALIDATOR_CORE_TEST_LEAVES)
                     || (tickIndex + slot) % FOREVERVALIDATOR_CORE_TEST_LEAVES == 5u   // (a test of the way over the present kernel)
 #endif

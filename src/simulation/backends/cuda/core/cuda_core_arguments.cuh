@@ -75,10 +75,11 @@ struct CoreArguments {
     std::uint32_t *taken;
     const std::uint32_t *order;
     std::uint32_t *turns;
+    std::uint32_t *busy;   // for each warp: it is having its turn
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
-    std::uint32_t *goesOn;   // set when the core itself has more to do
+    std::uint32_t *goesOn;   // set when the core itself has more to do; behind it the rounds of turns so far
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)
 };
 static_assert(sizeof(CoreArguments) <= 4096u);
