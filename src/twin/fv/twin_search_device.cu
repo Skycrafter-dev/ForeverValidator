@@ -1986,7 +1986,7 @@ bool DeviceGeneration::Generate(int set, void *stream, std::uint64_t firstId, st
         const char *v = std::getenv("FOREVERVALIDATOR_TWIN_SEARCH_GPU_ORDER");
         return v != nullptr && std::strcmp(v, "first") == 0 ? 0u : 1u;
     }();
-    const SlotOrder order{P.first, P.controls, P.ticks, d.scripts ? 0u : rows};
+    const SlotOrder order{P.first, P.controls, P.ticks, rows};
     if (!Check(cudaGetLastError(), "generate launch", error)) return false;
     std::uint32_t *sorted = s.order.As<std::uint32_t>();
     if (own) {
