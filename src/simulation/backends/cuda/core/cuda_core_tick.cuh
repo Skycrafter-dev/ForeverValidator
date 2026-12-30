@@ -97,8 +97,8 @@ struct Lane {
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
     __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn) {
-        const std::uint32_t thread = threadIdx.x;
-        nl::Back *const back = memory.back + blockIdx.x;
+        const std::uint32_t thread = nl::WarpLane();
+        nl::Back *const back = memory.back + nl::WarpAt();
         const auto &w = state.vehicle.wheels.values;
         const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
@@ -134,6 +134,8 @@ struct Lane {
             if (crowd != 0u && (++tries & 15u) == 0u) --crowd;   // (now and then it tries more again)
             later = turn && attempt >= 2u && rank >= 32u >> (attempt - 1u);
             mine = fresh;
+            // (in step with other warps: they do not wait for this warp's lists, its cars have their contacts in the next round)
+            if constexpr (nl::StepWarps != 1u) if (crowd == 0u) { held = turn ? 1u : 0u; return Later; }
         }
         const bool listed = turn && mine.count != nl::NoList;
         bool room;
@@ -146,7 +148,7 @@ struct Lane {
         asm volatile("" ::: "memory");   // (the car's place is read again here rather than kept: it would be stored elsewhere in the meantime)
         const float itsY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
         search.Publish(mine, {state.body.current.rotation, state.body.current.position}, itsY);
-        __syncthreads();
+        nl::SyncWarp();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
         }
@@ -189,10 +191,10 @@ struct Lane {
         held = 0u;
     }
 
-    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has' is
+    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the warp call it. 'has' is
     // 0 afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
     template <typename Look>
-    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, const Look &look) {
+    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, nl::Steps &steps, const Look &look) {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         const race_scripts::NoRaceScripts scripts{};
 #endif
@@ -214,13 +216,15 @@ struct Lane {
                 look(state);
             }
         }
-        __syncthreads();
+        nl::SyncWarp();
+        steps.Meet(0u);
         const std::uint32_t found = Contacts(scene, itsCar, memory, block, has != 0u, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
         const bool answers = left != 0u && held == 0u;
-        nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+        nl::Touches touches{&block, memory.back + nl::WarpAt(), &itsCar, found};
         touches.triggers = &triggers;
         __syncwarp();
+        steps.Meet(1u);
 #if defined(CORE_CHECK_CONTACTS)
             if (answers) {
                 auto its = std::make_unique<collision::CudaCollisionScratch>();
@@ -233,9 +237,9 @@ struct Lane {
                 { CudaCarKept k = kept; nl::RespondTogether(scene, answer, *now, copy, k); };
                 static std::atomic<int> said{0};
                 if ((std::memcmp(&old->body.current.linearSpeed, &now->body.current.linearSpeed, 24) != 0 || before.size() != found) && said++ < 4) {
-                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, threadIdx.x, before.size(), found);
+                    std::fprintf(stderr, "CONTACTS differ: tick %u lane %u, %zu before, %u now\n", state.world.tickTimeMs, nl::WarpLane(), before.size(), found);
                     for (std::size_t i = 0; i < before.size(); ++i) { const auto &c = before[i]; std::fprintf(stderr, "  found shape %u mat %u at %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.separation.x, c.separation.y, c.separation.z); }
-                    for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][threadIdx.x] : touches.back->order[i][threadIdx.x]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
+                    for (std::uint32_t i = 0; i < found; ++i) { const nl::Touch &t = touches.back->touch[i < nl::ContactsInShared ? touches.b->touch[i][nl::WarpLane()] : touches.back->order[i][nl::WarpLane()]]; const nl::Record &r = touches.back->record[t.record]; std::fprintf(stderr, "  record %u what %x surface %u actor %u:", t.record, t.what, t.surface, t.actor); for (unsigned w = 0; w < sizeof(r) / 4; ++w) std::fprintf(stderr, " %x", reinterpret_cast<const unsigned *>(&r)[w]); std::fprintf(stderr, "\n"); }
                     for (std::size_t i = 0; i < its->collisionCount; ++i) { const auto &c = its->collisions[i]; std::fprintf(stderr, "  old shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
                     for (std::uint32_t i = 0; i < found; ++i) { const auto c = touches.Ordered(i); std::fprintf(stderr, "  new shape %u surface %u actor %u mat %u at %.9g %.9g %.9g n %.9g %.9g %.9g s %.9g %.9g %.9g\n", c.movingShapeIndex, c.staticSurfaceIndex, c.staticActorIndex, unsigned(c.materialB), c.contactPoint.x, c.contactPoint.y, c.contactPoint.z, c.impulseNormal.x, c.impulseNormal.y, c.impulseNormal.z, c.separation.x, c.separation.y, c.separation.z); }
                 }

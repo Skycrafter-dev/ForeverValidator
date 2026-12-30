@@ -5,6 +5,7 @@
 #include "simulation/backends/cuda/cuda_collision_response.cuh"
 #include "simulation/backends/cuda/core/near_scene.h"
 #include "simulation/backends/cuda/core/quick.cuh"
+#include "simulation/backends/cuda/core/step.cuh"
 namespace nearlist {
 namespace col = forevervalidator::simulation::cuda::collision;
 namespace cx = forevervalidator::simulation::cuda::exact;
@@ -27,7 +28,7 @@ namespace cd = forevervalidator::simulation::cuda::collision::detail;
 #endif
 #ifdef NEAR_ROUNDS  // (the processor's stand-in counts rounds)
 inline long long rounds[16];
-#define NEAR_ROUND(n, v) (threadIdx.x == 0u ? void(rounds[n] += (v)) : void())
+#define NEAR_ROUND(n, v) (WarpLane() == 0u ? void(rounds[n] += (v)) : void())
 #else
 #define NEAR_ROUND(n, v)
 #endif
@@ -192,7 +193,7 @@ __device__ __forceinline__ bool Turned(const GmMat3 &r) {
 // New lists for all cars of the warp that are still driving.
 __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
                                        const GmVec3 &upper, Mine &mine) {
-    const std::uint32_t lane = threadIdx.x;
+    const std::uint32_t lane = WarpLane();
     const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
     const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
     NEAR_ROUND(10, 1);
@@ -203,7 +204,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     const bool good = alive && farthest < 60000.0f && lower.x < upper.x && lower.y < upper.y && lower.z < upper.z;
     boxes[0][lane] = lower.x; boxes[1][lane] = lower.y; boxes[2][lane] = lower.z; boxes[3][lane] = upper.x; boxes[4][lane] = upper.y; boxes[5][lane] = upper.z;
     b.count[lane] = 0u;
-    __syncthreads();
+    SyncWarp();
     std::uint32_t left = __ballot_sync(0xffffffffu, good), members = 0u, site = 0u, sites = 0u;
     const GmVec3 center = cd::Scale(cd::Add(lower, upper), 0.5f);
     while (left != 0u) {
@@ -226,7 +227,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     }
     if (lane < sites) { stack[0][lane] = root; stack[1][lane] = lane << SiteShift | NoSurface; }
     if (lane == 0u) { b.top = root == NoNode ? 0u : sites; b.hits = 0u; b.failed = 0u; }
-    __syncthreads();
+    SyncWarp();
     const auto region = [&b](std::uint32_t at) {
         const GmVec3 l = {b.site[0][at], b.site[1][at], b.site[2][at]}, h = {b.site[3][at], b.site[4][at], b.site[5][at]};
         GmBoxAligned box = {cd::Scale(cd::Add(l, h), 0.5f), cd::Scale(cd::Subtract(h, l), 0.5f)};
@@ -237,7 +238,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     for (;;) {
         const std::uint32_t top = b.top;
         const bool failed = b.failed != 0u;
-        __syncthreads();
+        SyncWarp();
         if (top == 0u || failed) break;
         NEAR_ROUND(11, 1);
         const std::uint32_t fits = top < StackItems ? (StackItems - top) / 7u : 0u, most = fits < 32u ? (fits != 0u ? fits : 1u) : 32u;
@@ -246,7 +247,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         std::uint32_t at = 0u, where = 0u;
         if (have) { at = stack[0][top - 1u - lane]; where = stack[1][top - 1u - lane]; }
         if (lane == 0u) b.top = top - take;
-        __syncthreads();
+        SyncWarp();
         if (have) {
             const Node node = cd::ReadScene(nodes + at);
             const std::uint32_t surface = where & NoSurface;
@@ -282,21 +283,21 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 }
             }
         }
-        __syncthreads();
+        SyncWarp();
     }
     mine.lower = {1.0f, 1.0f, 1.0f}; mine.upper = {-1.0f, -1.0f, -1.0f}; mine.first = 0u; mine.count = NoList;
     if (members != 0u) { mine.lower = low; mine.upper = high; }
     if (b.failed != 0u) return;  // (they walk through the scene until they leave their regions)
     const std::uint32_t hits = b.hits;
-    __syncthreads();
-    if (hits > MostRecords - 32u) { __syncthreads(); if (lane == 0u) b.failed = 2u; __syncthreads(); return; }
+    SyncWarp();
+    if (hits > MostRecords - 32u) { SyncWarp(); if (lane == 0u) b.failed = 2u; SyncWarp(); return; }
     NEAR_ROUND(12, hits); NEAR_ROUND(13, (hits + 31u) / 32u);
     // By site; the order in a site does not matter: a contact keeps where the walk through the whole scene comes to its triangle (Touch::record).
     std::uint32_t before = 0u;
     for (std::uint32_t j = 0u; j < lane; ++j) before += (b.count[j] + 1u) & ~1u;   // (even: Part reads two boxes in one)
-    __syncthreads();
+    SyncWarp();
     b.start[lane] = before; b.next[lane] = before;
-    __syncthreads();
+    SyncWarp();
     for (std::uint32_t i = lane; i < hits; i += 32u) {
         const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], second = back->hit[2][i], surface = where & NoSurface, at = where >> SiteShift;
         const GmIso4 toWorld = cd::ReadScene(places + surface).localToWorld;
@@ -351,9 +352,9 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         const Box its = {least, most | AboveSteps};
         back->box[rank] = its;
     }
-    __syncthreads();
+    SyncWarp();
     if (members != 0u) { mine.first = b.start[site]; mine.count = b.count[site]; }
-    __syncthreads();
+    SyncWarp();
 }
 
 // About 1 / the root (12 bits and more), of a value above 0.
@@ -799,7 +800,7 @@ struct Search {
             std::uint32_t hits = 0u;
             half = MostHits;
             NEAR_CLOCK(0);
-            __syncthreads();
+            SyncWarp();
             for (std::uint32_t taken = 32u; next < parts && taken == 32u; next += taken) {
                 std::uint32_t mask = 0u, at = 0u, all = hits;
                 if (next + lane < parts) mask = Part(next + lane, at);
@@ -823,20 +824,20 @@ struct Search {
             std::uint32_t from = 0u;
             do {
                 std::uint32_t pairs = 32u, third = 32u;   // (the first 32 places are for what the third stage finds)
-                __syncthreads();
+                SyncWarp();
                 from = Rounds(from, hits, [&](std::uint32_t i) { return Hit(i); }, record, [&](std::uint32_t at, std::uint32_t hit, const Record &t) { NEAR_COUNT(6); return Second<Kinds>(at, hits, hit, t, pairs); });
                 NEAR_CLOCK(15);
                 do {
                     std::uint32_t pooled = 0u;
-                    __syncthreads();
+                    SyncWarp();
                     third = Rounds(third, pairs, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return record(it.hit); }, [&](std::uint32_t at, const Asked &it, const Record &t) { NEAR_COUNT(5); return Third<Kinds>(at, pairs, it, t, pooled); });
                     NEAR_CLOCK(12);
-                    __syncthreads();
+                    SyncWarp();
                     Rounds(0u, pooled, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return *reinterpret_cast<const Place *>(&back->record[it.hit & 4095u].rooms); }, [&](std::uint32_t at, const Asked &it, const Place &where) { NEAR_COUNT(3); Exact<Kinds>(at, pooled, it, where); return true; });
                 } while (third < pairs);
             } while (from < hits);
         } while (next < parts);
-        __syncthreads();
+        SyncWarp();
     }
 };
 
@@ -846,7 +847,7 @@ __device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const
     Search search{packed, car, ground, b, back, lane, (1u << lane) - 1u};
     search.kinds = kinds;
     search.Publish(mine, pose, wheelY, kind);
-    __syncthreads();
+    SyncWarp();
     search.template Run<true>(mine, turn, pose, wheelY, lower, upper);
     return search.room;
 }
@@ -874,7 +875,7 @@ struct Touches {
     col::OverflowReason overflowReason = col::OverflowReason::None;
     forevervalidator::simulation::cuda::race::CoreTriggers *triggers = nullptr;
     struct One { GmVec3 separation, impulseNormal, contactPoint; std::uint32_t materialA, materialB, movingShapeIndex, staticSurfaceIndex, staticActorIndex; };
-    __device__ __forceinline__ const Touch *Place(std::uint32_t index) const { return back->touch + (index < ContactsInShared ? b->touch[index][threadIdx.x] : back->order[index][threadIdx.x]); }
+    __device__ __forceinline__ const Touch *Place(std::uint32_t index) const { return back->touch + (index < ContactsInShared ? b->touch[index][WarpLane()] : back->order[index][WarpLane()]); }
     __device__ __forceinline__ One Ordered(std::uint32_t index) const {
         const Touch t = ReadBack(Place(index));
         const std::uint32_t s = t.what >> 9u & 7u;
