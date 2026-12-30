@@ -220,6 +220,15 @@ __device__ __noinline__ void TransferCoreRest(
     record.Transfer(flags);
 }
 
+// What a candidate's programs remember of its latest ticks: the present one, and the one of its record (kept: when it was written).
+__device__ __forceinline__ experimental::TemporalHistory *HistoryOf(const CoreArguments &a, std::uint32_t slot, bool kept = false) {
+    return reinterpret_cast<experimental::TemporalHistory *>(a.temporalWords + static_cast<std::size_t>(slot) * a.temporalStride + (kept ? a.temporalStride / 2u : 0u));
+}
+__device__ __noinline__ void CopyHistory(const CoreArguments &a, std::uint32_t slot, bool back) {
+    const auto *const from = reinterpret_cast<const std::uint64_t *>(HistoryOf(a, slot, back)); auto *const to = reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot, !back));
+    for (std::uint32_t i = 0u; i < a.temporalStride / 2u; ++i) to[i] = from[i];
+}
+
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
@@ -236,6 +245,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     const std::uint32_t *const there = a.snapshots.words + static_cast<std::size_t>(snapshot) * a.snapshots.recordWords;
     const std::uint32_t *const state = snapshot != 0u ? there + 2u : reinterpret_cast<const std::uint32_t *>(static_cast<const CudaCandidatePhysicsState *>(a.branchState));
     const std::uint32_t tickIndex = snapshot != 0u ? there[1] : 0u;
+    if constexpr (CoreWide) if (a.temporalWords != nullptr) HistoryOf(a, slot)->Clear();
     if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     // (it begins too late for a better time than the best one)
     if (tickIndex != 0u && a.evaluator->conditionWindowCount == 0u &&
@@ -455,7 +465,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         return false;
     };
-    const auto load = [&]() {
+    const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
         MoveCoreState<false>(its, state);
         MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
@@ -467,6 +477,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             ResumeRecord<false> whole(its, 1u, 0u, 2u);
             whole.Transfer(judged);
         }
+        if constexpr (CoreWide) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
         hasNextEvent = (flags & 1u) != 0u;
         evaluatorReported = (flags & 2u) != 0u;
@@ -489,7 +500,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         cuda::core::TakeBackScripts(scriptsAtHand, car.scripts);
 #endif
-        load();
+        load(true);
         until = here;
     };
 
@@ -641,8 +652,13 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                 }
                 if constexpr (!CoreScripted) CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
+                experimental::TemporalHistory *const history = a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr;
+                if (history != nullptr) {
+                    AdvanceTemporalHistory(*a.evaluator, a.condition, judged, publicTime, a.tickDurationMs, !targetDone && publicTime >= a.evaluationStartTimeMs && publicTime <= evaluationEndTimeMs,
+                                           previousValues, -1, *history);
+                }
                 if (windowCount != 0u) {
-                    if (!ConditionWindowsTick(*a.evaluator, a.condition, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds, publicTime, &windowsMet, previousValues)) {
+                    if (!ConditionWindowsTick(*a.evaluator, a.condition, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds, publicTime, &windowsMet, previousValues, -1, history)) {
                         ends(DeviceSample{});
                         goesOn = true;
                     } else if (targetDone || publicTime > evaluationEndTimeMs) {
@@ -653,14 +669,14 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                 if (!goesOn && publicTime >= a.evaluationStartTimeMs) {
                     if (a.conditionInstructionCount != 0u &&
                         !EvaluateCondition(a.condition, a.conditionInstructionCount, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
-                                           static_cast<double>(publicTime), previousValues, a.evaluator)) {
+                                           static_cast<double>(publicTime), previousValues, a.evaluator, -1, history)) {
                         goesOn = true;
                     } else if (kind == CudaSearchEvaluatorKind::Scripted) {
                         goesOn = true;
                         const bool hadWinner = localBest.valid;
                         const double previousBestTimeMs = localBest.timeMs;
                         if (UpdateScriptedSample(*a.evaluator, judged, iteration, a.lastImprovementTimeSeconds, a.lastRestartTimeSeconds, a.currentTimeSeconds,
-                                                 static_cast<double>(publicTime), &localBest, previousValues)) {
+                                                 static_cast<double>(publicTime), &localBest, previousValues, -1, history)) {
                             localBest.mutation = true;
                             localBest.candidateId = a.firstCandidateId + slot;
                             localBest.candidateSlot = slot;

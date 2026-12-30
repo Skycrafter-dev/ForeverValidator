@@ -58,6 +58,10 @@ struct CoreArguments {
     std::uint32_t clipBodies;
     CudaRaceScriptLaunch scripts;   // (the core's for maps with scripts)
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
+    // Programs that read the latest ticks: each candidate's experimental::TemporalHistory, and behind it the same as it was when the car's
+    // record was written, for a tick that has to be made again ('temporalStride' words for the two; none: null).
+    std::uint64_t *temporalWords;
+    std::uint32_t temporalStride;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;
     std::uint32_t prestartDurationMs;
