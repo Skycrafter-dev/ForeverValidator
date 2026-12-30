@@ -597,22 +597,14 @@ struct Search {
                     next += 32u;
                 }
                 NEAR_CLOCK(3);
-                // All that there is room for: where each thread's begin, and then every thread for itself.
-                const std::uint32_t mine = __popc(mask);
-                std::uint32_t slot = hits;
-#pragma unroll
-                for (std::uint32_t k = 0u; k < 6u; ++k) {
-                    const std::uint32_t with = __ballot_sync(0xffffffffu, (mine >> k & 1u) != 0u);
-                    slot += static_cast<std::uint32_t>(__popc(with & before)) << k;
-                    hits += static_cast<std::uint32_t>(__popc(with)) << k;
-                }
-                const std::uint32_t most = HitsAndItems - items;
-                while (mask != 0u && slot < most) {
-                    b.hit[slot++] = at + cd::LowestBit(mask);
-                    mask &= mask - 1u;
-                }
-                open = hits > most;
-                if (open) hits = most;
+                // Every thread that has boxes left gives one, until there are 32 of them. (All of one thread's in one go would leave the others waiting: a car's hits lie side by side in its list.)
+                std::uint32_t who;
+                do {
+                    who = __ballot_sync(0xffffffffu, mask != 0u);
+                    if (mask != 0u) { b.hit[hits + __popc(who & before)] = at + cd::LowestBit(mask); mask &= mask - 1u; }
+                    hits += __popc(who);
+                } while (who != 0u && hits < 32u);
+                open = who != 0u;
                 NEAR_ROUND(15, 1);
                 if (hits < 32u && next < parts) continue;
             }
