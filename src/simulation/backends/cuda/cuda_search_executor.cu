@@ -944,8 +944,8 @@ public:
         // it tells the other two as well, so every word is made from what
         // was stored 306, 317, 318 and 11 steps before. What a loop has
         // read or made in its last 13 steps stays in registers (unrolled
-        // by 13 these are never moved). An eighth of the memory traffic of
-        // doing it as written, and 0.64 of keeping the words themselves.
+        // by 13 these are never moved). A half of the memory traffic of
+        // keeping the words themselves.
         constexpr std::uint32_t n = 624u;
         constexpr std::uint32_t unchanged = 0x8b8b8b8bu;
         // (what was made in step k - 13 ... k - 1, and what is stored for
@@ -1032,7 +1032,7 @@ public:
             push(made, previous);
         }
 #pragma unroll 13
-        for (std::uint32_t k = 318u; k < n; ++k) {
+        for (std::uint32_t k = 318u; k < Ahead; ++k) {
             push(kept, State(k - 306u));
             const std::uint32_t own =
                     State(k) ^ (kept[12] + (k - 306u)) ^ kept[1];
@@ -1042,6 +1042,9 @@ public:
             State(k) = previous;
             push(made, previous);
         }
+        // (a number takes the word 397 later: the steps after the first 16
+        // numbers' are done if more are asked for)
+        made_ = Ahead;
         cursor_ = 0u;
         seeded_ = true;
         ahead_ = Seeded(0u);
@@ -1153,6 +1156,8 @@ private:
                 static_cast<std::uint64_t>(index) * stride_ + slot_];
     }
 
+    static constexpr std::uint32_t Ahead = 397u + 16u;
+
     // A word that Seed has made: what the steps after its own did to it is not
     // stored with it.
     __device__ std::uint32_t Seeded(std::uint32_t index) {
@@ -1162,8 +1167,19 @@ private:
         return value;
     }
 
+    // A step of the second pass, from the 318th on.
+    __device__ __noinline__ void Extend() {
+        const std::uint32_t k = made_++;
+        const std::uint32_t own = State(k) ^ (State(k - 306u) + (k - 306u)) ^
+                                  State(k - 317u);
+        const std::uint32_t argument =
+                own + (State(k - 318u) ^ State(k - 11u)) + State(k - 1u);
+        State(k) = 1566083941u * (argument ^ (argument >> 27u)) - k;
+    }
+
     // (ahead_: the word at index as it was before)
     __device__ std::uint32_t Renew(std::uint32_t index) {
+        if (seeded_ && index < 227u && index + 397u >= made_) Extend();
         const std::uint32_t old = ahead_;
         ahead_ = index == 623u ? State(0u)
                  : seeded_     ? Seeded(index + 1u)
@@ -1182,6 +1198,7 @@ private:
     std::uint32_t stride_ = 0u;
     std::uint32_t cursor_ = 624u;
     std::uint32_t ahead_ = 0u;
+    std::uint32_t made_ = 0u;
     bool seeded_ = false;
 };
 
