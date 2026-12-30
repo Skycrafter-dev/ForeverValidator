@@ -45,7 +45,7 @@ __global__ inline void FillNamesOf(FillArguments a) {
     __shared__ std::uint32_t wheels[Cells][Words], bodies[Cells][Words];   // (a bit a piece)
     // The planes that the block's cells choose their floors from: those of its pieces, equal ones once, Planes of them evenly from first to last; and which pieces each has behind it.
 #ifndef FILL_PLANES
-#define FILL_PLANES 32u
+#define FILL_PLANES 64u
 #endif
     constexpr std::uint32_t Planes = FILL_PLANES;
     __shared__ std::uint32_t single[Words], behind[Planes][Words]; __shared__ float4 planes[Planes];
