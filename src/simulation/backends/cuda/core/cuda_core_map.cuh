@@ -102,6 +102,8 @@ public:
     static double Ahead() { static const double metres = Said("FOREVERVALIDATOR_CORE_MAP_AHEAD", 16.0); return metres; }
     // So many blocks asked for in one launch: the next one goes by the lists, and no car waits in it.
     static std::uint32_t Behind() { static const std::uint32_t blocks = static_cast<std::uint32_t>(Said("FOREVERVALIDATOR_CORE_MAP_BEHIND", 1.0e9)); return blocks; }
+    // So few attempts left: the lists. The last ones are those that have gone far off, where every few metres a block is missing, and nothing else goes on while they wait.
+    static std::uint32_t Least() { static const std::uint32_t attempts = static_cast<std::uint32_t>(Said("FOREVERVALIDATOR_CORE_MAP_LEAST", 2048.0)); return attempts; }
     bool ByLists() { return std::exchange(behind, false); }
     std::uint32_t Waits() const { return waits; }
     static double Rings() { static const double rings = Said("FOREVERVALIDATOR_CORE_MAP_RINGS", 1.0); return rings; }

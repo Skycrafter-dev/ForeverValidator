@@ -599,6 +599,9 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
+    // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
+    static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
+    const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
 
 private:
     static constexpr std::uint32_t kDepth = 2u;
@@ -678,6 +681,7 @@ private:
         if (cudaEventElapsedTime(&milliseconds, slice.started.Get(),
                                  slice.finished.Get()) == cudaSuccess) {
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
+            if (Traces()) trace_.push_back({milliseconds, lastRunning_});
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -690,6 +694,7 @@ private:
     }
 
     std::array<Slice, kSlots> slices_;
+    std::vector<std::pair<float, std::uint32_t>> trace_;
     SliceLimits base_;
     double milliseconds_ = 0.0;
     double mostScale_ = 4.0;
@@ -8852,7 +8857,7 @@ struct CudaSearchExecutor::Impl {
         coreLaunches = resumed ? coreLaunches + 1u : 0u;
         // (and the one after a launch that asked for many blocks: so many cars wait for them)
 #if FOREVERVALIDATOR_CORE_MAP
-        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists();
+        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
 #else
         const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u;
 #endif
@@ -9622,6 +9627,11 @@ struct CudaSearchExecutor::Impl {
                 std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
                 if (whys[CoreRounds] != 0u) std::fprintf(stderr, "search core: %u rounds of a warp, in each %.2f cars that go and %.2f that are there, %u of them began ticks\n", whys[CoreRounds], whys[CoreRounds + 1u] / double(whys[CoreRounds]), whys[CoreRounds + 2u] / double(whys[CoreRounds]), whys[CoreRounds + 3u]);
+                if (SlicedLaunch::Traces()) {
+                    std::fprintf(stderr, "launches, ms and the attempts left:");
+                    for (const auto &[milliseconds, running] : simulationSlices.Trace()) std::fprintf(stderr, " %.1f/%u", milliseconds, running);
+                    std::fprintf(stderr, "\n");
+                }
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
