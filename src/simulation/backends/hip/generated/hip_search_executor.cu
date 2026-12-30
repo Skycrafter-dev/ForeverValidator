@@ -7720,10 +7720,7 @@ struct HipSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore) lanes = 1u;   // (the baseline's; the others' are coreRecords)
 #endif
-        return 2u * lanes *
-                (SimulatesStunts()
-                         ? SimulationResumeWords<HipSearchStuntState>()
-                         : SimulationResumeWords<HipCandidatePhysicsState>());
+        return 2u * lanes * SimulationRecordWords();
     }
 
     template <

@@ -7852,10 +7852,7 @@ struct CudaSearchExecutor::Impl {
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore) lanes = 1u;   // (the baseline's; the others' are coreRecords)
 #endif
-        return 2u * lanes *
-                (SimulatesStunts()
-                         ? SimulationResumeWords<CudaSearchStuntState>()
-                         : SimulationResumeWords<CudaCandidatePhysicsState>());
+        return 2u * lanes * SimulationRecordWords();
     }
 
     template <
