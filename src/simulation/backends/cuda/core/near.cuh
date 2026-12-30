@@ -163,10 +163,11 @@ __device__ __forceinline__ bool PlacePiece(const Piece &piece, const GmIso4 &toW
     const float common = 4.0f * Epsilon * (1.0f + size(region.center) + size(region.halfExtents) + 3.0f * size(toWorld.translation));
     const float corner = 7.0f * Epsilon * (2.0f * most(size(piece.corners[0]), size(piece.corners[1]), size(piece.corners[2]), size(piece.corners[3])) + far);
     const float tilt = 4.0f * Epsilon * flatness * tilted * far, near = 5.0e-5f * reach + 2.0e-6f * far;
-    // How far the triangle that the exact collision sees can be from this one (its corners' errors), and for its box what its computed normal, which it takes for right, may be turned at the triangle's far end.
-    point = common + 2.0f * (near + 3.0f * corner) + 0.001f;
-    box = point + 4.0f * tilt;
+    // How far the triangle that the exact collision sees can be from this one (its corners' errors), and for its box what its computed normal, which it takes for right, may be turned at the triangle's far end
+    // (TriangleTurn at most, over 2 farthest: 4.7 epsilon * tilted * farthest, in the unit sphere's space at most 'flatness' times that), and how far the second triangle is from the first one's plane.
     const float own = near + corner * (3.0f + 2.0f * reach * sides) + tilt, turned = bend * (far + reach);
+    point = common + 2.0f * (near + 3.0f * corner) + 0.001f;
+    box = point + 1.25f * tilt + turned;
     room = common + 2.0f * own + turned + 0.001f;   // ('own' of the plane that the sieve makes, of both triangles the first one's, and of the one that the exact collision makes)
     if (!(common + own + turned < 0.9f * cd::NearPlaneRoundings)) return true;
     const GmVec3 cross = cd::Cross(edge1, edge2), direction = cd::Scale(cross, quick::Inverse(length(cross)));
@@ -343,6 +344,9 @@ __device__ __forceinline__ float NearRoot(float value) {
 __device__ __forceinline__ float Dot3(float ax, float ay, float az, float bx, float by, float bz) { return fmaf(az, bz, fmaf(ay, by, ax * bx)); }  // (not for the exact arithmetic)
 __device__ __forceinline__ float3 Cross3(const float3 &a, const float3 &b) { return make_float3(fmaf(a.y, b.z, -(a.z * b.y)), fmaf(a.z, b.x, -(a.x * b.z)), fmaf(a.x, b.y, -(a.y * b.x))); }
 
+// What a triangle's normal may turn by rounding, times its two sides at the corner that it is made from over their cross product: each of its axes is a difference of two products of differences, off by 4 halves of an
+// epsilon of both products, which are 1.155 of the sides' product at the most; the exact collision's normal and the one here, 5.6e-7 in all.
+constexpr float TriangleTurn = 6.0e-7f;
 // Where the shape is the unit sphere: false only if the exact collision finds no contact. It finds one only where the triangle comes to the center as near as 1 (whatever way its three edges are asked), but
 // for the errors of the corners (point) and of the normal that it makes from them: a thin triangle's normal turns by rounding, which moves the plane at the far end by 'turned' at the most (from whichever corner it is made).
 __device__ __forceinline__ bool ReachesUnit(const GmVec3 &corner0, const GmVec3 &corner1, const GmVec3 &corner2, float plane, float point) {
@@ -352,7 +356,7 @@ __device__ __forceinline__ bool ReachesUnit(const GmVec3 &corner0, const GmVec3 
     const auto dot = [](const GmVec3 &a, const GmVec3 &b) { return Dot3(a.x, a.y, a.z, b.x, b.y, b.z); };
     const float normalSquared = Dot3(normal.x, normal.y, normal.z, normal.x, normal.y, normal.z), before = -Dot3(corners[0].x, corners[0].y, corners[0].z, normal.x, normal.y, normal.z), beforeSquared = before * before;
     const float lengths[3] = {dot(edges[0], edges[0]), dot(edges[1], edges[1]), dot(edges[2], edges[2])};
-    const float turning = ((lengths[0] + lengths[1]) + lengths[2]) * (lengths[0] * lengths[1] + (lengths[0] + lengths[1]) * lengths[2]), turned = 3.0001e-6f * turning * NearRoot(turning) * NearRoot(normalSquared);
+    const float turning = ((lengths[0] + lengths[1]) + lengths[2]) * (lengths[0] * lengths[1] + (lengths[0] + lengths[1]) * lengths[2]), turned = TriangleTurn * turning * NearRoot(turning) * NearRoot(normalSquared);
     const float reach = 1.0f + point + turned, reachSquared = reach * reach * 1.0001f, along = reachSquared * normalSquared - beforeSquared;
     const float squares[3] = {dot(corners[0], corners[0]), dot(corners[1], corners[1]), dot(corners[2], corners[2])};
     // (every one of these is false where something is not a number)
@@ -652,6 +656,8 @@ struct Search {
             const float slack = PlaneRoom(t) * ((fabsf(n.x) + fabsf(n.y)) + fabsf(n.z)) * 1.0001f;
             // (the room for the box is one for each axis of the world; turned it is the root of 3 times that at the most)
             const float room = 1.75f * BoxRoom(t);
+            // Before the plane a point of the triangle itself has to be within reach of the center, and none is farther from the plane than the box's room; only behind it the exact collision asks its own, turned plane.
+            const float before = BoxRoom(t) * ((fabsf(n.x) + fabsf(n.y)) + fabsf(n.z)) * 1.0001f;
             const float lowX = fminf(fminf(g.x, k.x), fminf(m.x, 0.0f)) + (a.x - room), lowY = fminf(fminf(g.y, k.y), fminf(m.y, 0.0f)) + (a.y - room), lowZ = fminf(fminf(g.z, k.z), fminf(m.z, 0.0f)) + (a.z - room);
             const float highX = fmaxf(fmaxf(g.x, k.x), fmaxf(m.x, 0.0f)) + (a.x + room), highY = fmaxf(fmaxf(g.y, k.y), fmaxf(m.y, 0.0f)) + (a.y + room), highZ = fmaxf(fmaxf(g.z, k.z), fmaxf(m.z, 0.0f)) + (a.z + room);
             // (a shape's side less the triangle's, byte by byte: the highest bit stays where the triangle does not begin behind the shape. The wheels' lower sides are at 127 less the levels of their upper ones, or below)
@@ -668,7 +674,7 @@ struct Search {
 #pragma unroll
             for (std::uint32_t h = 8u; h-- > 0u;) {
                 // (the center behind the plane, or farther before it than the ellipsoid reaches)
-                const float off = fmaf(n.z, hot.z[h], fmaf(n.y, h < 4u ? heights[h & 3u] : hot.y[h], fmaf(n.x, hot.x[h], -plane))), beyond = fmaxf(off - slack, 0.0f);
+                const float off = fmaf(n.z, hot.z[h], fmaf(n.y, h < 4u ? heights[h & 3u] : hot.y[h], fmaf(n.x, hot.x[h], -plane))), beyond = fmaxf(off - before, 0.0f);
                 const float (&s)[4] = hot.support[h & 3u], reach = h < 4u ? wheels : fmaf(yz, s[3], fmaf(zz, s[2], fmaf(yy, s[1], xx * s[0])));
                 const std::uint32_t bits = sign(off + slack) | sign(fmaf(-beyond, beyond, reach));
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
