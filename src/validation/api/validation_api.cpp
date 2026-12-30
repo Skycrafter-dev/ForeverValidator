@@ -6959,10 +6959,10 @@ PromotePhysicsSandboxCudaSearchSession(
         }
         if (const auto *gates = std::get_if<PhysicsSandboxCudaGateEntryEvaluator>(
                     &configuration.evaluator)) {
-            if (!useTwin || configuration.twin->gpu || configuration.twin->debugDelegateToOptimizedCpu) {
+            if (useVulkan) {
                 return PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>::Failure(
                         SearchError(PhysicsSandboxErrorCode::InvalidRequest,
-                                    "the Gates target (gate-entry) does not run on graphics cards"));
+                                    "the Gates target (gate-entry) does not run on Vulkan"));
             }
             bool finite = std::isfinite(gates->yawWeight) && std::isfinite(gates->speedWeight);
             for (const gate_entry::Gate &gate : gates->gates) {

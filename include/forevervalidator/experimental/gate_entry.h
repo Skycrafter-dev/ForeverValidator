@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include <forevervalidator/experimental/search_angle.h>
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define FV_GATE_ENTRY_HD __host__ __device__
 #else
@@ -46,15 +48,17 @@ struct Settings {
 struct Car {
     double timeMs = 0.0;
     double x = 0.0, y = 0.0, z = 0.0;
-    double speedKmh = 0.0;
-    double yawDeg = 0.0;
+    float velocity[3] = {};
+    float rotation[4] = {};      // x y z w
     std::uint32_t wheels = 0u;   // on the ground
 };
 
+// (all zero at an attempt's beginning)
 struct State {
-    double bestApproach = 1.0e300;   // to the next gate so far, metres
+    double bestApproach = 0.0;   // to the next gate so far, metres
     std::uint32_t passed = 0u;
-    std::uint32_t complete = 0u;
+    std::uint16_t approached = 0u;   // there is one
+    std::uint16_t complete = 0u;
 };
 
 FV_GATE_ENTRY_HD inline double Wrap360(double degrees) {
@@ -67,10 +71,12 @@ FV_GATE_ENTRY_HD inline double Excess(double value, double minimum, double maxim
     const double most = below > above ? below : above;
     return most > 0.0 ? most : 0.0;
 }
-FV_GATE_ENTRY_HD inline double YawOf(double x, double y, double z, double w) {
-    return atan2(2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y)) * kDegrees;
+FV_GATE_ENTRY_HD inline double YawOf(const float *rotation) {
+    const double x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3];
+    return SearchAtan2(2.0 * (x * z + w * y), 1.0 - 2.0 * (x * x + y * y)) * kDegrees;
 }
-FV_GATE_ENTRY_HD inline double SpeedKmhOf(double x, double y, double z) {
+FV_GATE_ENTRY_HD inline double SpeedKmhOf(const float *velocity) {
+    const double x = velocity[0], y = velocity[1], z = velocity[2];
     return sqrt((x * x + y * y) + z * z) * 3.6;
 }
 FV_GATE_ENTRY_HD inline double MissScore(const Settings &settings, std::uint32_t passed, double penalty) {
@@ -102,10 +108,12 @@ FV_GATE_ENTRY_HD inline bool Observe(const Settings &settings, const Car &previo
         if (!(lateral < gate.lateralMin - 10.0 || lateral > gate.lateralMax + 10.0 || height < gate.heightMin - 8.0 ||
               height > gate.heightMax + 8.0)) {
             const double at = previous.timeMs + fraction * (current.timeMs - previous.timeMs);
-            const double speed = previous.speedKmh + fraction * (current.speedKmh - previous.speedKmh);
+            const double speedBefore = SpeedKmhOf(previous.velocity);
+            const double speed = speedBefore + fraction * (SpeedKmhOf(current.velocity) - speedBefore);
             double yawExcess = 0.0;
             if (gate.yawWidthDeg >= 0.0) {
-                const double yaw = Wrap180(previous.yawDeg + fraction * Wrap180(current.yawDeg - previous.yawDeg));
+                const double yawBefore = YawOf(previous.rotation);
+                const double yaw = Wrap180(yawBefore + fraction * Wrap180(YawOf(current.rotation) - yawBefore));
                 const double offset = Wrap360(yaw - gate.yawMinDeg);
                 if (offset > gate.yawWidthDeg) {
                     const double over = offset - gate.yawWidthDeg, under = 360.0 - offset;
@@ -130,7 +138,7 @@ FV_GATE_ENTRY_HD inline bool Observe(const Settings &settings, const Car &previo
                 return true;
             }
             ++state.passed;
-            state.bestApproach = 1.0e300;
+            state.approached = 0u;
         }
     }
     if (raceCompleted) state.complete = 1u;
@@ -140,8 +148,9 @@ FV_GATE_ENTRY_HD inline bool Observe(const Settings &settings, const Car &previo
     const double lateral = Excess(here.lateral, next.lateralMin, next.lateralMax);
     const double height = Excess(here.height, next.heightMin, next.heightMax);
     const double distance = sqrt((here.along * here.along + lateral * lateral) + height * height);
-    if (!(distance < state.bestApproach - 1e-4)) return false;
+    if (!(distance < (state.approached != 0u ? state.bestApproach - 1e-4 : 1.0e300))) return false;
     state.bestApproach = distance;
+    state.approached = 1u;
     score = MissScore(settings, state.passed, 5000.0 + distance);
     timeMs = current.timeMs;
     return true;

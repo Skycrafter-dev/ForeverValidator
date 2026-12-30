@@ -3,6 +3,7 @@
 #include <forevervalidator/experimental/around_walls_table.h>
 #include <forevervalidator/experimental/car_trigger_distance.h>
 #include <forevervalidator/experimental/ellipsoid_distance.h>
+#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/pose_secondary.h>
 #include <forevervalidator/experimental/velocity_hold.h>
@@ -3662,6 +3663,60 @@ __device__ DeviceSample EvaluateState(
     return result;
 }
 
+// What an attempt keeps of the Gates target from tick to tick lies where the
+// held velocity's window does (no search has both): gate_entry::State, then
+// the car's rotation before the tick (x y z w).
+static_assert(sizeof(experimental::gate_entry::State) == 16u &&
+              sizeof(experimental::VelocityHold::scores) >= 32u);
+
+// Before every tick's step.
+__device__ __forceinline__ void KeepRotationForGates(
+        const GmQuat &rotation, experimental::VelocityHold &kept) {
+    const float before[4] = {rotation.x, rotation.y, rotation.z, rotation.w};
+    memcpy(kept.scores + 2, before, sizeof before);
+}
+
+// The Gates target on a tick that the conditions accept; *over: no later tick
+// can give a better sample.
+__device__ __noinline__ DeviceSample EvaluateGates(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaCandidatePhysicsState &state,
+        const GmVec3 &previousPosition,
+        const GmVec3 &previousVelocity,
+        double previousTimeMs,
+        double currentTimeMs,
+        bool raceCompleted,
+        experimental::VelocityHold &kept,
+        bool *over) {
+    namespace gates = experimental::gate_entry;
+    const gates::Settings settings{
+            reinterpret_cast<const gates::Gate *>(evaluator.customVolumeVertices),
+            evaluator.customVolumeVertexCount,
+            (evaluator.optionFlags & 1u) != 0u,
+            evaluator.values[0], evaluator.values[1]};
+    gates::Car before{previousTimeMs,
+                      previousPosition.x, previousPosition.y, previousPosition.z,
+                      {previousVelocity.x, previousVelocity.y, previousVelocity.z}};
+    memcpy(before.rotation, kept.scores + 2, sizeof before.rotation);
+    const auto &body = state.body.current;
+    gates::Car here{currentTimeMs,
+                    body.position.x, body.position.y, body.position.z,
+                    {body.linearSpeed.x, body.linearSpeed.y, body.linearSpeed.z},
+                    {body.rotationQuat.x, body.rotationQuat.y,
+                     body.rotationQuat.z, body.rotationQuat.w}};
+    for (std::uint32_t wheel = 0u; wheel < cuda::facts::WheelCount(state.vehicle) && wheel < 4u; ++wheel) {
+        here.wheels += state.vehicle.wheels.values[wheel].realTime.contactPresent ? 1u : 0u;
+    }
+    gates::State progress;
+    memcpy(&progress, kept.scores, sizeof progress);
+    DeviceSample result;
+    result.valid = gates::Observe(settings, before, here, raceCompleted,
+                                  progress, result.score, result.timeMs);
+    memcpy(kept.scores, &progress, sizeof progress);
+    *over = progress.complete != 0u;
+    return result;
+}
+
 // The baseline's tick loop (TransferSimulationLoop's record) every
 // `interval` ticks from the branch, one after the other: a candidate begins
 // at the last one before its first change. And the slot each lane runs:
@@ -3817,6 +3872,10 @@ __device__ double LastImprovingTimeMs(
     case CudaSearchEvaluatorKind::Distance:
         // (from 1e12 on: the target not reached)
         return incumbent.score < 1e12 ? incumbent.score : INFINITY;
+    case CudaSearchEvaluatorKind::GateEntry:
+        // (above: the last gate not passed)
+        return incumbent.score < experimental::gate_entry::kMissScoreBase
+                ? incumbent.timeMs : INFINITY;
     case CudaSearchEvaluatorKind::VolumeEntry:
     case CudaSearchEvaluatorKind::CustomVolumeEntry:
         // (the tick after may enter at the very time this one ended)
@@ -5940,6 +5999,9 @@ __global__ __launch_bounds__(
         }
         const GmVec3 previousPosition = state.body.current.position;
         const GmVec3 previousVelocity = state.body.current.linearSpeed;
+        if (configuredEvaluator.kind == CudaSearchEvaluatorKind::GateEntry) {
+            KeepRotationForGates(state.body.current.rotationQuat, velocityHold);
+        }
         // the values the programs read as this tick's previous one
         double previousValues[CudaSearchMaximumPreviousValues];
         ReadPreviousValues(configuredEvaluator, state, previousValues);
@@ -6216,7 +6278,15 @@ __global__ __launch_bounds__(
         if constexpr (SimulateStunts) {
             stuntsScore = state.stunts.stuntsScore;
         }
-        DeviceSample sample = EvaluateState(
+        DeviceSample sample =
+                configuredEvaluator.kind == CudaSearchEvaluatorKind::GateEntry
+                ? EvaluateGates(
+                          configuredEvaluator, state, previousPosition, previousVelocity,
+                          static_cast<double>(publicTime - tickDurationMs),
+                          static_cast<double>(publicTime),
+                          state.race.progress.raceCompleted, velocityHold,
+                          &evaluatorReported)
+                : EvaluateState(
                 configuredEvaluator, state, previousPosition, previousVelocity,
                 static_cast<double>(publicTime - tickDurationMs),
                 static_cast<double>(publicTime),
@@ -6244,6 +6314,8 @@ __global__ __launch_bounds__(
         ++evaluationIndex;
         if (evaluatorReported &&
             (configuredEvaluator.kind ==
+                     CudaSearchEvaluatorKind::GateEntry ||
+             configuredEvaluator.kind ==
                      CudaSearchEvaluatorKind::VolumeEntry ||
              configuredEvaluator.kind ==
                      CudaSearchEvaluatorKind::CustomVolumeEntry ||
@@ -7468,7 +7540,7 @@ struct CudaSearchExecutor::Impl {
         }
         coreScripted = Scripted();
         const bool judged = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == CudaSearchEvaluatorKind::Scripted || TemporalWords() != 0u;
+                programs.kind == CudaSearchEvaluatorKind::Scripted || programs.kind == CudaSearchEvaluatorKind::GateEntry || TemporalWords() != 0u;
         coreRich = judged || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || packed.blockClock != CudaBlockClock::Still;
         coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
