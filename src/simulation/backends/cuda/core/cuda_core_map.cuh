@@ -295,6 +295,7 @@ private:
         a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.used = used.Get(); a.nobody = nobody; for (int k = 0; k < 3; ++k) a.origin[k] = plan.maker.table.origin[k];
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
+        for (const nearlist::FillWanted &one : now) a.crowded += one.count > nearlist::FewCandidates ? 1u : 0u;
         a.slots = slots.Get(); a.others = others.Get();
         std::size_t its = std::size_t{1} << 13; while (its < slots.Count() && its < now.size() << 13) its *= 2u; a.slotMask = static_cast<std::uint32_t>(its - 1u);   // (twice as many as a block has cells, until all are taken: equal lists have one)
         const auto fill = [&] {

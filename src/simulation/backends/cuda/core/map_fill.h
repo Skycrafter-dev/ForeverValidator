@@ -8,7 +8,7 @@
 #define __device__
 #endif
 namespace nearlist {
-constexpr std::uint32_t MostCandidates = 1024u;   // pieces that reach a block; one with more goes today's way everywhere
+constexpr std::uint32_t MostCandidates = 4096u;   // pieces that reach a block; one with more goes by the lists everywhere
 constexpr std::uint32_t CoarseCells = BodyCells, FinePerCoarse = WheelCells / BodyCells;
 struct alignas(16) FillPiece {
     float corner[2][3][3];   // of its triangles, as far out as the exact test may see them (TableMaker::Placed::reached), from the anchor block's corner

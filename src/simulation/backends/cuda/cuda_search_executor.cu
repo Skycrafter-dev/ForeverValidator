@@ -7219,7 +7219,9 @@ struct SearchAhead {
 #if FOREVERVALIDATOR_SEARCH_CORE
 namespace {
 cudaError_t LaunchMapFill(const nearlist::FillArguments &a) {
-    nearlist::FillNames<<<a.blocks, nearlist::FillThreads>>>(a);
+    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
+    if (a.crowded < a.blocks) names<<<a.blocks, nearlist::FillThreads>>>(a);
+    if (a.crowded != 0u) crowded<<<a.blocks * nearlist::CrowdedParts, nearlist::FillThreads>>>(a);
     nearlist::FillLists<<<(a.slotMask + 64u) / 64u, 64u>>>(a);
     nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
     return cudaGetLastError();
