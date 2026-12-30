@@ -4497,21 +4497,45 @@ __global__ void SelectWinnerKernel(
     }
 }
 
+constexpr std::uint32_t DominanceChunk = 256u;
+// One block looks for the next attempt that dominates the best so far, a
+// chunk at a time (one thread took 0.44 us an attempt, 115 ms for 262,144).
 __global__ void SelectScriptedWinnerKernel(
         const DeviceSample *samples,
         std::uint32_t candidateCount,
         DeviceBatchTally *tally,
         DeviceSample *winner) {
-    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
-    DeviceSample incumbent = samples[0];
-    for (std::uint32_t slot = candidateCount - tally->firstImprovingFromEnd;
-         slot < tally->lastImprovingSlot; ++slot) {
-        if (StrictlyDominates(samples[slot + 1u], incumbent)) {
-            incumbent = samples[slot + 1u];
-            ++tally->improvements;
+    __shared__ bool ahead[DominanceChunk];
+    const std::uint32_t lane = threadIdx.x;
+    if (tally->improvingCount == 0u) {
+        if (lane == 0u) *winner = samples[0];
+        return;
+    }
+    std::uint32_t best = 0u, changes = 0u;   // (the same in all threads)
+    const std::uint32_t end = tally->lastImprovingSlot;
+    for (std::uint32_t group =
+                 candidateCount - tally->firstImprovingFromEnd;
+         group < end; group += DominanceChunk) {
+        const std::uint32_t own = group + lane;
+        std::uint32_t from = 0u;
+        for (;;) {
+            __syncthreads();
+            ahead[lane] = lane >= from && own < end &&
+                    StrictlyDominates(samples[own + 1u], samples[best]);
+            __syncthreads();
+            std::uint32_t picked = from;
+            while (picked < DominanceChunk && !ahead[picked]) ++picked;
+            if (picked == DominanceChunk) break;
+            best = group + picked + 1u;
+            ++changes;
+            from = picked + 1u;
         }
     }
-    *winner = incumbent;
+    __syncthreads();
+    if (lane == 0u) {
+        *winner = samples[best];
+        tally->improvements = changes;
+    }
 }
 
 // Score all lanes against the frozen reference but publish only the first
@@ -9965,7 +9989,7 @@ struct HipSearchExecutor::Impl {
             error = hipGetLastError();
         } else if (configuration.evaluator.kind ==
             HipSearchEvaluatorKind::Scripted) {
-            SelectScriptedWinnerKernel<<<1u, 1u>>>(
+            SelectScriptedWinnerKernel<<<1u, DominanceChunk>>>(
                     candidateBestSamples.Get() + firstSlot, candidateCount,
                     batchTally.Get(), reducedBest.Get());
             error = hipGetLastError();
