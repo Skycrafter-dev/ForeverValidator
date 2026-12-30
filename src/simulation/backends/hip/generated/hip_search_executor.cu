@@ -7274,6 +7274,14 @@ bool MapFillMayRun() {
 constexpr bool CarOrderMayRun() { return true; }
 constexpr bool MapFillMayRun() { return true; }
 #endif
+// (off on Radeon cards until one has run it: FOREVERVALIDATOR_RADEON_MAP=1 for that)
+bool MapTableIsProven() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return std::getenv("FOREVERVALIDATOR_RADEON_MAP") != nullptr;
+#else
+    return true;
+#endif
+}
 hipError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
     nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
     return hipGetLastError();
@@ -7584,7 +7592,7 @@ struct HipSearchExecutor::Impl {
 #if FOREVERVALIDATOR_CORE_MAP
         // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these.
         // Not on cards before the RTX 30: their warps go in step, eight a block (step.cuh), which the table's kernel does not)
-        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr && MapFillMayRun() &&
+        const bool tabled = properties.major >= 8 && !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && MapTableIsProven() && CoreTableKernel() != nullptr && MapFillMayRun() &&
                 LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
         if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
         if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
