@@ -7399,7 +7399,7 @@ struct CudaSearchExecutor::Impl {
     }
     // Warps of neighbours, as the lists want them, on the map table's way too (to measure).
     static bool CoreByPlace() { static const bool said = std::getenv("FOREVERVALIDATOR_CORE_BY_PLACE") != nullptr; return said; }
-    std::unique_ptr<CoreConstants> coreConstants;
+    std::unique_ptr<CoreConstants> coreConstants, tableConstants;   // (the second: of the core that asks the map table)
     float coreSubsteps = 0.0f;   // how many substeps a tick has for each m/s of the car's two speeds
     std::uint64_t coreId = 0u;
     nearlist::Scene coreScene{};
@@ -7444,6 +7444,7 @@ struct CudaSearchExecutor::Impl {
     // needs. Not having the memory is no failure: the present kernel runs it.
     bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
     const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : CudaCoreTableSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -7516,8 +7517,11 @@ struct CudaSearchExecutor::Impl {
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
 #if FOREVERVALIDATOR_CORE_MAP
-        const bool tabled = !coreWide && !coreScripted && !clips && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CudaCoreTableSearchKernel() != nullptr &&
-                LoadSimulationKernelMetrics(CudaCoreTableSearchKernel(), properties, &coreTableMetrics, &ignored);
+        // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these)
+        const bool tabled = !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr &&
+                LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
+        if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
 #endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
@@ -7534,7 +7538,7 @@ struct CudaSearchExecutor::Impl {
         }
         usesCore = true;
 #if FOREVERVALIDATOR_CORE_MAP
-        if (!tabled) return;   // (the narrow core alone asks it)
+        if (!tabled) return;
         CoreMapUse::Key key;
         if (cudaGetDevice(&key.device) != cudaSuccess) return;
         std::memcpy(key.scene, made->hash, sizeof key.scene);
@@ -8909,11 +8913,11 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, byTable ? 5 : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = byTable ? SetCudaCoreTableConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
                         coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
                         coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
@@ -8922,7 +8926,7 @@ struct CudaSearchExecutor::Impl {
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(byTable ? CudaCoreTableSearchKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
+            error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
         if (error != cudaSuccess) return error;

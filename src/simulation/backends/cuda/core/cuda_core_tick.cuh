@@ -135,6 +135,7 @@ struct Lane {
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
+        if constexpr (nl::AnyCar) search.any = memory.any;
         nl::TableSearch::Cells cells;
         const bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
         search.PublishPlace(pose, wheelY);

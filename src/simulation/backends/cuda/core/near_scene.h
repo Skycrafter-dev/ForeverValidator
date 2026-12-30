@@ -427,6 +427,19 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         o.rows[0] = nose ? a[3] : a[4]; o.rows[1] = a[5]; o.rows[2] = a[7]; o.rows[3] = a[8]; o.nose = nose ? 1u : 0u;
         if (s < count && (pitched || nose) && (any == nullptr || ((any->spheres >> s & 1u) == 0u && any->parents[s] == 0u))) car.plain |= 1u << i;
     }
+    if (any != nullptr) for (std::uint32_t i = 0u; i < 8u; ++i) car.plain |= (any->spheres >> car.hot.shape[i] & 1u) << (8u + i);   // (and which of Hot's are spheres, for the map table)
     return true;
+}
+// For the map table, where a car has less than eight shapes: those that are not there lie where another one is, and reach nowhere (a root of less than nothing: near_table.cuh's boxes leave out what is no number, its planes find it on no side).
+inline bool ShapeThere(const Car &car, std::uint32_t hot) { return car.hot.y[hot] < 9.0e4f; }
+inline void TableCar(Car &car) {
+    std::uint32_t there = 4u;
+    while (there < 8u && !ShapeThere(car, there)) ++there;
+    if (there == 8u) return;
+    for (std::uint32_t i = 4u; i < 8u; ++i) if (!ShapeThere(car, i)) {
+        car.hot.x[i] = car.hot.x[there]; car.hot.y[i] = car.hot.y[there]; car.hot.z[i] = car.hot.z[there];
+        for (int k = 0; k < 3; ++k) car.hot.support[i - 4u][k] = -1.0f;
+        car.hot.support[i - 4u][3] = 0.0f;
+    }
 }
 }  // namespace nearlist

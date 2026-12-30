@@ -52,12 +52,39 @@ struct TableSearch : Search {
         const auto vec = [](const float (&v)[3]) { return GmVec3{v[0], v[1], v[2]}; };
         const LeanFace its = LeanFace{vec(f.at), f.what, vec(f.center), vec(f.half), {vec(f.corner0), vec(f.corner1), vec(f.corner2)}, vec(f.ownCenter), vec(f.ownHalf)};
         const LeanFound found = LeanContact(LeanTurn(r, shape, h >= 4u), center, shape, 0u, its, general, [&] { return WaysOf(ShapeWorld<false>(whose, shape, s), shape, cd::ReadScene(parts.places + f.surface), its); });
-        const bool is = (from + lane < count) & found.found;
+        bool is = (from + lane < count) & found.found, primary = found.primary;
+        Touch touch;
+        if constexpr (AnyCar) {   // (a sphere: all of its contact as Search::Exact makes it)
+            const bool sphere = (any->spheres >> s & 1u) != 0u;
+            is = is & !sphere;
+            if (sphere && from + lane < count) {
+                const GmVec3 radii = {shape.radius[0], shape.radius[1], shape.radius[2]};
+                const std::uint32_t cell = f.record - parts.ground[f.surface].order;
+                const GmIso4 shapeWorld = ShapeWorld<false>(whose, shape, s);
+                const CudaSceneSurfacePlace place = cd::ReadScene(parts.places + f.surface);
+                const CudaSceneMeshLeaf leaf = cd::ReadScene(parts.leaves + cell);
+                if (cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
+                    const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
+                    cd::SphereContact ball;
+                    GmVec3 normal = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
+                    if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, normal, ball)) {
+                        touch.normal = cd::TransformDirection(place.localToWorld.rotation, ball.normal);
+                        touch.separation = cd::TransformDirection(place.localToWorld.rotation, ball.separation);
+                        touch.point = cd::TransformPoint(place.localToWorld, ball.point);
+                        touch.face = normal;
+                        primary = ball.primary;
+                        is = true;
+                    }
+                }
+            } else {
+                touch.normal = found.normal; touch.separation = found.separation; touch.point = found.point; touch.face = found.face;
+            }
+        } else {
+            touch.normal = found.normal; touch.separation = found.separation; touch.point = found.point; touch.face = found.face;
+        }
         const std::uint32_t who = __ballot_sync(0xffffffffu, is);
         if (is) {
-            Touch touch;
-            touch.normal = found.normal; touch.separation = found.separation; touch.point = found.point; touch.face = found.face;
-            touch.what = (f.what >> 8u & 255u) | (found.primary ? 1u << 8u : 0u) | s << 9u | (f.what >> 16u & 1u) << 12u;
+            touch.what = (f.what >> 8u & 255u) | (primary ? 1u << 8u : 0u) | s << 9u | (f.what >> 16u & 1u) << 12u;
             touch.surface = f.surface; touch.actor = f.actor; touch.record = f.record;
             Say<false>(touch, whose, who);
         }

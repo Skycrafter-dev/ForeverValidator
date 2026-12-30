@@ -17,6 +17,14 @@
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define CudaCoreSearchKernel CudaCoreScriptSearchKernel
 #define SetCudaCoreConstants SetCudaCoreScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_CLIPS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreClipsTableKernel
+#define CudaCoreSearchKernel CudaCoreClipsTableSearchKernel
+#define SetCudaCoreConstants SetCudaCoreClipsTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreCarsTableKernel
+#define CudaCoreSearchKernel CudaCoreCarsTableSearchKernel
+#define SetCudaCoreConstants SetCudaCoreCarsTableConstants
 #elif defined(FOREVERVALIDATOR_CORE_CLIPS)
 #define SimulateSearchCoreKernel SimulateSearchCoreClipsKernel
 #define CudaCoreSearchKernel CudaCoreClipsSearchKernel

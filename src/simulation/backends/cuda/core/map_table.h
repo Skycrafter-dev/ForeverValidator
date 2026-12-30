@@ -111,6 +111,10 @@ struct TableMaker {
                 const double fold = t.two ? std::fabs(Dot(t.normal, t.corner[3]) - t.offset) : 0.0;   // (the plane is the first triangle's)
                 for (int k = 0; k < 2; ++k) { const double part = k == 0 ? flatWheel / car.flatness : 1.0; t.room[k] = base + tilt * part + swung * wide[k] + fold; t.box[k] = base + (tilt * aspect + tips) * part; if (!(t.box[k] < 1.0e6)) t.box[k] = 1.0e6; }   // (along the plane a length is up to 'aspect' longer than the way across it)
                 t.turn = 1.1 * (angle * turned + swung * aspects); t.edge = base + tips;
+                // (A sphere is asked with the mesh's own normal, which may be another than the triangle's, by as much as Piece::bends says: the plane through the first corner that it stands on is off by that turn times the way from there,
+                // at the triangle's corners and at the sphere's center, and so is the foot that is asked whether it lies within the edges.)
+                const float own = [&] { const std::uint32_t half = p.bends << 16u; float v; std::memcpy(&v, &half, 4); return v; }();
+                for (int k = 0; k < 2; ++k) if ((car.plain >> 8u & (k == 0 ? 15u : 240u)) != 0u) { const double off = 2.0 * own * (spread + 2.0 * wide[k]); t.room[k] += off; t.box[k] += off; t.edge += off; t.turn += 1.1 * own * aspects; }
                 t.known = size > 1.0e-9 && t.room[1] < 8.0 && t.turn < TurnLeast * 256.0 * 1.15 && t.edge < 0.5;   // (else nothing is known of the plane)
                 if (!t.known) { t.normal = {0, 0, 0}; t.offset = 0.0; }
                 pieces.push_back(t);
@@ -125,9 +129,11 @@ struct TableMaker {
         for (int a = 0; a < 3; ++a) { if (region != nullptr) { table.origin[a] = static_cast<float>(region[a]); table.size[a] = static_cast<std::uint32_t>((region[3 + a] - region[a]) / BlockSize + 0.5); number *= table.size[a]; continue; } table.origin[a] = static_cast<float>((std::floor(lows[a] / BlockSize) - 2.0) * BlockSize); table.size[a] = static_cast<std::uint32_t>((std::floor(highs[a] / BlockSize) + 3.0) - table.origin[a] / BlockSize); number *= table.size[a]; }
         if (number > 1u << 26u) return;   // (too large a place for one index)
         const auto &hot = car.hot; double l[3] = {1e30, 1e30, 1e30}, u[3] = {-1e30, -1e30, -1e30};
-        for (int j = 0; j < 8; ++j) { const Shape &s = car.shape[hot.shape[j]]; const double r = std::fmax(s.radius[0], std::fmax(s.radius[1], s.radius[2])); if (j < 4) wheelReach = std::fmax(wheelReach, r); else { for (int a = 0; a < 3; ++a) { l[a] = std::fmin(l[a], double(s.low[a])); u[a] = std::fmax(u[a], double(s.high[a])); } } }
+        for (int j = 0; j < 8; ++j) { if (!ShapeThere(car, j)) continue; const Shape &s = car.shape[hot.shape[j]]; double r = std::fmax(s.radius[0], std::fmax(s.radius[1], s.radius[2])); if ((car.plain >> (8 + j) & 1u) != 0u) r = std::fmax(r, r * r);   // (a sphere: as far as MakeCar says)
+            if (j < 4) wheelReach = std::fmax(wheelReach, r); else { for (int a = 0; a < 3; ++a) { l[a] = std::fmin(l[a], double(s.low[a])); u[a] = std::fmax(u[a], double(s.high[a])); } } }
+        if (!(l[0] <= u[0])) return;   // (nothing but wheels)
         for (int a = 0; a < 3; ++a) table.middle[a] = static_cast<float>(0.5 * (l[a] + u[a]));
-        for (int j = 4; j < 8; ++j) { const Shape &s = car.shape[hot.shape[j]]; double d2 = 0.0, most = 0.0;   // (the farthest place of the ellipsoid from 'middle': along every direction u its center's and the root of u . support u; directions 0.9 degrees apart miss less than 1/3 mm)
+        for (int j = 4; j < 8; ++j) { if (!ShapeThere(car, j)) continue; const Shape &s = car.shape[hot.shape[j]]; double d2 = 0.0, most = 0.0;   // (the farthest place of the ellipsoid from 'middle': along every direction u its center's and the root of u . support u; directions 0.9 degrees apart miss less than 1/3 mm)
             for (int p = 0; p <= 200; ++p) for (int q = 0; q < 400; ++q) {
                 const double up = 3.14159265358979 * p / 200.0, turn = 3.14159265358979 * q / 200.0, u[3] = {std::sin(up) * std::cos(turn), std::cos(up), std::sin(up) * std::sin(turn)}; const float *g = s.support;
                 double at = 0.0; for (int a = 0; a < 3; ++a) at += u[a] * (0.5 * (double(s.low[a]) + s.high[a]) - table.middle[a]);
