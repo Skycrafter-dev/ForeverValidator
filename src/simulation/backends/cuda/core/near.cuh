@@ -81,7 +81,7 @@ struct Back {
     // The cars' contacts: the first value, and the place * 16 + the shape * 2 + a face's own; after ordering the place alone.
     struct Tag { float first; std::uint32_t what; } tag[ContactsOfCar][32];
     std::uint32_t order[ContactsOfCar][32];  // what has no room in Block::touch
-    std::uint32_t stack[2][StackItems];  // while lists are made: nodes of the trees, the region << 16 | the surface
+    std::uint32_t stack[2][StackItems];  // while lists are made: where the trees go on, a node * 8 + the child (LeafBit: from the root), the region << 27 | the surface
 };
 constexpr std::uint32_t BackWords = sizeof(Back) / 4u;
 // What a warp has in shared memory. The parts of a union are never in use together.
@@ -217,7 +217,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     if (members != 0u && lane == cd::LowestBit(members)) {
         b.site[0][site] = low.x; b.site[1][site] = low.y; b.site[2][site] = low.z; b.site[3][site] = high.x; b.site[4][site] = high.y; b.site[5][site] = high.z;
     }
-    if (lane < sites) { stack[0][lane] = root; stack[1][lane] = lane << SiteShift | NoSurface; }
+    if (lane < sites) { stack[0][lane] = LeafBit; stack[1][lane] = lane << SiteShift | NoSurface; }
     if (lane == 0u) { b.top = root == NoNode ? 0u : sites; b.hits = 0u; b.failed = 0u; }
     __syncthreads();
     const auto region = [&b](std::uint32_t at) {
@@ -241,6 +241,12 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         if (lane == 0u) b.top = top - take;
         __syncthreads();
         if (have) {
+            // (what is the child, and whose, is read here, by all threads at once, and not where it is put on the stack, one after the other)
+            const bool first = (at & LeafBit) != 0u;
+            const Node *const from = nodes + (first ? 0u : at >> 3u);
+            const std::uint32_t child = from->child[at & 7u], its = from->surface[at & 7u];
+            if ((where & NoSurface) == NoSurface && !first) where = (where & ~NoSurface) | its;
+            at = first ? root : child;
             const Node node = cd::ReadScene(nodes + at);
             const std::uint32_t surface = where & NoSurface;
             GmBoxAligned box = region(where >> SiteShift);
@@ -260,8 +266,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 if (slot + __popc(inner) > StackItems) b.failed = 1u;
                 else for (; inner != 0u; inner &= inner - 1u, ++slot) {
                     const std::uint32_t k = cd::LowestBit(inner);
-                    stack[0][slot] = nodes[at].child[k];   // (from there: an index into the copy would put it into the thread's memory)
-                    stack[1][slot] = surface != NoSurface ? where : (where & ~NoSurface) | nodes[at].surface[k];
+                    stack[0][slot] = at << 3u | k;
+                    stack[1][slot] = where;
                 }
             }
             if (leaf != 0u) {
@@ -270,7 +276,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 if (slot + __popc(leaf) > MostRecords) b.failed = 1u;
                 else for (; leaf != 0u; leaf &= leaf - 1u, ++slot) {
                     back->hit[0][slot] = where;
-                    back->hit[1][slot] = nodes[at].child[cd::LowestBit(leaf)] & ~LeafBit;
+                    back->hit[1][slot] = at << 3u | cd::LowestBit(leaf);
                 }
             }
         }
@@ -291,7 +297,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     __syncthreads();
     for (std::uint32_t i = lane; i < hits; i += 32u) {
         const std::uint32_t where = back->hit[0][i], surface = where & NoSurface, at = where >> SiteShift;
-        const Piece piece = cd::ReadScene(pieces + back->hit[1][i]);
+        const std::uint32_t from = back->hit[1][i];
+        const Piece piece = cd::ReadScene(pieces + (nodes[from >> 3u].child[from & 7u] & ~LeafBit));
         const GmIso4 toWorld = cd::ReadScene(places + surface).localToWorld;
         const std::uint32_t rank = atomicAdd(&b.next[at], 1u);
         GmVec3 corners[4];
