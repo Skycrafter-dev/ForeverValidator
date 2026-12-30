@@ -1,6 +1,30 @@
 // The map table of a card, a map and a car (core/near_scene.h, MapTable): its memory, which blocks of the map are in it, and that it stays when a session goes. Part of cuda_search_executor.cu, inside its nameless namespace.
 // A block is made when a car has asked for it: the cars leave its place in 'wanted', the host reads that after the launch and fills the block before a later one. Meanwhile that car goes the way through the lists, so no result
 // depends on what the table holds. All of it is in the stream of the launches: no core kernel runs while a block is made.
+inline void MixCore(std::uint64_t (&hash)[2], const void *data, std::size_t bytes) {
+    const auto *at = static_cast<const std::byte *>(data);
+    while (bytes != 0u) {
+        std::uint64_t word = 0u; const std::size_t n = std::min<std::size_t>(bytes, 8u); std::memcpy(&word, at, n); at += n; bytes -= n;
+        hash[0] = (hash[0] ^ word) * 0xff51afd7ed558ccdull; hash[0] ^= hash[0] >> 32u; hash[1] = (hash[1] + word + 1u) * 0xd6e8feb86659fd93ull; hash[1] ^= hash[1] >> 29u;
+    }
+}
+// The core's scene of a map (MakeScene): the last one is kept, a promoted best's session needs the same.
+struct CoreScene {
+    std::uint64_t hash[2] = {}; std::size_t words = 0u; nearlist::Built built; bool skewed = false;
+    static std::shared_ptr<const CoreScene> Of(const std::vector<std::uint64_t> &scene) {
+        static std::mutex mutex; static std::shared_ptr<const CoreScene> last;
+        std::uint64_t hash[2] = {}; MixCore(hash, scene.data(), scene.size() * sizeof(scene[0]));
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (last != nullptr && last->hash[0] == hash[0] && last->hash[1] == hash[1] && last->words == scene.size()) return last;
+        }
+        const auto made = std::make_shared<CoreScene>();
+        made->hash[0] = hash[0]; made->hash[1] = hash[1]; made->words = scene.size(); made->built = nearlist::MakeScene(scene.data(), &made->skewed);
+        const std::lock_guard<std::mutex> lock(mutex);
+        last = made;
+        return made;
+    }
+};
 class CoreMap {
 public:
     static constexpr std::uint32_t Batch = 256u, Polls = 3u, FirstRoom = 1024u;
@@ -204,13 +228,6 @@ public:
         int device = 0; std::uint64_t scene[2] = {}, car = 0u;
         bool operator==(const Key &other) const { return device == other.device && scene[0] == other.scene[0] && scene[1] == other.scene[1] && car == other.car; }
     };
-    static void Mix(std::uint64_t (&hash)[2], const void *data, std::size_t bytes) {
-        const auto *at = static_cast<const std::byte *>(data);
-        for (; bytes != 0u; ) {
-            std::uint64_t word = 0u; const std::size_t n = std::min<std::size_t>(bytes, 8u); std::memcpy(&word, at, n); at += n; bytes -= n;
-            hash[0] = (hash[0] ^ word) * 0xff51afd7ed558ccdull; hash[0] ^= hash[0] >> 32u; hash[1] = (hash[1] + word + 1u) * 0xd6e8feb86659fd93ull; hash[1] ^= hash[1] >> 29u;
-        }
-    }
     CoreMapUse() = default;
     ~CoreMapUse() { Give(); }
     CoreMapUse(const CoreMapUse &) = delete;

@@ -7347,7 +7347,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::Ground> coreGround;
 #if FOREVERVALIDATOR_CORE_MAP
     // What the map table is made from, until the first launch has asked for one (CoreMapUse), and the one that it got.
-    struct CoreMapSource { std::vector<std::uint64_t> scene; nearlist::Built built; CoreMapUse::Key key; };
+    struct CoreMapSource { std::vector<std::uint64_t> scene; std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
     std::unique_ptr<CoreMapSource> coreMapSource;
     CoreMapUse coreMap;
 #endif
@@ -7406,9 +7406,9 @@ struct CudaSearchExecutor::Impl {
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
-        bool skewed = false;
-        nearlist::Built built = nearlist::MakeScene(scene.data(), &skewed);
-        coreWide = coreWide || skewed;
+        const std::shared_ptr<const CoreScene> made = CoreScene::Of(scene);
+        const nearlist::Built &built = made->built;
+        coreWide = coreWide || made->skewed;
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
@@ -7465,11 +7465,11 @@ struct CudaSearchExecutor::Impl {
         if (coreWide || coreScripted || clips || std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") != nullptr) return;
         CoreMapUse::Key key;
         if (cudaGetDevice(&key.device) != cudaSuccess) return;
-        CoreMapUse::Mix(key.scene, scene.data(), scene.size() * sizeof(scene[0]));
+        std::memcpy(key.scene, made->hash, sizeof key.scene);
         std::uint64_t its[2] = {};
-        CoreMapUse::Mix(its, &coreConstants->car, sizeof coreConstants->car);
+        MixCore(its, &coreConstants->car, sizeof coreConstants->car);
         key.car = its[0] ^ its[1];
-        coreMapSource.reset(new CoreMapSource{std::move(scene), std::move(built), key});
+        coreMapSource.reset(new CoreMapSource{std::move(scene), made, key});
 #endif
     }
 #if FOREVERVALIDATOR_CORE_MAP
@@ -7489,7 +7489,7 @@ struct CudaSearchExecutor::Impl {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
             const std::vector<GmVec3> path = BaselinePath();
-            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->built, coreConstants->car, path); });
+            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->made->built, coreConstants->car, path); });
             if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path)) coreMap.Give(true);
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
                 std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
