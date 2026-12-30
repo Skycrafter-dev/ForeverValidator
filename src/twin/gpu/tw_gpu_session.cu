@@ -1191,7 +1191,14 @@ bool SearchEngine::Dev::PrepareLanes(JobSet &js, std::size_t jobs, std::string *
             return cudaGetDevice(&device) == cudaSuccess && cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
                        ? count : 0;
         }();
-        if (units > 0) most = std::min<std::size_t>(most, std::max<std::size_t>(static_cast<std::size_t>(units) * TW_GPU_SCRIPT_LANE_CAP / BlockThreads(), 1u) * BlockThreads());
+        // FOREVERVALIDATOR_TWIN_GPU_SCRIPT_LANES (measurement): another count a multiprocessor, 0: no cap.
+        static const std::size_t each = [] {
+            const char *v = std::getenv("FOREVERVALIDATOR_TWIN_GPU_SCRIPT_LANES");
+            return v != nullptr ? static_cast<std::size_t>(std::strtoul(v, nullptr, 10)) : std::size_t{TW_GPU_SCRIPT_LANE_CAP};
+        }();
+        const std::size_t cap = std::max<std::size_t>(static_cast<std::size_t>(units) * each / BlockThreads(), 1u) * BlockThreads();
+        // (a batch a little larger than the cap has a lane for each: the few left over would take a whole run of their own)
+        if (units > 0 && each != 0u && jobs > cap + cap / 2u) most = std::min(most, cap);
 #endif
     }
     if (!js.space.Prepare(lanes, BlockThreads(), jobs, most, error)) return false;
@@ -1685,7 +1692,9 @@ bool SearchEngine::SubmitJobs(int set, const JudgeConfig &config, const SearchJo
         return v != nullptr ? static_cast<std::uint32_t>(std::atoi(v)) : ~0u;
     }();
     // (a GTX 1060 holds 80 blocks, a 750 Ti 40: 8 of them idle would be a tenth or a fifth of the card)
-    const std::uint32_t spare = spareAsked != ~0u ? spareAsked : std::min(kSpareBlocks, js.space.blocks / 16u + 1u);
+    // (none where this batch and the next leave slots free anyway: a small batch, or a map with scripts, whose lanes are few)
+    const std::uint32_t few = std::min(kSpareBlocks, js.space.blocks / 16u + 1u);
+    const std::uint32_t spare = spareAsked != ~0u ? spareAsked : 2u * js.space.blocks + few <= js.space.held ? 0u : few;
     const std::uint32_t blocks = js.space.blocks > spare + 1u ? js.space.blocks - spare : js.space.blocks;
     if (TailOn() && js.tail.bytes != 0u &&
         !Check(cudaMemsetAsync(js.tail.ptr, 0, sizeof(unsigned long long) * 2u * (js.space.lanes / 32u), js.stream), "tail", error))

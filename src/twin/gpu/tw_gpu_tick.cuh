@@ -57,9 +57,10 @@ __device__ inline void FinishAtTickStart(model::TwinState &s) {
 // The substep's forces and integration on a copy of the state that no pointer leaves, so that the compiler keeps it in registers:
 // the state's words come in once, 16 bytes at a time, and go back once (its fields are read and written again and again by
 // CarForcesT, whose every masked write is a read and a write, and a lane's share of the first-level cache is some hundred
-// bytes). TW_GPU_STATE_IN_REGISTERS 0: on the lane's state itself.
+// bytes). TW_GPU_STATE_IN_REGISTERS 0: on the lane's state itself. Off: no gain on an RTX 5060 (x0.94 to x1.00, with the kept
+// list); not measured on another card.
 #ifndef TW_GPU_STATE_IN_REGISTERS
-#define TW_GPU_STATE_IN_REGISTERS 1
+#define TW_GPU_STATE_IN_REGISTERS 0
 #endif
 // The 16-byte words of TwinState that forces and integration may write (bit w: word w): not the wheels' contacts' blocks, the
 // race's progress and the map's clips.
