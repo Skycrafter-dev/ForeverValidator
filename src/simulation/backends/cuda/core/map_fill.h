@@ -8,14 +8,14 @@
 #define __device__
 #endif
 namespace nearlist {
-constexpr std::uint32_t MostCandidates = 1024u;   // pieces that reach a block; one with more goes today's way everywhere
+constexpr std::uint32_t MostCandidates = 4096u;   // pieces that reach a block; one with more goes by the lists everywhere
 constexpr std::uint32_t CoarseCells = BodyCells, FinePerCoarse = WheelCells / BodyCells;
 struct alignas(16) FillPiece {
     float corner[2][3][3];   // of its triangles, as far out as the exact test may see them (TableMaker::Placed::reached), from the anchor block's corner
     std::int32_t anchor[3];  // in blocks, from the table's origin
     float normal[3], offset, room[2], box[2], extent;   // (offset: of the plane, from the anchor block's corner; room, box: for a wheel and for the body)
     std::uint32_t kind;      // 1: two triangles, 2: its plane is known
-    std::uint32_t more;      // what its entry in a body's list has in its highest bits (TableMaker::Entry)
+    std::uint32_t unused;
 };
 static_assert(sizeof(FillPiece) == 128u);
 struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
@@ -33,12 +33,12 @@ __host__ __device__ inline float FillClamp(float v, float l, float h) { return v
 __host__ __device__ inline float FillSize(float v) { return v < 0.0f ? -v : v; }
 
 // A piece as a block sees it. pad: more than all rounding of what follows (24 bits, some ten operations on numbers up to 'extent').
-struct FillLocal { FillVec corner[2][3], normal; float offset, room[2], box[2], pad; std::uint32_t kind, more; };
+struct FillLocal { FillVec corner[2][3], normal; float offset, room[2], box[2], pad; std::uint32_t kind; };
 __host__ __device__ inline FillLocal FillLocalOf(const FillPiece &p, const std::int32_t (&block)[3]) {
     FillLocal l;
     const FillVec by = {static_cast<float>(p.anchor[0] - block[0]) * BlockSize, static_cast<float>(p.anchor[1] - block[1]) * BlockSize, static_cast<float>(p.anchor[2] - block[2]) * BlockSize};
     for (int half = 0; half < 2; ++half) for (int i = 0; i < 3; ++i) l.corner[half][i] = FillVec{p.corner[half][i][0], p.corner[half][i][1], p.corner[half][i][2]} + by;
-    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = p.offset + FillDot(l.normal, by); l.kind = p.kind; l.more = p.more; for (int k = 0; k < 2; ++k) { l.room[k] = p.room[k]; l.box[k] = p.box[k]; }
+    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = p.offset + FillDot(l.normal, by); l.kind = p.kind; for (int k = 0; k < 2; ++k) { l.room[k] = p.room[k]; l.box[k] = p.box[k]; }
     l.pad = 3.0e-6f * (p.extent + FillSize(by.x) + FillSize(by.y) + FillSize(by.z) + 16.0f);
     return l;
 }
@@ -81,10 +81,16 @@ __host__ __device__ inline void FillCell(std::uint32_t x, std::uint32_t y, std::
     low = at - FillVec{slack, slack, slack}; high = at + FillVec{size + slack, size + slack, size + slack};
 }
 __host__ __device__ inline void FillCoarse(std::uint32_t c, float slack, FillVec &low, FillVec &high) { constexpr std::uint32_t m = (1u << BodyBits) - 1u; FillCell(c & m, c >> BodyBits & m, c >> 2u * BodyBits, BlockSize / (m + 1u), slack, low, high); }
-__host__ __device__ inline void FillFine(std::uint32_t c, float slack, FillVec &low, FillVec &high) { constexpr std::uint32_t m = (1u << WheelBits) - 1u; FillCell(c & m, c >> WheelBits & m, c >> 2u * WheelBits, BlockSize / (m + 1u), slack, low, high); }
+struct FillPlace { std::uint32_t x, y, z; };
+__host__ __device__ inline FillPlace FillPlaceOf(std::uint32_t c) {   // (CellOf the other way)
+    constexpr std::uint32_t m = (1u << (WheelBits - 2u)) - 1u;
+    return {(c & 3u) | (c >> 5u & m) << 2u, (c >> 4u & 1u) | c >> (2u * WheelBits + 1u) << 1u, (c >> 2u & 3u) | (c >> (WheelBits + 3u) & m) << 2u};
+}
+__host__ __device__ inline void FillFine(std::uint32_t c, float slack, FillVec &low, FillVec &high) { constexpr std::uint32_t m = (1u << WheelBits) - 1u; const FillPlace at = FillPlaceOf(c); FillCell(at.x, at.y, at.z, BlockSize / (m + 1u), slack, low, high); }
 __host__ __device__ inline std::uint32_t FillCoarseOf(std::uint32_t c) {   // the coarse cell of a fine one
-    constexpr std::uint32_t m = (1u << WheelBits) - 1u, s = WheelBits - BodyBits;
-    return (c & m) >> s | ((c >> WheelBits & m) >> s) << BodyBits | (c >> 2u * WheelBits) >> s << 2u * BodyBits;
+    constexpr std::uint32_t s = WheelBits - BodyBits;
+    const FillPlace at = FillPlaceOf(c);
+    return at.x >> s | at.y >> s << BodyBits | at.z >> s << 2u * BodyBits;
 }
 // How far a piece reaches along n, with all that anything of it can be touched from.
 __host__ __device__ inline float FillTop(const FillLocal &t, const FillVec &n, float slack) {
@@ -193,7 +199,7 @@ struct MapFillPlan {
     // region: TableMaker::Prepare.
     void Prepare(const void *packed, const Built &near, const Car &car, const double *region) {
         maker.Prepare(packed, near, car, region);
-        if (!maker.good || maker.added > 0.5 * BodyRoom) return;
+        if (!maker.good || maker.added > 0.5 * BodyRoom || maker.pieces.size() >= std::size_t{1} << 24u) return;   // (a cell of one piece holds its number in 24 bits)
         MapTable &t = maker.table;
         reach = {float(maker.wheelReach) * 1.0000002f, float(maker.bodyAll) * 1.0000002f, float(maker.bodyAside) * 1.0000002f, float(maker.slack) + 1.0e-6f};
         for (int a = 0; a < 3; ++a) bins[a] = (t.size[a] + Bin - 1u) / Bin;
@@ -214,7 +220,7 @@ struct MapFillPlan {
             pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3);
             kept.push_back(p);
         }
-        maker.pieces.swap(kept); for (std::uint32_t i = 0u; i < pieces.size(); ++i) pieces[i].more = maker.Entry(i) & ~0x07ffffffu; maker.flat.clear(); maker.named.clear();
+        maker.pieces.swap(kept); maker.flat.clear(); maker.named.clear();
         for (const TableMaker::Placed &p : maker.pieces) maker.AddBody(p);
         maker.AddNobody();   // (the last one)
         flat.swap(maker.flat); names.swap(maker.named);

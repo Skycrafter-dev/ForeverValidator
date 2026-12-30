@@ -30,7 +30,7 @@ __device__ __forceinline__ GmMat3 LeanTurn(const GmMat3 &r, const Shape &shape, 
 struct LeanFound { GmVec3 normal, separation, point, face; bool found, primary; };
 // The ways of any surface and any car, in the present way's own operations (Search::Exact): into the shape's unit sphere (rows, less shift), out of it for a place and for a normal; and what the two box tests say.
 struct AnyWays { GmMat3 in; GmVec3 shift; GmIso4 out; GmMat3 normal; GmVec3 corner[3]; bool meets; };
-__device__ __forceinline__ AnyWays WaysOf(const GmIso4 &shapeWorld, const Shape &shape, const CudaSceneSurfacePlace &place, const LeanFace &its) {
+__device__ __forceinline__ AnyWays WaysOf(const GmIso4 &shapeWorld, const Shape &shape, const CudaSceneSurfacePlace &place, const LeanFace &its, const GmBoxAligned &own) {   // (own: the triangle's box as the scene has it)
     const GmVec3 radii = {shape.radius[0], shape.radius[1], shape.radius[2]}, perRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
     const GmIso4 toMesh = cd::Compose(shapeWorld, place.worldToLocal);
     GmIso4 toUnit = cd::Inverse(toMesh);
@@ -39,7 +39,7 @@ __device__ __forceinline__ AnyWays WaysOf(const GmIso4 &shapeWorld, const Shape 
     const auto box = [&](const GmIso4 &at) { return GmBoxAligned{at.translation, Halves(at.rotation, radii)}; };
     return {cd::Transpose(toUnit.rotation), cd::Negate(toUnit.translation), cd::Compose(GmIso4{Stretched(again.rotation, radii), FromZero(again)}, place.localToWorld), cd::Compose(Stretched(again.rotation, perRadii), place.localToWorld.rotation),
             {TurnedSign(its.corner[0], its.what), TurnedSign(its.corner[1], its.what), TurnedSign(its.corner[2], its.what)},
-            static_cast<bool>(Meet(box(shapeWorld), GmBoxAligned{its.center, its.half}) & Meet(box(toMesh), GmBoxAligned{TurnedSign(its.ownCenter, its.what), its.ownHalf}))};
+            static_cast<bool>(Meet(box(shapeWorld), GmBoxAligned{its.center, its.half}) & Meet(box(toMesh), own))};
 }
 struct NoWays { __device__ __forceinline__ AnyWays operator()() const { return {}; } };
 // center, s: the shape's place and matrix in the world (the car's own for a wheel, LeanTurn). look: LeanLook's or Third's word for the edges; 0: nothing is known of them, they are looked at here.
