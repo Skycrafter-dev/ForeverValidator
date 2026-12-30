@@ -183,7 +183,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const CudaSearchEvaluatorKind kind = a.evaluator->kind;
     const bool maximize = MaximizesScore(kind, a.evaluator->optionFlags);
     const bool holdVelocity = kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
-    // (reached only in a tick that takes a trigger, which the present kernel makes)
+    // (a finish is the present kernel's, a checkpoint is looked at when the car takes one)
     const bool judges = kind != CudaSearchEvaluatorKind::FinishTime && kind != CudaSearchEvaluatorKind::CheckpointEvent;
     const bool entersOnce = kind == CudaSearchEvaluatorKind::VolumeEntry || kind == CudaSearchEvaluatorKind::CustomVolumeEntry ||
             kind == CudaSearchEvaluatorKind::ConditionTimeEarliest || kind == CudaSearchEvaluatorKind::ConditionTimeLatest;
@@ -247,7 +247,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         a.resumeWords[stride + lane] = tickIndex;
         MoveCoreState<true>(words, stride, state);
-        if (car.triggers.events != 0u) car.triggers.Save();
+        if (car.triggers.Here()) car.triggers.Save();
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
         ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
@@ -291,12 +291,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
-        car.triggers = cuda::race::CoreTriggers{};
-        car.triggers.words = words;
-        car.triggers.stride = stride;
+        car.triggers.Reset(words, stride);
+        car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
         has = true;
-        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive))) cold();
+        if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold();
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
     const auto leaves = [&]() {
@@ -391,7 +390,30 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             ++coreCounts.ticks;
 #endif
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
-            if (publicTime >= a.evaluationStartTimeMs) {
+            bool reached = false;   // (the target's checkpoint)
+            if (car.triggers.Took()) {   // (rare)
+                raceCompleted = car.triggers.Race().progress.raceCompleted;
+                if (kind == CudaSearchEvaluatorKind::Distance) {
+                    // (such a tick is measured at its end, as in the present kernel)
+                    if (!SameSlots(judged.race.checkpointSlotsPassed, car.triggers.Race().checkpointSlotsPassed)) checks = 0u;
+                    judged.race = car.triggers.Race();
+                }
+                reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
+                        RaceEventAccepted(*a.evaluator, car.triggers.Race(), car.triggers.Before(), scene);
+            }
+            if (reached) {
+                DeviceSample sample{};
+                sample.score = sample.timeMs = static_cast<double>(publicTime);
+                sample.candidateId = a.firstCandidateId + slot;
+                sample.candidateSlot = slot;
+                sample.evaluationTick = evaluationIndex;
+                sample.eventCount = eventCount;
+                sample.logicalOrder = 1u + static_cast<std::uint64_t>(slot) * a.evaluationTickCount + evaluationIndex;
+                sample.mutation = true;
+                sample.valid = true;
+                if (kind == CudaSearchEvaluatorKind::CheckpointEvent || StrictlyBetter(sample, localBest, maximize)) localBest = sample;
+                ends(localBest);
+            } else if (publicTime >= a.evaluationStartTimeMs) {
                 if (judging) {
                     look.Place(state);
                     DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),

@@ -41,6 +41,7 @@ struct Lane {
     CudaCarKept &kept;
     nl::Mine mine;
     race::CoreTriggers triggers;
+    bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
     bool held = false;
@@ -104,7 +105,7 @@ struct Lane {
         auto &body = state.body;
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
-        state.race.player.eventPrepared = false;   // (race::OnTriggerContact)
+        triggers.BeginTick();
         if (!state.firstStep) transition::PrepareStep(state, tick, configuration, kept.bodyConstants);
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
@@ -163,7 +164,8 @@ struct Lane {
 #endif
         if (answers) {
             if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
-            else if (state.race.player.eventPrepared) { left = 0u; has = false; why = EventHere; }
+            // (a finish: the present kernel keeps what its refinement needs)
+            else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
         }
         __syncwarp();
         if (answers && left != 0u) {

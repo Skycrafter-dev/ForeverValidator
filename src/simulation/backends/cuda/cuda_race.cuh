@@ -15,63 +15,6 @@ __device__ inline bool IsOver(const ReplayRaceProgress &progress) {
     return progress.raceCompleted || progress.raceGivenUp;
 }
 
-// The search core's own way with a trigger: a contact that only counts (OnTriggerContact: the checkpoint was passed before, or
-// the finish line does not count yet) is told to the car's record when that is saved. What else happens at one is the present
-// kernel's. A car that stands in a checkpoint touches it in every tick.
-struct CoreTriggers {
-    std::uint32_t *words = nullptr;   // the record's words of CudaCandidatePhysicsState
-    std::uint32_t stride = 0u, events = 0u, clears = 0u, role = 0u, block = 0u, timeMs = 0u;
-    bool tellsBlock = false;
-
-    __device__ __forceinline__ std::uint32_t &Word(std::size_t offset) const { return words[(offset / 4u) * stride]; }
-    __device__ __forceinline__ bool Flag(std::size_t offset) const { return (Word(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u; }
-
-    enum : std::uint32_t { Changes, Counts, ClearsFreewheel };
-    __device__ __noinline__ std::uint32_t Touch(const CudaSceneActor *at, std::uint32_t tickTimeMs) {
-        const CudaSceneActor &actor = *at;
-        if (!actor.hasCheckpoint || actor.checkpointRole == static_cast<std::uint32_t>(BlockRaceRole::None)) return Counts;
-        std::uint32_t result = Counts;
-        const bool givenUp = Flag(offsetof(CudaCandidatePhysicsState, race.progress.raceGivenUp));
-        switch (static_cast<BlockRaceRole>(actor.checkpointRole)) {
-        case BlockRaceRole::Checkpoint:
-            if (actor.checkpointSlot != UINT32_MAX) {
-                const std::uint32_t slots = Word(offsetof(CudaCandidatePhysicsState, race.checkpointSlotsPassed.count));
-                if (!givenUp && actor.checkpointSlot < slots && Word(offsetof(CudaCandidatePhysicsState, race.progress.currentLapCheckpointCount)) < slots &&
-                    (Word(offsetof(CudaCandidatePhysicsState, race.checkpointSlotsPassed.words) + 4u * (actor.checkpointSlot / 32u)) >> (actor.checkpointSlot % 32u) & 1u) == 0u) {
-                    return Changes;
-                }
-            }
-            if (actor.respawnUsesCurrentTransform) { ++clears; result = ClearsFreewheel; }
-            block = actor.raceBlockId;
-            tellsBlock = true;
-            break;
-        case BlockRaceRole::FinishLine:
-        case BlockRaceRole::StartFinishLine:
-            if (!givenUp && !Flag(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted)) &&
-                Word(offsetof(CudaCandidatePhysicsState, race.progress.currentLapCheckpointCount)) >= Word(offsetof(CudaCandidatePhysicsState, race.progress.requiredCheckpointCount))) {
-                return Changes;
-            }
-            break;
-        default:
-            return Changes;
-        }
-        role = actor.checkpointRole;
-        timeMs = tickTimeMs;
-        ++events;
-        return result;
-    }
-    __device__ __noinline__ void Save() {
-        Word(offsetof(CudaCandidatePhysicsState, race.preparedEventTimeMs)) = timeMs;
-        Word(offsetof(CudaCandidatePhysicsState, race.progress.lastPrepareTimeMs)) = timeMs;
-        Word(offsetof(CudaCandidatePhysicsState, race.progress.preparedEventCount)) += events;
-        Word(offsetof(CudaCandidatePhysicsState, race.progress.freewheelClearCount)) += clears;
-        Word(offsetof(CudaCandidatePhysicsState, race.progress.lastBlockRole)) = role;
-        if (tellsBlock) Word(offsetof(CudaCandidatePhysicsState, race.progress.lastContactBlockId)) = block;
-        constexpr std::size_t Prepared = offsetof(CudaCandidatePhysicsState, race.player.eventPrepared);
-        Word(Prepared) = (Word(Prepared) & ~(0xffu << (8u * (Prepared & 3u)))) | 1u << (8u * (Prepared & 3u));
-    }
-};
-
 namespace detail {
 
 __device__ inline void SetSpawn(
@@ -84,14 +27,16 @@ __device__ inline void SetSpawn(
     race.player.currentSpawnLocation = spawn;
 }
 
+template <typename Candidate>
 __device__ inline void ClearFreewheel(
-        CudaCandidatePhysicsState &candidate) {
+        Candidate &candidate) {
     candidate.vehicle.controls.forcedLowSpeedFriction = false;
     ++candidate.race.progress.freewheelClearCount;
 }
 
+template <typename Candidate>
 __device__ inline bool AcceptCheckpointSlot(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         std::uint32_t checkpointIndex,
         std::uint32_t checkpointSlot,
         const GmIso4 &spawn,
@@ -133,9 +78,9 @@ __device__ inline bool AcceptCheckpointSlot(
     return true;
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Checkpoint(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts) {
     CudaRacePhysicsState &race = candidate.race;
@@ -168,9 +113,9 @@ __device__ inline void Checkpoint(
     }
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Finish(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts) {
     CudaRacePhysicsState &race = candidate.race;
@@ -224,9 +169,9 @@ __device__ inline void Finish(
 
 }  // namespace detail
 
-template <typename Scripts = const NoRaceScripts>
+template <typename Scripts = const NoRaceScripts, typename Candidate>
 __device__ inline void OnTriggerContact(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts = NoRaceScripts{}) {
     if (!actor.hasCheckpoint ||
@@ -235,11 +180,6 @@ __device__ inline void OnTriggerContact(
                         BlockRaceRole::None)) {
         return;
     }
-#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
-    // (the present kernel makes such a tick: core/cuda_search_core.cuh)
-    candidate.race.player.eventPrepared = true;
-    return;
-#endif
     candidate.race.preparedEventTimeMs =
             candidate.world.tickTimeMs;
     candidate.race.player.eventPrepared = true;
@@ -259,6 +199,73 @@ __device__ inline void OnTriggerContact(
         return;
     }
 }
+
+// How far a car was before a tick.
+struct ProgressBefore {
+    std::uint32_t lapCheckpoints = 0u;
+    std::uint32_t events = 0u;
+    std::uint32_t laps = 0u;
+    std::uint32_t finishes = 0u;
+};
+
+// The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
+// the car touches brings it here, and it goes back when the record is saved.
+class CoreTriggers {
+public:
+    __device__ __forceinline__ CoreTriggers() {}
+    __device__ __forceinline__ void Reset(std::uint32_t *stateWords, std::uint32_t wordStride) {
+        words_ = stateWords; stride_ = wordStride; here_ = false; touched_ = false;
+    }
+    __device__ __forceinline__ void BeginTick() { touched_ = false; }
+    __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
+    __device__ __forceinline__ bool Here() const { return here_; }
+    __device__ __forceinline__ const CudaRacePhysicsState &Race() const { return its_.car.race; }
+    __device__ __forceinline__ const ProgressBefore &Before() const { return before_; }
+    // Whether the tick took a checkpoint or a finish.
+    __device__ __forceinline__ bool Took() const {
+        return touched_ && (its_.car.race.progress.totalCheckpointEventCount != before_.events || its_.car.race.progress.finishCount != before_.finishes);
+    }
+    // Whether the contact ends the car's low speed friction.
+    __device__ __noinline__ bool Touch(const CudaSceneActor *actor, std::uint32_t tickTimeMs) {
+        if (!here_) { Move<false>(); here_ = true; }
+        auto &car = its_.car;
+        if (!touched_) {
+            const ReplayRaceProgress &at = car.race.progress;
+            before_ = {at.currentLapCheckpointCount, at.totalCheckpointEventCount, at.completedLapCount, at.finishCount};
+            touched_ = true;
+        }
+        car.world.tickTimeMs = tickTimeMs;
+        car.vehicle.controls.forcedLowSpeedFriction = true;
+        OnTriggerContact(car, *actor);
+        return !car.vehicle.controls.forcedLowSpeedFriction;
+    }
+    __device__ __noinline__ void Save() { Move<true>(); }
+
+private:
+    struct Car {   // (what OnTriggerContact reads and writes of a car)
+        struct { std::uint32_t tickTimeMs; } world;
+        struct { struct { bool forcedLowSpeedFriction; } controls; } vehicle;
+        CudaRacePhysicsState race;
+    };
+    union Its {
+        Car car;
+        __device__ __forceinline__ Its() {}
+    };
+    template <bool Saving>
+    __device__ __forceinline__ void Move() {
+        static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
+        auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+        for (std::uint32_t w = 0u; w < sizeof(CudaRacePhysicsState) / 4u; ++w) {
+            std::uint32_t &word = words_[(offsetof(CudaCandidatePhysicsState, race) / 4u + w) * static_cast<std::size_t>(stride_)];
+            if constexpr (Saving) word = race[w]; else race[w] = word;
+        }
+    }
+    std::uint32_t *words_;
+    std::uint32_t stride_;
+    bool here_, touched_;
+    ProgressBefore before_;
+    Its its_;
+};
 
 }  // namespace forevervalidator::simulation::cuda::race
 
