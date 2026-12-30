@@ -96,6 +96,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     bool answered = false, sideways = false, body = false;   // (told to the state at the end)
     Moving moving{state.body.current.linearSpeed, state.body.current.angularSpeed};
     GmVec3 sum{0.0f, 0.0f, 0.0f};
+    std::uint32_t touched = 0u;   // (the wheels with a contact so far: a wheel's first one begins its sum)
     bool any = false, odd = false;   // (odd: numbers that the short divisions and roots are not made for)
     Touch next = ReadBack(its.Place(0u));
     for (std::uint32_t index = 0u; index < count; ++index) {
@@ -143,7 +144,10 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
             real.contactPresent = present;
             real.latestContactPoint = point;
             if (present) {
-                real.accumulatedContactNormal = {normal.x + real.accumulatedContactNormal.x, normal.y + real.accumulatedContactNormal.y, normal.z + real.accumulatedContactNormal.z};
+                GmVec3 before{0.0f, 0.0f, 0.0f};
+                if ((touched >> wheel & 1u) != 0u) before = real.accumulatedContactNormal;
+                touched |= 1u << wheel;
+                real.accumulatedContactNormal = {normal.x + before.x, normal.y + before.y, normal.z + before.z};
                 real.contactMaterial = static_cast<EPlugSurfaceMaterialId>(material);
             }
             const float most = real.maxReplacementY;
