@@ -32,7 +32,7 @@ struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
 // boxes: their upper and lower sides in levels (Level), a byte a shape with its highest bit set, the wheels' word and the others': x upper, x lower, z upper, z lower; tall: the others' y, upper, lower.
 // levels: scale and begin of the upward count, over where the shapes' upper sides are, and of the downward one, over the lower sides, for x, z, the others' y and the height of a wheel (whose half is in the begins). wheel: the wheels' support across and around the axis; support: the others', xx yy zz yz.
-struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; float sieve[8][4], widest[8]; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
 // A place as one of 127 levels, never falling where the place rises (scale below 0: never rising); not a number: 0.
 constexpr float MostLevel = 126.0f;
 inline std::uint32_t LevelOf(float place, float scale, float begin) { const float at = std::fmaf(place, scale, begin); return static_cast<std::uint32_t>(std::fmaf(at > 0.0f ? (at < 1.0f ? at : 1.0f) : 0.0f, MostLevel, 8388608.0f) - 8388608.0f); }
@@ -62,6 +62,9 @@ struct alignas(16) FlatPiece { float plane[4], middle[3]; std::uint32_t half; fl
 struct alignas(8) PieceBox { std::uint32_t low, high; };
 constexpr float BoxAside = 6.0f, StepsAMeter = 32.0f;
 constexpr std::uint32_t BoxHigh = 1u << 9u | 1u << 19u | 1u << 29u;
+// A cell of the body's: two planes, n and n . point; a car whose body is wholly before one of them (BodyRoom counted) can touch nothing that is behind it. The list is in four parts of whole eights: what only the first plane has behind it, what none has, what only the second has, what both have.
+// all: how many eights << 24 | from where on, in eights; parts: the lengths of the first three, 8 bits each. No plane is known: it is (0 0 0 1), and nothing is before it.
+struct alignas(16) BodyCell { float floor[2][4]; std::uint32_t all, parts, unused[2]; };
 // What the exact test wants of a triangle, for one that stands straight all of it. what: StandsStraight | 16: a trigger; corners and bounds in the mesh's axes, where 'what' says so with the other sign.
 struct alignas(16) MapFace {
     GmVec3 at; std::uint32_t what; GmVec3 center; std::uint32_t actor; GmVec3 half; std::uint32_t record;
@@ -71,7 +74,7 @@ struct alignas(16) MapFace {
 static_assert(sizeof(MapFace) == 128u);
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const FlatPiece *pieces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's have their own array, are counted in eights and have their boxes beside them)
+    const std::uint32_t *wheelCells; const BodyCell *bodyCells; const Named *named; const FlatPiece *pieces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's have their own array, are counted in eights and have their boxes beside them)
     const MapFace *faces;     // (of named[n], in its place)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
     float middle[3];            // (in the car: the point whose cell the body asks)
@@ -374,6 +377,10 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         else for (int k = 0; k < 4; ++k) hot.support[i - 4][k] = s[k < 3 ? k : 4];
     }
     hot.wheel[0] = across; hot.wheel[1] = around;
+    for (int i = 0; i < 8; ++i) {   // (sieve: the support of all eight, xx yy zz yz; widest: the largest radius)
+        for (int k = 0; k < 4; ++k) hot.sieve[i][k] = i >= 4 ? hot.support[i - 4][k] : k == 0 ? across : k == 3 ? 0.0f : around;
+        const float *r = car.shape[hot.shape[i]].radius; hot.widest[i] = std::max(r[0], std::max(r[1], r[2])) * 1.0001f;
+    }
     for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
         const float half = std::sqrt(i < 4 ? (a == 0 ? across : around) : hot.support[i - 4][a]) * 1.0002f + 0.002f, center = a == 0 ? hot.x[i] : a == 1 ? hot.y[i] : hot.z[i];
         low[a][i] = center - half; high[a][i] = center + half;

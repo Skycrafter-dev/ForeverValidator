@@ -57,7 +57,8 @@ public:
         Do(cudaMemcpy(pieces.Get(), plan.pieces.data(), pieces.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(flat.Get(), plan.flat.data(), flat.Bytes(), cudaMemcpyHostToDevice));
         Do(cudaMemcpy(named.Get(), plan.names.data(), named.Bytes(), cudaMemcpyHostToDevice));
         Do(cudaMemcpy(wheelCells.Get(), refused.data(), 2u * nearlist::WheelCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(wheelCells.Get() + 2u * nearlist::WheelCells, 0, nearlist::WheelCells * 4u));
-        Do(cudaMemcpy(bodyCells.Get(), refused.data(), 2u * nearlist::BodyCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(bodyCells.Get() + 2u * nearlist::BodyCells, 0, nearlist::BodyCells * 4u));
+        { std::vector<nearlist::BodyCell> none(3u * nearlist::BodyCells, nearlist::BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, nearlist::TooMany << 24u, 0u, {}}); for (std::size_t i = 2u * nearlist::BodyCells; i < none.size(); ++i) none[i].all = 0u;
+            Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
         nobody = static_cast<std::uint32_t>(2u * count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
         plan.pieces = {}; plan.flat = {}; plan.names = {}; plan.faces = {};
@@ -141,8 +142,9 @@ private:
     DeviceAllocation<nearlist::FlatPiece> flat;
     DeviceAllocation<nearlist::Named> named;
     DeviceAllocation<nearlist::MapFace> faces;
-    DeviceAllocation<std::uint32_t> bricks, wanted, wheelCells, bodyCells, lists, bodyLists, used, candidatesNow;
+    DeviceAllocation<std::uint32_t> bricks, wanted, wheelCells, lists, bodyLists, used, candidatesNow;
     DeviceAllocation<nearlist::PieceBox> boxes;
+    DeviceAllocation<nearlist::BodyCell> bodyCells;
     DeviceAllocation<nearlist::FillSlot> slots;
     DeviceAllocation<std::uint64_t> others;
     DeviceAllocation<nearlist::FillWanted> wantedNow;
@@ -205,7 +207,7 @@ private:
         Do(cudaMemcpy(wantedNow.Get(), now.data(), now.size() * sizeof(nearlist::FillWanted), cudaMemcpyHostToDevice));
         if (!candidates.empty()) Do(cudaMemcpy(candidatesNow.Get(), candidates.data(), candidates.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
         nearlist::FillArguments a{};
-        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = nobody;
+        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = nobody; for (int k = 0; k < 3; ++k) a.origin[k] = plan.maker.table.origin[k];
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
         a.slots = slots.Get(); a.slotMask = static_cast<std::uint32_t>(slots.Count() - 1u); a.others = others.Get();
