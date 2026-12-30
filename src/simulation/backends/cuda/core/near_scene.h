@@ -18,7 +18,7 @@ constexpr bool AnyCar = true;
 #else
 constexpr bool AnyCar = false;
 #endif
-constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0xffffu;
+constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0x07ffffffu, SiteShift = 27u;   // (a region's number, below 32, above a surface's)
 // Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
 struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
 static_assert(sizeof(Node) == 256u);
@@ -77,7 +77,8 @@ inline Item Boxed(const GmBoxAligned &b, std::uint32_t child, std::uint32_t surf
     for (int a = 0; a < 3; ++a) { r.low[a] = std::nextafterf(c[a] - h[a], -1e30f); r.high[a] = std::nextafterf(c[a] + h[a], 1e30f); }
     r.child = child; r.surface = surface; return r;
 }
-inline Built MakeScene(const void *packed) {
+// skewed: whether a surface is turned by what is no rotation, which only the wide core knows what to do with (null: such a scene is refused).
+inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     Built out;
     const auto *base = static_cast<const std::byte *>(packed);
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed);
@@ -105,7 +106,7 @@ inline Built MakeScene(const void *packed) {
             // a place that is no rigid motion?
             const auto &w = places[cell.surfaceIndex].localToWorld.rotation, &m = places[cell.surfaceIndex].worldToLocal.rotation;
             const float *a = &w.basisX.x, *b = &m.basisX.x;
-            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1.9e-6f) return bad("a surface whose place is not rigid"); }
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1.9e-6f) { if (skewed == nullptr) return bad("a surface whose place is not rigid"); *skewed = true; } }
             if (!seen.insert(cell.surfaceIndex).second) return bad("a surface twice");
             out.order[cell.surfaceIndex] = static_cast<std::uint32_t>(++order) - s.firstOctreeCell; order += s.octreeCellCount;
             auto found = roots.find(s.firstOctreeCell);

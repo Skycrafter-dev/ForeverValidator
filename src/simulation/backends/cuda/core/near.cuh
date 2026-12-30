@@ -168,6 +168,12 @@ __device__ __forceinline__ bool NormalAgrees(const CudaPackedSceneHeader *packed
     return size > 1.0e-12f && ((fabsf(off.x) + fabsf(off.y)) + fabsf(off.z)) * far < 0.0005f;
 }
 
+// Whether a surface is only turned: the triangles of others are tested exactly, always.
+__device__ __forceinline__ bool Turned(const GmMat3 &r) {
+    const auto off = [](const GmVec3 &a, const GmVec3 &b, float is) { return fabsf(cd::Dot(a, b) - is); };
+    return fmaxf(fmaxf(off(r.basisX, r.basisX, 1.0f), off(r.basisY, r.basisY, 1.0f)), off(r.basisZ, r.basisZ, 1.0f)) < 2.2e-6f && fmaxf(fmaxf(off(r.basisX, r.basisY, 0.0f), off(r.basisY, r.basisZ, 0.0f)), off(r.basisZ, r.basisX, 0.0f)) < 2.2e-6f;
+}
+
 // New lists for all cars of the warp that are still driving.
 __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
                                        const GmVec3 &upper, Mine &mine) {
@@ -203,7 +209,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     if (members != 0u && lane == cd::LowestBit(members)) {
         b.site[0][site] = low.x; b.site[1][site] = low.y; b.site[2][site] = low.z; b.site[3][site] = high.x; b.site[4][site] = high.y; b.site[5][site] = high.z;
     }
-    if (lane < sites) { b.stack[0][lane] = root; b.stack[1][lane] = lane << 16u | NoSurface; }
+    if (lane < sites) { b.stack[0][lane] = root; b.stack[1][lane] = lane << SiteShift | NoSurface; }
     if (lane == 0u) { b.top = root == NoNode ? 0u : sites; b.hits = 0u; b.failed = 0u; }
     __syncthreads();
     const auto region = [&b](std::uint32_t at) {
@@ -228,8 +234,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         __syncthreads();
         if (have) {
             const Node node = cd::ReadScene(nodes + at);
-            const std::uint32_t surface = where & 0xffffu;
-            GmBoxAligned box = region(where >> 16u);
+            const std::uint32_t surface = where & NoSurface;
+            GmBoxAligned box = region(where >> SiteShift);
             if (surface != NoSurface) {
                 box = cd::TransformBox(box, places[surface].worldToLocal);
                 cd::ExpandBoundsForRounding(box);
@@ -247,11 +253,11 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 else for (; inner != 0u; inner &= inner - 1u, ++slot) {
                     const std::uint32_t k = cd::LowestBit(inner);
                     b.stack[0][slot] = node.child[k];
-                    b.stack[1][slot] = surface != NoSurface ? where : (where & 0xffff0000u) | node.surface[k];
+                    b.stack[1][slot] = surface != NoSurface ? where : (where & ~NoSurface) | node.surface[k];
                 }
             }
             if (leaf != 0u) {
-                atomicAdd(&b.count[where >> 16u], static_cast<std::uint32_t>(__popc(leaf)));
+                atomicAdd(&b.count[where >> SiteShift], static_cast<std::uint32_t>(__popc(leaf)));
                 std::uint32_t slot = atomicAdd(&b.hits, static_cast<std::uint32_t>(__popc(leaf)));
                 if (slot + __popc(leaf) > MostRecords) b.failed = 1u;
                 else for (; leaf != 0u; leaf &= leaf - 1u, ++slot) {
@@ -276,7 +282,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     b.start[lane] = before; b.next[lane] = before;
     __syncthreads();
     for (std::uint32_t i = lane; i < hits; i += 32u) {
-        const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], surface = where & 0xffffu, at = where >> 16u;
+        const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], surface = where & NoSurface, at = where >> SiteShift;
         const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
         const GmIso4 toWorld = cd::ReadScene(places + surface).localToWorld;
         const std::uint32_t rank = atomicAdd(&b.next[at], 1u);
@@ -284,7 +290,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         Record record;
         float room, point, box;
         bool near = PlaceTriangle(leaf, toWorld, area, reach, flatness, record.corners, room, point, box);
-        if constexpr (AnyCar) if (!NormalAgrees(packed, cell, leaf, toWorld.rotation, area, record.corners[0])) { near = true; room = point = box = cd::NearNoRoom; }
+        if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !NormalAgrees(packed, cell, leaf, toWorld.rotation, area, record.corners[0])) { near = true; room = point = box = cd::NearNoRoom; }
         record.rooms = Rooms(room, point);
         record.cell = cell; record.surface = surface;
         WriteRecord(back->record + rank, record);
