@@ -8659,6 +8659,8 @@ struct CudaSearchExecutor::Impl {
             return std::pair<std::uint32_t, std::uint32_t>{
                     ticks != nullptr ? std::max(1, std::atoi(ticks)) : FOREVERVALIDATOR_CORE_TURN, rounds != nullptr ? std::max(0, std::atoi(rounds)) : FOREVERVALIDATOR_CORE_ROUNDS};
         }();
+        static const std::uint32_t abreast = std::getenv("FOREVERVALIDATOR_CORE_ABREAST") != nullptr
+                ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_ABREAST")))) : FOREVERVALIDATOR_CORE_ABREAST;
         a.turnTicks = turn.first;
         a.turnRounds = turn.second;
         a.candidateCount = launch.candidateCount;
@@ -8712,7 +8714,7 @@ struct CudaSearchExecutor::Impl {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
-                    std::max(std::min(blocks * coreStep, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    std::max(std::min(blocks * coreStep, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
