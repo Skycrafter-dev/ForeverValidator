@@ -739,6 +739,7 @@ struct LaneSpace {
     DevBuffer tickStart, end, finishStart, next, park, slice;
     unsigned long long sliceTime = 0ull;   // PrepareSlices
     std::uint32_t blocks = 0u, threads = 0u, lanes = 0u;
+    std::uint32_t held = 0u;   // the blocks that the device runs at once
     std::uint32_t cap = 0u, qcap = 0u, quantum = 0u, margin = 0u, marginShift = 31u, windowRounds = 2u, jobRounds = ~0u;
 
     template <class Kernel>
@@ -759,6 +760,7 @@ struct LaneSpace {
             return false;
         }
         std::size_t want = static_cast<std::size_t>(sms) * static_cast<std::size_t>(perSm) * threadsPerBlock;
+        held = static_cast<std::uint32_t>(sms) * static_cast<std::uint32_t>(perSm);
         if (maxLanes > 0u && maxLanes < want) want = maxLanes;
         const std::size_t most = (jobs + threadsPerBlock - 1u) / threadsPerBlock * threadsPerBlock;
         if (most < want) want = most;
