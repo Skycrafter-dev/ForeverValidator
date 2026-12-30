@@ -139,9 +139,9 @@ struct Lane {
         bool room;
         if (nl::AnyCar && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
-            room = nl::RunKinds(scene, car, memory.kinds, memory.scene.ground, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+            room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
         } else {
-        nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
+        nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
         __syncthreads();

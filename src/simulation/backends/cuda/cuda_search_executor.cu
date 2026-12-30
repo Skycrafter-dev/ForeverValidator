@@ -7176,7 +7176,7 @@ struct CudaSearchExecutor::Impl {
     SimulationKernelMetrics coreKernelMetrics;
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
-    std::uint32_t coreRoot = 0u;
+    nearlist::Scene coreScene{};
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
@@ -7275,7 +7275,7 @@ struct CudaSearchExecutor::Impl {
         std::string ignored;
         if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
-        coreRoot = built.root;
+        coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
             !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
@@ -8396,7 +8396,7 @@ struct CudaSearchExecutor::Impl {
         a.clipBodies = coreBodies;
         a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
-        a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
+        a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
         a.mutableBoundaryControls = mutableBoundaryControls.Get();
