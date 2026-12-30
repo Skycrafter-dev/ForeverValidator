@@ -173,7 +173,7 @@ struct Lane {
             remaining -= split;
             --left;
             if (left == 0u) {   // the tick ends
-                vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
+                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
                 state.firstStep = false;
             }
         }
