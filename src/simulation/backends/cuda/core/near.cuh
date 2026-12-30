@@ -499,13 +499,13 @@ struct Search {
         const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
         const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
         const auto *materials = cd::SceneSection<std::uint32_t>(packed, packed->materials);
-        bool found = false, ownWay = false, trigger = false, listed = true;   // (ownWay: an ellipsoid, not a sphere of the wide core)
+        bool found = false, trigger = false, listed = true, sphere = false;
         Touch touch;
         std::uint32_t whose = 0u, s = 0u, material = 0u;
         cd::SphereContact contact;
         GmVec3 face, radii, inverseRadii, back1;
         GmIso4 toMesh, toWorld;
-        if constexpr (!AnyCar) {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
+        {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
             whose = it.hit >> 12u; s = car.hot.shape[it.pair & 7u];
             const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
             const Shape &shape = car.shape[s];
@@ -523,60 +523,39 @@ struct Search {
             const bool meets = Meet(box(shapeWorld), place.worldBounds) & Meet(box(toMesh), leaf.bounds);
             const bool touching = UnitContact(cd::TransformPoint(toUnit, leaf.vertices[0]), cd::TransformPoint(toUnit, leaf.vertices[1]), cd::TransformPoint(toUnit, leaf.vertices[2]), face, contact);
             found = (from + lane < pooled) & meets & touching;
+            if constexpr (AnyCar) found = found & ((any->spheres >> s & 1u) == 0u);
             toWorld = place.localToWorld;
             const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
             listed = local < its.materialCount; material = its.firstMaterial + local;
             trigger = place.contactRank >> 29u == 0u;
             touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
-        } else if (from + lane < pooled) {
-            whose = it.hit >> 12u; s = car.hot.shape[it.pair & 7u];
+        }
+        if constexpr (AnyCar) if (from + lane < pooled && (any->spheres >> s & 1u) != 0u) {   // (a sphere: all of its contact here)
             const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
-            const Shape &shape = car.shape[s];
-            const GmIso4 shapeWorld = ShapeWorld(whose, shape, s);
-            radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
+            const GmIso4 shapeWorld = ShapeWorld(whose, car.shape[s], s);
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
-            const Ground its = cd::ReadScene(ground + surface);
-            bool sphere = false;
-            if constexpr (AnyCar) {
-                sphere = (any->spheres >> s & 1u) != 0u;
-                if (sphere && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
-                    const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
-                    cd::SphereContact contact;
-                    GmVec3 face = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
-                    if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, face, contact)) {
-                        touch.normal = cd::TransformDirection(place.localToWorld.rotation, contact.normal);
-                        touch.separation = cd::TransformDirection(place.localToWorld.rotation, contact.separation);
-                        touch.point = cd::TransformPoint(place.localToWorld, contact.point);
-                        touch.face = face;
-                        const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
-                        const std::uint32_t material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-                        touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (place.contactRank >> 29u == 0u ? 1u << 12u : 0u);
-                        touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
-                        found = true;
-                    }
+            if (cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
+                const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
+                cd::SphereContact its;
+                GmVec3 normal = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
+                if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, normal, its)) {
+                    touch.normal = cd::TransformDirection(place.localToWorld.rotation, its.normal);
+                    touch.separation = cd::TransformDirection(place.localToWorld.rotation, its.separation);
+                    touch.point = cd::TransformPoint(place.localToWorld, its.point);
+                    touch.face = normal;
+                    contact.primary = its.primary;
+                    found = sphere = true;
                 }
-            }
-            const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<false>(place.worldToLocal, radii, inverseRadii, shapeWorld);
-            if (!(AnyCar && sphere) && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds) && cd::BoundsIntersect(placed.box, leaf.bounds) &&
-                UnitContact(cd::TransformPoint(placed.meshToUnit, leaf.vertices[0]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[1]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[2]), face, contact)) {
-                found = ownWay = true;
-                toMesh = placed.toMesh; toWorld = place.localToWorld;
-                const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
-                material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-                trigger = place.contactRank >> 29u == 0u;
-                touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
             }
         }
         const std::uint32_t who = __ballot_sync(0xffffffffu, found);   // (and here they are together again, whatever they found)
         if (found) {
-            if constexpr (!AnyCar) material = listed ? materials[material] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-            if (!AnyCar || ownWay) {
+            material = listed ? materials[material] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+            if (!AnyCar || !sphere) {
                 // (AddLeafContact)
-                GmIso4 again;   // cd::Inverse(cd::Inverse(toMesh))
-                if constexpr (AnyCar) again = cd::Inverse(cd::Inverse(toMesh));
-                else { again.rotation = toMesh.rotation; again.translation = cd::TransformDirection(toMesh.rotation, cd::Negate(back1)); }
-                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), AnyCar ? cd::TransformPoint(again, {0.0f, 0.0f, 0.0f}) : FromZero(again)}, toWorld);
+                const GmIso4 again = {toMesh.rotation, cd::TransformDirection(toMesh.rotation, cd::Negate(back1))};   // cd::Inverse(cd::Inverse(toMesh))
+                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), FromZero(again)}, toWorld);
                 const GmMat3 normalToWorld = cd::Compose(Stretched(again.rotation, inverseRadii), toWorld.rotation);
                 touch.point = cd::TransformPoint(contactToWorld, contact.point);
                 touch.normal = cd::TransformEllipsoidNormal(contact.normal, normalToWorld);
@@ -584,8 +563,8 @@ struct Search {
                 if (cd::DirectionEpsilonSquared < square) touch.normal = cd::Scale(touch.normal, quick::InverseRoot(square));
                 touch.separation = cd::TransformDirection(contactToWorld.rotation, contact.separation);
                 touch.face = face;
-                touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (trigger ? 1u << 12u : 0u);
             }
+            touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (trigger ? 1u << 12u : 0u);
             const std::uint32_t at = touches + __popc(who & before);
             const std::uint32_t slot = atomicAdd(&b.place[whose].touches, 1u);
             if (at < MostContacts && slot < ContactsOfCar) {
