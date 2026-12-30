@@ -8830,6 +8830,8 @@ struct CudaSearchExecutor::Impl {
                 ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_ABREAST")))) : FOREVERVALIDATOR_CORE_ABREAST;
         a.turnTicks = turn.first;
         a.turnRounds = turn.second;
+        static const std::uint32_t beginsAt = std::getenv("FOREVERVALIDATOR_CORE_BEGINS_AT") != nullptr ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_BEGINS_AT")))) : 32u;
+        a.beginsAt = beginsAt;
         a.candidateCount = launch.candidateCount;
         a.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
         a.candidateBestSamples = candidateBestSamples.Get();
