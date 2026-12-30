@@ -15,8 +15,9 @@ struct CoreConstants {
     alignas(16) nearlist::Car car;
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
-    static constexpr std::size_t Room = 57u * 1024u;
-    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration)
+    static constexpr std::size_t Room = 57u * 1024u - 448u;
+    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+    alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
 };
 static_assert(sizeof(CoreConstants) <= 65536u);
 

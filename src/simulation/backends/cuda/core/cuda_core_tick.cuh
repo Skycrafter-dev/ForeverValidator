@@ -27,6 +27,8 @@ union LaneState {
 struct NearMemory {
     nl::Scene scene;
     nl::Back *back;   // one for each block that runs at once
+    const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
+    const CudaPackedStaticConfigurationHeader *whole = nullptr;
 };
 
 struct NoLook {
@@ -82,6 +84,7 @@ struct Lane {
         }
         const bool listed = turn && mine.count != nl::NoList;
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
+        if constexpr (nl::AnyCar) search.any = memory.any;
         search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
@@ -129,7 +132,7 @@ struct Lane {
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-            if (!nl::MoveCar(drive, configuration, state, kept, step, left == substeps)) {
+            if (!nl::MoveCar(drive, configuration, state, kept, step, left == substeps, memory.any, memory.whole)) {
                 left = 0u; has = false; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
                 look(state);
