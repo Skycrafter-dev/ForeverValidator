@@ -19,7 +19,7 @@ struct alignas(16) FillPiece {
 };
 static_assert(sizeof(FillPiece) == 128u);
 struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
-constexpr std::uint32_t EmptyBlock = 2u, FirstBlock = 3u;   // (0 and 1: every cell says TooMany)
+constexpr std::uint32_t EmptyBlock = 2u, RimBlock = 3u, FirstBlock = 4u;   // (0, 1 and the rim, of whose places none is ever made: every cell says TooMany)
 struct FillReach { float wheel, body, aside, slack; };   // (aside: TableMaker::NearTo)
 
 struct FillVec { float x, y, z; };

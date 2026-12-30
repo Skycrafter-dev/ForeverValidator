@@ -53,11 +53,12 @@ public:
         if (!Enlarge(lists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(bodyLists, std::size_t{FirstRoom} * 512u, 0u) || !Enlarge(boxes, bodyLists.Count(), 0u) || !Enlarge(wheelCells, std::size_t{FirstRoom} * nearlist::WheelCells, 0u) ||
             !Enlarge(bodyCells, std::size_t{FirstRoom} * nearlist::BodyCells, 0u)) return false;
         for (Poll &poll : polls) if (!poll.done.Valid() || !poll.words.Allocate(1u + nearlist::WantedMost)) return false;
-        const std::vector<std::uint32_t> refused(2u * nearlist::WheelCells, nearlist::Refused);   // (the blocks 0 and 1; behind them the empty one)
+        const std::vector<std::uint32_t> refused(2u * nearlist::WheelCells, nearlist::Refused);   // (the blocks 0 and 1; behind them the empty one and the rim's)
         Do(cudaMemcpy(pieces.Get(), plan.pieces.data(), pieces.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemcpy(flat.Get(), plan.flat.data(), flat.Bytes(), cudaMemcpyHostToDevice));
         Do(cudaMemcpy(named.Get(), plan.names.data(), named.Bytes(), cudaMemcpyHostToDevice));
-        Do(cudaMemcpy(wheelCells.Get(), refused.data(), 2u * nearlist::WheelCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(wheelCells.Get() + 2u * nearlist::WheelCells, 0, nearlist::WheelCells * 4u));
-        { std::vector<nearlist::BodyCell> none(3u * nearlist::BodyCells, nearlist::BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, nearlist::TooMany << 24u, 0u, {}}); for (std::size_t i = 2u * nearlist::BodyCells; i < none.size(); ++i) none[i].all = 0u;
+        Do(cudaMemcpy(wheelCells.Get(), refused.data(), 2u * nearlist::WheelCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(wheelCells.Get() + nearlist::EmptyBlock * nearlist::WheelCells, 0, nearlist::WheelCells * 4u));
+        Do(cudaMemcpy(wheelCells.Get() + nearlist::RimBlock * nearlist::WheelCells, refused.data(), nearlist::WheelCells * 4u, cudaMemcpyHostToDevice));
+        { std::vector<nearlist::BodyCell> none(nearlist::FirstBlock * nearlist::BodyCells, nearlist::BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, nearlist::TooMany << 24u, 0u, {}}); for (std::size_t i = 0u; i < nearlist::BodyCells; ++i) none[nearlist::EmptyBlock * nearlist::BodyCells + i].all = 0u;
             Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
         nobody = static_cast<std::uint32_t>(2u * count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
@@ -131,6 +132,7 @@ public:
 
     nearlist::MapTable Table() const {
         nearlist::MapTable t = plan.maker.table;
+        if (exhausted) { t.bricks = nullptr; return t; }   // (there is none for this launch: the way through the lists)
         t.bricks = bricks.Get(); t.wanted = wanted.Get(); t.wheelCells = wheelCells.Get(); t.bodyCells = bodyCells.Get(); t.named = named.Get(); t.faces = faces.Get(); t.pieces = flat.Get(); t.lists = lists.Get(); t.bodyLists = bodyLists.Get(); t.boxes = boxes.Get();
         return t;
     }
@@ -176,7 +178,9 @@ private:
 
     void Clear() {
         made = nearlist::FirstBlock; empty = 0u; full = false; usedNow[0] = usedNow[1] = 0u; there.assign(Places(), false);
-        Do(cudaMemset(bricks.Get(), 0, bricks.Bytes())); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
+        std::vector<std::uint32_t> none(Places(), 0u);
+        for (std::size_t at = 0u; at < none.size(); ++at) if (plan.Rim(static_cast<std::uint32_t>(at))) none[at] = nearlist::RimBlock;   // (no car is to wait for it)
+        Do(cudaMemcpy(bricks.Get(), none.data(), bricks.Bytes(), cudaMemcpyHostToDevice)); Do(cudaMemset(used.Get(), 0, sizeof usedNow)); Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
     }
     void Forget() { Do(LaunchMapForget(bricks.Get(), static_cast<std::uint32_t>(bricks.Count()))); }
 
