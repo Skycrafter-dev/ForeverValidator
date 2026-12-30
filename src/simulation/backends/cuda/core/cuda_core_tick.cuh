@@ -46,6 +46,7 @@ struct Lane {
     // need of each (null: there is one set, and it is in the constant memory).
     const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
     const nl::Drive *clipDrives = nullptr;
+    bool clipsFit = false;
 #endif
     bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
@@ -144,10 +145,10 @@ struct Lane {
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-            #if defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, firstConfiguration, state, kept, step, left == substeps) : nl::MoveCar(drive, drive, configuration, state, kept, step, left == substeps);
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, firstConfiguration, state, kept, clipsFit, step, left == substeps) : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
 #else
-            const bool moved = nl::MoveCar(drive, drive, configuration, state, kept, step, left == substeps);
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
 #endif
             if (!moved) {
                 left = 0u; has = false; why = ForcesLeave;
