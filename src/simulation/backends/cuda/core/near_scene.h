@@ -46,7 +46,7 @@ struct Kind { Car car; AnyShapes any; };
 struct Ground;
 // Whether the narrow core asks the map table (0: every car goes the way through the lists).
 #if !defined(FOREVERVALIDATOR_CORE_MAP)
-#define FOREVERVALIDATOR_CORE_MAP 1
+#define FOREVERVALIDATOR_CORE_MAP 0   // (1 as soon as near.cuh asks it)
 #endif
 // The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
 #ifndef TABLE_WHEEL_BITS
