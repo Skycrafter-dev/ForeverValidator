@@ -3,15 +3,19 @@
 
   matrix_table.py FILE.jsonl...                  one table per engine and batch size, slowest first
   matrix_table.py --against OLD.jsonl NEW.jsonl  the speed ratio of each row and whether the results are the same
+  matrix_table.py --across OLD.jsonl NEW.jsonl   the same between two engines that have to agree (delegate and cuda,
+                                                 twin-cpu and twin-gpu)
 
 ratio: simulated ticks per second against the plain search on the first map with a "plain" row, same engine and
 asked batch. window: the same against the plain velocity search in the row's own window (what the kind itself costs,
 without what the place on the map costs). atts: attempts per second against that same window's plain search. A row
+On a CPU engine every rate is per second of CPU time of one thread, so other work on the computer counts less. A row
 under 0.70 is a cliff (marked *). M ticks/s/TFLOPS uses 19.18 (RTX 5060); --tflops N changes it.
 """
 import json, sys
 from collections import defaultdict
 
+CPUS = ("cpu", "twin-cpu", "delegate")
 TWINS = {"finish": "finish-plain", "checkpoint": "checkpoint-plain", "mid": "plain", "short": "window-short", "long": "window-long", "race": "window-race"}
 
 def read(paths):
@@ -19,6 +23,9 @@ def read(paths):
     for path in paths:
         with open(path) as lines:
             rows += [json.loads(line) for line in lines if line.strip()]
+    for r in rows:
+        if r["engine"] in CPUS and r.get("cpu_seconds"):
+            r["ticks_per_s"], r["attempts_per_s"] = r["ticks"] / r["cpu_seconds"], r["attempts"] / r["cpu_seconds"]
     return rows
 
 def key(row):
@@ -38,7 +45,7 @@ def tables(rows, tflops):
         print("\n## %s, batch %s%s\n" % (engine, batch, " (plain: %.2f M ticks/s, %.0f attempts/s on %s)" % (
             base["ticks_per_s"] / 1e6, base["attempts_per_s"], base["map"]) if base else ""))
         print("| ratio | window | atts | map | kind | batch | attempts/s | M ticks/s | %s | ticks/attempt | launches/batch | longest ms | MiB | path |" %
-              ("M ticks/s/TFLOPS" if gpu else "M ticks/s/thread"))
+              ("M ticks/s/TFLOPS" if gpu else "M ticks/s/core"))
         print("|" + "---|" * 14)
         out = []
         for k, r in members:
@@ -48,7 +55,7 @@ def tables(rows, tflops):
             attempts = r["attempts_per_s"] / own["attempts_per_s"] if own else None
             out.append((ratio if ratio is not None else 0.0, k, r, window, attempts))
         for ratio, k, r, window, attempts in sorted(out, key=lambda x: x[0]):
-            per = r["ticks_per_s"] / 1e6 / (tflops if gpu else r.get("threads", 1))
+            per = r["ticks_per_s"] / 1e6 / (tflops if gpu else 1)
             print("| %s%s | %s%s | %s | %s | %s | %d | %.0f | %.2f | %.3f | %.0f | %s | %s | %s | %s |" % (
                 number(ratio), "*" if ratio < 0.7 else "", number(window), "*" if window is not None and window < 0.7 else "", number(attempts),
                 k[2], k[3], r["batch"], r["attempts_per_s"], r["ticks_per_s"] / 1e6, per, r["ticks"] / r["attempts"],
@@ -60,14 +67,15 @@ def tables(rows, tflops):
         for r in other:
             print("| %s | %s | %s | %s | %s | %s |" % (r["engine"], r["map"], r["kind"], r.get("batch", "-"), r["status"], r.get("message", "").replace("|", "/").strip()))
 
-def against(old, new):
-    olds = {key(r): r for r in read([old]) if r["status"] == "ok"}
+def against(old, new, across):
+    key_of = (lambda r: key(r)[1:]) if across else key
+    olds = {key_of(r): r for r in read([old]) if r["status"] == "ok"}
     different = 0
     print("| engine | batch | map | kind | speed new/old | results |\n|---|---|---|---|---|---|")
     for r in read([new]):
-        if r["status"] != "ok" or key(r) not in olds:
+        if r["status"] != "ok" or key_of(r) not in olds:
             continue
-        o = olds[key(r)]
+        o = olds[key_of(r)]
         a, b = o.get("hashes") or o.get("each"), r.get("hashes") or r.get("each")
         n = min(len(a), len(b))
         same = a[:n] == b[:n] and o.get("batch") == r.get("batch")
@@ -83,6 +91,6 @@ if "--tflops" in arguments:
     i = arguments.index("--tflops")
     flops = float(arguments[i + 1])
     del arguments[i:i + 2]
-if arguments[:1] == ["--against"]:
-    sys.exit(against(*arguments[1:3]))
+if arguments[:1] in (["--against"], ["--across"]):
+    sys.exit(against(*arguments[1:3], arguments[0] == "--across"))
 tables(read(arguments), flops)

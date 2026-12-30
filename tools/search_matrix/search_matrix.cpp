@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -70,6 +71,8 @@ using Batch = PhysicsSandboxCudaSearchBatch;
 
 namespace {
 
+// CPU time of all threads: what a busy computer does not change much.
+double CpuSeconds() { return double(std::clock()) / CLOCKS_PER_SEC; }
 double Seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 struct Fnv {
@@ -651,7 +654,7 @@ void HashBatch(Fnv &f, const Batch &b) {
 bool IsMemory(const PhysicsSandboxError &e) { return e.code == PhysicsSandboxErrorCode::AllocationFailed; }
 
 struct Measured {
-    double seconds = 0.0, createMs = 0.0, baselineMs = 0.0, firstMs = 0.0, setupSeconds = 0.0;
+    double seconds = 0.0, cpuSeconds = 0.0, createMs = 0.0, baselineMs = 0.0, firstMs = 0.0, setupSeconds = 0.0;
     std::uint64_t attempts = 0u, ticks = 0u, shared = 0u, launches = 0u, resident = 0u;
     std::uint32_t batches = 0u, regs = 0u, promotions = 0u, reruns = 0u;
     std::uint64_t local = 0u, improvements = 0u;
@@ -704,6 +707,7 @@ std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSand
     std::uint64_t next = 0u;
     for (std::uint32_t i = 0u; i <= wanted; ++i) {
         const auto from = Clock::now();
+        const double cpuFrom = CpuSeconds();
         auto ran = session->RunBatch(next, batch);
         const auto batchEnd = Clock::now();
         if (!ran) return failure(ran.Error());
@@ -728,6 +732,7 @@ std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSand
         const double took = Seconds(from, Clock::now());
         if (i == 0u) { m.firstMs = took * 1e3; if (took < o.seconds) continue; }   // (a long one is the measurement too)
         m.seconds += took;
+        m.cpuSeconds += CpuSeconds() - cpuFrom;
         m.setupSeconds += Seconds(batchEnd, Clock::now());
         m.attempts += b.admittedCandidateCount;
         ++m.batches;
@@ -847,7 +852,9 @@ std::optional<Failure> RunCpu(const Options &o, const Kind &kind, PhysicsSandbox
         work(0u, limit, until);
         for (auto &t : threads) t.join();
         return Seconds(from, Clock::now()); };
+    const double cpuFrom = CpuSeconds();
     m.seconds = run(count, Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(o.seconds)));
+    m.cpuSeconds = CpuSeconds() - cpuFrom;
     std::uint64_t sum = 0u;
     for (const Part &p : parts) {
         if (!p.error.empty()) return Failure{p.error};
@@ -910,7 +917,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
         Measured m;
         if (const auto f = RunCpu(o, kind, box, *window, kind.window == "finish" && kind.name != "finish-plain", m)) return stop("failed", f->message);
         Row row = head;
-        row.Text("status", "ok").Number("batch", 1).Number("threads", o.threads).Number("attempts", double(m.attempts)).Number("seconds", m.seconds)
+        row.Text("status", "ok").Number("batch", 1).Number("threads", o.threads).Number("attempts", double(m.attempts)).Number("seconds", m.seconds).Number("cpu_seconds", m.cpuSeconds)
                 .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", double(m.ticks))
                 .Number("ticks_per_s", double(m.ticks) / m.seconds).Text("ticks_from", "engine")
                 .Text("path", kind.drive == Drive::Together ? "64 ticks a call" : kind.drive == Drive::TogetherWithCondition ? "64 ticks a call, car condition"
@@ -955,7 +962,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
             for (const std::string &h : m.hashes) hashes += (hashes.empty() ? "[" : ", ") + Quote(h);
             Row row = head;
             row.Text("status", "ok").Number("batch", batch).Text("asked", asked != 0u ? "given" : "max").Number("batches", m.batches)
-                    .Number("attempts", double(m.attempts)).Number("seconds", m.seconds)
+                    .Number("attempts", double(m.attempts)).Number("seconds", m.seconds).Number("cpu_seconds", m.cpuSeconds)
                     .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", ticks).Number("ticks_per_s", ticks / m.seconds)
                     .Text("ticks_from", twin ? "engine" : perAttempt ? "twin-count" : "window")
                     .Number("ticks_per_attempt", ticks / double(m.attempts)).Number("shared_ticks", double(m.shared))
