@@ -203,7 +203,7 @@ struct TableMaker {
         const V from = {table.origin[0] + double(BlockSize) * X, table.origin[1] + double(BlockSize) * Y, table.origin[2] + double(BlockSize) * Z}; const std::uint32_t number = static_cast<std::uint32_t>(ofBlock.size());
         const auto grown = [&](V low, double size, V &l, V &h) { l = Minus(low, {slack, slack, slack}); h = Plus(low, {size + slack, size + slack, size + slack}); };
         std::vector<std::uint32_t> wheel(WheelCells, 0u), list, near, part[4]; std::vector<BodyCell> bodies(BodyCells, BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, 0u, 0u, {}}); std::map<std::vector<std::uint32_t>, BodyCell> ofThis;
-        const std::uint32_t big = 1u << BodyBits, small = 1u << WheelBits - BodyBits;
+        const std::uint32_t big = 1u << BodyBits, small = 1u << (WheelBits - BodyBits);
         const double step = double(BlockSize) / big, fine = step / small;
         for (std::uint32_t z = 0u; z < big; ++z) for (std::uint32_t y = 0u; y < big; ++y) for (std::uint32_t x = 0u; x < big; ++x) {
             const V corner = Plus(from, {x * step, y * step, z * step}); V l, h; grown(corner, step, l, h);

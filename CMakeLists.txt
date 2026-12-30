@@ -1043,6 +1043,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-scene-pair-corpora
              COMMAND forevervalidator-cuda-scene-pair-corpora-tests)
 
+    add_executable(forevervalidator-cuda-map-table-tests
+        tests/cuda_map_table_tests.cpp)
+    target_include_directories(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-cuda-map-table-tests)
+    add_test(NAME forevervalidator-cuda-map-table
+             COMMAND forevervalidator-cuda-map-table-tests)
+
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
