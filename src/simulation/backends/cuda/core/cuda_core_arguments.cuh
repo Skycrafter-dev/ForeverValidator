@@ -58,9 +58,10 @@ struct CoreArguments {
     SliceLimits limits;
     std::uint32_t *running;
     // The cars at hand, 'lanes' of them, and the warps that had their turn: warp k has the cars order[32 k ...], so that they are near
-    // each other (no order: the cars 32 k ...). Their records (ResumeRecord's words),
+    // each other (no order: the cars 32 k ...). Their records (ResumeRecord's words: CoreRecordAt),
     // whose attempts they are, and how many of the batch's attempts have been taken.
     std::uint32_t lanes;
+    std::uint32_t recordWords;
     std::uint32_t *resumeWords;
     std::uint32_t *who;
     std::uint32_t *taken;
