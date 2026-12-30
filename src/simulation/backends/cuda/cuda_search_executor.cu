@@ -6943,7 +6943,9 @@ struct CudaSearchExecutor::Impl {
                 : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(programs.temporalScalarCount) /
                                              sizeof(std::uint64_t));
     }
-    TemporalBuffers TemporalView() const { return {temporalHistories.Get(), TemporalWords()}; }
+    // (two for each candidate: the core keeps the one of its record too)
+    std::uint32_t TemporalStride() const { return 2u * TemporalWords(); }
+    TemporalBuffers TemporalView() const { return {temporalHistories.Get(), TemporalStride()}; }
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<CudaSearchConditionInstruction> condition;
@@ -7062,10 +7064,9 @@ struct CudaSearchExecutor::Impl {
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0) return refuse("no slices");
         if (SimulatesStunts()) return refuse("stunts");
         if (Scripted()) return refuse("a map with scripts");
-        if (TemporalWords() != 0u) return refuse("a history of states");
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
-                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive;
+                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
@@ -7847,7 +7848,7 @@ struct CudaSearchExecutor::Impl {
             !nextPoolLanes.Allocate(4u * static_cast<std::size_t>(lanes)) ||
             !nextSimulationResume.Allocate(
                     newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
-            !nextTemporalHistories.Allocate(candidates * TemporalWords()) ||
+            !nextTemporalHistories.Allocate(candidates * TemporalStride()) ||
             !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
             static_cast<void>(cudaGetLastError());
             if (diagnostic != nullptr) {
@@ -8221,6 +8222,8 @@ struct CudaSearchExecutor::Impl {
             a.lastRestartTimeSeconds = configuration.condition->lastRestartTimeSeconds;
         }
         a.currentTimeSeconds = launch.currentTimeSeconds;
+        a.temporalWords = temporalHistories.Get();
+        a.temporalStride = TemporalStride();
         a.timelineTickCount = timelineTickCount;
         a.tickDurationMs = configuration.tickDurationMs;
         a.prestartDurationMs = configuration.prestartDurationMs;
@@ -10070,7 +10073,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->poolLanes.Allocate(4u * lanes) ||
             !impl->simulationResume.Allocate(
                     impl->SimulationResumeSlots(lanes)) ||
-            !impl->temporalHistories.Allocate(candidates * impl->TemporalWords()) ||
+            !impl->temporalHistories.Allocate(candidates * impl->TemporalStride()) ||
             !impl->captureResume.Allocate(
                     impl->Sliced() ? CaptureResumeWords() : 0u) ||
             !impl->sliceRunning.Allocate(
