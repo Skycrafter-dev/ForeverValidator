@@ -9,8 +9,10 @@
 namespace forevervalidator::simulation {
 
 const void *CudaCoreSearchKernel();
+const void *CudaCoreWideSearchKernel();   // with conditions and programs, any car
 // Its constants (CoreConstants), in the order of the launches.
 cudaError_t SetCudaCoreConstants(const void *constants, std::size_t bytes);
+cudaError_t SetCudaCoreWideConstants(const void *constants, std::size_t bytes);
 
 }  // namespace forevervalidator::simulation
 

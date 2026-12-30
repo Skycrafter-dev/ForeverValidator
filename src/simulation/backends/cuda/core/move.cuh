@@ -139,7 +139,12 @@ __device__ __forceinline__ float On(const SmallCurve &curve, float input) {
 struct NoSums { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; };
 template <typename State>
 __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConfigurationHeader *configuration, CudaCarKept &kept, float dt, bool newTick) {
-    if (forevervalidator::simulation::cuda::physics::ForcePass<true, CudaHandlingSpecialization::GearedDriveWater, false>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
+#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (the other cars' way too)
+    constexpr auto Handling = CudaHandlingSpecialization::Generic;
+#else
+    constexpr auto Handling = CudaHandlingSpecialization::GearedDriveWater;
+#endif
+    if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, false>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
     NoSums sums;
     cdyn::PreCollision<true>(state.body, sums, dt);
     return true;

@@ -29,6 +29,10 @@ struct CoreArguments {
     const CudaControlTick *baselineTicks;
     const CudaSearchEvaluatorConfiguration *evaluator;
     const DistanceBounds *distanceBounds;
+    // (the wide core's: the conditions, and what they and the programs may read of the search)
+    const CudaSearchConditionInstruction *condition;
+    std::uint32_t conditionInstructionCount;
+    double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;
     std::uint32_t prestartDurationMs;

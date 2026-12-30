@@ -6688,6 +6688,8 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
+    bool coreWide = false;   // the core with conditions and programs (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreWide ? CudaCoreWideSearchKernel() : CudaCoreSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -6696,12 +6698,13 @@ struct CudaSearchExecutor::Impl {
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0 || SimulatesStunts() || Scripted() || !eightOrderedEllipsoids ||
             !gearedDrive ||
-            (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-            TemporalWords() != 0u || programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u ||
+            TemporalWords() != 0u || packed.raceClips.setupCount != 0u ||
             packed.raceClips.gravityVaries != 0u) {
             refuse("not a plain search");
             return;
         }
+        coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+                programs.kind == CudaSearchEvaluatorKind::Scripted;
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
@@ -6717,7 +6720,7 @@ struct CudaSearchExecutor::Impl {
         const nearlist::Built built = nearlist::MakeScene(scene.data());
         std::string ignored;
         if (!built.good || !nearlist::MakeCar(car.data(), coreConstants->car) ||
-            !LoadSimulationKernelMetrics(CudaCoreSearchKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the car" : built.why);
+            !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the car" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||
@@ -7812,6 +7815,13 @@ struct CudaSearchExecutor::Impl {
         a.baselineTicks = baselineTicks.Get();
         a.evaluator = evaluator.Get();
         a.distanceBounds = distanceBounds.Get();
+        a.condition = condition.Get();
+        if (configuration.condition) {
+            a.conditionInstructionCount = configuration.condition->plainInstructionCount;
+            a.lastImprovementTimeSeconds = configuration.condition->lastImprovementTimeSeconds;
+            a.lastRestartTimeSeconds = configuration.condition->lastRestartTimeSeconds;
+        }
+        a.currentTimeSeconds = launch.currentTimeSeconds;
         a.timelineTickCount = timelineTickCount;
         a.tickDurationMs = configuration.tickDurationMs;
         a.prestartDurationMs = configuration.prestartDurationMs;
@@ -7875,15 +7885,17 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) error = cudaGetDevice(&device);
         if (error == cudaSuccess) {
             static std::mutex mutex;
-            static std::map<int, std::uint64_t> owner;   // whose constants a GPU has
+            static std::map<std::pair<int, bool>, std::uint64_t> owners;   // whose constants a GPU has
+            const std::pair<int, bool> here(device, coreWide);
             const std::lock_guard<std::mutex> lock(mutex);
-            if (owner[device] != coreId) {
-                owner.erase(device);
-                error = SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
+            if (owners[here] != coreId) {
+                owners.erase(here);
+                error = coreWide ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants))
+                                 : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
                 if (error != cudaSuccess) return error;
-                owner[device] = coreId;
+                owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(CudaCoreSearchKernel(), blocks, CoreBlockSize, arguments,
+            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, CoreBlockSize, arguments,
                                             std::index_sequence_for<CoreArguments>{});
         }
         if (error != cudaSuccess) return error;
