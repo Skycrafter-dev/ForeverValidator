@@ -237,6 +237,10 @@ void RefuseAllocation(const char *what, std::size_t bytes, std::size_t available
     lastAllocationRefusal = text;
 }
 
+// Gives up device memory that is only kept for a later session (the map
+// tables: CoreMapUse), before an allocation is refused: whether there was any.
+bool GiveUpIdleMemory();
+
 // cudaMemGetInfo's free memory, or the card's own count when lower (HIP's
 // leaves out what graphics hold: gpu_memory_budget.h).
 std::size_t CardFreeMemory(std::size_t available) {
@@ -383,13 +387,24 @@ public:
                 if (info == cudaSuccess) available = CardFreeMemory(available);
             }
         }
+        if (info == cudaSuccess &&
+            !GpuAllocationFitsBudget(count * sizeof(T), available, total) &&
+            GiveUpIdleMemory()) {
+            info = cudaMemGetInfo(&available, &total);
+            if (info == cudaSuccess) available = CardFreeMemory(available);
+        }
         if (info != cudaSuccess ||
             !GpuAllocationFitsBudget(count * sizeof(T), available, total)) {
             RefuseAllocation("device memory", count * sizeof(T), available, total, info);
             return false;
         }
-        const cudaError_t error = cudaMalloc(
+        cudaError_t error = cudaMalloc(
                 reinterpret_cast<void **>(&data_), count * sizeof(T));
+        if (error == cudaErrorMemoryAllocation && GiveUpIdleMemory()) {
+            static_cast<void>(cudaGetLastError());
+            error = cudaMalloc(
+                    reinterpret_cast<void **>(&data_), count * sizeof(T));
+        }
         if (error != cudaSuccess) {
             data_ = nullptr;
             RefuseAllocation("device memory", count * sizeof(T), available, total, error);
@@ -572,6 +587,7 @@ public:
         base_ = base;
         mostScale_ = mostScale;
         milliseconds_ = milliseconds;
+        scale = std::min(scale, mostScale);   // (what another kind of launch learnt)
         scale_ = &scale;
         cudaError_t error = Queue(launch, false, Limits(), runningDevice, runningHost);
         while (error == cudaSuccess) {
@@ -7262,6 +7278,20 @@ cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
 }  // namespace
 #endif
 
+namespace {
+bool GiveUpIdleMemory() {
+#if FOREVERVALIDATOR_SEARCH_CORE && FOREVERVALIDATOR_CORE_MAP
+    // (freed, not kept for the session that is being made)
+    ReusedDeviceMemory *const reused = std::exchange(ReusedDeviceMemory::Current(), nullptr);
+    const bool any = CoreMapUse::GiveUpIdle();
+    ReusedDeviceMemory::Current() = reused;
+    return any;
+#else
+    return false;
+#endif
+}
+}  // namespace
+
 struct CudaSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -7656,6 +7686,7 @@ struct CudaSearchExecutor::Impl {
     // simulation's and the capture's time limits
     double timerTicksPerMillisecond = 1.0e6;
     double simulationTimeScale = 1.0;
+    double baselineTimeScale = 1.0;   // (the baseline alone: its launches say nothing of a full batch's)
     double captureTimeScale = 1.0;
     MappedCancellation cancellation;
     DeviceAllocation<DeviceSample> globalBestSample;
@@ -9701,7 +9732,7 @@ struct CudaSearchExecutor::Impl {
                 ? simulationSlices.Run(
                           SimulationLimits(simulation.blocks, pooled),
                           configuration.launchMilliseconds,
-                          simulationTimeScale, sliceRunning.Get(),
+                          baseline ? baselineTimeScale : simulationTimeScale, sliceRunning.Get(),
                           sliceRunningHost.Get(), launchSimulation,
                           cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);
