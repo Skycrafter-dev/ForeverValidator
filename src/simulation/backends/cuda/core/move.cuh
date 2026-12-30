@@ -63,7 +63,7 @@ inline bool MakeSmall(const CudaPackedStaticConfigurationHeader &h, CudaTuningCu
     for (std::size_t i = 0u; i < 7u; ++i) to.at[i] = i < at.size() ? at[i] : at.back();
     return true;
 }
-inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const CudaCandidatePhysicsState &start, Drive &d) {
+inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const CudaCandidatePhysicsState &start, Drive &d, AnyShapes *any) {
     const auto *base = reinterpret_cast<const char *>(&h);
     const auto &t = h.tuning; const auto &g = t.gearedDrive; const auto &p = start.body.parameters; const auto &v = start.vehicle;
     if (t.wheelForceMode != static_cast<std::uint32_t>(CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse) || t.handlingModel != static_cast<std::uint32_t>(CSceneVehicleCarHandlingModel_GearedDrive)) return false;
@@ -93,12 +93,18 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
             for (const float b : bounds[c]) below += std::lower_bound(all.begin(), all.end(), b) - all.begin() < static_cast<std::ptrdiff_t>(r) ? 1u : 0u;
             s[c] = at[c][below];
         }
-        if (s[5].span != 0.0f) return false;   // (this one has steps)
+        if (s[5].span != 0.0f) {   // (the Stadium car's has steps)
+            if (any == nullptr) return false;
+            any->curves |= 1u;
+        }
         d.speeds[r] = {s[0], s[1], s[2], {s[3], s[4]}, s[5].value, 0.0f};
     }
-    if (!MakeSmall(h, CudaTuningCurveId::SuspensionDamperAbsorbModulation, d.damper) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverLateralFromSpeedRatio, d.rollover) || !MakeSmall(h, CudaTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverFromSpeed, d.burnout)) return false;
-    SmallCurve air; if (!MakeSmall(h, CudaTuningCurveId::AirControlZScale, air) || std::isfinite(air.bounds[0])) return false;
-    d.airZScale = air.at[0].value;
+    if (!MakeSmall(h, CudaTuningCurveId::SuspensionDamperAbsorbModulation, d.damper) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverLateralFromSpeedRatio, d.rollover) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverFromSpeed, d.burnout)) return false;
+    if (!MakeSmall(h, CudaTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow)) { if (any == nullptr) return false; any->curves |= 2u; }
+    SmallCurve air;
+    if (MakeSmall(h, CudaTuningCurveId::AirControlZScale, air) && !std::isfinite(air.bounds[0])) d.airZScale = air.at[0].value;
+    else if (any == nullptr) return false;
+    else any->curves |= 4u;
     const auto *values = reinterpret_cast<const float *>(base + h.transmissionValues.offset);
     const auto fill = [&](CudaTransmissionArrayId id, float *to) { const auto &a = g.transmissionArrays[static_cast<std::size_t>(id)]; for (std::uint32_t i = 0u; i < 8u; ++i) to[i] = i < a.valueCount ? values[a.firstValue + i] : 0.0f; };
     fill(CudaTransmissionArrayId::GearSpeedRatio, d.ratio); fill(CudaTransmissionArrayId::UpshiftThreshold, d.up); fill(CudaTransmissionArrayId::DownshiftThreshold, d.down);
@@ -117,9 +123,9 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     d.covered = 1u;
     return true;
 }
-inline Drive MakeDrive(const void *configuration, const CudaCandidatePhysicsState &start) {
+inline Drive MakeDrive(const void *configuration, const CudaCandidatePhysicsState &start, AnyShapes *any = nullptr) {
     static Drive none; Drive d = none;
-    if (!MakeDriveInto(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), start, d)) d.covered = 0u;
+    if (!MakeDriveInto(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), start, d, any)) d.covered = 0u;
     return d;
 }
 
@@ -134,6 +140,10 @@ __device__ __forceinline__ float On(const SmallCurve &curve, float input) {
     for (std::uint32_t i = 0u; i < 6u; ++i) at += input > curve.bounds[i] ? 1u : 0u;
     return On(curve.at[at], input);
 }
+
+// A curve too long for these (the wide core).
+template <typename = void>
+__device__ __noinline__ float AnyCurve(const CudaPackedStaticConfigurationHeader *configuration, CudaTuningCurveId id, float input) { return forevervalidator::simulation::cuda::tuning::Evaluate(configuration, id, input); }
 
 // What the forces do not do themselves.
 struct NoSums { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; };
@@ -245,7 +255,8 @@ __device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::S
 
 // One pass: the forces, then the body's step. false: the car's tick is not one for the core.
 template <typename State>
-__device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick) {
+__device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const CudaPackedStaticConfigurationHeader *whole = nullptr) {
+    if constexpr (!AnyCar) whole = configuration;   // (the wide core: with the water's grid, which may be too large for the constants)
     auto &body = state.body; auto &current = body.current; auto &v = state.vehicle; auto &wheels = v.wheels.values;
     const auto &tuning = configuration->tuning; const auto &drive = tuning.gearedDrive;
     constexpr float Epsilon = 1.0e-5f, Threshold = 0.1f;
@@ -272,7 +283,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         const float middle = bx.y * box.center.x + by.y * box.center.y + bz.y * box.center.z + position.y;
         const float half = fabsf(fabsf(bx.y) * box.halfExtents.x + fabsf(by.y) * box.halfExtents.y + fabsf(bz.y) * box.halfExtents.z);
         std::uint32_t odd = 0u;
-        const bool wet = car.waterHeight > middle - half && InWater(state, configuration);
+        const bool wet = car.waterHeight > middle - half && InWater(state, whole);
 #pragma unroll
         for (std::uint32_t i = 0u; i < 4u; ++i) { const std::uint32_t id = flags[i] >> 8u & 0xffu; odd |= (i == 0u ? 1u : flags[i] & 1u) & (id > 31u ? 1u : car.missing >> (id & 31u)); }
         const float most = fmaxf(fmaxf(fmaxf(fabsf(linear.x), fabsf(linear.y)), fabsf(linear.z)), fmaxf(fmaxf(fabsf(angular.x), fabsf(angular.y)), fabsf(angular.z)));   // (a NaN: the sum says so)
@@ -280,7 +291,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         const bool plain = car.covered != 0u && v.mobil.physicsUpdatesEnabled && !v.integration.speedBlocked && !v.integration.speedBlockedSecondary && v.integration.updateWheelVisuals && v.integration.integrateWheels &&
                            v.integration.integrateEngine && phase != CSceneVehicleCarBurnoutPhase_CircularDrift && !v.controls.noGroundFrictionGuard && !wet &&
                            odd == 0u && !(v.controls.specialContactResponseGate > Epsilon) && !(both && speed.z < drive.burnout.donutSpeedHigh + 1.0f && speed.z > drive.burnout.donutSpeedLow - 1.0f) && most < 1.0e8f && sum == sum;
-        if (!plain) return MoveAnyCar(state, configuration, kept, dt, newTick);
+        if (!plain) return MoveAnyCar(state, whole, kept, dt, newTick);
     }
     // BeginForcePass
     body.write.rotation.basisZ = bz;   // (only a car on a turbo asks how it was turned)
@@ -342,7 +353,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         if (last <= tick && tick - last < tuning.slipResponse.lateralSlowDownTickWindow) {
             const float length = cx::Sqrt((speed.y * speed.y + speed.x * speed.x) + speed.z * speed.z);
             if (Epsilon < length) {
-                const float inverse = cx::Divide(1.0f, length), scale = -On(car.sideSlow, length * 3.6f);
+                const float inverse = cx::Divide(1.0f, length), scale = -(AnyCar && (any->curves & 2u) != 0u ? AnyCurve(whole, CudaTuningCurveId::LateralContactSlowDownFromSpeed, length * 3.6f) : On(car.sideSlow, length * 3.6f));
                 push({scale * (speed.x * inverse), speed.y * inverse * scale, scale * (inverse * speed.z)});
             }
         }
@@ -519,7 +530,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         const float slippingPull = tuning.slipResponse.slippingAccelScale * On(bySpeed.slipping, kmh), gearPull = On(reverse ? bySpeed.gear[1] : bySpeed.gear[0], kmh);
         const float blended = engineState == CSceneVehicleCarEngineControlState_GearShift ? 0.0f : (1.0f - mix) * slippingPull + gearPull * mix;
         const float turbo = boosted ? gearPull * v.turbo.impulseScale : 0.0f;
-        const float slowdown = tuning.steering.slowDownScale * fabsf(steering) * bySpeed.slowDown * (reverse ? -1.0f : 1.0f);
+        const float slowdown = tuning.steering.slowDownScale * fabsf(steering) * (AnyCar && (any->curves & 1u) != 0u ? AnyCurve(whole, CudaTuningCurveId::SteerSlowDownFromSpeed, kmh) : bySpeed.slowDown) * (reverse ? -1.0f : 1.0f);
         TwoFloats burning{0.0f, 1.0f};
         if (phase != CSceneVehicleCarBurnoutPhase_Inactive) { const bool spins = phase == CSceneVehicleCarBurnoutPhase_TimedSpin; burning = SpinDrive(configuration, spins, tick - (spins ? v.gearedDrive.burnoutStartTick : v.gearedDrive.burnoutExitStartTick)); }
         float pushed = burning.x + burning.y * (turbo + (gateA * driving + (reverse ? -1.0f : 0.0f) * driving * gateB) * blended) - slowdown;
@@ -567,7 +578,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
             const float nowY = against && !strong ? was : turn.y, nowX = Epsilon < gateB && 0.0f < v.airControl.memoryAngular.x ? 0.0f : turn.x;
             v.airControl.memoryAngular.y = nowY; v.airControl.memoryAngular.x = nowX;
             if (strong) twisting = {twisting.x * 3.0f, twisting.y * 3.0f, 3.0f * twisting.z};
-            twisting.z *= car.airZScale;
+            twisting.z *= AnyCar && (any->curves & 4u) != 0u ? AnyCurve(whole, CudaTuningCurveId::AirControlZScale, fabsf(turn.z)) : car.airZScale;
             angular = toWorld({nowX, nowY, turn.z});
         }
         const float length = cx::Sqrt(twisting.z * twisting.z + (twisting.x * twisting.x + twisting.y * twisting.y));
