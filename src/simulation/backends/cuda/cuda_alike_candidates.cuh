@@ -213,14 +213,226 @@ struct AlikeCandidates {
     }
 };
 
-__global__ void ReadCandidateControlsKernel(AlikeCandidates alike) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void ReadCandidateControlsKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot < alike.candidateCount && alike.activeCandidates[slot]) alike.Read(slot);
 }
 
-__global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot < alike.candidateCount) alike.Join(slot);
+}
+
+
+// The candidates of a batch that do the same up to some change ("a tree of
+// shared beginnings"): one of them drives that part, and leaves its record to
+// each other one in the tick from which that does something else. Who leaves
+// whom, at the end for the core in 'forks': by the leaving car, and then by
+// the tick. Should there be no lane for the record in that moment, the other
+// one drives all of it.
+struct SharedBeginnings {
+    static constexpr std::uint32_t None = UINT32_MAX;
+    static constexpr std::uint32_t Alone = UINT32_MAX - 1u;   // (as a parent: there was no lane for it when its time came, it drives all of it)
+    static constexpr std::uint32_t Levels = 4u;       // of changes that are looked at
+    static constexpr std::uint32_t LeastTicks = 4u;   // that are worth it
+    static constexpr std::uint32_t SlotBits = 20u, TickBits = 24u;
+    static constexpr std::uint32_t SortBlock = 512u, SortBlockBits = 9u;
+
+    AlikeCandidates alike;
+    unsigned long long *keys = nullptr;     // of each candidate, for each level: its changes up to there
+    unsigned long long *latest = nullptr;   // at each place of the table: who changes last behind it
+    std::uint32_t *nextTicks = nullptr;     // ... and when the next one is (None: there is no such level)
+    std::uint32_t *places = nullptr;        // (None: another one drives its beginning)
+    std::uint32_t *parents = nullptr;       // who drives it
+    std::uint32_t *ticks = nullptr;         // and up to where
+    std::uint32_t *firstForks = nullptr;    // where a candidate's own begin in 'forks'
+    std::uint64_t *forks = nullptr;
+    std::uint32_t *counts = nullptr;        // of those that begin with another's record, and of the others that drive
+    // The core's lanes for such cars, one after the other: 'freeLanes[0]' of them have been taken, 'freeLanes[1]' given (0 at the start: PlaceLanesKernel).
+    std::uint32_t *freeLanes = nullptr;
+    std::uint32_t *alone = nullptr;         // the attempts for which there was none
+
+    static std::uint32_t Sorted(std::uint32_t candidates) {
+        std::uint32_t count = SortBlock;
+        while (count < candidates) count *= 2u;
+        return count;
+    }
+    static std::size_t Words(std::size_t candidates) {
+        return 2u * (Levels * candidates + AlikeCandidates::Places(candidates) + Sorted(static_cast<std::uint32_t>(candidates)) + 1u) + (Levels + 7u) * candidates + 2u * FreeLanesMore;
+    }
+    static constexpr std::uint32_t FreeLanesMore = 40u;   // (words besides one for each attempt and each lane)
+    static std::size_t FreeLanesWords(std::size_t candidates) { return 2u * candidates + FreeLanesMore; }
+    void Place(std::uint32_t *words) {
+        const std::size_t candidates = alike.candidateCount;
+        keys = reinterpret_cast<unsigned long long *>(words + (reinterpret_cast<std::uintptr_t>(words) / 4u & 1u));
+        latest = keys + Levels * candidates;
+        forks = reinterpret_cast<std::uint64_t *>(latest + alike.tableMask + 1u);
+        nextTicks = reinterpret_cast<std::uint32_t *>(forks + Sorted(alike.candidateCount));
+        places = nextTicks + Levels * candidates;
+        parents = places + candidates;
+        ticks = parents + candidates;
+        firstForks = ticks + candidates;
+        alone = firstForks + candidates;
+        freeLanes = alone + candidates;
+        counts = freeLanes + FreeLanesWords(candidates);
+    }
+    __device__ static std::uint64_t Fork(std::uint32_t parent, std::uint32_t tick, std::uint32_t child) {
+        return static_cast<std::uint64_t>(parent) << (SlotBits + TickBits) | static_cast<std::uint64_t>(tick) << SlotBits | child;
+    }
+
+    __device__ void Read(std::uint32_t slot) const {
+        for (std::uint32_t level = 0u; level < Levels; ++level) nextTicks[level * alike.candidateCount + slot] = None;
+        places[slot] = parents[slot] = firstForks[slot] = None;
+        ticks[slot] = 0u;
+        const std::uint32_t start = alike.startTicks[slot];
+        if (!alike.driving[slot] || start >= alike.tickCount) return;
+        places[slot] = 0u;
+        ControlChanges<CandidateInputCursor> own = alike.Changes(alike.Inputs(slot));
+        ControlChange change{};
+        std::uint64_t controls = 0u;   // in the tick at which it leaves the baseline
+        bool more = own.Next(&change);
+        while (more && change.tick <= start) {
+            controls = change.controls;
+            more = own.Next(&change);
+        }
+        std::uint64_t key = AlikeCandidates::Mixed(AlikeCandidates::Mixed(0x9e3779b97f4a7c15ull, start), controls);
+        for (std::uint32_t level = 0u; level < Levels; ++level) {
+            const std::size_t at = static_cast<std::size_t>(level) * alike.candidateCount + slot;
+            keys[at] = key;
+            nextTicks[at] = more ? change.tick : alike.tickCount;
+            if (!more) break;
+            key = AlikeCandidates::Mixed(AlikeCandidates::Mixed(key, change.tick), change.controls);
+            more = own.Next(&change);
+        }
+    }
+
+    // From the last level to the first: who goes on longest without another change, of those that no other one drives yet.
+    __device__ void Meet(std::uint32_t slot, std::uint32_t level) const {
+        const unsigned long long *const its = keys + static_cast<std::size_t>(level) * alike.candidateCount;
+        const std::uint32_t next = nextTicks[static_cast<std::size_t>(level) * alike.candidateCount + slot];
+        if (places[slot] == None || next == None) return;
+        const std::uint32_t mask = alike.tableMask;
+        std::uint32_t place = static_cast<std::uint32_t>(its[slot]) & mask;
+        for (;; place = (place + 1u) & mask) {
+            std::uint32_t there = *static_cast<volatile std::uint32_t *>(alike.table + place);
+            if (there == AlikeCandidates::Free) there = atomicCAS(alike.table + place, AlikeCandidates::Free, slot);
+            if (there == AlikeCandidates::Free || its[there] == its[slot]) break;
+        }
+        places[slot] = place;
+        atomicMax(latest + place, static_cast<unsigned long long>(next) << 32u | slot);
+    }
+    __device__ void Leave(std::uint32_t slot, std::uint32_t level) const {
+        const std::uint32_t next = nextTicks[static_cast<std::size_t>(level) * alike.candidateCount + slot];
+        if (places[slot] == None || next == None) return;
+        const std::uint32_t parent = static_cast<std::uint32_t>(latest[places[slot]]);
+        if (parent == slot) return;
+        places[slot] = None;
+        if (next < alike.startTicks[slot] + LeastTicks) return;
+        parents[slot] = parent;
+        ticks[slot] = next;
+    }
+
+    // Compares the two, change by change: no attempt's result hangs on a hash.
+    __device__ void Prove(std::uint32_t slot) const {
+        const std::uint32_t parent = parents[slot];
+        std::uint64_t fork = ~std::uint64_t{0};
+        if (parent != None) {
+            const std::uint32_t tick = ticks[slot];
+            bool same = alike.startTicks[parent] == alike.startTicks[slot] && ticks[parent] < tick;
+            ControlChanges<CandidateInputCursor> left = alike.Changes(alike.Inputs(slot)), right = alike.Changes(alike.Inputs(parent));
+            while (same) {
+                ControlChange a{alike.tickCount, 0u}, b{alike.tickCount, 0u};
+                static_cast<void>(left.Next(&a));
+                static_cast<void>(right.Next(&b));
+                if (a.tick >= tick && b.tick >= tick) break;
+                same = a.tick == b.tick && a.controls == b.controls;
+            }
+            if (same) {
+                fork = Fork(parent, tick, slot);
+                // (should the other one's run end before: with its result)
+                alike.drivers[slot] = parent;
+                alike.driving[slot] = false;
+                atomicAdd(counts, 1u);
+            } else {
+                parents[slot] = None;
+            }
+        }
+        if (alike.driving[slot]) atomicAdd(counts + 1u, 1u);
+        forks[slot] = fork;
+    }
+};
+
+__global__ void ReadBeginningsKernel(SharedBeginnings shared) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < shared.alike.candidateCount) shared.Read(slot);
+}
+__global__ void MeetInBeginningsKernel(SharedBeginnings shared, std::uint32_t level) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < shared.alike.candidateCount) shared.Meet(slot, level);
+}
+__global__ void LeaveBeginningsKernel(SharedBeginnings shared, std::uint32_t level) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < shared.alike.candidateCount) shared.Leave(slot, level);
+}
+__global__ void ProveBeginningsKernel(SharedBeginnings shared) {
+    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < shared.alike.candidateCount) shared.Prove(slot);
+}
+
+// A bitonic sort: runs of 2^run in order, compared 2^step apart.
+__device__ __forceinline__ bool ForkOutOfOrder(std::uint64_t low, std::uint64_t high, std::uint32_t index, std::uint32_t run) {
+    return (low > high) == ((index >> run & 1u) == 0u) && low != high;
+}
+__global__ void SortForksApartKernel(std::uint64_t *forks, std::uint32_t count, std::uint32_t run, std::uint32_t step) {
+    const std::uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= count / 2u) return;
+    const std::uint32_t low = (pair >> step << (step + 1u)) | (pair & ((1u << step) - 1u)), high = low + (1u << step);
+    const std::uint64_t a = forks[low], b = forks[high];
+    if (ForkOutOfOrder(a, b, low, run)) {
+        forks[low] = b;
+        forks[high] = a;
+    }
+}
+__global__ void SortForksWithinKernel(std::uint64_t *forks, std::uint32_t firstRun, std::uint32_t lastRun) {
+    __shared__ std::uint64_t part[SharedBeginnings::SortBlock];
+    const std::uint32_t me = threadIdx.x, base = blockIdx.x * SharedBeginnings::SortBlock, half = SharedBeginnings::SortBlock / 2u;
+    part[2u * me] = forks[base + 2u * me];
+    part[2u * me + 1u] = forks[base + 2u * me + 1u];
+    __syncthreads();
+    for (std::uint32_t run = firstRun; run <= lastRun; ++run) {
+        for (std::uint32_t step = run < SharedBeginnings::SortBlockBits ? run : SharedBeginnings::SortBlockBits; step-- != 0u;) {
+            const std::uint32_t low = (me >> step << (step + 1u)) | (me & ((1u << step) - 1u)), high = low + (1u << step);
+            const std::uint64_t a = part[low], b = part[high];
+            if (me < half && ForkOutOfOrder(a, b, base + low, run)) {
+                part[low] = b;
+                part[high] = a;
+            }
+            __syncthreads();
+        }
+    }
+    forks[base + 2u * me] = part[2u * me];
+    forks[base + 2u * me + 1u] = part[2u * me + 1u];
+}
+
+// Each car that others leave learns where they are.
+__global__ void PlaceForksKernel(SharedBeginnings shared) {
+    const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= shared.alike.candidateCount) return;
+    const std::uint64_t fork = shared.forks[index];
+    if (fork == ~std::uint64_t{0}) return;
+    constexpr std::uint32_t Shift = SharedBeginnings::SlotBits + SharedBeginnings::TickBits;
+    if (index == 0u || shared.forks[index - 1u] >> Shift != fork >> Shift) shared.firstForks[fork >> Shift] = index;
+}
+// And a part of the lanes, the last ones, is kept for those: as large a part as they are of all cars.
+__global__ void PlaceLanesKernel(SharedBeginnings shared, std::uint32_t *words, std::uint32_t lanes, std::uint32_t later) {
+    const std::uint32_t lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= lanes) return;
+    const std::uint64_t others = shared.counts[0], own = shared.counts[1];
+    const std::uint32_t first = others == 0u ? lanes : own + others <= lanes ? static_cast<std::uint32_t>(own) : static_cast<std::uint32_t>(max(own * lanes / (own + others), std::uint64_t{1}));
+    if (lane == 0u) shared.freeLanes[1] = lanes - first;
+    if (lane < first) return;
+    shared.freeLanes[2u + lane - first] = lane;
+    words[lane] = later;
 }
 
 // What the driven one came to, as if each of its kind had driven.
@@ -235,8 +447,10 @@ __global__ void ShareCandidateResultsKernel(
         cuda::finish::Refinement *finishRefinements) {
     const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
-    const std::uint32_t driver = drivers[slot];
+    std::uint32_t driver = drivers[slot];
     if (driver == slot) return;
+    // (one that was to begin with another's record, but its run was over before)
+    while (drivers[driver] != driver) driver = drivers[driver];
     DeviceSample sample = candidateBestSamples[driver + 1u];
     if (sample.valid) {
         sample.candidateId = firstCandidateId + slot;

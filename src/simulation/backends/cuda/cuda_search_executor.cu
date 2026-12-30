@@ -97,6 +97,10 @@ namespace {
 #if !defined(FOREVERVALIDATOR_SEARCH_JOINS_ALIKE)
 #define FOREVERVALIDATOR_SEARCH_JOINS_ALIKE 1
 #endif
+// (0: each candidate drives its beginning itself)
+#if !defined(FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS)
+#define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 0   // (why: cuda_core_arguments.cuh)
+#endif
 #if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
 #endif
@@ -133,7 +137,8 @@ cudaError_t LaunchRuntimeKernelImpl(
         std::uint32_t blocks,
         std::uint32_t blockSize,
         std::tuple<Arguments...> &arguments,
-        std::index_sequence<Indices...>) {
+        std::index_sequence<Indices...>,
+        std::size_t sharedBytes = 0u) {
     std::array<void *, sizeof...(Arguments)> pointers{
             static_cast<void *>(&std::get<Indices>(arguments))...};
     return cudaLaunchKernel(
@@ -141,7 +146,7 @@ cudaError_t LaunchRuntimeKernelImpl(
             dim3(blocks, 1u, 1u),
             dim3(blockSize, 1u, 1u),
             pointers.data(),
-            0u,
+            sharedBytes,
             nullptr);
 }
 
@@ -591,6 +596,8 @@ public:
 
     std::uint32_t Launches() const { return launches_; }
     double LongestMilliseconds() const { return longest_; }
+    // What the last slice that is over left in its running word (0: none is over yet).
+    std::uint32_t LastRunning() const { return lastRunning_; }
 
 private:
     static constexpr std::uint32_t kDepth = 2u;
@@ -654,7 +661,8 @@ private:
         if (error != cudaSuccess) {
             return error;
         }
-        const bool ranOut = runningHost_[slice.slot] != 0u;
+        lastRunning_ = runningHost_[slice.slot];
+        const bool ranOut = lastRunning_ != 0u;
         if (!ranOut) {
             over_ = true;
         }
@@ -689,9 +697,44 @@ private:
     std::uint32_t first_ = 0u;
     std::uint32_t queued_ = 0u;
     std::uint32_t launches_ = 0u;
+    std::uint32_t lastRunning_ = 0u;
     double longest_ = 0.0;
     bool cancelled_ = false;
     bool over_ = false;
+};
+
+// How long each of a batch's launches takes that are not slices: a mark in
+// front of the first and one behind each (the events stay for the next batch).
+class LaunchMarks {
+public:
+    void Begin() {
+        count_ = 0u;
+        Mark(false);
+    }
+    // launched: what lies between the mark before and this one is a launch
+    void Mark(bool launched = true) {
+        if (count_ == marks_.size()) marks_.push_back(std::make_unique<Event>());
+        if (!marks_[count_]->Valid()) return;
+        cudaEventRecord(marks_[count_]->Get());
+        launched_.resize(marks_.size());
+        launched_[count_++] = launched;
+    }
+    // (the card has done them all)
+    double LongestMilliseconds() const {
+        double longest = 0.0;
+        for (std::size_t mark = 1u; mark < count_; ++mark) {
+            float milliseconds = 0.0f;
+            if (launched_[mark] && cudaEventElapsedTime(&milliseconds, marks_[mark - 1u]->Get(), marks_[mark]->Get()) == cudaSuccess) {
+                longest = std::max(longest, static_cast<double>(milliseconds));
+            }
+        }
+        return longest;
+    }
+
+private:
+    std::vector<std::unique_ptr<Event>> marks_;
+    std::vector<bool> launched_;
+    std::size_t count_ = 0u;
 };
 
 bool CanonicalBaselineInputs(
@@ -4554,8 +4597,9 @@ __global__ void CountStartsKernel(
         sparse_events::Storage sparseCandidateEvents,
         const std::uint32_t *eventCounts,
         std::uint32_t *keys,
-        std::uint32_t *counts) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+        std::uint32_t *counts,
+        std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
     CandidateInputCursor inputs(
             starts.baselineInputs, starts.baselineInputCount,
@@ -4603,8 +4647,9 @@ __global__ void PlaceStartsKernel(
         const std::uint32_t *keys,
         std::uint32_t candidateCount,
         std::uint32_t *places,
-        std::uint32_t *order) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+        std::uint32_t *order,
+        std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) return;
     order[atomicAdd(places + keys[slot], 1u)] = slot;
 }
@@ -5197,9 +5242,10 @@ __global__ void EncodeSearchCandidateEditsKernel(
         cuda::candidate_events::CoalescedEditStorage candidateEdits,
         DeviceCandidateStatus *statuses,
         bool *activeCandidates,
-        std::uint32_t candidateCount) {
+        std::uint32_t candidateCount,
+        std::uint32_t firstSlot) {
     const std::uint32_t slot =
-            blockIdx.x * blockDim.x + threadIdx.x;
+            firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= candidateCount) {
         return;
     }
@@ -6364,6 +6410,8 @@ __global__ void RefineSearchFinishTimesKernel(
         std::uint32_t shapeCapacity,
         const std::uint32_t *cancellation,
         std::uint32_t candidateCount,
+        std::uint32_t firstSlot,   // (a launch does so many of a large batch)
+        std::uint32_t endSlot,
         std::uint32_t *taken,
         CudaRaceScriptLaunch scriptLaunch) {
     const std::uint32_t worker =
@@ -6635,8 +6683,8 @@ __global__ void RefineSearchFinishTimesKernel(
     for (;;) {
         std::uint32_t slot;
         do {
-            slot = atomicAdd(taken, 1u);
-            if (slot >= candidateCount) return;
+            slot = firstSlot + atomicAdd(taken, 1u);
+            if (slot >= endSlot) return;
         } while (!refines(slot));
         refine(slot);
     }
@@ -7079,7 +7127,11 @@ struct SearchAhead {
     // Batches of one size, one after the other, before any is run ahead: a
     // caller that tries sizes out measures each for itself.
     static constexpr std::uint32_t SettledAfter = 8u;
+#if defined(FOREVERVALIDATOR_SEARCH_AHEAD_MILLISECONDS)   // (the processor's stand-in, for which a second is nothing)
+    static constexpr double LongestMilliseconds = FOREVERVALIDATOR_SEARCH_AHEAD_MILLISECONDS;
+#else
     static constexpr double LongestMilliseconds = 1200.0;
+#endif
     static constexpr double LeastGain = 1.08;
 
     // The run at hand: attempts first.. in slots 0..slots-1.
@@ -7269,6 +7321,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> alikeWords;
     DeviceAllocation<bool> drivingCandidates;
     bool sharesResults = false;   // (in this batch)
+    std::optional<SharedBeginnings> beginnings;   // (in this batch)
     DeviceAllocation<std::uint32_t> laneOrder;
     DeviceAllocation<std::uint32_t> startKeys;
     DeviceAllocation<std::uint32_t> startCounts;
@@ -7292,6 +7345,7 @@ struct CudaSearchExecutor::Impl {
     // The global best as the last batch gave it, if it did.
     std::optional<CudaSearchBest> knownBest;
     DeviceAllocation<std::uint32_t> poolTaken;
+    LaunchMarks inputLaunches;
     DeviceAllocation<std::uint32_t> poolLanes;
     DeviceAllocation<DeviceSample> reducedBest;
     DeviceAllocation<ChunkBest> chunkBests;
@@ -7317,9 +7371,18 @@ struct CudaSearchExecutor::Impl {
     bool usesCore = false;
     bool gearedDrive = false;   // every car's (force model 6)
     SimulationKernelMetrics coreKernelMetrics;
+    std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
+    bool coreSmallBlocks = false;   // (before Volta a block has 48 KB of shared memory at the most)
+    std::size_t CoreSharedBytes(std::uint32_t warps) const { return coreStep > 1u ? nearlist::SharedBytesOf(warps, coreSmallBlocks) : 0u; }
+    // So many attempts left or less are driven in blocks of one warp (0: never; only where the core's blocks have more): the meetings of
+    // a block cost more than they give when the card's warps are not all busy.
+    std::uint32_t CoreAloneBelow() const {
+        static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_ALONE_BELOW");
+        return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : CoreBlocks(UINT32_MAX) * coreStep * CoreBlockSize / 4u;   // (Tesla T4, measured: from 20,480 attempts on in step is better, at 4,096 it depends on the search)
+    }
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
-    std::uint32_t coreRoot = 0u;
+    nearlist::Scene coreScene{};
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
@@ -7342,7 +7405,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 8u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
+        return cold.Allocate(lanes + 10u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     // (with stunts, twice: as the record was saved, and as they are)
     std::size_t CoreRecordWords() const {
@@ -7417,11 +7480,12 @@ struct CudaSearchExecutor::Impl {
         coreId = ++searches;
         std::string ignored;
         if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
-        if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
-        coreRoot = built.root;
+        coreSmallBlocks = properties.major < 7;
+        if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
+        coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !coreNear.Allocate(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7488,7 +7552,13 @@ struct CudaSearchExecutor::Impl {
 
     void UpdateResidentBytes() {
         residentBytes = 0u;
+#if defined(CORE_SAYS_SAMPLES)
+        const bool says = std::getenv("FOREVERVALIDATOR_CORE_MEMORY") != nullptr;
+        if (says) std::fprintf(stderr, "MEMORY of %u attempts, %u inputs each, %u lanes with scratch\n", static_cast<unsigned>(configuration.maximumBatchSize), static_cast<unsigned>(configuration.maximumEventCount), scratchLanes);
+#define ADD_BYTES(member) (residentBytes += member.HeldBytes(), says && member.HeldBytes() != 0u ? std::fprintf(stderr, "MEMORY %zu " #member "\n", static_cast<std::size_t>(member.HeldBytes())) : 0)
+#else
 #define ADD_BYTES(member) residentBytes += member.HeldBytes()
+#endif
         ADD_BYTES(branchState);
         ADD_BYTES(mutableBoundaryControls);
         ADD_BYTES(baselineTicks);
@@ -7898,7 +7968,8 @@ struct CudaSearchExecutor::Impl {
             const void *kernel,
             const cudaDeviceProp &properties,
             SimulationKernelMetrics *metrics,
-            std::string *diagnostic) {
+            std::string *diagnostic,
+            std::uint32_t *warpsOfBlock = nullptr) {
         cudaFuncAttributes attributes{};
         cudaError_t error =
                 cudaFuncGetAttributes(&attributes, kernel);
@@ -7910,9 +7981,27 @@ struct CudaSearchExecutor::Impl {
             }
             return false;
         }
+        std::uint32_t blockSize = SimulationBlockSize;
+        std::size_t sharedBytes = 0u;
+        // (the core kernel: which of its versions the card runs is the
+        // driver's choice, and its blocks are as large as its bounds say;
+        // where they are not told, it is one warp)
+        if (warpsOfBlock != nullptr) {
+            const auto most = static_cast<std::uint32_t>(attributes.maxThreadsPerBlock);
+            *warpsOfBlock = most <= 16u * CoreBlockSize ? std::max(1u, most / CoreBlockSize) : 1u;
+#if defined(__HIPCC__)
+            *warpsOfBlock = 1u;
+#endif
+            blockSize = *warpsOfBlock * CoreBlockSize;
+            if (*warpsOfBlock > 1u) {
+                sharedBytes = nearlist::SharedBytesOf(*warpsOfBlock, properties.major < 7);
+                error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sharedBytes));
+            }
+        }
         int activeBlocks = 0;
-        error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &activeBlocks, kernel, SimulationBlockSize, 0u);
+        if (error == cudaSuccess) error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &activeBlocks, kernel, blockSize, sharedBytes);
+        if (error == cudaSuccess && activeBlocks == 0 && warpsOfBlock != nullptr) error = cudaErrorInvalidValue;   // (a multiprocessor has no room for a block)
         if (error != cudaSuccess) {
             if (diagnostic != nullptr) {
                 *diagnostic = CudaFailure(
@@ -7931,7 +8020,7 @@ struct CudaSearchExecutor::Impl {
                 properties.maxThreadsPerMultiProcessor == 0
                 ? 0.0
                 : static_cast<double>(
-                          activeBlocks * SimulationBlockSize) /
+                          activeBlocks * blockSize) /
                           properties.maxThreadsPerMultiProcessor;
         if (diagnostic != nullptr) {
             diagnostic->clear();
@@ -8207,7 +8296,7 @@ struct CudaSearchExecutor::Impl {
             !nextStatuses.Allocate(candidates) ||
             !nextActiveCandidates.Allocate(candidates) ||
             !nextStartTicks.Allocate(candidates) ||
-            !nextAlikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !nextAlikeWords.Allocate(AlikeWords(candidates)) ||
             !nextDrivingCandidates.Allocate(candidates) ||
             !nextLaneOrder.Allocate(candidates) ||
             !nextStartKeys.Allocate(candidates) ||
@@ -8400,17 +8489,32 @@ struct CudaSearchExecutor::Impl {
         return sparse_events::ScratchStride(candidates);
     }
 
+    // How many candidates a launch goes through that makes their inputs, reads
+    // them or puts them in order: none is to hold the card for long.
+    std::uint32_t InputsAtOnce() const {
+        std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
+        while (count > 2048u && count > 600u * multiprocessorCount) count /= 2u;
+        return count;
+    }
+    template <typename Launch>
+    void ForInputs(std::uint32_t candidateCount, const Launch &launch) {
+        const std::uint32_t atOnce = InputsAtOnce();
+        for (std::uint32_t first = 0u; first < candidateCount; first += std::min(atOnce, candidateCount - first)) {
+            launch(first, (std::min(atOnce, candidateCount - first) - 1u) / GenerationBlockSize + 1u);
+            inputLaunches.Mark();
+        }
+    }
+
     // The launches that make a batch's candidates.
     void GenerateCandidates(std::uint64_t firstCandidateId,
                             std::uint32_t candidateCount,
                             bool baseline) {
-        const std::uint32_t candidateBlocks =
-                (candidateCount - 1u) / GenerationBlockSize + 1u;
-        const std::uint32_t workers = GenerationWorkers(candidateCount);
-        for (std::uint32_t first = 0u; first < candidateCount; first += std::min(workers, candidateCount - first))
+        const std::uint32_t workers = std::min(GenerationWorkers(candidateCount), InputsAtOnce());
+        inputLaunches.Begin();
+        ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t) {
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
-                workers, first, first + std::min(workers, candidateCount - first),
+                GenerationWorkers(candidateCount), first, first + std::min(InputsAtOnce(), candidateCount - first),
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
@@ -8456,9 +8560,11 @@ struct CudaSearchExecutor::Impl {
                 activeCandidates.Get(),
                 startTicks.Get(),
                 cancellation.Get());
+        });
         if (compactEditPipeline && materializesCandidateEvents) {
+            ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) {
             EncodeSearchCandidateEditsKernel
-                    <<<candidateBlocks, GenerationBlockSize>>>(
+                    <<<blocks, GenerationBlockSize>>>(
                     baselineInputs.Get(),
                     static_cast<std::uint32_t>(
                             configuration.baselineInputs.size()),
@@ -8470,7 +8576,9 @@ struct CudaSearchExecutor::Impl {
                     CandidateEdits(candidateCount),
                     statuses.Get(),
                     activeCandidates.Get(),
-                    candidateCount);
+                    candidateCount,
+                    first);
+            });
         }
     }
 
@@ -8595,15 +8703,15 @@ struct CudaSearchExecutor::Impl {
 
 #if FOREVERVALIDATOR_SEARCH_CORE
     // One slice of the core search: the core kernel, then the present one for
-    // what that left to it.
-    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running) {
+    // what that left to it. left: the attempts that go on, as an earlier slice said (0: none did yet).
+    cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running, std::uint32_t left) {
         CoreArguments a{};
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
         a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
-        a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
+        a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
         a.mutableBoundaryControls = mutableBoundaryControls.Get();
@@ -8634,6 +8742,8 @@ struct CudaSearchExecutor::Impl {
             return std::pair<std::uint32_t, std::uint32_t>{
                     ticks != nullptr ? std::max(1, std::atoi(ticks)) : FOREVERVALIDATOR_CORE_TURN, rounds != nullptr ? std::max(0, std::atoi(rounds)) : FOREVERVALIDATOR_CORE_ROUNDS};
         }();
+        static const std::uint32_t abreast = std::getenv("FOREVERVALIDATOR_CORE_ABREAST") != nullptr
+                ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_ABREAST")))) : FOREVERVALIDATOR_CORE_ABREAST;
         a.turnTicks = turn.first;
         a.turnRounds = turn.second;
         a.candidateCount = launch.candidateCount;
@@ -8657,7 +8767,9 @@ struct CudaSearchExecutor::Impl {
         a.limits = limits;
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
-        const std::uint32_t blocks = CoreBlocks(a.lanes / CoreBlockSize);
+        // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
+        const std::uint32_t blockWarps = coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
+        const std::uint32_t blocks = blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
@@ -8666,16 +8778,30 @@ struct CudaSearchExecutor::Impl {
         a.whys = a.turns + 1u;
         a.busy = carOrder.Get() + CoreLanes() + cuda::carorder::ScratchWords;
         a.snapshots = launch.snapshots;
+        if (beginnings) {
+            a.forks = beginnings->forks;
+            a.firstForks = beginnings->firstForks;
+            a.parents = beginnings->parents;
+            a.freeLanes = beginnings->freeLanes;
+            a.alone = beginnings->alone;
+            a.drivers = beginnings->alike.drivers;
+            a.driving = beginnings->alike.driving;
+        }
         a.cold = coreCold.Get();
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
         cudaError_t error = cudaMemsetAsync(coldCounts, 0, 2u * sizeof(std::uint32_t));
         a.goesOn = a.whys + CoreWhys;
         std::uint32_t *const rounds = a.goesOn + 1u, *const warps = rounds + 1u;
         a.warps = warps;
+        a.more = warps + 1u;
         if (!resumed) {
-            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (5u + CoreWhys) * sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (7u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.busy, 0, a.lanes / CoreBlockSize * sizeof(std::uint32_t));
+            if (beginnings) {
+                PlaceLanesKernel<<<(a.lanes - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(*beginnings, a.resumeWords, a.lanes, ResumeLater);
+                if (error == cudaSuccess) error = cudaGetLastError();
+            }
         }
         // Neighbours into one warp: they share their triangles, and their ticks have as many substeps.
         if (!resumed && error == cudaSuccess) error = cudaMemsetAsync(a.turns, 0x7f, sizeof(std::uint32_t));   // (a new order)
@@ -8686,8 +8812,8 @@ struct CudaSearchExecutor::Impl {
         } else if (error == cudaSuccess) {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
-                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.candidateCount,
-                    std::max(blocks * CoreBlockSize / 2u * FOREVERVALIDATOR_CORE_ABREAST, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
+                    std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -8706,8 +8832,8 @@ struct CudaSearchExecutor::Impl {
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, CoreBlockSize, arguments,
-                                            std::index_sequence_for<CoreArguments>{});
+            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
+                                            std::index_sequence_for<CoreArguments>{}, CoreSharedBytes(blockWarps));
         }
         if (error != cudaSuccess) return error;
         launch.resumeWords = a.resumeWords;
@@ -8722,7 +8848,7 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
         error = LaunchSimulation(launch, true, limits, running);
-        if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.candidateCount, running);
+        if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.more, a.candidateCount, running);
         return error;
     }
 #endif
@@ -8825,19 +8951,65 @@ struct CudaSearchExecutor::Impl {
         alike.table = alike.drivers + candidateCount;
         alike.tableMask = places - 1u;
         alike.driving = drivingCandidates.Get();
-        const std::uint32_t blocks = (candidateCount - 1u) / GenerationBlockSize + 1u;
-        ReadCandidateControlsKernel<<<blocks, GenerationBlockSize>>>(alike);
+        ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) { ReadCandidateControlsKernel<<<blocks, GenerationBlockSize>>>(alike, first); });
         // (a program that reads the attempt's number tells them apart)
         sharesResults = !ProgramsReadSearch();
         if (!sharesResults) return;
         cudaMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
-        JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike);
+        ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) { JoinAlikeCandidatesKernel<<<blocks, GenerationBlockSize>>>(alike, first); });
+        if (SharesBeginnings(candidateCount) && !alike.sameInputs && TemporalWords() == 0u) ShareBeginnings(alike);
+    }
+    // Whether candidates begin with the records of others in such a batch:
+    // where there are more of them than the GPU drives at once. (One waits
+    // for the other; a small batch takes as long as its longest attempt.)
+    bool SharesBeginnings(std::size_t candidates) const {
+#if FOREVERVALIDATOR_SEARCH_CORE
+        static const int wanted = [] {   // (for measurements and tests. 2: always)
+            const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS");
+            return said != nullptr ? std::atoi(said) : FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS;
+        }();
+        return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && usesCore && wanted != 0 && candidates <= std::size_t{1u} << SharedBeginnings::SlotBits &&
+                timelineTickCount < 1u << SharedBeginnings::TickBits && (wanted == 2 || candidates >= 2u * std::size_t{CoreBlocks(UINT32_MAX)} * CoreBlockSize);
+#else
+        static_cast<void>(candidates);
+        return false;
+#endif
+    }
+    static std::size_t AlikeWords(std::size_t candidates) {
+        return AlikeCandidates::Words(candidates) + (FOREVERVALIDATOR_SEARCH_CORE != 0 && FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 ? SharedBeginnings::Words(candidates) : 0u);
+    }
+    void ShareBeginnings(const AlikeCandidates &alike) {
+#if FOREVERVALIDATOR_SEARCH_CORE
+        static_assert(ResumeLater == cuda::carorder::LaterWord && DrivesAlone == SharedBeginnings::Alone && ForkSlotBits == SharedBeginnings::SlotBits && ForkTickBits == SharedBeginnings::TickBits);
+#endif
+        SharedBeginnings shared;
+        shared.alike = alike;
+        shared.Place(alikeWords.Get() + AlikeCandidates::Words(alike.candidateCount));
+        const std::uint32_t blocks = (alike.candidateCount - 1u) / GenerationBlockSize + 1u, places = alike.tableMask + 1u;
+        ReadBeginningsKernel<<<blocks, GenerationBlockSize>>>(shared);
+        for (std::uint32_t level = SharedBeginnings::Levels; level-- != 0u;) {
+            cudaMemsetAsync(alike.table, 0xff, places * sizeof(std::uint32_t));
+            cudaMemsetAsync(shared.latest, 0, places * sizeof(std::uint64_t));
+            MeetInBeginningsKernel<<<blocks, GenerationBlockSize>>>(shared, level);
+            LeaveBeginningsKernel<<<blocks, GenerationBlockSize>>>(shared, level);
+        }
+        const std::uint32_t count = SharedBeginnings::Sorted(alike.candidateCount), half = SharedBeginnings::SortBlock / 2u;
+        cudaMemsetAsync(shared.forks, 0xff, count * sizeof(std::uint64_t));
+        cudaMemsetAsync(shared.alone, 0xff, (alike.candidateCount + SharedBeginnings::FreeLanesWords(alike.candidateCount)) * sizeof(std::uint32_t));
+        cudaMemsetAsync(shared.freeLanes, 0, 2u * sizeof(std::uint32_t));
+        cudaMemsetAsync(shared.counts, 0, 2u * sizeof(std::uint32_t));
+        ProveBeginningsKernel<<<blocks, GenerationBlockSize>>>(shared);
+        SortForksWithinKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, 1u, SharedBeginnings::SortBlockBits);
+        for (std::uint32_t run = SharedBeginnings::SortBlockBits + 1u; count >> run != 0u; ++run) {
+            for (std::uint32_t step = run; step-- > SharedBeginnings::SortBlockBits;) SortForksApartKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, count, run, step);
+            SortForksWithinKernel<<<count / SharedBeginnings::SortBlock, half>>>(shared.forks, run, run);
+        }
+        PlaceForksKernel<<<blocks, GenerationBlockSize>>>(shared);
+        beginnings = shared;
     }
 
     void OrderLanes(const BaselineSnapshots &snapshots,
                     std::uint32_t candidateCount) {
-        const std::uint32_t blocks =
-                (candidateCount - 1u) / GenerationBlockSize + 1u;
         StartKeys starts;
         starts.snapshots = snapshots;
         starts.steps = StartKeys::Steps(snapshots.count);
@@ -8848,6 +9020,7 @@ struct CudaSearchExecutor::Impl {
                 configuration.baselineInputs.size());
         cudaMemsetAsync(startCounts.Get(), 0,
                         starts.Bins() * sizeof(std::uint32_t));
+        ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) {
         CountStartsKernel<<<blocks, GenerationBlockSize>>>(
                 starts, DrivingCandidates(), candidateCount,
                 candidateEvents.Get(),
@@ -8856,12 +9029,15 @@ struct CudaSearchExecutor::Impl {
                 compactRandomSteeringPipeline, compactEditPipeline,
                 sparseMutationPipeline, CandidateEdits(candidateCount),
                 SparseCandidateEvents(candidateCount), eventCounts.Get(),
-                startKeys.Get(), startCounts.Get());
+                startKeys.Get(), startCounts.Get(), first);
+        });
         SumStartsKernel<<<1u, SumBlockSize>>>(startCounts.Get(),
                                               starts.Bins());
+        ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t blocks) {
         PlaceStartsKernel<<<blocks, GenerationBlockSize>>>(
                 startKeys.Get(), candidateCount, startCounts.Get(),
-                laneOrder.Get());
+                laneOrder.Get(), first);
+        });
     }
 
     // Memory for the baseline's snapshots; false: none are kept (the
@@ -9272,6 +9448,7 @@ struct CudaSearchExecutor::Impl {
         GenerateCandidates(firstCandidateId, slotCount, baseline);
         BaselineSnapshots snapshots;
         sharesResults = false;
+        beginnings.reset();
         if (!baseline && FOREVERVALIDATOR_SEARCH_JOINS_ALIKE != 0) JoinAlike(slotCount);
         if (!baseline &&
             (snapshotCount > 1u ||
@@ -9314,7 +9491,7 @@ struct CudaSearchExecutor::Impl {
                                           std::uint32_t *running) {
             if (pooled) {
 #if FOREVERVALIDATOR_SEARCH_CORE
-                if (usesCore) return LaunchCore(simulation, resumed, limits, running);
+                if (usesCore) return LaunchCore(simulation, resumed, limits, running, simulationSlices.LastRunning());
 #endif
                 GroupLanes(simulation, slices++);
             }
@@ -9342,6 +9519,7 @@ struct CudaSearchExecutor::Impl {
             return result;
         }
         cudaEventRecord(simulationFinished.Get());
+        inputLaunches.Mark(false);
 #if FOREVERVALIDATOR_SEARCH_CORE
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
@@ -9353,7 +9531,6 @@ struct CudaSearchExecutor::Impl {
 #endif
         if (configuration.evaluator.kind ==
             CudaSearchEvaluatorKind::FinishTime) {
-            cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
             const auto launchFinishRefinement =
                     [&](auto stateType, auto simulateStunts,
                         auto eightOrderedEllipsoids, auto withScripts) {
@@ -9373,6 +9550,8 @@ struct CudaSearchExecutor::Impl {
                             State, SimulateStunts, EightOrderedEllipsoids,
                             false>;
                 }
+                ForInputs(slotCount, [&](std::uint32_t first, std::uint32_t) {
+                cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
                 refine<<<(scratchLanes - 1u) / SimulationBlockSize + 1u,
                          SimulationBlockSize>>>(
                         configuration.deviceScene,
@@ -9419,8 +9598,11 @@ struct CudaSearchExecutor::Impl {
                         collisionShapeCount,
                         cancellation.Get(),
                         slotCount,
+                        first,
+                        first + std::min(InputsAtOnce(), slotCount - first),
                         poolTaken.Get(),
                         ScriptLaunch());
+                });
             };
             const auto launchForShapes = [&](auto withScripts) {
                 if (eightOrderedEllipsoids) {
@@ -9504,7 +9686,7 @@ struct CudaSearchExecutor::Impl {
                     result.finishRefinementKernelMilliseconds = milliseconds;
                     simulationSlices.Finish();
                     result.simulationLaunches = simulationSlices.Launches();
-                    result.longestLaunchMilliseconds = std::max({result.mutationKernelMilliseconds, simulationSlices.LongestMilliseconds(), result.finishRefinementKernelMilliseconds});
+                    result.longestLaunchMilliseconds = std::max(inputLaunches.LongestMilliseconds(), simulationSlices.LongestMilliseconds());
                     return result;
                 }
             }
@@ -9733,11 +9915,9 @@ struct CudaSearchExecutor::Impl {
         result.simulationLaunches =
                 Sliced() ? simulationSlices.Launches() : 1u;
         result.longestLaunchMilliseconds = std::max(
-                {result.scoreInitializationKernelMilliseconds +
-                         result.mutationKernelMilliseconds,
+                {fresh ? inputLaunches.LongestMilliseconds() : 0.0,
                  Sliced() ? simulationSlices.LongestMilliseconds()
                           : result.simulationKernelMilliseconds,
-                 result.finishRefinementKernelMilliseconds,
                  result.winnerReductionKernelMilliseconds,
                  Sliced() ? captureSlices.LongestMilliseconds()
                           : result.winnerStateCaptureKernelMilliseconds,
@@ -10672,7 +10852,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->statuses.Allocate(candidates) ||
             !impl->activeCandidates.Allocate(candidates) ||
             !impl->startTicks.Allocate(candidates) ||
-            !impl->alikeWords.Allocate(AlikeCandidates::Words(candidates)) ||
+            !impl->alikeWords.Allocate(impl->AlikeWords(candidates)) ||
             !impl->drivingCandidates.Allocate(candidates) ||
             !impl->laneOrder.Allocate(candidates) ||
             !impl->startKeys.Allocate(candidates) ||

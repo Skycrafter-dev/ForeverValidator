@@ -44,7 +44,12 @@ struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint
 // Where race clips give the car other shapes: the car of each of its sets of numbers.
 struct Kind { Car car; AnyShapes any; };
 struct Ground;
-struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
+// (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
+struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const CudaSceneSurfacePlace *places; const CudaSceneMeshLeaf *leaves; const std::uint32_t *materials; };
+inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground *ground, std::uint32_t root, const void *packed, const void *there) {   // (packed: on the host; there: where the kernel reads it)
+    const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *const at = static_cast<const char *>(there);
+    return {nodes, order, ground, root, reinterpret_cast<const CudaSceneSurfacePlace *>(at + h.surfacePlaces.offset), reinterpret_cast<const CudaSceneMeshLeaf *>(at + h.meshLeaves.offset), reinterpret_cast<const std::uint32_t *>(at + h.materials.offset)};
+}
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
 
 struct Item { float low[3], high[3]; std::uint32_t child, surface; };
