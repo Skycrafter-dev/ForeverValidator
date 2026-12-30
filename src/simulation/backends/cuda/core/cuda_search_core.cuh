@@ -375,12 +375,12 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
-    std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: this turn is not the warp's first in the round
+    std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: the warp had a turn in this round already
     for (;;) {
     __threadfence();   // (what this warp wrote is there before another may take its cars)
     __syncwarp();
     if (threadIdx.x == 0u) {
-        if (warp < warps) *reinterpret_cast<volatile std::uint32_t *>(a.busy + warp) = 0u;
+        if (warp < warps) *reinterpret_cast<volatile std::uint32_t *>(a.busy + warp) = 2u * a.goesOn[1];
         warp = warps;
         // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
         // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
@@ -389,7 +389,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
             if (turn == UINT32_MAX || (turn >= warps && !more)) break;
             const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);
-            if (atomicCAS(a.busy + one, 0u, 1u) == 0u) { warp = one; again = turn >= warps ? 1u : 0u; }
+            // (its lowest bit: a block is at it; above: the round of its last turn. A block on a further turn may come before the one with the first)
+            const std::uint32_t was = *reinterpret_cast<volatile std::uint32_t *>(a.busy + one), round = 2u * a.goesOn[1];
+            if ((was & 1u) == 0u && atomicCAS(a.busy + one, was, round | 1u) == was) { warp = one; again = was == round ? 1u : 0u; }
         }
     }
     warp = __shfl_sync(Everyone, warp, 0u);
