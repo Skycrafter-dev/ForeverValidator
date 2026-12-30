@@ -167,6 +167,7 @@ def main() -> int:
     for test in (
         "cuda_timeline_executor_tests.cpp",
         "cuda_search_branch_state_tests.cu",
+        "cuda_search_angle_tests.cu",
         "cuda_search_winner_reduction_tests.cu",
         "cuda_custom_volume_tests.cpp",
         "cuda_modifier_event_ops_tests.cpp",

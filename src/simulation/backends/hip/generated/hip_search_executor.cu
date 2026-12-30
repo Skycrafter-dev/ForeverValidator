@@ -10,6 +10,7 @@
 #include <forevervalidator/experimental/ellipsoid_distance.h>
 #include <forevervalidator/experimental/body_angular_velocity.h>
 #include <forevervalidator/experimental/pose_secondary.h>
+#include <forevervalidator/experimental/search_angle.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 #include <forevervalidator/experimental/temporal_history.h>
 #include <forevervalidator/experimental/trigger_zone.h>
@@ -2535,9 +2536,9 @@ __device__ DeviceConditionValue ConditionAngles(
              static_cast<double>(q.z) * q.z);
     const double pitch = fabs(sinPitch) >= 1.0
             ? copysign(1.57079632679489661923, sinPitch)
-            : asin(sinPitch);
-    return {atan2(sinYaw, cosYaw), pitch,
-            atan2(sinRoll, cosRoll), true};
+            : forevervalidator::experimental::SearchAsin(sinPitch);
+    return {forevervalidator::experimental::SearchAtan2(sinYaw, cosYaw), pitch,
+            forevervalidator::experimental::SearchAtan2(sinRoll, cosRoll), true};
 }
 
 // A length of the car's shapes on a car `scale` times as large
@@ -3573,10 +3574,11 @@ __device__ DeviceSample EvaluateState(
         const double sine = sqrt((rx * rx + ry * ry) + rz * rz);
         double rotationError = 0.0;
         if (sine > 1e-12) {
-            const double scale = 2.0 * atan2(sine, rw) / sine;
-            rx *= scale;
-            ry *= scale;
-            rz *= scale;
+            // In the order of pose_target_evaluator.cpp: another one rounds otherwise.
+            const double angle = 2.0 * forevervalidator::experimental::SearchAtan2(sine, rw);
+            rx = rx / sine * angle;
+            ry = ry / sine * angle;
+            rz = rz / sine * angle;
             rotationError = sqrt((evaluator.values[12] * rx * rx +
                                   evaluator.values[11] * ry * ry) +
                                  evaluator.values[13] * rz * rz);
