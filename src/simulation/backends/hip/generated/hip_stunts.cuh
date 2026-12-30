@@ -6,6 +6,8 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "simulation/backends/hip/generated/hip_exact_math.cuh"
 #include "simulation/backends/hip/generated/hip_state_layout.h"
@@ -306,8 +308,16 @@ __device__ inline bool IsMasterJump(
     return true;
 }
 
+// Events: with room for 2048 of them, or their count alone.
+template <typename Events, typename = void>
+struct KeepsEvents : std::false_type {};
+template <typename Events>
+struct KeepsEvents<Events, std::void_t<decltype(std::declval<Events &>().values[0])>>
+    : std::true_type {};
+
+template <typename Events>
 __device__ inline Status AppendEvent(
-        HipFixedArray<ReplayStuntEvent, 2048u> &stuntEvents,
+        Events &stuntEvents,
         std::uint32_t figure,
         std::uint32_t degree,
         std::uint32_t score,
@@ -319,16 +329,18 @@ __device__ inline Status AppendEvent(
     if (stuntEvents.count >= 2048u) {
         return Status::EventCapacityExceeded;
     }
-    ReplayStuntEvent &event =
-            stuntEvents.values[stuntEvents.count++];
-    event.figure = static_cast<EFigures>(figure);
-    event.degree = degree;
-    event.score = score;
-    event.bonus = bonus;
-    event.straightLanding = straightLanding;
-    event.reverseLanding = reverseLanding;
-    event.masterJump = masterJump;
-    event.chain = chain;
+    const std::uint32_t index = stuntEvents.count++;
+    if constexpr (KeepsEvents<Events>::value) {
+        ReplayStuntEvent &event = stuntEvents.values[index];
+        event.figure = static_cast<EFigures>(figure);
+        event.degree = degree;
+        event.score = score;
+        event.bonus = bonus;
+        event.straightLanding = straightLanding;
+        event.reverseLanding = reverseLanding;
+        event.masterJump = masterJump;
+        event.chain = chain;
+    }
     return Status::Success;
 }
 
@@ -347,9 +359,10 @@ __device__ inline void UpdateRotation(HipStuntState &race) {
             race.replayStuntState.vehicleLocation;
 }
 
+template <typename Events>
 __device__ inline Status Compute(
         HipStuntState &race,
-        HipFixedArray<ReplayStuntEvent, 2048u> &stuntEvents) {
+        Events &stuntEvents) {
     if (!race.replayStuntsEnabled ||
         race.stuntLandingTick == UINT32_MAX) {
         return Status::Success;
@@ -599,9 +612,10 @@ __device__ inline Status ApplyTimePenalty(
             false, false, false, 0u);
 }
 
+template <typename Events>
 __device__ inline Status UpdateState(
         HipStuntState &race,
-        HipFixedArray<ReplayStuntEvent, 2048u> &stuntEvents,
+        Events &stuntEvents,
         const ReplayStuntSimulationState &state) {
     race.replayStuntState = state;
     race.replayStuntStateAvailable = true;
@@ -699,8 +713,11 @@ __device__ inline Status UpdateState(
             race.stunts, race.stuntEvents, state);
 }
 
+// Candidate: HipCandidateState, or a search's (HipSearchStuntState,
+// HipCaptureState).
+template <typename Candidate>
 __device__ inline Status Update(
-        HipCandidateState &candidate,
+        Candidate &candidate,
         const HipControlTick &tick) {
     ReplayStuntSimulationState state;
     state.tickTimeMs = tick.timeMs;

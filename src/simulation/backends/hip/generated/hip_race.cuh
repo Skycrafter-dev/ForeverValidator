@@ -28,14 +28,16 @@ __device__ inline void SetSpawn(
     race.player.currentSpawnLocation = spawn;
 }
 
+template <typename Candidate>
 __device__ inline void ClearFreewheel(
-        HipCandidatePhysicsState &candidate) {
+        Candidate &candidate) {
     candidate.vehicle.controls.forcedLowSpeedFriction = false;
     ++candidate.race.progress.freewheelClearCount;
 }
 
+template <typename Candidate>
 __device__ inline bool AcceptCheckpointSlot(
-        HipCandidatePhysicsState &candidate,
+        Candidate &candidate,
         std::uint32_t checkpointIndex,
         std::uint32_t checkpointSlot,
         const GmIso4 &spawn,
@@ -77,9 +79,9 @@ __device__ inline bool AcceptCheckpointSlot(
     return true;
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Checkpoint(
-        HipCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const HipSceneActor &actor,
         Scripts &scripts) {
     HipRacePhysicsState &race = candidate.race;
@@ -112,9 +114,9 @@ __device__ inline void Checkpoint(
     }
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Finish(
-        HipCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const HipSceneActor &actor,
         Scripts &scripts) {
     HipRacePhysicsState &race = candidate.race;
@@ -168,9 +170,9 @@ __device__ inline void Finish(
 
 }  // namespace detail
 
-template <typename Scripts = const NoRaceScripts>
+template <typename Scripts = const NoRaceScripts, typename Candidate>
 __device__ inline void OnTriggerContact(
-        HipCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const HipSceneActor &actor,
         Scripts &scripts = NoRaceScripts{}) {
     if (!actor.hasCheckpoint ||
@@ -198,6 +200,74 @@ __device__ inline void OnTriggerContact(
         return;
     }
 }
+
+// How far a car was before a tick.
+struct ProgressBefore {
+    std::uint32_t lapCheckpoints = 0u;
+    std::uint32_t events = 0u;
+    std::uint32_t laps = 0u;
+    std::uint32_t finishes = 0u;
+};
+
+// The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
+// the car touches brings it here, and it goes back when the record is saved.
+class CoreTriggers {
+public:
+    __device__ __forceinline__ CoreTriggers() {}
+    __device__ __forceinline__ void Reset(std::uint32_t *stateWords, std::uint32_t wordStride) {
+        words_ = stateWords; stride_ = wordStride; here_ = false; touched_ = false;
+    }
+    __device__ __forceinline__ void BeginTick() { touched_ = false; }
+    __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
+    __device__ __forceinline__ bool Here() const { return here_; }
+    __device__ __forceinline__ const HipRacePhysicsState &Race() const { return its_.car.race; }
+    __device__ __forceinline__ const ProgressBefore &Before() const { return before_; }
+    // Whether the tick took a checkpoint or a finish.
+    __device__ __forceinline__ bool Took() const {
+        return touched_ && (its_.car.race.progress.totalCheckpointEventCount != before_.events || its_.car.race.progress.finishCount != before_.finishes);
+    }
+    // Whether the contact ends the car's low speed friction.
+    __device__ __noinline__ bool Touch(const HipSceneActor *actor, std::uint32_t tickTimeMs) {
+        if (!here_) { Move<false>(); here_ = true; }
+        auto &car = its_.car;
+        if (!touched_) {
+            const ReplayRaceProgress &at = car.race.progress;
+            before_ = {at.currentLapCheckpointCount, at.totalCheckpointEventCount, at.completedLapCount, at.finishCount};
+            touched_ = true;
+        }
+        car.world.tickTimeMs = tickTimeMs;
+        car.vehicle.controls.forcedLowSpeedFriction = true;
+        OnTriggerContact(car, *actor);
+        return !car.vehicle.controls.forcedLowSpeedFriction;
+    }
+    __device__ __noinline__ void Save() { Move<true>(); }
+
+private:
+    struct Car {   // (what OnTriggerContact reads and writes of a car)
+        struct { std::uint32_t tickTimeMs; } world;
+        struct { struct { bool forcedLowSpeedFriction; } controls; } vehicle;
+        HipRacePhysicsState race;
+    };
+    union Its {
+        Car car;
+        __device__ __forceinline__ Its() {}
+    };
+    template <bool Saving>
+    __device__ __forceinline__ void Move() {
+        static_assert(sizeof(HipRacePhysicsState) % 4u == 0u && offsetof(HipCandidatePhysicsState, race) % 4u == 0u);
+        auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+#pragma unroll(1)   // (rare, and long otherwise)
+        for (std::uint32_t w = 0u; w < sizeof(HipRacePhysicsState) / 4u; ++w) {
+            std::uint32_t &word = words_[(offsetof(HipCandidatePhysicsState, race) / 4u + w) * static_cast<std::size_t>(stride_)];
+            if constexpr (Saving) word = race[w]; else race[w] = word;
+        }
+    }
+    std::uint32_t *words_;
+    std::uint32_t stride_;
+    bool here_, touched_;
+    ProgressBefore before_;
+    Its its_;
+};
 
 }  // namespace forevervalidator::simulation::hip::race
 

@@ -98,6 +98,54 @@ struct HipSceneOctreeCell {
     std::uint32_t triangleIndex = 0u;
 };
 
+// What the collision with a cell's triangle takes, in one read: made from the
+// other tables when a scene is packed, for each cell (nothing in those without a
+// triangle).
+struct alignas(16) HipSceneMeshLeaf {
+    GmVec3 vertices[3]{};
+    std::uint32_t material = 0u;  // of the surface's
+    GmBoxAligned bounds{};
+};
+static_assert(sizeof(HipSceneMeshLeaf) == 64u);
+
+// A cell in aligned reads, for the way down the mesh to the cells near the car.
+struct alignas(16) HipSceneMeshCell {
+    GmBoxAligned bounds{};
+    std::uint32_t subtreeEntryCount = 1u;
+    std::uint32_t hasTriangle = 0u;  // one that the surface has
+};
+static_assert(sizeof(HipSceneMeshCell) == 32u);
+
+// The rest of it for a sphere.
+struct alignas(16) HipSceneMeshLeafNormal {
+    GmVec3 normal{};
+    std::uint32_t unused = 0u;
+};
+
+// What the collision takes of a surface, in aligned reads; the place in the mesh's
+// space first. By surface, made when a scene is packed.
+struct alignas(16) HipSceneSurfacePlace {
+    GmIso4 worldToLocal{};
+    GmIso4 localToWorld{};
+    GmBoxAligned worldBounds{};
+    std::uint32_t actorIndex = 0u;
+    // Contacts with surfaces of lower ranks come first (HipContactRank).
+    std::uint32_t contactRank = 0u;
+};
+static_assert(sizeof(HipSceneSurfacePlace) == 128u);
+
+// By collision group (1, 3, then 4); in a group bodies that are not static one
+// after the other, then all static ones at once.
+#if defined(__HIPCC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline std::uint32_t HipContactRank(
+        std::uint32_t group, bool isStatic, std::uint32_t actorIndex) {
+    constexpr std::uint32_t StaticBodies = 1u << 28u;
+    return ((group == 1u ? 0u : group == 3u ? 1u : 2u) << 29u) +
+            (isStatic ? StaticBodies : actorIndex);
+}
+
 struct HipSceneAccelerationCell {
     GmBoxAligned bounds{};
     std::uint32_t subtreeEntryCount = 1u;
