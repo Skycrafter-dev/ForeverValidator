@@ -7560,7 +7560,7 @@ struct CudaSearchExecutor::Impl {
         }
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
-        if (!coreMap.Get()->Full()) scene.map = coreMap.Get()->Table();   // (else the launch goes by the lists)
+        scene.map = coreMap.Get()->Table();
     }
 #endif
 #endif
@@ -9602,8 +9602,9 @@ struct CudaSearchExecutor::Impl {
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
-                    std::fprintf(stderr, "map table: cars waited %u times for a block; %u blocks and %u empty ones, %u entries in the wheels' lists, %u in the body's, %.1f MB, %.1f ms to fill them%s\n", whys[CoreWaited], map->Blocks(), map->Empty(), map->Entries(), map->BodyEntries(),
-                                 map->Bytes() / 1048576.0, map->Milliseconds(), map->Full() ? ", FULL" : "");
+                    const std::array<double, 4> parts = map->Parts();
+                    std::fprintf(stderr, "map table: cars waited %u times for a block; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them, made anew %u times%s\n",
+                                 whys[CoreWaited], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
                 }
 #endif
             }

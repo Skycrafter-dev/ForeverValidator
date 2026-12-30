@@ -80,9 +80,7 @@ struct TableSearch : Search {
         }
         cells.waits = turn && missing != 0u;
         if (cells.waits) for (std::uint32_t h = 0u; h < 5u; ++h) if ((missing >> h & 1u) != 0u) {   // (seldom)
-            const std::uint32_t x = place[h] % m.size[0], y = place[h] / m.size[0] % m.size[1], z = place[h] / m.size[0] / m.size[1];
-            if (x == 0u || y == 0u || z == 0u || x + 1u >= m.size[0] || y + 1u >= m.size[1] || z + 1u >= m.size[2]) cells.waits = false;   // (at the rim: never)
-            else if (atomicCAS(m.bricks + place[h], 0u, 1u) == 0u) {
+            if (atomicCAS(m.bricks + place[h], 0u, 1u) == 0u) {
                 const std::uint32_t slot = atomicAdd(m.wanted, 1u);
                 if (slot < WantedMost) m.wanted[1u + slot] = place[h];
             }

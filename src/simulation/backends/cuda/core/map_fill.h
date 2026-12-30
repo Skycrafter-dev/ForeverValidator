@@ -19,7 +19,7 @@ struct alignas(16) FillPiece {
 };
 static_assert(sizeof(FillPiece) == 128u);
 struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
-constexpr std::uint32_t EmptyBlock = 2u, FirstBlock = 3u;   // (0 and 1: every cell says TooMany)
+constexpr std::uint32_t EmptyBlock = 2u, RimBlock = 3u, FirstBlock = 4u;   // (0, 1 and the rim, of whose places none is ever made: every cell says TooMany)
 struct FillReach { float wheel, body, aside, slack; };   // (aside: TableMaker::NearTo)
 
 struct FillVec { float x, y, z; };
@@ -210,6 +210,16 @@ struct MapFillPlan {
     }
     void Place(std::uint32_t at, std::int32_t (&xyz)[3]) const { const auto &s = maker.table.size; xyz[0] = std::int32_t(at % s[0]); xyz[1] = std::int32_t(at / s[0] % s[1]); xyz[2] = std::int32_t(at / s[0] / s[1]); }
     bool Rim(std::uint32_t at) const { std::int32_t p[3]; Place(at, p); const auto &s = maker.table.size; for (int a = 0; a < 3; ++a) if (p[a] <= 0 || p[a] + 1 >= std::int32_t(s[a])) return true; return false; }
+    // The blocks that a piece reaches (as Candidates says it): all others are empty, and that is known without asking for them one by one.
+    std::vector<bool> Reached() const {
+        const auto &size = maker.table.size; std::vector<bool> reached(std::size_t(size[0]) * size[1] * size[2], false);
+        for (std::size_t i = 0u; i < pieces.size(); ++i) {
+            std::int64_t a[3], b[3];
+            for (int k = 0; k < 3; ++k) { a[k] = std::max<std::int64_t>(0, std::int64_t(std::ceil(lows[3u * i + k])) - 1); b[k] = std::min<std::int64_t>(std::int64_t(size[k]) - 1, std::int64_t(std::floor(highs[3u * i + k]))); }
+            for (std::int64_t z = a[2]; z <= b[2]; ++z) for (std::int64_t y = a[1]; y <= b[1]; ++y) for (std::int64_t x = a[0]; x <= b[0]; ++x) reached[std::size_t(x) + size[0] * (std::size_t(y) + std::size_t(size[1]) * std::size_t(z))] = true;
+        }
+        return reached;
+    }
     // The pieces that reach a block, in their own order.
     void Candidates(std::uint32_t at, std::vector<std::uint32_t> &to) const {
         std::int32_t p[3]; Place(at, p); const std::size_t bin = p[0] / Bin + bins[0] * (p[1] / Bin + std::size_t(bins[1]) * (p[2] / Bin)); const std::size_t from = to.size();
