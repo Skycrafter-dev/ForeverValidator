@@ -32,7 +32,7 @@ struct Drive {
     std::uint32_t fake, missing;        // (one bit a material)
     GmVec3 gravity, center; GmMat3 inertia;
     float inverseMass, mass, inverseFeedback, airZScale, cap, mostTurn, halfSpan, reverseBelow, damperRange, damperSign, inverseDamper, inverseSlip, inverseGrounded;
-    GmBoxAligned waterBox; float waterHeight;
+    GmBoxAligned waterBox; float waterHeight, waterNear; std::uint32_t diagonal;   // (diagonal: the inertia has +0 everywhere else)
     float waterFrom[2], waterPerCell[2], waterAbove; std::uint32_t waterCells[2], waterAt, waterOutside, waterPlain;   // (plain 0: InWater asks the general way)
     struct Fake { float period[2], speed, most; } fakes[8]; float fakeMass[4]; Answer answer;   // (a row for each material with a bit in 'fake')
     std::uint64_t fakeAt;               // the texture's address (CoreConfiguration)
@@ -96,6 +96,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     if (!usual(d.damperRange) || !usual(g.slipRatioScale) || !usual(t.bodyAirResponse.groundedSolidFeedback1) || !usual(t.visual.wheelSpeedBase) || !usual(p.mass) || !(d.cap < 1.0e9f) ||
         !(t.visual.wheelSpeedScale < 1.0e9f) || !usual(t.suspension.wheelRestDamperAbsorb) || !usual(t.suspension.wheelAbsorbFollowCoef) || !(g.currentForceTorqueMin == 0.0f || usual(g.currentForceTorqueMin)) || !(d.mostTurn > 1.0e-5f && d.mostTurn < 1.0e9f)) return false;
     d.waterBox = v.water.boxLocal; d.waterHeight = h.water.present ? h.water.surfaceHeight : -INFINITY;
+    { const auto &m = d.inertia; const float rest[6] = {m.basisX.y, m.basisX.z, m.basisY.x, m.basisY.z, m.basisZ.x, m.basisZ.y}; static const float none[6] = {}; d.diagonal = std::memcmp(rest, none, sizeof none) == 0 ? 1u : 0u; }
     if (!(d.cap > 0.0f)) return false;
     const auto *wheels = reinterpret_cast<const VehicleWheelDefinition *>(&h.wheels.wheels);
     for (std::uint32_t i = 0u; i < 4u; ++i) if ((wheels[i].axle == VehicleWheelAxle::Front) != (i < 2u) || !wheels[i].killsLateralSpeedOnContact) return false;
@@ -166,6 +167,10 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
         const std::uint64_t all = static_cast<std::uint64_t>(w.dimensions.x) * w.dimensions.y;
         if (all > cells.count) d.waterPlain = 0u; else for (std::uint64_t i = 0u; i < all && !any; ++i) any = reinterpret_cast<const std::uint8_t *>(base + cells.offset)[i] == 1u;
         if (!any && d.waterPlain != 0u) d.waterHeight = -INFINITY;   // (none on this map)
+    }
+    {   // (a car whose place is above this is out of the water however it stands)
+        const GmVec3 &c = d.waterBox.center, &e = d.waterBox.halfExtents;
+        d.waterNear = d.waterHeight + (std::fabs(c.x) + std::fabs(c.y) + std::fabs(c.z) + std::fabs(e.x) + std::fabs(e.y) + std::fabs(e.z)) * 1.001f + 2.0f;
     }
     d.covered = 1u;
     return true;
@@ -470,16 +475,17 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     bool boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
     const bool forced = v.controls.forcedLowSpeedFriction, both = !forced && gateA > Threshold && gateB > Threshold;
     GmVec3 speed = toCar(linear);
+    const std::uint32_t touched = (flags[0] & 1u) << (flags[0] >> 8u & 31u) | (flags[1] & 1u) << (flags[1] >> 8u & 31u) | (flags[2] & 1u) << (flags[2] >> 8u & 31u) | (flags[3] & 1u) << (flags[3] >> 8u & 31u);   // (the materials under the wheels)
     bool strange = false;   // a number that the short divisions and roots are not made for: this tick is the present kernel's
     {
         // Is it a car in no special state? (a material without numbers: the general way finds it, and says so)
-        const auto &box = car.waterBox;
-        const float middle = bx.y * box.center.x + by.y * box.center.y + bz.y * box.center.z + position.y;
-        const float half = fabsf(fabsf(bx.y) * box.halfExtents.x + fabsf(by.y) * box.halfExtents.y + fabsf(bz.y) * box.halfExtents.z);
-        std::uint32_t odd = 0u;
-        const bool wet = car.waterHeight > middle - half && InWater(car, state, whole, bx.x * box.center.x + by.x * box.center.y + bz.x * box.center.z + position.x, bx.z * box.center.x + by.z * box.center.y + bz.z * box.center.z + position.z, middle + half);
-#pragma unroll
-        for (std::uint32_t i = 0u; i < 4u; ++i) { const std::uint32_t id = flags[i] >> 8u & 0xffu; odd |= (i == 0u ? 1u : flags[i] & 1u) & (id > 31u ? 1u : car.missing >> (id & 31u)); }
+        const bool wet = car.waterNear > position.y && [&] {
+            const auto &box = car.waterBox;
+            const float middle = bx.y * box.center.x + by.y * box.center.y + bz.y * box.center.z + position.y;
+            const float half = fabsf(fabsf(bx.y) * box.halfExtents.x + fabsf(by.y) * box.halfExtents.y + fabsf(bz.y) * box.halfExtents.z);
+            return car.waterHeight > middle - half && InWater(car, state, whole, bx.x * box.center.x + by.x * box.center.y + bz.x * box.center.z + position.x, bx.z * box.center.x + by.z * box.center.y + bz.z * box.center.z + position.z, middle + half);
+        }();
+        const std::uint32_t odd = ((touched | 1u << (flags[0] >> 8u & 31u)) & car.missing) | ((flags[0] | flags[1] | flags[2] | flags[3]) & 0xe000u);   // (the first wheel's counts without a contact too; none is above 31)
         const float most = fmaxf(fmaxf(fmaxf(fabsf(linear.x), fabsf(linear.y)), fabsf(linear.z)), fmaxf(fmaxf(fabsf(angular.x), fabsf(angular.y)), fabsf(angular.z)));   // (a NaN: the sum says so)
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = car.covered != 0u && v.mobil.physicsUpdatesEnabled && !v.integration.speedBlocked && !v.integration.speedBlockedSecondary && v.integration.updateWheelVisuals && v.integration.integrateWheels &&
@@ -532,7 +538,6 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             if (moved) { current.linearSpeed = linear; current.angularSpeed = angular; speed = toCar(linear); strange = strange || Faint(speed.x) || Faint(speed.z) || !(fabsf(speed.x) + fabsf(speed.y) + fabsf(speed.z) < 1.0e8f); }
         }
     }
-    const std::uint32_t touched = (flags[0] & 1u) << (flags[0] >> 8u & 31u) | (flags[1] & 1u) << (flags[1] >> 8u & 31u) | (flags[2] & 1u) << (flags[2] >> 8u & 31u) | (flags[3] & 1u) << (flags[3] >> 8u & 31u);   // (the materials under the wheels)
     const std::uint32_t contacts = (flags[0] & 1u) + (flags[1] & 1u) + (flags[2] & 1u) + (flags[3] & 1u);
     const bool ground = contacts != 0u;
     const bool circles = phase == CSceneVehicleCarBurnoutPhase_CircularDrift;
@@ -662,9 +667,9 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             const GmVec3 p = place(point), r = {p.x - center.x, p.y - center.y, p.z - center.z};
             torque = {torque.x + (r.y * w.z - r.z * w.y), torque.y + (r.z * w.x - r.x * w.z), torque.z + (r.x * w.y - r.y * w.x)};
         };
-        // a push or turn along one axis: what the other two products leave is a zero, whose sign alone counts
-        const GmVec3 onlyY = {bx.x * 0.0f + bz.x * 0.0f, bx.y * 0.0f + bz.y * 0.0f, bx.z * 0.0f + bz.z * 0.0f};
-        const auto alongY = [&](float y) -> GmVec3 { return {by.x * y + onlyY.x, by.y * y + onlyY.y, by.z * y + onlyY.z}; };
+        // A push or turn along one axis. What the other two products would add is a zero, whose sign alone could count, and only in a sum that is itself a zero: the force
+        // is never -0 (it begins with '+ 0.0f', and only two -0 add up to one); for the torque it is looked at below.
+        const auto alongY = [&](float y) -> GmVec3 { return {by.x * y, by.y * y, by.z * y}; };
         const auto twist = [&](const GmVec3 &w) { torque = {torque.x + w.x, w.y + torque.y, w.z + torque.z}; };
         const float brakes = gateB > Threshold ? drive.lowSpeedBSlippingGripScale : 1.0f;
         AtWheel next = look(0u);
@@ -688,15 +693,18 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             }
             GmVec3 side = {normal.y, -normal.x, 0.0f};
             {
-                const float squared = side.x * side.x + side.y * side.y + 0.0f;
+                const float squared = side.x * side.x + side.y * side.y;
                 const bool longs = squared > 1.0e-10f;
                 const float inverse = quick::InverseRoot(longs ? squared : 1.0f);
                 side.x = longs ? side.x * inverse : 1.0f; side.y = longs ? side.y * inverse : 0.0f;
             }
-            if (i < 2u) side = {wheelTurn.cosine * side.x, wheelTurn.cosine * side.y, -wheelTurn.sine + wheelTurn.cosine * 0.0f};
+            if (i < 2u) side = {wheelTurn.cosine * side.x, wheelTurn.cosine * side.y, -wheelTurn.sine};   // (without '+ cosine * 0': the sign of a zero in a push)
             const GmVec3 lever = {touched.x - car.center.x, touched.y - car.center.y, touched.z - car.center.z};
-            twist(toWorld({-(lever.y * answer.z - lever.z * answer.y) * drive.currentTorqueXScale, 0.0f, -(lever.x * answer.y - lever.y * answer.x) * drive.currentTorqueZScale}));
-            if (spinning) twist(toWorld({On<6u>(car.burnout, kmh), 0.0f, 0.0f}));
+            {
+                const float about = -(lever.y * answer.z - lever.z * answer.y) * drive.currentTorqueXScale, along = -(lever.x * answer.y - lever.y * answer.x) * drive.currentTorqueZScale;
+                twist({bx.x * about + bz.x * along, bx.y * about + bz.y * along, bx.z * about + bz.z * along});
+            }
+            if (spinning) { const float about = On<6u>(car.burnout, kmh); twist({bx.x * about, bx.y * about, bx.z * about}); }
             const float damper = On<4u>(car.damper, quick::DivideBy((absorbed - spring.damperModulationMinAbsorb) * car.damperSign, car.damperRange, car.inverseDamper));
             const bool slipping = (slips >> i & 1u) != 0u;
             const float maximum = car.blend[what >> 1u & 31u][3] * slope.x * mostGrip * (slipping ? drive.slippingSideFrictionScale : 1.0f) * (slipping ? brakes : 1.0f) * damper;
@@ -730,8 +738,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         if (gateA < Threshold && gateB < Threshold) reverse = !(speed.z > 0.0f || fabsf(speed.z) < 2.0f);
         if ((speed.z > 0.0f && boosted) || phase != CSceneVehicleCarBurnoutPhase_Inactive) reverse = false;
         v.engine.useLowSpeedGateB = reverse;
-        const GmVec3 onlyZ = {by.x * 0.0f + bx.x * 0.0f, bx.y * 0.0f + by.y * 0.0f, bx.z * 0.0f + by.z * 0.0f};
-        const auto alongZ = [&](float z) -> GmVec3 { return {onlyZ.x + bz.x * z, onlyZ.y + bz.y * z, onlyZ.z + bz.z * z}; };
+        const auto alongZ = [&](float z) -> GmVec3 { return {bz.x * z, bz.y * z, bz.z * z}; };
         twist(alongZ(-cfor::SignNonNegative(speed.x) * On<5u>(car.rollover, quick::Divide(speed.x * speed.x, fabsf(speed.z) + 1.0f) * 3.6f)));
         const float ramp = [&]() -> float {   // SteerAssistRamp
             const float fast = quick::Root(fmaxf(speed.x * speed.x + speed.y * speed.y + speed.z * speed.z, 1.0e-20f));
@@ -760,6 +767,15 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             twist(first); twist(second);
             const GmVec3 rear = alongY(sideTorque(-car.halfSpan) * -car.halfSpan);
             twist(rear); twist(rear);
+        }
+        if (torque.x == 0.0f || torque.y == 0.0f || torque.z == 0.0f) {   // (rare) the zeros left out above: turns along the car's up and ahead have added one with the sign of each axis' part
+            const float turning = -configuration->zoneAngularDampingCoefficient * angularDamping;
+            const auto sign = [&](float &sum, float first, float x, float y, float z) {
+                if (sum != 0.0f) return;
+                if ((__float_as_uint(first) & __float_as_uint(x) & __float_as_uint(y) & __float_as_uint(z)) >> 31u != 0u) strange = true;   // (-0 if all the others were -0 too)
+                else sum = 0.0f;
+            };
+            sign(torque.x, angular.x * turning, bx.x, by.x, bz.x); sign(torque.y, angular.y * turning, bx.y, by.y, bz.y); sign(torque.z, angular.z * turning, bx.z, by.z, bz.z);
         }
         if (sideSlips) v.slipMemory.lastTick = tick;
         float mix = 1.0f;
@@ -882,7 +898,11 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             after = {after.x * scale, scale * after.y, scale * after.z};
         }
         current.angularSpeed = after;
-        current.inverseInertiaWorld = cdyn::detail::Compose(cdyn::detail::Compose(cdyn::detail::Transpose(turned), car.inertia), turned);
+        // Compose(Compose(Transpose(turned), car.inertia), turned), for an inertia that has only its diagonal: the products with zeros count only where a sum is one
+        const auto line = [&](float x, float y, float z) { return cdyn::detail::Transform(turned, {x * car.inertia.basisX.x, y * car.inertia.basisY.y, z * car.inertia.basisZ.z}); };
+        GmMat3 inertia = {line(turned.basisX.x, turned.basisY.x, turned.basisZ.x), line(turned.basisX.y, turned.basisY.y, turned.basisZ.y), line(turned.basisX.z, turned.basisY.z, turned.basisZ.z)};
+        if (inertia.basisX.y == 0.0f || inertia.basisX.z == 0.0f || inertia.basisY.z == 0.0f || car.diagonal == 0u) inertia = cdyn::detail::Compose(cdyn::detail::Compose(cdyn::detail::Transpose(turned), car.inertia), turned);
+        current.inverseInertiaWorld = inertia;
     }
     return !strange;
 }
