@@ -92,9 +92,10 @@ __device__ __forceinline__ void Impulse(Moving &moving, const GmMat3 &rotation, 
 
 // (the wheels' normals that the car's last contacts left, and these ones did not begin anew)
 template <typename State>
-__device__ __noinline__ void ForgetNormals(State &state, std::uint32_t which) { for (std::uint32_t i = 0u; i < 4u; ++i) if ((which >> i & 1u) != 0u) state.vehicle.wheels.values[i].realTime.accumulatedContactNormal = {}; }
-template <typename State>
-__device__ __noinline__ std::uint32_t OnTurbos(const State &state) { std::uint32_t r = 0u; for (std::uint32_t i = 0u; i < 4u; ++i) r |= cresp::TurnsOnTurbo(static_cast<std::uint32_t>(state.vehicle.wheels.values[i].realTime.contactMaterial)) ? 1u << i : 0u; return r; }
+__device__ __forceinline__ void ForgetNormals(State &state, std::uint32_t which) {
+#pragma unroll
+    for (std::uint32_t i = 0u; i < 4u; ++i) if ((which >> i & 1u) != 0u) state.vehicle.wheels.values[i].realTime.accumulatedContactNormal = {};
+}
 
 // The car's contacts one after another. false: the present kernel makes this tick (none of its changes counts then).
 template <typename State, typename Its>
@@ -113,7 +114,7 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     // One word for all that is remembered: a bit for each wheel with a normal, with any contact at all, on a turbo, with a normal of before;
     // whether there was any contact; one for the body, one that is answered, one from the side; the last wheel.
     constexpr std::uint32_t Moved = 4u, Turbos = 8u, Old = 12u, Any = 1u << 16u, Body = 1u << 17u, Answered = 1u << 18u, Sideways = 1u << 19u, Whose = 20u, Left = 1u << 24u;
-    std::uint32_t notes = (left ? 0xffu | OnTurbos(state) << Turbos | Left : 0u) | (old & 15u) << Old | 4u << Whose;
+    std::uint32_t notes = (left ? 0xffu | (old >> 5u) << Turbos | Left : 0u) | (old & 15u) << Old | 4u << Whose;
     GmVec3 atNormal{0.0f, 0.0f, 0.0f}; float atMost = 0.0f;   // (what the last wheel has now)
     bool odd = false;   // (odd: numbers that the short divisions and roots are not made for)
     Touch next = ReadBack(its.Place(0u));

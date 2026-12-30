@@ -16,7 +16,8 @@ struct CudaCarKept {
     // and physicalParameters.
     bool bodyConstants = false;
     // The search core's own (move.cuh, respond.cuh): bits 0-3, the wheels whose contact normal may be another one than zero; bit 4, the
-    // forces left the wheels as the last contacts did (a car whose speed is blocked).
+    // forces left the wheels as the last contacts did (a car whose speed is blocked);
+    // bits 5-8, those of them on a turbo.
     std::uint32_t wheels = 15u;
 };
 
