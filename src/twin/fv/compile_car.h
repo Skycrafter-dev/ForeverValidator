@@ -20,8 +20,7 @@ struct CudaHostStaticConfiguration;
 namespace tw::fv {
 
 // Fills `out`. Refuses (returns false, reason in `diag`) anything the kernel
-// does not model: a handling model other than GearedDrive (5) or, of a car that
-// triggers bring, Lateral (1), wheel force mode != 2, != 4 wheels,
+// does not model: wheel force mode != 2, != 4 wheels,
 // non-diagonal body inertia, Ball force fields, non-power-of-two fake-contact
 // periods, curves above 15 keys or unsorted. Model 6 paths that never fire for
 // StadiumCar (side-speed kill for lateralForceScale < 0, large steer angles,
@@ -30,7 +29,9 @@ bool CompileCarForceConsts(const forevervalidator::simulation::CudaHostStaticCon
                            tw::model::CarForceConsts *out, std::string *diag, std::size_t setup = 0u);
 
 // The cars that a TMUnlimiter map's clips and triggers can make (race_clip_cars.h), the original one first; none
-// without clips. A new setup of the car leaves its body and its engine's limit as they are until something updates them:
+// without clips unless `always` (a car that is not geared needs
+// the table: CarForceConsts::older). A new setup of the car leaves its body and its engine's limit as they are until
+// something updates them:
 // each combination that can come up is a car of its own.
 struct RaceClipCars {
     struct Car {

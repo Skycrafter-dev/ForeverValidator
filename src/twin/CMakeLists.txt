@@ -671,6 +671,15 @@ endif()
 add_test(NAME forevervalidator-twin-recorded-countdown COMMAND forevervalidator-twin-handoff-tests
     "${TW_REPO_ROOT}/tests/data/replays/recorded-countdown.Replay.Gbx")
 set_tests_properties(forevervalidator-twin-recorded-countdown PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
+# The seven cars and environments: the twin's car beside the exact one on the recording's inputs.
+add_executable(forevervalidator-twin-environment-tests "${TW_REPO_ROOT}/tests/twin/twin_environment_tests.cpp")
+target_link_libraries(forevervalidator-twin-environment-tests PRIVATE forevervalidator_native forevervalidator_core)
+foreach(name map-size-only stunts-late-finish tmunlimiter-04-blocks tmunlimiter-07-inverted tmunlimiter-13-map
+        tmunlimiter-13-car-size)
+    add_test(NAME forevervalidator-twin-environment-${name} COMMAND forevervalidator-twin-environment-tests
+        "${TW_REPO_ROOT}/tests/data/replays/${name}.Replay.Gbx")
+    set_tests_properties(forevervalidator-twin-environment-${name} PROPERTIES LABELS "twin" SKIP_RETURN_CODE 77 TIMEOUT 60)
+endforeach()
 set(FOREVERVALIDATOR_TWIN_TEST_PACKS "" CACHE PATH "Game pack directory for the twin asset tests")
 set(FOREVERVALIDATOR_TWIN_TEST_REPLAYS "" CACHE STRING "Replays (;-list) for the twin asset tests")
 if(FOREVERVALIDATOR_TWIN_TEST_PACKS AND FOREVERVALIDATOR_TWIN_TEST_REPLAYS)

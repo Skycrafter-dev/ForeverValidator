@@ -73,7 +73,10 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         return false;
     }
     RaceClipCars cars;
-    if (!CompileRaceClipCars(*cfg, !scene->movers.empty() || scripts != nullptr, &cars, &why)) {
+    // The forces look at how a car handles (CarForceConsts::older) only on a map with setups, which a map of another
+    // environment then is, with one.
+    const bool other = out->car.older != tw::model::kGeared;
+    if (!CompileRaceClipCars(*cfg, other || !scene->movers.empty() || scripts != nullptr, &cars, &why)) {
         if (diag) *diag = "twin car: " + why;
         return false;
     }
