@@ -143,18 +143,18 @@ __global__ inline void PlaceKernel(View v) { if (*v.again == 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane < v.lanes) v.order[atomicAdd(&v.counts[CellOf(v, lane)], 1u)] = lane;
 }
-// A batch is over when no car is left. Should a launch say so although one waits or has ticks to go, there is another launch: no attempt may be lost.
+// A batch is over when no car is left (running: how many there are, about). Should a launch say so although one waits or has ticks to go, there is another launch: no attempt may be lost.
 __global__ inline void LeftKernel(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
-    if (*running != 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
-    if (lane < lanes && (words[lane] == 0u || (words[lane] & WaitingMask) == WaitingBit)) *running = 1u;
-    if (lane == 0u && *taken < attempts) *running = 1u;
+    const std::uint32_t left = __popc(__ballot_sync(0xffffffffu, lane < lanes && (words[lane] == 0u || (words[lane] & WaitingMask) == WaitingBit)));
+    if ((threadIdx.x & 31u) == 0u && left != 0u) atomicAdd(running, left);
+    if (lane == 0u && *taken < attempts) atomicAdd(running, attempts - *taken);
 }
 static_assert(Cells / BlockSize == 1024u);
 #if defined(CORE_SAYS_SAMPLES)
 inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
-    if (*running != 0u) return cudaSuccess;
     const auto left = std::count_if(words, words + lanes, [](std::uint32_t w) { return w == 0u || (w & WaitingMask) == WaitingBit; });
+    if (*running != 0u) { *running += static_cast<std::uint32_t>(left) + (*taken < attempts ? attempts - *taken : 0u); return cudaSuccess; }
     if (left != 0 || *taken < attempts) { std::fprintf(stderr, "CORE LEFT OVER: %lld cars, %u of %u attempts begun\n", static_cast<long long>(left), *taken, attempts); *running = 1u; }
     return cudaSuccess;
 }

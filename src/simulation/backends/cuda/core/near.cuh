@@ -115,20 +115,21 @@ struct Block {
 static_assert(sizeof(Block) <= 5120u);  // (16 warps on a multiprocessor of an RTX card)
 // What the warps of a block share besides (step.cuh), behind their Blocks: where each one's hits end in the row of all, in two tables, one of this round and one of the last; the first of a warp's hits that is of the lanes from 16 on; how many contacts a warp has;
 // which ones take a part of the hits; the last round after which hits were left.
-struct Common { std::uint32_t end[2][16], half[16], touches[16], helps[2], again[2]; };
+struct Common { std::uint32_t end[2][16], half[12], touches[12], helps[2], again[2]; };
+static_assert(StepWarps <= 12u && 5120u + sizeof(Common) <= 5376u);  // (twelve blocks of one warp have room on a multiprocessor, too)
 constexpr std::uint32_t SmallBlockBytes = 3968u;   // (before Volta)
-constexpr std::uint32_t SharedBytesOf(std::uint32_t warps, bool small) { return (small ? SmallBlockBytes : 5120u) * warps + (warps != 1u ? static_cast<std::uint32_t>(sizeof(Common)) : 0u); }   // of a block of warps, for the launch
+constexpr std::uint32_t SharedBytesOf(std::uint32_t warps, bool small) { return (small ? SmallBlockBytes : 5120u) * warps + static_cast<std::uint32_t>(sizeof(Common)); }   // of a block of warps, for the launch (where StepWarps is not 1)
 constexpr std::uint32_t SharedBytes = static_cast<std::uint32_t>(sizeof(Block)) * StepWarps + (StepWarps != 1u ? static_cast<std::uint32_t>(sizeof(Common)) : 0u);
 #if defined(__CUDA_ARCH__)
 static_assert(StepWarps == 1u || SharedBytes <= SharedBytesOf(StepWarps, __CUDA_ARCH__ < 700));
 static_assert(__CUDA_ARCH__ >= 700 || SharedBytes <= 49152u);
 #endif
-__device__ __forceinline__ Common *CommonOf(Block *blocks) { return reinterpret_cast<Common *>(blocks + StepWarps); }
+__device__ __forceinline__ Common *CommonOf(Block *blocks) { return reinterpret_cast<Common *>(blocks + BlockWarps()); }
 // (before the first round: the block's threads each a word)
 __device__ __forceinline__ void ClearCommon(Block *blocks) {
     if constexpr (StepWarps != 1u) {
         std::uint32_t *const words = reinterpret_cast<std::uint32_t *>(CommonOf(blocks));
-        if (threadIdx.x < sizeof(Common) / 4u) words[threadIdx.x] = threadIdx.x < 32u && (threadIdx.x & 15u) >= StepWarps ? NoList : 0u;
+        for (std::uint32_t word = threadIdx.x; word < sizeof(Common) / 4u; word += blockDim.x) words[word] = word < 32u && (word & 15u) >= StepWarps ? NoList : 0u;
         __syncthreads();
     }
 }

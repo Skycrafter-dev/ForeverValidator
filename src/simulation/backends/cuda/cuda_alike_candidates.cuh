@@ -213,13 +213,13 @@ struct AlikeCandidates {
     }
 };
 
-__global__ void ReadCandidateControlsKernel(AlikeCandidates alike) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void ReadCandidateControlsKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot < alike.candidateCount && alike.activeCandidates[slot]) alike.Read(slot);
 }
 
-__global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike) {
-    const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void JoinAlikeCandidatesKernel(AlikeCandidates alike, std::uint32_t firstSlot) {
+    const std::uint32_t slot = firstSlot + blockIdx.x * blockDim.x + threadIdx.x;
     if (slot < alike.candidateCount) alike.Join(slot);
 }
 

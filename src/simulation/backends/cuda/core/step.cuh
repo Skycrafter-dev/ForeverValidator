@@ -13,9 +13,11 @@
 #endif
 namespace nearlist {
 constexpr std::uint32_t StepWarps = FOREVERVALIDATOR_CORE_STEP;   // of a block
+// (at the most: with few cars it is launched in blocks of one warp, for which the meetings cost nothing: meetings pay when the card is full)
+__device__ __forceinline__ std::uint32_t BlockWarps() { return StepWarps == 1u ? 1u : blockDim.x >> 5u; }
 // The car's place in its warp, the warp's number in the launch, a barrier of the warp (that makes its shared memory good for all of it).
 __device__ __forceinline__ std::uint32_t WarpLane() { return StepWarps == 1u ? threadIdx.x : threadIdx.x & 31u; }
-__device__ __forceinline__ std::uint32_t WarpAt() { return StepWarps == 1u ? blockIdx.x : blockIdx.x * StepWarps + (threadIdx.x >> 5u); }
+__device__ __forceinline__ std::uint32_t WarpAt() { return StepWarps == 1u ? blockIdx.x : blockIdx.x * BlockWarps() + (threadIdx.x >> 5u); }
 __device__ __forceinline__ void SyncWarp() { if constexpr (StepWarps == 1u) __syncthreads(); else __syncwarp(); }
 // The rounds of a block's warps. All that still go come to every meeting; one that has no more cars meets until all are there (Rest).
 struct Steps {
