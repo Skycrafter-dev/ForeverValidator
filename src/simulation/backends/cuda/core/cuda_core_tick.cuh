@@ -143,9 +143,7 @@ struct Lane {
         } else {
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
-        asm volatile("" ::: "memory");   // (the car's place is read again here rather than kept: it would be stored elsewhere in the meantime)
-        const float itsY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
-        search.Publish(mine, {state.body.current.rotation, state.body.current.position}, itsY);
+        search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
@@ -197,21 +195,22 @@ struct Lane {
         const race_scripts::NoRaceScripts scripts{};
 #endif
         auto &body = state.body;
-        if (left != 0u && held == 0u) {
+        const bool goes = left != 0u && held == 0u;   // (asked within the forces and the response, so that the warp's lanes part at one place there and not at two)
+        {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
+            const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
-                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole);
+            const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
+                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
 #else
-            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u);
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, nullptr, nullptr, goes);
 #endif
-            first = 0u;
+            first = goes ? 0u : first;
             if (!moved) {
                 left = 0u; has = 0u; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
-                look(state);
+                if (goes) look(state);
             }
         }
         __syncthreads();
@@ -241,21 +240,24 @@ struct Lane {
                 }
             }
 #endif
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_WIDE)
+        if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
+        // (a finish: the present kernel keeps what its refinement needs)
+        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+#else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
-#elif defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+#else   // (race clips change the car's numbers: from the car as it is)
             const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
-#else
-            const nl::Answer &its = answer;
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
         }
+#endif
         __syncwarp();
         if (answers && left != 0u) {
-            dynamics::PostCollision<true>(body, touches);
             --left;
             if (left == 0u) {   // the tick ends
                 if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<Seen>(state, Own(configuration));
