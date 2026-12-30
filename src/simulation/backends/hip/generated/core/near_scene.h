@@ -1,0 +1,353 @@
+// Generated from src/simulation/backends/cuda/core/near_scene.h by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
+// The still scene for the search core: wide trees over the surfaces and over each mesh's triangles, made on the host when a session starts.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <set>
+#include <vector>
+#include "simulation/backends/hip/generated/hip_scene_storage.h"
+#include "simulation/backends/hip/generated/hip_static_configuration.h"
+namespace nearlist {
+using namespace forevervalidator::simulation;
+// The wide core (hip_search_core_wide.cu) drives any car, the other one the Stadium car's shapes alone: eight ellipsoids in the body's own space.
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+constexpr bool AnyCar = true;
+#else
+constexpr bool AnyCar = false;
+#endif
+constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0x07ffffffu, SiteShift = 27u;   // (a region's number, below 32, above a surface's)
+// Eight boxes. child: a node; in a mesh's tree LeafBit | a Piece's number, counted from where the nodes begin, too; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
+struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
+static_assert(sizeof(Node) == 256u);
+// What the sieve wants of a triangle, or of two in one plane (PairUp), in the mesh's space: the corners 0, 1, 2 and 0, 2, 3 (of one alone the last is the first), the cells of both (second: NoNode for none), and what does not change with the
+// place, two numbers in a word (upper halves of floats, rounded up): thin: how far the triangle's normal turns by rounding, by its far end, and by its corners; bends: how far the second one's normal is from the first one's, and the mesh's own from both.
+// They are among the nodes, four in the place of one, behind the tree that they belong to.
+struct alignas(16) Piece { GmVec3 corners[4]; std::uint32_t cell, second, thin, bends; };
+static_assert(sizeof(Piece) == 64u);
+// A shape of the car in the car's space. A wheel's height comes from the candidate.
+struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
+// The shapes for the sieve: the four wheels in the wheels' order, then the others.
+// boxes: their upper and lower sides in levels (Level), a byte a shape with its highest bit set, the wheels' word and the others': x upper, x lower, z upper, z lower; tall: the others' y, upper, lower.
+// levels: scale and begin of the upward count, over where the shapes' upper sides are, and of the downward one, over the lower sides, for x, z, the others' y and the height of a wheel (whose half is in the begins). wheel: the wheels' support across and around the axis; support: the others', xx yy zz yz.
+struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+// A place as one of 127 levels, never falling where the place rises (scale below 0: never rising); not a number: 0.
+constexpr float MostLevel = 126.0f;
+inline std::uint32_t LevelOf(float place, float scale, float begin) { const float at = std::fmaf(place, scale, begin); return static_cast<std::uint32_t>(std::fmaf(at > 0.0f ? (at < 1.0f ? at : 1.0f) : 0.0f, MostLevel, 8388608.0f) - 8388608.0f); }
+struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+// What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
+// first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
+// curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
+struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint32_t curves; const void *configuration; };
+// Where race clips give the car other shapes: the car of each of its sets of numbers.
+struct Kind { Car car; AnyShapes any; };
+struct Ground;
+struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
+struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
+
+struct Item { float low[3], high[3]; std::uint32_t child, surface; };
+inline std::uint32_t Build(std::vector<Item> &items, std::size_t from, std::size_t to, std::vector<Node> &nodes) {
+    // up to eight parts, always the one with the most in it is halved along its centers' longest side
+    struct Part { std::size_t from, to; };
+    std::vector<Part> parts{{from, to}};
+    while (parts.size() < 8u) {
+        std::size_t most = 0u;
+        for (std::size_t i = 1u; i < parts.size(); ++i) if (parts[i].to - parts[i].from > parts[most].to - parts[most].from) most = i;
+        Part p = parts[most];
+        if (p.to - p.from < 2u) break;
+        float low[3], high[3];
+        for (int a = 0; a < 3; ++a) { low[a] = 1e30f; high[a] = -1e30f; }
+        for (std::size_t i = p.from; i < p.to; ++i) for (int a = 0; a < 3; ++a) { const float c = items[i].low[a] + items[i].high[a]; low[a] = std::min(low[a], c); high[a] = std::max(high[a], c); }
+        int axis = 0;
+        for (int a = 1; a < 3; ++a) if (high[a] - low[a] > high[axis] - low[axis]) axis = a;
+        const std::size_t middle = (p.from + p.to) / 2u;
+        std::nth_element(items.begin() + p.from, items.begin() + middle, items.begin() + p.to, [axis](const Item &l, const Item &r) {
+            const float a = l.low[axis] + l.high[axis], b = r.low[axis] + r.high[axis]; return a != b ? a < b : (l.child != r.child ? l.child < r.child : l.surface < r.surface); });
+        parts[most] = {p.from, middle}; parts.push_back({middle, p.to});
+    }
+    const std::uint32_t at = static_cast<std::uint32_t>(nodes.size());
+    nodes.emplace_back();
+    Node node;
+    for (int k = 0; k < 8; ++k) {
+        float *f[6] = {node.lowX, node.lowY, node.lowZ, node.highX, node.highY, node.highZ};
+        float low[3] = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()}, high[3] = {-low[0], -low[0], -low[0]};
+        node.child[k] = NoNode; node.surface[k] = NoSurface;
+        if (k < static_cast<int>(parts.size()) && parts[k].to > parts[k].from) {
+            for (std::size_t i = parts[k].from; i < parts[k].to; ++i) for (int a = 0; a < 3; ++a) { low[a] = std::min(low[a], items[i].low[a]); high[a] = std::max(high[a], items[i].high[a]); }
+            if (parts[k].to - parts[k].from == 1u) { node.child[k] = items[parts[k].from].child; node.surface[k] = items[parts[k].from].surface; }
+            else node.child[k] = Build(items, parts[k].from, parts[k].to, nodes);
+        }
+        for (int a = 0; a < 3; ++a) { f[a][k] = low[a]; f[3 + a][k] = high[a]; }
+    }
+    nodes[at] = node;
+    return at;
+}
+inline Piece MakePiece(const HipSceneMeshLeaf *leaves, const HipSceneMeshLeafNormal *normals, std::uint32_t normalCount, std::uint32_t cell, std::uint32_t partner) {
+    const bool two = partner != NoNode;
+    const std::uint32_t second = two ? partner & NoSurface : NoNode;
+    Piece piece;
+    double tilt = 0.0, sides = 0.0, unit[2][3] = {}, off = 0.0;
+    const auto look = [&](const GmVec3 &p, const GmVec3 &q, const GmVec3 &r, double (&n)[3]) {
+        const double a[3] = {double(q.x) - p.x, double(q.y) - p.y, double(q.z) - p.z}, b[3] = {double(r.x) - p.x, double(r.y) - p.y, double(r.z) - p.z};
+        const double c[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}, size = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        const double l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), m = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        const double per = size > 1.0e-12 ? 1.0 / size : 1.0e30;
+        for (int k = 0; k < 3; ++k) n[k] = c[k] * per;
+        tilt = std::max(tilt, l * m * per); sides = std::max(sides, 2.0 * (l + m) * per);
+    };
+    for (std::uint32_t half = 0u; half < (two ? 2u : 1u); ++half) {
+        const std::uint32_t its = half == 0u ? cell : second;
+        const GmVec3 *const v = leaves[its].vertices;
+        const std::uint32_t begins = !two ? 0u : half == 0u ? ((partner >> 27u & 3u) + 1u) % 3u : partner >> 29u & 3u;
+        if (half == 0u) { for (std::uint32_t k = 0u; k < 4u; ++k) piece.corners[k] = v[(begins + k) % 3u]; if (two) look(piece.corners[0], piece.corners[1], piece.corners[2], unit[0]); }
+        else piece.corners[3] = v[(begins + 2u) % 3u];
+        look(v[0], v[1], v[2], unit[half]);
+        if (its < normalCount) { const GmVec3 &n = normals[its].normal; off = std::max(off, std::fabs(n.x - unit[half][0]) + std::fabs(n.y - unit[half][1]) + std::fabs(n.z - unit[half][2])); }
+        else off = 1.0e30;
+    }
+    const double bend = two ? std::fabs(unit[0][0] - unit[1][0]) + std::fabs(unit[0][1] - unit[1][1]) + std::fabs(unit[0][2] - unit[1][2]) : 0.0;
+    const auto halves = [](double a, double b) {   // (1.001: what the rotation's own rounding does to the lengths; 1.75: the root of 3, of a sum of parts after a rotation)
+        std::uint32_t word = 0u;
+        for (const double v : {a, b}) { const float f = v < 1.0e30 ? static_cast<float>(v) : 1.0e30f; std::uint32_t bits; std::memcpy(&bits, &f, 4u); word = word << 16u | (bits + 0xffffu) >> 16u; }
+        return word;
+    };
+    piece.cell = cell; piece.second = second; piece.thin = halves(tilt * 1.001, sides * 1.001); piece.bends = halves(bend * 1.75 + (two ? 1.0e-6 : 0.0), off * 1.75 + 1.0e-6);
+    return piece;
+}
+inline Item Boxed(const GmBoxAligned &b, std::uint32_t child, std::uint32_t surface) {
+    Item r; const float *c = &b.center.x, *h = &b.halfExtents.x;
+    for (int a = 0; a < 3; ++a) { r.low[a] = std::nextafterf(c[a] - h[a], -1e30f); r.high[a] = std::nextafterf(c[a] + h[a], 1e30f); }
+    r.child = child; r.surface = surface; return r;
+}
+// Flat pieces: two triangles of a mesh with a common side, the same way round and in one plane. The sieve asks for both at once. partner, by cell: NoNode; Taken: the second one of a piece, which has no place of its own
+// in the tree; else the second one's cell | i << 27 | j << 29: the first one's side from its corner i on is the second one's from its corner j on, the other way.
+constexpr std::uint32_t Taken = 0xfffffffeu;
+inline std::vector<std::uint32_t> PairUp(const HipSceneMeshLeaf *leaves, const HipSceneMeshCell *cells, std::uint32_t first, std::uint32_t count) {
+    std::vector<std::uint32_t> partner(count, NoNode);
+#ifndef NEAR_NO_PIECES
+    struct Side { float at[6]; std::uint32_t cell, k; };
+    struct Pair { double saves; std::uint32_t a, i, b, j; };
+    std::vector<Side> sides;
+    std::vector<double> normals(3u * std::size_t(count), 0.0);
+    for (std::uint32_t c = 0u; c < count; ++c) if (cells[first + c].hasTriangle) {
+        const GmVec3 *const v = leaves[first + c].vertices;
+        const double a[3] = {double(v[1].x) - v[0].x, double(v[1].y) - v[0].y, double(v[1].z) - v[0].z}, b[3] = {double(v[2].x) - v[0].x, double(v[2].y) - v[0].y, double(v[2].z) - v[0].z};
+        const double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}, size = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(size > 1.0e-6)) continue;
+        for (int x = 0; x < 3; ++x) normals[3u * c + x] = n[x] / size;
+        for (std::uint32_t k = 0u; k < 3u; ++k) { const GmVec3 &p = v[k], &q = v[(k + 1u) % 3u]; sides.push_back({{p.x, p.y, p.z, q.x, q.y, q.z}, c, k}); }
+    }
+    const auto before = [](const Side &l, const Side &r) { return std::lexicographical_compare(l.at, l.at + 6, r.at, r.at + 6); };
+    std::stable_sort(sides.begin(), sides.end(), before);
+    // How often a car's box meets one: about by the volume of both together.
+    const auto meets = [](const GmBoxAligned &l, const GmBoxAligned &r) {
+        const auto along = [](float a, float ha, float b, float hb, double car) { return std::max(double(a) + ha, double(b) + hb) - std::min(double(a) - ha, double(b) - hb) + car; };
+        return along(l.center.x, l.halfExtents.x, r.center.x, r.halfExtents.x, 3.0) * along(l.center.y, l.halfExtents.y, r.center.y, r.halfExtents.y, 1.5) * along(l.center.z, l.halfExtents.z, r.center.z, r.halfExtents.z, 3.0);
+    };
+    std::vector<Pair> pairs;
+    for (const Side &side : sides) {
+        const Side back = {{side.at[3], side.at[4], side.at[5], side.at[0], side.at[1], side.at[2]}, 0u, 0u};
+        for (auto it = std::lower_bound(sides.begin(), sides.end(), back, before); it != sides.end() && !before(back, *it); ++it) {
+            if (it->cell <= side.cell) continue;
+            const double *const m = &normals[3u * side.cell], *const n = &normals[3u * it->cell];
+            if (std::fabs(m[0] - n[0]) + std::fabs(m[1] - n[1]) + std::fabs(m[2] - n[2]) > 2.0e-5) continue;
+            const GmBoxAligned &a = cells[first + side.cell].bounds, &b = cells[first + it->cell].bounds;
+            const double saves = meets(a, a) + meets(b, b) - meets(a, b);
+            if (saves > 0.0) pairs.push_back({saves, side.cell, side.k, it->cell, it->k});
+        }
+    }
+    std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &l, const Pair &r) { return l.saves > r.saves; });
+    for (const Pair &p : pairs) if (partner[p.a] == NoNode && partner[p.b] == NoNode) { partner[p.a] = (first + p.b) | p.i << 27u | p.j << 29u; partner[p.b] = Taken; }
+#endif
+    return partner;
+}
+// skewed: whether a surface is turned by what is no rotation, which only the wide core knows what to do with (null: such a scene is refused).
+inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
+    Built out;
+    const auto *base = static_cast<const std::byte *>(packed);
+    const auto &h = *static_cast<const HipPackedSceneHeader *>(packed);
+    const auto bad = [&](const char *why) { out.good = false; out.why = why; return out; };
+    const auto *surfaces = reinterpret_cast<const HipSceneSurface *>(base + h.surfaces.offset);
+    const auto *walk = reinterpret_cast<const HipSceneAccelerationCell *>(base + h.accelerationCells.offset);
+    const auto *cells = reinterpret_cast<const HipSceneMeshCell *>(base + h.meshCells.offset);
+    const auto *leaves = reinterpret_cast<const HipSceneMeshLeaf *>(base + h.meshLeaves.offset);
+    const auto *places = reinterpret_cast<const HipSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+    const auto *normals = reinterpret_cast<const HipSceneMeshLeafNormal *>(base + h.meshLeafNormals.offset);
+    if (h.meshCells.count >= 1u << 27u) return bad("too many triangles");
+    if (h.movers.count != 0u) return bad("moving blocks");
+    if (h.surfaces.count >= NoSurface) return bad("too many surfaces");
+    out.order.assign(h.surfaces.count, 0u);
+    for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) for (std::uint32_t v : {surfaces[i].firstMaterial, surfaces[i].materialCount, 0u, 0u}) out.ground.push_back(v);
+    std::map<std::uint32_t, std::uint32_t> roots;
+    std::vector<Item> top;
+    std::uint64_t order = 0u;
+    std::set<std::uint32_t> seen;
+    for (std::uint32_t group : {1u, 3u, 4u}) {
+        const auto range = h.accelerationGroups[group - 1u];
+        if (range.cellCount <= 1u) continue;
+        for (std::uint32_t i = 0u; i < range.cellCount; ++i) {
+            const auto &cell = walk[range.firstCell + i];
+            if (cell.surfaceIndex >= h.surfaces.count) continue;
+            const auto &s = surfaces[cell.surfaceIndex];
+            if (s.type != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Mesh)) return bad("a surface that is no mesh");
+            // a place that is no rigid motion?
+            const auto &w = places[cell.surfaceIndex].localToWorld.rotation, &m = places[cell.surfaceIndex].worldToLocal.rotation;
+            const float *a = &w.basisX.x, *b = &m.basisX.x;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1.9e-6f) { if (skewed == nullptr) return bad("a surface whose place is not rigid"); *skewed = true; } }
+            if (!seen.insert(cell.surfaceIndex).second) return bad("a surface twice");
+            out.order[cell.surfaceIndex] = static_cast<std::uint32_t>(++order) - s.firstOctreeCell; order += s.octreeCellCount;
+            auto found = roots.find(s.firstOctreeCell);
+            if (found == roots.end()) {
+                std::vector<Item> items;
+                const std::vector<std::uint32_t> partner = PairUp(leaves, cells, s.firstOctreeCell, s.octreeCellCount);
+                for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (cells[s.firstOctreeCell + k].hasTriangle && partner[k] != Taken) {
+                    Item item = Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | k, NoSurface);
+                    if (partner[k] != NoNode) {
+                        const Item other = Boxed(cells[partner[k] & NoSurface].bounds, 0u, 0u);
+                        for (int a = 0; a < 3; ++a) { item.low[a] = std::min(item.low[a], other.low[a]); item.high[a] = std::max(item.high[a], other.high[a]); }
+                    }
+                    items.push_back(item);
+                }
+                const std::size_t from = out.nodes.size();
+                found = roots.emplace(s.firstOctreeCell, items.empty() ? NoNode : Build(items, 0u, items.size(), out.nodes)).first;
+                // The pieces in the tree's order, four in a node's place.
+                const std::size_t to = out.nodes.size();
+                std::uint32_t number = static_cast<std::uint32_t>(to) * 4u;
+                if (to >= 1u << 28u) return bad("too many triangles");
+                for (std::size_t n = from; n < to; ++n) for (int k = 0; k < 8; ++k) {
+                    const std::uint32_t child = out.nodes[n].child[k];
+                    if (child == NoNode || (child & LeafBit) == 0u) continue;
+                    const std::uint32_t own = child & ~LeafBit;
+                    const Piece piece = MakePiece(leaves, normals, h.meshLeafNormals.count, s.firstOctreeCell + own, partner[own]);
+                    if (number % 4u == 0u) { out.nodes.emplace_back(); std::memset(static_cast<void *>(&out.nodes.back()), 0, sizeof(Node)); }
+                    std::memcpy(reinterpret_cast<std::byte *>(&out.nodes.back()) + number % 4u * sizeof(Piece), &piece, sizeof piece);
+                    out.nodes[n].child[k] = LeafBit | number++;
+                }
+            }
+            if (found->second != NoNode) top.push_back(Boxed(cell.bounds, found->second, cell.surfaceIndex));
+        }
+    }
+    if (order >= 1u << 27u) return bad("too many triangles");
+    for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) out.ground[4u * i + 2u] = out.order[i];
+    if (!top.empty()) out.root = Build(top, 0u, top.size(), out.nodes);
+    return out;
+}
+// 'any': not only the Stadium car.
+inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullptr) {
+    const auto &h = *static_cast<const HipPackedStaticConfigurationHeader *>(configuration);
+    const auto *shapes = reinterpret_cast<const HipVehicleCollisionShape *>(static_cast<const std::byte *>(configuration) + h.collisionShapes.offset);
+    const std::uint32_t count = h.collisionShapes.count;
+    if (any == nullptr ? count != 8u : count < 4u || count > 8u) return false;
+    if (any != nullptr) std::memset(static_cast<void *>(any), 0, sizeof *any);
+    float reach = 0.0f, flatness = 1.0f;
+    for (int a = 0; a < 3; ++a) { car.low[a] = 1e30f; car.high[a] = -1e30f; }
+    car.wheelHalf = 0.0f;
+    for (int i = 0; i < static_cast<int>(count); ++i) {
+        const auto &s = shapes[i]; Shape &o = car.shape[i];
+        GmVec3 half = s.localBounds.halfExtents;
+        if (!(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
+        const bool sphere = s.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
+        if (s.traversalOrder != static_cast<std::uint32_t>(i)) return false;
+        if (!sphere && !(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
+        if (any == nullptr) {
+            if (s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid) || (s.wheelIndex == UINT32_MAX && s.parentShapeIndex != UINT32_MAX)) return false;
+        } else {
+            if (!sphere && s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) return false;
+            if (sphere && (half.x != half.y || half.z != half.y)) return false;
+            any->local[i] = s.localPose;
+            if (sphere) any->spheres |= 1u << i;
+            if (s.wheelIndex == UINT32_MAX) for (std::uint32_t p = s.parentShapeIndex, depth = 0u; p != UINT32_MAX; p = shapes[p].parentShapeIndex) {
+                if (p >= count || shapes[p].wheelIndex != UINT32_MAX || ++depth > 4u) return false;
+                any->parents[i] = any->parents[i] << 8u | (p + 1u);
+            }
+        }
+        const GmVec3 exact = half;
+        if (sphere && half.y > 1.0f) half = {half.x * half.y, half.y * half.y, half.z * half.y};   // (so far away the exact collision still takes the end of an edge, EmitEndpointB)
+        if (s.wheelIndex != UINT32_MAX && s.wheelIndex >= 4u) return false;
+        if (s.localBounds.center.x != 0.0f || s.localBounds.center.y != 0.0f || s.localBounds.center.z != 0.0f) return false;
+        const GmIso4 pose = s.wheelIndex == UINT32_MAX ? s.bodyPose : h.wheels.wheels[s.wheelIndex].restSurfacePose;
+        const float *r = &pose.rotation.basisX.x, *t = &pose.translation.x, *e = &half.x;
+        reach = std::max(reach, std::sqrt(half.x * half.x + half.y * half.y + half.z * half.z));
+        const float least = std::min(half.x, std::min(half.y, half.z));
+        flatness = std::max(flatness, half.x * half.y * half.z / (least * least * least));
+        o.perLeast = 0.0f; o.wheel = s.wheelIndex == UINT32_MAX ? 4u : s.wheelIndex;
+        for (int a = 0; a < 9; ++a) o.axis[a] = r[a];
+        for (int a = 0; a < 3; ++a) {
+            o.center[a] = t[a]; o.perRadius[a] = 1.0f / e[a]; o.radius[a] = (&exact.x)[a]; o.perLeast = std::max(o.perLeast, o.perRadius[a]);
+            float x = r[a] * e[0], y = r[3 + a] * e[1], z = r[6 + a] * e[2];
+            o.half[a] = std::sqrt(x * x + y * y + z * z) * 1.0001f + 0.0005f;
+            if (o.wheel == 4u || a != 1) { car.low[a] = std::min(car.low[a], t[a] - o.half[a]); car.high[a] = std::max(car.high[a], t[a] + o.half[a]); }
+            else car.wheelHalf = std::max(car.wheelHalf, o.half[a]);
+            o.low[a] = t[a] - o.half[a]; o.high[a] = t[a] + o.half[a];
+        }
+        for (int k = 0; k < 6; ++k) o.support[k] = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            const float *x = r + 3 * k, m = e[k] * e[k] * 1.0002f;
+            o.support[0] += m * x[0] * x[0]; o.support[1] += m * x[1] * x[1]; o.support[2] += m * x[2] * x[2];
+            o.support[3] += 2.0f * m * x[0] * x[1]; o.support[4] += 2.0f * m * x[1] * x[2]; o.support[5] += 2.0f * m * x[2] * x[0];
+        }
+        o.material = s.wheelIndex != UINT32_MAX && h.tuning.contactResponse.singleMaterial < EPlugSurfaceMaterialId_Count ? static_cast<std::uint32_t>(h.tuning.contactResponse.singleMaterial) : s.surfaceMaterial;
+    }
+    for (std::uint32_t i = count; i < 8u; ++i) {   // (a shape that nothing ever comes near)
+        Shape &o = car.shape[i];
+        std::memset(static_cast<void *>(&o), 0, sizeof o);
+        o.center[1] = 1.0e5f; o.axis[0] = o.axis[4] = o.axis[8] = 1.0f; o.wheel = 4u; o.perLeast = 1.0f;
+        for (int a = 0; a < 3; ++a) { o.perRadius[a] = 1.0f; o.radius[a] = 1.0e-3f; }
+    }
+    std::uint32_t others = 4u, wheels = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        const Shape &s = car.shape[i];
+        const std::uint32_t at = s.wheel < 4u ? s.wheel : others++;
+        if (at >= 8u) return false;
+        if (s.wheel < 4u) wheels |= 1u << s.wheel;
+        car.hot.x[at] = s.center[0]; car.hot.y[at] = s.center[1]; car.hot.z[at] = s.center[2]; car.hot.shape[at] = i;
+        // The sum over the axes of (axis . p / radius)^2 as the square of (x * 0, y * 1 + z * 2, z * 3): x is alone in it, as is tested below.
+        double xx = 0.0, yy = 0.0, zz = 0.0, yz = 0.0;
+        for (int k = 0; k < 3; ++k) { const double x = double(s.axis[3 * k]) * s.perRadius[k], y = double(s.axis[3 * k + 1]) * s.perRadius[k], z = double(s.axis[3 * k + 2]) * s.perRadius[k]; xx += x * x; yy += y * y; zz += z * z; yz += y * z; }
+        const float *m = s.axis;
+        const double hand = m[0] * (double(m[4]) * m[8] - double(m[5]) * m[7]) - m[1] * (double(m[3]) * m[8] - double(m[5]) * m[6]) + m[2] * (double(m[3]) * m[7] - double(m[4]) * m[6]);
+        float (&unit)[4] = car.hot.unit[at];
+        unit[0] = static_cast<float>(hand < 0.0 ? -std::sqrt(xx) : std::sqrt(xx)); unit[1] = static_cast<float>(std::sqrt(yy)); unit[2] = static_cast<float>(yz / std::sqrt(yy)); unit[3] = static_cast<float>(std::sqrt(zz - yz * yz / yy));
+        car.hot.least[at] = s.perLeast;
+    }
+    if (wheels != 15u || others != 8u) return false;
+    // The sieve asks the four wheels as one ellipsoid with its axis across the car, and the others as turned about that axis alone.
+    Hot &hot = car.hot;
+    float across = 0.0f, around = 0.0f, low[3][8], high[3][8], sides[2][3][2], heights[2] = {1e30f, -1e30f}, tall = 0.0f;
+    for (auto &side : sides) for (auto &axis : side) { axis[0] = 1e30f; axis[1] = -1e30f; }
+    for (int i = 0; i < 8; ++i) {
+        const float *s = car.shape[hot.shape[i]].support;
+        if (s[3] != 0.0f || s[5] != 0.0f || (i < 4 && s[4] != 0.0f)) return false;
+        if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
+        else for (int k = 0; k < 4; ++k) hot.support[i - 4][k] = s[k < 3 ? k : 4];
+    }
+    hot.wheel[0] = across; hot.wheel[1] = around;
+    for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
+        const float half = std::sqrt(i < 4 ? (a == 0 ? across : around) : hot.support[i - 4][a]) * 1.0002f + 0.002f, center = a == 0 ? hot.x[i] : a == 1 ? hot.y[i] : hot.z[i];
+        low[a][i] = center - half; high[a][i] = center + half;
+        if (a == 1 && i < 4) { tall = half; heights[0] = std::min(heights[0], center - 0.3f); heights[1] = std::max(heights[1], center + 0.15f); }
+        else if (hot.shape[i] < count) for (int k = 0; k < 2; ++k) { const float at = k == 0 ? high[a][i] : low[a][i]; sides[k][a][0] = std::min(sides[k][a][0], at); sides[k][a][1] = std::max(sides[k][a][1], at); }
+    }
+    const auto counts = [](float (&to)[4], const float (&up)[2], const float (&down)[2], float half) {   // (a little more than the sides, so that the last level is one that has all behind it)
+        const float a = 0.98f / (up[1] - up[0] + 0.01f), b = 0.98f / (down[1] - down[0] + 0.01f);
+        to[0] = a; to[1] = 0.01f - (up[0] + half) * a; to[2] = -b; to[3] = 0.99f + (down[0] - half) * b;
+    };
+    counts(hot.levels[0], sides[0][0], sides[1][0], 0.0f); counts(hot.levels[1], sides[0][2], sides[1][2], 0.0f); counts(hot.levels[2], sides[0][1], sides[1][1], 0.0f); counts(hot.levels[3], heights, heights, tall);
+    hot.begin = 0.01f - heights[0] * hot.levels[3][0];
+    std::memset(hot.boxes, 0, sizeof hot.boxes); std::memset(hot.tall, 0, sizeof hot.tall);
+    for (int i = 0; i < 8; ++i) {
+        const auto put = [&](std::uint32_t &word, std::uint32_t level) { word |= (level | 0x80u) << (8 * (i & 3)); };
+        for (int k = 0; k < 2; ++k) { const float (&n)[4] = hot.levels[k]; const int a = 2 * k; put(hot.boxes[4 * k + i / 4], LevelOf(high[a][i], n[0], n[1])); put(hot.boxes[4 * k + 2 + i / 4], LevelOf(low[a][i], n[2], n[3])); }
+        if (i >= 4) { const float (&n)[4] = hot.levels[2]; put(hot.tall[0], LevelOf(high[1][i], n[0], n[1])); put(hot.tall[1], LevelOf(low[1][i], n[2], n[3])); }
+    }
+#ifdef NEAR_PRINT
+    for (int i = 0; i < 8; ++i) std::fprintf(stderr, "shape %d x %.3f %.3f y %.3f %.3f z %.3f %.3f\n", i, low[0][i], high[0][i], low[1][i], high[1][i], low[2][i], high[2][i]);
+#endif
+    car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
+    return true;
+}
+}  // namespace nearlist

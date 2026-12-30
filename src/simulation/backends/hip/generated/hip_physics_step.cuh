@@ -28,20 +28,36 @@ struct NoContactCheckObserver {
 template <
         bool ReuseWheelPassInvariants = false,
         HipHandlingSpecialization Handling =
-                HipHandlingSpecialization::Generic>
+                HipHandlingSpecialization::Generic,
+        bool Seen = true>
 __device__ inline vehicle::ForceStatus ForcePass(
         HipCandidatePhysicsState &candidate,
         const HipPackedStaticConfigurationHeader *configuration,
-        float dt) {
-    environment::BeginForcePass(
+        float dt,
+        bool newTick = true,
+        HipCarKept *kept = nullptr) {
+    environment::BeginForcePass<Seen>(
             candidate.body, configuration, candidate.raceClips.gravity);
     if (!candidate.vehicle.mobil.physicsUpdatesEnabled) {
         return vehicle::ForceStatus::Success;
     }
     return vehicle::ComputeForcesModel6<
             ReuseWheelPassInvariants,
-            Handling>(
-            candidate, configuration, dt);
+            Handling,
+            Seen>(
+            candidate, configuration, dt, newTick, kept);
+}
+
+// The candidate's HipCollisionSearchScratch::carKept.
+template <typename Scratch>
+__device__ __forceinline__ auto KeptOf(Scratch &scratch, int)
+        -> decltype(&scratch.carKept) {
+    return &scratch.carKept;
+}
+
+template <typename Scratch>
+__device__ __forceinline__ HipCarKept *KeptOf(Scratch &, long) {
+    return nullptr;
 }
 
 template <
@@ -53,6 +69,8 @@ template <
         bool WarpCoherentAcceleration = false,
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
+        bool Seen = true,
+        bool CountsContacts = Seen,
         typename Scratch = collision::HipCollisionScratch,
         typename ContactCheckObserver = NoContactCheckObserver,
         typename Scripts = const race_scripts::NoRaceScripts>
@@ -63,12 +81,15 @@ __device__ inline Status CollisionSubstep(
         float dt,
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        bool newTick = true) {
     const vehicle::ForceStatus forceStatus =
             ForcePass<
                     ReuseWheelPassInvariants,
-                    Handling>(
-                    candidate, configuration, dt);
+                    Handling,
+                    Seen>(
+                    candidate, configuration, dt, newTick,
+                    KeptOf(scratch, 0));
     if (forceStatus != vehicle::ForceStatus::Success) {
         return static_cast<Status>(
                 static_cast<std::uint32_t>(
@@ -90,7 +111,9 @@ __device__ inline Status CollisionSubstep(
                 collision::Respond<
                         TrackCollisionDiagnostics,
                         TrustedInputs,
-                        CompactReplacements>(
+                        CompactReplacements,
+                        Seen,
+                        CountsContacts>(
                         scene, configuration, candidate, scratch, scripts);
     }
     if (collisionStatus != collision::Status::Success) {
@@ -104,6 +127,8 @@ __device__ inline Status CollisionSubstep(
     return Status::Success;
 }
 
+// CountsStunts: the stunts follow each tick. Without output snapshots they get
+// what they read of them, and no more.
 template <
         bool TrackCollisionDiagnostics = true,
         bool ReuseWheelPassInvariants = false,
@@ -114,6 +139,7 @@ template <
         bool WriteOutputSnapshots = true,
         HipHandlingSpecialization Handling =
                 HipHandlingSpecialization::Generic,
+        bool CountsStunts = false,
         typename Scratch = collision::HipCollisionScratch,
         typename ContactCheckObserver = NoContactCheckObserver,
         typename Scripts = const race_scripts::NoRaceScripts>
@@ -123,7 +149,12 @@ __device__ inline Status Step(
         HipCandidatePhysicsState &candidate,
         Scratch &scratch,
         const ContactCheckObserver &observer = {},
-        Scripts &scripts = race_scripts::NoRaceScripts{}) {
+        Scripts &scripts = race_scripts::NoRaceScripts{},
+        bool keepsTickStart = true) {
+    // keepsTickStart: whether somebody reads body.temporary, the state that the
+    // tick began with.
+    constexpr bool Seen = !FOREVERVALIDATOR_GPU_SEARCH_UNSEEN ||
+            WriteOutputSnapshots || Scripts::Runs;
     const float dt =
             __int2float_rn(static_cast<std::int32_t>(
                     candidate.world.schemePeriodMs)) *
@@ -141,7 +172,12 @@ __device__ inline Status Step(
     // StadiumCar is registered in the dynamic collision group, so the
     // authoritative zone excludes it from the initial ungrouped force pass.
     if (candidate.body.dynamicActive) {
-        candidate.body.temporary = candidate.body.current;
+        if constexpr (Seen) {
+            candidate.body.temporary = candidate.body.current;
+        } else if (CountsStunts || keepsTickStart ||
+                   configuration->raceClips.setupCount != 0u) {
+            CopyMotion(candidate.body.current, candidate.body.temporary);
+        }
         const GmVec3 &linear =
                 candidate.body.current.linearSpeed;
         const GmVec3 &angular =
@@ -174,9 +210,12 @@ __device__ inline Status Step(
                                 CompactReplacements,
                                 EightOrderedEllipsoids,
                                 WarpCoherentAcceleration,
-                                Handling>(
+                                Handling,
+                                Seen,
+                                Seen || CountsStunts>(
                                 scene, configuration, candidate,
-                                split, scratch, observer, scripts);
+                                split, scratch, observer, scripts,
+                                count == substeps - 1u);
                 if (status != Status::Success) return status;
                 remaining -= split;
             }
@@ -189,19 +228,33 @@ __device__ inline Status Step(
                         CompactReplacements,
                         EightOrderedEllipsoids,
                         WarpCoherentAcceleration,
-                        Handling>(
+                        Handling,
+                        Seen,
+                        Seen || CountsStunts>(
                         scene, configuration, candidate,
-                        remaining, scratch, observer, scripts);
+                        remaining, scratch, observer, scripts,
+                        substeps == 1u);
         if (finalStatus != Status::Success) {
             return finalStatus;
         }
-        candidate.body.write = candidate.body.temporary;
+        if constexpr (Seen) {
+            candidate.body.write = candidate.body.temporary;
+        } else {
+            // (magnets, a change of the car and the stunts read it)
+            if (CountsStunts ||
+                configuration->raceClips.setupCount != 0u) {
+                CopyPlace(candidate.body.temporary, candidate.body.write);
+            }
+        }
     }
     if (candidate.vehicle.mobil.physicsUpdatesEnabled) {
         if constexpr (WriteOutputSnapshots) {
             vehicle::AfterContacts(candidate, configuration);
+        } else if constexpr (CountsStunts && !Seen) {
+            vehicle::AfterContactsForStunts(candidate);
         } else {
-            vehicle::AfterContactsWithoutSnapshots(candidate);
+            vehicle::AfterContactsWithoutSnapshots<Seen>(
+                    candidate, configuration);
         }
     }
     return Status::Success;

@@ -34,7 +34,8 @@ HipSearchExecutor &HipSearchExecutor::operator=(
 
 std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         const HipSearchExecutorConfiguration &,
-        std::string *diagnostic) noexcept {
+        std::string *diagnostic,
+        std::unique_ptr<HipSearchExecutor>) noexcept {
     if (diagnostic != nullptr) {
         *diagnostic =
                 "HIP search is unavailable in a CPU-only build";

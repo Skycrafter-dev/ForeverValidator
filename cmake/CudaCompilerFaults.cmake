@@ -9,3 +9,7 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERS
         AND NOT CMAKE_CUDA_FLAGS MATCHES "no-stack-coloring")
     string(APPEND CMAKE_CUDA_FLAGS " -Xcicc --Xllc -Xcicc -no-stack-coloring")
 endif()
+# The HIP sources compiled for an NVIDIA card go through the same compiler.
+if(CMAKE_HIP_PLATFORM STREQUAL "nvidia" AND NOT CMAKE_HIP_FLAGS MATCHES "no-stack-coloring")
+    string(APPEND CMAKE_HIP_FLAGS " -Xcicc --Xllc -Xcicc -no-stack-coloring")
+endif()

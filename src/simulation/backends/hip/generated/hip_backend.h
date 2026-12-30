@@ -18,8 +18,10 @@ struct HipArithmeticCertification {
 };
 
 HipBackendDiagnostics QueryHipRuntimeDiagnostics() noexcept;
+// The functions in pairs of binary32 values are tried with every seventh value,
+// or with every one.
 HipArithmeticCertification CertifyHipArithmetic(
-        std::uint32_t sampleCount) noexcept;
+        std::uint32_t sampleCount, bool everyValue = false) noexcept;
 
 }  // namespace forevervalidator::simulation
 

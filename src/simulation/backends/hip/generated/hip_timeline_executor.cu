@@ -315,7 +315,8 @@ __global__ void ExecuteTimelineKernel(
         result.status = HipTimelineStatus::InvalidArgument;
         return;
     }
-    if (state.schemaVersion != HipCandidateState::SchemaVersion) {
+    if (state.schemaVersion != HipCandidateState::SchemaVersion ||
+        state.vehicle.wheels.count != hip::facts::WheelCount(state.vehicle)) {
         result.status = HipTimelineStatus::SchemaMismatch;
         return;
     }

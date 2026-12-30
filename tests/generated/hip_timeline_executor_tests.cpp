@@ -115,6 +115,7 @@ int main() {
         batch[index].initialState.candidateId =
                 static_cast<std::uint32_t>(index);
         batch[index].initialState.firstStep = false;
+        batch[index].initialState.vehicle.wheels.count = 4u;
         batch[index].ticks.push_back(tick);
     }
     HipTimelineBatchResult executed = ExecuteHipTimelineBatch(
@@ -165,6 +166,7 @@ int main() {
         largeBatch[index].initialState.candidateId =
                 static_cast<std::uint32_t>(index);
         largeBatch[index].initialState.firstStep = false;
+        largeBatch[index].initialState.vehicle.wheels.count = 4u;
         largeBatch[index].ticks.push_back(tick);
     }
     const HipTimelineBatchResult large =

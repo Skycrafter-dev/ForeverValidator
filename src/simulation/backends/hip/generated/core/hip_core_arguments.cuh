@@ -1,0 +1,119 @@
+// Generated from src/simulation/backends/cuda/core/cuda_core_arguments.cuh by tools/hipify_backend.py. Do not edit.
+#include "hip/hip_runtime.h"
+// What the core kernel is launched with. (Included by hip_search_executor.cu within its unnamed namespace.)
+
+// A candidate's word 0 (ResumeRecord) if the present kernel has to make its next ticks, up to the one in the other bits: its
+// record is some ticks behind.
+constexpr std::uint32_t ResumeCold = 0x40000000u;
+constexpr std::uint32_t ResumeColdUntil = ResumeCold - 1u;
+constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) == ResumeCold; }
+
+// Where a record has the car's stunts, with their events' number behind them: as they were when it was saved, and behind that as they are.
+constexpr std::uint32_t CoreStuntsAt = SimulationResumeWords<HipCandidatePhysicsState>(), CoreStuntWords = ResumeWords<HipStuntState>() + 1u;
+constexpr std::uint32_t CoreStuntsNow = (CoreStuntsAt + CoreStuntWords + 7u) / 8u * 8u;
+
+constexpr std::uint32_t CoreBlockSize = 32u;
+constexpr std::uint32_t CoreWhys = 8u;
+
+// What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
+// puts its own there first, if another's are there (LaunchCore).
+struct CoreConstants {
+    alignas(16) nearlist::Car car;
+    alignas(16) nearlist::Answer answer;
+    alignas(16) nearlist::Drive drive;
+    static constexpr std::size_t Room = 48u * 1024u;   // (a Stadium map's takes 5 to 8 KB without the texture)
+    alignas(16) unsigned char configuration[Room];   // HipPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+    alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
+};
+static_assert(sizeof(CoreConstants) <= 65536u);
+
+// The core's own copy of a packed configuration: without the textures (128 x 128 pixels, 48 KB a car, which come last and are
+// read only on dirt, grass and the like). Those stay where the present kernel has them, at 'there' in the card's memory: their
+// sections have no stride, and the offset is an address. Leaves in 'bytes' what the copy has.
+inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &bytes, const void *there) {
+    unsigned char *const at = reinterpret_cast<unsigned char *>(words.data());
+    HipPackedStaticConfigurationHeader header;
+    std::memcpy(&header, at, sizeof header);
+    const std::uint32_t setups = std::max(1u, header.raceClips.setupCount);
+    for (std::uint32_t i = 0u; i < setups; ++i) {
+        const std::size_t own = i * sizeof header;
+        std::memcpy(&header, at + own, sizeof header);
+        auto &texture = header.fakeContactTextureRgb;
+        if (texture.count == 0u) continue;
+        bytes = std::min<std::size_t>(bytes, own + texture.offset);
+        texture.offset += reinterpret_cast<std::uintptr_t>(there) + own;
+        texture.stride = 0u;
+        std::memcpy(at + own, &header, sizeof header);
+    }
+}
+
+struct CoreArguments {
+    const void *scene;
+    nearlist::Scene nearScene;
+    nearlist::Back *nearBack;
+    const HipCandidateState *branchState;
+    const DeviceControlState *mutableBoundaryControls;
+    const HipControlTick *baselineTicks;
+    const HipSearchEvaluatorConfiguration *evaluator;
+    const DistanceBounds *distanceBounds;
+    // (the wide core's: the conditions, and what they and the programs may read of the search)
+    const HipSearchConditionInstruction *condition;
+    std::uint32_t conditionInstructionCount;
+    bool stunts;
+    // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
+    const nearlist::Drive *clipDrives;
+    std::uint32_t clipBodies;
+    const nearlist::Kind *kinds;   // (null: its shapes are the same with all of them)
+    HipRaceScriptLaunch scripts;   // (the core's for maps with scripts)
+    double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
+    // Programs that read the latest ticks: each candidate's experimental::TemporalHistory, and behind it the same as it was when the car's
+    // record was written, for a tick that has to be made again ('temporalStride' words for the two; none: null).
+    std::uint64_t *temporalWords;
+    std::uint32_t temporalStride;
+    std::uint32_t timelineTickCount;
+    std::uint32_t tickDurationMs;
+    std::uint32_t prestartDurationMs;
+    std::uint32_t evaluationTickCount;
+    std::int64_t branchTimeMs;
+    std::int64_t mutableFromTimeMs;
+    std::int64_t evaluationStartTimeMs;
+    std::uint64_t firstCandidateId;
+    std::uint32_t candidateCount;
+    std::uint32_t eventCapacity;
+    DeviceSample *candidateBestSamples;
+    std::uint32_t *finishCheckpointTicks;
+    const HipSearchInputEvent *baselineInputs;
+    const HipSearchInputEvent *candidateEvents;
+    const std::int32_t *candidateInputValues;
+    const std::uint32_t *compactInputOffsets;
+    std::uint32_t baselineInputCount;
+    bool compactRandomSteeringPipeline;
+    bool compactEditPipeline;
+    bool sparseMutationPipeline;
+    hip::candidate_events::CoalescedEditStorage candidateEdits;
+    sparse_events::Storage sparseCandidateEvents;
+    const std::uint32_t *eventCounts;
+    DeviceCandidateStatus *statuses;
+    const bool *activeCandidates;
+    const std::uint32_t *cancellation;
+    SliceLimits limits;
+    std::uint32_t *running;
+    // The cars at hand, 'lanes' of them, and the warps that had their turn: warp k has the cars order[32 k ...], so that they are near
+    // each other (no order: the cars 32 k ...). Their records (ResumeRecord's words: CoreRecordAt),
+    // whose attempts they are, and how many of the batch's attempts have been taken.
+    std::uint32_t lanes;
+    std::uint32_t recordWords;
+    std::uint32_t *resumeWords;
+    std::uint32_t *who;
+    std::uint32_t *taken;
+    const std::uint32_t *order;
+    std::uint32_t *turns;
+    const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
+    std::uint32_t *busy;   // for each warp: lowest bit: it is having its turn; above: the round of its last one
+    BaselineSnapshots snapshots;
+    // the cars that the present kernel has to go on with: how many, then which
+    std::uint32_t *cold;
+    std::uint32_t *goesOn;   // set when the core itself has more to do; behind it the rounds of turns so far
+    std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (hip_core_tick.cuh: why)
+};
+static_assert(sizeof(CoreArguments) <= 4096u);

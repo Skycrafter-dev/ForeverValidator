@@ -69,6 +69,7 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
         REQUIRED)
     if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
         find_package(CUDAToolkit REQUIRED)
+        include(cmake/CudaCompilerFaults.cmake)
     endif()
 endif()
 
@@ -183,7 +184,8 @@ target_sources(forevervalidator_core PRIVATE
     src/simulation/backends/hip/generated/hip_backend.cpp)
 if(FOREVERVALIDATOR_ENABLE_HIP)
     file(GLOB FOREVERVALIDATOR_HIP_DEVICE_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/core/*.cu")
     file(GLOB FOREVERVALIDATOR_HIP_HOST_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cpp")
     list(REMOVE_ITEM FOREVERVALIDATOR_HIP_HOST_SOURCES
