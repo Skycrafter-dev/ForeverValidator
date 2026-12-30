@@ -472,6 +472,9 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     const std::uint32_t tick = state.world.tickTimeMs;
     std::uint32_t phaseStored = phase;
     const bool touchedSide = v.contacts.lateralSlowDownContactActive;
+    const bool updates = v.mobil.physicsUpdatesEnabled, blockedOnce = v.integration.speedBlocked, blockedTwice = v.integration.speedBlockedSecondary, looks = v.integration.updateWheelVisuals, rolls = v.integration.integrateWheels, runs = v.integration.integrateEngine,
+               guarded = v.controls.noGroundFrictionGuard;
+    const float special = v.controls.specialContactResponseGate;
     bool boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
     const bool forced = v.controls.forcedLowSpeedFriction, both = !forced && gateA > Threshold && gateB > Threshold;
     GmVec3 speed = toCar(linear);
@@ -488,9 +491,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const std::uint32_t odd = ((touched | 1u << (flags[0] >> 8u & 31u)) & car.missing) | ((flags[0] | flags[1] | flags[2] | flags[3]) & 0xe000u);   // (the first wheel's counts without a contact too; none is above 31)
         const float most = fmaxf(fmaxf(fmaxf(fabsf(linear.x), fabsf(linear.y)), fabsf(linear.z)), fmaxf(fmaxf(fabsf(angular.x), fabsf(angular.y)), fabsf(angular.z)));   // (a NaN: the sum says so)
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
-        const bool plain = car.covered != 0u && v.mobil.physicsUpdatesEnabled && !v.integration.speedBlocked && !v.integration.speedBlockedSecondary && v.integration.updateWheelVisuals && v.integration.integrateWheels &&
-                           v.integration.integrateEngine && !v.controls.noGroundFrictionGuard && !wet &&
-                           odd == 0u && !(v.controls.specialContactResponseGate > Epsilon) && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
+        const bool plain = car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
+                           odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
         if (!plain) return MoveAnyCar(state, whole, kept, dt, newTick);
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)

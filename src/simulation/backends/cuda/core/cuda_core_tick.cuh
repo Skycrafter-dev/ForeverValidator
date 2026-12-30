@@ -131,9 +131,7 @@ struct Lane {
         } else {
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
-        asm volatile("" ::: "memory");   // (the car's place is read again here rather than kept: it would be stored elsewhere in the meantime)
-        const float itsY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
-        search.Publish(mine, {state.body.current.rotation, state.body.current.position}, itsY);
+        search.Publish(mine, pose, wheelY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;
@@ -242,7 +240,6 @@ struct Lane {
         }
         __syncwarp();
         if (answers && left != 0u) {
-            dynamics::PostCollision<true>(body, touches);
             --left;
             if (left == 0u) {   // the tick ends
                 if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<Seen>(state, Own(configuration));

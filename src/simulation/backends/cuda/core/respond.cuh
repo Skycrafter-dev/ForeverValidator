@@ -235,8 +235,12 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     const bool any = (notes & Any) != 0u;
     if ((notes >> Old & 15u & ~notes) != 0u) ForgetNormals(state, notes >> Old & 15u & ~notes);
     if ((notes & Left) == 0u && (notes >> Old & 15u) != (notes & 15u)) kept.wheels = notes & 15u;
-    its.replacementOverflowCount = any ? 1u : 0u;
-    its.replacementSumX = sum.x; its.replacementSumY = sum.y; its.replacementSumZ = sum.z;
+    // dynamics::PostCollision, while the place is at hand: adding nothing changes nothing, for the forces leave no place at a minus zero.
+    if (const float squared = sum.z * sum.z + (sum.y * sum.y + sum.x * sum.x); any && 0.01f * 0.01f < squared) {
+        if (!(squared < 1.0e20f)) return false;
+        const float inverse = quick::InverseRoot(squared);
+        state.body.current.position = {position.x + (sum.x - 0.01f * (inverse * sum.x)), (sum.y - 0.01f * (inverse * sum.y)) + position.y, position.z + (sum.z - 0.01f * (inverse * sum.z))};
+    }
     state.body.current.linearSpeed = moving.linear;
     state.body.current.angularSpeed = moving.angular;
     if (any) state.body.dynamicActive = true;

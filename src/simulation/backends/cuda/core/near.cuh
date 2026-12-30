@@ -32,7 +32,7 @@ inline long long rounds[16];
 #define NEAR_ROUND(n, v)
 #endif
 constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0xffffffffu;
-constexpr std::uint32_t MostHits = 640u, MostPairs = 320u;  // that are in the stages at once
+constexpr std::uint32_t MostHits = 768u, MostPairs = 448u;  // that are in the stages at once
 constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
 // A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
 template <typename T>
@@ -80,6 +80,7 @@ struct Back {
     // The cars' contacts: the first value, and the place * 16 + the shape * 2 + a face's own; after ordering the place alone.
     struct Tag { float first; std::uint32_t what; } tag[ContactsOfCar][32];
     std::uint32_t order[ContactsOfCar][32];  // what has no room in Block::touch
+    std::uint32_t aside[4][32];  // Block::its, range and first, while hits are worked off and lists are left
     std::uint32_t stack[2][StackItems];  // while lists are made: nodes of the trees, the region << 16 | the surface
 };
 constexpr std::uint32_t BackWords = sizeof(Back) / 4u;
@@ -89,7 +90,8 @@ struct Block {
         struct { float region[6][32]; std::uint32_t top, hits, failed; };  // (while lists are made)
         // The cars: the car's box, where its list begins, its first part of 32 << 16 | the list's length.
         // Then what a stage of the search leaves for the next one: hits, (lane % 16) * 4096 + record, the lanes in order; pairs, a hit's number * 8 + shape, and from the front on those that are left for the exact collision.
-        struct { Box its[32]; std::uint32_t range[32], first[32]; std::uint16_t hit[MostHits], pair[MostPairs]; };
+        // (the cars' numbers are in the place of the pairs: when the hits had no room for all lists they wait in Back::aside)
+        struct { union { struct { Box its[32]; std::uint32_t range[32], first[32]; }; std::uint16_t pair[MostPairs]; }; std::uint16_t hit[MostHits]; };
         std::uint16_t touch[ContactsInShared][32];  // Back::tag, from the ordering to the end of the substep
     };
     union {
@@ -777,6 +779,8 @@ struct Search {
                 for (; mask != 0u; mask &= mask - 1u) b.hit[slot++] = static_cast<std::uint16_t>(at + cd::LowestBit(mask));
                 NEAR_ROUND(15, 1);
             }
+            const bool rests = next < parts;   // (rare: the lists go on when these hits are done)
+            if (rests) { __syncthreads(); back->aside[0][lane] = b.its[lane].least; back->aside[1][lane] = b.its[lane].most; back->aside[2][lane] = b.range[lane]; back->aside[3][lane] = b.first[lane]; }
             NEAR_CLOCK(10);
             const auto record = [&](std::uint32_t hit) { return ReadBack(back->record + (hit & 4095u)); };
             std::uint32_t from = 0u;
@@ -791,6 +795,7 @@ struct Search {
                 __syncthreads();
                 Rounds(0u, pooled, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return *reinterpret_cast<const Place *>(&back->record[it.hit & 4095u].cell); }, [&](std::uint32_t at, const Asked &it, const Place &where) { NEAR_COUNT(3); Exact<Kinds>(at, pooled, it, where); return true; });
             } while (from < hits);
+            if (rests) { __syncthreads(); b.its[lane] = {back->aside[0][lane], back->aside[1][lane]}; b.range[lane] = back->aside[2][lane]; b.first[lane] = back->aside[3][lane]; }
         } while (next < parts);
         __syncthreads();
     }
@@ -825,8 +830,7 @@ struct Touches {
     Block *b;
     const Back *back;
     const Car *car;
-    std::uint32_t collisionCount = 0u, replacementOverflowCount = 0u;
-    float replacementSumX = 0.0f, replacementSumY = 0.0f, replacementSumZ = 0.0f;
+    std::uint32_t collisionCount = 0u;
     col::OverflowReason overflowReason = col::OverflowReason::None;
     forevervalidator::simulation::cuda::race::CoreTriggers *triggers = nullptr;
     struct One { GmVec3 separation, impulseNormal, contactPoint; std::uint32_t materialA, materialB, movingShapeIndex, staticSurfaceIndex, staticActorIndex; };
