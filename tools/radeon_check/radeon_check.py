@@ -91,7 +91,9 @@ def safe(scratch):
 
 
 KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCoreWideKernel", "new, clips, other cars, conditions"), ("SearchCoreKernel", "new, Stadium"),
-         ("SearchCandidatesKernel", "old"), ("RefineSearchFinishTimesKernel", "exact finish time"))
+         ("GenerateSearchCandidatesKernel", "making attempts"), ("SimulateSearchCandidatesKernel", "old"),
+         ("RefineSearchFinishTimesKernel", "exact finish time"))
+UNUSED = "exact finish time, maps with scripts (none of the nine searches uses it)"
 
 
 def look_at_scratch(program, say):
@@ -100,21 +102,22 @@ def look_at_scratch(program, say):
     for name, scratch in kernels(program):
         kind = next((text for part, text in KINDS if part in name), None)
         if kind is None: continue
+        if kind == "exact finish time" and re.search(r"Lb[01]ELb[01]ELb1E", name): kind = UNUSED
         shift = re.search(r"Lm(0|64|128)E", name)
         groups.setdefault((kind, re.sub(r"Lm(0|64|128)E", "", name, count=1)), []).append((int(shift[1]) if shift else 0, scratch))
-    if not any(kind != "exact finish time" for kind, _ in groups):
+    if not any(kind.startswith(("new", "old")) for kind, _ in groups):
         say("No search kernel for a Radeon card was found in the program.")
         return False
     good, lines = True, {}
     for (kind, _), entries in sorted(groups.items()):
         sizes = [size for _, size in sorted(entries)]
         used = next((size for size in sizes if safe(size)), None)
-        if used is None: good = False
+        if used is None and kind != UNUSED: good = False
         text = "%s bytes a thread" % format(used, ",") if used else "NO SAFE SIZE (%s)" % ", ".join(map(str, sizes))
         if text not in lines.setdefault(kind, []): lines[kind].append(text)
     say("Scratch memory that the search kernels are about to use:")
     for kind, texts in lines.items(): say("  %s: %s" % (kind, "; ".join(texts)))
-    say("  All sizes are safe." if good else "  Not every size is safe on Radeon cards.")
+    say("  All sizes that this test uses are safe." if good else "  Not every size is safe on Radeon cards.")
     return good
 
 
