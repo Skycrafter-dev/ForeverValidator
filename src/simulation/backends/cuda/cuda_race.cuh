@@ -208,13 +208,25 @@ struct ProgressBefore {
     std::uint32_t finishes = 0u;
 };
 
+// Words of a record, 16 bytes at a time where they lie so.
+__device__ __forceinline__ void LoadWords(const std::uint32_t *from, std::uint32_t *to, std::uint32_t count) {
+#pragma unroll(1)
+    for (std::uint32_t w = 0u; w < count;) {
+        if ((reinterpret_cast<std::uintptr_t>(from + w) & 15u) == 0u && w + 4u <= count) {
+            const uint4 four = *reinterpret_cast<const uint4 *>(from + w);
+            to[w] = four.x; to[w + 1u] = four.y; to[w + 2u] = four.z; to[w + 3u] = four.w;
+            w += 4u;
+        } else { to[w] = from[w]; ++w; }
+    }
+}
+
 // The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
 // the car touches brings it here, and it goes back when the record is saved.
 class CoreTriggers {
 public:
     __device__ __forceinline__ CoreTriggers() {}
-    __device__ __forceinline__ void Reset(std::uint32_t *stateWords, std::uint32_t wordStride) {
-        words_ = stateWords; stride_ = wordStride; here_ = false; touched_ = false;
+    __device__ __forceinline__ void Reset(std::uint32_t *stateWords) {   // (one after the other)
+        words_ = stateWords; here_ = false; touched_ = false;
     }
     __device__ __forceinline__ void BeginTick() { touched_ = false; }
     __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
@@ -255,14 +267,13 @@ private:
     __device__ __forceinline__ void Move() {
         static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
         auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+        constexpr std::uint32_t Words = sizeof(CudaRacePhysicsState) / 4u;
+        std::uint32_t *const its = words_ + offsetof(CudaCandidatePhysicsState, race) / 4u;
+        if constexpr (!Saving) { LoadWords(its, race, Words); return; }
 #pragma unroll(1)   // (rare, and long otherwise)
-        for (std::uint32_t w = 0u; w < sizeof(CudaRacePhysicsState) / 4u; ++w) {
-            std::uint32_t &word = words_[(offsetof(CudaCandidatePhysicsState, race) / 4u + w) * static_cast<std::size_t>(stride_)];
-            if constexpr (Saving) word = race[w]; else race[w] = word;
-        }
+        for (std::uint32_t w = 0u; w < Words; ++w) its[w] = race[w];
     }
     std::uint32_t *words_;
-    std::uint32_t stride_;
     bool here_, touched_;
     ProgressBefore before_;
     Its its_;
