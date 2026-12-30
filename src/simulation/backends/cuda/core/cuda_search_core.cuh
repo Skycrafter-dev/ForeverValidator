@@ -44,13 +44,14 @@ __device__ __forceinline__ const CoreConstants &Constants() { return *reinterpre
 // car. full: all of its members are at hand when a turn ends, so it is written in one piece.
 constexpr std::uint32_t CoreStateQuads = (2u + ResumeWords<CudaCandidatePhysicsState>() + 3u) / 4u;
 struct CoreQuads {
-    bool own[CoreStateQuads]{}, full[CoreStateQuads]{};
+    bool own[CoreStateQuads]{}, full[CoreStateQuads]{}, idle[CoreStateQuads]{};
     constexpr CoreQuads() {
         bool there[16u * CoreStateQuads]{}, known[16u * CoreStateQuads]{};
         const auto mark = [](bool *bytes, std::uint32_t offset, std::size_t size) { for (std::size_t b = 0u; b < size; ++b) bytes[8u + offset + b] = true; };
 #define CORE_ALL(offset, member) mark(there, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
 #define CORE_NEED(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
 #define CORE_HOT(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member)); own[(8u + offset) / 16u] = true;
+#define CORE_IDLE(index) idle[index] = !CoreScripted;
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
         own[0] = own[(8u + offsetof(CudaCandidatePhysicsState, controlCursor)) / 16u] = true;
         own[CoreStateQuads - 1u] = true;   // (the words after the state's begin in it)
@@ -66,7 +67,7 @@ constexpr std::uint64_t CoreOwnBits(std::uint32_t first) {
     for (std::uint32_t q = 0u; q < 64u; ++q) if (first + q < CoreStateQuads && coreQuads.own[first + q]) bits |= std::uint64_t{1} << q;
     return bits;
 }
-template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQuads.own[Q], Full = coreQuads.full[Q]; };   // (constants of their own: device code has no table)
+template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQuads.own[Q], Full = coreQuads.full[Q], Idle = coreQuads.idle[Q]; };   // (constants of their own: device code has no table)
 template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
@@ -110,8 +111,8 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
         else reinterpret_cast<unsigned char *>(&word(offset & ~3u))[offset & 3u] = static_cast<unsigned char>(member);
     };
     if constexpr (Saving && CoreWide) {   // (another kind of car changes other members, and a program may read them)
-#define CORE_QUAD(index) if (index != 0u) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
-#define CORE_ALL(offset, member) put(s.member, offset);
+#define CORE_QUAD(index) if constexpr (index != 0u && !CoreQuad<index == 0u ? 0u : index - 1u>::Idle) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
+#define CORE_ALL(offset, member) if constexpr (!CoreQuad<(8u + offset) / 16u>::Idle) put(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
         flush(CoreStateQuads - 1u);
     } else if constexpr (Saving) {
@@ -120,14 +121,14 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #define CORE_HOT(offset, member) if constexpr (CoreQuad<(8u + offset) / 16u>::Full) put(s.member, offset); else store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
-#define CORE_ALL(offset, member) load(s.member, offset);
-#else
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
         std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
 #endif
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
+#define CORE_ALL(offset, member) if constexpr (!CoreQuad<(8u + offset) / 16u>::Idle) load(s.member, offset);
+#else
+#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
 #define CORE_NEED(offset, member) load(s.member, offset);
 #endif
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
