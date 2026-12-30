@@ -19,7 +19,7 @@ constexpr bool AnyCar = true;
 constexpr bool AnyCar = false;
 #endif
 constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0x07ffffffu, SiteShift = 27u;   // (a region's number, below 32, above a surface's)
-// Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
+// Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh, and in 'surface' the other half of a flat piece (PairUp) or NoNode; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
 struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
 static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
@@ -36,6 +36,8 @@ struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes b
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
 // curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
 struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint32_t curves; const void *configuration; };
+// Where race clips give the car other shapes: the car of each of its sets of numbers.
+struct Kind { Car car; AnyShapes any; };
 struct Ground;
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
@@ -82,6 +84,48 @@ inline Item Boxed(const GmBoxAligned &b, std::uint32_t child, std::uint32_t surf
     for (int a = 0; a < 3; ++a) { r.low[a] = std::nextafterf(c[a] - h[a], -1e30f); r.high[a] = std::nextafterf(c[a] + h[a], 1e30f); }
     r.child = child; r.surface = surface; return r;
 }
+// Flat pieces: two triangles of a mesh with a common side, the same way round and in one plane. The sieve asks for both at once. partner, by cell: NoNode; Taken: the second one of a piece, which has no place of its own
+// in the tree; else the second one's cell | i << 27 | j << 29: the first one's side from its corner i on is the second one's from its corner j on, the other way.
+constexpr std::uint32_t Taken = 0xfffffffeu;
+inline std::vector<std::uint32_t> PairUp(const CudaSceneMeshLeaf *leaves, const CudaSceneMeshCell *cells, std::uint32_t first, std::uint32_t count) {
+    std::vector<std::uint32_t> partner(count, NoNode);
+#ifndef NEAR_NO_PIECES
+    struct Side { float at[6]; std::uint32_t cell, k; };
+    struct Pair { double saves; std::uint32_t a, i, b, j; };
+    std::vector<Side> sides;
+    std::vector<double> normals(3u * std::size_t(count), 0.0);
+    for (std::uint32_t c = 0u; c < count; ++c) if (cells[first + c].hasTriangle) {
+        const GmVec3 *const v = leaves[first + c].vertices;
+        const double a[3] = {double(v[1].x) - v[0].x, double(v[1].y) - v[0].y, double(v[1].z) - v[0].z}, b[3] = {double(v[2].x) - v[0].x, double(v[2].y) - v[0].y, double(v[2].z) - v[0].z};
+        const double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}, size = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(size > 1.0e-6)) continue;
+        for (int x = 0; x < 3; ++x) normals[3u * c + x] = n[x] / size;
+        for (std::uint32_t k = 0u; k < 3u; ++k) { const GmVec3 &p = v[k], &q = v[(k + 1u) % 3u]; sides.push_back({{p.x, p.y, p.z, q.x, q.y, q.z}, c, k}); }
+    }
+    const auto before = [](const Side &l, const Side &r) { return std::lexicographical_compare(l.at, l.at + 6, r.at, r.at + 6); };
+    std::stable_sort(sides.begin(), sides.end(), before);
+    // How often a car's box meets one: about by the volume of both together.
+    const auto meets = [](const GmBoxAligned &l, const GmBoxAligned &r) {
+        const auto along = [](float a, float ha, float b, float hb, double car) { return std::max(double(a) + ha, double(b) + hb) - std::min(double(a) - ha, double(b) - hb) + car; };
+        return along(l.center.x, l.halfExtents.x, r.center.x, r.halfExtents.x, 3.0) * along(l.center.y, l.halfExtents.y, r.center.y, r.halfExtents.y, 1.5) * along(l.center.z, l.halfExtents.z, r.center.z, r.halfExtents.z, 3.0);
+    };
+    std::vector<Pair> pairs;
+    for (const Side &side : sides) {
+        const Side back = {{side.at[3], side.at[4], side.at[5], side.at[0], side.at[1], side.at[2]}, 0u, 0u};
+        for (auto it = std::lower_bound(sides.begin(), sides.end(), back, before); it != sides.end() && !before(back, *it); ++it) {
+            if (it->cell <= side.cell) continue;
+            const double *const m = &normals[3u * side.cell], *const n = &normals[3u * it->cell];
+            if (std::fabs(m[0] - n[0]) + std::fabs(m[1] - n[1]) + std::fabs(m[2] - n[2]) > 2.0e-5) continue;
+            const GmBoxAligned &a = cells[first + side.cell].bounds, &b = cells[first + it->cell].bounds;
+            const double saves = meets(a, a) + meets(b, b) - meets(a, b);
+            if (saves > 0.0) pairs.push_back({saves, side.cell, side.k, it->cell, it->k});
+        }
+    }
+    std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &l, const Pair &r) { return l.saves > r.saves; });
+    for (const Pair &p : pairs) if (partner[p.a] == NoNode && partner[p.b] == NoNode) { partner[p.a] = (first + p.b) | p.i << 27u | p.j << 29u; partner[p.b] = Taken; }
+#endif
+    return partner;
+}
 // skewed: whether a surface is turned by what is no rotation, which only the wide core knows what to do with (null: such a scene is refused).
 inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     Built out;
@@ -91,7 +135,9 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset);
     const auto *walk = reinterpret_cast<const CudaSceneAccelerationCell *>(base + h.accelerationCells.offset);
     const auto *cells = reinterpret_cast<const CudaSceneMeshCell *>(base + h.meshCells.offset);
+    const auto *leaves = reinterpret_cast<const CudaSceneMeshLeaf *>(base + h.meshLeaves.offset);
     const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+    if (h.meshCells.count >= 1u << 27u) return bad("too many triangles");
     if (h.movers.count != 0u) return bad("moving blocks");
     if (h.surfaces.count >= NoSurface) return bad("too many surfaces");
     out.order.assign(h.surfaces.count, 0u);
@@ -117,7 +163,15 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
             auto found = roots.find(s.firstOctreeCell);
             if (found == roots.end()) {
                 std::vector<Item> items;
-                for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (cells[s.firstOctreeCell + k].hasTriangle) items.push_back(Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | (s.firstOctreeCell + k), NoSurface));
+                const std::vector<std::uint32_t> partner = PairUp(leaves, cells, s.firstOctreeCell, s.octreeCellCount);
+                for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (cells[s.firstOctreeCell + k].hasTriangle && partner[k] != Taken) {
+                    Item item = Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | (s.firstOctreeCell + k), partner[k]);
+                    if (partner[k] != NoNode) {
+                        const Item other = Boxed(cells[partner[k] & NoSurface].bounds, 0u, 0u);
+                        for (int a = 0; a < 3; ++a) { item.low[a] = std::min(item.low[a], other.low[a]); item.high[a] = std::max(item.high[a], other.high[a]); }
+                    }
+                    items.push_back(item);
+                }
                 found = roots.emplace(s.firstOctreeCell, items.empty() ? NoNode : Build(items, 0u, items.size(), out.nodes)).first;
             }
             if (found->second != NoNode) top.push_back(Boxed(cell.bounds, found->second, cell.surfaceIndex));

@@ -56,11 +56,12 @@ static_assert(sizeof(Touch) == 64u);
 struct alignas(16) Ground { std::uint32_t firstMaterial, materialCount, order, unused; };
 // A triangle's box in steps of the region: least and most, 9 bits an axis; the bit above is set in most.
 struct alignas(8) Box { std::uint32_t least, most; };
-// A triangle of a list, in global memory: the corners from the center of its region.
+// A flat piece of a list, in global memory: the corners from the center of its region. One triangle, or two (near_scene.h, PairUp): the corners 0, 1, 2 and 0, 2, 3, in the way round of their meshes; of one alone the last corner is the first.
 // rooms: for the triangle's plane (a thin triangle's turns easily) and for its points, 16 bits each (Rooms). surface: above its 27 bits (SiteShift) how often the point's room is to be doubled for the triangle's box.
-struct alignas(16) Record { GmVec3 corners[3]; std::uint32_t rooms, cell, surface; };
-static_assert(sizeof(Record) == 48u && offsetof(Record, cell) == 40u);
-struct alignas(8) Place { std::uint32_t cell, surface; };
+// second: the second one's cell, and above its 27 bits what is not needed any more; NoNode: there is none.
+struct alignas(16) Record { GmVec3 corners[4]; std::uint32_t rooms, second, cell, surface; };
+static_assert(sizeof(Record) == 64u && offsetof(Record, rooms) == 48u);
+struct alignas(16) Place { std::uint32_t rooms, second, cell, surface; };
 // A float's upper half, the next greater one.
 __device__ __forceinline__ std::uint32_t Rooms(float plane, float point) { return ((__float_as_uint(plane) + 0xffffu) & 0xffff0000u) | (__float_as_uint(point) + 0xffffu) >> 16u; }
 __device__ __forceinline__ float PlaneRoom(const Record &t) { return __uint_as_float(t.rooms & 0xffff0000u); }
@@ -74,7 +75,7 @@ __device__ __forceinline__ std::uint32_t Doublings(std::uint32_t rooms, float bo
 // What a warp has in global memory.
 struct Back {
     Record record[MostRecords];
-    std::uint32_t hit[2][MostRecords];
+    std::uint32_t hit[3][MostRecords];
     Box box[MostRecords + 32u];
     Touch touch[MostContacts];
     // The cars' contacts: the first value, and the place * 16 + the shape * 2 + a face's own; after ordering the place alone.
@@ -88,7 +89,7 @@ struct Block {
     union {
         struct { float region[6][32]; std::uint32_t top, hits, failed; };  // (while lists are made)
         // The cars: the car's box, where its list begins, its first part of 32 << 16 | the list's length.
-        // Then what a stage of the search leaves for the next one: hits, (lane % 16) * 4096 + record, the lanes in order; pairs, a hit's number * 8 + shape, and from the front on those that are left for the exact collision.
+        // Then what a stage of the search leaves for the next one: hits, (lane % 16) * 4096 + record, the lanes in order; pairs, a hit's number * 8 + shape, from place 32 on, and from the front on those that are left for the exact collision, 1 << 13 where it is the record's second triangle.
         struct { Box its[32]; std::uint32_t range[32], first[32]; std::uint16_t hit[MostHits], pair[MostPairs]; };
         std::uint16_t touch[ContactsInShared][32];  // Back::tag, from the ordering to the end of the substep
     };
@@ -168,10 +169,10 @@ __device__ __forceinline__ bool PlaceTriangle(const CudaSceneMeshLeaf &leaf, con
 }
 
 __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
-    uint4 w[3];
+    uint4 w[4];
     __builtin_memcpy(w, &from, sizeof w);
 #pragma unroll
-    for (std::uint32_t k = 0u; k < 3u; ++k) reinterpret_cast<uint4 *>(to)[k] = w[k];
+    for (std::uint32_t k = 0u; k < 4u; ++k) reinterpret_cast<uint4 *>(to)[k] = w[k];
 }
 
 // Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
@@ -277,6 +278,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 else for (; leaf != 0u; leaf &= leaf - 1u, ++slot) {
                     back->hit[0][slot] = where;
                     back->hit[1][slot] = nodes[at].child[cd::LowestBit(leaf)] & ~LeafBit;
+                    back->hit[2][slot] = nodes[at].surface[cd::LowestBit(leaf)];
                 }
             }
         }
@@ -296,27 +298,55 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     b.start[lane] = before; b.next[lane] = before;
     __syncthreads();
     for (std::uint32_t i = lane; i < hits; i += 32u) {
-        const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], surface = where & NoSurface, at = where >> SiteShift;
-        const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
+        const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], second = back->hit[2][i], surface = where & NoSurface, at = where >> SiteShift;
         const GmIso4 toWorld = cd::ReadScene(places + surface).localToWorld;
         const std::uint32_t rank = atomicAdd(&b.next[at], 1u);
         const GmBoxAligned area = region(at);
+        const bool two = second != NoNode;
+        GmVec3 p0{}, p1{}, p2{}, p3{}, upright{};
+        float room = 0.0f, point = 0.0f, box = 0.0f;
+        bool near = false;
+#pragma unroll 1
+        for (std::uint32_t half = 0u; half < (two ? 2u : 1u); ++half) {
+            const std::uint32_t its = half == 0u ? cell : second & NoSurface;
+            const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + its);
+            GmVec3 corners[3];
+            float ownRoom, ownPoint, ownBox;
+            bool comes = PlaceTriangle(leaf, toWorld, area, reach, flatness, corners, ownRoom, ownPoint, ownBox);
+            if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !NormalAgrees(packed, its, leaf, toWorld.rotation, area, corners[0])) { comes = true; ownRoom = ownPoint = ownBox = cd::NearNoRoom; }
+            near = near | comes;
+            // (the common side is the first one's from its third corner to its first one, and the second one's from its first one on)
+            std::uint32_t begins = !two ? 0u : half == 0u ? (second >> 27u & 3u) + 1u : second >> 29u & 3u;
+            begins = begins == 3u ? 0u : begins;
+            const auto corner = [&](std::uint32_t k) { const std::uint32_t c = begins + k; return c == 0u || c == 3u ? corners[0] : c == 1u || c == 4u ? corners[1] : corners[2]; };
+            const GmVec3 c0 = corner(0u), c1 = corner(1u), c2 = corner(2u);
+            const GmVec3 cross = cd::Cross(cd::Subtract(c1, c0), cd::Subtract(c2, c0));
+            const GmVec3 own = cd::Scale(cross, quick::Inverse(quick::Root(fmaxf(cd::Dot(cross, cross), 1.0e-26f))));
+            if (half == 0u) { p0 = c0; p1 = c1; p2 = c2; p3 = c0; upright = own; room = ownRoom; point = ownPoint; box = ownBox; }
+            else {
+                // The second one is asked with the first one's corners and, by boxes, with its plane: the rooms are for both, for how far the corners are apart and how far the planes come apart in the region.
+                const auto most = [](const GmVec3 &a, const GmVec3 &b) { return fmaxf(fmaxf(fabsf(a.x - b.x), fabsf(a.y - b.y)), fabsf(a.z - b.z)); };
+                const auto size = [](const GmVec3 &v) { return (fabsf(v.x) + fabsf(v.y)) + fabsf(v.z); };
+                const float gap = 2.0f * fmaxf(most(p0, c0), most(p2, c1));
+                p3 = c2;
+                point = fmaxf(point, ownPoint) + gap; box = fmaxf(box, ownBox) + gap;
+                room = room + ownRoom + gap + 1.01f * size(cd::Subtract(upright, own)) * (size(p0) + size(area.halfExtents) + reach);
+            }
+        }
         Record record;
-        float room, point, box;
-        bool near = PlaceTriangle(leaf, toWorld, area, reach, flatness, record.corners, room, point, box);
-        if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !NormalAgrees(packed, cell, leaf, toWorld.rotation, area, record.corners[0])) { near = true; room = point = box = cd::NearNoRoom; }
+        record.corners[0] = p0; record.corners[1] = p1; record.corners[2] = p2; record.corners[3] = p3;
         record.rooms = Rooms(room, point);
-        record.cell = cell; record.surface = surface | Doublings(record.rooms, box) << SiteShift;
+        record.second = second; record.cell = cell; record.surface = surface | Doublings(record.rooms, box) << SiteShift;
         WriteRecord(back->record + rank, record);
         std::uint32_t least = 0u, most = 0u;
-        const auto axis = [&](float x, float y, float z, float low, float high, std::uint32_t shift) {
+        const auto axis = [&](float x, float y, float z, float w, float low, float high, std::uint32_t shift) {
             const float steps = BoxSteps * quick::Inverse(high - low), half = 0.5f * (low + high) - low;
-            least |= Down((fminf(fminf(x, y), z) - box + half) * steps) << shift;
-            most |= Up((fmaxf(fmaxf(x, y), z) + box + half) * steps) << shift;
+            least |= Down((fminf(fminf(x, y), fminf(z, w)) - box + half) * steps) << shift;
+            most |= Up((fmaxf(fmaxf(x, y), fmaxf(z, w)) + box + half) * steps) << shift;
         };
-        axis(record.corners[0].x, record.corners[1].x, record.corners[2].x, b.site[0][at], b.site[3][at], 0u);
-        axis(record.corners[0].y, record.corners[1].y, record.corners[2].y, b.site[1][at], b.site[4][at], 10u);
-        axis(record.corners[0].z, record.corners[1].z, record.corners[2].z, b.site[2][at], b.site[5][at], 20u);
+        axis(p0.x, p1.x, p2.x, p3.x, b.site[0][at], b.site[3][at], 0u);
+        axis(p0.y, p1.y, p2.y, p3.y, b.site[1][at], b.site[4][at], 10u);
+        axis(p0.z, p1.z, p2.z, p3.z, b.site[2][at], b.site[5][at], 20u);
         if (!near) { least = AboveSteps - (1u | 1u << 10u | 1u << 20u); most = 0u; }
         const Box its = {least, most | AboveSteps};
         back->box[rank] = its;
@@ -340,14 +370,15 @@ __device__ __forceinline__ float Dot3(float ax, float ay, float az, float bx, fl
 __device__ __forceinline__ float3 Cross3(const float3 &a, const float3 &b) { return make_float3(fmaf(a.y, b.z, -(a.z * b.y)), fmaf(a.z, b.x, -(a.x * b.z)), fmaf(a.x, b.y, -(a.y * b.x))); }
 
 // Where the shape is the unit sphere: false only if the exact collision finds no contact. It finds one only where the triangle comes to the center as near as 1 (whatever way its three edges are asked), but
-// for the errors of the corners (point) and of the normal that it makes from them: a thin triangle's normal turns by rounding, which moves the plane at the far end by 'turned' at the most.
-__device__ __forceinline__ bool ReachesUnit(const GmVec3 (&corners)[3], float plane, float point) {
+// for the errors of the corners (point) and of the normal that it makes from them: a thin triangle's normal turns by rounding, which moves the plane at the far end by 'turned' at the most (from whichever corner it is made).
+__device__ __forceinline__ bool ReachesUnit(const GmVec3 &corner0, const GmVec3 &corner1, const GmVec3 &corner2, float plane, float point) {
+    const GmVec3 corners[3] = {corner0, corner1, corner2};
     const GmVec3 edges[3] = {cd::Subtract(corners[1], corners[0]), cd::Subtract(corners[2], corners[1]), cd::Subtract(corners[0], corners[2])};
     const float3 normal = Cross3(make_float3(edges[0].x, edges[0].y, edges[0].z), make_float3(-edges[2].x, -edges[2].y, -edges[2].z));
     const auto dot = [](const GmVec3 &a, const GmVec3 &b) { return Dot3(a.x, a.y, a.z, b.x, b.y, b.z); };
     const float normalSquared = Dot3(normal.x, normal.y, normal.z, normal.x, normal.y, normal.z), before = -Dot3(corners[0].x, corners[0].y, corners[0].z, normal.x, normal.y, normal.z), beforeSquared = before * before;
     const float lengths[3] = {dot(edges[0], edges[0]), dot(edges[1], edges[1]), dot(edges[2], edges[2])};
-    const float turning = (lengths[0] + lengths[2]) * lengths[0] * lengths[2], turned = 3.0001e-6f * turning * NearRoot(turning) * NearRoot(normalSquared);
+    const float turning = ((lengths[0] + lengths[1]) + lengths[2]) * (lengths[0] * lengths[1] + (lengths[0] + lengths[1]) * lengths[2]), turned = 3.0001e-6f * turning * NearRoot(turning) * NearRoot(normalSquared);
     const float reach = 1.0f + point + turned, reachSquared = reach * reach * 1.0001f, along = reachSquared * normalSquared - beforeSquared;
     const float squares[3] = {dot(corners[0], corners[0]), dot(corners[1], corners[1]), dot(corners[2], corners[2])};
     // (every one of these is false where something is not a number)
@@ -461,23 +492,28 @@ struct Search {
     struct Asked { std::uint32_t pair, hit; };
     bool room = true;
     const AnyShapes *any = nullptr;   // (of the wide core)
+    const Kind *kinds = nullptr;      // (the same: null, or one for each set of the car's numbers; the number of a car's is above its count of contacts)
+    template <bool Kinds> __device__ __forceinline__ const Car &CarOf(std::uint32_t whose) const { if constexpr (Kinds) return kinds[b.place[whose].touches >> 16u].car; else return car; }
+    template <bool Kinds> __device__ __forceinline__ const AnyShapes &AnyOf(std::uint32_t whose) const { if constexpr (Kinds) return kinds[b.place[whose].touches >> 16u].any; else return *any; }
 #ifdef CORE_TIMES
     col::CudaCollisionSearchScratch *times = nullptr;
 #endif
 
-    __device__ __forceinline__ void Publish(const Mine &mine, const GmIso4 &pose, const float (&wheelY)[4]) {
+    __device__ __forceinline__ void Publish(const Mine &mine, const GmIso4 &pose, const float (&wheelY)[4], std::uint32_t kind = 0u) {
         const GmMat3 &r = pose.rotation;
         const GmVec3 from = cd::Subtract(cd::Scale(cd::Add(mine.lower, mine.upper), 0.5f), pose.translation);
         b.pose[lane][0] = make_float4(r.basisX.x, r.basisX.y, r.basisX.z, from.x);
         b.pose[lane][1] = make_float4(r.basisY.x, r.basisY.y, r.basisY.z, from.y);
         b.pose[lane][2] = make_float4(r.basisZ.x, r.basisZ.y, r.basisZ.z, from.z);
         b.pose[lane][3] = make_float4(wheelY[0], wheelY[1], wheelY[2], wheelY[3]);
-        const float (&n)[4] = car.hot.levels[3];
-        const auto level = [&](std::uint32_t w) { return Level(wheelY[w], n[0], car.hot.begin) & 0x7fu; };
+        const Hot &hot = kinds != nullptr ? kinds[kind].car.hot : car.hot;
+        const float (&n)[4] = hot.levels[3];
+        const auto level = [&](std::uint32_t w) { return Level(wheelY[w], n[0], hot.begin) & 0x7fu; };
         b.heights[lane] = (level(0u) | level(1u) << 8u | level(2u) << 16u | level(3u) << 24u) | 0x80808080u;
-        b.place[lane].x = pose.translation.x; b.place[lane].y = pose.translation.y; b.place[lane].z = pose.translation.z; b.place[lane].touches = 0u;
+        b.place[lane].x = pose.translation.x; b.place[lane].y = pose.translation.y; b.place[lane].z = pose.translation.z; b.place[lane].touches = kind << 16u;
     }
     // Where a car's shape is, by the exact code's own operations.
+    template <bool Kinds>
     __device__ __forceinline__ GmIso4 ShapeWorld(std::uint32_t whose, const Shape &shape, std::uint32_t s) const {
         const float4 *const p = b.pose[whose];
         const float4 r0 = p[0], r1 = p[1], r2 = p[2];
@@ -486,30 +522,34 @@ struct Search {
                               {shape.center[0], shape.wheel < 4u ? reinterpret_cast<const float *>(p + 3)[shape.wheel] : shape.center[1], shape.center[2]}};
         if constexpr (AnyCar) {
             GmIso4 on = {{{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}}, {t.x, t.y, t.z}}, its = inCar;
-            std::uint32_t parents = any->parents[s];
-            if (parents != 0u) its = any->local[s];
-            for (; parents != 0u; parents >>= 8u) on = cd::Compose(any->local[(parents & 255u) - 1u], on);
+            const AnyShapes &shapes = AnyOf<Kinds>(whose);
+            std::uint32_t parents = shapes.parents[s];
+            if (parents != 0u) its = shapes.local[s];
+            for (; parents != 0u; parents >>= 8u) on = cd::Compose(shapes.local[(parents & 255u) - 1u], on);
             return cd::Compose(its, on);
         }
         return cd::Compose(inCar, GmIso4{{{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}}, {t.x, t.y, t.z}});
     }
 
     // 4. The exact collision.
+    template <bool Kinds>
     __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, const Asked &it, const Place &where) {
         const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
         const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
         const auto *materials = cd::SceneSection<std::uint32_t>(packed, packed->materials);
-        bool found = false, ownWay = false, trigger = false, listed = true;   // (ownWay: an ellipsoid, not a sphere of the wide core)
+        bool found = false, trigger = false, listed = true, sphere = false;
         Touch touch;
         std::uint32_t whose = 0u, s = 0u, material = 0u;
         cd::SphereContact contact;
         GmVec3 face, radii, inverseRadii, back1;
         GmIso4 toMesh, toWorld;
-        if constexpr (!AnyCar) {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
-            whose = it.hit >> 12u; s = car.hot.shape[it.pair & 7u];
-            const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
-            const Shape &shape = car.shape[s];
-            const GmIso4 shapeWorld = ShapeWorld(whose, shape, s);
+        {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
+            whose = it.hit >> 12u;
+            const Car &own = CarOf<Kinds>(whose);
+            s = own.hot.shape[it.pair & 7u];
+            const std::uint32_t cell = (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell, surface = where.surface & NoSurface;
+            const Shape &shape = own.shape[s];
+            const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, shape, s);
             radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
@@ -523,60 +563,39 @@ struct Search {
             const bool meets = Meet(box(shapeWorld), place.worldBounds) & Meet(box(toMesh), leaf.bounds);
             const bool touching = UnitContact(cd::TransformPoint(toUnit, leaf.vertices[0]), cd::TransformPoint(toUnit, leaf.vertices[1]), cd::TransformPoint(toUnit, leaf.vertices[2]), face, contact);
             found = (from + lane < pooled) & meets & touching;
+            if constexpr (AnyCar) found = found & ((AnyOf<Kinds>(whose).spheres >> s & 1u) == 0u);
             toWorld = place.localToWorld;
             const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
             listed = local < its.materialCount; material = its.firstMaterial + local;
             trigger = place.contactRank >> 29u == 0u;
             touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
-        } else if (from + lane < pooled) {
-            whose = it.hit >> 12u; s = car.hot.shape[it.pair & 7u];
-            const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
-            const Shape &shape = car.shape[s];
-            const GmIso4 shapeWorld = ShapeWorld(whose, shape, s);
-            radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
+        }
+        if constexpr (AnyCar) if (from + lane < pooled && (AnyOf<Kinds>(whose).spheres >> s & 1u) != 0u) {   // (a sphere: all of its contact here)
+            const std::uint32_t cell = (it.pair >> 13u & 1u) != 0u ? where.second & NoSurface : where.cell, surface = where.surface & NoSurface;
+            const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, CarOf<Kinds>(whose).shape[s], s);
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
-            const Ground its = cd::ReadScene(ground + surface);
-            bool sphere = false;
-            if constexpr (AnyCar) {
-                sphere = (any->spheres >> s & 1u) != 0u;
-                if (sphere && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
-                    const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
-                    cd::SphereContact contact;
-                    GmVec3 face = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
-                    if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, face, contact)) {
-                        touch.normal = cd::TransformDirection(place.localToWorld.rotation, contact.normal);
-                        touch.separation = cd::TransformDirection(place.localToWorld.rotation, contact.separation);
-                        touch.point = cd::TransformPoint(place.localToWorld, contact.point);
-                        touch.face = face;
-                        const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
-                        const std::uint32_t material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-                        touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (place.contactRank >> 29u == 0u ? 1u << 12u : 0u);
-                        touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
-                        found = true;
-                    }
+            if (cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
+                const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
+                cd::SphereContact its;
+                GmVec3 normal = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
+                if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, normal, its)) {
+                    touch.normal = cd::TransformDirection(place.localToWorld.rotation, its.normal);
+                    touch.separation = cd::TransformDirection(place.localToWorld.rotation, its.separation);
+                    touch.point = cd::TransformPoint(place.localToWorld, its.point);
+                    touch.face = normal;
+                    contact.primary = its.primary;
+                    found = sphere = true;
                 }
-            }
-            const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<false>(place.worldToLocal, radii, inverseRadii, shapeWorld);
-            if (!(AnyCar && sphere) && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds) && cd::BoundsIntersect(placed.box, leaf.bounds) &&
-                UnitContact(cd::TransformPoint(placed.meshToUnit, leaf.vertices[0]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[1]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[2]), face, contact)) {
-                found = ownWay = true;
-                toMesh = placed.toMesh; toWorld = place.localToWorld;
-                const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
-                material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-                trigger = place.contactRank >> 29u == 0u;
-                touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
             }
         }
         const std::uint32_t who = __ballot_sync(0xffffffffu, found);   // (and here they are together again, whatever they found)
         if (found) {
-            if constexpr (!AnyCar) material = listed ? materials[material] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-            if (!AnyCar || ownWay) {
+            material = listed ? materials[material] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+            if (!AnyCar || !sphere) {
                 // (AddLeafContact)
-                GmIso4 again;   // cd::Inverse(cd::Inverse(toMesh))
-                if constexpr (AnyCar) again = cd::Inverse(cd::Inverse(toMesh));
-                else { again.rotation = toMesh.rotation; again.translation = cd::TransformDirection(toMesh.rotation, cd::Negate(back1)); }
-                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), AnyCar ? cd::TransformPoint(again, {0.0f, 0.0f, 0.0f}) : FromZero(again)}, toWorld);
+                const GmIso4 again = {toMesh.rotation, cd::TransformDirection(toMesh.rotation, cd::Negate(back1))};   // cd::Inverse(cd::Inverse(toMesh))
+                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), FromZero(again)}, toWorld);
                 const GmMat3 normalToWorld = cd::Compose(Stretched(again.rotation, inverseRadii), toWorld.rotation);
                 touch.point = cd::TransformPoint(contactToWorld, contact.point);
                 touch.normal = cd::TransformEllipsoidNormal(contact.normal, normalToWorld);
@@ -584,10 +603,10 @@ struct Search {
                 if (cd::DirectionEpsilonSquared < square) touch.normal = cd::Scale(touch.normal, quick::InverseRoot(square));
                 touch.separation = cd::TransformDirection(contactToWorld.rotation, contact.separation);
                 touch.face = face;
-                touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (trigger ? 1u << 12u : 0u);
             }
+            touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (trigger ? 1u << 12u : 0u);
             const std::uint32_t at = touches + __popc(who & before);
-            const std::uint32_t slot = atomicAdd(&b.place[whose].touches, 1u);
+            const std::uint32_t slot = Kinds ? atomicAdd(&b.place[whose].touches, 1u) & 0xffffu : atomicAdd(&b.place[whose].touches, 1u);
             if (at < MostContacts && slot < ContactsOfCar) {
                 uint4 w[4];
                 __builtin_memcpy(w, &touch, sizeof w);
@@ -602,31 +621,42 @@ struct Search {
         if (touches > MostContacts) room = false;
     }
 
-    // 3. The triangle against the ellipsoid.
-    __device__ __forceinline__ void Third(std::uint32_t from, std::uint32_t pairs, const Asked &it, const Record &t, std::uint32_t &pooled) {
-        bool found = false;
+    // 3. The triangles against the ellipsoid. False: this round comes again when those that were found have gone through the last stage.
+    template <bool Kinds>
+    __device__ __forceinline__ bool Third(std::uint32_t from, std::uint32_t pairs, const Asked &it, const Record &t, std::uint32_t &pooled) {
+        std::uint32_t found = 0u;
         if (from + lane < pairs) {
             const std::uint32_t h = it.pair & 7u;
             const float4 *const p = b.pose[it.hit >> 12u];
+            const Car &car = CarOf<Kinds>(it.hit >> 12u);
             const float4 r0 = p[0], r1 = p[1], r2 = p[2];
-            const Hot &hot = car.hot;
+            const Hot &hot = CarOf<Kinds>(it.hit >> 12u).hot;
             const float cx = hot.x[h], cy = h < 4u ? reinterpret_cast<const float *>(p + 3)[h] : hot.y[h], cz = hot.z[h], a = hot.unit[h][0], c = hot.unit[h][1], d = hot.unit[h][2], e = hot.unit[h][3], least = hot.least[h];
-            GmVec3 u[3];
+            GmVec3 u[4];
 #pragma unroll
-            for (std::uint32_t k = 0u; k < 3u; ++k) {
+            for (std::uint32_t k = 0u; k < 4u; ++k) {
                 const float x = t.corners[k].x + r0.w, yy = t.corners[k].y + r1.w, z = t.corners[k].z + r2.w;
                 const float px = Dot3(x, yy, z, r0.x, r0.y, r0.z) - cx, py = Dot3(x, yy, z, r1.x, r1.y, r1.z) - cy, pz = Dot3(x, yy, z, r2.x, r2.y, r2.z) - cz;
                 u[k] = {px * a, fmaf(py, c, pz * d), pz * e};
             }
-            found = ReachesUnit(u, PlaneRoom(t) * least, PointRoom(t) * least);
+            const std::uint32_t halves = t.second != NoNode ? 2u : 1u;
+            GmVec3 middle = u[1], last = u[2];
+#pragma unroll 1
+            for (std::uint32_t half = 0u; half < halves; ++half) {
+                if (ReachesUnit(u[0], middle, last, PlaneRoom(t) * least, PointRoom(t) * least)) found |= 1u << half;
+                middle = u[2]; last = u[3];
+            }
         }
-        const std::uint32_t who = __ballot_sync(0xffffffffu, found);
-        if (found) b.pair[pooled + __popc(who & before)] = static_cast<std::uint16_t>(it.pair);
-        pooled += __popc(who);
+        std::uint32_t all = pooled, slot = Places<2u>(__popc(found), all);
+        if (all > from + 32u) return false;   // (they are written over the pairs that are done with)
+        for (; found != 0u; found &= found - 1u) b.pair[slot++] = static_cast<std::uint16_t>((it.pair & 0x1fffu) | (found & 1u ? 0u : 1u << 13u));
+        pooled = all;
         NEAR_ROUND(4, pairs - from < 32u ? pairs - from : 32u); NEAR_ROUND(5, 1);
+        return true;
     }
 
     // 1. A triangle whose box meets the car's: its box in the car's space against the shapes', and its plane against the shapes.
+    template <bool Kinds>
     __device__ __forceinline__ bool Second(std::uint32_t from, std::uint32_t hits, std::uint32_t hit, const Record &t, std::uint32_t &pairs) {
         std::uint32_t meets = 0u;
         if (from + lane < hits) {
@@ -635,10 +665,11 @@ struct Search {
             const float3 c = make_float3(t.corners[0].x + r0.w, t.corners[0].y + r1.w, t.corners[0].z + r2.w);
             const float3 e = make_float3(t.corners[1].x - t.corners[0].x, t.corners[1].y - t.corners[0].y, t.corners[1].z - t.corners[0].z);
             const float3 f = make_float3(t.corners[2].x - t.corners[0].x, t.corners[2].y - t.corners[0].y, t.corners[2].z - t.corners[0].z);
-            const Hot &hot = car.hot;
-            // The three corners in the car's space, and the plane there: its normal is the cross product of the turned edges.
+            const float3 j = make_float3(t.corners[3].x - t.corners[0].x, t.corners[3].y - t.corners[0].y, t.corners[3].z - t.corners[0].z);
+            const Hot &hot = CarOf<Kinds>(hit >> 12u).hot;
+            // The corners in the car's space, and the first triangle's plane there: its normal is the cross product of the turned edges.
             const auto turn = [](const float4 &row, const float3 &by) { return Dot3(by.x, by.y, by.z, row.x, row.y, row.z); };
-            const float3 a = make_float3(turn(r0, c), turn(r1, c), turn(r2, c)), g = make_float3(turn(r0, e), turn(r1, e), turn(r2, e)), k = make_float3(turn(r0, f), turn(r1, f), turn(r2, f));
+            const float3 a = make_float3(turn(r0, c), turn(r1, c), turn(r2, c)), g = make_float3(turn(r0, e), turn(r1, e), turn(r2, e)), k = make_float3(turn(r0, f), turn(r1, f), turn(r2, f)), m = make_float3(turn(r0, j), turn(r1, j), turn(r2, j));
 #ifdef NEAR_TURNED
             const float3 n = Cross3(g, k);
             const float plane = Dot3(n.x, n.y, n.z, a.x, a.y, a.z);
@@ -649,8 +680,8 @@ struct Search {
             const float slack = PlaneRoom(t) * ((fabsf(n.x) + fabsf(n.y)) + fabsf(n.z)) * 1.0001f;
             // (the room for the box is one for each axis of the world; turned it is the root of 3 times that at the most)
             const float room = 1.75f * BoxRoom(t);
-            const float lowX = fminf(fminf(g.x, k.x), 0.0f) + (a.x - room), lowY = fminf(fminf(g.y, k.y), 0.0f) + (a.y - room), lowZ = fminf(fminf(g.z, k.z), 0.0f) + (a.z - room);
-            const float highX = fmaxf(fmaxf(g.x, k.x), 0.0f) + (a.x + room), highY = fmaxf(fmaxf(g.y, k.y), 0.0f) + (a.y + room), highZ = fmaxf(fmaxf(g.z, k.z), 0.0f) + (a.z + room);
+            const float lowX = fminf(fminf(g.x, k.x), fminf(m.x, 0.0f)) + (a.x - room), lowY = fminf(fminf(g.y, k.y), fminf(m.y, 0.0f)) + (a.y - room), lowZ = fminf(fminf(g.z, k.z), fminf(m.z, 0.0f)) + (a.z - room);
+            const float highX = fmaxf(fmaxf(g.x, k.x), fmaxf(m.x, 0.0f)) + (a.x + room), highY = fmaxf(fmaxf(g.y, k.y), fmaxf(m.y, 0.0f)) + (a.y + room), highZ = fmaxf(fmaxf(g.z, k.z), fmaxf(m.z, 0.0f)) + (a.z + room);
             // (a shape's side less the triangle's, byte by byte: the highest bit stays where the triangle does not begin behind the shape. The wheels' lower sides are at 127 less the levels of their upper ones, or below)
             const float (&nx)[4] = hot.levels[0], (&nz)[4] = hot.levels[1], (&ny)[4] = hot.levels[2], (&nw)[4] = hot.levels[3];
             const std::uint32_t x0 = Levels(lowX, nx[0], nx[1]), x1 = Levels(highX, nx[2], nx[3]), z0 = Levels(lowZ, nz[0], nz[1]), z1 = Levels(highZ, nz[2], nz[3]), high = b.heights[hit >> 12u];
@@ -688,7 +719,8 @@ struct Search {
     // A stage's rounds, from 'from' on. What a round reads from global memory is asked for a round before, and which it is two rounds before: the threads go on while it comes. Where it stopped: 'round' says false there.
     template <class At, class Load, class Do> __device__ __forceinline__ std::uint32_t Rounds(std::uint32_t from, std::uint32_t count, At &&which, Load &&load, Do &&round) const {
         if (from >= count) return from;
-        const auto at = [&](std::uint32_t i) { return which(i < count ? i : 0u); };
+        const std::uint32_t one = from;
+        const auto at = [&](std::uint32_t i) { return which(i < count ? i : one); };
         auto now = at(from + lane), next = at(from + lane + 32u);
         auto have = load(now);
 #pragma unroll 1
@@ -703,7 +735,7 @@ struct Search {
     // A hit, lane * 4096 + record; and a pair with its hit.
     std::uint32_t half = 0u;  // the first hit of the lanes from 16 on
     __device__ __forceinline__ std::uint32_t Hit(std::uint32_t i) const { return b.hit[i] | (i >= half ? 1u << 16u : 0u); }
-    __device__ __forceinline__ Asked Pair(std::uint32_t i) const { const std::uint32_t pair = b.pair[i]; return {pair, Hit(pair >> 3u)}; }
+    __device__ __forceinline__ Asked Pair(std::uint32_t i) const { const std::uint32_t pair = b.pair[i]; return {pair, Hit(pair >> 3u & 1023u)}; }
 
     // Room for what every thread has (less than 1 << Bits each): where its own begins; 'count' goes on by all of it.
     template <std::uint32_t Bits> __device__ __forceinline__ std::uint32_t Places(std::uint32_t mine, std::uint32_t &count) const {
@@ -746,6 +778,7 @@ struct Search {
     }
 
     // The whole of it. The lists are looked through in parts of 32 boxes, whichever car's: a thread with a short list takes over parts of a long one.
+    template <bool Kinds = false>
     __device__ __forceinline__ void Run(const Mine &mine, bool turn, const GmIso4 &, const float (&)[4], const GmVec3 &lower, const GmVec3 &upper) {
         const auto steps = [](float low, float high) { return BoxSteps * quick::Inverse(high - low); };
         const GmVec3 scale = {steps(mine.lower.x, mine.upper.x), steps(mine.lower.y, mine.upper.y), steps(mine.lower.z, mine.upper.z)};
@@ -789,20 +822,36 @@ struct Search {
             const auto record = [&](std::uint32_t hit) { return ReadBack(back->record + (hit & 4095u)); };
             std::uint32_t from = 0u;
             do {
-                std::uint32_t pairs = 0u, pooled = 0u;
+                std::uint32_t pairs = 32u, third = 32u;   // (the first 32 places are for what the third stage finds)
                 __syncthreads();
-                from = Rounds(from, hits, [&](std::uint32_t i) { return Hit(i); }, record, [&](std::uint32_t at, std::uint32_t hit, const Record &t) { NEAR_COUNT(6); return Second(at, hits, hit, t, pairs); });
+                from = Rounds(from, hits, [&](std::uint32_t i) { return Hit(i); }, record, [&](std::uint32_t at, std::uint32_t hit, const Record &t) { NEAR_COUNT(6); return Second<Kinds>(at, hits, hit, t, pairs); });
                 NEAR_CLOCK(15);
-                __syncthreads();
-                Rounds(0u, pairs, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return record(it.hit); }, [&](std::uint32_t at, const Asked &it, const Record &t) { NEAR_COUNT(5); Third(at, pairs, it, t, pooled); return true; });
-                NEAR_CLOCK(12);
-                __syncthreads();
-                Rounds(0u, pooled, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return *reinterpret_cast<const Place *>(&back->record[it.hit & 4095u].cell); }, [&](std::uint32_t at, const Asked &it, const Place &where) { NEAR_COUNT(3); Exact(at, pooled, it, where); return true; });
+                do {
+                    std::uint32_t pooled = 0u;
+                    __syncthreads();
+                    third = Rounds(third, pairs, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return record(it.hit); }, [&](std::uint32_t at, const Asked &it, const Record &t) { NEAR_COUNT(5); return Third<Kinds>(at, pairs, it, t, pooled); });
+                    NEAR_CLOCK(12);
+                    __syncthreads();
+                    Rounds(0u, pooled, [&](std::uint32_t i) { return Pair(i); }, [&](const Asked &it) { return *reinterpret_cast<const Place *>(&back->record[it.hit & 4095u].rooms); }, [&](std::uint32_t at, const Asked &it, const Place &where) { NEAR_COUNT(3); Exact<Kinds>(at, pooled, it, where); return true; });
+                } while (third < pairs);
             } while (from < hits);
         } while (next < parts);
         __syncthreads();
     }
 };
+
+// The same where the cars differ in their shapes. (Out of line: the usual way does not pay for it.)
+template <typename = void>
+__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Ground *ground, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
+    Search search{packed, car, ground, b, back, lane, (1u << lane) - 1u};
+    search.kinds = kinds;
+    search.Publish(mine, pose, wheelY, kind);
+    __syncthreads();
+    search.template Run<true>(mine, turn, pose, wheelY, lower, upper);
+    return search.room;
+}
+template <typename = void>
+__device__ __noinline__ void KindBox(const Kind &kind, const GmIso4 &pose, const float (&wheelY)[4], GmVec3 &lower, GmVec3 &upper) { CarBox(kind.car, pose, wheelY, lower, upper); }
 
 // Whether the left of two contacts of a car comes before the right one, where their first values are the same: 1 or 0; 2: nobody knows without the present way.
 __device__ __noinline__ static std::uint32_t Before(const Touch *left, const Touch *right) {
