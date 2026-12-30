@@ -727,9 +727,9 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         if (both && speed.z < drive.burnout.donutSpeedLow && by.y > 0.75f) {
             phase = CSceneVehicleCarBurnoutPhase_TimedSpin; v.gearedDrive.wheelSpeedOverrideActive = true; v.gearedDrive.burnoutStartTick = tick;
         } else if (both && speed.z < drive.burnout.donutSpeedHigh && speed.z > drive.burnout.donutSpeedLow) {
-            // (it enters the circle further down: until then only this counts, that the car is in no other phase)
-            const float turned = fabsf(wheelTurn.sine);
-            enters = turned > 2.0e-5f; strange = strange || (!enters && turned != 0.0f);   // (so little that the angle itself would have to be asked)
+            // Is the wheels' angle 1e-5 or more (a sine that small is the angle itself: every one near it was tried)? Then the car enters the circle, further
+            // down: until then only this counts, that it is in no other phase.
+            enters = !(fabsf(wheelTurn.sine) < 1.0e-5f); strange = strange || fabsf(steering) > 1.5f;   // (the inputs go to 1)
             if (enters) phase = CSceneVehicleCarBurnoutPhase_Inactive;
         }
         // UpdateGearDirection
