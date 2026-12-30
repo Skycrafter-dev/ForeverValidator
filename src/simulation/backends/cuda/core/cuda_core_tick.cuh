@@ -59,10 +59,22 @@ struct Lane {
     ScriptRun scripts;
     ReplayScriptInputs scriptInputs;   // (the tick's)
 #endif
-    bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
-    // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
-    bool held = false;
+    // What every round asks, in one word: apart, each is read from the stack again, and the warp waits for each.
+    std::uint32_t left : 11 = 0u;             // substeps that the car's tick still has
+    std::uint32_t first : 1 = 0u;             // the next one is the tick's first
+    std::uint32_t held : 1 = 0u;              // the warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts
+    std::uint32_t has : 1 = 0u;               // there is a car
+    std::uint32_t goes : 1 = 0u;              // it had a substep to make in this round
+    std::uint32_t finishes : 1 = 0u;          // the target is the finish
+    std::uint32_t looks : 1 = 0u;             // the tick is measured at its contact checks
+    std::uint32_t judging : 1 = 0u;           // and at its end
+    std::uint32_t waits : 1 = 0u;             // it waits for the present kernel
+    std::uint32_t stops : 1 = 0u;             // (the same for the warp) no tick begins any more
+    std::uint32_t hasNextEvent : 1 = 0u;
+    std::uint32_t evaluatorReported : 1 = 0u;
+    std::uint32_t raceCompleted : 1 = 0u;
+    std::uint32_t targetDone : 1 = 0u;
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
@@ -105,8 +117,8 @@ struct Lane {
             nl::Mine fresh;
             // All cars that are there, a way ahead; if that is too much for the warp's memory only what is next to the cars that
             // need it now; then half as many cars, those first that were held before, and so on.
-            const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held), others = __ballot_sync(0xffffffffu, turn && !held), below = (1u << thread) - 1u;
-            const std::uint32_t rank = held ? __popc(before & below) : __popc(before) + __popc(others & below);
+            const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held != 0u), others = __ballot_sync(0xffffffffu, turn && held == 0u), below = (1u << thread) - 1u;
+            const std::uint32_t rank = held != 0u ? __popc(before & below) : __popc(before) + __popc(others & below);
             const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
             std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
             for (;; ++attempt) {
@@ -138,14 +150,13 @@ struct Lane {
         }
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = listed && room ? ordered : nl::NoList;
-        held = later;
+        held = later ? 1u : 0u;
         if (later) return Later;
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
         return count;
     }
 
-    // Substeps that the car's tick still has, its first one's number, and their length.
-    std::uint32_t left = 0u, substeps = 0u;
+    // The length of the tick's substeps, and of the last one.
     float split = 0.0f, remaining = 0.0f;
 
     // A car's tick begins: the car alone.
@@ -166,43 +177,46 @@ struct Lane {
         const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
         const float linearLength = exact::Sqrt((linear.y * linear.y + linear.x * linear.x) + linear.z * linear.z);
         const float angularLength = exact::Sqrt((angular.x * angular.x + angular.y * angular.y) + angular.z * angular.z);
-        left = exact::TruncateToUint32Modulo(exact::Divide((linearLength + angularLength) * dt, body.parameters.maxStepDistance)) + 1u;
-        if (left > 1000u) left = 1000u;
-        split = left > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(left)) : dt;
+        std::uint32_t substeps = exact::TruncateToUint32Modulo(exact::Divide((linearLength + angularLength) * dt, body.parameters.maxStepDistance)) + 1u;
+        if (substeps > 1000u) substeps = 1000u;
+        split = substeps > 1u ? exact::Divide(dt, exact::FromUnsignedInteger(substeps)) : dt;
         remaining = dt;
-        for (std::uint32_t k = 1u; k < left; ++k) remaining -= split;   // (the last one's length)
-        substeps = left;
-        held = false;
+        for (std::uint32_t k = 1u; k < substeps; ++k) remaining -= split;
+        left = substeps;
+        first = 1u;
+        held = 0u;
     }
 
-    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has': there
-    // is a car; false afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
+    // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has' is
+    // 0 afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
     template <typename Look>
-    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
+    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, const Look &look) {
 #if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         const race_scripts::NoRaceScripts scripts{};
 #endif
         auto &body = state.body;
-        if (left != 0u && !held) {
+        const bool goes = left != 0u && held == 0u;   // (asked within the forces and the response, so that the warp's lanes part at one place there and not at two)
+        {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = nl::MoveAnyCar(state, Numbers(scripts), kept, step, left == substeps);
+            const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
-                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
+            const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
+                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
 #else
-            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, nullptr, nullptr, goes);
 #endif
+            first = goes ? 0u : first;
             if (!moved) {
-                left = 0u; has = false; why = ForcesLeave;
+                left = 0u; has = 0u; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
-                look(state);
+                if (goes) look(state);
             }
         }
         __syncthreads();
-        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u);
-        if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
-        const bool answers = left != 0u && !held;
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has != 0u, left != 0u);
+        if (left != 0u && found == nl::NoList) { left = 0u; has = 0u; }
+        const bool answers = left != 0u && held == 0u;
         nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
         touches.triggers = &triggers;
         __syncwarp();
@@ -226,18 +240,22 @@ struct Lane {
                 }
             }
 #endif
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_WIDE)
+        if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
+        // (a finish: the present kernel keeps what its refinement needs)
+        else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+#else
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
-#elif defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+#else   // (race clips change the car's numbers: from the car as it is)
             const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
-#else
-            const nl::Answer &its = answer;
 #endif
-            if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = false; why = ResponseLeaves; }
+            if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
-            else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
+            else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
         }
+#endif
         __syncwarp();
         if (answers && left != 0u) {
             --left;
