@@ -25,6 +25,7 @@
 //   -x MS           a launch longer than this ends the program (exit 5), for a card that also drives a display
 //   -l MS           launchMilliseconds (default 30, as ForeverTAS)
 //   -a KIND         start after this kind (to go on after a crash)
+//   -v              the card's free memory while the search is there (nvidia-smi), as "card_free_mib"
 //   -L              list the kinds
 //
 // JSON lines on stdout. A row's "hashes" are the running hash after the baseline and after each batch of everything
@@ -623,6 +624,7 @@ struct Options {
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
     double seconds = 6.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
+    bool asksCard = false;
 };
 
 bool Matches(const std::vector<std::string> &names, const std::string &name) {
@@ -668,6 +670,7 @@ struct Measured {
     std::string way;             // what it said while the session was made and in the last batch
     double hostGenerationMs = 0.0, hostPhysicsMs = 0.0, hostEvaluationMs = 0.0;
     std::vector<std::string> hashes;
+    double cardFreeMiB = 0.0;
 };
 
 void AddMetrics(Measured &m, const Batch &b) {
@@ -757,6 +760,18 @@ bool HigherIsBetter(const Configuration &c) {
 
 struct Failure { std::string message; bool memory = false; };
 
+// The card's free memory in MiB as its driver says it, every program's use counted (-v; 0: not known).
+double CardFreeMiB() {
+    double free = 0.0;
+#if !defined(_WIN32)
+    if (std::FILE *const f = ::popen("nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null", "r")) {
+        if (std::fscanf(f, "%lf", &free) != 1) free = 0.0;
+        ::pclose(f);
+    }
+#endif
+    return free;
+}
+
 // One row's search: the baseline, a warm-up batch, then the measured ones.
 std::optional<Failure> RunSearch(const Options &o, const std::string &label, const Kind &kind, PhysicsSandbox &box, Configuration c, std::uint32_t batch, Measured &m) {
 #if !defined(_WIN32)
@@ -829,6 +844,7 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
         m.driven += Sum(now, " ticks driven");
         if (m.seconds >= o.seconds) break;
     }
+    if (o.asksCard) m.cardFreeMiB = CardFreeMiB();   // (with the search still there)
     return std::nullopt;
 }
 
@@ -1055,7 +1071,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", ticks).Number("ticks_per_s", ticks / m.seconds)
                     .Text("ticks_from", twin || m.driven != 0u ? "engine" : perAttempt ? "twin-count" : "window")
                     .Number("ticks_per_attempt", ticks / double(m.attempts)).Number("shared_ticks", double(m.shared))
-                    .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Number("resident_bytes", double(m.resident))
+                    .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Number("resident_bytes", double(m.resident)).Number("card_free_mib", m.cardFreeMiB)
                     .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs)
                     .Number("kernel_ms", m.kernelMs).Number("simulation_ms", m.simulationMs).Number("mutation_ms", m.mutationMs)
                     .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs).Number("host_generation_ms", m.hostGenerationMs)
@@ -1115,6 +1131,7 @@ int main(int argc, char **argv) {
             for (const Kind &k : Kinds()) std::printf("%s\t%s\t%s\n", k.name.c_str(), k.window.c_str(), k.onEveryMap ? "every map" : "");
             return 0;
         }
+        if (a == "-v") { o.asksCard = true; continue; }
         if (o.engine == "describe") return Describe(o.packs, argc - i, argv + i);
         if (a.size() == 2u && a[0] == '-' && i + 1 < argc) {
             const std::string v = argv[++i];
