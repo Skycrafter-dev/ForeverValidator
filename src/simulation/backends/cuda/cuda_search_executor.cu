@@ -7373,7 +7373,7 @@ struct CudaSearchExecutor::Impl {
     // a block cost more than they give when the card's warps are not all busy.
     std::uint32_t CoreAloneBelow() const {
         static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_ALONE_BELOW");
-        return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : CoreBlocks(UINT32_MAX) * coreStep * CoreBlockSize / 4u * 5u;
+        return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : CoreBlocks(UINT32_MAX) * coreStep * CoreBlockSize / 4u;   // (Tesla T4, measured: from 20,480 attempts on in step is better, at 4,096 it depends on the search)
     }
     std::unique_ptr<CoreConstants> coreConstants;
     std::uint64_t coreId = 0u;
