@@ -70,8 +70,7 @@ __global__ inline void FillNamesOf(FillArguments a) {
         const std::uint32_t c = t % Cells; FillVec low, high; FillCoarse(from + c, a.reach.slack, low, high);
         for (std::uint32_t k = t / Cells; k < w.count; k += FillThreads / Cells) {
             const FillLocal p = FillLocalOf(a.pieces[a.candidates[w.first + k]], xyz);
-            if (!Reaches(p, low, high, a.reach.body, a.reach.aside, 1)) continue;   // (the body reaches farther than a wheel)
-            atomicOr(&bodies[c][k >> 5u], 1u << (k & 31u));
+            if (Reaches(p, low, high, a.reach.body, a.reach.aside, 1)) atomicOr(&bodies[c][k >> 5u], 1u << (k & 31u));   // (a wheel may reach what the body doesn't)
             if (Reaches(p, low, high, a.reach.wheel, 0.0f, 0)) atomicOr(&wheels[c][k >> 5u], 1u << (k & 31u));
         }
     }

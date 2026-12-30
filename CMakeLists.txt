@@ -1418,6 +1418,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         add_test(NAME forevervalidator-cuda-finish-time-origin
                  COMMAND forevervalidator-cuda-finish-time-origin-tests)
 
+        add_executable(forevervalidator-cuda-map-fill-tests
+            tests/cuda_map_fill_tests.cpp
+            tests/cuda_map_fill_tests.cu)
+        target_include_directories(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            forevervalidator_core
+            CUDA::cudart)
+        forevervalidator_configure_target(
+            forevervalidator-cuda-map-fill-tests)
+        add_test(NAME forevervalidator-cuda-map-fill
+                 COMMAND forevervalidator-cuda-map-fill-tests)
+
         add_executable(forevervalidator-cuda-search-winner-reduction-tests
             tests/cuda_search_winner_reduction_tests.cu)
         target_include_directories(
