@@ -17,8 +17,9 @@ struct AsksScripts {
 
 // The words that a candidate's scripts begin with (race_scripts::OpenLaunch).
 __device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
-    if (launch.start == nullptr) return;
     std::uint32_t *const words = launch.words + static_cast<std::uint64_t>(slot) * launch.places.words;
+    words[launch.places.installed] = 0u;
+    if (launch.start == nullptr) return;
     const std::uint32_t used = CudaRaceScriptPlaces::Memory + launch.start[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
     for (std::uint32_t word = 0u; word < used; ++word) words[word] = launch.start[word];
 }
@@ -26,13 +27,22 @@ __device__ __noinline__ void StartScripts(const CudaRaceScriptLaunch &launch, st
 // A car's scripts for its turn, from the words as the car's record goes with them; and as they were then, if the turn's ticks do
 // not count after all.
 __device__ __noinline__ void OpenScripts(ScriptRun &run, CudaCandidatePhysicsState &state, const void *configuration, const void *scene, const CudaRaceScriptLaunch &launch, std::uint32_t slot) {
-    run = race_scripts::OpenLaunch<true>(state, configuration, scene, launch, slot, false);
+    run = race_scripts::Open(state, static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), static_cast<const CudaPackedSceneHeader *>(scene), launch.places,
+                             launch.words + static_cast<std::uint64_t>(slot) * launch.places.words);
+    if (run.installed[0] != 0u) {
+        run.setup = run.installed[1];
+        run.written = run.installed[2];
+        run.materialsWritten = run.installed[3] != 0u;
+    } else {
+        race_scripts::Restore(run);
+    }
     run.Keep();
 }
 __device__ __noinline__ void TakeBackScripts(ScriptRun &run) {
     std::uint32_t *const to = reinterpret_cast<std::uint32_t *>(run.state);
     const std::uint32_t used = CudaRaceScriptPlaces::Memory + run.kept[CudaRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
     for (std::uint32_t word = 0u; word < used; ++word) to[word] = run.kept[word];
+    run.installed[0] = 0u;
 }
 
 // All that a tick does before its physics.
@@ -48,6 +58,10 @@ __device__ __noinline__ void EndTickWithScripts(ScriptRun &run, CudaCandidatePhy
     state.body.temporary.linearSpeed = previousVelocity;
     state.incrementalRespawnCount += race_scripts::Stepped(run);
     if (!run.Failed()) race_scripts::FinishStep(run.first, state, state.world.tickTimeMs, run);
+    run.installed[1] = run.setup;
+    run.installed[2] = run.written;
+    run.installed[3] = run.materialsWritten ? 1u : 0u;
+    run.installed[0] = 1u;
 }
 
 }  // namespace forevervalidator::simulation::cuda::core

@@ -7125,6 +7125,8 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> scriptWords;
     DeviceAllocation<std::uint32_t> scriptStart;
     std::uint32_t scriptMemoryWords = 0u;
+    // A script may use 256 KB of stack, and hardly one uses 1.
+    std::uint32_t scriptStackWords = 1024u;
     CudaCandidateScripts globalBestScripts;
 
     bool Scripted() const { return configuration.scripts.has_value(); }
@@ -7135,7 +7137,7 @@ struct CudaSearchExecutor::Impl {
                 // (the core goes back to where its turn began)
                 FOREVERVALIDATOR_SEARCH_CORE != 0 ||
                 configuration.evaluator.kind ==
-                        CudaSearchEvaluatorKind::FinishTime);
+                        CudaSearchEvaluatorKind::FinishTime, scriptStackWords);
     }
     CudaRaceScriptLaunch ScriptLaunch() const {
         CudaRaceScriptLaunch launch;
@@ -8545,6 +8547,9 @@ struct CudaSearchExecutor::Impl {
                 scriptMemoryWords = std::min(
                         scriptMemoryWords * 2u,
                         configuration.scripts->memoryWords);
+                scriptStackWords = std::min(
+                        scriptStackWords * 4u,
+                        configuration.scripts->stackWords);
                 if (!scriptWords.Allocate(
                             ScriptWords(configuration.maximumBatchSize))) {
                     result.status = CudaSearchStatus::CapacityExceeded;
