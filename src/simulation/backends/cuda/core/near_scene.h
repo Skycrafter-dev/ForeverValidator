@@ -159,6 +159,14 @@ inline bool MakeCar(const void *configuration, Car &car) {
         for (int k = 0; k < 6; ++k) car.hot.support[at][k] = s.support[k];
     }
     if (wheels != 15u || others != 8u) return false;
+    // The sieve asks the four wheels as one ellipsoid with its axis across the car, and the others as turned about that axis alone.
+    float across = 0.0f, around = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const float *s = car.hot.support[i];
+        if (s[3] != 0.0f || s[5] != 0.0f || (i < 4 && s[4] != 0.0f)) return false;
+        if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
+    }
+    for (int i = 0; i < 4; ++i) { car.hot.support[i][0] = across; car.hot.support[i][1] = car.hot.support[i][2] = around; }
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
     return true;
 }
