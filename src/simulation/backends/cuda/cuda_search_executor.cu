@@ -5429,6 +5429,10 @@ __device__ void StoreCaptureState(
 #if !defined(FOREVERVALIDATOR_CORE_COLD_SHARE)
 #define FOREVERVALIDATOR_CORE_COLD_SHARE 16
 #endif
+// With the core, scratch memory for the present kernel is there for one in so many of the blocks that the GPU runs at once.
+#if !defined(FOREVERVALIDATOR_CORE_SCRATCH_SHARE)
+#define FOREVERVALIDATOR_CORE_SCRATCH_SHARE 4u
+#endif
 // How many cars a round of turns is for, in halves of what the card drives at once: those that are least far in the race (and
 // a quarter of all at the least). 3: x1.09 on a RTX 5060 against rounds for all; 2: x1.08, 4: x1.05, 1: x0.97.
 #if !defined(FOREVERVALIDATOR_CORE_ABREAST)
@@ -7767,8 +7771,13 @@ struct CudaSearchExecutor::Impl {
         const std::uint64_t blocks = (static_cast<std::uint64_t>(candidates) +
                                       SimulationBlockSize - 1u) /
                 SimulationBlockSize;
+        std::uint32_t most = ResidentBlocks();
+#if FOREVERVALIDATOR_SEARCH_CORE
+        // (the core has no use for it, and leaves few ticks to the present kernel. It is by far the most of a session's memory: 1.6 GB on a RTX 5060)
+        if (usesCore) most = std::max(1u, most / FOREVERVALIDATOR_CORE_SCRATCH_SHARE);
+#endif
         return static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(blocks, ResidentBlocks()) *
+                std::min<std::uint64_t>(blocks, most) *
                 SimulationBlockSize);
     }
 
@@ -9192,7 +9201,7 @@ struct CudaSearchExecutor::Impl {
         const bool pooled = !baseline && FOREVERVALIDATOR_SEARCH_POOL != 0;
         SimulationLaunch simulation{
                 firstCandidateId, slotCount, baseline, currentTimeSeconds,
-                pooled ? std::min(simulationBlocks, ResidentBlocks())
+                pooled ? std::min(simulationBlocks, scratchLanes / SimulationBlockSize)
                        : simulationBlocks,
                 simulationResume.Get(), CandidatePool{}, snapshots};
         simulation.pool.resumeStride = scratchLanes;
