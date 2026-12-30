@@ -39,6 +39,9 @@ __device__ __forceinline__ std::uint32_t Entry(const FillArguments &a, std::uint
 __global__ inline void FillNames(FillArguments a) {
     constexpr std::uint32_t Words = MostCandidates / 32u;
     __shared__ std::uint32_t wheels[CoarseCells][Words], bodies[CoarseCells][Words];   // (a bit a piece)
+    // The planes that the block's cells choose their floors from: those of its pieces, equal ones once, Planes of them evenly from first to last; and which pieces each has behind it.
+    constexpr std::uint32_t Planes = 32u;
+    __shared__ std::uint32_t single[Words], behind[Planes][Words]; __shared__ float4 planes[Planes];
     const std::uint32_t b = blockIdx.x, t = threadIdx.x;
     const FillWanted w = a.wanted[b];
     if (w.count == 0u && w.number == EmptyBlock) return;
@@ -50,6 +53,9 @@ __global__ inline void FillNames(FillArguments a) {
         return;
     }
     for (std::uint32_t i = t; i < CoarseCells * Words; i += FillThreads) { wheels[0][i] = 0u; bodies[0][i] = 0u; }
+    for (std::uint32_t i = t; i < Planes * Words; i += FillThreads) behind[0][i] = 0u;
+    if (t < Words) single[t] = 0u;
+    if (t < Planes) planes[t] = {0.0f, 0.0f, 0.0f, -1.0e30f};   // (nothing is behind it)
     std::int32_t xyz[3]; PlaceOf(a, w.at, xyz);
     __syncthreads();
     {
@@ -61,22 +67,59 @@ __global__ inline void FillNames(FillArguments a) {
             if (Reaches(p, low, high, a.reach.wheel, 0.0f, 0)) atomicOr(&wheels[c][k >> 5u], 1u << (k & 31u));
         }
     }
+    // (a piece's plane from the block's corner, as FillLocalOf has it)
+    const auto planeOf = [&](std::uint32_t k) { const FillPiece &p = a.pieces[a.candidates[w.first + k]]; const FillVec n = {p.normal[0], p.normal[1], p.normal[2]}; const FillVec by = {static_cast<float>(p.anchor[0] - xyz[0]) * BlockSize, static_cast<float>(p.anchor[1] - xyz[1]) * BlockSize, static_cast<float>(p.anchor[2] - xyz[2]) * BlockSize};
+        return float4{n.x, n.y, n.z, (p.kind & 2u) != 0u && p.box[1] <= 0.1f ? p.offset + FillDot(n, by) : INFINITY}; };
+    for (std::uint32_t k = t; k < w.count; k += FillThreads) {
+        const float4 its = planeOf(k); bool first = its.w != INFINITY;
+        for (std::uint32_t j = 0u; j < k && first; ++j) { const float4 o = planeOf(j); first = !(o.w != INFINITY && its.x * o.x + its.y * o.y + its.z * o.z > 0.9999f && fabsf(its.w - o.w) < 0.01f); }
+        if (first) atomicOr(&single[k >> 5u], 1u << (k & 31u));
+    }
+    __syncthreads();
+    std::uint32_t singles = 0u; for (std::uint32_t i = 0u; i < Words; ++i) singles += static_cast<std::uint32_t>(__popc(single[i]));
+    if (t < Planes && t < singles) {
+        std::uint32_t left = singles <= Planes ? t : t * singles / Planes, i = 0u, m = single[0];
+        while (left >= static_cast<std::uint32_t>(__popc(m))) { left -= static_cast<std::uint32_t>(__popc(m)); m = single[++i]; }
+        for (; left != 0u; --left) m &= m - 1u;
+        const float4 its = planeOf(i * 32u + (__ffs(static_cast<int>(m)) - 1)); planes[t] = {its.x, its.y, its.z, its.w + static_cast<float>(TableMaker::FloorSlack)};
+    }
+    __syncthreads();
+    for (std::uint32_t i = t; i < Planes * w.count; i += FillThreads) {
+        const std::uint32_t k = i / Planes, q = i % Planes; const float4 its = planes[q];
+        if (FillTop(FillLocalOf(a.pieces[a.candidates[w.first + k]], xyz), {its.x, its.y, its.z}, a.reach.slack) <= its.w) atomicOr(&behind[q][k >> 5u], 1u << (k & 31u));
+    }
     __syncthreads();
     if (t < BodyCells) {
         FillKey key; std::uint32_t count = 0u; key.Add(0x40000000u); key.Add(w.at);   // (a body's list is no wheel's, and of one block: its boxes count from there)
         for (std::uint32_t i = 0u; i < Words; ++i) count += static_cast<std::uint32_t>(__popc(bodies[t][i]));
         BodyCell cell = NoBody(count > MostBodyPieces ? Refused : 0u);
         if (count != 0u && count <= MostBodyPieces) {
-            const auto each = [&](const auto &f) { for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = bodies[t][i]; m != 0u; m &= m - 1u) f(FillLocalOf(a.pieces[a.candidates[w.first + i * 32u + (__ffs(static_cast<int>(m)) - 1)]], xyz)); };
-            FillVec low, high; FillCoarse(t, a.reach.slack, low, high);
-            const FillFloor floor = FillFloors(each, low, high, a.reach.slack);
+            const auto piece = [&](std::uint32_t at, std::uint32_t m) { return a.candidates[w.first + at * 32u + (__ffs(static_cast<int>(m)) - 1)]; };
+            FillVec low, high; FillCoarse(t, a.reach.slack, low, high); const FillVec middle = (low + high) * 0.5f, half = high - middle;
+            FillFloor floor = {{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}, {-1.0f, -1.0f}}; std::uint32_t chosen[2] = {Planes, Planes};
+            for (std::uint32_t k = 0u; k < 2u; ++k) {
+                float most = 0.0f;
+                for (std::uint32_t q = 0u; q < Planes && q < singles; ++q) {
+                    const float4 its = planes[q]; const float portion = FillPortion({its.x, its.y, its.z}, its.w, middle, half);
+                    if (portion <= 0.0f) continue;
+                    std::uint32_t fresh = 0u, again = 0u;
+                    for (std::uint32_t i = 0u; i < Words; ++i) { const std::uint32_t m = bodies[t][i] & behind[q][i], old = k == 1u && chosen[0] < Planes ? behind[chosen[0]][i] : 0u; fresh += static_cast<std::uint32_t>(__popc(m & ~old)); again += static_cast<std::uint32_t>(__popc(m & old)); }
+                    const float worth = portion * (static_cast<float>(fresh) + 0.3f * static_cast<float>(again));
+                    if (worth > most) { most = worth; chosen[k] = q; }
+                }
+                if (chosen[k] == Planes) break;
+                // (as low as what is behind it allows)
+                const float4 its = planes[chosen[k]]; float far = -1.0e30f;
+                for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = bodies[t][i] & behind[chosen[k]][i]; m != 0u; m &= m - 1u) far = FillMost(far, FillTop(FillLocalOf(a.pieces[piece(i, m)], xyz), {its.x, its.y, its.z}, a.reach.slack));
+                floor.normal[k] = {its.x, its.y, its.z}; floor.offset[k] = far;
+            }
+            std::uint32_t of[2][Words];   // (which of the cell's pieces each of the two has behind it: FillBehind, once)
+            for (std::uint32_t i = 0u; i < Words; ++i) { of[0][i] = of[1][i] = 0u; for (std::uint32_t m = bodies[t][i]; m != 0u; m &= m - 1u) { const std::uint32_t is = FillBehind(FillLocalOf(a.pieces[piece(i, m)], xyz), floor, a.reach.slack), bit = m & (0u - m); if ((is & 1u) != 0u) of[0][i] |= bit; if ((is & 2u) != 0u) of[1][i] |= bit; } }
             std::uint32_t eights = 0u;
             for (std::uint32_t part = 0u; part < 4u; ++part) {
                 std::uint32_t n = 0u; key.Add(0x40000001u + part);
-                for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = bodies[t][i]; m != 0u; m &= m - 1u) {
-                    const std::uint32_t piece = a.candidates[w.first + i * 32u + (__ffs(static_cast<int>(m)) - 1)];
-                    if (FillPart(FillBehind(FillLocalOf(a.pieces[piece], xyz), floor, a.reach.slack)) == part) { key.Add(piece); ++n; }
-                }
+                const std::uint32_t its = part == 0u ? 1u : part == 1u ? 0u : part;   // (FillPart)
+                for (std::uint32_t i = 0u; i < Words; ++i) for (std::uint32_t m = bodies[t][i] & ((its & 1u) != 0u ? of[0][i] : ~of[0][i]) & ((its & 2u) != 0u ? of[1][i] : ~of[1][i]); m != 0u; m &= m - 1u) { key.Add(piece(i, m)); ++n; }
                 n = (n + 7u) / 8u; eights += n; if (part < 3u) cell.parts |= n << 8u * part;
             }
             for (std::uint32_t k = 0u; k < 2u; ++k) {
