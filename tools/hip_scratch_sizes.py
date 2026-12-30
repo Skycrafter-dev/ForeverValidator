@@ -86,6 +86,24 @@ def repack(data, item, value):
     return True
 
 
+def make_room(data, kernel, given):
+    """Writes a size of 128 or more where the metadata has one byte for it: the kernel's language, which nothing reads, is
+    said in fewer ("HIP" for "OpenCL C"), and what lies between moves. As long as before. False: not laid out as expected."""
+    language, version, size = (kernel.get(key) for key in (".language", ".language_version", SIZE_KEY))
+    if (language is None or version is None or language.value != "OpenCL C" or language.end - language.at != 9 or
+            not isinstance(version.value, list) or not version.value or
+            version.value[0].end - version.value[0].at != 1 or size.end - size.at != 1 or
+            not language.end <= version.at < version.end <= size.at):
+        return False
+    major = version.value[0]
+    moved = (b"\xa3HIP" + bytes(data[language.end:major.at]) + b"\xcc" + bytes(data[major.at:major.end]) +
+             bytes(data[major.end:size.at]) + b"\xce" + given.to_bytes(4, "big"))
+    if len(moved) != size.end - language.at:
+        return False
+    data[language.at:size.end] = moved
+    return True
+
+
 def images(data):
     """(target, start, size) of every AMD code object in the file."""
     position = 0
@@ -201,7 +219,7 @@ def handle(path, check):
                 problems.append(f"{where}: unsafe scratch: {size} bytes a thread, {spacing(size, wave)} a wave")
                 continue
             given = larger(size, wave)
-            if not repack(data, kernel[SIZE_KEY], given):
+            if not repack(data, kernel[SIZE_KEY], given) and not make_room(data, kernel, given):
                 problems.append(f"{where}: {given} bytes of scratch do not fit where the metadata says {size}")
                 continue
             struct.pack_into("<I", data, descriptor + 4, given)
