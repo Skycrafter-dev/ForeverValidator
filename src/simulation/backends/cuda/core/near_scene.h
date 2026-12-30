@@ -52,9 +52,12 @@ struct Ground;
 #ifndef TABLE_WHEEL_BITS
 #define TABLE_WHEEL_BITS 4u   // (3u: cells of half a meter, for cards with little memory)
 #endif
-constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 60u, MostBodyPieces = 1016u, WantedMost = 4095u;
+constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 1016u, WantedMost = 4095u;
 constexpr float BlockSize = 4.0f, BodyRoom = 0.02f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
+// A flat piece of the map, a triangle or two: n, n . point; its box in the world: the middle and half its size, 10 bits an axis in sixteenths of a meter (1023: as large as may be); the line between its two triangles (of one alone: its longest side), m and m . point,
+// m in the piece's plane and away from the first triangle. A plane or line that is less sure than BodyRoom has a shorter n or m, down to 0. Its triangles are named[piece * 2] and the next one.
+struct alignas(16) FlatPiece { float plane[4], middle[3]; std::uint32_t half; float side[4]; };
 // What the exact test wants of a triangle, for one that stands straight all of it. what: StandsStraight | 16: a trigger; corners and bounds in the mesh's axes, where 'what' says so with the other sign.
 struct alignas(16) MapFace {
     GmVec3 at; std::uint32_t what; GmVec3 center; std::uint32_t actor; GmVec3 half; std::uint32_t record;
@@ -62,14 +65,13 @@ struct alignas(16) MapFace {
     GmVec3 leafCenter; std::uint32_t unused0; GmVec3 leafHalf; std::uint32_t unused1;
 };
 static_assert(sizeof(MapFace) == 128u);
-struct alignas(16) BodyPiece { float plane[4], ball[4]; };   // (n, n . point; middle, radius)
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const std::uint32_t *numbers; const MapFace *faces; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list, in fours, the number in the cell's word counts them: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
-    // (numbers: beside named, in the same places: which face it is; the faces of a piece are 2 * its number and the next one. null: none)
-    const float *bodyPlane;   // (four floats for each of bodyList's entries, in its place: that piece's plane)
+    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const FlatPiece *pieces; const std::uint32_t *lists;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's are counted in fours)
+    const MapFace *faces;     // (of named[n], in its place)
+    const float *planes;      // (four for each entry of 'lists', in its place: that piece's plane)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
-    float middle[3], bodyReach[4];            // (in the car: the point whose cell the body asks; the largest radius of the four others, plus BodyRoom)
+    float middle[3];            // (in the car: the point whose cell the body asks)
 };
 // Whether a surface stands straight (near_exact.cuh): the ways into the mesh and out of it turn by quarters about the height, to the bit, and are each other's inverse. 0: no; else 8, 1 and 2 where x and z of the mesh have the other sign, 4 at an odd quarter.
 inline std::uint32_t StandsStraight(const CudaSceneSurfacePlace &place) {

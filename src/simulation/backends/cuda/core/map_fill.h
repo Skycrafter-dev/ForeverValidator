@@ -97,7 +97,7 @@ struct FillKey {
 // The host's part: the pieces round the run, and which of them reach a block.
 struct MapFillPlan {
     TableMaker maker;   // (its pieces, index and reaches; its own cells stay empty)
-    std::vector<FillPiece> pieces; std::vector<Named> names; std::vector<MapFace> faces; std::vector<BodyPiece> bodies;
+    std::vector<FillPiece> pieces; std::vector<Named> names; std::vector<MapFace> faces; std::vector<FlatPiece> flat;
     FillReach reach{};
     std::uint32_t bins[3]{}; std::vector<std::uint32_t> binFirst, binned, large;
     static constexpr std::uint32_t Bin = 4u;   // blocks
@@ -125,10 +125,10 @@ struct MapFillPlan {
             pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3);
             kept.push_back(p);
         }
-        maker.pieces.swap(kept); maker.body.clear(); maker.named.clear();
+        maker.pieces.swap(kept); maker.flat.clear(); maker.named.clear();
         for (const TableMaker::Placed &p : maker.pieces) maker.AddBody(p);
         maker.AddNobody();   // (the last one)
-        bodies.swap(maker.body); names.swap(maker.named);
+        flat.swap(maker.flat); names.swap(maker.named);
         // the bins
         std::vector<std::uint32_t> count(std::size_t(bins[0]) * bins[1] * bins[2] + 1u, 0u);
         for (int pass = 0; pass < 2; ++pass) {
@@ -175,16 +175,14 @@ struct MapFillPlan {
         if (!large.empty()) std::sort(to.begin() + from, to.end());
     }
 };
-// (the test's way, on the host) A cell's list: halves of pieces, piece << 1 | half; for the body pieces << 1.
+// (the test's way, on the host) The pieces of a cell's list.
+inline bool FillReaches(const FillLocal &t, const FillVec &low, const FillVec &high, float reach, float aside) { for (int half = 0; half < ((t.kind & 1u) != 0u ? 2 : 1); ++half) if (FillNear(t, half, low, high, reach, aside)) return true; return false; }
 inline void FillListOf(const MapFillPlan &plan, const std::vector<std::uint32_t> &candidates, const std::int32_t (&block)[3], bool body, std::uint32_t cell, std::vector<std::uint32_t> &list) {
     FillVec cl, ch, l, h; FillCoarse(body ? cell : FillCoarseOf(cell), plan.reach.slack, cl, ch); if (!body) FillFine(cell, plan.reach.slack, l, h);
     list.clear();
     for (const std::uint32_t i : candidates) {
         const FillLocal t = FillLocalOf(plan.pieces[i], block);
-        for (int half = 0; half < ((t.kind & 1u) != 0u ? 2 : 1); ++half) {
-            if (body) { if (FillNear(t, half, cl, ch, plan.reach.body, plan.reach.aside)) { list.push_back(i << 1u); break; } }
-            else if (FillNear(t, half, cl, ch, plan.reach.wheel, 0.0f) && FillNear(t, half, l, h, plan.reach.wheel, 0.0f)) list.push_back(i << 1u | std::uint32_t(half));
-        }
+        if (body ? FillReaches(t, cl, ch, plan.reach.body, plan.reach.aside) : FillReaches(t, cl, ch, plan.reach.wheel, 0.0f) && FillReaches(t, l, h, plan.reach.wheel, 0.0f)) list.push_back(i);
     }
 }
 }  // namespace nearlist

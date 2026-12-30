@@ -18,8 +18,8 @@ struct TableMaker {
     struct Placed { V corner[4]; V low, high, normal; double offset, room, box; std::uint32_t surface, cell[2]; bool two, known; };   // (a piece in the world; known: its plane)
     std::vector<Placed> pieces;
     MapTable table{};
-    std::vector<std::uint32_t> bricks, wanted, wheelCells, bodyCells, bodyList; std::vector<Named> named; std::vector<BodyPiece> body;
-    std::map<std::vector<std::uint32_t>, std::uint32_t> wheelLists, bodyLists;
+    std::vector<std::uint32_t> bricks, wanted, wheelCells, bodyCells, lists; std::vector<Named> named; std::vector<FlatPiece> flat;
+    std::map<std::vector<std::uint32_t>, std::uint32_t> wheelLists, listss;
     std::vector<std::uint32_t> ofBlock;
     double wheelReach = 0.0, bodyAll = 0.0, bodyAside = 0.0, slack = 0.0; bool good = false;
 
@@ -92,14 +92,14 @@ struct TableMaker {
         for (int a = 0; a < 3; ++a) { if (region != nullptr) { table.origin[a] = static_cast<float>(region[a]); table.size[a] = static_cast<std::uint32_t>((region[3 + a] - region[a]) / BlockSize + 0.5); number *= table.size[a]; continue; } table.origin[a] = static_cast<float>((std::floor(lows[a] / BlockSize) - 2.0) * BlockSize); table.size[a] = static_cast<std::uint32_t>((std::floor(highs[a] / BlockSize) + 3.0) - table.origin[a] / BlockSize); number *= table.size[a]; }
         if (number > 1u << 26u) return;   // (too large a place for one index)
         const auto &hot = car.hot; double l[3] = {1e30, 1e30, 1e30}, u[3] = {-1e30, -1e30, -1e30};
-        for (int j = 0; j < 8; ++j) { const Shape &s = car.shape[hot.shape[j]]; const double r = std::fmax(s.radius[0], std::fmax(s.radius[1], s.radius[2])); if (j < 4) wheelReach = std::fmax(wheelReach, r); else { table.bodyReach[j - 4] = static_cast<float>(r + BodyRoom); for (int a = 0; a < 3; ++a) { l[a] = std::fmin(l[a], double(s.low[a])); u[a] = std::fmax(u[a], double(s.high[a])); } } }
+        for (int j = 0; j < 8; ++j) { const Shape &s = car.shape[hot.shape[j]]; const double r = std::fmax(s.radius[0], std::fmax(s.radius[1], s.radius[2])); if (j < 4) wheelReach = std::fmax(wheelReach, r); else { for (int a = 0; a < 3; ++a) { l[a] = std::fmin(l[a], double(s.low[a])); u[a] = std::fmax(u[a], double(s.high[a])); } } }
         for (int a = 0; a < 3; ++a) table.middle[a] = static_cast<float>(0.5 * (l[a] + u[a]));
         for (int j = 4; j < 8; ++j) { const Shape &s = car.shape[hot.shape[j]]; double d2 = 0.0; for (int a = 0; a < 3; ++a) { const double d = std::fmax(std::fabs(double(s.low[a]) - table.middle[a]), std::fabs(double(s.high[a]) - table.middle[a])); d2 += d * d; } bodyAll = std::fmax(bodyAll, std::sqrt(d2)); d2 = 0.0; for (int a = 0; a < 3; ++a) { const double d = 0.5 * (double(s.low[a]) + s.high[a]) - table.middle[a]; d2 += d * d; } bodyAside = std::fmax(bodyAside, std::sqrt(d2) + 0.001); }
         wheelReach += 0.001; bodyAll += BodyRoom;
         bricks.assign(number, 0u); wanted.assign(1u + WantedMost, 0u); wheelCells.assign(2u * WheelCells, TooMany << 24u); bodyCells.assign(2u * BodyCells, TooMany << 24u); ofBlock.assign(2u, 0u);
         if (region == nullptr) for (const Placed &t : pieces) AddBody(t);
         AddNobody();
-        bodyList.assign(4u, nobody);
+        lists.assign(4u, nobody);
         good = true;
     }
     static void Sides(const Placed &t, int half, V (&to)[3]) { to[0] = t.corner[0]; to[1] = t.corner[1 + half]; to[2] = t.corner[2 + half]; }
@@ -120,36 +120,40 @@ struct TableMaker {
         const double step = double(BlockSize) / big, fine = step / small;
         for (std::uint32_t z = 0u; z < big; ++z) for (std::uint32_t y = 0u; y < big; ++y) for (std::uint32_t x = 0u; x < big; ++x) {
             const V corner = Plus(from, {x * step, y * step, z * step}); V l, h; grown(corner, step, l, h);
-            list.clear(); near.clear();
-            for (const std::uint32_t i : its) { const Placed &t = pieces[i]; for (int half = 0; half < (t.two ? 2 : 1); ++half) { if (NearTo(t, half, l, h, bodyAll, bodyAside) && (list.empty() || list.back() != i)) list.push_back(i); if (NearTo(t, half, l, h, wheelReach, 0.0)) near.push_back(i << 1u | half); } }
+            list.clear(); near.clear(); const auto reaches = [&](std::uint32_t i, double reach, double aside) { for (int half = 0; half < (pieces[i].two ? 2 : 1); ++half) if (NearTo(pieces[i], half, l, h, reach, aside)) return true; return false; };
+            for (const std::uint32_t i : its) { if (reaches(i, bodyAll, bodyAside)) list.push_back(i); if (reaches(i, wheelReach, 0.0)) near.push_back(i); }
             std::uint32_t &word = bodies[x + big * (y + big * z)];
             if (list.size() > MostBodyPieces) word = TooMany << 24u;
             else if (!list.empty()) {
-                auto found = bodyLists.find(list);
-                if (found == bodyLists.end()) { found = bodyLists.emplace(list, static_cast<std::uint32_t>(bodyList.size() / 4u)).first; for (const std::uint32_t i : list) bodyList.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); while (bodyList.size() % 4u != 0u) bodyList.push_back(nobody); }
+                auto found = listss.find(list);
+                if (found == listss.end()) { found = listss.emplace(list, static_cast<std::uint32_t>((lists.size() + 3u) / 4u)).first; while (lists.size() % 4u != 0u) lists.push_back(nobody); for (const std::uint32_t i : list) lists.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); while (lists.size() % 4u != 0u) lists.push_back(nobody); }
                 word = found->second < 1u << 24u ? static_cast<std::uint32_t>((list.size() + 3u) / 4u) << 24u | found->second : TooMany << 24u;
             }
             if (near.empty()) continue;
             for (std::uint32_t c = 0u; c < small * small * small; ++c) {
                 const std::uint32_t i = c % small, j = c / small % small, k = c / small / small; grown(Plus(corner, {i * fine, j * fine, k * fine}), fine, l, h);
-                list.clear(); for (const std::uint32_t n : near) if (NearTo(pieces[n >> 1u], n & 1u, l, h, wheelReach, 0.0)) list.push_back(n);
+                list.clear(); for (const std::uint32_t n : near) if (reaches(n, wheelReach, 0.0)) list.push_back(n);
                 std::uint32_t &word = wheel[(x * small + i) + (big * small) * ((y * small + j) + (big * small) * (z * small + k))];
                 if (list.empty()) continue;
                 if (list.size() > MostWheelNames) { word = TooMany << 24u; continue; }
                 auto found = wheelLists.find(list);
-                if (found == wheelLists.end()) { found = wheelLists.emplace(list, static_cast<std::uint32_t>(named.size())).first; for (const std::uint32_t n : list) named.push_back({pieces[n >> 1u].surface, pieces[n >> 1u].cell[n & 1u]}); }
+                if (found == wheelLists.end()) { found = wheelLists.emplace(list, static_cast<std::uint32_t>(lists.size())).first; for (const std::uint32_t i : list) lists.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); }
                 word = found->second < 1u << 24u ? static_cast<std::uint32_t>(list.size()) << 24u | found->second : TooMany << 24u;
             }
         }
         wheelCells.insert(wheelCells.end(), wheel.begin(), wheel.end()); bodyCells.insert(bodyCells.end(), bodies.begin(), bodies.end()); ofBlock.push_back(at); bricks[at] = number;
     }
     std::uint32_t nobody = 0u;   // (what fills a list's last four: a piece that nothing meets)
-    void AddNobody() { nobody = static_cast<std::uint32_t>(body.size()) << 1u; named.push_back({NoSurface, 0u}); named.push_back({NoSurface, 0u}); body.push_back({{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}}); }
+    void AddNobody() { nobody = static_cast<std::uint32_t>(flat.size()) << 1u; named.push_back({NoSurface, 0u}); named.push_back({NoSurface, 0u}); flat.push_back({{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, 0u, {0.0f, 0.0f, 0.0f, 0.0f}}); }
     void AddBody(const Placed &t) {
-        const V m = Times(Plus(t.low, t.high), 0.5); double r = 0.0; for (int i = 0; i < 4; ++i) r = std::fmax(r, Length(Minus(t.corner[i], m)));
+        const V m = Times(Plus(t.low, t.high), 0.5); const V h = Times(Minus(t.high, t.low), 0.5); const auto side = [&](double size) { const double steps = std::ceil((size + t.box + slack) * 16.0); return steps < 1023.0 ? static_cast<std::uint32_t>(steps) : 1023u; };
         named.push_back({t.surface, t.cell[0]}); named.push_back({t.surface, t.two ? t.cell[1] : t.cell[0]});
         const double k = std::fmin(1.0, 0.9 * BodyRoom / t.room);   // (a plane that is less sure is made shorter: the same test then leaves it more room)
-        body.push_back({{float(k * t.normal.x), float(k * t.normal.y), float(k * t.normal.z), float(k * t.offset)}, {float(m.x), float(m.y), float(m.z), float(r + t.box + slack)}});
+        // (the line: of two triangles from corner 0 to corner 2, of one alone its longest side; the first triangle is on the side that m points away from)
+        int from = 0, to = 2, other = 1; if (!t.two) for (int i = 0; i < 3; ++i) if (Length(Minus(t.corner[(i + 1) % 3], t.corner[i])) > Length(Minus(t.corner[to], t.corner[from]))) { from = i; to = (i + 1) % 3; other = (i + 2) % 3; }
+        V m2 = Cross(t.known ? t.normal : V{0, 0, 0}, Minus(t.corner[to], t.corner[from])); const double size = Length(m2); m2 = size > 1.0e-6 ? Times(m2, 1.0 / size) : V{0, 0, 0}; if (Dot(m2, Minus(t.corner[other], t.corner[from])) > 0.0) m2 = Times(m2, -1.0);
+        if (t.box + slack > 0.9 * BodyRoom || (t.two && Dot(m2, Minus(t.corner[3], t.corner[0])) < 0.0)) m2 = {0, 0, 0};
+        flat.push_back({{float(k * t.normal.x), float(k * t.normal.y), float(k * t.normal.z), float(k * t.offset)}, {float(m.x), float(m.y), float(m.z)}, side(h.x) | side(h.y) << 10u | side(h.z) << 20u, {float(m2.x), float(m2.y), float(m2.z), float(Dot(m2, t.corner[from]))}});
     }
     // All blocks that are asked for. How many were made.
     std::uint32_t FillWanted(std::uint32_t *asked) {
