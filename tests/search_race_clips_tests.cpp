@@ -114,6 +114,9 @@ constexpr Replay Replays[] = {
         // an ordinary car)
         {"tmunlimiter-04-blocks.Replay.Gbx"},
         {"recorded-countdown.Replay.Gbx", 0u, 0u, 5000u, 0u, 0u, 4000u, true},
+        // The finish of a Stunts map (another environment's, and its car),
+        // whose recording has a finish of its own among the inputs.
+        {"stunts-late-finish.Replay.Gbx", 65700u},
 };
 
 bool InTwinTest(const Replay &replay) {
@@ -502,11 +505,8 @@ void CheckExactRebuild(PhysicsSandbox &cpu, const PhysicsSandboxState &raceStart
                        const std::vector<PhysicsSandboxInputEvent> &inputs,
                        const PhysicsSandboxStateView &best) {
 #if defined(FOREVERVALIDATOR_HAS_TWIN) && FOREVERVALIDATOR_HAS_TWIN
-    const auto at = Require(branch.RestoreState(from));
-    if (at.mapEnvironment != MapEnvironment::Stadium ||
-        at.vehicleModel != VehicleModel::StadiumCar || best.timeMs <= fromMs) {
-        return;
-    }
+    static_cast<void>(Require(branch.RestoreState(from)));
+    if (best.timeMs <= fromMs) return;
     const auto bridge = Require(twin::CreateTwinBridge(branch));
     twin::TwinBridgeOptions options;
     options.threads = 2u;

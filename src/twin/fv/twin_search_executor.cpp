@@ -576,8 +576,8 @@ struct CpuStuntMath {
 class TwinStuntPhysics final : public CandidatePhysics {
 public:
     TwinStuntPhysics(std::shared_ptr<const experimental::twin::TwinWorld> world,
-            const tw::model::TwinState &start, const stunts::CandidateSidecar &seed)
-        : world_(std::move(world)), start_(start), seed_(seed),
+            const tw::model::TwinState &start, const stunts::CandidateSidecar &seed, bool endsAtRecordedFinish)
+        : world_(std::move(world)), start_(start), seed_(seed), endsAtRecordedFinish_(endsAtRecordedFinish),
           cache_(experimental::twin::internal::NewCollisionCache(world_->Internal())) {}
     bool Begin(std::string *) override {
         state_ = start_;
@@ -596,7 +596,7 @@ public:
         if (count != 1u || events_.status != tw::step::Status::Ok || state_.tickMs != tick.timeMs)
             return false;
         const auto inputs = ToStuntInputs(tick, tick.stuntsInput);
-        recordedFinish_ = inputs.recordedFinish;
+        recordedFinish_ = endsAtRecordedFinish_ && inputs.recordedFinish;
         const tw::stunts::TickContacts contacts{events_.wheelContacts, events_.bodyContacts,
                 {events_.bodyNormalSum[0], events_.bodyNormalSum[1], events_.bodyNormalSum[2]}, events_.respawns};
         return stunts::Advance<CpuStuntMath>(score_,
@@ -622,6 +622,7 @@ private:
     tw::step::Events events_{};
     experimental::twin::internal::CollisionCachePtr cache_;
     std::uint32_t control_ = 0u;
+    bool endsAtRecordedFinish_ = true;   // RecordedFinishEnds
     bool recordedFinish_ = false;
 };
 
@@ -630,8 +631,9 @@ class TwinScriptPhysics final : public CandidatePhysics {
 public:
     // stunts: where the stunt points start, null without them.
     TwinScriptPhysics(std::shared_ptr<const experimental::twin::TwinWorld> world, std::shared_ptr<const tw::fv::ScriptStart> start,
-                      const stunts::CandidateSidecar *stunts)
-        : world_(std::move(world)), start_(std::move(start)), physics_(*world_->Internal().packs) {
+                      const stunts::CandidateSidecar *stunts, bool endsAtRecordedFinish)
+        : world_(std::move(world)), start_(std::move(start)), physics_(*world_->Internal().packs),
+          endsAtRecordedFinish_(endsAtRecordedFinish) {
         if (stunts != nullptr) seed_ = *stunts;
     }
     bool Begin(std::string *diagnostic) override {
@@ -645,7 +647,7 @@ public:
     bool Step(const ReplayControlTick &tick) override {
         control_ = TwinPhysics::ToTwinControl(tick);
         if (!physics_.Step(tick) || physics_.State().tickMs != tick.timeMs) return false;
-        recordedFinish_ = seed_ && tick.actions.finishRace;
+        recordedFinish_ = endsAtRecordedFinish_ && seed_ && tick.actions.finishRace;
         if (!seed_) return true;
         const tw::step::Events &events = physics_.Events();
         const tw::stunts::TickContacts contacts{events.wheelContacts, events.bodyContacts,
@@ -688,6 +690,7 @@ private:
     std::optional<stunts::CandidateSidecar> seed_;
     stunts::CandidateSidecar score_{};
     std::uint32_t control_ = 0u;
+    bool endsAtRecordedFinish_ = true;   // RecordedFinishEnds
     bool recordedFinish_ = false;
 };
 
@@ -951,10 +954,10 @@ public:
                 if (!physics->Init(source_, SimulationBackend::OptimizedCpu, branch_, diagnostic)) return false;
                 worker->physics = std::move(physics);
             } else if (scriptStart_) {
-                worker->physics = std::make_unique<TwinScriptPhysics>(twinWorld_, scriptStart_, stuntsBranch_.get());
+                worker->physics = std::make_unique<TwinScriptPhysics>(twinWorld_, scriptStart_, stuntsBranch_.get(), RecordedFinishEnds());
             } else if (stuntsBranch_) {
                 worker->physics = std::make_unique<TwinStuntPhysics>(twinWorld_,
-                        experimental::twin::internal::ToModel(twinBranch_), *stuntsBranch_);
+                        experimental::twin::internal::ToModel(twinBranch_), *stuntsBranch_, RecordedFinishEnds());
             } else if (!InitTwinRunner(*worker, diagnostic)) {
                 return false;
             }
@@ -1370,10 +1373,16 @@ private:
             }
             const auto &tick = source_.timeline[source_.branchCursor + t];
             (*out)[t] = TwinPhysics::ToTwinControl(ControlsFromState(control), tick.actions);
-            if (stuntInputs != nullptr)
+            if (stuntInputs != nullptr) {
                 (*stuntInputs)[t] = ToStuntInputs(tick, StuntsFromState(control, config_.prestartDurationMs));
+                if (!RecordedFinishEnds()) (*stuntInputs)[t].recordedFinish = false;
+            }
         }
     }
+
+    // On a Stunts map the recording's own finish (an input event) ends the count of the points, so also the attempt. The
+    // finish time is of the car that crosses the line, as in the exact engines: sooner or later than the recording's.
+    bool RecordedFinishEnds() const { return config_.evaluator.kind != CudaSearchEvaluatorKind::FinishTime; }
 
     static bool GatesReadWheels(const CudaSearchEvaluatorConfiguration &evaluator) {
         const auto *gates = reinterpret_cast<const experimental::gate_entry::Gate *>(evaluator.customVolumeVertices);
