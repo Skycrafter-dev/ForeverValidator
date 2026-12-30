@@ -64,6 +64,7 @@
 #endif
 #include "simulation/backends/cuda/core/cuda_core_kernel.h"
 #include "simulation/backends/cuda/core/cuda_core_tick.cuh"
+#include "simulation/backends/cuda/core/map_fill.cuh"
 #if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS) && !defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
 #include "simulation/backends/cuda/core/cuda_car_order.cuh"
 #endif
@@ -7167,6 +7168,22 @@ struct SearchAhead {
     }
 };
 
+#if FOREVERVALIDATOR_SEARCH_CORE
+namespace {
+cudaError_t LaunchMapFill(const nearlist::FillArguments &a) {
+    nearlist::FillNames<<<a.blocks, nearlist::FillThreads>>>(a);
+    nearlist::FillLists<<<(a.slotMask + 64u) / 64u, 64u>>>(a);
+    nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
+    return cudaGetLastError();
+}
+cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
+    nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
+    return cudaGetLastError();
+}
+#include "simulation/backends/cuda/core/cuda_core_map.cuh"
+}  // namespace
+#endif
+
 struct CudaSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -7328,6 +7345,12 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
+#if FOREVERVALIDATOR_CORE_MAP
+    // What the map table is made from, until the first launch has asked for one (CoreMapUse), and the one that it got.
+    struct CoreMapSource { std::vector<std::uint64_t> scene; nearlist::Built built; CoreMapUse::Key key; };
+    std::unique_ptr<CoreMapSource> coreMapSource;
+    CoreMapUse coreMap;
+#endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     std::uint32_t coreBodies = 0u;
@@ -7384,7 +7407,7 @@ struct CudaSearchExecutor::Impl {
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
         bool skewed = false;
-        const nearlist::Built built = nearlist::MakeScene(scene.data(), &skewed);
+        nearlist::Built built = nearlist::MakeScene(scene.data(), &skewed);
         coreWide = coreWide || skewed;
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
@@ -7437,7 +7460,37 @@ struct CudaSearchExecutor::Impl {
             return refuse("memory");
         }
         usesCore = true;
+#if FOREVERVALIDATOR_CORE_MAP
+        // (the narrow core alone asks it)
+        if (coreWide || coreScripted || clips || std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") != nullptr) return;
+        CoreMapUse::Key key;
+        if (cudaGetDevice(&key.device) != cudaSuccess) return;
+        CoreMapUse::Mix(key.scene, scene.data(), scene.size() * sizeof(scene[0]));
+        std::uint64_t its[2] = {};
+        CoreMapUse::Mix(its, &coreConstants->car, sizeof coreConstants->car);
+        key.car = its[0] ^ its[1];
+        coreMapSource.reset(new CoreMapSource{std::move(scene), std::move(built), key});
+#endif
     }
+#if FOREVERVALIDATOR_CORE_MAP
+    // The table for a launch: made or taken over at a session's first one, when its own memory is all there.
+    void PrepareCoreMap(nearlist::Scene &scene) {
+        if (coreMapSource != nullptr) {
+            const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
+            const auto began = std::chrono::steady_clock::now();
+            coreMap.Take(source->key, [&](CoreMap &map) {
+                const GmVec3 &start = configuration.branchState.body.current.position;
+                return map.Make(source->scene.data(), source->built, coreConstants->car, {start.x, start.y, start.z});
+            });
+            if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+                std::fprintf(stderr, "map table: %s after %.1f ms\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+            }
+        }
+        if (coreMap.Get() == nullptr) return;
+        if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
+        scene.map = coreMap.Get()->Table();
+    }
+#endif
 #endif
     DeviceAllocation<std::uint32_t> captureResume;
     // The scripts of the candidates and at the branch, for a map with any.
@@ -8615,6 +8668,9 @@ struct CudaSearchExecutor::Impl {
         a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
+#if FOREVERVALIDATOR_CORE_MAP
+        PrepareCoreMap(a.nearScene);
+#endif
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
         a.mutableBoundaryControls = mutableBoundaryControls.Get();
@@ -8735,6 +8791,9 @@ struct CudaSearchExecutor::Impl {
                                             std::index_sequence_for<CoreArguments>{});
         }
         if (error != cudaSuccess) return error;
+#if FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) coreMap.Get()->Ask();
+#endif
         launch.resumeWords = a.resumeWords;
         launch.pool.resumeStride = a.lanes;
         launch.pool.recordWords = a.recordWords;
@@ -9423,6 +9482,12 @@ struct CudaSearchExecutor::Impl {
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
                 std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+#if FOREVERVALIDATOR_CORE_MAP
+                if (const CoreMap *const map = coreMap.Get()) {
+                    std::fprintf(stderr, "map table: %u blocks and %u empty ones, %u names, %u body entries, %.1f MB, %.1f ms to fill them%s\n", map->Blocks(), map->Empty(), map->Names(), map->BodyEntries(),
+                                 map->Bytes() / 1048576.0, map->Milliseconds(), map->Full() ? ", FULL" : "");
+                }
+#endif
             }
         }
 #endif

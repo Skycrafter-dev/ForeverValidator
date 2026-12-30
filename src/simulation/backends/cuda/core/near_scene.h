@@ -44,8 +44,23 @@ struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint
 // Where race clips give the car other shapes: the car of each of its sets of numbers.
 struct Kind { Car car; AnyShapes any; };
 struct Ground;
+// Whether the narrow core asks the map table (0: every car goes the way through the lists).
+#if !defined(FOREVERVALIDATOR_CORE_MAP)
+#define FOREVERVALIDATOR_CORE_MAP 1
+#endif
+// The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
+constexpr std::uint32_t TooMany = 255u, WheelBits = 4u, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 60u, MostBodyPieces = 254u, WantedMost = 4095u;
+constexpr float BlockSize = 4.0f, BodyRoom = 0.02f;
+struct alignas(8) Named { std::uint32_t surface, cell; };
+struct alignas(16) BodyPiece { float plane[4], ball[4]; };   // (n, n . point; middle, radius)
+struct MapTable {
+    std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
+    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
+    float origin[3]; std::uint32_t size[3];   // (size: in blocks)
+    float middle[3], bodyReach[4];            // (in the car: the point whose cell the body asks; the largest radius of the four others, plus BodyRoom)
+};
 // (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
-struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const CudaSceneSurfacePlace *places; const CudaSceneMeshLeaf *leaves; const std::uint32_t *materials; };
+struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const CudaSceneSurfacePlace *places; const CudaSceneMeshLeaf *leaves; const std::uint32_t *materials; MapTable map{}; };
 inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground *ground, std::uint32_t root, const void *packed, const void *there) {   // (packed: on the host; there: where the kernel reads it)
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *const at = static_cast<const char *>(there);
     return {nodes, order, ground, root, reinterpret_cast<const CudaSceneSurfacePlace *>(at + h.surfacePlaces.offset), reinterpret_cast<const CudaSceneMeshLeaf *>(at + h.meshLeaves.offset), reinterpret_cast<const std::uint32_t *>(at + h.materials.offset)};
