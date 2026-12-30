@@ -2665,7 +2665,7 @@ private:
         view.clips = Clips();
         view.moreSlots = MoreSlots();
         if (scriptStart_) {
-            TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr);
+            TwinScriptPhysics physics(twinWorld_, scriptStart_, nullptr, RecordedFinishEnds());
             if (!physics.Begin(error)) return false;
             physics.Read(&view);
         } else {
