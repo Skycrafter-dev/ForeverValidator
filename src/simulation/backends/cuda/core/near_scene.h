@@ -1,0 +1,173 @@
+// The still scene for the search core: wide trees over the surfaces and over each mesh's triangles, made on the host when a session starts.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <set>
+#include <vector>
+#include "simulation/backends/cuda/cuda_scene_storage.h"
+#include "simulation/backends/cuda/cuda_static_configuration.h"
+namespace nearlist {
+using namespace forevervalidator::simulation;
+constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0xffffu;
+// Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
+struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
+static_assert(sizeof(Node) == 256u);
+// A shape of the car in the car's space. A wheel's height comes from the candidate.
+struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
+// The shapes for the sieve: the four wheels in the wheels' order, then the others.
+struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6]; std::uint32_t shape[8]; };
+struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+struct Ground;
+struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
+struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
+
+struct Item { float low[3], high[3]; std::uint32_t child, surface; };
+inline std::uint32_t Build(std::vector<Item> &items, std::size_t from, std::size_t to, std::vector<Node> &nodes) {
+    // up to eight parts, always the one with the most in it is halved along its centers' longest side
+    struct Part { std::size_t from, to; };
+    std::vector<Part> parts{{from, to}};
+    while (parts.size() < 8u) {
+        std::size_t most = 0u;
+        for (std::size_t i = 1u; i < parts.size(); ++i) if (parts[i].to - parts[i].from > parts[most].to - parts[most].from) most = i;
+        Part p = parts[most];
+        if (p.to - p.from < 2u) break;
+        float low[3], high[3];
+        for (int a = 0; a < 3; ++a) { low[a] = 1e30f; high[a] = -1e30f; }
+        for (std::size_t i = p.from; i < p.to; ++i) for (int a = 0; a < 3; ++a) { const float c = items[i].low[a] + items[i].high[a]; low[a] = std::min(low[a], c); high[a] = std::max(high[a], c); }
+        int axis = 0;
+        for (int a = 1; a < 3; ++a) if (high[a] - low[a] > high[axis] - low[axis]) axis = a;
+        const std::size_t middle = (p.from + p.to) / 2u;
+        std::nth_element(items.begin() + p.from, items.begin() + middle, items.begin() + p.to, [axis](const Item &l, const Item &r) {
+            const float a = l.low[axis] + l.high[axis], b = r.low[axis] + r.high[axis]; return a != b ? a < b : (l.child != r.child ? l.child < r.child : l.surface < r.surface); });
+        parts[most] = {p.from, middle}; parts.push_back({middle, p.to});
+    }
+    const std::uint32_t at = static_cast<std::uint32_t>(nodes.size());
+    nodes.emplace_back();
+    Node node;
+    for (int k = 0; k < 8; ++k) {
+        float *f[6] = {node.lowX, node.lowY, node.lowZ, node.highX, node.highY, node.highZ};
+        float low[3] = {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()}, high[3] = {-low[0], -low[0], -low[0]};
+        node.child[k] = NoNode; node.surface[k] = NoSurface;
+        if (k < static_cast<int>(parts.size()) && parts[k].to > parts[k].from) {
+            for (std::size_t i = parts[k].from; i < parts[k].to; ++i) for (int a = 0; a < 3; ++a) { low[a] = std::min(low[a], items[i].low[a]); high[a] = std::max(high[a], items[i].high[a]); }
+            if (parts[k].to - parts[k].from == 1u) { node.child[k] = items[parts[k].from].child; node.surface[k] = items[parts[k].from].surface; }
+            else node.child[k] = Build(items, parts[k].from, parts[k].to, nodes);
+        }
+        for (int a = 0; a < 3; ++a) { f[a][k] = low[a]; f[3 + a][k] = high[a]; }
+    }
+    nodes[at] = node;
+    return at;
+}
+inline Item Boxed(const GmBoxAligned &b, std::uint32_t child, std::uint32_t surface) {
+    Item r; const float *c = &b.center.x, *h = &b.halfExtents.x;
+    for (int a = 0; a < 3; ++a) { r.low[a] = std::nextafterf(c[a] - h[a], -1e30f); r.high[a] = std::nextafterf(c[a] + h[a], 1e30f); }
+    r.child = child; r.surface = surface; return r;
+}
+inline Built MakeScene(const void *packed) {
+    Built out;
+    const auto *base = static_cast<const std::byte *>(packed);
+    const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed);
+    const auto bad = [&](const char *why) { out.good = false; out.why = why; return out; };
+    const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset);
+    const auto *walk = reinterpret_cast<const CudaSceneAccelerationCell *>(base + h.accelerationCells.offset);
+    const auto *cells = reinterpret_cast<const CudaSceneMeshCell *>(base + h.meshCells.offset);
+    const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+    if (h.movers.count != 0u) return bad("moving blocks");
+    if (h.surfaces.count >= NoSurface) return bad("too many surfaces");
+    out.order.assign(h.surfaces.count, 0u);
+    for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) for (std::uint32_t v : {surfaces[i].firstMaterial, surfaces[i].materialCount, 0u, 0u}) out.ground.push_back(v);
+    std::map<std::uint32_t, std::uint32_t> roots;
+    std::vector<Item> top;
+    std::uint64_t order = 0u;
+    std::set<std::uint32_t> seen;
+    for (std::uint32_t group : {1u, 3u, 4u}) {
+        const auto range = h.accelerationGroups[group - 1u];
+        if (range.cellCount <= 1u) continue;
+        for (std::uint32_t i = 0u; i < range.cellCount; ++i) {
+            const auto &cell = walk[range.firstCell + i];
+            if (cell.surfaceIndex >= h.surfaces.count) continue;
+            const auto &s = surfaces[cell.surfaceIndex];
+            if (s.type != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Mesh)) return bad("a surface that is no mesh");
+            // a place that is no rigid motion?
+            const auto &w = places[cell.surfaceIndex].localToWorld.rotation, &m = places[cell.surfaceIndex].worldToLocal.rotation;
+            const float *a = &w.basisX.x, *b = &m.basisX.x;
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1e-6f) return bad("a surface whose place is not rigid"); }
+            if (!seen.insert(cell.surfaceIndex).second) return bad("a surface twice");
+            out.order[cell.surfaceIndex] = static_cast<std::uint32_t>(++order) - s.firstOctreeCell; order += s.octreeCellCount;
+            auto found = roots.find(s.firstOctreeCell);
+            if (found == roots.end()) {
+                std::vector<Item> items;
+                for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (cells[s.firstOctreeCell + k].hasTriangle) items.push_back(Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | (s.firstOctreeCell + k), NoSurface));
+                found = roots.emplace(s.firstOctreeCell, items.empty() ? NoNode : Build(items, 0u, items.size(), out.nodes)).first;
+            }
+            if (found->second != NoNode) top.push_back(Boxed(cell.bounds, found->second, cell.surfaceIndex));
+        }
+    }
+    if (order >= 1u << 27u) return bad("too many triangles");
+    for (std::uint32_t i = 0u; i < h.surfaces.count; ++i) out.ground[4u * i + 2u] = out.order[i];
+    if (!top.empty()) out.root = Build(top, 0u, top.size(), out.nodes);
+    return out;
+}
+inline bool MakeCar(const void *configuration, Car &car) {
+    const auto &h = *static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
+    const auto *shapes = reinterpret_cast<const CudaVehicleCollisionShape *>(static_cast<const std::byte *>(configuration) + h.collisionShapes.offset);
+    if (h.collisionShapes.count != 8u) return false;
+    float reach = 0.0f, flatness = 1.0f;
+    for (int a = 0; a < 3; ++a) { car.low[a] = 1e30f; car.high[a] = -1e30f; }
+    car.wheelHalf = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const auto &s = shapes[i]; Shape &o = car.shape[i];
+        const GmVec3 half = s.localBounds.halfExtents;
+        if (s.traversalOrder != static_cast<std::uint32_t>(i) || s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) return false;
+        if (s.wheelIndex == UINT32_MAX && s.parentShapeIndex != UINT32_MAX) return false;
+        if (s.wheelIndex != UINT32_MAX && s.wheelIndex >= 4u) return false;
+        if (s.localBounds.center.x != 0.0f || s.localBounds.center.y != 0.0f || s.localBounds.center.z != 0.0f) return false;
+        const GmIso4 pose = s.wheelIndex == UINT32_MAX ? s.bodyPose : h.wheels.wheels[s.wheelIndex].restSurfacePose;
+        const float *r = &pose.rotation.basisX.x, *t = &pose.translation.x, *e = &half.x;
+        reach = std::max(reach, std::sqrt(half.x * half.x + half.y * half.y + half.z * half.z));
+        const float least = std::min(half.x, std::min(half.y, half.z));
+        flatness = std::max(flatness, half.x * half.y * half.z / (least * least * least));
+        o.perLeast = 0.0f; o.wheel = s.wheelIndex == UINT32_MAX ? 4u : s.wheelIndex;
+        for (int a = 0; a < 9; ++a) o.axis[a] = r[a];
+        for (int a = 0; a < 3; ++a) {
+            o.center[a] = t[a]; o.perRadius[a] = 1.0f / e[a]; o.radius[a] = e[a]; o.perLeast = std::max(o.perLeast, o.perRadius[a]);
+            float x = r[a] * e[0], y = r[3 + a] * e[1], z = r[6 + a] * e[2];
+            o.half[a] = std::sqrt(x * x + y * y + z * z) * 1.0001f + 0.0005f;
+            if (o.wheel == 4u || a != 1) { car.low[a] = std::min(car.low[a], t[a] - o.half[a]); car.high[a] = std::max(car.high[a], t[a] + o.half[a]); }
+            else car.wheelHalf = std::max(car.wheelHalf, o.half[a]);
+            o.low[a] = t[a] - o.half[a]; o.high[a] = t[a] + o.half[a];
+        }
+        for (int k = 0; k < 6; ++k) o.support[k] = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            const float *x = r + 3 * k, m = e[k] * e[k] * 1.0002f;
+            o.support[0] += m * x[0] * x[0]; o.support[1] += m * x[1] * x[1]; o.support[2] += m * x[2] * x[2];
+            o.support[3] += 2.0f * m * x[0] * x[1]; o.support[4] += 2.0f * m * x[1] * x[2]; o.support[5] += 2.0f * m * x[2] * x[0];
+        }
+        o.material = s.wheelIndex != UINT32_MAX && h.tuning.contactResponse.singleMaterial < EPlugSurfaceMaterialId_Count ? static_cast<std::uint32_t>(h.tuning.contactResponse.singleMaterial) : s.surfaceMaterial;
+    }
+    std::uint32_t others = 4u, wheels = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        const Shape &s = car.shape[i];
+        const std::uint32_t at = s.wheel < 4u ? s.wheel : others++;
+        if (at >= 8u) return false;
+        if (s.wheel < 4u) wheels |= 1u << s.wheel;
+        car.hot.x[at] = s.center[0]; car.hot.y[at] = s.center[1]; car.hot.z[at] = s.center[2]; car.hot.shape[at] = i;
+        for (int k = 0; k < 6; ++k) car.hot.support[at][k] = s.support[k];
+    }
+    if (wheels != 15u || others != 8u) return false;
+    // The sieve asks the four wheels as one ellipsoid with its axis across the car, and the others as turned about that axis alone.
+    float across = 0.0f, around = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const float *s = car.hot.support[i];
+        if (s[3] != 0.0f || s[5] != 0.0f || (i < 4 && s[4] != 0.0f)) return false;
+        if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
+    }
+    for (int i = 0; i < 4; ++i) { car.hot.support[i][0] = across; car.hot.support[i][1] = car.hot.support[i][2] = around; }
+    car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
+    return true;
+}
+}  // namespace nearlist

@@ -1,0 +1,19 @@
+// The core kernel of the search (cuda_search_core.cu), as the runtime launches it: the same sources as the present search
+// kernel, compiled apart, so that all of the physics can be put into one straight kernel.
+#ifndef FOREVERVALIDATOR_SIMULATION_BACKENDS_CUDA_CORE_CUDA_CORE_KERNEL_H
+#define FOREVERVALIDATOR_SIMULATION_BACKENDS_CUDA_CORE_CUDA_CORE_KERNEL_H
+
+#include <cuda_runtime.h>
+#include <cstddef>
+
+namespace forevervalidator::simulation {
+
+const void *CudaCoreSearchKernel();
+const void *CudaCoreWideSearchKernel();   // with conditions and programs, any car
+// Its constants (CoreConstants), in the order of the launches.
+cudaError_t SetCudaCoreConstants(const void *constants, std::size_t bytes);
+cudaError_t SetCudaCoreWideConstants(const void *constants, std::size_t bytes);
+
+}  // namespace forevervalidator::simulation
+
+#endif
