@@ -67,7 +67,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     const auto *base = reinterpret_cast<const char *>(&h);
     const auto &t = h.tuning; const auto &g = t.gearedDrive; const auto &p = start.body.parameters; const auto &v = start.vehicle;
     if (t.wheelForceMode != static_cast<std::uint32_t>(CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse) || t.handlingModel != static_cast<std::uint32_t>(CSceneVehicleCarHandlingModel_GearedDrive)) return false;
-    if (h.raceClips.gravityVaries != 0u || h.raceClips.setupCount != 0u || h.forceFields.count != 1u || v.wheels.count != 4u) return false;
+    if (h.forceFields.count != 1u || v.wheels.count != 4u) return false;
     const auto &field = *reinterpret_cast<const CudaForceField *>(base + h.forceFields.offset);
     if (field.type != CudaForceFieldType::Uniform || start.body.dynamicType != static_cast<std::uint32_t>(CHmsDyna::EDynamicType_FullAngularDynamics) || !start.body.maxAngularSpeed.present) return false;
     if (!(g.lateralForceScale >= 0.0f) || !(t.feedback.forceDivisor > 0.0f) || !(t.steering.slewRate > 0.0f) || !(t.visual.wheelSpeedBase >= 1.0e-5f) || !(t.visual.wheelSpeedScale >= 0.0f)) return false;
@@ -121,6 +121,19 @@ inline Drive MakeDrive(const void *configuration, const CudaCandidatePhysicsStat
     static Drive none; Drive d = none;
     if (!MakeDriveInto(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), start, d)) d.covered = 0u;
     return d;
+}
+// With race clips: one for each set of the car's numbers.
+inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCandidatePhysicsState &start) {
+    const auto *first = static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
+    bool good = true;
+    std::vector<Drive> all;
+    for (std::uint32_t setup = 0u; setup < std::max(first->raceClips.setupCount, 1u); ++setup) {
+        const auto &h = first[setup];
+        good = good && h.dynaParameters.mass > 0.0f && h.linearSpeedCap > 0.0f && h.car == first->car;
+        all.push_back(MakeDrive(&h, start));
+    }
+    for (Drive &d : all) if (!good) d.covered = 0u;
+    return all;
 }
 
 __device__ __forceinline__ float On(const Stretch &s, float input) {
@@ -243,9 +256,12 @@ __device__ __forceinline__ std::uint32_t LoadFlags(const CSceneVehicleCar::SSimu
 }
 __device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), &w, 4u); }
 
+struct Own { GmVec3 gravity, center; GmMat3 inertia; float inverseMass, mass, cap, mostTurn, halfSpan; };
+
 // One pass: the forces, then the body's step. false: the car's tick is not one for the core.
-template <typename State>
-__device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick) {
+// own: the numbers that race clips change of a car (Own), the Drive itself where there are none.
+template <typename Numbers, typename State>
+__device__ __forceinline__ bool MoveCar(const Drive &car, const Numbers &own, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick) {
     auto &body = state.body; auto &current = body.current; auto &v = state.vehicle; auto &wheels = v.wheels.values;
     const auto &tuning = configuration->tuning; const auto &drive = tuning.gearedDrive;
     constexpr float Epsilon = 1.0e-5f, Threshold = 0.1f;
@@ -286,8 +302,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     body.write.rotation.basisZ = bz;   // (only a car on a turbo asks how it was turned)
     GmVec3 force, torque;
     {
-        const float field = forceScale * car.mass, damping = -configuration->zoneLinearDampingCoefficient * linearDamping;
-        force = {linear.x * damping + (car.gravity.x * field + 0.0f), linear.y * damping + (car.gravity.y * field + 0.0f), damping * linear.z + (field * car.gravity.z + 0.0f)};
+        const float field = forceScale * own.mass, damping = -configuration->zoneLinearDampingCoefficient * linearDamping;
+        force = {linear.x * damping + (own.gravity.x * field + 0.0f), linear.y * damping + (own.gravity.y * field + 0.0f), damping * linear.z + (field * own.gravity.z + 0.0f)};
         const float turning = -configuration->zoneAngularDampingCoefficient * angularDamping;
         torque = {angular.x * turning, angular.y * turning, turning * angular.z};
     }
@@ -350,8 +366,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     // ClampLinearSpeed
     {
         const float squared = speed.z * speed.z + (speed.y * speed.y + speed.x * speed.x);
-        if (car.cap * car.cap < squared && car.cap * car.cap > 1.0e-10f) {
-            const float scale = cx::DivideRounded(car.cap, cx::Sqrt(squared));
+        if (own.cap * own.cap < squared && own.cap * own.cap > 1.0e-10f) {
+            const float scale = cx::DivideRounded(own.cap, cx::Sqrt(squared));
             speed = {scale * speed.x, speed.y * scale, scale * speed.z};
             linear = toWorld(speed);
         }
@@ -411,7 +427,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         GmVec3 answer = {v.gearedDrive.scaledCurrentForce.x * -tuning.feedback.forceDivisor, v.gearedDrive.scaledCurrentForce.y * -tuning.feedback.forceDivisor, v.gearedDrive.scaledCurrentForce.z * -tuning.feedback.forceDivisor};
         if (cx::Sqrt(cdyn::detail::Dot(answer, answer)) < drive.currentForceTorqueMin) answer = {0.0f, 0.0f, 0.0f};
         const auto place = [&](const GmVec3 &p) -> GmVec3 { return {((by.x * p.y + bx.x * p.x) + bz.x * p.z) + position.x, ((by.y * p.y + bx.y * p.x) + bz.y * p.z) + position.y, ((by.z * p.y + bx.z * p.x) + bz.z * p.z) + position.z}; };
-        const GmVec3 center = place(car.center);
+        const GmVec3 center = place(own.center);
         const auto pushAt = [&](const GmVec3 &w, const GmVec3 &point) {
             force = {w.x + force.x, force.y + w.y, force.z + w.z};
             const GmVec3 p = place(point), r = {p.x - center.x, p.y - center.y, p.z - center.z};
@@ -446,7 +462,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
                 side.x = longs ? side.x * inverse : 1.0f; side.y = longs ? side.y * inverse : 0.0f;
             }
             if (i < 2u) side = {wheelTurn.cosine * side.x, wheelTurn.cosine * side.y, -wheelTurn.sine + wheelTurn.cosine * 0.0f};
-            const GmVec3 lever = {touched.x - car.center.x, touched.y - car.center.y, touched.z - car.center.z};
+            const GmVec3 lever = {touched.x - own.center.x, touched.y - own.center.y, touched.z - own.center.z};
             twist(toWorld({-(lever.y * answer.z - lever.z * answer.y) * drive.currentTorqueXScale, 0.0f, -(lever.x * answer.y - lever.y * answer.x) * drive.currentTorqueZScale}));
             if (spinning) twist(toWorld({On(car.burnout, kmh), 0.0f, 0.0f}));
             const float damper = On(car.damper, cx::Divide(absorbed - spring.damperModulationMinAbsorb, spring.damperModulationMaxAbsorb - spring.damperModulationMinAbsorb));
@@ -499,13 +515,13 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
             return drive.sideForceToDriveTorqueScale * wanted;
         };
         {
-            const float front = sideTorque(car.halfSpan);
+            const float front = sideTorque(own.halfSpan);
             float assist = ramp * steering * On(bySpeed.steer, kmh);
             if (reverse) assist = -assist;
             const float whenSlipping = assist * drive.slippingSteerTorqueScale;
-            const GmVec3 first = alongY((front - ((slips & 1u) != 0u ? whenSlipping : assist)) * car.halfSpan), second = alongY((front - ((slips & 2u) != 0u ? whenSlipping : assist)) * car.halfSpan);
+            const GmVec3 first = alongY((front - ((slips & 1u) != 0u ? whenSlipping : assist)) * own.halfSpan), second = alongY((front - ((slips & 2u) != 0u ? whenSlipping : assist)) * own.halfSpan);
             twist(first); twist(second);
-            const GmVec3 rear = alongY(sideTorque(-car.halfSpan) * -car.halfSpan);
+            const GmVec3 rear = alongY(sideTorque(-own.halfSpan) * -own.halfSpan);
             twist(rear); twist(rear);
         }
         std::uint32_t lastSlip = v.slipMemory.lastTick;
@@ -594,7 +610,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         const GmVec3 correction = current.linearCorrectionSpeed;
         GmVec3 there = {(linear.x * dt + position.x) + correction.x * dt, (position.y + linear.y * dt) + correction.y * dt, (position.z + linear.z * dt) + correction.z * dt};
         current.linearCorrectionSpeed = {0.0f, 0.0f, 0.0f};
-        current.linearSpeed = {linear.x + force.x * car.inverseMass * dt, linear.y + force.y * car.inverseMass * dt, linear.z + dt * (force.z * car.inverseMass)};
+        current.linearSpeed = {linear.x + force.x * own.inverseMass * dt, linear.y + force.y * own.inverseMass * dt, linear.z + dt * (force.z * own.inverseMass)};
         const GmVec3 faster = cdyn::detail::Transform(current.inverseInertiaWorld, torque);
         GmMat3 turned = rotation;
         if (1.0e-10f < (angular.y * angular.y + angular.x * angular.x) + angular.z * angular.z) {
@@ -608,19 +624,31 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
             current.rotationQuat = to;
             turned = cdyn::detail::MatrixFromQuaternion(to);
             current.rotation = turned;
-            const GmVec3 old = cdyn::detail::Transform(rotation, car.center), now = cdyn::detail::Transform(turned, car.center);
+            const GmVec3 old = cdyn::detail::Transform(rotation, own.center), now = cdyn::detail::Transform(turned, own.center);
             there = {there.x - (now.x - old.x), there.y - (now.y - old.y), there.z - (now.z - old.z)};
         }
         current.position = there;
         GmVec3 after = {angular.x + faster.x * dt, angular.y + faster.y * dt, angular.z + dt * faster.z};
         const float squared = (after.y * after.y + after.x * after.x) + after.z * after.z;
-        if (car.mostTurn * car.mostTurn < squared) {
-            const float scale = cx::Divide(car.mostTurn, cx::Sqrt(squared));
+        if (own.mostTurn * own.mostTurn < squared) {
+            const float scale = cx::Divide(own.mostTurn, cx::Sqrt(squared));
             after = {after.x * scale, scale * after.y, scale * after.z};
         }
         current.angularSpeed = after;
-        current.inverseInertiaWorld = cdyn::detail::Compose(cdyn::detail::Compose(cdyn::detail::Transpose(turned), car.inertia), turned);
+        current.inverseInertiaWorld = cdyn::detail::Compose(cdyn::detail::Compose(cdyn::detail::Transpose(turned), own.inertia), turned);
     }
     return true;
+}
+
+// The same for a car whose numbers race clips change: one Drive for each set of them, and the body's as they are.
+template <typename State>
+__device__ __noinline__ bool MoveClipCar(const Drive *cars, const CudaPackedStaticConfigurationHeader *first, State &state, CudaCarKept &kept, float dt, bool newTick) {
+    const std::uint32_t setup = state.raceClips.setup;
+    const auto &p = state.body.parameters;
+    Own own;
+    own.gravity = first[setup].raceClips.gravityVaries != 0u ? state.raceClips.gravity : cars[setup].gravity;
+    own.center = p.localCenterOfMass; own.inertia = p.bodyInertiaLike; own.mass = p.mass; own.inverseMass = cx::Divide(1.0f, p.mass);
+    own.cap = state.vehicle.linearSpeedCap; own.mostTurn = cars[setup].mostTurn; own.halfSpan = state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f;
+    return MoveCar(cars[setup], own, first + setup, state, kept, dt, newTick);
 }
 }  // namespace nearlist

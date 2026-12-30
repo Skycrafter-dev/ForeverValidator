@@ -6664,6 +6664,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
+    DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
     DeviceAllocation<std::uint32_t> coreRecords;   // CoreArguments::resumeWords, and behind them who
@@ -6696,12 +6697,11 @@ struct CudaSearchExecutor::Impl {
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: %s\n", why);
         };
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
-        if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0 || SimulatesStunts() || Scripted() || !eightOrderedEllipsoids ||
-            !gearedDrive ||
-            TemporalWords() != 0u) {
-            refuse("not a plain search");
-            return;
-        }
+        if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0) return refuse("no slices");
+        if (SimulatesStunts()) return refuse("stunts");
+        if (Scripted()) return refuse("a map with scripts");
+        if (!eightOrderedEllipsoids || !gearedDrive) return refuse("the kind of car");
+        if (TemporalWords() != 0u) return refuse("a history of states");
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
                 packed.blockClock != CudaBlockClock::Still;
@@ -6729,15 +6729,18 @@ struct CudaSearchExecutor::Impl {
                 return refuse("clips that change the car's shapes");
             }
         }
+        std::vector<nearlist::Drive> drives;
+        if (packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) ||
             !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             return refuse("memory");
         }
         usesCore = true;
@@ -6848,6 +6851,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreNodes);
         ADD_BYTES(coreOrder);
         ADD_BYTES(coreGround);
+        ADD_BYTES(coreDrives);
         ADD_BYTES(coreNear);
         ADD_BYTES(coreCold);
         ADD_BYTES(coreRecords);
@@ -7816,6 +7820,7 @@ struct CudaSearchExecutor::Impl {
     cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running) {
         CoreArguments a{};
         a.scene = configuration.deviceScene;
+        a.clipDrives = coreDrives.Get();
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();

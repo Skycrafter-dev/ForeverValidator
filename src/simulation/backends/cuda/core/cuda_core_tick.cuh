@@ -41,6 +41,11 @@ struct Lane {
     CudaCarKept &kept;
     nl::Mine mine;
     race::CoreTriggers triggers;
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+    // With race clips: the first of the car's sets of numbers, and what the forces need of each.
+    const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
+    const nl::Drive *clipDrives = nullptr;
+#endif
     bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
@@ -129,7 +134,12 @@ struct Lane {
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-            if (!nl::MoveCar(drive, configuration, state, kept, step, left == substeps)) {
+            #if defined(FOREVERVALIDATOR_CORE_WIDE)
+            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, firstConfiguration, state, kept, step, left == substeps) : nl::MoveCar(drive, drive, configuration, state, kept, step, left == substeps);
+#else
+            const bool moved = nl::MoveCar(drive, drive, configuration, state, kept, step, left == substeps);
+#endif
+            if (!moved) {
                 left = 0u; has = false; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
                 look(state);

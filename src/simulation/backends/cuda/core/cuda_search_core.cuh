@@ -280,6 +280,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+    car.firstConfiguration = configuration;
+    car.clipDrives = a.clipDrives;
+#endif
     // The tick at hand.
     GmVec3 previousPosition{}, previousVelocity{};
     double checkDistance = 1e300;
