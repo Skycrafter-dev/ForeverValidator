@@ -15,11 +15,11 @@ struct TableMaker {
     static double Dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
     static V Cross(V a, V b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
     static double Length(V a) { return std::sqrt(Dot(a, a)); }
-    struct Placed { V corner[4]; V low, high, normal; double offset, room, box; std::uint32_t surface, cell[2]; bool two, known; };   // (a piece in the world; known: its plane)
+    struct Placed { V corner[4], reached[2][3]; V low, high, normal; double offset, room, box; std::uint32_t surface, cell[2]; bool two, known; };   // (a piece in the world; reached: its triangles with their tips as far out as the exact test can see them; known: its plane)
     std::vector<Placed> pieces;
     MapTable table{};
-    std::vector<std::uint32_t> bricks, wanted, wheelCells, bodyCells, lists; std::vector<Named> named; std::vector<FlatPiece> flat;
-    std::map<std::vector<std::uint32_t>, std::uint32_t> wheelLists, listss;
+    std::vector<std::uint32_t> bricks, wanted, wheelCells, bodyCells, lists, bodyLists; std::vector<PieceBox> boxes; std::vector<Named> named; std::vector<FlatPiece> flat;
+    std::map<std::vector<std::uint32_t>, std::uint32_t> wheelLists;
     std::vector<std::uint32_t> ofBlock;
     double wheelReach = 0.0, bodyAll = 0.0, bodyAside = 0.0, slack = 0.0; bool good = false;
 
@@ -54,6 +54,7 @@ struct TableMaker {
         const auto *all = reinterpret_cast<const Piece *>(near.nodes.data());
         if (!near.good || near.root == NoNode) return;
         V low{1e30, 1e30, 1e30}, high{-1e30, -1e30, -1e30}; double most = 0.0;
+        double aspect = 1.0; for (const Shape &s : car.shape) aspect = std::fmax(aspect, std::fmax(s.radius[0], std::fmax(s.radius[1], s.radius[2])) / std::fmax(1.0e-3f, std::fmin(s.radius[0], std::fmin(s.radius[1], s.radius[2]))));
         std::vector<std::pair<std::uint32_t, std::uint32_t>> todo{{near.root, NoSurface}};
         while (!todo.empty()) {
             const auto [at, of] = todo.back(); todo.pop_back(); const Node &node = near.nodes[at];
@@ -70,18 +71,29 @@ struct TableMaker {
                 if (Length(Minus(t.high, t.low)) < 400.0) {   // (a floor or a sky under the whole world says nothing about where cars drive)
                 low = {std::fmin(low.x, t.low.x), std::fmin(low.y, t.low.y), std::fmin(low.z, t.low.z)}; high = {std::fmax(high.x, t.high.x), std::fmax(high.y, t.high.y), std::fmax(high.z, t.high.z)};
                 }
-                // PlacePiece's rooms, for a car that touches the piece: what is asked is not farther than 'region' from it (a car that is farther is told by the distance alone)
-                const auto half = [](std::uint32_t word) { float f; std::memcpy(&f, &word, 4u); return double(f); };
-                constexpr double Epsilon = 1.1920928955078125e-7; const double region = 3.0, spread = Length(Minus(t.high, t.low)), far = spread + 2.0 * region, tilted = half(p.thin & 0xffff0000u), sides = half(p.thin << 16u), bend = half(p.bends & 0xffff0000u);
-                const double where = std::fmax(std::fabs(t.low.x), std::fabs(t.high.x)) + std::fmax(std::fabs(t.low.y), std::fabs(t.high.y)) + std::fmax(std::fabs(t.low.z), std::fabs(t.high.z)), moved = std::fabs(w.translation.x) + std::fabs(w.translation.y) + std::fabs(w.translation.z);
-                const double common = 4.0 * Epsilon * (1.0 + where + 6.0 * region + 3.0 * moved), corner = 7.0 * Epsilon * (2.0 * corners + far), tilt = 4.0 * Epsilon * car.flatness * tilted * far, nearby = 5.0e-5 * car.reach + 2.0e-6 * far;
-                t.box = common + 2.0 * (nearby + 3.0 * corner) + 0.001 + 4.0 * tilt;
-                const double own = nearby + corner * (3.0 + 2.0 * car.reach * sides) + tilt, turned = bend * (far + car.reach);
-                t.room = common + 2.0 * own + turned + 0.001;
-                const V n = Cross(Minus(t.corner[1], t.corner[0]), Minus(t.corner[2], t.corner[0])); const double size = Length(n);
-                t.known = tilted < 1.0e12 && size > 1.0e-9 && t.room < 0.5;   // (else nothing is known of the plane)
+                // How far from the piece, as it is here, the exact test can find a contact: a place in the ellipsoid that is so near to a triangle. It works on corners that its floats have moved (base), and the plane that it makes of
+                // them goes through the first corner and past the others: the cross product of two edges is off by 2.5 epsilon of their lengths' product, so the normal by that over its sine, in a space where the ellipsoid is the unit
+                // sphere: that makes at most 'flatness' of it (the volume ratio r1 r2 r3 / least^3), for the way across the plane. What it finds is over the triangle as that plane sees it (or on an edge of that), its tips included: 4 epsilon of the longest side over the sine of the tip's angle, out along the tip.
+                constexpr double Epsilon = 1.1920928955078125e-7, Region = 3.0;
+                const double spread = Length(Minus(t.high, t.low)), far = spread + 2.0 * Region, where = std::fmax(std::fabs(t.low.x), std::fabs(t.high.x)) + std::fmax(std::fabs(t.low.y), std::fabs(t.high.y)) + std::fmax(std::fabs(t.low.z), std::fabs(t.high.z)), moved = std::fabs(w.translation.x) + std::fabs(w.translation.y) + std::fabs(w.translation.z);
+                const double base = 4.0 * Epsilon * (1.0 + where + 6.0 * Region + 3.0 * moved) + 2.0 * (5.0e-5 * car.reach + 2.0e-6 * far + 21.0 * Epsilon * (2.0 * corners + far)) + 0.001;
+                const V n = Cross(Minus(t.corner[1], t.corner[0]), Minus(t.corner[2], t.corner[0])); const double size = Length(n); t.normal = size > 1.0e-12 ? Times(n, 1.0 / size) : V{0, 0, 0}; t.offset = Dot(t.normal, t.corner[0]);
+                double tilt = 0.0, tips = 0.0; t.low = {1e30, 1e30, 1e30}; t.high = {-1e30, -1e30, -1e30};
+                for (int half = 0; half < (t.two ? 2 : 1); ++half) {
+                    const V c[3] = {t.corner[0], t.corner[1 + half], t.corner[2 + half]}; const double a = Length(Minus(c[1], c[0])), b = Length(Minus(c[2], c[0])), longest = std::fmax(Length(Minus(c[2], c[1])), std::fmax(a, b)), area = Length(Cross(Minus(c[1], c[0]), Minus(c[2], c[0]))) + 1.0e-12, all = 4.0 * Epsilon * car.flatness * longest;
+                    tilt = std::fmax(tilt, 2.5 * Epsilon * car.flatness * longest * a * b / area);
+                    for (int i = 0; i < 3; ++i) {
+                        const V u = Minus(c[i], c[(i + 1) % 3]), v = Minus(c[i], c[(i + 2) % 3]); const double lu = Length(u) + 1.0e-12, lv = Length(v) + 1.0e-12, sine = std::fmin(1.0, area / (lu * lv)), out = all / std::fmax(sine, 1.0e-9); V to = c[i];
+                        if (sine > 0.1 || Dot(u, v) <= 0.0) tips = std::fmax(tips, sine > 0.1 ? out * aspect : 10.0 * all * aspect);   // (a wide one, or a corner of nearly 180 degrees: what is beyond it is beyond its neighbours)
+                        else { const V way = Plus(Times(u, 1.0 / lu), Times(v, 1.0 / lv)); to = Plus(to, Times(way, std::fmin(out, 1.0e3) / Length(way))); tips = std::fmax(tips, all * aspect); }
+                        t.reached[half][i] = to; t.low = {std::fmin(t.low.x, to.x), std::fmin(t.low.y, to.y), std::fmin(t.low.z, to.z)}; t.high = {std::fmax(t.high.x, to.x), std::fmax(t.high.y, to.y), std::fmax(t.high.z, to.z)};
+                    }
+                }
+                const double fold = t.two ? std::fabs(Dot(t.normal, t.corner[3]) - t.offset) : 0.0;   // (the plane is the first triangle's)
+                t.room = base + tilt + fold; t.box = base + (tilt + tips) * aspect;   // (along the plane a length is up to 'aspect' longer than the way across it)
+                t.known = size > 1.0e-9 && t.room < 0.5;   // (else nothing is known of the plane)
                 if (!(t.box < 1.0e6)) t.box = 1.0e6;
-                t.normal = t.known ? Times(n, 1.0 / size) : V{0, 0, 0}; t.offset = Dot(t.normal, t.corner[0]);
+                if (!t.known) { t.normal = {0, 0, 0}; t.offset = 0.0; }
                 pieces.push_back(t);
             }
         }
@@ -99,10 +111,10 @@ struct TableMaker {
         bricks.assign(number, 0u); wanted.assign(1u + WantedMost, 0u); wheelCells.assign(2u * WheelCells, TooMany << 24u); bodyCells.assign(2u * BodyCells, TooMany << 24u); ofBlock.assign(2u, 0u);
         if (region == nullptr) for (const Placed &t : pieces) AddBody(t);
         AddNobody();
-        lists.assign(4u, nobody);
+        lists.assign(1u, nobody); bodyLists.assign(8u, nobody); boxes.assign(8u, {BoxHigh - (1u << 20u | 1u << 10u | 1u), BoxHigh});
         good = true;
     }
-    static void Sides(const Placed &t, int half, V (&to)[3]) { to[0] = t.corner[0]; to[1] = t.corner[1 + half]; to[2] = t.corner[2 + half]; }
+    static void Sides(const Placed &t, int half, V (&to)[3]) { for (int i = 0; i < 3; ++i) to[i] = t.reached[half][i]; }
     // (reach: of what is asked, from the point whose cell it is; aside: how far its center can be from that point: 0 for a wheel)
     bool NearTo(const Placed &t, int half, V low, V high, double reach, double aside) const {
         V c[3]; Sides(t, half, c);
@@ -115,7 +127,7 @@ struct TableMaker {
         if (bricks[at] > 1u || X == 0u || Y == 0u || Z == 0u || X + 1u >= table.size[0] || Y + 1u >= table.size[1] || Z + 1u >= table.size[2]) return;
         const V from = {table.origin[0] + double(BlockSize) * X, table.origin[1] + double(BlockSize) * Y, table.origin[2] + double(BlockSize) * Z}; const std::uint32_t number = static_cast<std::uint32_t>(ofBlock.size());
         const auto grown = [&](V low, double size, V &l, V &h) { l = Minus(low, {slack, slack, slack}); h = Plus(low, {size + slack, size + slack, size + slack}); };
-        std::vector<std::uint32_t> wheel(WheelCells, 0u), bodies(BodyCells, 0u), list, near;
+        std::vector<std::uint32_t> wheel(WheelCells, 0u), bodies(BodyCells, 0u), list, near; std::map<std::vector<std::uint32_t>, std::uint32_t> ofThis;
         const std::uint32_t big = 1u << BodyBits, small = 1u << WheelBits - BodyBits;
         const double step = double(BlockSize) / big, fine = step / small;
         for (std::uint32_t z = 0u; z < big; ++z) for (std::uint32_t y = 0u; y < big; ++y) for (std::uint32_t x = 0u; x < big; ++x) {
@@ -125,9 +137,17 @@ struct TableMaker {
             std::uint32_t &word = bodies[x + big * (y + big * z)];
             if (list.size() > MostBodyPieces) word = TooMany << 24u;
             else if (!list.empty()) {
-                auto found = listss.find(list);
-                if (found == listss.end()) { found = listss.emplace(list, static_cast<std::uint32_t>((lists.size() + 3u) / 4u)).first; while (lists.size() % 4u != 0u) lists.push_back(nobody); for (const std::uint32_t i : list) lists.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); while (lists.size() % 4u != 0u) lists.push_back(nobody); }
-                word = found->second < 1u << 24u ? static_cast<std::uint32_t>((list.size() + 3u) / 4u) << 24u | found->second : TooMany << 24u;
+                auto found = ofThis.find(list);
+                if (found == ofThis.end()) {
+                    found = ofThis.emplace(list, static_cast<std::uint32_t>(bodyLists.size() / 8u)).first;
+                    const auto side = [](double low, bool up) { const double steps = up ? std::ceil(low * StepsAMeter) + 1.0 : std::floor(low * StepsAMeter) - 1.0; return static_cast<std::uint32_t>(std::fmin(std::fmax(steps, 0.0), 511.0)); };
+                    for (const std::uint32_t i : list) {
+                        const Placed &t = pieces[i]; const double room = t.box + slack, x = from.x - BoxAside, y = from.y - BoxAside, z = from.z - BoxAside; bodyLists.push_back(i << 1u | (t.two ? 1u : 0u));
+                        boxes.push_back({side(t.low.x - room - x, false) | side(t.low.y - room - y, false) << 10u | side(t.low.z - room - z, false) << 20u, side(t.high.x + room - x, true) | side(t.high.y + room - y, true) << 10u | side(t.high.z + room - z, true) << 20u | BoxHigh});
+                    }
+                    while (bodyLists.size() % 8u != 0u) { bodyLists.push_back(nobody); boxes.push_back(boxes[0]); }
+                }
+                word = found->second < 1u << 21u ? static_cast<std::uint32_t>((list.size() + 7u) / 8u) << 24u | found->second : TooMany << 24u;
             }
             if (near.empty()) continue;
             for (std::uint32_t c = 0u; c < small * small * small; ++c) {
@@ -148,11 +168,12 @@ struct TableMaker {
     void AddBody(const Placed &t) {
         const V m = Times(Plus(t.low, t.high), 0.5); const V h = Times(Minus(t.high, t.low), 0.5); const auto side = [&](double size) { const double steps = std::ceil((size + t.box + slack) * 16.0); return steps < 1023.0 ? static_cast<std::uint32_t>(steps) : 1023u; };
         named.push_back({t.surface, t.cell[0]}); named.push_back({t.surface, t.two ? t.cell[1] : t.cell[0]});
-        const double k = std::fmin(1.0, 0.9 * BodyRoom / t.room);   // (a plane that is less sure is made shorter: the same test then leaves it more room)
+        const double k = 0.9 * BodyRoom / std::fmax(t.known ? t.room : 1.0, 0.001);   // (a plane that is less sure is made shorter, one that is surer longer: the same test then leaves it more room, or less)
         // (the line: of two triangles from corner 0 to corner 2, of one alone its longest side; the first triangle is on the side that m points away from)
         int from = 0, to = 2, other = 1; if (!t.two) for (int i = 0; i < 3; ++i) if (Length(Minus(t.corner[(i + 1) % 3], t.corner[i])) > Length(Minus(t.corner[to], t.corner[from]))) { from = i; to = (i + 1) % 3; other = (i + 2) % 3; }
         V m2 = Cross(t.known ? t.normal : V{0, 0, 0}, Minus(t.corner[to], t.corner[from])); const double size = Length(m2); m2 = size > 1.0e-6 ? Times(m2, 1.0 / size) : V{0, 0, 0}; if (Dot(m2, Minus(t.corner[other], t.corner[from])) > 0.0) m2 = Times(m2, -1.0);
-        if (t.box + slack > 0.9 * BodyRoom || (t.two && Dot(m2, Minus(t.corner[3], t.corner[0])) < 0.0)) m2 = {0, 0, 0};
+        double past = 0.0; for (int half = 0; half < (t.two ? 2 : 1); ++half) for (const V &c : t.reached[half]) past = std::fmax(past, Dot(m2, Minus(c, t.corner[from])) * (half == 0 ? 1.0 : -1.0));   // (how far they are on the other's side)
+        m2 = Times(m2, std::fmin(1.0, 0.9 * BodyRoom / (t.box + slack + past)));
         flat.push_back({{float(k * t.normal.x), float(k * t.normal.y), float(k * t.normal.z), float(k * t.offset)}, {float(m.x), float(m.y), float(m.z)}, side(h.x) | side(h.y) << 10u | side(h.z) << 20u, {float(m2.x), float(m2.y), float(m2.z), float(Dot(m2, t.corner[from]))}});
     }
     // All blocks that are asked for. How many were made.

@@ -9493,7 +9493,7 @@ struct CudaSearchExecutor::Impl {
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
-                    std::fprintf(stderr, "map table: %u blocks and %u empty ones, %u entries in lists, %.1f MB, %.1f ms to fill them%s\n", map->Blocks(), map->Empty(), map->Entries(),
+                    std::fprintf(stderr, "map table: %u blocks and %u empty ones, %u entries in the wheels' lists, %u in the body's, %.1f MB, %.1f ms to fill them%s\n", map->Blocks(), map->Empty(), map->Entries(), map->BodyEntries(),
                                  map->Bytes() / 1048576.0, map->Milliseconds(), map->Full() ? ", FULL" : "");
                 }
 #endif

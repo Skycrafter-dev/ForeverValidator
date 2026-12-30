@@ -11,13 +11,13 @@ namespace nearlist {
 constexpr std::uint32_t MostCandidates = 1024u;   // pieces that reach a block; one with more goes today's way everywhere
 constexpr std::uint32_t CoarseCells = BodyCells, FinePerCoarse = WheelCells / BodyCells;
 struct alignas(16) FillPiece {
-    float corner[4][3];      // from the anchor block's corner
+    float corner[2][3][3];   // of its triangles, as far out as the exact test may see them (TableMaker::Placed::reached), from the anchor block's corner
     std::int32_t anchor[3];  // in blocks, from the table's origin
-    float normal[3], room, box, extent;
+    float normal[3], offset, room, box, extent;   // (offset: of the plane, from the anchor block's corner)
     std::uint32_t kind;      // 1: two triangles, 2: its plane is known
-    std::uint32_t pad[2];
+    std::uint32_t pad[3];
 };
-static_assert(sizeof(FillPiece) == 96u);
+static_assert(sizeof(FillPiece) == 128u);
 struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
 constexpr std::uint32_t EmptyBlock = 2u, FirstBlock = 3u;   // (0 and 1: every cell says TooMany)
 struct FillReach { float wheel, body, aside, slack; };   // (aside: TableMaker::NearTo)
@@ -33,12 +33,12 @@ __host__ __device__ inline float FillClamp(float v, float l, float h) { return v
 __host__ __device__ inline float FillSize(float v) { return v < 0.0f ? -v : v; }
 
 // A piece as a block sees it. pad: more than all rounding of what follows (24 bits, some ten operations on numbers up to 'extent').
-struct FillLocal { FillVec corner[4], normal; float offset, room, box, pad; std::uint32_t kind; };
+struct FillLocal { FillVec corner[2][3], normal; float offset, room, box, pad; std::uint32_t kind; };
 __host__ __device__ inline FillLocal FillLocalOf(const FillPiece &p, const std::int32_t (&block)[3]) {
     FillLocal l;
     const FillVec by = {static_cast<float>(p.anchor[0] - block[0]) * BlockSize, static_cast<float>(p.anchor[1] - block[1]) * BlockSize, static_cast<float>(p.anchor[2] - block[2]) * BlockSize};
-    for (int i = 0; i < 4; ++i) l.corner[i] = FillVec{p.corner[i][0], p.corner[i][1], p.corner[i][2]} + by;
-    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = FillDot(l.normal, l.corner[0]); l.room = p.room; l.box = p.box; l.kind = p.kind;
+    for (int half = 0; half < 2; ++half) for (int i = 0; i < 3; ++i) l.corner[half][i] = FillVec{p.corner[half][i][0], p.corner[half][i][1], p.corner[half][i][2]} + by;
+    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = p.offset + FillDot(l.normal, by); l.room = p.room; l.box = p.box; l.kind = p.kind;
     l.pad = 3.0e-6f * (p.extent + FillSize(by.x) + FillSize(by.y) + FillSize(by.z) + 16.0f);
     return l;
 }
@@ -74,7 +74,7 @@ __host__ __device__ inline bool FillNear(const FillLocal &t, int half, const Fil
         const FillVec m = (low + high) * 0.5f, e = high - m; const float d = FillDot(t.normal, m) - t.offset, ext = FillSize(t.normal.x) * e.x + FillSize(t.normal.y) * e.y + FillSize(t.normal.z) * e.z, room = t.room + t.pad;
         if (d + ext < -aside - room || d - ext > reach + room) return false;
     }
-    return !FillApart(t.corner[0], t.corner[1 + half], t.corner[2 + half], low, high, reach + t.box + t.pad);
+    return !FillApart(t.corner[half][0], t.corner[half][1], t.corner[half][2], low, high, reach + t.box + t.pad);
 }
 __host__ __device__ inline void FillCell(std::uint32_t x, std::uint32_t y, std::uint32_t z, float size, float slack, FillVec &low, FillVec &high) {
     const FillVec at = {static_cast<float>(x) * size, static_cast<float>(y) * size, static_cast<float>(z) * size};
@@ -119,7 +119,9 @@ struct MapFillPlan {
             FillPiece f{}; const double c0[3] = {p.corner[0].x, p.corner[0].y, p.corner[0].z};
             for (int a = 0; a < 3; ++a) f.anchor[a] = std::int32_t(std::floor((c0[a] - t.origin[a]) / BlockSize));
             double extent = 0.0;
-            for (int i = 0; i < 4; ++i) { const double c[3] = {p.corner[i].x, p.corner[i].y, p.corner[i].z}; for (int a = 0; a < 3; ++a) { const double v = c[a] - (t.origin[a] + double(BlockSize) * f.anchor[a]); f.corner[i][a] = float(v); extent = std::max(extent, std::fabs(v)); } }
+            for (int half = 0; half < 2; ++half) for (int i = 0; i < 3; ++i) { const TableMaker::V &v3 = p.reached[p.two ? half : 0][i]; const double c[3] = {v3.x, v3.y, v3.z}; for (int a = 0; a < 3; ++a) { const double v = c[a] - (t.origin[a] + double(BlockSize) * f.anchor[a]); f.corner[half][i][a] = float(v); extent = std::max(extent, std::fabs(v)); } }
+            double offset = p.offset; const double normal[3] = {p.normal.x, p.normal.y, p.normal.z}; for (int a = 0; a < 3; ++a) offset -= normal[a] * (t.origin[a] + double(BlockSize) * f.anchor[a]);
+            f.offset = float(offset); extent = std::max(extent, std::fabs(offset));
             f.normal[0] = float(p.normal.x); f.normal[1] = float(p.normal.y); f.normal[2] = float(p.normal.z);
             f.room = float(p.room) * 1.0000002f; f.box = float(p.box) * 1.0000002f; f.extent = float(extent); f.kind = (p.two ? 1u : 0u) | (p.known ? 2u : 0u);
             pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3);
