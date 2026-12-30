@@ -146,6 +146,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
         }
     }
     if ((d.missing & 1u) != 0u) return false;
+    for (int i = 0; i < 4; ++i) { const GmVec3 &at = start.vehicle.wheels.values[i].currentPose.translation, &rest = h.wheels.wheels[i].restSurfacePose.translation; if (at.x != rest.x || at.z != rest.z) return false; }   // (RespondTogether)
     d.fakeAt = h.fakeContactTextureRgb.offset;
     for (std::uint32_t i = 0u; i < 4u; ++i) {   // (what of the car the ground's knock at a wheel moves: along the wheel's own up)
         const GmVec3 &at = wheels[i].restSurfacePose.translation, lever = {at.x - d.center.x, at.y - d.center.y, at.z - d.center.z};
@@ -267,6 +268,14 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConf
     if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, false>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
     NoSums sums;
     cdyn::PreCollision<true>(state.body, sums, dt);
+    // What the response takes for granted (RespondTogether): that nothing is left of the last contacts, or it is told.
+    bool left = false;
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        const auto &wheel = state.vehicle.wheels.values[i]; const auto &real = wheel.realTime; const GmVec3 &at = wheel.currentPose.translation, &rest = cfacts::Wheel(configuration, i).restSurfacePose.translation, &normal = real.accumulatedContactNormal;
+        left = left || real.contactPresent || real.contactMaterial != EPlugSurfaceMaterialId_Concrete || __float_as_uint(real.maxReplacementY) != 0u || (__float_as_uint(normal.x) | __float_as_uint(normal.y) | __float_as_uint(normal.z)) != 0u;
+        if (at.x != rest.x || at.z != rest.z || at.y != rest.y + -real.damperAbsorb) return false;
+    }
+    kept.wheels = left ? 31u : 0u;
     return true;
 }
 template <typename State>
@@ -397,6 +406,8 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     const bool slipped = v.slipMemory.active;
     std::uint32_t engineState = v.gearedDrive.engineState, phase = v.gearedDrive.burnoutPhase, sideTick = v.contacts.lateralSlowDownLastTick;
     const std::uint32_t tick = state.world.tickTimeMs, phaseBefore = phase;
+    const bool touchedSide = v.contacts.lateralSlowDownContactActive;
+    bool boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
     const bool forced = v.controls.forcedLowSpeedFriction, both = !forced && gateA > Threshold && gateB > Threshold;
     GmVec3 speed = toCar(linear);
     bool strange = false;   // a number that the short divisions and roots are not made for: this tick is the present kernel's
@@ -416,6 +427,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
                            odd == 0u && !(v.controls.specialContactResponseGate > Epsilon) && !(both && speed.z < drive.burnout.donutSpeedHigh + 1.0f && speed.z > drive.burnout.donutSpeedLow - 1.0f) && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
         if (!plain) return MoveAnyCar(state, whole, kept, dt, newTick);
     }
+    if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass
     body.write.rotation.basisZ = bz;   // (only a car on a turbo asks how it was turned)
     GmVec3 force, torque;
@@ -505,7 +517,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     }
     {
         std::uint32_t last = sideTick;
-        if (v.contacts.lateralSlowDownContactActive) { last = tick; v.contacts.lateralSlowDownLastTick = tick; }
+        if (touchedSide) { last = tick; v.contacts.lateralSlowDownLastTick = tick; }
         if (last <= tick && tick - last < tuning.slipResponse.lateralSlowDownTickWindow) {
             const float length = quick::Root(fmaxf((speed.y * speed.y + speed.x * speed.x) + speed.z * speed.z, 1.0e-20f));
             if (Epsilon < length) {
@@ -653,7 +665,6 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         if (gateB > Threshold && speed.z < car.reverseBelow && fabsf(speed.x) < 2.0f) reverse = true;
         if (gateA > Threshold && (speed.z > 0.0f || fabsf(speed.x) > 2.0f)) reverse = false;
         if (gateA < Threshold && gateB < Threshold) reverse = !(speed.z > 0.0f || fabsf(speed.z) < 2.0f);
-        const bool boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive;
         if ((speed.z > 0.0f && boosted) || phase != CSceneVehicleCarBurnoutPhase_Inactive) reverse = false;
         v.engine.useLowSpeedGateB = reverse;
         const GmVec3 onlyZ = {by.x * 0.0f + bx.x * 0.0f, bx.y * 0.0f + by.y * 0.0f, bx.z * 0.0f + by.z * 0.0f};
@@ -726,7 +737,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         // UpdateAirControl: on the ground it only remembers
         v.airControl.memoryTick = tick; v.airControl.memoryAngular = turn;
         static_assert(EPlugSurfaceMaterialId_Concrete == 0);
-        if ((touched & 0x640000c0u) != 0u) TouchTurbo(state, configuration, tick);
+        if ((touched & 0x640000c0u) != 0u) { TouchTurbo(state, configuration, tick); boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive; }
     } else {
 #pragma unroll MoveUnroll
         for (std::uint32_t i = 0u; i < 4u; ++i) follow(i, wheels[i].realTime.damperAbsorb, wheels[i].realTime.maxReplacementY);
@@ -753,8 +764,9 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
             torque = {torque.x + w.x, w.y + torque.y, w.z + torque.z};
         }
     }
+    const GmQuat q = current.rotationQuat; const GmMat3 inverseInertia = current.inverseInertiaWorld;   // (asked for early)
     if (phase != phaseBefore) v.gearedDrive.burnoutPhase = static_cast<CSceneVehicleCarBurnoutPhase>(phase);
-    if (v.turbo.type != CSceneVehicleCar::ETurboType_Inactive && tick > v.turbo.endTick) v.turbo.type = CSceneVehicleCar::ETurboType_Inactive;
+    if (boosted && tick > v.turbo.endTick) v.turbo.type = CSceneVehicleCar::ETurboType_Inactive;
     {
         const GmVec3 local = toCar(force);
         v.gearedDrive.scaledCurrentForce = {local.x * car.inverseFeedback, car.inverseFeedback * local.y, local.z * car.inverseFeedback};
@@ -768,10 +780,9 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     {
         GmVec3 there = {(linear.x * dt + position.x) + 0.0f, (position.y + linear.y * dt) + 0.0f, (position.z + linear.z * dt) + 0.0f};
         current.linearSpeed = {linear.x + force.x * car.inverseMass * dt, linear.y + force.y * car.inverseMass * dt, linear.z + dt * (force.z * car.inverseMass)};
-        const GmVec3 faster = cdyn::detail::Transform(current.inverseInertiaWorld, torque);
+        const GmVec3 faster = cdyn::detail::Transform(inverseInertia, torque);
         GmMat3 turned = rotation;
         if (1.0e-10f < (angular.y * angular.y + angular.x * angular.x) + angular.z * angular.z) {
-            const GmQuat q = current.rotationQuat;
             GmQuat to;
             to.w = ((-angular.x * q.x - angular.y * q.y) - q.z * angular.z) * 0.5f * dt + q.w;
             to.x = ((q.w * angular.x + angular.y * q.z) - q.y * angular.z) * 0.5f * dt + q.x;
