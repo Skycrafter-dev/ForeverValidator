@@ -15,10 +15,31 @@ struct CoreConstants {
     alignas(16) nearlist::Car car;
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
-    static constexpr std::size_t Room = 57u * 1024u;
-    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables
+    static constexpr std::size_t Room = 57u * 1024u - 448u;
+    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+    alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
 };
 static_assert(sizeof(CoreConstants) <= 65536u);
+
+// The core's own copy of a packed configuration: without the textures (128 x 128 pixels, 48 KB a car, which come last and are
+// read only on dirt, grass and the like). Those stay where the present kernel has them, at 'there' in the card's memory: their
+// sections have no stride, and the offset is an address. Leaves in 'bytes' what the copy has.
+inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &bytes, const void *there) {
+    unsigned char *const at = reinterpret_cast<unsigned char *>(words.data());
+    CudaPackedStaticConfigurationHeader header;
+    std::memcpy(&header, at, sizeof header);
+    const std::uint32_t setups = std::max(1u, header.raceClips.setupCount);
+    for (std::uint32_t i = 0u; i < setups; ++i) {
+        const std::size_t own = i * sizeof header;
+        std::memcpy(&header, at + own, sizeof header);
+        auto &texture = header.fakeContactTextureRgb;
+        if (texture.count == 0u) continue;
+        bytes = std::min<std::size_t>(bytes, own + texture.offset);
+        texture.offset += reinterpret_cast<std::uintptr_t>(there) + own;
+        texture.stride = 0u;
+        std::memcpy(at + own, &header, sizeof header);
+    }
+}
 
 struct CoreArguments {
     const void *scene;
@@ -32,6 +53,9 @@ struct CoreArguments {
     // (the wide core's: the conditions, and what they and the programs may read of the search)
     const CudaSearchConditionInstruction *condition;
     std::uint32_t conditionInstructionCount;
+    // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
+    const nearlist::Drive *clipDrives;
+    std::uint32_t clipBodies;
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;
@@ -71,6 +95,7 @@ struct CoreArguments {
     std::uint32_t *taken;
     const std::uint32_t *order;
     std::uint32_t *turns;
+    const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
     std::uint32_t *busy;   // for each warp: it is having its turn
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which

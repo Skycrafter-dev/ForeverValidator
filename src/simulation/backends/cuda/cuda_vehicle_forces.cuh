@@ -730,6 +730,14 @@ __device__ inline void CreateFakeContacts(
             tuning::Section<std::uint8_t>(
                     configuration,
                     configuration->fakeContactTextureRgb);
+    if constexpr (!Seen) {
+        // In the search core's copy of the configuration the texture is
+        // elsewhere (cuda_core_arguments.cuh: CoreConfiguration).
+        if (configuration->fakeContactTextureRgb.stride == 0u) {
+            texture = reinterpret_cast<const std::uint8_t *>(
+                    configuration->fakeContactTextureRgb.offset);
+        }
+    }
     for (std::uint32_t index = 0u;
          index < facts::WheelCount(vehicle); ++index) {
         CudaWheelState &wheel = vehicle.wheels.values[index];

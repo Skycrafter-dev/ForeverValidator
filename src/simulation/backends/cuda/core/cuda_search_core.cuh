@@ -113,6 +113,13 @@ struct CoreLook {
     }
 };
 
+// The end of a tick on a map with race clips or blocks that move, before anybody judges it. begun: how the tick found the body.
+__device__ __noinline__ void EndTickWithClips(const CudaPackedStaticConfigurationHeader *configuration, CudaCandidatePhysicsState &state, const GmMat3 &begun, bool raceCompleted) {
+    state.race.progress.raceCompleted = raceCompleted;
+    state.body.write.rotation = begun;   // (magnets read it)
+    cuda::race_clips::FinishStep(configuration, state, state.world.tickTimeMs);
+}
+
 // What conditions and programs read of a car (ConditionSource, ShapesOfCar), besides its race and what no tick changes: from one state to another.
 __device__ __forceinline__ void CopyJudged(const CudaCandidatePhysicsState &from, CudaCandidatePhysicsState &to) {
 #define CORE_JUDGED(member) to.member = from.member
@@ -199,7 +206,7 @@ __device__ __noinline__ void TransferCoreRest(
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
-    if (!ValidPackedInputs(a.scene, Constants().configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+    if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
         return false;
@@ -291,10 +298,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
     __shared__ nearlist::Block near;
     constexpr std::uint32_t stride = 1u;   // (of a record's words)
-    const std::uint32_t warps = a.lanes / CoreBlockSize;
+    const std::uint32_t warps = a.order != nullptr ? *a.warps : a.lanes / CoreBlockSize;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
+    [[maybe_unused]] const auto *const whole = static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration);
     const CudaSearchEvaluatorKind kind = a.evaluator->kind;
     const bool maximize = MaximizesScore(kind, a.evaluator->optionFlags);
     const bool holdVelocity = kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
@@ -305,7 +313,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const cuda::core::NearMemory memory{a.nearScene, a.nearBack};
+    const cuda::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const CudaPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr};
 
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
@@ -320,7 +328,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
         // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
         const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u;
-        for (std::uint32_t tries = 0u; !over && tries < 8u && warp == warps; ++tries) {
+        for (std::uint32_t tries = 0u; !over && warps != 0u && tries < 8u && warp == warps; ++tries) {
             const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
             if (turn == UINT32_MAX || (turn >= warps && !more)) break;
             const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);
@@ -351,6 +359,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+    car.firstConfiguration = whole;
+    car.clipDrives = a.clipDrives;
+    car.clipBodies = a.clipBodies;
+#endif
     // The tick at hand.
     GmVec3 previousPosition{}, previousVelocity{};
     double checkDistance = 1e300;
@@ -520,7 +533,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     checkDistance = 1e300;
                     observer = {};
                     if (judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
-                        observer = {a.evaluator, configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
+                        observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                                     a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
                     car.Begin(configuration, tick);
@@ -558,6 +571,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             bool goesOn = false;   // nothing of this tick is judged any more
             if constexpr (CoreWide) {
+                if (whole->raceClips.setupCount != 0u || whole->blockClock != CudaBlockClock::Still) {
+                    EndTickWithClips(whole, state, judged.body.temporary.rotation, raceCompleted);
+                    judged.raceClips = state.raceClips;
+                }
                 CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 if (windowCount != 0u) {
