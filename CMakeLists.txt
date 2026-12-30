@@ -73,6 +73,12 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
     if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
         find_package(CUDAToolkit REQUIRED)
         include(cmake/CudaCompilerFaults.cmake)
+    else()
+        # AMD: every kernel gets a scratch size its waves may run with, right
+        # after its file is compiled (some sizes reset the display's driver).
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        string(APPEND CMAKE_HIP_COMPILE_OBJECT
+            ";\"${Python3_EXECUTABLE}\" \"${CMAKE_CURRENT_SOURCE_DIR}/tools/hip_scratch_sizes.py\" <OBJECT>")
     endif()
 endif()
 
@@ -668,6 +674,10 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(forevervalidator-custom-volume-tests)
     add_test(NAME forevervalidator-custom-volume COMMAND forevervalidator-custom-volume-tests)
+
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME forevervalidator-hip-scratch-sizes COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip_scratch_sizes_tests.py")
 
     add_executable(forevervalidator-search-event-capacity-tests
         tests/search_event_capacity_tests.cpp)
