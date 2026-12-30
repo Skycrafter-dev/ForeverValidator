@@ -7,10 +7,354 @@ namespace forevervalidator::scripts {
 
 // Both functions follow asCContext::ExecuteNext of AngelScript 2.37 on 32 bit
 // processors. The frame's place n is fp - n; the stack grows down.
+//
+// The common instructions one after another with the machine's own numbers at
+// hand; memory has them again only at one that is not among them, or that names
+// a place where something is to be looked at: that one is Execute's, nothing
+// of it is done here. On a graphics card each number of the machine that is read
+// from memory costs a wait of hundreds of cycles.
+template <class Host>
+FV_SCRIPT_HD std::uint32_t ScriptMachine<Host>::ExecuteCommon(
+        std::uint32_t left) {
+    const ScriptOp *const code = program_.code;
+    std::uint32_t *const stack = stack_;
+    const std::uint32_t gap = program_.stackGap;
+    const std::uint32_t lowest = gap + program_.stackFrames;
+    const std::uint32_t room = program_.stackWords - lowest;
+    const std::uint32_t last = program_.codeSize - 1u;
+    std::uint32_t *const words = memory_.Words();
+    const std::uint32_t used = memory_.Used();
+    const std::uint32_t fp = fp_, frames = frames_ * FrameWords;
+    std::uint32_t pc = pc_, sp = sp_;
+    std::uint64_t value = value_;
+    if (pc >= last) return left;
+    ScriptOp op = code[pc], next = code[pc + 1u];
+    while (left != 0u) {
+        // The places of the instruction, and what the first ones hold.
+        const std::uint32_t a = fp - static_cast<std::uint32_t>(
+                                             std::int32_t{op.a});
+        const std::uint32_t b = fp - static_cast<std::uint32_t>(
+                                             std::int32_t{op.b});
+        const std::uint32_t c = fp - static_cast<std::uint32_t>(
+                                             std::int32_t{op.c});
+        const bool hasA = a - lowest < room, hasB = b - lowest < room,
+                   hasC = c - lowest < room;
+        const bool hasTop = sp - lowest < room;
+        const std::uint32_t spBefore = sp;
+        const std::uint64_t valueBefore = value;
+        const std::int32_t order = static_cast<std::int32_t>(
+                static_cast<std::uint32_t>(value));
+        // What the instruction does in the end: a word to store at `to` on
+        // the stack, and where to go on.
+        constexpr std::uint32_t Nowhere = 0xffffffffu;
+        std::uint32_t to = Nowhere, word = 0u, target = pc + 1u;
+        // Reading at an address, for the memory of the scripts and the stack.
+        std::uint32_t from = 0u;
+        enum { Done, Loads, Stores } then = Done;
+        bool known = true, pushes = false;
+        switch (static_cast<Op>(op.code)) {
+        case Op::PopPtr: ++sp; break;
+        case Op::PshGPtr:
+        case Op::PshG4:
+            from = op.value;
+            pushes = true;
+            then = Loads;
+            break;
+        case Op::PshC4:
+        case Op::TYPEID:
+        case Op::OBJTYPE:
+        case Op::PGA:
+        case Op::FuncPtr:
+            word = op.value;
+            pushes = true;
+            break;
+        case Op::PshV4:
+        case Op::PshVPtr:
+            known = hasA;
+            if (known) word = stack[a - gap];
+            pushes = true;
+            break;
+        case Op::PSF:
+            word = StackBase + a * 4u;
+            pushes = true;
+            break;
+        case Op::VAR:
+            word = static_cast<std::uint32_t>(std::int32_t{op.a});
+            pushes = true;
+            break;
+        case Op::PshNull: pushes = true; break;
+        case Op::PshRPtr:
+            word = static_cast<std::uint32_t>(value);
+            pushes = true;
+            break;
+        case Op::PopRPtr:
+            known = hasTop;
+            if (known) value = stack[sp - gap];
+            ++sp;
+            break;
+        case Op::RDSPtr:
+            known = hasTop;
+            if (known) from = stack[sp - gap];
+            to = sp;
+            then = Loads;
+            break;
+        case Op::ADDSi:
+            known = hasTop;
+            if (known) word = stack[sp - gap];
+            known = known && word != 0u;
+            word += static_cast<std::uint32_t>(std::int32_t{op.a});
+            to = sp;
+            break;
+        case Op::CHKREF: known = hasTop && stack[sp - gap] != 0u; break;
+        case Op::ChkNullV: known = hasA && stack[a - gap] != 0u; break;
+        case Op::ClrVPtr: to = a; break;
+
+        case Op::JMP: target = op.value; break;
+        case Op::JZ: target = order == 0 ? op.value : target; break;
+        case Op::JNZ: target = order != 0 ? op.value : target; break;
+        case Op::JS: target = order < 0 ? op.value : target; break;
+        case Op::JNS: target = order >= 0 ? op.value : target; break;
+        case Op::JP: target = order > 0 ? op.value : target; break;
+        case Op::JNP: target = order <= 0 ? op.value : target; break;
+        case Op::JLowZ:
+            target = (value & 0xffu) == 0u ? op.value : target;
+            break;
+        case Op::JLowNZ:
+            target = (value & 0xffu) != 0u ? op.value : target;
+            break;
+        case Op::TZ: value = order == 0 ? 1u : 0u; break;
+        case Op::TNZ: value = order != 0 ? 1u : 0u; break;
+        case Op::TS: value = order < 0 ? 1u : 0u; break;
+        case Op::TNS: value = order >= 0 ? 1u : 0u; break;
+        case Op::TP: value = order > 0 ? 1u : 0u; break;
+        case Op::TNP: value = order <= 0 ? 1u : 0u; break;
+        case Op::ClrHi: value &= ~std::uint64_t{0xffffff00u}; break;
+
+        case Op::CMPi:
+        case Op::CMPu:
+        case Op::CmpPtr:
+        case Op::CMPf:
+        case Op::CMPIi:
+        case Op::CMPIu:
+        case Op::CMPIf: {
+            const Op which = static_cast<Op>(op.code);
+            const bool constant = which == Op::CMPIi || which == Op::CMPIu ||
+                                  which == Op::CMPIf;
+            known = hasA && (constant || hasB);
+            if (!known) break;
+            const std::uint32_t x = stack[a - gap];
+            const std::uint32_t y = constant ? op.value : stack[b - gap];
+            if (which == Op::CMPf || which == Op::CMPIf) {
+                const float first = math::FloatOf(x), second = math::FloatOf(y);
+                value = first == second ? 0u : first < second ? 0xffffffffu : 1u;
+            } else if (which == Op::CMPi || which == Op::CMPIi) {
+                const std::int32_t first = static_cast<std::int32_t>(x),
+                                   second = static_cast<std::int32_t>(y);
+                value = first == second ? 0u : first < second ? 0xffffffffu : 1u;
+            } else {
+                value = x == y ? 0u : x < y ? 0xffffffffu : 1u;
+            }
+            break;
+        }
+
+        case Op::SetV1:
+        case Op::SetV2:
+        case Op::SetV4:
+            word = op.value;
+            to = a;
+            break;
+        case Op::SetG4:
+            word = op.second;
+            from = op.value;
+            then = Stores;
+            break;
+        case Op::CpyVtoV4:
+            known = hasB;
+            if (known) word = stack[b - gap];
+            to = a;
+            break;
+        case Op::CpyVtoR4:
+            known = hasA;
+            if (known) {
+                value = (value & ~std::uint64_t{0xffffffffu}) |
+                        stack[a - gap];
+            }
+            break;
+        case Op::CpyVtoG4:
+        case Op::WRTV4:
+            known = hasA;
+            if (known) word = stack[a - gap];
+            from = static_cast<Op>(op.code) == Op::WRTV4
+                           ? static_cast<std::uint32_t>(value)
+                           : op.value;
+            then = Stores;
+            break;
+        case Op::CpyRtoV4:
+            word = static_cast<std::uint32_t>(value);
+            to = a;
+            break;
+        case Op::CpyGtoV4:
+        case Op::LdGRdR4:
+            from = op.value;
+            to = a;
+            then = Loads;
+            break;
+        case Op::RDR4:
+            from = static_cast<std::uint32_t>(value);
+            to = a;
+            then = Loads;
+            break;
+        case Op::LDG: value = op.value; break;
+        case Op::LDV: value = StackBase + a * 4u; break;
+        case Op::LoadThisR:
+        case Op::LoadRObjR: {
+            const bool own = static_cast<Op>(op.code) == Op::LoadThisR;
+            const std::uint32_t at = own ? fp : a;
+            known = at - lowest < room;
+            const std::uint32_t object = known ? stack[at - gap] : 0u;
+            known = object != 0u;
+            if (known) {
+                value = object + static_cast<std::uint32_t>(
+                                         std::int32_t{own ? op.a : op.b});
+            }
+            break;
+        }
+        case Op::LoadVObjR:
+            value = StackBase + a * 4u +
+                    static_cast<std::uint32_t>(std::int32_t{op.b});
+            break;
+
+        case Op::NOT:
+        case Op::NEGi:
+        case Op::NEGf:
+        case Op::IncVi:
+        case Op::DecVi:
+        case Op::iTOf: {
+            known = hasA;
+            if (!known) break;
+            const std::uint32_t x = stack[a - gap];
+            switch (static_cast<Op>(op.code)) {
+            case Op::NOT: word = x == 0u ? 1u : 0u; break;
+            case Op::NEGi: word = 0u - x; break;
+            case Op::NEGf: word = x ^ 0x80000000u; break;
+            case Op::IncVi: word = x + 1u; break;
+            case Op::DecVi: word = x - 1u; break;
+            default:
+                word = math::BitsOf(
+                        static_cast<float>(static_cast<std::int32_t>(x)));
+                break;
+            }
+            to = a;
+            break;
+        }
+        case Op::ADDi:
+        case Op::SUBi:
+        case Op::MULi:
+        case Op::ADDf:
+        case Op::SUBf:
+        case Op::MULf: {
+            known = hasB && hasC;
+            if (!known) break;
+            const std::uint32_t x = stack[b - gap], y = stack[c - gap];
+            switch (static_cast<Op>(op.code)) {
+            case Op::ADDi: word = x + y; break;
+            case Op::SUBi: word = x - y; break;
+            case Op::MULi: word = x * y; break;
+            case Op::ADDf:
+                word = math::BitsOf(math::FloatOf(x) + math::FloatOf(y));
+                break;
+            case Op::SUBf:
+                word = math::BitsOf(math::FloatOf(x) - math::FloatOf(y));
+                break;
+            default:
+                word = math::BitsOf(math::FloatOf(x) * math::FloatOf(y));
+                break;
+            }
+            to = a;
+            break;
+        }
+        case Op::ADDIi:
+        case Op::SUBIi:
+        case Op::MULIi:
+        case Op::ADDIf:
+        case Op::SUBIf:
+        case Op::MULIf: {
+            known = hasB;
+            if (!known) break;
+            const std::uint32_t x = stack[b - gap], y = op.value;
+            switch (static_cast<Op>(op.code)) {
+            case Op::ADDIi: word = x + y; break;
+            case Op::SUBIi: word = x - y; break;
+            case Op::MULIi: word = x * y; break;
+            case Op::ADDIf:
+                word = math::BitsOf(math::FloatOf(x) + math::FloatOf(y));
+                break;
+            case Op::SUBIf:
+                word = math::BitsOf(math::FloatOf(x) - math::FloatOf(y));
+                break;
+            default:
+                word = math::BitsOf(math::FloatOf(x) * math::FloatOf(y));
+                break;
+            }
+            to = a;
+            break;
+        }
+        case Op::SUSPEND:
+        case Op::JitEntry: break;
+        default: known = false; break;
+        }
+        if (pushes) to = --sp;
+        const std::uint32_t *place = nullptr;
+        if (known && then != Done) {
+            const std::uint32_t inMemory = (from - MemoryBase) / 4u,
+                                onStack = (from - StackBase) / 4u;
+            if ((from & 3u) != 0u) {
+                known = false;
+            } else if (from >= StackBase && from < HostBase) {
+                known = onStack - lowest < room &&
+                        (then == Loads || onStack >= frames);
+                place = stack + (onStack - gap);
+            } else if (from >= ConstantBase) {
+                const std::uint32_t index = (from - ConstantBase) / 4u;
+                known = then == Loads && index < program_.constantWords;
+                place = program_.constants + index;
+            } else {
+                known = from >= MemoryBase && from < ConstantBase &&
+                        inMemory >= ScriptMemory::HeaderWords &&
+                        inMemory < used;
+                place = words + inMemory;
+            }
+        }
+        if (!known || (to != Nowhere && to - lowest >= room) ||
+            target >= last) {   // (as if it had not been looked at)
+            sp = spBefore;
+            value = valueBefore;
+            break;
+        }
+        if (then == Loads) word = *place;
+        if (then == Stores) {
+            *const_cast<std::uint32_t *>(place) = word;
+        } else if (to != Nowhere) {
+            stack[to - gap] = word;
+        }
+        if (static_cast<Op>(op.code) == Op::LdGRdR4) value = op.value;
+        --left;
+        const bool jumps = target != pc + 1u;
+        pc = target;
+        op = jumps ? code[pc] : next;
+        next = code[pc + 1u];
+    }
+    pc_ = pc;
+    sp_ = sp;
+    value_ = value;
+    return left;
+}
+
 template <class Host>
 FV_SCRIPT_CALL void ScriptMachine<Host>::Execute() {
     std::uint32_t left = program_.longestEvent;
     while (state_ == ScriptResult::Running) {
+        left = ExecuteCommon(left);
         if (left-- == 0u) {
             Stop(ScriptResult::TooLong);
             return;
