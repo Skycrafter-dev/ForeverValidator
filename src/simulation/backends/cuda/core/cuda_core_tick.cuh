@@ -279,7 +279,7 @@ struct Lane {
 #else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
             const char *const base = reinterpret_cast<const char *>(&drive);
             const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
-            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(base + (clips ? itsClips.answer : static_cast<std::uint32_t>(reinterpret_cast<const char *>(&answer) - base)));
+            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(base + (clips ? static_cast<std::ptrdiff_t>(itsClips.answer) : reinterpret_cast<const char *>(&answer) - base));   // (the answer lies before the drive)
             if (!known) {
                 nl::Touches itsTouches = touches; CudaCarKept itsKept = kept;
                 const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
