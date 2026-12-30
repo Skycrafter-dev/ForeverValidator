@@ -59,6 +59,11 @@ inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &by
 #define FOREVERVALIDATOR_CORE_ROUNDS 128
 #endif
 
+// Attempts that begin alike drive their beginning once (SharedBeginnings). Off: ForeverTAS's settings save 2 to 8 % of the ticks by it (start trick, passes), but a search for a distance ran at 0.80 times
+// the speed with it on an RTX 5060, and nothing measured there ran faster.
+#if !defined(FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS)
+#define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 0
+#endif
 struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
@@ -138,4 +143,5 @@ struct CoreArguments {
     bool *driving;
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (cuda_core_tick.cuh: why)
 };
+__device__ __forceinline__ bool HasForks(const CoreArguments &a) { return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && a.forks != nullptr; }
 static_assert(sizeof(CoreArguments) <= 4096u);

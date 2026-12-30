@@ -418,7 +418,7 @@ __device__ __forceinline__ void GiveLane(const CoreArguments &a, std::uint32_t l
     __threadfence();
     *reinterpret_cast<volatile std::uint32_t *>(a.freeLanes + 2u + atomicAdd(a.freeLanes + 1u, 1u)) = lane;
 }
-__device__ __forceinline__ bool HasKeptLane(const CoreArguments &a, std::uint32_t slot) { return a.forks != nullptr && a.parents[slot] < DrivesAlone; }
+__device__ __forceinline__ bool HasKeptLane(const CoreArguments &a, std::uint32_t slot) { return HasForks(a) && a.parents[slot] < DrivesAlone; }
 // Leaves the record, which is as the car is now, to those that do something else from this tick on.
 __device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
     std::uint32_t next = NextFork(a, slot);
@@ -694,7 +694,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     };
     const auto left = [&]() {
         const auto now = [](const std::uint32_t *of) { return *reinterpret_cast<const volatile std::uint32_t *>(of); };
-        return now(a.taken) < a.candidateCount || (a.forks != nullptr && now(a.more + 1u) < now(a.more));
+        return now(a.taken) < a.candidateCount || (HasForks(a) && now(a.more + 1u) < now(a.more));
     };
     // The batch's next attempt, into this lane's record.
     const auto take = [&]() -> bool {
@@ -702,11 +702,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             std::uint32_t next = *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount ? atomicAdd(a.taken, 1u) : UINT32_MAX;
             const bool alone = next >= a.candidateCount;
             if (alone) {
-                next = a.forks != nullptr ? Counted(a.more[1], a.more[0]) : UINT32_MAX;
+                next = HasForks(a) ? Counted(a.more[1], a.more[0]) : UINT32_MAX;
                 if (next == UINT32_MAX) { empty = true; break; }
             }
             slot = alone ? WrittenBy(a.alone + next) : a.snapshots.count == 0u ? next : a.snapshots.order[next];
-            if ((!alone && a.forks != nullptr && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
+            if ((!alone && HasForks(a) && a.parents[slot] != UINT32_MAX) || !a.activeCandidates[slot] || !BeginCoreCandidate(a, lane, slot, lastImprovingTimeMs)) continue;
             a.who[lane] = slot;
             a.resumeWords[lane] = ResumePaused;
             return true;
@@ -753,7 +753,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
-        forkAt = a.forks != nullptr ? NextFork(a, slot) : UINT32_MAX;
+        forkAt = HasForks(a) ? NextFork(a, slot) : UINT32_MAX;
         car.triggers.Reset(race + 2u);
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
@@ -776,7 +776,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     {
         const std::uint32_t progress = a.resumeWords[lane];
         const bool waited = IsCold(progress), paused = progress == ResumePaused;
-        if (a.forks != nullptr) {
+        if (HasForks(a)) {
             if (paused && (its[FlagsAt] & CoreForked) != 0u) GoOnFromFork(a, its, a.who[lane]);
             if (progress == ResumeOver && HasKeptLane(a, a.who[lane])) { GiveLane(a, lane); car.waits = true; }   // (its run ended in the present kernel)
             if (progress == ResumeLater) car.waits = true;   // (it is kept for one that begins with another's record)
@@ -822,7 +822,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
             if (car.has && !car.targetDone && car.left == 0u && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
-            if (car.has && car.left == 0u && tickIndex == forkAt) {
+            if (HasForks(a) && car.has && car.left == 0u && tickIndex == forkAt) {
                 if (tickIndex != firstTick) { save(); firstTick = tickIndex; }
                 forkAt = LeaveToOthers(a, its, slot, tickIndex, FlagsAt);
             }

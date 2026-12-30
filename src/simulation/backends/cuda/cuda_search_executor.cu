@@ -99,7 +99,7 @@ namespace {
 #endif
 // (0: each candidate drives its beginning itself)
 #if !defined(FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS)
-#define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 1
+#define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 0   // (why: cuda_core_arguments.cuh)
 #endif
 #if !defined(FOREVERVALIDATOR_SEARCH_BLOCK_SIZE)
 #define FOREVERVALIDATOR_SEARCH_BLOCK_SIZE 32u
@@ -8868,7 +8868,7 @@ struct CudaSearchExecutor::Impl {
             const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS");
             return said != nullptr ? std::atoi(said) : FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS;
         }();
-        return usesCore && wanted != 0 && candidates <= std::size_t{1u} << SharedBeginnings::SlotBits &&
+        return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && usesCore && wanted != 0 && candidates <= std::size_t{1u} << SharedBeginnings::SlotBits &&
                 timelineTickCount < 1u << SharedBeginnings::TickBits && (wanted == 2 || candidates >= 2u * std::size_t{CoreBlocks(UINT32_MAX)} * CoreBlockSize);
 #else
         static_cast<void>(candidates);
