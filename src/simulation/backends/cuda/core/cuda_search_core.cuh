@@ -176,20 +176,11 @@ struct CoreLook {
 };
 
 // The end of a tick in stunts mode (vehicle::AfterContactsForStunts and cuda::stunts::Update). its: the car's record.
-// How it touched with its body matters only when it lands so: the present kernel makes that tick.
 __device__ __forceinline__ CudaStuntState &StuntsOf(std::uint32_t *its) { return *reinterpret_cast<CudaStuntState *>(its + CoreStuntsNow); }
 __device__ __noinline__ bool EndTickWithStunts(
         std::uint32_t *its, CudaCandidatePhysicsState &state, const CudaCandidatePhysicsState &judged, const DeviceControlState &controls, const CudaControlTick &tick, std::uint32_t prestartDurationMs) {
-    auto &contacts = state.vehicle.contacts;
-    auto &frame = state.vehicle.frameHistory.physicsCurrent;
-    const auto &current = state.body.current;
-    state.vehicle.frameHistory.physicsPrevious.forwardSpeed = frame.forwardSpeed;
-    frame.forwardSpeed = cuda::collision::detail::Dot(current.rotation.basisZ, current.linearSpeed);
-    frame.sideSpeed = cuda::collision::detail::Dot(current.rotation.basisX, current.linearSpeed);
-    frame.hasBodyContact = contacts.bodyContactCount != 0u;
-    frame.bodyContactVerticalAngle = frame.bodyContactHorizontalAngle = 0.0f;
-    frame.hasWheelContact = contacts.wheelContactCount != 0u;
-    frame.noGroundFrictionGuard = state.vehicle.controls.noGroundFrictionGuard;
+    cuda::vehicle::AfterContactsForStunts(state);
+    const auto &frame = state.vehicle.frameHistory.physicsCurrent;
     ReplayStuntSimulationState now;
     now.tickTimeMs = tick.timeMs;
     now.inputQueryTimeOffsetMs = tick.periodMs;
@@ -200,7 +191,8 @@ __device__ __noinline__ bool EndTickWithStunts(
     now.sideSpeed = frame.sideSpeed;
     now.hasWheelContact = frame.hasWheelContact;
     now.hasBodyContact = frame.hasBodyContact;
-    now.bodyContactVerticalAngle = now.bodyContactHorizontalAngle = 0.0f;
+    now.bodyContactVerticalAngle = frame.bodyContactVerticalAngle;
+    now.bodyContactHorizontalAngle = frame.bodyContactHorizontalAngle;
     now.noGroundFrictionGuard = frame.noGroundFrictionGuard;
     now.inputLastChangeTimeMs = StuntsFromState(controls, prestartDurationMs).lastChangeTimeMs;
     auto &events = *reinterpret_cast<CudaSearchStuntState::EventCount *>(its + CoreStuntsNow + CoreStuntWords - 1u);
@@ -721,14 +713,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, look);
-        bool gone = car.goes && !car.has;
+        const bool gone = car.goes && !car.has;
         std::int64_t stuntPoints = -1;
         if constexpr (CoreWide) {
             if (car.goes && !gone && car.left == 0u) {
-                if (a.stunts && StuntsOf(its).stuntInProgress && state.vehicle.contacts.bodyContactCount != 0u) {
-                    car.why = cuda::core::TickLeaves;
-                    gone = true;
-                } else if (a.stunts) {
+                if (a.stunts) {
                     if (!EndTickWithStunts(its, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
                         a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
                         ends(localBest);
@@ -736,6 +725,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     if (StuntsOf(its).replayStuntsEnabled) stuntPoints = StuntsOf(its).stuntsScore;
                 }
                 state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
+                state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
         if (gone) leaves();
