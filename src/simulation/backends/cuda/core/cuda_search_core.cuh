@@ -85,10 +85,64 @@ inline void CoreFill(void *at, std::size_t size) {
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
 // its: the car's record, 16 bytes aligned; the state is behind its two first words. rest: the record that has the quads which are not its own.
 __device__ __forceinline__ std::uint32_t Component(const uint4 &q, std::uint32_t index) { return index == 0u ? q.x : index == 1u ? q.y : index == 2u ? q.z : q.w; }
+// Loads that have to be under way together stand together in the code, so many of them, in front of everything that uses them: what is loaded is put into the
+// car's local memory, and the compiler can't know that this is not where the next load reads. One after the other, a car's record costs a hundred waits for memory.
+constexpr std::uint32_t LoadsTogether = 8u;
+__device__ __forceinline__ void CopyQuads(const std::uint32_t *from, std::uint32_t *to, std::uint32_t quads) {
+    std::uint32_t q = 0u;
+#pragma unroll 1
+    for (; q + LoadsTogether <= quads; q += LoadsTogether) {
+        uint4 four[LoadsTogether];
+#pragma unroll
+        for (std::uint32_t k = 0u; k < LoadsTogether; ++k) four[k] = reinterpret_cast<const uint4 *>(from)[q + k];
+#pragma unroll
+        for (std::uint32_t k = 0u; k < LoadsTogether; ++k) reinterpret_cast<uint4 *>(to)[q + k] = four[k];
+    }
+#pragma unroll 1
+    for (; q < quads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(from)[q];
+}
+constexpr bool LoadedWith(std::uint32_t first, std::uint32_t quad) { return quad >= first && quad < first + LoadsTogether; }
+// Of a record the quads that are a car's own.
+template <std::uint32_t First>
+__device__ __forceinline__ void CopyOwnQuads(const std::uint32_t *from, std::uint32_t *to) {
+    uint4 quads[LoadsTogether];
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(from)[index];
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index) && CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = quads[(index) % LoadsTogether];
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+    if constexpr (First + LoadsTogether < CoreStateQuads) CopyOwnQuads<First + LoadsTogether>(from, to);
+}
+// The members in the quads First, First + 1, ...
+template <std::uint32_t First>
+__device__ __forceinline__ void LoadCoreQuads(const std::uint32_t *its, const std::uint32_t *rest, CudaCandidatePhysicsState &s) {
+    uint4 quads[LoadsTogether];
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(its)[index];
+#else
+#define CORE_QUAD(index) if constexpr (LoadedWith(First, index)) quads[(index) % LoadsTogether] = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
+#endif
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+    const auto loaded = [&](std::uint32_t offset) { return Component(quads[(8u + offset) / 16u % LoadsTogether], (2u + offset / 4u) & 3u); };
+    const auto load = [&](auto &member, std::uint32_t offset) {
+        using T = std::remove_reference_t<decltype(member)>;
+        if constexpr (sizeof(T) == 8u) { const std::uint64_t v = loaded(offset) | std::uint64_t(loaded(offset + 4u)) << 32u; member = static_cast<T>(v); }
+        else if constexpr (std::is_same_v<T, float>) member = __uint_as_float(loaded(offset));
+        else if constexpr (std::is_same_v<T, bool>) member = (loaded(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u;
+        else if constexpr (std::is_same_v<T, CHmsCorpusId>) member = CHmsCorpusId::FromValue(loaded(offset));
+        else if constexpr (sizeof(T) == 4u) member = static_cast<T>(loaded(offset));
+        else member = static_cast<T>(loaded(offset) >> (8u * (offset & 3u)));
+    };
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#define CORE_ALL(offset, member) if constexpr (LoadedWith(First, (8u + offset) / 16u) && !CoreQuad<(8u + offset) / 16u>::Idle) load(s.member, offset);
+#else
+#define CORE_NEED(offset, member) if constexpr (LoadedWith(First, (8u + offset) / 16u)) load(s.member, offset);
+#endif
+#include "simulation/backends/cuda/core/cuda_core_words.inc"
+    if constexpr (First + LoadsTogether < CoreStateQuads) LoadCoreQuads<First + LoadsTogether>(its, rest, s);
+}
 template <bool Saving>
 __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidatePhysicsState &s, const std::uint32_t *rest = nullptr) {
-    uint4 quad{};   // (loads of 16 bytes: a car's words lie side by side)
-    std::uint32_t part[4]{};   // (and stores)
+    std::uint32_t part[4]{};   // (stores of 16 bytes: a car's words lie side by side)
     const auto put = [&](const auto &member, std::uint32_t offset) {
         using T = std::remove_cv_t<std::remove_reference_t<decltype(member)>>;
         const std::uint32_t c = (2u + offset / 4u) & 3u;
@@ -103,16 +157,6 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
     };
     const auto flush = [&](std::uint32_t index) { reinterpret_cast<uint4 *>(its)[index] = {part[0], part[1], part[2], part[3]}; };
     const auto word = [&](std::uint32_t offset) -> std::uint32_t & { return its[2u + offset / 4u]; };
-    const auto loaded = [&](std::uint32_t offset) { return Component(quad, (2u + offset / 4u) & 3u); };
-    const auto load = [&](auto &member, std::uint32_t offset) {
-        using T = std::remove_reference_t<decltype(member)>;
-        if constexpr (sizeof(T) == 8u) { const std::uint64_t v = loaded(offset) | std::uint64_t(loaded(offset + 4u)) << 32u; member = static_cast<T>(v); }
-        else if constexpr (std::is_same_v<T, float>) member = __uint_as_float(loaded(offset));
-        else if constexpr (std::is_same_v<T, bool>) member = (loaded(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u;
-        else if constexpr (std::is_same_v<T, CHmsCorpusId>) member = CHmsCorpusId::FromValue(loaded(offset));
-        else if constexpr (sizeof(T) == 4u) member = static_cast<T>(loaded(offset));
-        else member = static_cast<T>(loaded(offset) >> (8u * (offset & 3u)));
-    };
     const auto store = [&](const auto &member, std::uint32_t offset) {
         using T = std::remove_cv_t<std::remove_reference_t<decltype(member)>>;
         if constexpr (std::is_same_v<T, float>) word(offset) = __float_as_uint(member);
@@ -134,14 +178,7 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
         CoreFill(&s, sizeof s);
 #endif
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
-#define CORE_ALL(offset, member) if constexpr (!CoreQuad<(8u + offset) / 16u>::Idle) load(s.member, offset);
-#else
-#define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
-#define CORE_NEED(offset, member) load(s.member, offset);
-#endif
-#include "simulation/backends/cuda/core/cuda_core_words.inc"
+        LoadCoreQuads<0u>(its, rest, s);
     }
 }
 
@@ -257,23 +294,30 @@ struct CoreRest {
         static_assert(alignof(T) >= 4u);   // (said to the compiler below: it copies byte by byte otherwise)
         unsigned char *const bytes = static_cast<unsigned char *>(__builtin_assume_aligned(&value, alignof(T)));
         const auto size = [](std::uint32_t w) { return Bytes - 4u * w < 4u ? Bytes - 4u * w : 4u; };
+        constexpr std::uint32_t First = At / 4u, Quads = (At + Words - 1u) / 4u + 1u - First;
 #pragma unroll
-        for (std::uint32_t q = At / 4u; q <= (At + Words - 1u) / 4u; ++q) {
-            uint4 four{};
-            std::uint32_t part[4]{};
-            const bool whole = 4u * q >= At && 4u * q + 3u < At + Words;
-            if (!Saving) { four = reinterpret_cast<const uint4 *>(its)[q]; }
+        for (std::uint32_t from = 0u; from < Quads; from += LoadsTogether) {
+            uint4 fours[LoadsTogether]{};
 #pragma unroll
-            for (std::uint32_t c = 0u; c < 4u; ++c) {
-                const std::uint32_t w = 4u * q + c - At;
-                if (w >= Words) continue;
-                if (!Saving) { const std::uint32_t one = Component(four, c); memcpy(bytes + 4u * w, &one, size(w)); }
-                else {
-                    memcpy(&part[c], bytes + 4u * w, size(w));
-                    if (!whole) its[4u * q + c] = part[c];
+            for (std::uint32_t k = 0u; k < LoadsTogether; ++k) if (!Saving && from + k < Quads) fours[k] = reinterpret_cast<const uint4 *>(its)[First + from + k];
+#pragma unroll
+            for (std::uint32_t k = 0u; k < LoadsTogether; ++k) {
+                if (from + k >= Quads) continue;
+                const std::uint32_t q = First + from + k;
+                std::uint32_t part[4]{};
+                const bool whole = 4u * q >= At && 4u * q + 3u < At + Words;
+#pragma unroll
+                for (std::uint32_t c = 0u; c < 4u; ++c) {
+                    const std::uint32_t w = 4u * q + c - At;
+                    if (w >= Words) continue;
+                    if (!Saving) { const std::uint32_t one = Component(fours[k], c); memcpy(bytes + 4u * w, &one, size(w)); }
+                    else {
+                        memcpy(&part[c], bytes + 4u * w, size(w));
+                        if (!whole) its[4u * q + c] = part[c];
+                    }
                 }
+                if (Saving && whole) reinterpret_cast<uint4 *>(its)[q] = {part[0], part[1], part[2], part[3]};
             }
-            if (Saving && whole) reinterpret_cast<uint4 *>(its)[q] = {part[0], part[1], part[2], part[3]};
         }
     }
 };
@@ -389,8 +433,7 @@ __device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, cons
             continue;
         }
         std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
-#pragma unroll 8
-        for (std::uint32_t q = 0u; q < a.recordWords / 4u; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(its)[q];
+        CopyQuads(its, to, a.recordWords / 4u);
         to[flagsAt] |= CoreForked;
         if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[other] = FinishCheckpointInvalidTick;
         a.who[lane] = other;
@@ -445,13 +488,12 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         for (std::uint32_t w = 0u; w + 1u < StateWords; w += 2u) *reinterpret_cast<std::uint64_t *>(to + 2u + w) = *reinterpret_cast<const std::uint64_t *>(state + w);
         if (StateWords % 2u != 0u) to[1u + StateWords] = state[StateWords - 1u];
     } else if constexpr (CoreWide) {
-        for (std::uint32_t q = 0u; q < CoreStateQuads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(there)[q];
+        CopyQuads(there, to, CoreStateQuads);
     } else {
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
         CoreFill(to, 16u * CoreStateQuads);
 #endif
-#define CORE_QUAD(index) if constexpr (CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
-#include "simulation/backends/cuda/core/cuda_core_words.inc"
+        CopyOwnQuads<0u>(there, to);
     }
     to[1] = tickIndex;
     to[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
