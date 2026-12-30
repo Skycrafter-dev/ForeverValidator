@@ -652,7 +652,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
         const bool between = !__any_sync(Everyone, car.has && car.left != 0u);
-        if (between) car.stops = car.stops || late();
+        if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
