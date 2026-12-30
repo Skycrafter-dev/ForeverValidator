@@ -19,7 +19,7 @@ static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
-struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6]; std::uint32_t shape[8]; };
+struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6], low[3][8], high[3][8]; std::uint32_t shape[8]; };  // low, high: the boxes, x y z (y of a wheel from its height)
 struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
 struct Ground;
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
@@ -168,6 +168,10 @@ inline bool MakeCar(const void *configuration, Car &car) {
         if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
     }
     for (int i = 0; i < 4; ++i) { car.hot.support[i][0] = across; car.hot.support[i][1] = car.hot.support[i][2] = around; }
+    for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
+        const float half = std::sqrt(car.hot.support[i][a]) * 1.0002f + 0.002f, center = a == 0 ? car.hot.x[i] : a == 1 ? (i < 4 ? 0.0f : car.hot.y[i]) : car.hot.z[i];
+        car.hot.low[a][i] = center - half; car.hot.high[a][i] = center + half;
+    }
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
     return true;
 }
