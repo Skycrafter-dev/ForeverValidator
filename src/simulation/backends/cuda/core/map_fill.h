@@ -92,6 +92,9 @@ __host__ __device__ inline float FillTop(const FillLocal &t, const FillVec &n, f
     if ((t.kind & 1u) != 0u) most = FillMost(most, FillMost(FillDot(n, t.corner[1][0]), FillMost(FillDot(n, t.corner[1][1]), FillDot(n, t.corner[1][2]))));
     return most + (t.box[1] + t.pad + slack);
 }
+// What the look-up's comparison of the body with such a plane is off by (near.cuh, LookUp), u = 2^-24, M the greatest coordinate of the map: n . t, three products and two sums, 3 u |n| |t|; less the offset, which was rounded once, and once more by the subtraction, 2 u (|n . t| + ..);
+// |t| <= 1.74 M: together less than 9 u M (TableMaker::added). In the car's space: n in its axes, 3 u each, times places up to 3 m, below 2e-6 m; the root is not taken: beyond^2 against n . support n, 8 u of 4 m^2, which is less than 1e-6 m of a reach of 0.1 m and more. How far a piece can be touched
+// from is in FillTop already. So BodyRoom, 2 cm, is enough as long as 9 u M is less than half of it: M up to 18 km (MapFillPlan::Prepare asks). floor_check tries it: with no room at all it loses nothing, with 5 mm less than none a thousand touches.
 struct FillFloor { FillVec normal[2]; float offset[2]; };   // (offsets from the block's corner)
 // 1: behind the first plane, 2: behind the second one, 3: behind both. The four parts of a body's list are in the order 1, 0, 2, 3 (near_scene.h, BodyCell).
 __host__ __device__ inline std::uint32_t FillBehind(const FillLocal &t, const FillFloor &f, float slack) { return (FillTop(t, f.normal[0], slack) <= f.offset[0] ? 1u : 0u) | (FillTop(t, f.normal[1], slack) <= f.offset[1] ? 2u : 0u); }
@@ -148,7 +151,7 @@ struct MapFillPlan {
     // region: TableMaker::Prepare.
     void Prepare(const void *packed, const Built &near, const Car &car, const double *region) {
         maker.Prepare(packed, near, car, region);
-        if (!maker.good) return;
+        if (!maker.good || maker.added > 0.5 * BodyRoom) return;
         MapTable &t = maker.table;
         reach = {float(maker.wheelReach) * 1.0000002f, float(maker.bodyAll) * 1.0000002f, float(maker.bodyAside) * 1.0000002f, float(maker.slack) + 1.0e-6f};
         for (int a = 0; a < 3; ++a) bins[a] = (t.size[a] + Bin - 1u) / Bin;
@@ -184,29 +187,8 @@ struct MapFillPlan {
                 for (std::uint32_t z = a[2]; z <= b[2]; ++z) for (std::uint32_t y = a[1]; y <= b[1]; ++y) for (std::uint32_t x = a[0]; x <= b[0]; ++x) { const std::size_t bin = x + bins[0] * (y + std::size_t(bins[1]) * z); if (pass == 1) binned[binFirst[bin] + count[bin]] = i; ++count[bin]; }
             }
         }
-        MakeFaces(packed, near);
+        faces = MakeFaces(packed, near.order, names); maker.faces.clear();
         good = true;
-    }
-    // Both faces of each piece, and of the one that nothing meets.
-    void MakeFaces(const void *packed, const Built &near) {
-        const auto *const base = static_cast<const std::byte *>(packed); const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed);
-        const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
-        const auto *leaves = reinterpret_cast<const CudaSceneMeshLeaf *>(base + h.meshLeaves.offset); const auto *materials = reinterpret_cast<const std::uint32_t *>(base + h.materials.offset);
-        const auto turned = [](float v, bool by) { std::uint32_t bits; std::memcpy(&bits, &v, 4u); bits ^= by ? 1u << 31u : 0u; std::memcpy(&v, &bits, 4u); return v; };
-        faces.assign(names.size(), MapFace{});
-        std::uint32_t last = NoSurface, what = 0u;
-        for (std::size_t i = 0u; i < names.size(); ++i) {
-            const std::uint32_t surface = names[i].surface, cell = names[i].cell; if (surface == NoSurface) continue;
-            const CudaSceneSurface &s = surfaces[surface]; const CudaSceneSurfacePlace &p = places[surface]; const CudaSceneMeshLeaf &leaf = leaves[cell];
-            if (surface != last) { last = surface; what = StandsStraight(p); }
-            MapFace &f = faces[i];
-            const auto way = [&](const GmVec3 &v) { return GmVec3{turned(v.x, (what & 1u) != 0u), v.y, turned(v.z, (what & 2u) != 0u)}; };
-            const std::uint32_t local = static_cast<std::uint16_t>(leaf.material);
-            f.at = p.localToWorld.translation; f.what = what | (p.contactRank >> 29u == 0u ? 16u : 0u); f.center = p.worldBounds.center; f.actor = p.actorIndex; f.half = p.worldBounds.halfExtents; f.record = near.order[surface] + cell;
-            for (int k = 0; k < 3; ++k) f.corner[k].at = way(leaf.vertices[k]);
-            f.corner[0].is = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete); f.corner[1].is = surface; f.corner[2].is = cell;
-            f.leafCenter = way(leaf.bounds.center); f.leafHalf = leaf.bounds.halfExtents;
-        }
     }
     void Place(std::uint32_t at, std::int32_t (&xyz)[3]) const { const auto &s = maker.table.size; xyz[0] = std::int32_t(at % s[0]); xyz[1] = std::int32_t(at / s[0] % s[1]); xyz[2] = std::int32_t(at / s[0] / s[1]); }
     bool Rim(std::uint32_t at) const { std::int32_t p[3]; Place(at, p); const auto &s = maker.table.size; for (int a = 0; a < 3; ++a) if (p[a] <= 0 || p[a] + 1 >= std::int32_t(s[a])) return true; return false; }
