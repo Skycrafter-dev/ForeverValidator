@@ -4484,7 +4484,10 @@ __global__ void PlaceStartsKernel(
     order[atomicAdd(places + keys[slot], 1u)] = slot;
 }
 
-__global__ void GenerateSearchCandidatesKernel(
+__device__ __forceinline__ void GenerateSearchCandidate(
+        const std::uint32_t slot,
+        const std::uint32_t worker,
+        const std::uint32_t workers,
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -4526,11 +4529,6 @@ __global__ void GenerateSearchCandidatesKernel(
         bool *activeCandidates,
         std::uint32_t *startTicks,
         const std::uint32_t *cancellation) {
-    const std::uint32_t slot =
-            blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= candidateCount) {
-        return;
-    }
     // (0 as long as the pipeline does not tell)
     startTicks[slot] = 0u;
     FirstChange firstChange;
@@ -4555,7 +4553,7 @@ __global__ void GenerateSearchCandidatesKernel(
             ? nullptr
             : eligibleIndices +
                       static_cast<std::uint64_t>(slot) * eventCapacity;
-    DeviceMt19937 random(randomStateWords, slot, candidateCount);
+    DeviceMt19937 random(randomStateWords, worker, workers);
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
             baselineInputs, baselineInputCount,
@@ -5006,6 +5004,60 @@ __global__ void GenerateSearchCandidatesKernel(
     mutationCounts[slot] = mutationCount;
     const bool active = baseline || mutationCount != 0u;
     activeCandidates[slot] = active;
+}
+
+// Each worker makes one candidate after the other, so that the random numbers'
+// state (624 words) is a worker's and not a candidate's: the GPU's cache has
+// room for all of them.
+__global__ void GenerateSearchCandidatesKernel(
+        const std::uint32_t workers,
+        const CudaSearchInputEvent *baselineInputs,
+        std::uint32_t baselineInputCount,
+        std::uint32_t immutableTailInputCount,
+        const CudaSearchModifierConfiguration *modifiers,
+        std::uint32_t modifierCount,
+        const CudaSearchMutationSegment *segments,
+        std::uint32_t segmentCount,
+        std::uint32_t changedSegmentCount,
+        const double *smoothWeights,
+        const DeviceControlState *mutableBoundaryControls,
+        std::uint32_t tickDurationMs,
+        std::uint64_t firstCandidateId,
+        std::uint32_t candidateCount,
+        bool baseline,
+        bool legacyMutationPipeline,
+        bool baselineInputsCanonical,
+        bool compactRandomSteeringPipeline,
+        bool compactEditPipeline,
+        bool sparseMutationPipeline,
+        bool directDeletionPipeline,
+        bool directExistingEventPipeline,
+        std::uint32_t eventCapacity,
+        const std::uint32_t *compactInputIndices,
+        std::uint32_t compactInputCount,
+        std::int32_t *candidateInputValues,
+        DeviceSample *candidateBestSamples,
+        std::uint32_t *randomStateWords,
+        CudaSearchInputEvent *candidateEvents,
+        CudaSearchInputEvent *temporaryEvents,
+        CudaSearchInputEvent *passBaselineEvents,
+        std::uint32_t *eligibleIndices,
+        const std::uint32_t *sharedEligibleIndices,
+        std::uint32_t sharedEligibleCount,
+        cuda::candidate_events::CoalescedEditStorage candidateEdits,
+        sparse_events::Storage sparseCandidateEvents,
+        std::uint32_t *eventCounts,
+        std::uint32_t *mutationCounts,
+        DeviceCandidateStatus *statuses,
+        bool *activeCandidates,
+        std::uint32_t *startTicks,
+        const std::uint32_t *cancellation) {
+    const std::uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
+    if (worker >= workers) return;
+    for (std::uint32_t slot = worker; slot < candidateCount; slot += workers) {
+        GenerateSearchCandidate(
+                slot, worker, workers, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
+    }
 }
 
 __global__ void EncodeSearchCandidateEditsKernel(
@@ -7815,7 +7867,7 @@ struct CudaSearchExecutor::Impl {
                                     CudaSearchEvaluatorKind::FinishTime
                             ? candidates
                             : 0u) ||
-            !nextRandomStateWords.Allocate(candidates * 624u) ||
+            !nextRandomStateWords.Allocate(static_cast<std::size_t>(GenerationWorkers(static_cast<std::uint32_t>(candidates))) * 624u) ||
             !nextCandidateEvents.Allocate(
                     materializesCandidateEvents ? eventSlots : 0u) ||
             !nextCandidateInputValues.Allocate(
@@ -8025,13 +8077,21 @@ struct CudaSearchExecutor::Impl {
         return cudaSuccess;
     }
 
+    // How many candidates are made at a time.
+    static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
+        return std::min(candidates, 16384u);
+    }
+
     // The launches that make a batch's candidates.
     void GenerateCandidates(std::uint64_t firstCandidateId,
                             std::uint32_t candidateCount,
                             bool baseline) {
         const std::uint32_t candidateBlocks =
                 (candidateCount - 1u) / GenerationBlockSize + 1u;
-        GenerateSearchCandidatesKernel<<<candidateBlocks, GenerationBlockSize>>>(
+        const std::uint32_t workers = GenerationWorkers(candidateCount);
+        GenerateSearchCandidatesKernel
+                <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
+                workers,
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
@@ -10036,7 +10096,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                                     CudaSearchEvaluatorKind::FinishTime
                             ? candidates
                             : 0u) ||
-            !impl->randomStateWords.Allocate(candidates * 624u) ||
+            !impl->randomStateWords.Allocate(static_cast<std::size_t>(impl->GenerationWorkers(static_cast<std::uint32_t>(candidates))) * 624u) ||
             !impl->candidateEvents.Allocate(
                     impl->materializesCandidateEvents
                             ? eventSlots : 0u) ||
