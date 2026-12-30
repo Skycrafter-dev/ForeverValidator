@@ -837,6 +837,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 
     car.stops = 0u;
     std::uint32_t ticks = 0u, drove = 0u;
+#if defined(LANE_SAYS)
+    std::uint32_t said[4]{};
+#endif
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
@@ -915,6 +918,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (car.stops || !__any_sync(Everyone, car.has || (!car.waits && !empty))) break;
             continue;
         }
+#if defined(LANE_SAYS)
+        ++said[0]; said[1] += __popc(__ballot_sync(Everyone, car.goes != 0u)); said[2] += __popc(__ballot_sync(Everyone, car.has != 0u)); said[3] += between ? 1u : 0u;
+#endif
         nearlist::Arrive(near, steps);
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
@@ -1065,6 +1071,9 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
     }
     if (drove != 0u) atomicAdd(a.whys + CoreDrove, drove);
+#if defined(LANE_SAYS)
+    if (nearlist::WarpLane() == 0u) for (std::uint32_t k = 0u; k < 4u; ++k) atomicAdd(a.whys + CoreRounds + k, said[k]);
+#endif
     nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)

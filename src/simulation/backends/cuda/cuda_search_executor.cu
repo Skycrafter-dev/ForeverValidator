@@ -7397,7 +7397,10 @@ struct CudaSearchExecutor::Impl {
         static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_ALONE_BELOW");
         return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : CoreBlocks(UINT32_MAX) * coreStep * CoreBlockSize / 4u;   // (Tesla T4, measured: from 20,480 attempts on in step is better, at 4,096 it depends on the search)
     }
+    // Warps of neighbours, as the lists want them, on the map table's way too (to measure).
+    static bool CoreByPlace() { static const bool said = std::getenv("FOREVERVALIDATOR_CORE_BY_PLACE") != nullptr; return said; }
     std::unique_ptr<CoreConstants> coreConstants;
+    float coreSubsteps = 0.0f;   // how many substeps a tick has for each m/s of the car's two speeds
     std::uint64_t coreId = 0u;
     nearlist::Scene coreScene{};
     DeviceAllocation<nearlist::Node> coreNodes;
@@ -7496,6 +7499,7 @@ struct CudaSearchExecutor::Impl {
             if (kinds.size() > 65535u) return refuse("clips with too many cars");
             kinds.clear();
         }
+        coreSubsteps = 0.01f / configuration.branchState.body.parameters.maxStepDistance;
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
         std::vector<nearlist::Drive> drives;
@@ -8891,7 +8895,8 @@ struct CudaSearchExecutor::Impl {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
-                    std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes(),
+                    a.map.bricks != nullptr && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(CudaCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(CudaCandidatePhysicsState, body.current.angularSpeed) / 4u);
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -9608,6 +9613,7 @@ struct CudaSearchExecutor::Impl {
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
                 std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+                if (whys[CoreRounds] != 0u) std::fprintf(stderr, "search core: %u rounds of a warp, in each %.2f cars that go and %.2f that are there, %u of them began ticks\n", whys[CoreRounds], whys[CoreRounds + 1u] / double(whys[CoreRounds]), whys[CoreRounds + 2u] / double(whys[CoreRounds]), whys[CoreRounds + 3u]);
 #if FOREVERVALIDATOR_CORE_MAP
                 if (const CoreMap *const map = coreMap.Get()) {
                     const std::array<double, 4> parts = map->Parts();
