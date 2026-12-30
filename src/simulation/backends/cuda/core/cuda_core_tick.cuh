@@ -9,6 +9,7 @@
 #include "simulation/backends/cuda/core/near.cuh"
 #include "simulation/backends/cuda/core/respond.cuh"
 #include "simulation/backends/cuda/core/order.cuh"
+#include "simulation/backends/cuda/core/move.cuh"
 
 namespace forevervalidator::simulation::cuda::core {
 
@@ -122,16 +123,15 @@ struct Lane {
     // One substep of the cars that have one left; each may be in another tick. All 32 threads of the block call it. 'has': there
     // is a car; false afterwards if this tick is not one for the core ('why' says why, and the state is worth nothing).
     template <typename Look>
-    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
+    __device__ __forceinline__ void Pass(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader *configuration, const nl::Car &itsCar, const nl::Answer &answer, const nl::Drive &drive, const NearMemory &memory, nl::Block &block, bool &has, const Look &look) {
         [[maybe_unused]] const race_scripts::NoRaceScripts scripts{};
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-            if (physics::ForcePass<true, CudaHandlingSpecialization::GearedDriveWater, false>(state, configuration, step, left == substeps, &kept) != vehicle::ForceStatus::Success) {
+            if (!nl::MoveCar(drive, configuration, state, kept, step, left == substeps)) {
                 left = 0u; has = false; why = ForcesLeave;
-            } else {
-                dynamics::PreCollision<true>(body, scratch, step);
-                if constexpr (Look::Looks) look(state);
+            } else if constexpr (Look::Looks) {
+                look(state);
             }
         }
         __syncthreads();
