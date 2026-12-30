@@ -82,6 +82,7 @@ inline std::vector<MapFace> MakeFaces(const void *packed, const std::vector<std:
         MapFace &f = out[i]; std::memset(static_cast<void *>(&f), 0, sizeof f);
         if (named[i].surface == NoSurface) continue;   // (nobody asks for it)
         const auto &p = places[named[i].surface]; const auto &s = surfaces[named[i].surface]; const auto &leaf = leaves[named[i].cell]; bool boxed = true; for (int k = 0; k < 3; ++k) { const float a = (&leaf.vertices[0].x)[k], b = (&leaf.vertices[1].x)[k], c = (&leaf.vertices[2].x)[k], low = std::fmin(a, std::fmin(b, c)), high = std::fmax(a, std::fmax(b, c)); boxed = boxed && (&leaf.bounds.center.x)[k] == (low + high) * 0.5f && (&leaf.bounds.halfExtents.x)[k] == (high - low) * 0.5f; }
+        const std::uint32_t straight = boxed ? StandsStraight(p) : 0u, local = static_cast<std::uint16_t>(leaf.material);
         const auto put = [](float (&to)[3], const GmVec3 &v, std::uint32_t signs) { const float from[3] = {v.x, v.y, v.z}; std::uint32_t w[3]; std::memcpy(w, from, 12u); w[0] ^= signs << 31u; w[2] ^= signs >> 1u << 31u; std::memcpy(to, w, 12u); };
         put(f.corner0, leaf.vertices[0], straight & 3u); put(f.corner1, leaf.vertices[1], straight & 3u); put(f.corner2, leaf.vertices[2], straight & 3u);
         put(f.at, p.localToWorld.translation, 0u); put(f.center, p.worldBounds.center, 0u); put(f.half, p.worldBounds.halfExtents, 0u);
