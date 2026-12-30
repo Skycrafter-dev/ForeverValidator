@@ -7449,6 +7449,7 @@ struct HipSearchExecutor::Impl {
     // By the batch that runs (whose around-walls corners may be missing).
     bool snapshotsFromThisBatch = false;
     std::uint32_t snapshotInterval = 0u;
+    std::uint32_t processorRecords = 0u;   // the first so many came from the processor (TakeBaselineStates)
     std::uint32_t lastStartTick = 0u;
     // How many candidates have scratch memory at once (ScratchLanes), and
     // CandidatePool's count and lists: the lanes twice, the order, the keys.
@@ -9345,8 +9346,90 @@ struct HipSearchExecutor::Impl {
             snapshotRunning.Reset();
             return false;
         }
+        processorRecords = 0u;
         UpdateResidentBytes();
         return true;
+    }
+
+    // The first of the snapshots from the processor (baselineStates): those
+    // that hold nothing but the car's state, because no tick up to there is
+    // judged, or only for the target's event, which comes later. What else a
+    // record has is the candidate's own and made when it begins. The last two
+    // are left to RecordSnapshots.
+    void TakeBaselineStates(
+            const std::function<bool(const std::vector<std::uint32_t> &,
+                                     std::vector<HipCandidateState> *)> &states) {
+        processorRecords = 0u;
+        static const bool wanted = [] {
+            const char *const said = std::getenv("FOREVERVALIDATOR_SEARCH_PROCESSOR_SNAPSHOTS");
+            return said == nullptr || std::atoi(said) != 0;
+        }();
+        if (!wanted || !states || Scripted() ||
+            configuration.evaluator.conditionWindowCount != 0u ||
+            !ReserveSnapshots()) {
+            return;
+        }
+        const std::uint32_t records = lastStartTick / snapshotInterval + 1u;
+        const bool event =
+                configuration.evaluator.kind == HipSearchEvaluatorKind::FinishTime ||
+                configuration.evaluator.kind == HipSearchEvaluatorKind::CheckpointEvent;
+        std::int64_t until = configuration.evaluationStartTimeMs;
+        if (event && configuration.incumbent) {
+            until = std::max(until, static_cast<std::int64_t>(configuration.incumbent->timeMs) -
+                                            static_cast<std::int64_t>(configuration.tickDurationMs));
+        }
+        const auto timeAfter = [&](std::uint32_t ticks) {
+            return configuration.branchTimeMs +
+                    static_cast<std::int64_t>(ticks) * configuration.tickDurationMs;
+        };
+        std::vector<std::uint32_t> after;
+        for (std::uint32_t record = 1u; record + 1u < records &&
+             timeAfter(record * snapshotInterval) < until; ++record) {
+            after.push_back(record * snapshotInterval);
+        }
+        std::vector<HipCandidateState> found;
+        if (after.size() < 2u || !states(after, &found)) return;
+        std::size_t count = 0u;
+        while (count < std::min(found.size(), after.size()) &&
+               !found[count].race.progress.raceCompleted &&
+               !found[count].race.progress.raceGivenUp) {
+            ++count;
+        }
+        if (count == 0u) return;
+        const std::size_t recordWords = SimulationRecordWords();
+        std::vector<std::uint32_t> words(count * recordWords, 0u);
+        for (std::size_t index = 0u; index < count; ++index) {
+            std::uint32_t *const record = words.data() + index * recordWords;
+            std::uint32_t at = 1u;   // (TransferSimulationLoop's order)
+            const auto put = [&](const auto &value) {
+                std::memcpy(record + at, &value, sizeof(value));
+                at += ResumeWords<std::decay_t<decltype(value)>>();
+            };
+            put(after[index]);
+            put(static_cast<const HipCandidatePhysicsState &>(found[index]));
+            at += ResumeWords<CandidateInputCursor>() + ResumeWords<HipSearchInputEvent>() +
+                    ResumeWords<DeviceControlState>();
+            put(DeviceSample{});
+            put(experimental::VelocityHold{});
+            const std::int64_t judged =
+                    (timeAfter(after[index]) - configuration.evaluationStartTimeMs) /
+                            configuration.tickDurationMs + 1;
+            put(timeAfter(after[index]) < configuration.evaluationStartTimeMs
+                        ? 0u : static_cast<std::uint32_t>(
+                                       std::min<std::int64_t>(judged, after[index])));
+            put((configuration.evaluator.conditionWindowsMetBefore & 0xffffu) << 8u);
+            if (SimulatesStunts()) {
+                put(found[index].stunts);
+                put(found[index].stuntEvents.count);
+            }
+        }
+        if (hipMemcpy(snapshotWords.Get() + recordWords, words.data(),
+                       words.size() * sizeof(words[0]),
+                       hipMemcpyHostToDevice) != hipSuccess) {
+            static_cast<void>(hipGetLastError());
+            return;
+        }
+        processorRecords = static_cast<std::uint32_t>(count);
     }
 
     // Runs the baseline in slices of the snapshots' interval that each leave
@@ -9360,11 +9443,22 @@ struct HipSearchExecutor::Impl {
         limits.ticks = snapshotInterval;
         hipError_t error = hipMemsetAsync(
                 snapshotRunning.Get(), 0, snapshotRunning.Bytes());
-        for (std::uint32_t record = 1u;
+        const std::uint32_t first = processorRecords + 1u;
+        if (first != 1u && error == hipSuccess) {
+            // The run goes on from the last one that the processor made, as
+            // a candidate that begins there.
+            error = hipMemsetAsync(snapshotRunning.Get() + 1u, 1,
+                                    processorRecords * sizeof(std::uint32_t));
+            if (error == hipSuccess) error = hipMemsetAsync(startTicks.Get(), 0x7f, sizeof(std::uint32_t));
+            if (error == hipSuccess) error = hipMemsetAsync(laneOrder.Get(), 0, sizeof(std::uint32_t));
+            launch.snapshots = Snapshots();
+            launch.snapshots.count = first;
+        }
+        for (std::uint32_t record = first;
              record <= records && error == hipSuccess; ++record) {
             launch.resumeWords =
                     snapshotWords.Get() + (record % records) * recordWords;
-            if (record != 1u) {
+            if (record != first) {
                 error = hipMemcpyAsync(
                         launch.resumeWords,
                         snapshotWords.Get() + (record - 1u) * recordWords,
@@ -9372,9 +9466,10 @@ struct HipSearchExecutor::Impl {
                         hipMemcpyDeviceToDevice);
             }
             if (error == hipSuccess && record != records) {
-                error = LaunchSimulation(launch, record != 1u, limits,
+                error = LaunchSimulation(launch, record != first, limits,
                                          snapshotRunning.Get() + record);
             }
+            launch.snapshots = BaselineSnapshots{};
         }
         return error;
     }
@@ -11387,6 +11482,8 @@ std::unique_ptr<HipSearchExecutor> HipSearchExecutor::Create(
         }
 
         impl->lastStartTick = impl->LastStartTick();
+        impl->TakeBaselineStates(preparedConfiguration.baselineStates);
+        impl->configuration.baselineStates = nullptr;
         impl->UpdateResidentBytes();
         if (diagnostic != nullptr) {
             diagnostic->clear();

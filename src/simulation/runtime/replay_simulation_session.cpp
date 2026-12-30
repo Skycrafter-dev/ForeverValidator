@@ -1303,6 +1303,71 @@ struct ReplaySimulationSession::Impl {
         return true;
     }
 
+    // The states of a card's race after so many of the ticks from `initial`
+    // on (rising), driven by the processor. The race is then as it was.
+    bool DriveBaseline(
+            const std::vector<ReplayControlTick> &ticks,
+            const ReplaySimulationInstanceClone &initial,
+            std::uint64_t initialControlCursor,
+            const std::vector<std::uint32_t> &after,
+            std::vector<forevervalidator::simulation::CudaCandidateState> *states) {
+        if (sceneScripts != nullptr || !instance.runtime || after.empty() ||
+            after.back() > ticks.size()) {
+            return false;
+        }
+        tmnf::simulation::DeterministicExecutionScope scope;
+        if (!scope.Established()) return false;
+        tmnf::simulation::RestoreGameRandomState(initial.randomState);
+        const bool native = forevervalidator::simulation::
+                SelectOptimizedCpuBinary32MathPathForActiveExecution() ==
+                forevervalidator::simulation::OptimizedCpuBinary32MathPath::X86Sse2;
+        bool good = true;
+        {
+            std::optional<Binary32::NativeSqrtScope> nativeSqrtScope;
+            if (native) nativeSqrtScope.emplace();
+            ReplaySimulationStepExecution execution;
+            std::uint32_t done = 0u;
+            states->reserve(after.size());
+            for (const std::uint32_t wanted : after) {
+                for (; good && done < wanted; ++done) {
+                    if (native) {
+                        instance.runtime->StepOptimizedCpuNativeBinary32(ticks[done], execution);
+                    } else {
+                        execution = instance.runtime->StepOnProcessor(ticks[done]);
+                    }
+                    good = execution.result == ReplaySimulationRunResult::Success;
+                    instance.incrementalRespawnCount += execution.respawnExecutedCount;
+                }
+                if (!good || instance.race.Progress().raceCompleted) break;
+                ReplaySimulationInstanceClone clone;
+                std::optional<ReplaySimulationRuntime::RuntimeClone> runtime =
+                        instance.runtime->CaptureRuntimeClone();
+                if (!runtime.has_value()) break;
+                clone.race = instance.race.CaptureRuntimeClone();
+                clone.runtime = std::move(*runtime);
+                clone.incrementalRespawnCount = instance.incrementalRespawnCount;
+                clone.randomState = tmnf::simulation::CaptureGameRandomState();
+                if (forevervalidator::simulation::EncodeCudaCandidateState(
+                            clone, incrementalValidationSeed,
+                            initialControlCursor + wanted, 0u, clone.randomState,
+                            &states->emplace_back()) !=
+                    forevervalidator::simulation::CudaStateConversionResult::Success) {
+                    states->pop_back();
+                    break;
+                }
+            }
+        }
+        if (!instance.race.PrepareRuntimeCloneRestore(initial.race) ||
+            !instance.runtime->PrepareRuntimeCloneRestore(initial.runtime)) {
+            return false;
+        }
+        instance.race.RestoreRuntimeClone(initial.race);
+        instance.runtime->RestoreRuntimeClone(initial.runtime);
+        instance.incrementalRespawnCount = initial.incrementalRespawnCount;
+        tmnf::simulation::RestoreGameRandomState(initial.randomState);
+        return !states->empty();
+    }
+
     // The first `count` ticks.
     bool StepReferenceTicks(const std::vector<ReplayControlTick> &controlTicks,
                             std::size_t count,
@@ -2555,8 +2620,10 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
                 &&configuration,
         std::uint64_t initialControlCursor,
         std::string *diagnostic,
-        std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor> previous) const {
+        std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor> previous,
+        std::vector<ReplayControlTick> baselineTicks) const {
 #if !FOREVERVALIDATOR_HAS_CUDA
+    (void)baselineTicks;
     (void)configuration;
     (void)previous;
     (void)initialControlCursor;
@@ -2607,6 +2674,11 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
             impl->cudaDeviceScene.DeviceData();
     configuration.deviceStaticConfiguration =
             impl->cudaDeviceConfiguration.DeviceData();
+    configuration.baselineStates = [&](const std::vector<std::uint32_t> &after,
+                                       auto *states) {
+        return impl->DriveBaseline(baselineTicks, *initial, initialControlCursor,
+                                   after, states);
+    };
     return forevervalidator::simulation::CudaSearchExecutor::Create(
             configuration, diagnostic, std::move(previous));
 #endif
@@ -2619,7 +2691,8 @@ ReplaySimulationSession::CreateHipSearchExecutor(
                 &&configuration,
         std::uint64_t initialControlCursor,
         std::string *diagnostic,
-        std::unique_ptr<forevervalidator::simulation::HipSearchExecutor> previous) const {
+        std::unique_ptr<forevervalidator::simulation::HipSearchExecutor> previous,
+        std::vector<ReplayControlTick> baselineTicks) const {
     if (impl->backend != forevervalidator::SimulationBackend::Hip ||
         !impl->instance.runtime || !impl->hipDeviceScene.Ready() ||
         !impl->hipDeviceConfiguration.Ready()) {
@@ -2649,6 +2722,11 @@ ReplaySimulationSession::CreateHipSearchExecutor(
                         forevervalidator::simulation::DescribeHipRaceScripts(
                                 impl->hipHostConfiguration));
     }
+    configuration.baselineStates = [&](const std::vector<std::uint32_t> &after,
+                                       auto *states) {
+        return impl->DriveBaseline(baselineTicks, *initial, initialControlCursor,
+                                   after, states);
+    };
     auto hipConfiguration =
             forevervalidator::simulation::hip_bridge::ToHipConfiguration(
                     configuration);

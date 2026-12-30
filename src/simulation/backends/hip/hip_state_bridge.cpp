@@ -102,6 +102,20 @@ HipSearchExecutorConfiguration ToHipConfiguration(
     result.scoringReadFields.reserve(source.scoringReadFields.size());
     for (const auto field : source.scoringReadFields)
         result.scoringReadFields.push_back(static_cast<HipSearchConditionValue>(field));
+    if (source.baselineStates) {
+        result.baselineStates = [states = source.baselineStates](
+                const std::vector<std::uint32_t> &after,
+                std::vector<HipCandidateState> *found) {
+            std::vector<CudaCandidateState> its;
+            if (!states(after, &its)) return false;
+            found->clear();
+            found->reserve(its.size());
+            for (const CudaCandidateState &state : its) {
+                found->push_back(BitCopy<HipCandidateState>(state));
+            }
+            return true;
+        };
+    }
     result.launchMilliseconds = source.launchMilliseconds;
     result.launchTicksForTesting = source.launchTicksForTesting;
     if (source.incumbent) {

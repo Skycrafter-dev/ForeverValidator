@@ -7154,6 +7154,13 @@ PromotePhysicsSandboxCudaSearchSession(
 #if FOREVERVALIDATOR_HAS_HIP
         std::unique_ptr<simulation::HipSearchExecutor> hipExecutor;
 #endif
+        std::vector<ReplayControlTick> baselineTicks;   // from the branch on
+        if (!useTwin && !useVulkan) {
+            baselineTicks.reserve(endCursor - source.cursor);
+            for (std::size_t index = source.cursor; index < endCursor; ++index) {
+                baselineTicks.push_back(source.controlPlan->Tick(index));
+            }
+        }
         if (useTwin) {
             simulation::TwinSearchExecutorSource twinSource;
             twinSource.session = source.session.get();
@@ -7214,14 +7221,16 @@ PromotePhysicsSandboxCudaSearchSession(
 #if FOREVERVALIDATOR_HAS_HIP
             hipExecutor = source.session->CreateHipSearchExecutor(
                     std::move(internal), source.cursor, &diagnostic,
-                    previousSession.impl_ ? std::move(previousSession.impl_->hipExecutor) : nullptr);
+                    previousSession.impl_ ? std::move(previousSession.impl_->hipExecutor) : nullptr,
+                    std::move(baselineTicks));
 #else
             diagnostic = "HIP support is not compiled into this build";
 #endif
         } else {
             executor = source.session->CreateCudaSearchExecutor(
                     std::move(internal), source.cursor, &diagnostic,
-                    previousSession.impl_ ? std::move(previousSession.impl_->executor) : nullptr);
+                    previousSession.impl_ ? std::move(previousSession.impl_->executor) : nullptr,
+                    std::move(baselineTicks));
         }
         if (!executor && !vulkanExecutor && !twinExecutor
 #if FOREVERVALIDATOR_HAS_HIP

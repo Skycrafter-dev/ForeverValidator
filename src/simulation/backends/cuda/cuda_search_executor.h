@@ -410,6 +410,12 @@ struct CudaSearchExecutorConfiguration {
     double launchMilliseconds = 0.0;
     // For tests: every launch runs the candidates this many ticks instead.
     std::uint32_t launchTicksForTesting = 0u;
+    // The baseline's states after so many ticks from the branch (rising),
+    // driven by the processor: a card takes a hundred times as long for one
+    // car. Fewer than asked for: the rest is not known. False, or not set:
+    // none. Only called while the executor is made.
+    std::function<bool(const std::vector<std::uint32_t> &,
+                       std::vector<CudaCandidateState> *)> baselineStates;
     bool orderedAdmission = false;
     // Approximate physics: 0, or a new baseline comes only before a candidate
     // whose ID is a multiple of this.
