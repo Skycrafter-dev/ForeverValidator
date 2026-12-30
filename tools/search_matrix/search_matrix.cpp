@@ -828,12 +828,15 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
         if (!updated) return failure(updated.Error());
         return std::nullopt; };
     if (auto f = bind(baseline.Value())) return f;
-    const std::uint32_t wanted = o.measured != 0u ? o.measured : std::clamp(65536u / batch, 3u, 12u);
+    // (an ordered batch ends at its first winner: as ForeverTAS, 32 attempts at first, twice as many after a batch without one, else twice what counted)
+    const bool ordered = kind.mode == Mode::Ordered;
+    std::uint32_t width = ordered ? std::min(32u, batch) : batch;
+    const std::uint32_t wanted = o.measured != 0u ? o.measured : std::clamp(65536u / batch, 3u, 12u) * (ordered ? 32u : 1u);
     std::uint64_t next = 0u;
     for (std::uint32_t i = 0u; i <= wanted; ++i) {
         const auto from = Clock::now();
         const double cpuFrom = CpuSeconds();
-        auto ran = session->RunBatch(next, batch);
+        auto ran = session->RunBatch(next, width);
         const auto batchEnd = Clock::now();
         if (!ran) return failure(ran.Error());
         Batch &b = ran.Value();
@@ -841,6 +844,7 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
         m.hashes.push_back(Hex(hash.h));
         next += b.admittedCandidateCount;
         if (kind.mode == Mode::Promote) next = (next + batch - 1u) / batch * batch;
+        if (ordered) width = std::min(std::max(2u * (b.bestChanged ? std::uint32_t(b.admittedCandidateCount) : width), 4u), batch);
         if (b.bestChanged) if (auto f = bind(b)) return f;
         if (kind.mode == Mode::Promote && b.bestChanged && b.bestIsMutation) {
             const auto replaced = box.ReplaceInputs(b.bestInputs);
