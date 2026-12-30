@@ -143,7 +143,27 @@ __global__ inline void PlaceKernel(View v) { if (*v.again == 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane < v.lanes) v.order[atomicAdd(&v.counts[CellOf(v, lane)], 1u)] = lane;
 }
+// A batch is over when no car is left. Should a launch say so although one waits or has ticks to go, there is another launch: no attempt may be lost.
+__global__ inline void LeftKernel(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
+    if (*running != 0u) return;
+    const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
+    if (lane < lanes && (words[lane] == 0u || (words[lane] & WaitingMask) == WaitingBit)) *running = 1u;
+    if (lane == 0u && *taken < attempts) *running = 1u;
+}
 static_assert(Cells / BlockSize == 1024u);
+#if defined(CORE_SAYS_SAMPLES)
+inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running) {
+    if (*running != 0u) return cudaSuccess;
+    const auto left = std::count_if(words, words + lanes, [](std::uint32_t w) { return w == 0u || (w & WaitingMask) == WaitingBit; });
+    if (left != 0 || *taken < attempts) { std::fprintf(stderr, "CORE LEFT OVER: %lld cars, %u of %u attempts begun\n", static_cast<long long>(left), *taken, attempts); *running = 1u; }
+    return cudaSuccess;
+}
+#else
+inline cudaError_t LaunchLeft(const std::uint32_t *words, std::uint32_t lanes, const std::uint32_t *taken, std::uint32_t attempts, std::uint32_t *running, cudaStream_t stream = nullptr) {
+    LeftKernel<<<(lanes + BlockSize - 1u) / BlockSize, BlockSize, 0, stream>>>(words, lanes, taken, attempts, running);
+    return cudaGetLastError();
+}
+#endif
 #if defined(CORE_SAYS_SAMPLES)   // (the stand-in for a card on the processor: any order will do, this one mixes the cars)
 inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t positionWord, std::uint32_t *order, const Round &round, const std::uint32_t *taken, std::uint32_t attempts,
                                   std::uint32_t target, std::uint32_t *, cudaStream_t = nullptr) {
