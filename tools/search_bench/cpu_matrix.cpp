@@ -231,6 +231,14 @@ bool Check(const std::string &packs, const std::string &path, const std::string 
     std::uint64_t compared = 0u, different = 0u;
     std::string first;
     PhysicsSandboxTicks ticks;
+    // Those of the ticks one a call, which are the same as the reference's.
+    std::vector<std::uint64_t> shapes(rows.size());
+    const auto shapesOf = [](const PhysicsSandboxStateView &s) {
+        Hash h;
+        for (const auto &w : s.wheelShapes) { h.T(w.onBody); h.V(w.radii); }
+        h.U(s.blockClockMs);
+        return h.h;
+    };
     for (int way = 0; way < 5; ++way) {
         if (!Good(b.box->RestoreState(start.Value()), "restore")) return false;
         b.box->SetRecordContactChecks(way == 1);
@@ -241,7 +249,11 @@ bool Check(const std::string &packs, const std::string &path, const std::string 
             if (want.full == 0u) return;
             const Row got = RowOf(view);
             ++compared;
-            if (full ? got.full != want.full || (way == 1 && got.checks != want.checks) : got.ticks != want.ticks) {
+            if (way == 0) shapes[index] = shapesOf(view);
+            if (way == 3 && shapes[index] != shapesOf(view)) {
+                ++different;
+                if (first.empty()) first = "shapes of row " + std::to_string(index);
+            } else if (full ? got.full != want.full || (way == 1 && got.checks != want.checks) : got.ticks != want.ticks) {
                 ++different;
                 if (first.empty()) first = "way " + std::to_string(way) + " row " + std::to_string(index) + " (drive ends at " + std::to_string(plan.drive) + ")";
             }
@@ -260,6 +272,7 @@ bool Check(const std::string &packs, const std::string &path, const std::string 
                     compare(row + t + count - 1u, true);
                 } else {
                     ticks.KeepCarCondition(way == 3);
+                    ticks.KeepWheelShapes(way == 3);
                     if (!Good(b.box->AdvanceTicks(count, ticks), "ticks")) return false;
                     if (way == 3) for (std::uint32_t k = 0u; k < count; ++k) { ticks.Read(k, view); compare(row + t + k, false); }
                     auto state = b.box->ReadState();
