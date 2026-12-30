@@ -91,7 +91,14 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     for (std::uint32_t index = 0u; index < count; ++index) {
         const Touch t = ReadBack(its.Place(index));
         if ((t.what >> 12u & 1u) != 0u) {   // (rare: a trigger)
+#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
+            using Triggers = forevervalidator::simulation::cuda::race::CoreTriggers;
+            const std::uint32_t what = its.triggers->Touch(cd::SceneSection<CudaSceneActor>(scene, scene->actors) + t.actor, state.world.tickTimeMs);
+            if (what == Triggers::Changes) state.race.player.eventPrepared = true;
+            else if (what == Triggers::ClearsFreewheel) state.vehicle.controls.forcedLowSpeedFriction = false;
+#else
             forevervalidator::simulation::cuda::race::OnTriggerContact(state, cd::SceneSection<CudaSceneActor>(scene, scene->actors)[t.actor]);
+#endif
             continue;
         }
         const std::uint32_t material = t.what & 0xffu, wheel = its.car->shape[t.what >> 9u & 7u].wheel;

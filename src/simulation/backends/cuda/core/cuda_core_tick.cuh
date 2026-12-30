@@ -39,6 +39,7 @@ struct Lane {
     Sums &scratch;
     CudaCarKept &kept;
     nl::Mine mine;
+    race::CoreTriggers triggers;
     std::uint32_t why = 0u;
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
     bool held = false;
@@ -138,6 +139,7 @@ struct Lane {
         if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
         const bool answers = left != 0u && !held;
         nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
+        touches.triggers = &triggers;
         __syncwarp();
 #if defined(CORE_CHECK_CONTACTS)
             if (answers) {

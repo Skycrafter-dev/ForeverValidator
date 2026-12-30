@@ -15,6 +15,63 @@ __device__ inline bool IsOver(const ReplayRaceProgress &progress) {
     return progress.raceCompleted || progress.raceGivenUp;
 }
 
+// The search core's own way with a trigger: a contact that only counts (OnTriggerContact: the checkpoint was passed before, or
+// the finish line does not count yet) is told to the car's record when that is saved. What else happens at one is the present
+// kernel's. A car that stands in a checkpoint touches it in every tick.
+struct CoreTriggers {
+    std::uint32_t *words = nullptr;   // the record's words of CudaCandidatePhysicsState
+    std::uint32_t stride = 0u, events = 0u, clears = 0u, role = 0u, block = 0u, timeMs = 0u;
+    bool tellsBlock = false;
+
+    __device__ __forceinline__ std::uint32_t &Word(std::size_t offset) const { return words[(offset / 4u) * stride]; }
+    __device__ __forceinline__ bool Flag(std::size_t offset) const { return (Word(offset) >> (8u * (offset & 3u)) & 0xffu) != 0u; }
+
+    enum : std::uint32_t { Changes, Counts, ClearsFreewheel };
+    __device__ __noinline__ std::uint32_t Touch(const CudaSceneActor *at, std::uint32_t tickTimeMs) {
+        const CudaSceneActor &actor = *at;
+        if (!actor.hasCheckpoint || actor.checkpointRole == static_cast<std::uint32_t>(BlockRaceRole::None)) return Counts;
+        std::uint32_t result = Counts;
+        const bool givenUp = Flag(offsetof(CudaCandidatePhysicsState, race.progress.raceGivenUp));
+        switch (static_cast<BlockRaceRole>(actor.checkpointRole)) {
+        case BlockRaceRole::Checkpoint:
+            if (actor.checkpointSlot != UINT32_MAX) {
+                const std::uint32_t slots = Word(offsetof(CudaCandidatePhysicsState, race.checkpointSlotsPassed.count));
+                if (!givenUp && actor.checkpointSlot < slots && Word(offsetof(CudaCandidatePhysicsState, race.progress.currentLapCheckpointCount)) < slots &&
+                    (Word(offsetof(CudaCandidatePhysicsState, race.checkpointSlotsPassed.words) + 4u * (actor.checkpointSlot / 32u)) >> (actor.checkpointSlot % 32u) & 1u) == 0u) {
+                    return Changes;
+                }
+            }
+            if (actor.respawnUsesCurrentTransform) { ++clears; result = ClearsFreewheel; }
+            block = actor.raceBlockId;
+            tellsBlock = true;
+            break;
+        case BlockRaceRole::FinishLine:
+        case BlockRaceRole::StartFinishLine:
+            if (!givenUp && !Flag(offsetof(CudaCandidatePhysicsState, race.progress.raceCompleted)) &&
+                Word(offsetof(CudaCandidatePhysicsState, race.progress.currentLapCheckpointCount)) >= Word(offsetof(CudaCandidatePhysicsState, race.progress.requiredCheckpointCount))) {
+                return Changes;
+            }
+            break;
+        default:
+            return Changes;
+        }
+        role = actor.checkpointRole;
+        timeMs = tickTimeMs;
+        ++events;
+        return result;
+    }
+    __device__ __noinline__ void Save() {
+        Word(offsetof(CudaCandidatePhysicsState, race.preparedEventTimeMs)) = timeMs;
+        Word(offsetof(CudaCandidatePhysicsState, race.progress.lastPrepareTimeMs)) = timeMs;
+        Word(offsetof(CudaCandidatePhysicsState, race.progress.preparedEventCount)) += events;
+        Word(offsetof(CudaCandidatePhysicsState, race.progress.freewheelClearCount)) += clears;
+        Word(offsetof(CudaCandidatePhysicsState, race.progress.lastBlockRole)) = role;
+        if (tellsBlock) Word(offsetof(CudaCandidatePhysicsState, race.progress.lastContactBlockId)) = block;
+        constexpr std::size_t Prepared = offsetof(CudaCandidatePhysicsState, race.player.eventPrepared);
+        Word(Prepared) = (Word(Prepared) & ~(0xffu << (8u * (Prepared & 3u)))) | 1u << (8u * (Prepared & 3u));
+    }
+};
+
 namespace detail {
 
 __device__ inline void SetSpawn(
