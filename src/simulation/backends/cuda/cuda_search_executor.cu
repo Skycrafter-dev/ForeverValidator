@@ -4826,6 +4826,12 @@ private:
     std::uint32_t next_;
 };
 
+// The core's records (CoreArguments): word 0 of all of them first, then each record's words together, word w at [w]: the cars of a
+// warp are neighbours on the map, and their records lie anywhere.
+__device__ __forceinline__ std::uint32_t *CoreRecordAt(std::uint32_t *words, std::uint32_t lanes, std::uint32_t recordWords, std::uint32_t lane) {
+    return words + lanes + static_cast<std::size_t>(lane) * recordWords;
+}
+
 using cuda::SliceTimer;
 
 template <typename T>
@@ -4998,6 +5004,7 @@ struct CandidatePool {
     // (0: no pool, each block of the launch has its own)
     std::uint32_t blocks = 0u;
     std::uint32_t resumeStride = 0u;
+    std::uint32_t recordWords = 0u;   // not 0: the core's records (CoreRecordAt), resumeStride of them
     // Not null: only the candidates that the core kernel left to this one
     // (CoreArguments), how many and then which, and each lane's candidate.
     const std::uint32_t *cold = nullptr;
@@ -5230,14 +5237,18 @@ __global__ __launch_bounds__(
             (configuredEvaluator.optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
     const std::int64_t evaluationEndTimeMs =
             evaluationStartTimeMs + static_cast<std::int64_t>(evaluationTickCount - 1u) * tickDurationMs;
+    // Where the candidate's record is.
+    const bool together = pool.recordWords != 0u;
+    std::uint32_t *const recordAt = together ? CoreRecordAt(resumeWords, pool.resumeStride, pool.recordWords, lane) : resumeWords;
+    const std::uint32_t recordStride = together ? 1u : pool.resumeStride, recordSlot = together ? 0u : lane;
     if (resumed || snapshot != 0u) {
         ResumeRecord<false> record(
-                resumed ? resumeWords
+                resumed ? recordAt
                         : const_cast<std::uint32_t *>(snapshots.words) +
                                   static_cast<std::size_t>(snapshot) *
                                           snapshots.recordWords,
-                resumed ? pool.resumeStride : 1u,
-                resumed ? lane : 0u);
+                resumed ? recordStride : 1u,
+                resumed ? recordSlot : 0u);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
@@ -5675,7 +5686,7 @@ __global__ __launch_bounds__(
         }
     }
     if (paused) {
-        ResumeRecord<true> record(resumeWords, pool.resumeStride, lane);
+        ResumeRecord<true> record(recordAt, recordStride, recordSlot);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
@@ -6669,10 +6680,10 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 1u)) && order.Allocate(lanes + cuda::carorder::ScratchWords);
+        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords);
     }
     static constexpr std::size_t CoreRecordWords() {
-        return SimulationResumeWords<CudaCandidatePhysicsState>();
+        return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
     }
 
     // Whether the search is one that the core kernel can run, and what that
@@ -7832,7 +7843,8 @@ struct CudaSearchExecutor::Impl {
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         const std::uint32_t blocks = CoreBlocks(a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
-        a.who = coreRecords.Get() + a.lanes * CoreRecordWords();
+        a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
+        a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
         a.taken = coreCold.Get() + CoreLanes() + 3u;
         a.turns = a.taken + 1u;
         a.whys = a.turns + 1u;
@@ -7854,7 +7866,7 @@ struct CudaSearchExecutor::Impl {
             if (error == cudaSuccess) error = cudaMemsetAsync(a.cold, 0, sizeof(std::uint32_t));
         } else if (error == cudaSuccess) {
             error = cuda::carorder::LaunchCarOrder(
-                    a.resumeWords, a.lanes, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
+                    a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds}, carOrder.Get() + CoreLanes());
             a.order = carOrder.Get();
         }
@@ -7877,6 +7889,7 @@ struct CudaSearchExecutor::Impl {
         if (error != cudaSuccess) return error;
         launch.resumeWords = a.resumeWords;
         launch.pool.resumeStride = a.lanes;
+        launch.pool.recordWords = a.recordWords;
         launch.pool.cold = coreCold.Get();
         launch.pool.who = a.who;
         launch.pool.taken = coldCounts;

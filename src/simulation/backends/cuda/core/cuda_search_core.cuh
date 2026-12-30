@@ -108,16 +108,16 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         return false;
     }
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
-    const std::uint32_t stride = a.lanes, eventCount = a.eventCounts[slot];
+    const std::uint32_t eventCount = a.eventCounts[slot];
     const std::uint64_t candidateId = a.firstCandidateId + slot;
-    std::uint32_t *const to = a.resumeWords + lane;
+    std::uint32_t *const to = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane);
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
     const std::uint32_t *const there = a.snapshots.words + static_cast<std::size_t>(snapshot) * a.snapshots.recordWords;
     const std::uint32_t *const state = snapshot != 0u ? there + 2u : reinterpret_cast<const std::uint32_t *>(static_cast<const CudaCandidatePhysicsState *>(a.branchState));
     const std::uint32_t tickIndex = snapshot != 0u ? there[1] : 0u;
-    to[stride] = tickIndex;
-    for (std::uint32_t w = 0u; w < StateWords; ++w) to[static_cast<std::size_t>(2u + w) * stride] = state[w];
-    to[static_cast<std::size_t>(2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u) * stride] = static_cast<std::uint32_t>(candidateId);
+    to[1] = tickIndex;
+    for (std::uint32_t w = 0u; w < StateWords; ++w) to[2u + w] = state[w];
+    to[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
     CandidateInputCursor inputCursor(
             a.baselineInputs, a.baselineInputCount, a.candidateEvents == nullptr ? nullptr : a.candidateEvents + static_cast<std::uint64_t>(slot) * a.eventCapacity,
             a.candidateInputValues, a.compactInputOffsets, a.compactRandomSteeringPipeline, a.compactEditPipeline, a.sparseMutationPipeline,
@@ -145,7 +145,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         }
     }
     flags = (flags & ~1u) | (hasNextEvent ? 1u : 0u);
-    ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
+    ResumeRecord<true> record(to, 1u, 0u, 2u + StateWords);
     TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     return true;
@@ -176,7 +176,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     constexpr std::uint32_t StateWords = ResumeWords<CudaCandidatePhysicsState>();
     constexpr std::uint32_t BestAt = 2u + StateWords + ResumeWords<CandidateInputCursor>() + ResumeWords<CudaSearchInputEvent>() + ResumeWords<DeviceControlState>();
     __shared__ nearlist::Block near;
-    const std::uint32_t stride = a.lanes, warps = a.lanes / CoreBlockSize;
+    constexpr std::uint32_t stride = 1u;   // (of a record's words)
+    const std::uint32_t warps = a.lanes / CoreBlockSize;
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
@@ -210,7 +211,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     CudaCandidatePhysicsState &state = itsState.state;
     SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
     CudaCandidatePhysicsState &judged = judgedStorage.value;
-    std::uint32_t *const words = a.resumeWords + 2u * static_cast<std::size_t>(stride) + lane;
+    std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
     CandidateInputCursor &inputCursor = cursorStorage.value;
     CudaSearchInputEvent nextEvent{};
@@ -245,11 +246,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         made += tickIndex - firstTick;
         words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
-        a.resumeWords[stride + lane] = tickIndex;
+        its[1] = tickIndex;
         MoveCoreState<true>(words, stride, state);
         if (car.triggers.events != 0u) car.triggers.Save();
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
-        ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
+        ResumeRecord<true> record(its, 1u, 0u, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     };
     const auto cold = [&]() {   // the record is as this tick begins: the present kernel makes it
@@ -276,12 +277,12 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         return false;
     };
     const auto load = [&]() {
-        tickIndex = firstTick = a.resumeWords[stride + lane];
+        tickIndex = firstTick = its[1];
         MoveCoreState<false>(words, stride, state);
-        ResumeRecord<false> record(a.resumeWords, stride, lane, 2u + StateWords);
+        ResumeRecord<false> record(its, 1u, 0u, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
         if (kind == CudaSearchEvaluatorKind::Distance) {
-            ResumeRecord<false> whole(a.resumeWords, stride, lane, 2u);
+            ResumeRecord<false> whole(its, 1u, 0u, 2u);
             whole.Transfer(judged);
         }
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
@@ -312,7 +313,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             // (what each had found so far)
             slot = a.who[lane];
             for (bool one = waited || paused || take(); one; one = take()) {
-                ResumeRecord<false> record(a.resumeWords, stride, lane, BestAt);
+                ResumeRecord<false> record(its, 1u, 0u, BestAt);
                 DeviceSample best;
                 record.Transfer(best);
                 a.statuses[slot] = DeviceCandidateStatus::Cancelled;
