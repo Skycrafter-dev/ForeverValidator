@@ -6,6 +6,9 @@
 #ifndef NEAR_STACK
 #define NEAR_STACK 344   // (a warp has 5.3 KB of shared memory then: 16 of them on a multiprocessor of an RTX 40 or 50)
 #endif
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#include "simulation/backends/cuda/core/cuda_core_scripts.cuh"
+#endif
 #include "simulation/backends/cuda/core/near.cuh"
 #include "simulation/backends/cuda/core/respond.cuh"
 #include "simulation/backends/cuda/core/order.cuh"
@@ -50,6 +53,10 @@ struct Lane {
     const nl::Drive *clipDrives = nullptr;
     bool clipsFit = false;
 #endif
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    ScriptRun scripts;
+    ReplayScriptInputs scriptInputs;   // (the tick's)
+#endif
     bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
@@ -58,13 +65,21 @@ struct Lane {
 
     // The set of numbers that the car has now ('constant': the one in constant memory).
     __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        return scripts.car;
+#elif defined(FOREVERVALIDATOR_CORE_WIDE)
         return firstConfiguration + state.raceClips.setup;
 #else
         return constant;
 #endif
     }
 
+    // (scripts look at a car's numbers that nobody else reads)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    static constexpr bool Seen = true;
+#else
+    static constexpr bool Seen = false;
+#endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
     __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn, float ticksMs) {
@@ -125,9 +140,14 @@ struct Lane {
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
         triggers.BeginTick();
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         if (!state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
+#endif
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        BeginTickWithScripts(scripts, state, tick, scriptInputs);
+#endif
         const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
         const GmVec3 &linear = body.current.linearSpeed, &angular = body.current.angularSpeed;
         const float linearLength = exact::Sqrt((linear.y * linear.y + linear.x * linear.x) + linear.z * linear.z);
@@ -148,7 +168,9 @@ struct Lane {
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            const bool moved = nl::MoveAnyCar(state, scripts.car, kept, step, left == substeps);
+#elif defined(FOREVERVALIDATOR_CORE_WIDE)
             const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, memory.whole, memory.any, state, kept, clipsFit, step, left == substeps)
                                                      : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
 #else
@@ -188,7 +210,9 @@ struct Lane {
             }
 #endif
         if (answers) {
-#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            const nl::Answer its = nl::AnswerOf(*scripts.car, body.parameters, exact::Divide(1.0f, body.parameters.mass));
+#elif defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
             const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
 #else
             const nl::Answer &its = answer;
@@ -203,7 +227,7 @@ struct Lane {
             remaining -= split;
             --left;
             if (left == 0u) {   // the tick ends
-                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, Own(configuration));
+                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<Seen>(state, Own(configuration));
                 state.firstStep = false;
             }
         }

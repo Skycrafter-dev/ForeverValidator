@@ -35,6 +35,7 @@ struct CoreArguments {
     std::uint32_t conditionInstructionCount;
     // With race clips: what the forces need of each of the car's sets of numbers.
     const nearlist::Drive *clipDrives;
+    CudaRaceScriptLaunch scripts;   // (the core's for maps with scripts)
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;
