@@ -61,6 +61,8 @@ public:
     }
 
     FV_SCRIPT_HD std::uint32_t Used() const { return words_[HeapTop]; }
+    // From the header on; what At() gives an address for lies below Used().
+    FV_SCRIPT_HD std::uint32_t *Words() { return words_; }
 
     FV_SCRIPT_HD std::uint32_t *At(std::uint32_t address) {
         const std::uint32_t word = (address - MemoryBase) / 4u;

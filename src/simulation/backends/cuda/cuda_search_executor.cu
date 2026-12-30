@@ -66,6 +66,7 @@
 #include "simulation/backends/cuda/core/cuda_core_tick.cuh"
 #if !defined(FOREVERVALIDATOR_CUDA_SCRIPT_KERNELS) && !defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
 #include "simulation/backends/cuda/core/cuda_car_order.cuh"
+#include "simulation/backends/cuda/core/map_fill.cuh"
 #endif
 #endif
 
@@ -598,6 +599,9 @@ public:
     double LongestMilliseconds() const { return longest_; }
     // What the last slice that is over left in its running word (0: none is over yet).
     std::uint32_t LastRunning() const { return lastRunning_; }
+    // For measurements (FOREVERVALIDATOR_CORE_SAYS=2): each slice's milliseconds, and how many attempts it left.
+    static bool Traces() { static const bool traces = [] { const char *const said = std::getenv("FOREVERVALIDATOR_CORE_SAYS"); return said != nullptr && std::atoi(said) > 1; }(); return traces; }
+    const std::vector<std::pair<float, std::uint32_t>> &Trace() const { return trace_; }
 
 private:
     static constexpr std::uint32_t kDepth = 2u;
@@ -677,6 +681,7 @@ private:
         if (cudaEventElapsedTime(&milliseconds, slice.started.Get(),
                                  slice.finished.Get()) == cudaSuccess) {
             longest_ = std::max(longest_, static_cast<double>(milliseconds));
+            if (Traces()) trace_.push_back({milliseconds, lastRunning_});
             if (timed && milliseconds > 0.0f) {
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
@@ -689,6 +694,7 @@ private:
     }
 
     std::array<Slice, kSlots> slices_;
+    std::vector<std::pair<float, std::uint32_t>> trace_;
     SliceLimits base_;
     double milliseconds_ = 0.0;
     double mostScale_ = 4.0;
@@ -7215,6 +7221,24 @@ struct SearchAhead {
     }
 };
 
+#if FOREVERVALIDATOR_SEARCH_CORE
+namespace {
+cudaError_t LaunchMapFill(const nearlist::FillArguments &a) {
+    const auto names = &nearlist::FillNamesOf<nearlist::FewCandidates, 1u>, crowded = &nearlist::FillNamesOf<nearlist::MostCandidates, nearlist::CrowdedParts>;
+    if (a.crowded < a.blocks) names<<<a.blocks, nearlist::FillThreads>>>(a);
+    if (a.crowded != 0u) crowded<<<a.blocks * nearlist::CrowdedParts, nearlist::FillThreads>>>(a);
+    nearlist::FillLists<<<(a.slotMask + 64u) / 64u, 64u>>>(a);
+    nearlist::FillCells<<<a.blocks, nearlist::FillThreads>>>(a);
+    return cudaGetLastError();
+}
+cudaError_t LaunchMapForget(std::uint32_t *bricks, std::uint32_t count) {
+    nearlist::FillForget<<<std::min((count - 1u) / nearlist::FillThreads + 1u, 1024u), nearlist::FillThreads>>>(bricks, count);
+    return cudaGetLastError();
+}
+#include "simulation/backends/cuda/core/cuda_core_map.cuh"
+}  // namespace
+#endif
+
 struct CudaSearchExecutor::Impl {
     struct SimulationKernelMetrics {
         std::uint32_t registersPerThread = 0u;
@@ -7370,7 +7394,7 @@ struct CudaSearchExecutor::Impl {
     // each block's cars, and the candidates it leaves to the present kernel.
     bool usesCore = false;
     bool gearedDrive = false;   // every car's (force model 6)
-    SimulationKernelMetrics coreKernelMetrics;
+    SimulationKernelMetrics coreKernelMetrics, coreTableMetrics;   // (the second: the kernel that asks the map table)
     std::uint32_t coreStep = 1u;   // warps of its blocks (core/step.cuh)
     bool coreSmallBlocks = false;   // (before Volta a block has 48 KB of shared memory at the most)
     std::size_t CoreSharedBytes(std::uint32_t warps) const { return coreStep > 1u ? nearlist::SharedBytesOf(warps, coreSmallBlocks) : 0u; }
@@ -7380,12 +7404,22 @@ struct CudaSearchExecutor::Impl {
         static const char *const said = std::getenv("FOREVERVALIDATOR_CORE_ALONE_BELOW");
         return said != nullptr ? static_cast<std::uint32_t>(std::strtoul(said, nullptr, 10)) : CoreBlocks(UINT32_MAX) * coreStep * CoreBlockSize / 4u;   // (Tesla T4, measured: from 20,480 attempts on in step is better, at 4,096 it depends on the search)
     }
-    std::unique_ptr<CoreConstants> coreConstants;
+    // Warps of neighbours, as the lists want them, on the map table's way too (to measure).
+    static bool CoreByPlace() { static const bool said = std::getenv("FOREVERVALIDATOR_CORE_BY_PLACE") != nullptr; return said; }
+    std::unique_ptr<CoreConstants> coreConstants, tableConstants;   // (the second: of the core that asks the map table)
+    float coreSubsteps = 0.0f;   // how many substeps a tick has for each m/s of the car's two speeds
     std::uint64_t coreId = 0u;
     nearlist::Scene coreScene{};
     DeviceAllocation<nearlist::Node> coreNodes;
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
+#if FOREVERVALIDATOR_CORE_MAP
+    // What the map table is made from, until the first launch has asked for one (CoreMapUse), and the one that it got.
+    struct CoreMapSource { std::vector<std::uint64_t> scene; std::shared_ptr<const CoreScene> made; CoreMapUse::Key key; };
+    std::unique_ptr<CoreMapSource> coreMapSource;
+    CoreMapUse coreMap;
+    std::uint32_t coreLaunches = 0u;   // of the batch at hand
+#endif
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
     DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     std::uint32_t coreBodies = 0u;
@@ -7398,6 +7432,7 @@ struct CudaSearchExecutor::Impl {
         return std::min(blocks, std::max(1u,
                 coreKernelMetrics.activeBlocksPerMultiprocessor * multiprocessorCount));
     }
+    std::uint32_t CoreTableBlocks(std::uint32_t blocks) const { return std::min(blocks, std::max(1u, coreTableMetrics.activeBlocksPerMultiprocessor * multiprocessorCount)); }
     // The cars that the core kernel has at hand for such a batch: all of it, up to a number that no card is short of.
     static std::uint32_t CoreLanes(std::size_t candidates) {
         return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
@@ -7414,8 +7449,9 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreWide ? CudaCoreWideSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreRich = false, coreClips = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreClips ? CudaCoreClipsSearchKernel() : coreRich ? CudaCoreWideSearchKernel() : coreWide ? CudaCoreCarsSearchKernel() : CudaCoreSearchKernel(); }
+    const void *CoreTableKernel() const { return coreClips ? CudaCoreClipsTableSearchKernel() : coreWide ? CudaCoreCarsTableSearchKernel() : CudaCoreTableSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -7430,9 +7466,10 @@ struct CudaSearchExecutor::Impl {
             if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        coreWide = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
-                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
+        const bool judged = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+                programs.kind == CudaSearchEvaluatorKind::Scripted || TemporalWords() != 0u;
+        coreRich = judged || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || packed.blockClock != CudaBlockClock::Still;
+        coreWide = coreRich || !eightOrderedEllipsoids || !gearedDrive;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
@@ -7441,9 +7478,9 @@ struct CudaSearchExecutor::Impl {
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
-        bool skewed = false;
-        const nearlist::Built built = nearlist::MakeScene(scene.data(), &skewed);
-        coreWide = coreWide || skewed;
+        const std::shared_ptr<const CoreScene> made = CoreScene::Of(scene);
+        const nearlist::Built &built = made->built;
+        coreWide = coreWide || made->skewed;
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
@@ -7471,10 +7508,14 @@ struct CudaSearchExecutor::Impl {
             if (kinds.size() > 65535u) return refuse("clips with too many cars");
             kinds.clear();
         }
+        coreSubsteps = 0.01f / configuration.branchState.body.parameters.maxStepDistance;
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
         std::vector<nearlist::Drive> drives;
         if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
+        if (clips && !coreScripted) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
+        if (coreConstants->clipCars.table != 0u) drives.clear();
+        coreClips = coreConstants->clipCars.table != 0u && !judged;
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
@@ -7482,10 +7523,17 @@ struct CudaSearchExecutor::Impl {
         if (CoreKernel() == nullptr) return refuse("no safe size of the scratch memory on this card");
         coreSmallBlocks = properties.major < 7;
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored, &coreStep)) return refuse(built.good ? "the kernel" : built.why);
+#if FOREVERVALIDATOR_CORE_MAP
+        // (clips whose cars all have the same shapes; and no surface turned by what is no rotation: the table's rooms know nothing of these)
+        const bool tabled = !coreScripted && (!coreWide || (coreClips && kinds.empty()) || !coreRich) && !made->skewed && std::getenv("FOREVERVALIDATOR_NO_CORE_MAP") == nullptr && CoreTableKernel() != nullptr &&
+                LoadSimulationKernelMetrics(CoreTableKernel(), properties, &coreTableMetrics, &ignored);
+        if (tabled) { tableConstants = std::make_unique<CoreConstants>(*coreConstants); nearlist::TableCar(tableConstants->car); }
+        if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "core: %s%s%s%s, %zu sets of shapes, spheres %x, %d of eight shapes, table %d\n", coreWide ? "wide" : "plain", coreRich ? " rich" : "", coreClips ? " clips" : "", made->skewed ? " skewed" : "", kinds.size(), coreConstants->car.plain >> 8u, 4 + nearlist::ShapeThere(coreConstants->car, 4u) + nearlist::ShapeThere(coreConstants->car, 5u) + nearlist::ShapeThere(coreConstants->car, 6u) + nearlist::ShapeThere(coreConstants->car, 7u), tabled ? 1 : 0);
+#endif
         coreScene = nearlist::SceneOf(nullptr, nullptr, nullptr, built.root, scene.data(), configuration.deviceScene);
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
-            !coreNear.Allocate(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
+            !coreNear.Allocate(std::max(static_cast<std::size_t>(CoreBlocks(UINT32_MAX)) * coreStep, static_cast<std::size_t>(CoreTableBlocks(UINT32_MAX)))) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -7496,7 +7544,45 @@ struct CudaSearchExecutor::Impl {
             return refuse("memory");
         }
         usesCore = true;
+#if FOREVERVALIDATOR_CORE_MAP
+        if (!tabled) return;
+        CoreMapUse::Key key;
+        if (cudaGetDevice(&key.device) != cudaSuccess) return;
+        std::memcpy(key.scene, made->hash, sizeof key.scene);
+        std::uint64_t its[2] = {};
+        MixCore(its, &coreConstants->car, sizeof coreConstants->car);
+        key.car = its[0] ^ its[1];
+        coreMapSource.reset(new CoreMapSource{std::move(scene), made, key});
+#endif
     }
+#if FOREVERVALIDATOR_CORE_MAP
+    // Where the baseline goes: from its snapshots, if there are any.
+    std::vector<GmVec3> BaselinePath() const {
+        std::vector<GmVec3> path{configuration.branchState.body.current.position};
+        for (std::uint32_t record = 1u; record < snapshotCount; ++record) {
+            GmVec3 at{};
+            if (cudaMemcpy(&at, snapshotWords.Get() + record * std::size_t{SimulationRecordWords()} + 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u, sizeof at, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+            path.push_back(at);
+        }
+        return path;
+    }
+    // The table for a launch: made or taken over at a session's first one, when its own memory is all there.
+    void PrepareCoreMap(nearlist::MapTable &to) {
+        if (coreMapSource != nullptr) {
+            const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
+            const auto began = std::chrono::steady_clock::now();
+            const std::vector<GmVec3> path = BaselinePath();
+            coreMap.Take(source->key, path, [&](CoreMap &map) { return map.Make(source->scene.data(), source->made->built, coreConstants->car, path); });
+            if (coreMap.Get() != nullptr && !coreMap.Get()->Fill(path)) coreMap.Give(true);
+            if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
+                std::fprintf(stderr, "map table: %s after %.1f ms, a run of %zu places, %u blocks\n", coreMap.Get() != nullptr ? "there" : "none", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(), path.size(), coreMap.Get() != nullptr ? coreMap.Get()->Blocks() : 0u);
+            }
+        }
+        if (coreMap.Get() == nullptr) return;
+        if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
+        to = coreMap.Get()->Table();
+    }
+#endif
 #endif
     DeviceAllocation<std::uint32_t> captureResume;
     // The scripts of the candidates and at the branch, for a map with any.
@@ -8712,6 +8798,9 @@ struct CudaSearchExecutor::Impl {
         a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
+#if FOREVERVALIDATOR_CORE_MAP
+        PrepareCoreMap(a.map);
+#endif
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
         a.mutableBoundaryControls = mutableBoundaryControls.Get();
@@ -8746,6 +8835,8 @@ struct CudaSearchExecutor::Impl {
                 ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_ABREAST")))) : FOREVERVALIDATOR_CORE_ABREAST;
         a.turnTicks = turn.first;
         a.turnRounds = turn.second;
+        static const std::uint32_t beginsAt = std::getenv("FOREVERVALIDATOR_CORE_BEGINS_AT") != nullptr ? static_cast<std::uint32_t>(std::max(1, std::atoi(std::getenv("FOREVERVALIDATOR_CORE_BEGINS_AT")))) : 32u;
+        a.beginsAt = beginsAt;
         a.candidateCount = launch.candidateCount;
         a.eventCapacity = static_cast<std::uint32_t>(configuration.maximumEventCount);
         a.candidateBestSamples = candidateBestSamples.Get();
@@ -8768,8 +8859,16 @@ struct CudaSearchExecutor::Impl {
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
-        const std::uint32_t blockWarps = coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
-        const std::uint32_t blocks = blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
+        // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
+        coreLaunches = resumed ? coreLaunches + 1u : 0u;
+        // (and the one after a launch that asked for many blocks: so many cars wait for them)
+#if FOREVERVALIDATOR_CORE_MAP
+        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
+#else
+        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u;
+#endif
+        const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
+        const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();
         a.recordWords = static_cast<std::uint32_t>(CoreRecordWords());
         a.who = coreRecords.Get() + a.lanes * (CoreRecordWords() + 1u);
@@ -8813,7 +8912,8 @@ struct CudaSearchExecutor::Impl {
             error = cuda::carorder::LaunchCarOrder(
                     a.resumeWords, a.lanes, a.recordWords, 2u + offsetof(CudaCandidatePhysicsState, body.current.position) / 4u,
                     carOrder.Get(), {a.turns, a.goesOn, a.cold, rounds, warps}, a.taken, a.more, a.candidateCount,
-                    std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes());
+                    std::max(std::min(blocks * blockWarps, a.lanes / CoreBlockSize) * CoreBlockSize / 2u * abreast, a.lanes / 4u), carOrder.Get() + CoreLanes(),
+                    a.map.bricks != nullptr && !CoreByPlace() ? coreSubsteps : 0.0f, 2u + offsetof(CudaCandidatePhysicsState, body.current.linearSpeed) / 4u, 2u + offsetof(CudaCandidatePhysicsState, body.current.angularSpeed) / 4u);
             a.order = carOrder.Get();
         }
         std::tuple<CoreArguments> arguments(a);
@@ -8822,20 +8922,26 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) {
             static std::mutex mutex;
             static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, int> here(device, coreScripted ? 2 : coreWide ? 1 : 0);
+            const std::pair<int, int> here(device, byTable ? (coreClips ? 7 : coreWide ? 6 : 5) : coreScripted ? 2 : coreClips ? 4 : coreRich ? 1 : coreWide ? 3 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
-                        coreWide ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants))
+                error = byTable ? (coreClips ? SetCudaCoreClipsTableConstants : coreWide ? SetCudaCoreCarsTableConstants : SetCudaCoreTableConstants)(tableConstants.get(), sizeof(CoreConstants)) :
+                        coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreClips ? SetCudaCoreClipsConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreRich ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreWide ? SetCudaCoreCarsConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
             }
-            error = LaunchRuntimeKernelImpl(CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
-                                            std::index_sequence_for<CoreArguments>{}, CoreSharedBytes(blockWarps));
+            error = LaunchRuntimeKernelImpl(byTable ? CoreTableKernel() : CoreKernel(), blocks, blockWarps * CoreBlockSize, arguments,
+                                            std::index_sequence_for<CoreArguments>{}, byTable ? 0u : CoreSharedBytes(blockWarps));
         }
         if (error != cudaSuccess) return error;
+#if FOREVERVALIDATOR_CORE_MAP
+        if (coreMap.Get() != nullptr) coreMap.Get()->Ask();
+#endif
         launch.resumeWords = a.resumeWords;
         launch.pool.resumeStride = a.lanes;
         launch.pool.recordWords = a.recordWords;
@@ -9526,6 +9632,19 @@ struct CudaSearchExecutor::Impl {
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
                 std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
                              slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+                if (whys[CoreRounds] != 0u) std::fprintf(stderr, "search core: %u rounds of a warp, in each %.2f cars that go and %.2f that are there, %u of them began ticks\n", whys[CoreRounds], whys[CoreRounds + 1u] / double(whys[CoreRounds]), whys[CoreRounds + 2u] / double(whys[CoreRounds]), whys[CoreRounds + 3u]);
+                if (SlicedLaunch::Traces()) {
+                    std::fprintf(stderr, "launches, ms and the attempts left:");
+                    for (const auto &[milliseconds, running] : simulationSlices.Trace()) std::fprintf(stderr, " %.1f/%u", milliseconds, running);
+                    std::fprintf(stderr, "\n");
+                }
+#if FOREVERVALIDATOR_CORE_MAP
+                if (const CoreMap *const map = coreMap.Get()) {
+                    const std::array<double, 4> parts = map->Parts();
+                    std::fprintf(stderr, "map table: cars waited %u times for a block and %u times for the lists; %u blocks and %u empty ones, %u asked for by cars, %u entries in the wheels' lists, %u in the body's, %.1f MB (fixed %.1f, cells %.1f, wheels' lists %.1f, body's %.1f), %.1f ms to fill them (%u waits for the card), made anew %u times%s\n",
+                                 whys[CoreWaited], whys[CoreRefused], map->Blocks(), map->Empty(), map->Asked(), map->Entries(), map->BodyEntries(), map->Bytes() / 1048576.0, parts[0], parts[1], parts[2], parts[3], map->Milliseconds(), map->Waits(), map->Renewals(), map->Exhausted() ? ", EXHAUSTED" : map->Full() ? ", FULL" : "");
+                }
+#endif
             }
         }
 #endif

@@ -16,7 +16,8 @@ constexpr std::uint32_t DrivesAlone = 0xfffffffeu;
 constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
 
 constexpr std::uint32_t CoreBlockSize = 32u;
-constexpr std::uint32_t CoreWhys = 8u, CoreDrove = 7u;   // (the last: the ticks that the core made itself)
+constexpr std::uint32_t CoreRounds = 10u;   // (with LANE_SAYS: the warps' rounds, the cars in them that went, those that were there, the rounds that began ticks)
+constexpr std::uint32_t CoreWhys = 14u, CoreDrove = 7u, CoreWaited = 8u, CoreRefused = 9u;   // (the last three: the ticks that the core made itself, how often a car stopped where the map table had no block, and how often where it never will: such a car waits for a launch that goes by the lists)
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).
@@ -25,8 +26,13 @@ struct CoreConstants {
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
     static constexpr std::size_t Room = 48u * 1024u;   // (a Stadium map's takes 5 to 8 KB without the texture)
-    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+    static constexpr std::size_t ClipRoom = 50u * 1024u;
+    union {
+        alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+        alignas(16) unsigned char clips[ClipRoom];       // with race clips in its place: the car's sets of numbers (FillClipCars)
+    };
     alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
+    nearlist::ClipCars clipCars;                     // where they are, from 'drive' on
 };
 static_assert(sizeof(CoreConstants) <= 65536u);
 
@@ -50,6 +56,37 @@ inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &by
     }
 }
 
+// Puts the sets of numbers that race clips give the car (setups headers, and their Drives with each of 'bodies' bodies) into the constant memory,
+// each different one once: a car reads its own there by an index. Without room for them they stay in the card's memory (clipCars.table 0).
+inline void FillClipCars(CoreConstants &to, const void *headers, const std::vector<nearlist::Drive> &drives, std::uint32_t bodies) {
+    using Header = CudaPackedStaticConfigurationHeader;
+    to.clipCars = {};
+    const std::size_t setups = drives.size() / std::max(bodies, 1u), stride = (sizeof(Header) + 15u) / 16u * 16u;
+    const std::size_t table = setups * stride, first = (table + drives.size() * sizeof(std::uint32_t) + 15u) / 16u * 16u;
+    if (drives.empty() || first > CoreConstants::ClipRoom) return;
+    const std::size_t base = reinterpret_cast<const unsigned char *>(to.clips) - reinterpret_cast<const unsigned char *>(&to.drive);
+    std::vector<unsigned char> bytes(CoreConstants::ClipRoom);
+    std::size_t end = first;
+    for (std::size_t i = 0u; i < drives.size(); ++i) {
+        std::uint32_t at = 0u;   // (0: the present way)
+        if (drives[i].covered != 0u) {
+            std::size_t k = first;
+            while (k < end && std::memcmp(&bytes[k], &drives[i], sizeof drives[i]) != 0) k += sizeof(nearlist::Drive);
+            if (k == end) {
+                end += sizeof(nearlist::Drive);
+                if (end > bytes.size()) return;
+                std::memcpy(&bytes[k], &drives[i], sizeof drives[i]);
+            }
+            at = static_cast<std::uint32_t>(base + k);
+        }
+        std::memcpy(&bytes[table + i * sizeof at], &at, sizeof at);
+    }
+    for (std::size_t i = 0u; i < setups; ++i) std::memcpy(&bytes[i * stride], static_cast<const Header *>(headers) + i, sizeof(Header));   // (what they say of their tables is not true there)
+    std::memcpy(to.clips, bytes.data(), bytes.size());
+    to.clipCars = {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(stride), static_cast<std::uint32_t>(base + table), bodies};
+    std::memset(static_cast<void *>(&to.drive), 0, sizeof to.drive); to.drive.waterNear = -INFINITY;   // (covered 0: a car that has none of them)
+}
+
 // How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
 // one or two substeps are too short for what the change of cars costs.
 #if !defined(FOREVERVALIDATOR_CORE_TURN)
@@ -68,6 +105,7 @@ struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
     nearlist::Back *nearBack;
+    nearlist::MapTable map;   // (bricks null: this launch goes by the lists. Apart from the scene: the kernel that has the lists alone is not to carry it)
     const CudaCandidateState *branchState;
     const DeviceControlState *mutableBoundaryControls;
     const CudaControlTick *baselineTicks;
@@ -95,6 +133,7 @@ struct CoreArguments {
     std::int64_t mutableFromTimeMs;
     std::int64_t evaluationStartTimeMs;
     std::uint64_t firstCandidateId;
+    std::uint32_t beginsAt;   // so many cars of a warp that wait for their next tick begin it, while others are within theirs still (32: they all wait for the last one; FOREVERVALIDATOR_CORE_BEGINS_AT)
     std::uint32_t turnTicks, turnRounds;   // a warp stays together for so many ticks and rounds at least (FOREVERVALIDATOR_CORE_TURN, _ROUNDS)
     std::uint32_t candidateCount;
     std::uint32_t eventCapacity;

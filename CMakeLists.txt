@@ -451,7 +451,12 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
     endif()
     target_sources(forevervalidator_core PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars_table.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips_table.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_scripts.cu")
     target_link_libraries(forevervalidator_core PUBLIC CUDA::cudart)
     target_compile_definitions(forevervalidator_core PUBLIC
@@ -1038,6 +1043,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-cuda-scene-pair-corpora
              COMMAND forevervalidator-cuda-scene-pair-corpora-tests)
 
+    add_executable(forevervalidator-cuda-map-table-tests
+        tests/cuda_map_table_tests.cpp)
+    target_include_directories(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-cuda-map-table-tests)
+    add_test(NAME forevervalidator-cuda-map-table
+             COMMAND forevervalidator-cuda-map-table-tests)
+
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
     target_include_directories(forevervalidator-ordered-search-admission-tests PRIVATE
@@ -1399,6 +1417,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             forevervalidator-cuda-finish-time-origin-tests)
         add_test(NAME forevervalidator-cuda-finish-time-origin
                  COMMAND forevervalidator-cuda-finish-time-origin-tests)
+
+        add_executable(forevervalidator-cuda-map-fill-tests
+            tests/cuda_map_fill_tests.cpp
+            tests/cuda_map_fill_tests.cu)
+        target_include_directories(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            forevervalidator_core
+            CUDA::cudart)
+        forevervalidator_configure_target(
+            forevervalidator-cuda-map-fill-tests)
+        add_test(NAME forevervalidator-cuda-map-fill
+                 COMMAND forevervalidator-cuda-map-fill-tests)
 
         add_executable(forevervalidator-cuda-search-winner-reduction-tests
             tests/cuda_search_winner_reduction_tests.cu)

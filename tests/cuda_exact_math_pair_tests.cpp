@@ -76,6 +76,16 @@ int main(int argc, char **argv) {
               exact::FromDouble(static_cast<double>(first) /
                                 static_cast<double>(second)));
     }
+    // Speeds, normals and roots of the sizes that a car has them in, all four sides; a tenth of them of any size.
+    for (unsigned count = 0u; count < 4000000u * (step == 1u ? 100u : 1u); ++count) {
+        std::uint32_t up = random(), along = random();
+        if (count % 10u != 0u) {
+            up = (up & 0x807fffffu) | (0x70u + (up >> 23u & 0x1fu)) << 23u;
+            along = (along & 0x807fffffu) | (0x70u + (along >> 23u & 0x1fu)) << 23u;
+        }
+        const float y = __uint_as_float(up), x = __uint_as_float(along);
+        Check("Atan2", up, exact::Atan2(y, x), exact::detail::Atan2Wide<>(y, x));
+    }
     if (failures != 0u) {
         std::printf("%u differences\n", failures);
         return 1;
