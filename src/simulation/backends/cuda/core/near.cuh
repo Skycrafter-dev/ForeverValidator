@@ -32,7 +32,7 @@ inline long long rounds[16];
 #define NEAR_ROUND(n, v)
 #endif
 constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0xffffffffu;
-constexpr std::uint32_t MostHits = 640u, MostPairs = 384u;  // that are in the stages at once
+constexpr std::uint32_t MostHits = 640u, MostPairs = 320u;  // that are in the stages at once
 constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
 // A row that the same launch has written: plain loads (cd::ReadScene's are for what stays the same during a launch).
 template <typename T>
@@ -96,6 +96,7 @@ struct Block {
         float4 pose[32][4];  // the cars: the rotation's rows and where the region's center is from the car; the wheels' heights
         struct { float site[6][32]; std::uint32_t count[32], start[32], next[32]; };  // while lists are made: the regions, the lists' lengths and where they are
     };
+    std::uint32_t heights[32];  // the cars: the wheels' heights in levels (Hot::levels), a byte each with its highest bit set
     struct alignas(16) { float x, y, z; std::uint32_t touches; } place[32];  // ... and how many contacts the cars have
 };
 static_assert(sizeof(Block) <= 5120u);  // (16 warps on a multiprocessor of an RTX card)
@@ -110,6 +111,17 @@ constexpr std::uint32_t AboveSteps = 1u << 9u | 1u << 19u | 1u << 29u;
 __device__ __forceinline__ std::uint32_t Down(float steps) { return static_cast<std::uint32_t>(fminf(fmaxf(steps - 0.08f, 0.0f), 511.0f)); }
 __device__ __forceinline__ std::uint32_t Up(float steps) { return static_cast<std::uint32_t>(fminf(fmaxf(steps + 1.08f, 0.0f), 511.0f)); }
 __device__ __forceinline__ float WheelAt(const float (&y)[4], std::uint32_t w) { return w < 2u ? (w == 0u ? y[0] : y[1]) : (w == 2u ? y[2] : y[3]); }
+
+// near_scene.h's LevelOf, in all four bytes of a word. (a float from 2^23 on has the whole number in its lowest bits)
+__device__ __forceinline__ float Unit(float value) {
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__)
+    return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
+#else
+    return __saturatef(value);
+#endif
+}
+__device__ __forceinline__ std::uint32_t Level(float place, float scale, float begin) { return __float_as_uint(fmaf(Unit(fmaf(place, scale, begin)), MostLevel, 8388608.0f)); }
+__device__ __forceinline__ std::uint32_t Levels(float place, float scale, float begin) { return Level(place, scale, begin) * 0x01010101u - 0x4b000000u; }
 
 // The car's box in the world.
 __device__ __forceinline__ void CarBox(const Car &car, const GmIso4 &pose, const float (&wheelY)[4], GmVec3 &lower, GmVec3 &upper) {
@@ -358,6 +370,23 @@ __device__ __forceinline__ bool ReachesUnit(const GmVec3 (&corners)[3], float pl
     return !away & (!outside | comes);
 }
 
+// cd::BoundsIntersect without branches.
+__device__ __forceinline__ bool Meet(const GmBoxAligned &a, const GmBoxAligned &b) {
+    return !((b.halfExtents.z + a.halfExtents.z < fabsf(b.center.z - a.center.z)) | (b.halfExtents.y + a.halfExtents.y < fabsf(b.center.y - a.center.y)) | (b.halfExtents.x + a.halfExtents.x < fabsf(b.center.x - a.center.x)));
+}
+
+// The half extents of cd::TransformBox.
+__device__ __forceinline__ GmVec3 Halves(const GmMat3 &r, const GmVec3 &half) {
+    return {(fabsf(r.basisX.x) * half.x + fabsf(r.basisY.x) * half.y) + fabsf(r.basisZ.x) * half.z, (fabsf(r.basisX.y) * half.x + fabsf(r.basisY.y) * half.y) + fabsf(r.basisZ.y) * half.z,
+            (fabsf(r.basisX.z) * half.x + fabsf(r.basisY.z) * half.y) + fabsf(r.basisZ.z) * half.z};
+}
+// cd::TransformPoint(at, {0, 0, 0}): the translation, plus a zero with a sign (as in Stretched).
+__device__ __forceinline__ GmVec3 FromZero(const GmIso4 &at) {
+    const auto zero = [](float a, float b, float c) { return __uint_as_float(__float_as_uint(a) & __float_as_uint(b) & __float_as_uint(c) & 0x80000000u); };
+    const GmMat3 &r = at.rotation;
+    return {zero(r.basisX.x, r.basisY.x, r.basisZ.x) + at.translation.x, zero(r.basisX.y, r.basisY.y, r.basisZ.y) + at.translation.y, zero(r.basisX.z, r.basisY.z, r.basisZ.z) + at.translation.z};
+}
+
 // The present way's CollideLeaf<false> and UnitSphereTriangleQuery, to the bit: the triangle against the unit sphere around 0. Its three edges are asked by one piece of code, and what is
 // found is made into a contact by one, whether it is an end of an edge, a place on it or the face.
 // (quick.cuh's ranges: the squares asked for a root are above 1e-10 or are 1 - height^2, which is 0 or 2^-24 at least; a shape's radius is above 1 cm and a corner is within 60 km, so that no square comes to 2^100
@@ -366,47 +395,47 @@ __device__ __forceinline__ bool UnitContact(GmVec3 start, GmVec3 end, GmVec3 las
     const GmVec3 edge01 = cd::Subtract(end, start), edge02 = cd::Subtract(last, start);
     const GmVec3 cross = {edge02.z * edge01.y - edge02.y * edge01.z, edge01.z * edge02.x - edge02.z * edge01.x, edge01.x * edge02.y - edge02.x * edge01.y};
     const float crossSquared = (cross.y * cross.y + cross.x * cross.x) + cross.z * cross.z;
-    if (!(crossSquared > cd::DirectionEpsilonSquared)) return false;
+    bool good = crossSquared > cd::DirectionEpsilonSquared;
     face = cd::Scale(cross, quick::InverseRoot(crossSquared));
     const GmVec3 none = {0.0f, 0.0f, 0.0f};
     const float height = cd::Dot(cd::Subtract(none, start), face);
-    if (1.0f < height || height < 0.0f) return false;
+    good = good & !((1.0f < height) | (height < 0.0f));   // (no early end: the values then are the same names on every way, and need no moves)
     const float under = 1.0f - height * height, reach = under > 0.0f ? quick::Root(under) : 0.0f;
     const GmVec3 foot = cd::Add(none, cd::Scale(face, -height));
-    std::uint32_t kind = 0u;  // 1: where the edge starts, 2: on it, 3: where it ends, 4: nothing
-    GmVec3 point = foot;
+    bool beside = false;
+    float beyond = 0.0f;
+    GmVec3 along, out, from;
 #pragma unroll 1
     for (std::uint32_t edge = 0u; edge < 3u; ++edge) {
-        GmVec3 along = cd::Subtract(end, start);
+        along = cd::Subtract(end, start);
         const float square = cd::Dot(along, along);
         if (cd::DirectionEpsilonSquared < square) along = cd::Scale(along, quick::InverseRoot(square));
-        const GmVec3 out = cd::Cross(along, face), from = cd::Subtract(foot, start);
-        const float beyond = cd::Dot(from, out);
-        if (reach < beyond) { kind = 4u; break; }
-        if (beyond > 0.0f) {
-            if (cd::Dot(from, along) < 0.0f) { kind = 1u; point = start; }
-            else if (!(0.0f < cd::Dot(cd::Subtract(foot, end), along))) { kind = 2u; point = cd::Add(foot, cd::Scale(out, -beyond)); }
-            else { kind = 3u; point = end; }
-            break;
-        }
+        out = cd::Cross(along, face); from = cd::Subtract(foot, start);
+        beyond = cd::Dot(from, out);
+        beside = beyond > 0.0f;
+        if (beside) break;
         const GmVec3 before = start;
         start = end; end = last; last = before;
     }
+    // Outside of an edge: farther than it reaches, or before its start, or on it, or behind its end. (all by choice, no branches: a thread's own way through here would cost every other's time)
+    const bool nothing = beside & (reach < beyond), atStart = cd::Dot(from, along) < 0.0f, on = !atStart & !(0.0f < cd::Dot(cd::Subtract(foot, end), along));
+    const GmVec3 onEdge = cd::Add(foot, cd::Scale(out, -beyond));
+    const auto choose = [&](float face, float start, float on_, float end) { return !beside ? face : atStart ? start : on ? on_ : end; };
+    const GmVec3 point = {choose(foot.x, start.x, onEdge.x, end.x), choose(foot.y, start.y, onEdge.y, end.y), choose(foot.z, start.z, onEdge.z, end.z)};
     contact.point = point;
-    contact.primary = kind == 0u;
-    if (kind == 0u) {
-        contact.normal = face;
-        contact.separation = cd::Scale(face, height - 1.0f);
-        return height > 0.0f;
-    }
+    contact.primary = !beside;
+    // (no branch for the face: the threads that found one would go on alone)
     const GmVec3 toCenter = cd::Subtract(none, point);
-    float square = cd::Dot(toCenter, toCenter), distance = quick::Root(square);
-    if (kind == 3u) { square = distance; distance = quick::Root(distance); }  // (as the present way has it)
-    if (kind == 4u || (kind != 2u && 1.0f < square) || !((kind == 2u ? cd::CollisionDistance : cd::DirectionEpsilonSquared) < square)) return false;
+    float square = cd::Dot(toCenter, toCenter);
+    float distance = quick::Root(square);
+    if (beside & !atStart & !on) { square = distance; distance = quick::Root(distance); }  // (as the present way has it)
+    const bool found = !beside ? height > 0.0f : !(nothing | (!on & (1.0f < square)) | !((on ? cd::CollisionDistance : cd::DirectionEpsilonSquared) < square));
     const float inverse = quick::Inverse(distance);
-    contact.normal = cd::Scale(toCenter, inverse);
-    contact.separation = cd::Scale(face, cd::Dot(cd::Scale(toCenter, (distance - 1.0f) * inverse), face));
-    return true;
+    const GmVec3 away = cd::Scale(toCenter, inverse);
+    const float by = !beside ? height - 1.0f : cd::Dot(cd::Scale(toCenter, (distance - 1.0f) * inverse), face);
+    contact.normal = {beside ? away.x : face.x, beside ? away.y : face.y, beside ? away.z : face.z};
+    contact.separation = cd::Scale(face, by);
+    return good & found;
 }
 // Compose(DiagonalTransform(scale, 0), {turn, ..}).rotation: a product with 0 leaves its sign only, which matters where the sum is 0.
 __device__ __forceinline__ GmMat3 Stretched(const GmMat3 &turn, const GmVec3 &scale) {
@@ -446,6 +475,10 @@ struct Search {
         b.pose[lane][1] = make_float4(r.basisY.x, r.basisY.y, r.basisY.z, from.y);
         b.pose[lane][2] = make_float4(r.basisZ.x, r.basisZ.y, r.basisZ.z, from.z);
         b.pose[lane][3] = make_float4(wheelY[0], wheelY[1], wheelY[2], wheelY[3]);
+        const Hot &hot = kinds != nullptr ? kinds[kind].car.hot : car.hot;
+        const float (&n)[4] = hot.levels[3];
+        const auto level = [&](std::uint32_t w) { return Level(wheelY[w], n[0], hot.begin) & 0x7fu; };
+        b.heights[lane] = (level(0u) | level(1u) << 8u | level(2u) << 16u | level(3u) << 24u) | 0x80808080u;
         b.place[lane].x = pose.translation.x; b.place[lane].y = pose.translation.y; b.place[lane].z = pose.translation.z; b.place[lane].touches = kind << 16u;
     }
     // Where a car's shape is, by the exact code's own operations.
@@ -473,17 +506,43 @@ struct Search {
         const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
         const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
         const auto *materials = cd::SceneSection<std::uint32_t>(packed, packed->materials);
-        bool found = false;
+        bool found = false, ownWay = false, trigger = false, listed = true;   // (ownWay: an ellipsoid, not a sphere of the wide core)
         Touch touch;
-        std::uint32_t whose = 0u, s = 0u;
-        if (from + lane < pooled) {
+        std::uint32_t whose = 0u, s = 0u, material = 0u;
+        cd::SphereContact contact;
+        GmVec3 face, radii, inverseRadii, back1;
+        GmIso4 toMesh, toWorld;
+        if constexpr (!AnyCar) {   // (no branches here: a thread without work of its own does the first pair again, and says nothing)
+            whose = it.hit >> 12u; s = car.hot.shape[it.pair & 7u];
+            const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
+            const Shape &shape = car.shape[s];
+            const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, shape, s);
+            radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
+            const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
+            const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
+            const Ground its = cd::ReadScene(ground + surface);
+            // (cd::PlaceShapeOnMesh; the box of what is around 0 has its place for its center)
+            toMesh = cd::Compose(shapeWorld, place.worldToLocal);
+            GmIso4 toUnit = cd::Inverse(toMesh);
+            back1 = toUnit.translation;
+            cd::ScaleRows(toUnit, inverseRadii);
+            const auto box = [&](const GmIso4 &at) { return GmBoxAligned{at.translation, Halves(at.rotation, radii)}; };
+            const bool meets = Meet(box(shapeWorld), place.worldBounds) & Meet(box(toMesh), leaf.bounds);
+            const bool touching = UnitContact(cd::TransformPoint(toUnit, leaf.vertices[0]), cd::TransformPoint(toUnit, leaf.vertices[1]), cd::TransformPoint(toUnit, leaf.vertices[2]), face, contact);
+            found = (from + lane < pooled) & meets & touching;
+            toWorld = place.localToWorld;
+            const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
+            listed = local < its.materialCount; material = its.firstMaterial + local;
+            trigger = place.contactRank >> 29u == 0u;
+            touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
+        } else if (from + lane < pooled) {
             whose = it.hit >> 12u;
             const Car &car = CarOf<Kinds>(whose);
             s = car.hot.shape[it.pair & 7u];
             const std::uint32_t cell = where.cell, surface = where.surface & NoSurface;
             const Shape &shape = car.shape[s];
             const GmIso4 shapeWorld = ShapeWorld<Kinds>(whose, shape, s);
-            const GmVec3 radii = {shape.radius[0], shape.radius[1], shape.radius[2]}, inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
+            radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
             const Ground its = cd::ReadScene(ground + surface);
@@ -508,29 +567,34 @@ struct Search {
                 }
             }
             const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<false>(place.worldToLocal, radii, inverseRadii, shapeWorld);
-            cd::SphereContact contact;
-            GmVec3 face;
             if (!(AnyCar && sphere) && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds) && cd::BoundsIntersect(placed.box, leaf.bounds) &&
                 UnitContact(cd::TransformPoint(placed.meshToUnit, leaf.vertices[0]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[1]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[2]), face, contact)) {
+                found = ownWay = true;
+                toMesh = placed.toMesh; toWorld = place.localToWorld;
+                const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
+                material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+                trigger = place.contactRank >> 29u == 0u;
+                touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
+            }
+        }
+        const std::uint32_t who = __ballot_sync(0xffffffffu, found);   // (and here they are together again, whatever they found)
+        if (found) {
+            if constexpr (!AnyCar) material = listed ? materials[material] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+            if (!AnyCar || ownWay) {
                 // (AddLeafContact)
-                const GmIso4 again = cd::Inverse(cd::Inverse(placed.toMesh));
-                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), cd::TransformPoint(again, {0.0f, 0.0f, 0.0f})}, place.localToWorld);
-                const GmMat3 normalToWorld = cd::Compose(Stretched(again.rotation, inverseRadii), place.localToWorld.rotation);
+                GmIso4 again;   // cd::Inverse(cd::Inverse(toMesh))
+                if constexpr (AnyCar) again = cd::Inverse(cd::Inverse(toMesh));
+                else { again.rotation = toMesh.rotation; again.translation = cd::TransformDirection(toMesh.rotation, cd::Negate(back1)); }
+                const GmIso4 contactToWorld = cd::Compose(GmIso4{Stretched(again.rotation, radii), AnyCar ? cd::TransformPoint(again, {0.0f, 0.0f, 0.0f}) : FromZero(again)}, toWorld);
+                const GmMat3 normalToWorld = cd::Compose(Stretched(again.rotation, inverseRadii), toWorld.rotation);
                 touch.point = cd::TransformPoint(contactToWorld, contact.point);
                 touch.normal = cd::TransformEllipsoidNormal(contact.normal, normalToWorld);
                 const float square = cd::Dot(touch.normal, touch.normal);
                 if (cd::DirectionEpsilonSquared < square) touch.normal = cd::Scale(touch.normal, quick::InverseRoot(square));
                 touch.separation = cd::TransformDirection(contactToWorld.rotation, contact.separation);
                 touch.face = face;
-                const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
-                const std::uint32_t material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
-                touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (place.contactRank >> 29u == 0u ? 1u << 12u : 0u);
-                touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
-                found = true;
+                touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (trigger ? 1u << 12u : 0u);
             }
-        }
-        const std::uint32_t who = __ballot_sync(0xffffffffu, found);
-        if (found) {
             const std::uint32_t at = touches + __popc(who & before);
             const std::uint32_t slot = Kinds ? atomicAdd(&b.place[whose].touches, 1u) & 0xffffu : atomicAdd(&b.place[whose].touches, 1u);
             if (at < MostContacts && slot < ContactsOfCar) {
@@ -599,10 +663,14 @@ struct Search {
             const float room = 1.75f * BoxRoom(t);
             const float lowX = fminf(fminf(g.x, k.x), 0.0f) + (a.x - room), lowY = fminf(fminf(g.y, k.y), 0.0f) + (a.y - room), lowZ = fminf(fminf(g.z, k.z), 0.0f) + (a.z - room);
             const float highX = fmaxf(fmaxf(g.x, k.x), 0.0f) + (a.x + room), highY = fmaxf(fmaxf(g.y, k.y), 0.0f) + (a.y + room), highZ = fmaxf(fmaxf(g.z, k.z), 0.0f) + (a.z + room);
-            const float lowWheel = lowY - hot.high[1][0], highWheel = highY - hot.low[1][0];
+            // (a shape's side less the triangle's, byte by byte: the highest bit stays where the triangle does not begin behind the shape. The wheels' lower sides are at 127 less the levels of their upper ones, or below)
+            const float (&nx)[4] = hot.levels[0], (&nz)[4] = hot.levels[1], (&ny)[4] = hot.levels[2], (&nw)[4] = hot.levels[3];
+            const std::uint32_t x0 = Levels(lowX, nx[0], nx[1]), x1 = Levels(highX, nx[2], nx[3]), z0 = Levels(lowZ, nz[0], nz[1]), z1 = Levels(highZ, nz[2], nz[3]), high = b.heights[hit >> 12u];
+            const std::uint32_t ofWheels = (hot.boxes[0] - x0) & (hot.boxes[2] - x1) & (hot.boxes[4] - z0) & (hot.boxes[6] - z1) & (high - Levels(lowY, nw[0], nw[1])) & ((high ^ 0x7f7f7f7fu) - Levels(highY, nw[2], nw[3])) & 0x80808080u;
+            const std::uint32_t ofOthers = (hot.boxes[1] - x0) & (hot.boxes[3] - x1) & (hot.boxes[5] - z0) & (hot.boxes[7] - z1) & (hot.tall[0] - Levels(lowY, ny[0], ny[1])) & (hot.tall[1] - Levels(highY, ny[2], ny[3])) & 0x80808080u;
             const float xx = n.x * n.x, yy = n.y * n.y, zz = n.z * n.z, yz = n.y * n.z;
             const float heights[4] = {w.x, w.y, w.z, w.w};
-            const float wheels = fmaf(xx, hot.support[0][0], (yy + zz) * hot.support[0][1]);
+            const float wheels = fmaf(xx, hot.wheel[0], (yy + zz) * hot.wheel[1]);
             // (the signs of the differences, no predicates: there are only seven of those)
             const auto sign = [](float value) { return __float_as_uint(value); };
             std::uint32_t outside = 0u;
@@ -610,16 +678,16 @@ struct Search {
             for (std::uint32_t h = 8u; h-- > 0u;) {
                 // (the center behind the plane, or farther before it than the ellipsoid reaches)
                 const float off = fmaf(n.z, hot.z[h], fmaf(n.y, h < 4u ? heights[h & 3u] : hot.y[h], fmaf(n.x, hot.x[h], -plane))), beyond = fmaxf(off - slack, 0.0f);
-                const float reach = h < 4u ? wheels : fmaf(yz, hot.support[h][4], fmaf(zz, hot.support[h][2], fmaf(yy, hot.support[h][1], xx * hot.support[h][0])));
-                std::uint32_t bits = sign(hot.high[0][h] - lowX) | sign(highX - hot.low[0][h]) | sign(hot.high[2][h] - lowZ) | sign(highZ - hot.low[2][h]) | sign(off + slack) | sign(fmaf(-beyond, beyond, reach));
-                bits |= h < 4u ? sign(heights[h & 3u] - lowWheel) | sign(highWheel - heights[h & 3u]) : sign(hot.high[1][h] - lowY) | sign(highY - hot.low[1][h]);
+                const float (&s)[4] = hot.support[h & 3u], reach = h < 4u ? wheels : fmaf(yz, s[3], fmaf(zz, s[2], fmaf(yy, s[1], xx * s[0])));
+                const std::uint32_t bits = sign(off + slack) | sign(fmaf(-beyond, beyond, reach));
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
                 outside = outside << 1u | bits >> 31u;
 #else
                 outside = __funnelshift_l(bits, outside, 1u);
 #endif
             }
-            meets = ~outside & 255u;
+            // (a byte's highest bit k to bit 28 + k)
+            meets = (ofWheels * 0x204081u >> 28u | ofOthers * 0x204081u >> 28u << 4u) & ~outside;
         }
         NEAR_ROUND(2, 32); NEAR_ROUND(3, 1);
         std::uint32_t all = pairs, slot = Places<4u>(__popc(meets), all);

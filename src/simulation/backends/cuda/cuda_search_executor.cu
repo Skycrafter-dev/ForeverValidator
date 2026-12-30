@@ -8399,7 +8399,9 @@ struct CudaSearchExecutor::Impl {
         launch.pool.coreRounds = rounds;
         launch.pool.coreWarps = a.order != nullptr ? warps : nullptr;
         launch.pool.coldLeast = a.lanes / FOREVERVALIDATOR_CORE_COLD_SHARE;
-        return LaunchSimulation(launch, true, limits, running);
+        error = LaunchSimulation(launch, true, limits, running);
+        if (error == cudaSuccess && limits.ticks != 0u) error = cuda::carorder::LaunchLeft(a.resumeWords, a.lanes, a.taken, a.candidateCount, running);
+        return error;
     }
 #endif
 
