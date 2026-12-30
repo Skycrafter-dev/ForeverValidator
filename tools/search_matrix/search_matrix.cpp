@@ -621,7 +621,7 @@ struct Options {
     std::vector<std::uint32_t> batches{256u, 16384u, 0u};   // 0: the largest that fits
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
     bool eachAfterBaseline = false;
-    double seconds = 6.0, launchMs = 30.0;
+    double seconds = 6.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
 };
 
@@ -1064,6 +1064,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Number("host_physics_ms", m.hostPhysicsMs).Number("host_evaluation_ms", m.hostEvaluationMs)
                     .Number("improvements", double(m.improvements)).Number("promotions", m.promotions).Number("promotion_seconds", m.setupSeconds)
                     .Number("around_walls_reruns", m.reruns).Number("first_batch_attempts", batch).Number("higher_is_better", HigherIsBetter(c)).Text("way", m.way).Raw("hashes", hashes + "]").Print();
+            if (o.mostMs > 0.0 && m.longestMs > o.mostMs) std::_Exit(5);
             break;
         }
     }
@@ -1133,6 +1134,7 @@ int main(int argc, char **argv) {
             else if (a[1] == 'l') o.launchMs = std::atof(v.c_str());
             else if (a[1] == 'a') o.after = v;
             else if (a[1] == 'S') o.samples = v;
+            else if (a[1] == 'x') o.mostMs = std::atof(v.c_str());
             else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
         } else if (o.packs.empty()) o.packs = a;
         else if (o.engine.empty()) o.engine = a;
