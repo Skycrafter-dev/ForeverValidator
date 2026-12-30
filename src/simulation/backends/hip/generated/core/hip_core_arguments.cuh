@@ -12,6 +12,11 @@ constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) 
 constexpr std::uint32_t CoreStuntsAt = SimulationResumeWords<HipCandidatePhysicsState>(), CoreStuntWords = ResumeWords<HipStuntState>() + 1u;
 constexpr std::uint32_t CoreStuntsNow = (CoreStuntsAt + CoreStuntWords + 7u) / 8u * 8u;
 
+// A candidate's word 0 as long as another one drives its beginning.
+constexpr std::uint32_t ResumeLater = 3u;
+constexpr std::uint32_t DrivesAlone = 0xfffffffeu;
+constexpr std::uint32_t ForkSlotBits = 20u, ForkTickBits = 24u;
+
 constexpr std::uint32_t CoreBlockSize = 32u;
 constexpr std::uint32_t CoreWhys = 8u, CoreDrove = 7u;   // (the last: the ticks that the core made itself)
 
@@ -56,6 +61,11 @@ inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &by
 #define FOREVERVALIDATOR_CORE_ROUNDS 128
 #endif
 
+// Attempts that begin alike drive their beginning once (SharedBeginnings). Off: ForeverTAS's settings save 2 to 8 % of the ticks by it (start trick, passes), but a search for a distance ran at 0.80 times
+// the speed with it on an RTX 5060, and nothing measured there ran faster.
+#if !defined(FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS)
+#define FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS 0
+#endif
 struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
@@ -115,7 +125,7 @@ struct CoreArguments {
     std::uint32_t recordWords;
     std::uint32_t *resumeWords;
     std::uint32_t *who;
-    std::uint32_t *taken;
+    std::uint32_t *taken, *more;
     const std::uint32_t *order;
     std::uint32_t *turns;
     const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
@@ -124,6 +134,16 @@ struct CoreArguments {
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;
     std::uint32_t *goesOn;   // set when the core itself has more to do; behind it the rounds of turns so far
+    // Attempts that begin with another's record, in the tick from which they do something else (SharedBeginnings; none: null). forks: the leaving car's
+    // number, the tick and the other's number (ForkSlotBits, ForkTickBits), sorted. The records go into lanes of their own (freeLanes: SharedBeginnings), which have
+    // ResumeLater in their word 0 as long as no car has them; an attempt for which there is none left drives alone: it is behind the batch's in 'alone', more[0] of them, of which more[1] have begun.
+    const std::uint64_t *forks;
+    std::uint32_t *firstForks;   // for each attempt: its next one
+    std::uint32_t *parents;   // (none: UINT32_MAX; DrivesAlone)
+    std::uint32_t *freeLanes, *alone;
+    std::uint32_t *drivers;
+    bool *driving;
     std::uint32_t *whys;   // CoreWhys of them: how many ticks went there for each reason (hip_core_tick.cuh: why)
 };
+__device__ __forceinline__ bool HasForks(const CoreArguments &a) { return FOREVERVALIDATOR_SEARCH_SHARES_BEGINNINGS != 0 && a.forks != nullptr; }
 static_assert(sizeof(CoreArguments) <= 4096u);
