@@ -21,7 +21,16 @@ FV_VOLUME_HD inline Point Project(const CudaSearchEvaluatorConfiguration &volume
     x -= volume.values[0];
     y -= volume.values[1];
     z -= volume.values[2];
-    // The plane is the low bits; CudaSearchEntrySpeed sits above them.
+    if ((volume.optionFlags & CudaSearchTurnedVolume) != 0u) {
+        const double *axes = volume.values + CudaSearchTurnedVolumeAxes;
+        const double turnedX = (x * axes[0] + y * axes[1]) + z * axes[2];
+        const double turnedY = (x * axes[3] + y * axes[4]) + z * axes[5];
+        z = (x * axes[6] + y * axes[7]) + z * axes[8];
+        x = turnedX;
+        y = turnedY;
+    }
+    // The plane is the low bits; CudaSearchEntrySpeed and
+    // CudaSearchTurnedVolume sit above them.
     const std::uint32_t plane = volume.optionFlags & 0xffu;
     if (plane == 0u) return {x, y, z};
     if (plane == 1u) return {x, z, y};

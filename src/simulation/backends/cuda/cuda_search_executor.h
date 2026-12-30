@@ -220,6 +220,10 @@ inline constexpr std::uint32_t CudaSearchMaximumDistanceMotionKeys = 1024u;
 // optionFlags bits beyond each kind's own.
 inline constexpr std::uint32_t CudaSearchVelocityTowardsPoint = 4u;
 inline constexpr std::uint32_t CudaSearchEntrySpeed = 0x100u;
+// CustomVolumeEntry: turned about its origin, its x, y and z axes at
+// values[CudaSearchTurnedVolumeAxes].
+inline constexpr std::uint32_t CudaSearchTurnedVolume = 0x200u;
+inline constexpr std::uint32_t CudaSearchTurnedVolumeAxes = 4u;
 
 struct CudaSearchScriptedObjective {
     std::uint32_t kind = 0u;

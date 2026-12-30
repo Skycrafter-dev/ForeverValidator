@@ -19,6 +19,7 @@ enum class ReplayFileReadError {
     RootBodyDecompressionFailed,
     MissingGhostBuffer,
     MissingInputStream,
+    NoRecordedInputs,
     TooManyInputActions,
     InvalidGhostMetadata,
     InvalidInputHeader,

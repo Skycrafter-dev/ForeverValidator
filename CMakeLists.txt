@@ -1560,6 +1560,17 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-damaged-files
         COMMAND forevervalidator-damaged-file-tests)
 
+    add_executable(forevervalidator-replay-layout-tests
+        tests/replay_layout_tests.cpp)
+    target_include_directories(forevervalidator-replay-layout-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-replay-layout-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-replay-layout-tests)
+    add_test(NAME forevervalidator-replay-layouts
+        COMMAND forevervalidator-replay-layout-tests
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/replays/puzzle.Replay.Gbx")
+
     add_executable(forevervalidator-replay-scene-unresolved-blocks-tests
         tests/replay_scene_unresolved_blocks_tests.cpp)
     target_include_directories(forevervalidator-replay-scene-unresolved-blocks-tests PRIVATE

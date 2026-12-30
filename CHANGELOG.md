@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Read more of the game's own replays: those marked `E` (United's stunt medals),
+  those of game 2.11.4 (United's race medals) and TMr.6 replays with several
+  ghosts, whose inputs can now be read. A replay that holds no inputs says so
+  instead of "could not be decoded".
+
 ## 0.2.5
 
 - Fix CUDA/HIP segmented search returning out-of-order inputs after a winner

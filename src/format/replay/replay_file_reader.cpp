@@ -40,6 +40,8 @@ constexpr Nat32 DeprecatedReplayClassId = 0x2407e000u;
 constexpr Nat32 ReplayEmbeddedChallengeChunk = 0x03093002u;
 constexpr Nat32 ReplayDeprecatedGhostBufferChunk = 0x03093004u;
 constexpr Nat32 ReplayGhostBufferChunk = 0x03093014u;
+constexpr Nat32 ReplayEventsChunk = 0x0309300eu;
+constexpr Nat32 ReplayEmptyChunk = 0x03093011u;
 constexpr Nat32 ReplayPostGhostChunk = 0x03093015u;
 constexpr Nat32 ReplayMaximumBodyChunks = 64u;
 
@@ -177,7 +179,8 @@ ReplayFileReadError DecompressReplayBody(
         file.data[5] != GbxBinary ||
         file.data[6] != GbxUncompressed ||
         file.data[7] != GbxCompressed ||
-        file.data[8] != GbxReference ||
+        (file.data[8] != GbxReference &&
+         file.data[8] != GbxExternalReference) ||
         headerChunkCount > GbxMaximumHeaderChunks ||
         headerSize < 4u || headerSize > file.size ||
         17u > file.size - headerSize) {
@@ -345,6 +348,21 @@ ReplayFileReadError FindReplayRecordSections(
                 return ReplayFileReadError::MissingGhostBuffer;
             }
             offset += 12u + payloadSize;
+            continue;
+        }
+        // Replays of game 2.11.4 (United's campaign medals) have a reference
+        // to events, always null, and a chunk without a body before the ghosts.
+        if (chunkId == ReplayEventsChunk) {
+            Nat32 eventsNode = 0u;
+            if (!replayBody.ReadU32(offset + 4u, &eventsNode) ||
+                eventsNode != NullArchiveNode) {
+                return ReplayFileReadError::MissingGhostBuffer;
+            }
+            offset += 8u;
+            continue;
+        }
+        if (chunkId == ReplayEmptyChunk) {
+            offset += 4u;
             continue;
         }
         return ReplayFileReadError::MissingGhostBuffer;
@@ -1694,6 +1712,8 @@ struct GhostSections {
     InputArchiveLayout input;
     bool hasValidationInputChunk = false;
     bool hasInput = false;
+    // Read to its end, and holds no recorded inputs.
+    bool endsWithoutInputChunk = false;
     std::optional<Bytes> compressedState;
     GhostMetadata metadata;
     ReplayArchiveIdentifier vehicleIdentifier;
@@ -1739,14 +1759,15 @@ bool ReadGhostArchiveHeader(Bytes bytes, GhostArchiveHeader *out) {
         version != DeprecatedReplayGhostVersion ||
         !bytes.ReadU32(8u, &deprecatedArrayVersion) ||
         deprecatedArrayVersion != DeprecatedGhostArrayVersion ||
-        !bytes.ReadU32(12u, &ghostCount) || ghostCount != 1u ||
+        !bytes.ReadU32(12u, &ghostCount) || ghostCount == 0u ||
+        ghostCount > GhostArchiveCountLimit ||
         !bytes.ReadU32(16u, &firstGhostNode) || firstGhostNode != 1u ||
         !bytes.ReadU32(20u, &firstGhostClass) ||
         CMwDeprecated::WrapClassId(firstGhostClass) != GhostClassId) {
         return false;
     }
     out->firstChunkOffset = 24u;
-    out->ghostCount = 1u;
+    out->ghostCount = ghostCount;
     return true;
 }
 
@@ -1932,6 +1953,7 @@ bool ScanGhostNode(
         }
         if (archivedChunkId == ArchiveFacade) {
             if (!out->hasValidationInputChunk) {
+                out->endsWithoutInputChunk = true;
                 return false;
             }
             *outNext = offset + 4u;
@@ -2002,7 +2024,9 @@ ReplayFileReadError ScanGhostArchive(
                     &identifiers,
                     &candidate,
                     &offset)) {
-            return ReplayFileReadError::MissingInputStream;
+            return candidate.endsWithoutInputChunk
+                    ? ReplayFileReadError::NoRecordedInputs
+                    : ReplayFileReadError::MissingInputStream;
         }
         if (ghostIndex == 0u) {
             *out = std::move(candidate);
@@ -2670,6 +2694,7 @@ const char *ReplayFileReadErrorName(ReplayFileReadError error) {
         return "replay body decompression failed";
     case ReplayFileReadError::MissingGhostBuffer: return "missing ghost buffer";
     case ReplayFileReadError::MissingInputStream: return "missing input stream";
+    case ReplayFileReadError::NoRecordedInputs: return "no recorded inputs";
     case ReplayFileReadError::TooManyInputActions: return "too many input actions";
     case ReplayFileReadError::InvalidGhostMetadata: return "invalid ghost metadata";
     case ReplayFileReadError::InvalidInputHeader: return "invalid input header";
