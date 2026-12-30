@@ -303,13 +303,14 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConf
     NoSums sums;
     cdyn::PreCollision<true>(state.body, sums, dt);
     // What the response takes for granted (RespondTogether): that nothing is left of the last contacts, or it is told.
-    bool left = false;
+    bool left = false; std::uint32_t turbos = 0u;
     for (std::uint32_t i = 0u; i < 4u; ++i) {
         const auto &wheel = state.vehicle.wheels.values[i]; const auto &real = wheel.realTime; const GmVec3 &at = wheel.currentPose.translation, &rest = cfacts::Wheel(configuration, i).restSurfacePose.translation, &normal = real.accumulatedContactNormal;
         left = left || real.contactPresent || real.contactMaterial != EPlugSurfaceMaterialId_Concrete || __float_as_uint(real.maxReplacementY) != 0u || (__float_as_uint(normal.x) | __float_as_uint(normal.y) | __float_as_uint(normal.z)) != 0u;
+        turbos |= cresp::TurnsOnTurbo(static_cast<std::uint32_t>(real.contactMaterial)) ? 32u << i : 0u;
         if (at.x != rest.x || at.z != rest.z || at.y != rest.y + -real.damperAbsorb) return false;
     }
-    kept.wheels = left ? 31u : 0u;
+    kept.wheels = left ? 31u | turbos : 0u;
     return true;
 }
 template <typename State>

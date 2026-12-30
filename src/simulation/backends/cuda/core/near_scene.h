@@ -25,7 +25,7 @@ static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
-struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6], low[3][8], high[3][8]; std::uint32_t shape[8]; };  // low, high: the boxes, x y z (y of a wheel from its height)
+struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6], low[3][8], high[3][8], unit[8][4], least[8]; std::uint32_t shape[8]; };  // low, high: the boxes, x y z (y of a wheel from its height); unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
 struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
 // What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
@@ -195,6 +195,14 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         if (s.wheel < 4u) wheels |= 1u << s.wheel;
         car.hot.x[at] = s.center[0]; car.hot.y[at] = s.center[1]; car.hot.z[at] = s.center[2]; car.hot.shape[at] = i;
         for (int k = 0; k < 6; ++k) car.hot.support[at][k] = s.support[k];
+        // The sum over the axes of (axis . p / radius)^2 as the square of (x * 0, y * 1 + z * 2, z * 3): x is alone in it, as is tested below.
+        double xx = 0.0, yy = 0.0, zz = 0.0, yz = 0.0;
+        for (int k = 0; k < 3; ++k) { const double x = double(s.axis[3 * k]) * s.perRadius[k], y = double(s.axis[3 * k + 1]) * s.perRadius[k], z = double(s.axis[3 * k + 2]) * s.perRadius[k]; xx += x * x; yy += y * y; zz += z * z; yz += y * z; }
+        const float *m = s.axis;
+        const double hand = m[0] * (double(m[4]) * m[8] - double(m[5]) * m[7]) - m[1] * (double(m[3]) * m[8] - double(m[5]) * m[6]) + m[2] * (double(m[3]) * m[7] - double(m[4]) * m[6]);
+        float (&unit)[4] = car.hot.unit[at];
+        unit[0] = static_cast<float>(hand < 0.0 ? -std::sqrt(xx) : std::sqrt(xx)); unit[1] = static_cast<float>(std::sqrt(yy)); unit[2] = static_cast<float>(yz / std::sqrt(yy)); unit[3] = static_cast<float>(std::sqrt(zz - yz * yz / yy));
+        car.hot.least[at] = s.perLeast;
     }
     if (wheels != 15u || others != 8u) return false;
     // The sieve asks the four wheels as one ellipsoid with its axis across the car, and the others as turned about that axis alone.

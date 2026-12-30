@@ -90,7 +90,7 @@ struct Lane {
         const auto &w = state.vehicle.wheels.values;
         const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
-        const bool strict = kept.wheels > 15u && nl::OnTurbos(state) != 0u;   // (else the forces left every wheel without a material: none stands on a turbo)
+        const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         GmVec3 lower, upper;
         if (nl::AnyCar && memory.kinds != nullptr) {
             GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
@@ -130,7 +130,9 @@ struct Lane {
         } else {
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
-        search.Publish(mine, pose, wheelY);
+        asm volatile("" ::: "memory");   // (the car's place is read again here rather than kept: it would be stored elsewhere in the meantime)
+        const float itsY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
+        search.Publish(mine, {state.body.current.rotation, state.body.current.position}, itsY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
         room = search.room;

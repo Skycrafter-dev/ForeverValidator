@@ -338,7 +338,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
     const auto late = [&]() { return a.limits.time != 0u && __any_sync(Everyone, SliceTimer() - started >= a.limits.time); };
-    std::uint32_t warp = warps, idle = 0u;
+    std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: this turn is not the warp's first in the round
     for (;;) {
     __threadfence();   // (what this warp wrote is there before another may take its cars)
     __syncwarp();
@@ -352,10 +352,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
             if (turn == UINT32_MAX || (turn >= warps && !more)) break;
             const std::uint32_t one = static_cast<std::uint32_t>((turn + static_cast<std::uint64_t>(a.goesOn[1]) * 0x9e3779b1u) % warps);
-            if (atomicCAS(a.busy + one, 0u, 1u) == 0u) warp = one;
+            if (atomicCAS(a.busy + one, 0u, 1u) == 0u) { warp = one; again = turn >= warps ? 1u : 0u; }
         }
     }
     warp = __shfl_sync(Everyone, warp, 0u);
+    again = __shfl_sync(Everyone, again, 0u);
     __threadfence();
     if (warp >= warps) break;
     // (the record of the car at hand)
@@ -511,8 +512,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             continue;
         }
-        if (waited) {   // (the present kernel had no time for it)
-            a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
+        if (waited) {   // (the present kernel had no time for it. In the round's further turns it is on the list already: twice there, two threads would make its ticks)
+            if (again == 0u) a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
             waits = true;
         }
         if (paused) { slot = a.who[lane]; load(); }
