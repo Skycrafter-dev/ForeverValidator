@@ -45,7 +45,7 @@ public:
         if (!plan.good || plan.pieces.empty() || plan.pieces.size() >= std::size_t{1} << 23) return false;
         std::size_t available = 0u, total = 0u;
         if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
-        limit = std::min(MostBytes, CardFreeMemory(available) / 8u);
+        limit = std::min(static_cast<std::size_t>(Said("FOREVERVALIDATOR_CORE_MAP_MB", MostBytes >> 20) * 1048576.0), CardFreeMemory(available) / 8u);
         const std::size_t count = plan.pieces.size(), places = Places();
         if (!pieces.Allocate(count) || !flat.Allocate(count + 1u) || !named.Allocate(2u * count + 2u) || !faces.Allocate(2u * count + 2u) || !bricks.Allocate(places) || !used.Allocate(2u) || !wanted.Allocate(1u + nearlist::WantedMost) || !slots.Allocate(std::size_t{1} << 17) ||
             !others.Allocate(std::size_t{Batch} * nearlist::CellsOfBlock) || !wantedNow.Allocate(Batch) || !candidatesNow.Allocate(std::size_t{Batch} * nearlist::MostCandidates)) return false;
@@ -73,29 +73,30 @@ public:
         for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const float v = a == 0 ? at.x : a == 1 ? at.y : at.z; if (!(v > t.origin[a] + 20.0f && v < t.origin[a] + nearlist::BlockSize * static_cast<float>(t.size[a]) - 20.0f)) return false; }
         return true;
     }
-    // The blocks that such a run goes through.
+    // The blocks round such a run, before the first launch: those that it goes through itself, and 'Rings' more to its sides where the attempts have had time to leave it (one ring in two seconds).
     bool Fill(const std::vector<GmVec3> &path) {
-        const nearlist::MapTable &t = plan.maker.table;
-        std::vector<std::uint32_t> places;
+        run.clear();
         for (std::size_t i = 0u; i < path.size(); ++i) for (std::uint32_t between = 0u; between < 4u; ++between) {
             const GmVec3 &from = path[i], &to = path[std::min(i + 1u, path.size() - 1u)]; const float part = 0.25f * static_cast<float>(between);
-            const float v[3] = {from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, from.z + (to.z - from.z) * part};
-            for (std::uint32_t side = 0u; side < 8u; ++side) {
-                std::uint32_t at[3]; bool in = true;
-                for (std::uint32_t a = 0u; a < 3u; ++a) { const float place = std::floor((v[a] - t.origin[a]) / nearlist::BlockSize - 0.5f) + static_cast<float>(side >> a & 1u); in = in && place > 0.0f && place + 1.0f < static_cast<float>(t.size[a]); at[a] = in ? static_cast<std::uint32_t>(place) : 0u; }
-                if (in) places.push_back(at[0] + t.size[0] * (at[1] + t.size[1] * at[2]));
-            }
+            run.push_back({from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part, from.z + (to.z - from.z) * part});
+            if (i + 1u == path.size()) break;
         }
-        if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+        FillRun();
         return error == cudaSuccess;
     }
     // Another session has it now.
     bool Begin() {
         for (Poll &poll : polls) poll.waits = false;
         Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
+        asked = renewals = launches = renewedAt = 0u; exhausted = false;
         if (full) Clear(); else Forget();   // (asked for by the last session, and nobody answered)
         return error == cudaSuccess;
     }
+
+    // How it is filled (for measurements: other numbers).
+    static double Said(const char *name, double usual) { const char *const said = std::getenv(name); return said != nullptr ? std::atof(said) : usual; }
+    static double Ahead() { static const double metres = Said("FOREVERVALIDATOR_CORE_MAP_AHEAD", 48.0); return metres; }
+    static double Rings() { static const double rings = Said("FOREVERVALIDATOR_CORE_MAP_RINGS", 1.0); return rings; }
 
     // Before a launch: the blocks that cars asked for in the ones that are over. False: something failed, the table is not to be used any more.
     bool Fill() {
@@ -104,16 +105,24 @@ public:
             if (!poll.waits || cudaEventQuery(poll.done.Get()) != cudaSuccess) continue;
             poll.waits = false;
             const std::uint32_t *const words = poll.words.Get(); const std::uint32_t count = words[0];
-            if (count == 0u || full) continue;
-            Fill(words + 1u, std::min(count, nearlist::WantedMost));
-            if (count > nearlist::WantedMost) Forget();
+            ++launches;
+            if (count == 0u) continue;
+            const std::vector<std::uint32_t> now = AndAhead(words + 1u, std::min(count, nearlist::WantedMost));
+            asked += std::min(count, nearlist::WantedMost);
+            Fill(now.data(), static_cast<std::uint32_t>(now.size()));
+            // No room for more: what is there now may be of places that nobody goes to any more. All goes out, and what the run and the cars at hand want comes in again.
+            // Should that be too much as well, it happens again after a few launches: then this search is none for the table.
+            if (full && !exhausted) {
+                exhausted = renewals != 0u && launches - renewedAt < 16u; renewedAt = launches; ++renewals;
+                if (!exhausted) { Clear(); FillRun(); Fill(now.data(), static_cast<std::uint32_t>(now.size())); }
+            } else if (count > nearlist::WantedMost) Forget();
         }
         return error == cudaSuccess;
     }
     // After one: what was asked for comes to the host.
     void Ask() {
         Poll &poll = polls[nextPoll];
-        if (full || poll.waits) return;
+        if (exhausted || poll.waits) return;
         Do(cudaMemcpyAsync(poll.words.Get(), wanted.Get(), (1u + nearlist::WantedMost) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
         Do(cudaMemsetAsync(wanted.Get(), 0, sizeof(std::uint32_t)));
         Do(cudaEventRecord(poll.done.Get()));
@@ -132,6 +141,11 @@ public:
     std::size_t Bytes() const { return fixed + lists.HeldBytes() + bodyLists.HeldBytes() + boxes.HeldBytes() + wheelCells.HeldBytes() + bodyCells.HeldBytes(); }
     double Milliseconds() const { return milliseconds; }
     bool Full() const { return full; }
+    // (it was full again soon after it had been made anew)
+    bool Exhausted() const { return exhausted; }
+    std::uint32_t Asked() const { return asked; }       // blocks that cars had to ask for
+    std::uint32_t Renewals() const { return renewals; }
+    std::array<double, 4> Parts() const { return {fixed / 1048576.0, (wheelCells.HeldBytes() + bodyCells.HeldBytes()) / 1048576.0, lists.HeldBytes() / 1048576.0, (bodyLists.HeldBytes() + boxes.HeldBytes()) / 1048576.0}; }
 
 private:
     struct Poll { PinnedWords words; Event done; bool waits = false; };
@@ -151,7 +165,9 @@ private:
     std::array<Poll, Polls> polls;
     std::uint32_t nextPoll = 0u, made = nearlist::FirstBlock, empty = 0u, nobody = 0u, usedNow[2] = {};
     std::vector<bool> there;
-    bool full = false;
+    std::vector<GmVec3> run;   // the baseline's places, close to each other
+    bool full = false, exhausted = false;
+    std::uint32_t asked = 0u, renewals = 0u, launches = 0u, renewedAt = 0u;
     cudaError_t error = cudaSuccess;
     double milliseconds = 0.0;
 
@@ -177,7 +193,47 @@ private:
     template <typename T>
     bool Room(DeviceAllocation<T> &memory, std::size_t count, std::size_t keeps, std::size_t most) {
         if (count <= memory.Count()) return true;
-        return count <= most && (Enlarge(memory, std::min(most, std::max(count, 2u * memory.Count())), keeps) || Enlarge(memory, count, keeps));
+        return count <= most && (Enlarge(memory, std::min(most, std::max(count, memory.Count() + std::max(memory.Count() / 4u, std::size_t{FirstRoom} * 1024u / sizeof(T)))), keeps) || Enlarge(memory, count, keeps));
+    }
+
+    // The blocks round a place, 'rings' wide, to the end of a list.
+    void Round(const GmVec3 &v, float rings, std::vector<std::uint32_t> &places) const {
+        const nearlist::MapTable &t = plan.maker.table; const float its[3] = {v.x, v.y, v.z};
+        std::uint32_t low[3], high[3];
+        for (std::uint32_t a = 0u; a < 3u; ++a) {
+            const float at = (its[a] - t.origin[a]) / nearlist::BlockSize, wide = 0.5f + (a == 1u ? std::min(rings, 1.0f) : rings), l = std::floor(at - wide), h = std::floor(at + wide);
+            if (!(l > 0.0f) || !(h + 1.0f < static_cast<float>(t.size[a]))) return;
+            low[a] = static_cast<std::uint32_t>(l); high[a] = static_cast<std::uint32_t>(h);
+        }
+        for (std::uint32_t z = low[2]; z <= high[2]; ++z) for (std::uint32_t y = low[1]; y <= high[1]; ++y) for (std::uint32_t x = low[0]; x <= high[0]; ++x) places.push_back(x + t.size[0] * (y + t.size[1] * z));
+    }
+    void FillRun() {
+        std::vector<std::uint32_t> places;
+        for (const float rings : {0.0f, 1.0f, 2.0f, 3.0f}) {   // (what is nearest first)
+            if (rings > static_cast<float>(Rings())) break;
+            for (std::size_t i = 0u; i < run.size(); ++i) if (rings == 0.0f || i > 32u * static_cast<std::size_t>(rings)) Round(run[i], rings, places);
+        }
+        if (!full) Fill(places.data(), static_cast<std::uint32_t>(places.size()));
+    }
+    // The blocks that cars ask for, and those as far beside the run for the next stretch of it: the attempts go about as the run does, and a car that stood at every block of four metres would get nowhere.
+    std::vector<std::uint32_t> AndAhead(const std::uint32_t *places, std::uint32_t count) const {
+        std::vector<std::uint32_t> all(places, places + count);
+        if (run.size() < 2u || !(Ahead() > 0.0)) return all;
+        const nearlist::MapTable &t = plan.maker.table;
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            const std::uint32_t x = places[i] % t.size[0], y = places[i] / t.size[0] % t.size[1], z = places[i] / t.size[0] / t.size[1];
+            const GmVec3 at{t.origin[0] + nearlist::BlockSize * (static_cast<float>(x) + 0.5f), t.origin[1] + nearlist::BlockSize * (static_cast<float>(y) + 0.5f), t.origin[2] + nearlist::BlockSize * (static_cast<float>(z) + 0.5f)};
+            const auto far = [&](const GmVec3 &a, const GmVec3 &b) { const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z; return dx * dx + dy * dy + dz * dz; };
+            std::size_t next = 0u; float least = 1.0e30f;
+            for (std::size_t k = 0u; k < run.size(); ++k) if (const float d = far(run[k], at); d < least) { least = d; next = k; }
+            const GmVec3 aside{at.x - run[next].x, at.y - run[next].y, at.z - run[next].z};
+            double gone = 0.0;
+            for (std::size_t k = next + 1u; k < run.size() && gone < Ahead(); ++k) {
+                gone += std::sqrt(static_cast<double>(far(run[k], run[k - 1u])));
+                Round({run[k].x + aside.x, run[k].y + aside.y, run[k].z + aside.z}, -0.5f, all);
+            }
+        }
+        return all;
     }
 
     void Fill(const std::uint32_t *places, std::uint32_t count) {
