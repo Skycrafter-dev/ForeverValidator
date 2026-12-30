@@ -19,9 +19,14 @@ constexpr bool AnyCar = true;
 constexpr bool AnyCar = false;
 #endif
 constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0x07ffffffu, SiteShift = 27u;   // (a region's number, below 32, above a surface's)
-// Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh, and in 'surface' the other half of a flat piece (PairUp) or NoNode; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
+// Eight boxes. child: a node; in a mesh's tree LeafBit | a Piece's number, counted from where the nodes begin, too; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
 struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
 static_assert(sizeof(Node) == 256u);
+// What the sieve wants of a triangle, or of two in one plane (PairUp), in the mesh's space: the corners 0, 1, 2 and 0, 2, 3 (of one alone the last is the first), the cells of both (second: NoNode for none), and what does not change with the
+// place, two numbers in a word (upper halves of floats, rounded up): thin: how far the triangle's normal turns by rounding, by its far end, and by its corners; bends: how far the second one's normal is from the first one's, and the mesh's own from both.
+// They are among the nodes, four in the place of one, behind the tree that they belong to.
+struct alignas(16) Piece { GmVec3 corners[4]; std::uint32_t cell, second, thin, bends; };
+static_assert(sizeof(Piece) == 64u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
@@ -78,6 +83,38 @@ inline std::uint32_t Build(std::vector<Item> &items, std::size_t from, std::size
     }
     nodes[at] = node;
     return at;
+}
+inline Piece MakePiece(const CudaSceneMeshLeaf *leaves, const CudaSceneMeshLeafNormal *normals, std::uint32_t normalCount, std::uint32_t cell, std::uint32_t partner) {
+    const bool two = partner != NoNode;
+    const std::uint32_t second = two ? partner & NoSurface : NoNode;
+    Piece piece;
+    double tilt = 0.0, sides = 0.0, unit[2][3] = {}, off = 0.0;
+    const auto look = [&](const GmVec3 &p, const GmVec3 &q, const GmVec3 &r, double (&n)[3]) {
+        const double a[3] = {double(q.x) - p.x, double(q.y) - p.y, double(q.z) - p.z}, b[3] = {double(r.x) - p.x, double(r.y) - p.y, double(r.z) - p.z};
+        const double c[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}, size = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        const double l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), m = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        const double per = size > 1.0e-12 ? 1.0 / size : 1.0e30;
+        for (int k = 0; k < 3; ++k) n[k] = c[k] * per;
+        tilt = std::max(tilt, l * m * per); sides = std::max(sides, 2.0 * (l + m) * per);
+    };
+    for (std::uint32_t half = 0u; half < (two ? 2u : 1u); ++half) {
+        const std::uint32_t its = half == 0u ? cell : second;
+        const GmVec3 *const v = leaves[its].vertices;
+        const std::uint32_t begins = !two ? 0u : half == 0u ? ((partner >> 27u & 3u) + 1u) % 3u : partner >> 29u & 3u;
+        if (half == 0u) { for (std::uint32_t k = 0u; k < 4u; ++k) piece.corners[k] = v[(begins + k) % 3u]; if (two) look(piece.corners[0], piece.corners[1], piece.corners[2], unit[0]); }
+        else piece.corners[3] = v[(begins + 2u) % 3u];
+        look(v[0], v[1], v[2], unit[half]);
+        if (its < normalCount) { const GmVec3 &n = normals[its].normal; off = std::max(off, std::fabs(n.x - unit[half][0]) + std::fabs(n.y - unit[half][1]) + std::fabs(n.z - unit[half][2])); }
+        else off = 1.0e30;
+    }
+    const double bend = two ? std::fabs(unit[0][0] - unit[1][0]) + std::fabs(unit[0][1] - unit[1][1]) + std::fabs(unit[0][2] - unit[1][2]) : 0.0;
+    const auto halves = [](double a, double b) {   // (1.001: what the rotation's own rounding does to the lengths; 1.75: the root of 3, of a sum of parts after a rotation)
+        std::uint32_t word = 0u;
+        for (const double v : {a, b}) { const float f = v < 1.0e30 ? static_cast<float>(v) : 1.0e30f; std::uint32_t bits; std::memcpy(&bits, &f, 4u); word = word << 16u | (bits + 0xffffu) >> 16u; }
+        return word;
+    };
+    piece.cell = cell; piece.second = second; piece.thin = halves(tilt * 1.001, sides * 1.001); piece.bends = halves(bend * 1.75 + (two ? 1.0e-6 : 0.0), off * 1.75 + 1.0e-6);
+    return piece;
 }
 inline Item Boxed(const GmBoxAligned &b, std::uint32_t child, std::uint32_t surface) {
     Item r; const float *c = &b.center.x, *h = &b.halfExtents.x;
@@ -137,6 +174,7 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
     const auto *cells = reinterpret_cast<const CudaSceneMeshCell *>(base + h.meshCells.offset);
     const auto *leaves = reinterpret_cast<const CudaSceneMeshLeaf *>(base + h.meshLeaves.offset);
     const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+    const auto *normals = reinterpret_cast<const CudaSceneMeshLeafNormal *>(base + h.meshLeafNormals.offset);
     if (h.meshCells.count >= 1u << 27u) return bad("too many triangles");
     if (h.movers.count != 0u) return bad("moving blocks");
     if (h.surfaces.count >= NoSurface) return bad("too many surfaces");
@@ -165,14 +203,28 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
                 std::vector<Item> items;
                 const std::vector<std::uint32_t> partner = PairUp(leaves, cells, s.firstOctreeCell, s.octreeCellCount);
                 for (std::uint32_t k = 0u; k < s.octreeCellCount; ++k) if (cells[s.firstOctreeCell + k].hasTriangle && partner[k] != Taken) {
-                    Item item = Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | (s.firstOctreeCell + k), partner[k]);
+                    Item item = Boxed(cells[s.firstOctreeCell + k].bounds, LeafBit | k, NoSurface);
                     if (partner[k] != NoNode) {
                         const Item other = Boxed(cells[partner[k] & NoSurface].bounds, 0u, 0u);
                         for (int a = 0; a < 3; ++a) { item.low[a] = std::min(item.low[a], other.low[a]); item.high[a] = std::max(item.high[a], other.high[a]); }
                     }
                     items.push_back(item);
                 }
+                const std::size_t from = out.nodes.size();
                 found = roots.emplace(s.firstOctreeCell, items.empty() ? NoNode : Build(items, 0u, items.size(), out.nodes)).first;
+                // The pieces in the tree's order, four in a node's place.
+                const std::size_t to = out.nodes.size();
+                std::uint32_t number = static_cast<std::uint32_t>(to) * 4u;
+                if (to >= 1u << 29u) return bad("too many triangles");
+                for (std::size_t n = from; n < to; ++n) for (int k = 0; k < 8; ++k) {
+                    const std::uint32_t child = out.nodes[n].child[k];
+                    if (child == NoNode || (child & LeafBit) == 0u) continue;
+                    const std::uint32_t own = child & ~LeafBit;
+                    const Piece piece = MakePiece(leaves, normals, h.meshLeafNormals.count, s.firstOctreeCell + own, partner[own]);
+                    if (number % 4u == 0u) { out.nodes.emplace_back(); std::memset(static_cast<void *>(&out.nodes.back()), 0, sizeof(Node)); }
+                    std::memcpy(reinterpret_cast<std::byte *>(&out.nodes.back()) + number % 4u * sizeof(Piece), &piece, sizeof piece);
+                    out.nodes[n].child[k] = LeafBit | number++;
+                }
             }
             if (found->second != NoNode) top.push_back(Boxed(cell.bounds, found->second, cell.surfaceIndex));
         }
