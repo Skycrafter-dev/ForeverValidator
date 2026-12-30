@@ -32,6 +32,7 @@ struct NearMemory {
     nl::Back *back;   // one for each block that runs at once
     const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
     const CudaPackedStaticConfigurationHeader *whole = nullptr;
+    const nl::Kind *kinds = nullptr;   // (null: the car has the same shapes in all of its sets of numbers)
 };
 
 struct NoLook {
@@ -83,7 +84,7 @@ struct Lane {
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
-    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn, float ticksMs) {
+    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn) {
         const std::uint32_t thread = threadIdx.x;
         nl::Back *const back = memory.back + blockIdx.x;
         const auto &w = state.vehicle.wheels.values;
@@ -91,7 +92,13 @@ struct Lane {
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         GmVec3 lower, upper;
-        nl::CarBox(car, pose, wheelY, lower, upper);
+        if (nl::AnyCar && memory.kinds != nullptr) {
+            GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
+            nl::KindBox(memory.kinds[state.raceClips.setup], where, heights, its[0], its[1]);
+            lower = its[0]; upper = its[1];
+        } else {
+            nl::CarBox(car, pose, wheelY, lower, upper);
+        }
         const bool within = lower.x >= mine.lower.x && lower.y >= mine.lower.y && lower.z >= mine.lower.z && upper.x <= mine.upper.x && upper.y <= mine.upper.y && upper.z <= mine.upper.z;
         bool later = false;
         if (__any_sync(0xffffffffu, turn && !within)) {
@@ -100,6 +107,7 @@ struct Lane {
             // need it now; then half as many cars, those first that were held before, and so on.
             const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held), others = __ballot_sync(0xffffffffu, turn && !held), below = (1u << thread) - 1u;
             const std::uint32_t rank = held ? __popc(before & below) : __popc(before) + __popc(others & below);
+            const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
             std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
             for (;; ++attempt) {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
@@ -116,6 +124,11 @@ struct Lane {
             mine = fresh;
         }
         const bool listed = turn && mine.count != nl::NoList;
+        bool room;
+        if (nl::AnyCar && memory.kinds != nullptr) {
+            const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
+            room = nl::RunKinds(scene, car, memory.kinds, memory.scene.ground, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
+        } else {
         nl::Search search{scene, car, memory.scene.ground, block, back, thread, (1u << thread) - 1u};
         if constexpr (nl::AnyCar) search.any = memory.any;
         asm volatile("" ::: "memory");   // (the car's place is read again here rather than kept: it would be stored elsewhere in the meantime)
@@ -123,11 +136,13 @@ struct Lane {
         search.Publish(mine, {state.body.current.rotation, state.body.current.position}, itsY);
         __syncthreads();
         search.Run(mine, turn, pose, wheelY, lower, upper);
+        room = search.room;
+        }
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
-        const std::uint32_t count = listed && search.room ? ordered : nl::NoList;
+        const std::uint32_t count = listed && room ? ordered : nl::NoList;
         held = later;
         if (later) return Later;
-        if (turn && count == nl::NoList) why = !listed ? NoListHere : !search.room ? NoRoomHere : UnknownOrder;
+        if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
         return count;
     }
 
@@ -187,7 +202,7 @@ struct Lane {
             }
         }
         __syncthreads();
-        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u, static_cast<float>(state.world.schemePeriodMs));
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
         const bool answers = left != 0u && !held;
         nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};

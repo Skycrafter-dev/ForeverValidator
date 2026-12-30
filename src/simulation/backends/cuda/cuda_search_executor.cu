@@ -938,67 +938,124 @@ public:
                 static_cast<std::uint32_t>(candidateId),
                 static_cast<std::uint32_t>(candidateId >> 32u),
                 passIndex};
-        // std::seed_seq's generate() for 624 words, each a step from word
-        // k: it changes words k + 306, k + 317 and k. The last of these is
-        // the first one of 11 steps later, so the 11 on the way are kept
-        // in registers, and what no step has changed yet is known: a third
-        // of the memory traffic of doing it as written.
+        // std::seed_seq's generate() for 624 words: in each of its two
+        // passes a step from word k changes the words k + 306, k + 317 and
+        // k. Only what the last of the three gets is stored, once a step:
+        // it tells the other two as well, so every word is made from what
+        // was stored 306, 317, 318 and 11 steps before. What a loop has
+        // read or made in its last 13 steps stays in registers (unrolled
+        // by 13 these are never moved). A half of the memory traffic of
+        // keeping the words themselves.
         constexpr std::uint32_t n = 624u;
-        constexpr std::uint32_t p = 306u;
-        constexpr std::uint32_t q = 317u;
-        constexpr std::uint32_t ways = q - p;
         constexpr std::uint32_t unchanged = 0x8b8b8b8bu;
-        std::uint32_t way[ways];
-        for (std::uint32_t index = 0u; index < ways; ++index) {
-            way[index] = unchanged;
-        }
-        const auto shift = [&](std::uint32_t last) {
-            for (std::uint32_t index = 0u; index + 1u < ways; ++index) {
-                way[index] = way[index + 1u];
-            }
-            way[ways - 1u] = last;
+        // (what was made in step k - 13 ... k - 1, and what is stored for
+        // 13 neighbouring words)
+        std::uint32_t made[13], kept[13];
+        const auto mixed = [](std::uint32_t value) {
+            return value ^ (value >> 27u);
         };
-        // (step 0, whose argument is 0 as its three words are equal and
-        // cancel to one of them: 0x8b8b8b8b mixed gives 1371501266)
+        const auto push = [](std::uint32_t (&window)[13], std::uint32_t last) {
+#pragma unroll
+            for (std::uint32_t index = 0u; index < 12u; ++index) {
+                window[index] = window[index + 1u];
+            }
+            window[12] = last;
+        };
+#pragma unroll
+        for (std::uint32_t index = 0u; index < 13u; ++index) {
+            made[index] = 0u;
+            kept[index] = 0u;
+        }
+        // The first pass. (Step 0, whose argument is 0 as its three words
+        // are equal and cancel to one of them: 0x8b8b8b8b mixed gives
+        // 1371501266.)
         std::uint32_t previous = 1371501266u + 4u;
-        State(p) = way[0u] + 1371501266u;
-        shift(unchanged + previous);
         State(0u) = previous;
-        for (std::uint32_t k = 1u; k < n; ++k) {
-            const std::uint32_t kp = k + p < n ? k + p : k + p - n;
-            const std::uint32_t kq = k + q < n ? k + q : k + q - n;
-            const std::uint32_t own = k < p ? unchanged : State(k);
-            const std::uint32_t argument = own ^ way[0u] ^ previous;
-            const std::uint32_t r1 =
-                    1664525u * (argument ^ (argument >> 27u));
-            const std::uint32_t r2 =
-                    r1 + k + (k <= 4u ? seeds[k - 1u] : 0u);
-            State(kp) = way[0u] + r1;
-            shift((k + q < n ? unchanged : State(kq)) + r2);
-            State(k) = r2;
-            previous = r2;
+        push(made, previous);
+#pragma unroll 13
+        for (std::uint32_t k = 1u; k < 306u; ++k) {
+            // (made[2] is 0 before the 11th step)
+            previous = 1664525u * mixed(unchanged ^ (unchanged + made[2]) ^ previous) +
+                       k + (k <= 4u ? seeds[k - 1u] : 0u);
+            State(k) = previous;
+            push(made, previous);
         }
-        for (std::uint32_t k = 0u; k < n; ++k) {
-            const std::uint32_t kp = k + p < n ? k + p : k + p - n;
-            const std::uint32_t kq = k + q < n ? k + q : k + q - n;
-            const std::uint32_t argument = State(k) + way[0u] + previous;
-            const std::uint32_t r3 =
-                    1566083941u * (argument ^ (argument >> 27u));
-            const std::uint32_t r4 = r3 - k;
-            State(kp) = way[0u] ^ r3;
-            shift(State(kq) ^ r4);
-            State(k) = r4;
-            previous = r4;
+#pragma unroll 1
+        for (std::uint32_t k = 306u; k < 318u; ++k) {
+            const std::uint32_t from = k - 306u;
+            push(kept, State(from));
+            const std::uint32_t own =
+                    unchanged + kept[12] - from -
+                    (from == 0u ? 4u : from <= 4u ? seeds[from - 1u] : 0u) +
+                    kept[1];
+            previous = 1664525u * mixed(own ^ (unchanged + made[2]) ^ previous) + k;
+            State(k) = previous;
+            push(made, previous);
         }
-        for (std::uint32_t index = 0u; index < ways; ++index) {
-            State(p + index) = way[index];
+#pragma unroll 13
+        for (std::uint32_t k = 318u; k < n; ++k) {
+            const std::uint32_t from = k - 306u;
+            push(kept, State(from));
+            const std::uint32_t own = unchanged + kept[12] - from + kept[1];
+            previous = 1664525u * mixed(own ^ (kept[0] + made[2]) ^ previous) + k;
+            State(k) = previous;
+            push(made, previous);
         }
+        // The second one. (kept: the words k + 306 ... k + 318)
+#pragma unroll
+        for (std::uint32_t index = 0u; index < 13u; ++index) {
+            made[index] = 0u;
+        }
+#pragma unroll 1
+        for (std::uint32_t index = 306u; index < 318u; ++index) {
+            push(kept, State(index));
+        }
+#pragma unroll 13
+        for (std::uint32_t k = 0u; k < 306u; ++k) {
+            push(kept, State(k + 318u));
+            const std::uint32_t own =
+                    State(k) + (kept[12] - (k + 318u)) + kept[1];
+            const std::uint32_t other =
+                    (kept[0] + (k < 11u ? State(k + 613u) : 0u)) ^ made[2];
+            previous = 1566083941u * mixed(own + other + previous) - k;
+            State(k) = previous;
+            push(made, previous);
+        }
+#pragma unroll 1
+        for (std::uint32_t k = 306u; k < 318u; ++k) {
+            push(kept, State(k - 306u));
+            const std::uint32_t own =
+                    (State(k) + (k < 317u ? State(k + 307u) : 0u)) ^
+                    (kept[12] + (k - 306u)) ^ (k < 317u ? 0u : kept[1]);
+            previous = 1566083941u * mixed(own + (State(k + 306u) ^ made[2]) + previous) - k;
+            State(k) = previous;
+            push(made, previous);
+        }
+#pragma unroll 13
+        for (std::uint32_t k = 318u; k < Ahead; ++k) {
+            push(kept, State(k - 306u));
+            const std::uint32_t own =
+                    State(k) ^ (kept[12] + (k - 306u)) ^ kept[1];
+            previous = 1566083941u *
+                               mixed(own + (kept[0] ^ made[2]) + previous) -
+                       k;
+            State(k) = previous;
+            push(made, previous);
+        }
+        // (a number takes the word 397 later: the steps after the first 16
+        // numbers' are done if more are asked for)
+        made_ = Ahead;
         cursor_ = 0u;
+        seeded_ = true;
+        ahead_ = Seeded(0u);
     }
 
     __device__ std::uint32_t Next() {
         // (each word is renewed when it is taken: few are)
-        if (cursor_ >= 624u) cursor_ = 0u;
+        if (cursor_ >= 624u) {
+            cursor_ = 0u;
+            seeded_ = false;
+        }
         std::uint32_t value = Renew(cursor_++);
         value ^= value >> 11u;
         value ^= (value << 7u) & 0x9d2c5680u;
@@ -1099,10 +1156,36 @@ private:
                 static_cast<std::uint64_t>(index) * stride_ + slot_];
     }
 
+    static constexpr std::uint32_t Ahead = 397u + 16u;
+
+    // A word that Seed has made: what the steps after its own did to it is not
+    // stored with it.
+    __device__ std::uint32_t Seeded(std::uint32_t index) {
+        std::uint32_t value = State(index);
+        if (index < 317u) value ^= State(index + 307u);
+        if (index < 306u) value ^= State(index + 318u) + (index + 318u);
+        return value;
+    }
+
+    // A step of the second pass, from the 318th on.
+    __device__ __noinline__ void Extend() {
+        const std::uint32_t k = made_++;
+        const std::uint32_t own = State(k) ^ (State(k - 306u) + (k - 306u)) ^
+                                  State(k - 317u);
+        const std::uint32_t argument =
+                own + (State(k - 318u) ^ State(k - 11u)) + State(k - 1u);
+        State(k) = 1566083941u * (argument ^ (argument >> 27u)) - k;
+    }
+
+    // (ahead_: the word at index as it was before)
     __device__ std::uint32_t Renew(std::uint32_t index) {
+        if (seeded_ && index < 227u && index + 397u >= made_) Extend();
+        const std::uint32_t old = ahead_;
+        ahead_ = index == 623u ? State(0u)
+                 : seeded_     ? Seeded(index + 1u)
+                               : State(index + 1u);
         const std::uint32_t value =
-                (State(index) & 0x80000000u) |
-                (State(index < 623u ? index + 1u : 0u) & 0x7fffffffu);
+                (old & 0x80000000u) | (ahead_ & 0x7fffffffu);
         const std::uint32_t renewed =
                 State(index < 227u ? index + 397u : index - 227u) ^
                 (value >> 1u) ^ ((value & 1u) ? 0x9908b0dfu : 0u);
@@ -1114,6 +1197,9 @@ private:
     std::uint32_t slot_ = 0u;
     std::uint32_t stride_ = 0u;
     std::uint32_t cursor_ = 624u;
+    std::uint32_t ahead_ = 0u;
+    std::uint32_t made_ = 0u;
+    bool seeded_ = false;
 };
 
 __device__ void ShuffleIndices(std::uint32_t *indices,
@@ -6994,7 +7080,9 @@ struct CudaSearchExecutor::Impl {
                 : static_cast<std::uint32_t>(experimental::TemporalHistory::Bytes(programs.temporalScalarCount) /
                                              sizeof(std::uint64_t));
     }
-    TemporalBuffers TemporalView() const { return {temporalHistories.Get(), TemporalWords()}; }
+    // (two for each candidate: the core keeps the one of its record too)
+    std::uint32_t TemporalStride() const { return 2u * TemporalWords(); }
+    TemporalBuffers TemporalView() const { return {temporalHistories.Get(), TemporalStride()}; }
     // The global best as it was before a batch, for running it again.
     DeviceAllocation<std::byte> globalBestBackup;
     DeviceAllocation<CudaSearchConditionInstruction> condition;
@@ -7077,6 +7165,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
+    DeviceAllocation<nearlist::Kind> coreKinds;     // (with race clips that change the car's shapes)
     std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
@@ -7119,10 +7208,9 @@ struct CudaSearchExecutor::Impl {
             if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        if (TemporalWords() != 0u) return refuse("a history of states");
         coreWide = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
-                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive;
+                packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
@@ -7147,14 +7235,19 @@ struct CudaSearchExecutor::Impl {
         std::memcpy(coreConstants->configuration, car.data(), std::min(kept, CoreConstants::Room));
         nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
         if (!nearlist::MakeCar(car.data(), coreConstants->car, any)) return refuse("the car");
-        // (the cars that race clips put in its place have to look the same to the contacts)
-        for (std::uint32_t setup = 1u; setup < packed.raceClips.setupCount; ++setup) {
-            const auto other = std::make_unique<std::pair<nearlist::Car, nearlist::AnyShapes>>(), first = std::make_unique<std::pair<nearlist::Car, nearlist::AnyShapes>>();
-            if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, other->first, &other->second) ||
-                !nearlist::MakeCar(car.data(), first->first, &first->second) || std::memcmp(&other->first, &first->first, sizeof(nearlist::Car)) != 0 ||
-                std::memcmp(&other->second, &first->second, sizeof(nearlist::AnyShapes)) != 0) {
-                return refuse("clips that change the car's shapes");
-            }
+        // The cars that race clips put in its place, if they do not look the same to the contacts. (The lists are made for the largest.)
+        std::vector<nearlist::Kind> kinds;
+        for (std::uint32_t setup = 0u; setup < packed.raceClips.setupCount; ++setup) {
+            kinds.emplace_back();
+            std::memset(static_cast<void *>(&kinds.back()), 0, sizeof(nearlist::Kind));
+            nearlist::Car &its = kinds.back().car, &usual = coreConstants->car;
+            if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, its, &kinds.back().any)) return refuse("a car of the clips");
+            for (std::uint32_t i = 0u; i < 8u; ++i) if (its.shape[i].wheel != usual.shape[i].wheel || its.shape[i].material != usual.shape[i].material) return refuse("clips that put the wheels elsewhere among the car's shapes");
+            usual.reach = std::max(usual.reach, its.reach); usual.flatness = std::max(usual.flatness, its.flatness);
+        }
+        if (std::all_of(kinds.begin(), kinds.end(), [&](const nearlist::Kind &one) { return std::memcmp(&one, &kinds[0], sizeof one) == 0; }) || kinds.size() > 65535u) {
+            if (kinds.size() > 65535u) return refuse("clips with too many cars");
+            kinds.clear();
         }
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
@@ -7167,14 +7260,15 @@ struct CudaSearchExecutor::Impl {
         if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
-        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) ||
+        if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) || !coreKinds.Allocate(kinds.size()) ||
             !coreNear.Allocate(CoreBlocks(UINT32_MAX)) || !AllocateCoreCars(configuration.maximumBatchSize, coreCold, coreRecords, carOrder) ||
             cudaMemcpy(coreNodes.Get(), built.nodes.data(), coreNodes.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreOrder.Get(), built.order.data(), coreOrder.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(coreGround.Get(), built.ground.data(), coreGround.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            (!kinds.empty() && cudaMemcpy(coreKinds.Get(), kinds.data(), coreKinds.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess) ||
             (!drives.empty() && cudaMemcpy(coreDrives.Get(), drives.data(), coreDrives.Bytes(), cudaMemcpyHostToDevice) != cudaSuccess)) {
             static_cast<void>(cudaGetLastError());
-            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
+            coreNodes.Reset(); coreOrder.Reset(); coreGround.Reset(); coreDrives.Reset(); coreKinds.Reset(); coreNear.Reset(); coreCold.Reset(); coreRecords.Reset(); carOrder.Reset();
             return refuse("memory");
         }
         usesCore = true;
@@ -7292,6 +7386,7 @@ struct CudaSearchExecutor::Impl {
         ADD_BYTES(coreOrder);
         ADD_BYTES(coreGround);
         ADD_BYTES(coreDrives);
+        ADD_BYTES(coreKinds);
         ADD_BYTES(coreNear);
         ADD_BYTES(coreCold);
         ADD_BYTES(coreRecords);
@@ -7914,7 +8009,7 @@ struct CudaSearchExecutor::Impl {
             !nextPoolLanes.Allocate(4u * static_cast<std::size_t>(lanes)) ||
             !nextSimulationResume.Allocate(
                     newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
-            !nextTemporalHistories.Allocate(candidates * TemporalWords()) ||
+            !nextTemporalHistories.Allocate(candidates * TemporalStride()) ||
             !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
             static_cast<void>(cudaGetLastError());
             if (diagnostic != nullptr) {
@@ -8282,6 +8377,7 @@ struct CudaSearchExecutor::Impl {
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
+        a.kinds = coreKinds.Get();
         a.scripts = ScriptLaunch();
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
@@ -8298,6 +8394,8 @@ struct CudaSearchExecutor::Impl {
             a.lastRestartTimeSeconds = configuration.condition->lastRestartTimeSeconds;
         }
         a.currentTimeSeconds = launch.currentTimeSeconds;
+        a.temporalWords = temporalHistories.Get();
+        a.temporalStride = TemporalStride();
         a.timelineTickCount = timelineTickCount;
         a.tickDurationMs = configuration.tickDurationMs;
         a.prestartDurationMs = configuration.prestartDurationMs;
@@ -10153,7 +10251,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->poolLanes.Allocate(4u * lanes) ||
             !impl->simulationResume.Allocate(
                     impl->SimulationResumeSlots(lanes)) ||
-            !impl->temporalHistories.Allocate(candidates * impl->TemporalWords()) ||
+            !impl->temporalHistories.Allocate(candidates * impl->TemporalStride()) ||
             !impl->captureResume.Allocate(
                     impl->Sliced() ? CaptureResumeWords() : 0u) ||
             !impl->sliceRunning.Allocate(
