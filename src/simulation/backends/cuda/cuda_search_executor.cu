@@ -7489,7 +7489,13 @@ struct CudaSearchExecutor::Impl {
 
     void UpdateResidentBytes() {
         residentBytes = 0u;
+#if defined(CORE_SAYS_SAMPLES)
+        const bool says = std::getenv("FOREVERVALIDATOR_CORE_MEMORY") != nullptr;
+        if (says) std::fprintf(stderr, "MEMORY of %u attempts, %u inputs each, %u lanes with scratch\n", static_cast<unsigned>(configuration.maximumBatchSize), static_cast<unsigned>(configuration.maximumEventCount), scratchLanes);
+#define ADD_BYTES(member) (residentBytes += member.HeldBytes(), says && member.HeldBytes() != 0u ? std::fprintf(stderr, "MEMORY %zu " #member "\n", static_cast<std::size_t>(member.HeldBytes())) : 0)
+#else
 #define ADD_BYTES(member) residentBytes += member.HeldBytes()
+#endif
         ADD_BYTES(branchState);
         ADD_BYTES(mutableBoundaryControls);
         ADD_BYTES(baselineTicks);
