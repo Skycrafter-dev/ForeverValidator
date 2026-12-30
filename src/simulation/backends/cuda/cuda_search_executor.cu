@@ -3515,12 +3515,7 @@ struct BaselineSnapshots {
 
 // Race counters captured before a tick, enough to name every checkpoint and
 // finish the tick accepts.
-struct CheckpointProgressBefore {
-    std::uint32_t lapCheckpoints = 0u;
-    std::uint32_t events = 0u;
-    std::uint32_t laps = 0u;
-    std::uint32_t finishes = 0u;
-};
+using CheckpointProgressBefore = cuda::race::ProgressBefore;
 
 __device__ std::uint32_t CheckpointSlotOfBlock(
         const CudaPackedSceneHeader *scene,
@@ -3542,12 +3537,12 @@ __device__ std::uint32_t CheckpointSlotOfBlock(
 // most one finish, then the next lap's checkpoints. Ordinals, laps and global
 // event indices follow from the counters; a map slot is known for the finish
 // and for the tick's last accepted checkpoint (its block).
-__device__ bool CheckpointEventAccepted(
+__device__ bool RaceEventAccepted(
         const CudaSearchEvaluatorConfiguration &evaluator,
-        const CudaCandidatePhysicsState &state,
+        const CudaRacePhysicsState &race,
         const CheckpointProgressBefore &before,
         const CudaPackedSceneHeader *scene) {
-    const ReplayRaceProgress &after = state.race.progress;
+    const ReplayRaceProgress &after = race.progress;
     if (after.totalCheckpointEventCount == before.events &&
         after.finishCount == before.finishes) {
         return false;
@@ -3568,7 +3563,7 @@ __device__ bool CheckpointEventAccepted(
         return false;
     }
     const bool shortcut =
-            state.race.replayPlayMode ==
+            race.replayPlayMode ==
             static_cast<std::uint32_t>(EChallengePlayMode::Shortcut);
     const std::uint32_t lapA = before.laps + 1u;
     const std::uint32_t endA =
@@ -3614,6 +3609,14 @@ __device__ bool CheckpointEventAccepted(
     }
     return lastCheckpoint &&
             CheckpointSlotOfBlock(scene, after.lastAcceptedBlockId) == slot;
+}
+
+__device__ bool CheckpointEventAccepted(
+        const CudaSearchEvaluatorConfiguration &evaluator,
+        const CudaCandidatePhysicsState &state,
+        const CheckpointProgressBefore &before,
+        const CudaPackedSceneHeader *scene) {
+    return RaceEventAccepted(evaluator, state.race, before, scene);
 }
 
 // Whether this tick reached the Distance target: its selectors are the
