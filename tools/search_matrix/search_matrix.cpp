@@ -21,7 +21,8 @@
 //   -c N            attempts whose ticks are counted for engines that do not count them (default 256, 0: no count)
 //   -e N            every attempt: attempts 1..N one by one, each in a session without an incumbent, so none is cut
 //                   short or hidden by a better one; prints a hash of each (instead of the speed)
-//   -B              with -e: after the baseline, as "delegate" and the Twin do anyway
+//   -S DIR          a test build with the records patch writes every attempt's result there (compare_records.py)
+//   -x MS           a launch longer than this ends the program (exit 5), for a card that also drives a display
 //   -l MS           launchMilliseconds (default 30, as ForeverTAS)
 //   -a KIND         start after this kind (to go on after a crash)
 //   -L              list the kinds
@@ -29,7 +30,7 @@
 // JSON lines on stdout. A row's "hashes" are the running hash after the baseline and after each batch of everything
 // a batch returns (counts, totals, improvements, the best's score, tick, details and inputs): two versions agree on
 // a row when the shorter list is the beginning of the longer one. "ticks" are ticks really simulated: the engine's
-// own count (twin, cpu), or for the exact GPU engines the count of a Twin CPU session with the same judge, attempts
+// own count (twin, cpu, and the exact GPU engines' newer kernel, which says it), or for the older exact kernel the count of a Twin CPU session with the same judge, attempts
 // and incumbent, every attempt from the branch ("ticks_from": "twin-count"; the Twin's car takes nearly the same
 // way). tools/search_matrix/matrix_table.py makes the table.
 #include <forevervalidator/experimental/physics_sandbox.h>
@@ -620,7 +621,6 @@ struct Options {
     std::vector<std::string> only, without;
     std::vector<std::uint32_t> batches{256u, 16384u, 0u};   // 0: the largest that fits
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
-    bool eachAfterBaseline = false;
     double seconds = 6.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
 };
@@ -955,8 +955,8 @@ std::optional<Failure> RunCpu(const Options &o, const Kind &kind, PhysicsSandbox
     return std::nullopt;
 }
 
-// Attempts 1..N one by one, none against a better attempt. The Twin's loop needs the baseline first, so there (and with
-// -B, to compare an exact engine with "delegate") an attempt shows its score when it beats the baseline.
+// Attempts 1..N one by one, none against a better attempt; every engine needs the baseline first, so an attempt shows its
+// score when it beats that.
 void EveryAttempt(const Options &o, const Row &head, PhysicsSandbox &box, Configuration c) {
     c.maximumBatchSize = 1u;
     std::string list;
@@ -965,10 +965,8 @@ void EveryAttempt(const Options &o, const Row &head, PhysicsSandbox &box, Config
     for (std::uint32_t id = 0u; id < o.each; ++id) {
         auto made = CreatePhysicsSandboxCudaSearchSession(box, c);
         if (!made) { Row row = head; row.Text("status", "not supported").Text("message", TextOf(made.Error())).Print(); return; }
-        if (o.eachAfterBaseline || IsTwin(o.engine)) {
-            const auto baseline = made.Value().EvaluateBaseline();
-            if (!baseline) { Row row = head; row.Text("status", "failed").Text("message", TextOf(baseline.Error())).Print(); return; }
-        }
+        const auto baseline = made.Value().EvaluateBaseline();
+        if (!baseline) { Row row = head; row.Text("status", "failed").Text("message", TextOf(baseline.Error())).Print(); return; }
         const auto ran = made.Value().RunBatch(id, 1u);
         if (!ran) { Row row = head; row.Text("status", "failed").Text("message", TextOf(ran.Error())).Print(); return; }
         Fnv f;
@@ -1117,7 +1115,6 @@ int main(int argc, char **argv) {
             for (const Kind &k : Kinds()) std::printf("%s\t%s\t%s\n", k.name.c_str(), k.window.c_str(), k.onEveryMap ? "every map" : "");
             return 0;
         }
-        if (a == "-B") { o.eachAfterBaseline = true; continue; }
         if (o.engine == "describe") return Describe(o.packs, argc - i, argv + i);
         if (a.size() == 2u && a[0] == '-' && i + 1 < argc) {
             const std::string v = argv[++i];
