@@ -7,7 +7,7 @@ __device__ __forceinline__ float PlaneRoomOf(std::uint32_t half) { return fmaf(s
 __device__ __forceinline__ float TurnOf(std::uint32_t half) { return 1.333f * __uint_as_float((half >> 27u & 3u) * 8u + 109u << 23u); }
 // What rounding can make of 'wide' (Sieve): m.Qm - (m.Qn)^2 / n.Qn, never below 0 and at most W^2 (Q: the shape's support, W its largest radius, w its smallest, |m| <= 1 as rounded; u = 2^-24). The terms of m.Qm add up to at most 2 W^2 whatever their signs
 // (|yz s3| <= yy s1 + zz s2) and each is rounded 5 times: 10 u W^2. m.Qn: each of the parts of Qn is at most W sqrt(n.Qn), of terms that add up to at most 2 W |n| W, rounded 6 times, and |n| <= sqrt(n.Qn) / w: an error of at most 6 u . 2 sqrt(3) W^2 / w
-// against sqrt(n.Qn); squared and divided it counts twice, times W: 42 u W^2 (W / w); 'per' (NearRoot's square) is good to 8 u: 8 u W^2. Together less than (18 + 42 W / w) u W^2, which is 5.2e-5 for the body's longest ellipsoid (1.902 by 0.362). A map gets no table
+// against sqrt(n.Qn); squared and divided it counts twice, times W: 42 u W^2 (W / w); 'per' (NearRoot's square) is good to 8 u: 8 u W^2. Together less than (18 + 42 W / w) u W^2, which is below 6.0e-5 for an ellipsoid with W up to 2 m and 5.5 times w. A map gets no table
 // for a car that needs more (TableMaker::Prepare).
 constexpr float Rounding = 1.0e-4f;   // (added to it, before it is made smaller by 'left', whose own error, relative to 1, is below 12 u)
 // Which of the piece's triangles (bit 0, bit 1) the exact test has to see. What a shape and a triangle touch in is one of two:
