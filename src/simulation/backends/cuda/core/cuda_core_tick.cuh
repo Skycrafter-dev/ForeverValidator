@@ -163,7 +163,12 @@ struct Lane {
             }
 #endif
         if (answers) {
-            if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
+#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+            const nl::Answer its = nl::AnswerOf(*configuration, body.parameters, exact::Divide(1.0f, body.parameters.mass));
+#else
+            const nl::Answer &its = answer;
+#endif
+            if (!nl::RespondTogether(scene, its, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
         }

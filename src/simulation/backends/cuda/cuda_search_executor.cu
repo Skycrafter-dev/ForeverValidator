@@ -6698,13 +6698,13 @@ struct CudaSearchExecutor::Impl {
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0 || SimulatesStunts() || Scripted() || !eightOrderedEllipsoids ||
             !gearedDrive ||
-            TemporalWords() != 0u || packed.raceClips.setupCount != 0u ||
-            packed.raceClips.gravityVaries != 0u) {
+            TemporalWords() != 0u) {
             refuse("not a plain search");
             return;
         }
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == CudaSearchEvaluatorKind::Scripted;
+                programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
+                packed.blockClock != CudaBlockClock::Still;
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
@@ -6721,6 +6721,14 @@ struct CudaSearchExecutor::Impl {
         std::string ignored;
         if (!built.good || !nearlist::MakeCar(car.data(), coreConstants->car) ||
             !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the car" : built.why);
+        // (the cars that race clips put in its place have to look the same to the contacts)
+        for (std::uint32_t setup = 1u; setup < packed.raceClips.setupCount; ++setup) {
+            const auto other = std::make_unique<nearlist::Car>(), first = std::make_unique<nearlist::Car>();
+            if (!nearlist::MakeCar(reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(car.data()) + setup, *other) ||
+                !nearlist::MakeCar(car.data(), *first) || std::memcmp(other.get(), first.get(), sizeof(nearlist::Car)) != 0) {
+                return refuse("clips that change the car's shapes");
+            }
+        }
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||

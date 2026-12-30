@@ -101,6 +101,13 @@ struct CoreLook {
     }
 };
 
+// The end of a tick on a map with race clips or blocks that move, before anybody judges it. begun: how the tick found the body.
+__device__ __noinline__ void EndTickWithClips(const CudaPackedStaticConfigurationHeader *configuration, CudaCandidatePhysicsState &state, const GmMat3 &begun, bool raceCompleted) {
+    state.race.progress.raceCompleted = raceCompleted;
+    state.body.write.rotation = begun;   // (magnets read it)
+    cuda::race_clips::FinishStep(configuration, state, state.world.tickTimeMs);
+}
+
 // What conditions and programs read of a car (ConditionSource, ShapesOfCar), besides its race and what no tick changes: from one state to another.
 __device__ __forceinline__ void CopyJudged(const CudaCandidatePhysicsState &from, CudaCandidatePhysicsState &to) {
 #define CORE_JUDGED(member) to.member = from.member
@@ -285,6 +292,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
 
+    // (race clips give the car another one: all their headers stand one after the other)
+    const auto CarConfiguration = [&]() { return CoreWide ? configuration + state.raceClips.setup : configuration; };
     const auto stateBool = [&](std::size_t offset) { return (words[(offset / 4u) * stride] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     bool has = false;       // there is a car
     bool waits = false;     // it waits for the present kernel
@@ -442,10 +451,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     checkDistance = 1e300;
                     observer = {};
                     if (judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
-                        observer = {a.evaluator, configuration, &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
+                        observer = {a.evaluator, CarConfiguration(), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                                     a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
-                    car.Begin(configuration, tick);
+                    car.Begin(CarConfiguration(), tick);
                     if constexpr (CoreWide) CopyMotion(state.body.current, judged.body.temporary);
                 }
             }
@@ -456,7 +465,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             continue;
         }
         const CoreLook look{observer, judged};
-        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
+        car.Pass(scene, CarConfiguration(), Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
         const bool gone = goes && !has;
         if (gone) leaves();
         if (goes && !gone && car.left == 0u) {   // its tick is over
@@ -480,6 +489,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             bool goesOn = false;   // nothing of this tick is judged any more
             if constexpr (CoreWide) {
+                if (configuration->raceClips.setupCount != 0u || configuration->blockClock != CudaBlockClock::Still) {
+                    EndTickWithClips(configuration, state, judged.body.temporary.rotation, raceCompleted);
+                    judged.raceClips = state.raceClips;
+                }
                 CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 if (windowCount != 0u) {

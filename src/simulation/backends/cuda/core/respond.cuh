@@ -19,17 +19,21 @@ struct Answer {
     float growth, turnScale, turnScaleY, turnMost;
     std::uint32_t geared, covered;           // covered 0: such a car is not answered here
 };
-inline Answer MakeAnswer(const void *configuration, const CudaCandidatePhysicsState &start) {
-    const auto &h = *static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
-    const auto &t = h.tuning.contactResponse; const auto &p = start.body.parameters;
-    Answer a{};
-    a.inverseMass = 1.0f / p.mass; a.massCenter = p.localCenterOfMass; a.inertia = p.bodyInertiaLike; a.mostAbsorbed = h.tuning.suspension.damperModulationMaxAbsorb;
+template <typename Parameters>
+__host__ __device__ __forceinline__ Answer AnswerOf(const CudaPackedStaticConfigurationHeader &h, const Parameters &p, float inverseMass) {
+    const auto &t = h.tuning.contactResponse;
+    Answer a;
+    a.inverseMass = inverseMass; a.massCenter = p.localCenterOfMass; a.inertia = p.bodyInertiaLike; a.mostAbsorbed = h.tuning.suspension.damperModulationMaxAbsorb;
     a.ofWheel[0] = t.wheelContactImpulseOther; a.ofWheel[1] = t.wheelContactImpulseMetal; a.ofBody[0] = t.bodyContactImpulseOther; a.ofBody[1] = t.bodyContactImpulseMetal;
     a.slide[0] = t.bodyContactTangentLimitOther; a.slide[1] = t.bodyContactTangentLimitMetal;
     a.growth = t.pointImpulseLinearSpeedGrowthLimitSq; a.turnScale = t.pointImpulseAngularScale; a.turnScaleY = t.pointImpulseAngularYScale; a.turnMost = t.pointImpulseAngularSpeedMax;
     a.geared = h.tuning.handlingModel == static_cast<std::uint32_t>(CSceneVehicleCarHandlingModel_GearedDrive);
     a.covered = h.tuning.wheelForceMode == static_cast<std::uint32_t>(CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse);
     return a;
+}
+inline Answer MakeAnswer(const void *configuration, const CudaCandidatePhysicsState &start) {
+    const auto &p = start.body.parameters;
+    return AnswerOf(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), p, 1.0f / p.mass);
 }
 
 // The body while its contacts are worked through.
