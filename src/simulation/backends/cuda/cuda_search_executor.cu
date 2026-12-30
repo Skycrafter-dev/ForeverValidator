@@ -5266,16 +5266,14 @@ constexpr std::uint32_t ResumeWords() {
 }
 
 // A candidate's state, all of it.
+// Its stunts come last in the record, so that all else has its place without
+// them too (the core's records).
 template <typename Record>
-__device__ void TransferSearchState(
-        Record &record, CudaCandidatePhysicsState &state) {
-    record.Transfer(state);
-}
+__device__ void TransferSearchStunts(Record &, CudaCandidatePhysicsState &) {}
 
 template <typename Record>
-__device__ void TransferSearchState(
+__device__ void TransferSearchStunts(
         Record &record, CudaSearchStuntState &state) {
-    record.Transfer(static_cast<CudaCandidatePhysicsState &>(state));
     record.Transfer(state.stunts);
     record.Transfer(state.stuntEvents.count);
 }
@@ -5320,7 +5318,7 @@ __device__ void TransferSimulationLoop(
         bool &targetDone,
         experimental::VelocityHold &velocityHold) {
     record.Transfer(tickIndex);
-    TransferSearchState(record, state);
+    record.Transfer(static_cast<CudaCandidatePhysicsState &>(state));
     record.Transfer(inputCursor);
     record.Transfer(nextEvent);
     record.Transfer(controlState);
@@ -5336,6 +5334,7 @@ __device__ void TransferSimulationLoop(
     evaluatorReported = (flags & 2u) != 0u;
     targetDone = (flags & 4u) != 0u;
     windowsMet = (flags >> 8u) & 0xffffu;
+    TransferSearchStunts(record, state);
 }
 
 // CaptureSearchWinnerStateKernel's: its state is the captured one.
@@ -7199,12 +7198,13 @@ struct CudaSearchExecutor::Impl {
         return static_cast<std::uint32_t>(std::min<std::size_t>(candidates + CoreBlockSize - 1u, FOREVERVALIDATOR_CORE_CARS) / CoreBlockSize * CoreBlockSize);
     }
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
-    static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
+    bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) const {
         const std::size_t lanes = CoreLanes(candidates);
         return cold.Allocate(lanes + 8u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
-    static constexpr std::size_t CoreRecordWords() {
-        return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
+    // (with stunts, twice: as the record was saved, and as they are)
+    std::size_t CoreRecordWords() const {
+        return ((SimulatesStunts() ? CoreStuntsNow + CoreStuntWords : SimulationResumeWords<CudaCandidatePhysicsState>()) + 7u) / 8u * 8u;
     }
 
     // Whether the search is one that the core kernel can run, and what that
@@ -7218,14 +7218,14 @@ struct CudaSearchExecutor::Impl {
         };
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0) return refuse("no slices");
-        if (SimulatesStunts()) return refuse("stunts");
         if (Scripted()) {
+            if (SimulatesStunts()) return refuse("scripts and stunts");
             if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
             if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
             if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
         }
         coreScripted = Scripted();
-        coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
+        coreWide = SimulatesStunts() || (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
                 packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
         const bool clips = packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u;   // (they have tables of their own, not in the constants)
@@ -8403,6 +8403,7 @@ struct CudaSearchExecutor::Impl {
         a.baselineTicks = baselineTicks.Get();
         a.evaluator = evaluator.Get();
         a.distanceBounds = distanceBounds.Get();
+        a.stunts = SimulatesStunts();
         a.condition = condition.Get();
         if (configuration.condition) {
             a.conditionInstructionCount = configuration.condition->plainInstructionCount;

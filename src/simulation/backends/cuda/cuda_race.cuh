@@ -208,6 +208,27 @@ struct ProgressBefore {
     std::uint32_t finishes = 0u;
 };
 
+// Words of a record, 16 bytes at a time where they lie so, and eight such loads under way together.
+__device__ __forceinline__ void LoadWords(const std::uint32_t *from, std::uint32_t *to, std::uint32_t count) {
+    std::uint32_t w = 0u;
+    for (; w < count && (reinterpret_cast<std::uintptr_t>(from + w) & 15u) != 0u; ++w) to[w] = from[w];
+#pragma unroll 1
+    for (; w + 32u <= count; w += 32u) {
+        uint4 four[8];
+#pragma unroll
+        for (std::uint32_t q = 0u; q < 8u; ++q) four[q] = *reinterpret_cast<const uint4 *>(from + w + 4u * q);
+#pragma unroll
+        for (std::uint32_t q = 0u; q < 8u; ++q) { to[w + 4u * q] = four[q].x; to[w + 4u * q + 1u] = four[q].y; to[w + 4u * q + 2u] = four[q].z; to[w + 4u * q + 3u] = four[q].w; }
+    }
+#pragma unroll 1
+    for (; w + 4u <= count; w += 4u) {
+        const uint4 four = *reinterpret_cast<const uint4 *>(from + w);
+        to[w] = four.x; to[w + 1u] = four.y; to[w + 2u] = four.z; to[w + 3u] = four.w;
+    }
+#pragma unroll 1
+    for (; w < count; ++w) to[w] = from[w];
+}
+
 // The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
 // the car touches brings it here, and it goes back when the record is saved.
 class CoreTriggers {
@@ -254,11 +275,10 @@ private:
     __device__ __forceinline__ void Move(std::uint32_t *to) {   // (null: from the words)
         static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
         auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+        constexpr std::uint32_t Words = sizeof(CudaRacePhysicsState) / 4u, At = offsetof(CudaCandidatePhysicsState, race) / 4u;
+        if (to == nullptr) { LoadWords(words_ + At, race, Words); return; }
 #pragma unroll(1)   // (rare, and long otherwise)
-        for (std::uint32_t w = 0u; w < sizeof(CudaRacePhysicsState) / 4u; ++w) {
-            const std::size_t at = offsetof(CudaCandidatePhysicsState, race) / 4u + w;
-            if (to != nullptr) to[at] = race[w]; else race[w] = words_[at];
-        }
+        for (std::uint32_t w = 0u; w < Words; ++w) to[At + w] = race[w];
     }
     const std::uint32_t *words_;
     bool here_, touched_;
