@@ -2,6 +2,7 @@
 // For the kernel that has this way alone (cuda_search_core_table.cu): code that is there for the lists makes it slower even where it never runs.
 #pragma once
 #include "simulation/backends/cuda/core/near.cuh"
+#include "simulation/backends/cuda/core/near_exact.cuh"
 namespace nearlist {
 __device__ __forceinline__ Named ReadNamed(const Named *from) {
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
@@ -18,6 +19,52 @@ inline long gTab[8]; inline long gFloor[5]; inline long byTable = 0, byLists = 0
 #define NEAR_TABLE(i, n) ((void)0)
 #endif
 struct TableSearch : Search {
+    std::uint32_t clean = 0u;   // (the cars whose matrix near_exact.cuh knows its way with)
+    // No zero in it, nor a number so small that a product with it could become one.
+    __device__ __forceinline__ static bool Clean(const GmMat3 &r) {
+        const auto least = [](const GmVec3 &v) { return fminf(fminf(fabsf(v.x), fabsf(v.y)), fabsf(v.z)); };
+        return fminf(fminf(least(r.basisX), least(r.basisY)), least(r.basisZ)) > 1.0e-20f;
+    }
+    // A contact of the lanes in 'who' put down.
+    template <bool Kinds> __device__ __forceinline__ void Say(const Touch &touch, std::uint32_t whose, std::uint32_t who) {
+            const std::uint32_t at = touches + __popc(who & before);
+            const std::uint32_t slot = atomicAdd(&b.place[whose].touches, 1u) & 0xffffu;
+            if (at < MostContacts && slot < ContactsOfCar) {
+                uint4 w[4];
+                __builtin_memcpy(w, &touch, sizeof w);
+                uint4 *const to = reinterpret_cast<uint4 *>(back->touch + at);
+#pragma unroll
+                for (std::uint32_t k = 0u; k < 4u; ++k) to[k] = w[k];
+                back->tag[slot][whose] = {touch.point.x, at << 4u | (touch.what >> 9u & 7u) << 1u | (touch.what >> 8u & 1u)};
+            }
+    }
+    // The exact test of the map table's triangles: as near_exact.cuh does it, whose general way goes a surface that does not stand straight and a car whose matrix has a zero.
+    __device__ __forceinline__ void ExactOfTable(std::uint32_t from, std::uint32_t count, std::uint32_t it, const MapFace &f) {
+        const std::uint32_t whose = it >> 27u, h = it >> 24u & 7u;
+        const bool general = (f.what >> 3u & car.plain >> h & clean >> whose & 1u) == 0u;
+        const std::uint32_t s = car.hot.shape[h];
+        const Shape &shape = car.shape[s];
+        const float4 *const p = b.pose[whose];
+        const float4 r0 = p[0], r1 = p[1], r2 = p[2];
+        const GmMat3 r = {{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}};
+        const GmVec3 center = cd::TransformPoint({r, {b.place[whose].x, b.place[whose].y, b.place[whose].z}}, {shape.center[0], h < 4u ? reinterpret_cast<const float *>(p + 3)[h] : shape.center[1], shape.center[2]});
+        const auto vec = [](const float (&v)[3]) { return GmVec3{v[0], v[1], v[2]}; };
+        const LeanFace its = LeanFace{vec(f.at), f.what, vec(f.center), vec(f.half), {vec(f.corner0), vec(f.corner1), vec(f.corner2)}, vec(f.ownCenter), vec(f.ownHalf)};
+        const LeanFound found = LeanContact(LeanTurn(r, shape, h >= 4u), center, shape, 0u, its, general, [&] { return WaysOf(ShapeWorld<false>(whose, shape, s), shape, cd::ReadScene(parts.places + f.surface), its); });
+        const bool is = (from + lane < count) & found.found;
+        const std::uint32_t who = __ballot_sync(0xffffffffu, is);
+        if (is) {
+            Touch touch;
+            touch.normal = found.normal; touch.separation = found.separation; touch.point = found.point; touch.face = found.face;
+            touch.what = (f.what >> 8u & 255u) | (found.primary ? 1u << 8u : 0u) | s << 9u | (f.what >> 16u & 1u) << 12u;
+            touch.surface = f.surface; touch.actor = f.actor; touch.record = f.record;
+            Say<false>(touch, whose, who);
+        }
+        touches += __popc(who);
+        if (lane == 0u) NEAR_TABLE(7, __popc(who));
+        if (touches > MostContacts) room = false;
+    }
+
     // (what the exact test alone asks of a car)
     __device__ __forceinline__ void PublishPlace(const GmIso4 &pose, const float (&wheelY)[4]) {
         const GmMat3 &r = pose.rotation;
@@ -97,6 +144,7 @@ struct TableSearch : Search {
     __device__ __forceinline__ void RunTable(const MapTable &m, const GmIso4 &pose, bool turn, const Cells &cells) {
         std::uint32_t *const asked = reinterpret_cast<std::uint32_t *>(b.pair), *const sure = asked + MostSifted, *const pieces = sure + MostSure, *const eights = pieces + MostPieces;
         const Hot &hot = car.hot;
+        clean = __ballot_sync(0xffffffffu, turn && Clean(pose.rotation));
         // The box around the body in the world, in the steps of its cell's boxes.
         {
             const GmMat3 &r = pose.rotation; const GmVec3 &t = pose.translation;
@@ -254,8 +302,8 @@ struct TableSearch : Search {
 #endif
             if (full || !more) {
                 SyncWarp();
-                Rounds(0u, tests, [&](std::uint32_t k) { return sure[k]; }, [&](std::uint32_t it) { return ReadNamed(m.named + (it & 0xffffffu)); },
-                       [&](std::uint32_t from, std::uint32_t it, const Named &named) { NEAR_COUNT(3); Exact<false>(from, tests, it >> 27u, it >> 24u & 7u, named); return true; });
+                Rounds(0u, tests, [&](std::uint32_t k) { return sure[k]; }, [&](std::uint32_t it) { return cd::ReadScene(m.faces + (it & 0xffffffu)); },
+                       [&](std::uint32_t from, std::uint32_t it, const MapFace &face) { NEAR_COUNT(3); ExactOfTable(from, tests, it, face); return true; });
                 tests = 0u;
                 SyncWarp();
             }

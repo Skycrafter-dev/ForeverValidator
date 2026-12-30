@@ -200,12 +200,12 @@ struct MapFillPlan {
             const CudaSceneSurface &s = surfaces[surface]; const CudaSceneSurfacePlace &p = places[surface]; const CudaSceneMeshLeaf &leaf = leaves[cell];
             if (surface != last) { last = surface; what = StandsStraight(p); }
             MapFace &f = faces[i];
-            const auto way = [&](const GmVec3 &v) { return GmVec3{turned(v.x, (what & 1u) != 0u), v.y, turned(v.z, (what & 2u) != 0u)}; };
-            const std::uint32_t local = static_cast<std::uint16_t>(leaf.material);
-            f.at = p.localToWorld.translation; f.what = what | (p.contactRank >> 29u == 0u ? 16u : 0u); f.center = p.worldBounds.center; f.actor = p.actorIndex; f.half = p.worldBounds.halfExtents; f.record = near.order[surface] + cell;
-            for (int k = 0; k < 3; ++k) f.corner[k].at = way(leaf.vertices[k]);
-            f.corner[0].is = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete); f.corner[1].is = surface; f.corner[2].is = cell;
-            f.leafCenter = way(leaf.bounds.center); f.leafHalf = leaf.bounds.halfExtents;
+            const auto put = [&](float (&to)[3], const GmVec3 &v, std::uint32_t signs) { to[0] = turned(v.x, (signs & 1u) != 0u); to[1] = v.y; to[2] = turned(v.z, (signs & 2u) != 0u); };
+            put(f.corner0, leaf.vertices[0], what); put(f.corner1, leaf.vertices[1], what); put(f.corner2, leaf.vertices[2], what); put(f.ownCenter, leaf.bounds.center, what); put(f.ownHalf, leaf.bounds.halfExtents, 0u);
+            put(f.at, p.localToWorld.translation, 0u); put(f.center, p.worldBounds.center, 0u); put(f.half, p.worldBounds.halfExtents, 0u);
+            const std::uint32_t local = static_cast<std::uint16_t>(leaf.material), material = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+            f.what = (material < 256u ? what : 0u) | (material & 255u) << 8u | (p.contactRank >> 29u == 0u ? 1u << 16u : 0u);
+            f.record = near.order[surface] + cell; f.surface = surface; f.actor = p.actorIndex; f.cell = cell;
         }
     }
     void Place(std::uint32_t at, std::int32_t (&xyz)[3]) const { const auto &s = maker.table.size; xyz[0] = std::int32_t(at % s[0]); xyz[1] = std::int32_t(at / s[0] % s[1]); xyz[2] = std::int32_t(at / s[0] / s[1]); }
