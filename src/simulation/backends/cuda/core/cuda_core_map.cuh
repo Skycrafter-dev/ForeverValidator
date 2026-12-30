@@ -32,7 +32,7 @@ public:
 
     // path: where the run at hand goes, or only where the attempts begin; the table is for what is round it.
     bool Make(const void *scene, const nearlist::Built &near, const nearlist::Car &car, const std::vector<GmVec3> &path) {
-        const double aside = path.size() > 1u ? 100.0 : 600.0;
+        const double aside = path.size() > 1u ? 64.0 : 600.0;
         double region[6] = {1.0e30, 1.0e30, 1.0e30, -1.0e30, -1.0e30, -1.0e30};
         for (const GmVec3 &at : path) for (int a = 0; a < 3; ++a) { const double v = a == 0 ? at.x : a == 1 ? at.y : at.z, more = a == 1 ? 60.0 : aside; region[a] = std::min(region[a], v - more); region[3 + a] = std::max(region[3 + a], v + more); }
         double all = 1.0;
@@ -47,10 +47,10 @@ public:
         if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
         limit = std::min(MostBytes, CardFreeMemory(available) / 8u);
         const std::size_t count = plan.pieces.size(), places = Places();
-        if (!pieces.Allocate(count) || !bodies.Allocate(count + 1u) || !bricks.Allocate(places) || !used.Allocate(2u) || !wanted.Allocate(1u + nearlist::WantedMost) || !slots.Allocate(std::size_t{1} << 17) ||
+        if (!pieces.Allocate(count) || !bodies.Allocate(count + 1u) || !faces.Allocate(2u * count + 2u) || !bricks.Allocate(places) || !used.Allocate(2u) || !wanted.Allocate(1u + nearlist::WantedMost) || !slots.Allocate(std::size_t{1} << 17) ||
             !others.Allocate(std::size_t{Batch} * nearlist::CellsOfBlock) || !wantedNow.Allocate(Batch) || !candidatesNow.Allocate(std::size_t{Batch} * nearlist::MostCandidates)) return false;
-        fixed = pieces.HeldBytes() + bodies.HeldBytes() + bricks.HeldBytes() + slots.HeldBytes() + others.HeldBytes() + candidatesNow.HeldBytes();
-        if (!Enlarge(named, 2u * count + 2u + std::size_t{FirstRoom} * 1024u, 0u) || !Enlarge(bodyList, std::size_t{FirstRoom} * 256u, 0u) || !Enlarge(wheelCells, std::size_t{FirstRoom} * nearlist::WheelCells, 0u) ||
+        fixed = pieces.HeldBytes() + faces.HeldBytes() + bodies.HeldBytes() + bricks.HeldBytes() + slots.HeldBytes() + others.HeldBytes() + candidatesNow.HeldBytes();
+        if (!Enlarge(named, 2u * count + 2u + std::size_t{FirstRoom} * 1024u, 0u) || !Enlarge(numbers, named.Count(), 0u) || !Enlarge(bodyList, std::size_t{FirstRoom} * 256u, 0u) || !Enlarge(bodyPlane, std::size_t{FirstRoom} * 256u, 0u) || !Enlarge(wheelCells, std::size_t{FirstRoom} * nearlist::WheelCells, 0u) ||
             !Enlarge(bodyCells, std::size_t{FirstRoom} * nearlist::BodyCells, 0u)) return false;
         for (Poll &poll : polls) if (!poll.done.Valid() || !poll.words.Allocate(1u + nearlist::WantedMost)) return false;
         const std::vector<std::uint32_t> refused(2u * nearlist::WheelCells, nearlist::Refused);   // (the blocks 0 and 1; behind them the empty one)
@@ -59,7 +59,8 @@ public:
         Do(cudaMemcpy(wheelCells.Get(), refused.data(), 2u * nearlist::WheelCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(wheelCells.Get() + 2u * nearlist::WheelCells, 0, nearlist::WheelCells * 4u));
         Do(cudaMemcpy(bodyCells.Get(), refused.data(), 2u * nearlist::BodyCells * 4u, cudaMemcpyHostToDevice)); Do(cudaMemset(bodyCells.Get() + 2u * nearlist::BodyCells, 0, nearlist::BodyCells * 4u));
         firstNamed = static_cast<std::uint32_t>(2u * count + 2u);
-        plan.pieces = {}; plan.bodies = {}; plan.names = {};
+        Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
+        plan.pieces = {}; plan.bodies = {}; plan.names = {}; plan.faces = {};
         plan.maker.pieces = {}; plan.maker.bricks = {};
         Clear();
         return error == cudaSuccess;
@@ -120,14 +121,14 @@ public:
 
     nearlist::MapTable Table() const {
         nearlist::MapTable t = plan.maker.table;
-        t.bricks = bricks.Get(); t.wanted = wanted.Get(); t.wheelCells = wheelCells.Get(); t.bodyCells = bodyCells.Get(); t.named = named.Get(); t.body = bodies.Get(); t.bodyList = bodyList.Get();
+        t.bricks = bricks.Get(); t.wanted = wanted.Get(); t.wheelCells = wheelCells.Get(); t.bodyCells = bodyCells.Get(); t.named = named.Get(); t.numbers = numbers.Get(); t.faces = faces.Get(); t.body = bodies.Get(); t.bodyList = bodyList.Get(); t.bodyPlane = reinterpret_cast<const float *>(bodyPlane.Get());
         return t;
     }
     std::uint32_t Blocks() const { return made - nearlist::FirstBlock; }
     std::uint32_t Empty() const { return empty; }
     std::uint32_t Names() const { return usedNow[0] - firstNamed; }
     std::uint32_t BodyEntries() const { return 4u * usedNow[1]; }
-    std::size_t Bytes() const { return fixed + named.HeldBytes() + bodyList.HeldBytes() + wheelCells.HeldBytes() + bodyCells.HeldBytes(); }
+    std::size_t Bytes() const { return fixed + named.HeldBytes() + numbers.HeldBytes() + bodyList.HeldBytes() + bodyPlane.HeldBytes() + wheelCells.HeldBytes() + bodyCells.HeldBytes(); }
     double Milliseconds() const { return milliseconds; }
     bool Full() const { return full; }
 
@@ -139,7 +140,9 @@ private:
     DeviceAllocation<nearlist::FillPiece> pieces;
     DeviceAllocation<nearlist::BodyPiece> bodies;
     DeviceAllocation<nearlist::Named> named;
-    DeviceAllocation<std::uint32_t> bricks, wanted, wheelCells, bodyCells, bodyList, used, candidatesNow;
+    DeviceAllocation<nearlist::MapFace> faces;
+    DeviceAllocation<std::uint32_t> bricks, wanted, wheelCells, bodyCells, bodyList, numbers, used, candidatesNow;
+    DeviceAllocation<float4> bodyPlane;
     DeviceAllocation<nearlist::FillSlot> slots;
     DeviceAllocation<std::uint64_t> others;
     DeviceAllocation<nearlist::FillWanted> wantedNow;
@@ -206,19 +209,19 @@ private:
         Do(cudaMemcpy(wantedNow.Get(), now.data(), now.size() * sizeof(nearlist::FillWanted), cudaMemcpyHostToDevice));
         if (!candidates.empty()) Do(cudaMemcpy(candidatesNow.Get(), candidates.data(), candidates.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
         nearlist::FillArguments a{};
-        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = firstNamed - 2u;
+        a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.used = used.Get(); a.nobody = firstNamed - 2u; a.bodies = bodies.Get();
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
         a.slots = slots.Get(); a.slotMask = static_cast<std::uint32_t>(slots.Count() - 1u); a.others = others.Get();
         const std::uint32_t before[2] = {usedNow[0], usedNow[1]};
         for (bool again = false;; again = true) {
-            a.names = named.Get(); a.named = named.Get(); a.bodyList = bodyList.Get(); a.mostNamed = static_cast<std::uint32_t>(named.Count()); a.mostBodies = static_cast<std::uint32_t>(bodyList.Count() / 4u);
+            a.names = named.Get(); a.named = named.Get(); a.numbers = numbers.Get(); a.bodyList = bodyList.Get(); a.bodyPlane = bodyPlane.Get(); a.mostNamed = static_cast<std::uint32_t>(std::min(named.Count(), numbers.Count())); a.mostBodies = static_cast<std::uint32_t>(std::min(bodyList.Count(), bodyPlane.Count()) / 4u);
             Do(cudaMemsetAsync(slots.Get(), 0, slots.Bytes()));
             if (error == cudaSuccess) Do(LaunchMapFill(a));
             if (error == cudaSuccess) Do(cudaMemcpy(usedNow, used.Get(), sizeof usedNow, cudaMemcpyDeviceToHost));
             if (error != cudaSuccess || (usedNow[0] <= a.mostNamed && usedNow[1] <= a.mostBodies)) return;
             // The lists had no room: once more with what they want, or else those that didn't fit say TooMany.
-            if (again || !Room(named, usedNow[0], before[0], std::size_t{1} << 24) || !Room(bodyList, 4u * std::size_t{usedNow[1]}, 4u * std::size_t{before[1]}, std::size_t{1} << 26)) { full = true; return; }
+            if (again || !Room(named, usedNow[0], before[0], std::size_t{1} << 24) || !Room(numbers, named.Count(), before[0], std::size_t{1} << 24) || !Room(bodyList, 4u * std::size_t{usedNow[1]}, 4u * std::size_t{before[1]}, std::size_t{1} << 26) || !Room(bodyPlane, bodyList.Count(), 4u * std::size_t{before[1]}, std::size_t{1} << 26)) { full = true; return; }
             Do(cudaMemcpy(used.Get(), before, sizeof before, cudaMemcpyHostToDevice));
         }
     }

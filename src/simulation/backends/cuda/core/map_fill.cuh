@@ -7,7 +7,7 @@ static_assert(sizeof(FillSlot) == 32u);
 constexpr std::uint32_t NoFirst = 0xffffffffu, FillThreads = 256u, FillProbes = 32u;
 struct FillArguments {
     // what stays
-    const FillPiece *pieces; const Named *names; std::uint32_t *bricks, *wheelCells, *bodyCells, *bodyList; Named *named;
+    const FillPiece *pieces; const Named *names; std::uint32_t *bricks, *wheelCells, *bodyCells, *bodyList; Named *named; std::uint32_t *numbers; const BodyPiece *bodies; float4 *bodyPlane;
     std::uint32_t *used;                 // [0] entries of named[], [1] fours of bodyList[]
     std::uint32_t mostNamed, mostBodies, nobody; std::uint32_t size[3]; FillReach reach;
     // of this time
@@ -101,11 +101,11 @@ __global__ inline void FillLists(FillArguments a) {
         const std::uint32_t piece = a.candidates[w.first + k]; const FillLocal p = FillLocalOf(a.pieces[piece], xyz); const std::uint32_t two = p.kind & 1u;
         for (std::uint32_t half = 0u; half < 1u + two; ++half) {
             if (!FillNear(p, static_cast<int>(half), cl, ch, a.reach.body, a.reach.aside)) continue;
-            if (body) { if (to < end) a.bodyList[to] = piece << 1u | two; ++to; break; }
-            if (FillNear(p, static_cast<int>(half), cl, ch, a.reach.wheel, 0.0f) && FillNear(p, static_cast<int>(half), l, h, a.reach.wheel, 0.0f)) { if (to < end) a.named[to] = a.names[2u * piece + half]; ++to; }
+            if (body) { if (to < end) { a.bodyList[to] = piece << 1u | two; a.bodyPlane[to] = *reinterpret_cast<const float4 *>(a.bodies[piece].plane); } ++to; break; }
+            if (FillNear(p, static_cast<int>(half), cl, ch, a.reach.wheel, 0.0f) && FillNear(p, static_cast<int>(half), l, h, a.reach.wheel, 0.0f)) { if (to < end) { a.named[to] = a.names[2u * piece + half]; a.numbers[to] = 2u * piece + half; } ++to; }
         }
     }
-    if (body) for (std::uint32_t k = end; k % 4u != 0u; ++k) a.bodyList[k] = a.nobody;
+    if (body) for (std::uint32_t k = end; k % 4u != 0u; ++k) { a.bodyList[k] = a.nobody; a.bodyPlane[k] = *reinterpret_cast<const float4 *>(a.bodies[a.nobody >> 1u].plane); }
     s.first = to == end ? first : NoFirst;   // (never otherwise: the same questions as before)
 }
 // Third: the cells' words; then the block is there.

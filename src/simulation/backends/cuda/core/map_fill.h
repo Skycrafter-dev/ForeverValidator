@@ -97,7 +97,7 @@ struct FillKey {
 // The host's part: the pieces round the run, and which of them reach a block.
 struct MapFillPlan {
     TableMaker maker;   // (its pieces, index and reaches; its own cells stay empty)
-    std::vector<FillPiece> pieces; std::vector<Named> names; std::vector<BodyPiece> bodies;
+    std::vector<FillPiece> pieces; std::vector<Named> names; std::vector<MapFace> faces; std::vector<BodyPiece> bodies;
     FillReach reach{};
     std::uint32_t bins[3]{}; std::vector<std::uint32_t> binFirst, binned, large;
     static constexpr std::uint32_t Bin = 4u;   // blocks
@@ -140,7 +140,29 @@ struct MapFillPlan {
                 for (std::uint32_t z = a[2]; z <= b[2]; ++z) for (std::uint32_t y = a[1]; y <= b[1]; ++y) for (std::uint32_t x = a[0]; x <= b[0]; ++x) { const std::size_t bin = x + bins[0] * (y + std::size_t(bins[1]) * z); if (pass == 1) binned[binFirst[bin] + count[bin]] = i; ++count[bin]; }
             }
         }
+        MakeFaces(packed, near);
         good = true;
+    }
+    // Both faces of each piece, and of the one that nothing meets.
+    void MakeFaces(const void *packed, const Built &near) {
+        const auto *const base = static_cast<const std::byte *>(packed); const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed);
+        const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+        const auto *leaves = reinterpret_cast<const CudaSceneMeshLeaf *>(base + h.meshLeaves.offset); const auto *materials = reinterpret_cast<const std::uint32_t *>(base + h.materials.offset);
+        const auto turned = [](float v, bool by) { std::uint32_t bits; std::memcpy(&bits, &v, 4u); bits ^= by ? 1u << 31u : 0u; std::memcpy(&v, &bits, 4u); return v; };
+        faces.assign(names.size(), MapFace{});
+        std::uint32_t last = NoSurface, what = 0u;
+        for (std::size_t i = 0u; i < names.size(); ++i) {
+            const std::uint32_t surface = names[i].surface, cell = names[i].cell; if (surface == NoSurface) continue;
+            const CudaSceneSurface &s = surfaces[surface]; const CudaSceneSurfacePlace &p = places[surface]; const CudaSceneMeshLeaf &leaf = leaves[cell];
+            if (surface != last) { last = surface; what = StandsStraight(p); }
+            MapFace &f = faces[i];
+            const auto way = [&](const GmVec3 &v) { return GmVec3{turned(v.x, (what & 1u) != 0u), v.y, turned(v.z, (what & 2u) != 0u)}; };
+            const std::uint32_t local = static_cast<std::uint16_t>(leaf.material);
+            f.at = p.localToWorld.translation; f.what = what | (p.contactRank >> 29u == 0u ? 16u : 0u); f.center = p.worldBounds.center; f.actor = p.actorIndex; f.half = p.worldBounds.halfExtents; f.record = near.order[surface] + cell;
+            for (int k = 0; k < 3; ++k) f.corner[k].at = way(leaf.vertices[k]);
+            f.corner[0].is = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete); f.corner[1].is = surface; f.corner[2].is = cell;
+            f.leafCenter = way(leaf.bounds.center); f.leafHalf = leaf.bounds.halfExtents;
+        }
     }
     void Place(std::uint32_t at, std::int32_t (&xyz)[3]) const { const auto &s = maker.table.size; xyz[0] = std::int32_t(at % s[0]); xyz[1] = std::int32_t(at / s[0] % s[1]); xyz[2] = std::int32_t(at / s[0] / s[1]); }
     bool Rim(std::uint32_t at) const { std::int32_t p[3]; Place(at, p); const auto &s = maker.table.size; for (int a = 0; a < 3; ++a) if (p[a] <= 0 || p[a] + 1 >= std::int32_t(s[a])) return true; return false; }

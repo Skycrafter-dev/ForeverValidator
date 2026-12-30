@@ -55,13 +55,35 @@ struct Ground;
 constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 60u, MostBodyPieces = 1016u, WantedMost = 4095u;
 constexpr float BlockSize = 4.0f, BodyRoom = 0.02f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
+// What the exact test wants of a triangle, for one that stands straight all of it. what: StandsStraight | 16: a trigger; corners and bounds in the mesh's axes, where 'what' says so with the other sign.
+struct alignas(16) MapFace {
+    GmVec3 at; std::uint32_t what; GmVec3 center; std::uint32_t actor; GmVec3 half; std::uint32_t record;
+    struct { GmVec3 at; std::uint32_t is; } corner[3];   // (is: its material, surface, cell)
+    GmVec3 leafCenter; std::uint32_t unused0; GmVec3 leafHalf; std::uint32_t unused1;
+};
+static_assert(sizeof(MapFace) == 128u);
 struct alignas(16) BodyPiece { float plane[4], ball[4]; };   // (n, n . point; middle, radius)
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list, in fours, the number in the cell's word counts them: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
+    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const std::uint32_t *numbers; const MapFace *faces; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list, in fours, the number in the cell's word counts them: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
+    // (numbers: beside named, in the same places: which face it is; the faces of a piece are 2 * its number and the next one. null: none)
+    const float *bodyPlane;   // (four floats for each of bodyList's entries, in its place: that piece's plane)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
     float middle[3], bodyReach[4];            // (in the car: the point whose cell the body asks; the largest radius of the four others, plus BodyRoom)
 };
+// Whether a surface stands straight (near_exact.cuh): the ways into the mesh and out of it turn by quarters about the height, to the bit, and are each other's inverse. 0: no; else 8, 1 and 2 where x and z of the mesh have the other sign, 4 at an odd quarter.
+inline std::uint32_t StandsStraight(const CudaSceneSurfacePlace &place) {
+    const GmMat3 &m = place.worldToLocal.rotation, &w = place.localToWorld.rotation;
+    const float in[9] = {m.basisX.x, m.basisX.y, m.basisX.z, m.basisY.x, m.basisY.y, m.basisY.z, m.basisZ.x, m.basisZ.y, m.basisZ.z}, out[9] = {w.basisX.x, w.basisY.x, w.basisZ.x, w.basisX.y, w.basisY.y, w.basisZ.y, w.basisX.z, w.basisY.z, w.basisZ.z};
+    for (int k = 0; k < 9; ++k) if (in[k] != out[k] || !(in[k] == 0.0f || std::fabs(in[k]) == 1.0f)) return 0u;
+    if (in[4] != 1.0f || in[1] != 0.0f || in[3] != 0.0f || in[5] != 0.0f || in[7] != 0.0f) return 0u;
+    const bool odd = in[0] == 0.0f;
+    const float x = odd ? in[6] : in[0], z = odd ? in[2] : in[8];
+    if (x == 0.0f || z == 0.0f || (odd ? in[8] : in[2]) != 0.0f || (odd ? 0.0f : in[6]) != 0.0f) return 0u;
+    const GmVec3 &at = place.localToWorld.translation, &back = place.worldToLocal.translation;
+    if (back.x != -x * (odd ? at.z : at.x) || back.y != -at.y || back.z != -z * (odd ? at.x : at.z)) return 0u;
+    return 8u | (x < 0.0f ? 1u : 0u) | (z < 0.0f ? 2u : 0u) | (odd ? 4u : 0u);
+}
 // (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const CudaSceneSurfacePlace *places; const CudaSceneMeshLeaf *leaves; const std::uint32_t *materials; MapTable map{}; };
 inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground *ground, std::uint32_t root, const void *packed, const void *there) {   // (packed: on the host; there: where the kernel reads it)
