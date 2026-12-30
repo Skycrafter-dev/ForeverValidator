@@ -176,20 +176,11 @@ struct CoreLook {
 };
 
 // The end of a tick in stunts mode (vehicle::AfterContactsForStunts and cuda::stunts::Update). its: the car's record.
-// How it touched with its body matters only when it lands so: the present kernel makes that tick.
 __device__ __forceinline__ CudaStuntState &StuntsOf(std::uint32_t *its) { return *reinterpret_cast<CudaStuntState *>(its + CoreStuntsNow); }
 __device__ __noinline__ bool EndTickWithStunts(
         std::uint32_t *its, CudaCandidatePhysicsState &state, const CudaCandidatePhysicsState &judged, const DeviceControlState &controls, const CudaControlTick &tick, std::uint32_t prestartDurationMs) {
-    auto &contacts = state.vehicle.contacts;
-    auto &frame = state.vehicle.frameHistory.physicsCurrent;
-    const auto &current = state.body.current;
-    state.vehicle.frameHistory.physicsPrevious.forwardSpeed = frame.forwardSpeed;
-    frame.forwardSpeed = cuda::collision::detail::Dot(current.rotation.basisZ, current.linearSpeed);
-    frame.sideSpeed = cuda::collision::detail::Dot(current.rotation.basisX, current.linearSpeed);
-    frame.hasBodyContact = contacts.bodyContactCount != 0u;
-    frame.bodyContactVerticalAngle = frame.bodyContactHorizontalAngle = 0.0f;
-    frame.hasWheelContact = contacts.wheelContactCount != 0u;
-    frame.noGroundFrictionGuard = state.vehicle.controls.noGroundFrictionGuard;
+    cuda::vehicle::AfterContactsForStunts(state);
+    const auto &frame = state.vehicle.frameHistory.physicsCurrent;
     ReplayStuntSimulationState now;
     now.tickTimeMs = tick.timeMs;
     now.inputQueryTimeOffsetMs = tick.periodMs;
@@ -200,7 +191,8 @@ __device__ __noinline__ bool EndTickWithStunts(
     now.sideSpeed = frame.sideSpeed;
     now.hasWheelContact = frame.hasWheelContact;
     now.hasBodyContact = frame.hasBodyContact;
-    now.bodyContactVerticalAngle = now.bodyContactHorizontalAngle = 0.0f;
+    now.bodyContactVerticalAngle = frame.bodyContactVerticalAngle;
+    now.bodyContactHorizontalAngle = frame.bodyContactHorizontalAngle;
     now.noGroundFrictionGuard = frame.noGroundFrictionGuard;
     now.inputLastChangeTimeMs = StuntsFromState(controls, prestartDurationMs).lastChangeTimeMs;
     auto &events = *reinterpret_cast<CudaSearchStuntState::EventCount *>(its + CoreStuntsNow + CoreStuntWords - 1u);
@@ -488,6 +480,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
+    // (a program, a condition, a history or the stunts may read all of a car; the other targets only its place and its race)
+    const bool judgesAll = CoreWide && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == CudaSearchEvaluatorKind::Scripted || a.evaluator->previousValueCount != 0u ||
+                                                         a.temporalWords != nullptr || a.stunts);
 
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     [[maybe_unused]] constexpr std::uint32_t FlagsAt = BestAt + ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 1u;
@@ -569,17 +564,17 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             car.targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
         }
-        if (!CoreScripted && (CoreWide || kind == CudaSearchEvaluatorKind::Distance)) {
-            // (the plain core's distance looks at the car's place, the race and the car's kind only: the race and all behind it)
-            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, From = CoreWide ? 0u : Race, After = Race + sizeof judged.race / 4u;
+        if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) {
+            // (a distance looks at the car's place, the race and the car's kind only: the race and all behind it)
+            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, After = Race + sizeof judged.race / 4u;
 #if defined(CORE_SAYS_SAMPLES)
             std::memset(static_cast<void *>(&judged), 0xe7, sizeof judged);
 #endif
             auto *const to = reinterpret_cast<std::uint32_t *>(&judged);
-            if constexpr (CoreWide) {
+            if (judgesAll) {
                 cuda::race::LoadWords(words, to, StateWords);
             } else {
-                cuda::race::LoadWords(race + 2u + From, to + From, After - From);
+                cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
         }
@@ -641,7 +636,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
         const bool between = !__any_sync(Everyone, car.has && car.left != 0u);
-        if (between) car.stops = car.stops || late();
+        if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, car.has))) {
@@ -710,14 +705,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, look);
-        bool gone = car.goes && !car.has;
+        const bool gone = car.goes && !car.has;
         std::int64_t stuntPoints = -1;
         if constexpr (CoreWide) {
             if (car.goes && !gone && car.left == 0u) {
-                if (a.stunts && StuntsOf(its).stuntInProgress && state.vehicle.contacts.bodyContactCount != 0u) {
-                    car.why = cuda::core::TickLeaves;
-                    gone = true;
-                } else if (a.stunts) {
+                if (a.stunts) {
                     if (!EndTickWithStunts(its, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
                         a.statuses[slot] = DeviceCandidateStatus::CapacityExceeded;
                         ends(localBest);
@@ -725,6 +717,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     if (StuntsOf(its).replayStuntsEnabled) stuntPoints = StuntsOf(its).stuntsScore;
                 }
                 state.vehicle.contacts.bodyContactCount = state.vehicle.contacts.wheelContactCount = 0u;
+                state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
         if (gone) leaves();
@@ -774,7 +767,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, car.raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
-                if constexpr (!CoreScripted) CopyJudged(state, judged);
+                if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr;
                 if (history != nullptr) {
