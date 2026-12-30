@@ -367,7 +367,12 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     bool hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
     if (snapshot != 0u) {
         const std::int64_t doneTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex) * a.tickDurationMs - a.mutableFromTimeMs;
-        while (hasNextEvent && nextEvent.timeMs <= doneTime) hasNextEvent = inputCursor.Next(&nextEvent);
+        // (its inputs so far move the car as the baseline's, but need not be the same ones: what is held under them shows later)
+        controlState = *a.mutableBoundaryControls;
+        while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+            ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
+            hasNextEvent = inputCursor.Next(&nextEvent);
+        }
         if (localBest.valid) {
             localBest.candidateId = candidateId;
             localBest.candidateSlot = slot;

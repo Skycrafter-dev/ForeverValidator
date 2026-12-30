@@ -5785,7 +5785,9 @@ __global__ __launch_bounds__(
     }
     if (!resumed && snapshot != 0u) {
         // What the record has of the baseline's own: the candidate and its
-        // inputs so far (the same ones).
+        // inputs so far (they move the car as the baseline's, but need not be
+        // the same ones: what is held under them shows later).
+        controlState = *mutableBoundaryControls;
         state.candidateId = static_cast<std::uint32_t>(candidateId);
         inputCursor = ownInputs();
         hasNextEvent = eventCount != 0u && inputCursor.Next(&nextEvent);
@@ -5794,6 +5796,7 @@ __global__ __launch_bounds__(
                 static_cast<std::int64_t>(tickIndex) * tickDurationMs -
                 mutableFromTimeMs;
         while (hasNextEvent && nextEvent.timeMs <= doneTime) {
+            ApplyControlEvent(controlState, nextEvent, mutableFromTimeMs);
             hasNextEvent = inputCursor.Next(&nextEvent);
         }
         if (localBest.valid) {
