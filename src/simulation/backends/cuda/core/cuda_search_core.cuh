@@ -193,7 +193,8 @@ struct CoreRest {
     template <std::uint32_t At, std::uint32_t Bytes, typename T>
     __device__ __forceinline__ void Move(T &value) const {
         constexpr std::uint32_t Words = (Bytes + 3u) / 4u;
-        unsigned char *const bytes = reinterpret_cast<unsigned char *>(&value);
+        static_assert(alignof(T) >= 4u);   // (said to the compiler below: it copies byte by byte otherwise)
+        unsigned char *const bytes = static_cast<unsigned char *>(__builtin_assume_aligned(&value, alignof(T)));
         const auto size = [](std::uint32_t w) { return Bytes - 4u * w < 4u ? Bytes - 4u * w : 4u; };
 #pragma unroll
         for (std::uint32_t q = At / 4u; q <= (At + Words - 1u) / 4u; ++q) {
