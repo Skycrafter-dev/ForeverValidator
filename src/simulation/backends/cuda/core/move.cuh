@@ -512,9 +512,9 @@ __device__ __forceinline__ void RunEngine(const Drive &car, const ReplayVehicleE
 __device__ __forceinline__ std::uint32_t LoadFlags(const CSceneVehicleCar::SSimulationWheel::SRealTimeState &r) {
     static_assert(offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) % 4u == 0u && offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactMaterial) == offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) + 1u &&
                   offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, slipping) == offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) + 2u);
-    std::uint32_t w; __builtin_memcpy(&w, reinterpret_cast<const char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u); return w;
+    std::uint32_t w; __builtin_memcpy(&w, __builtin_assume_aligned(reinterpret_cast<const char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u), 4u); return w;
 }
-__device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), &w, 4u); }
+__device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(__builtin_assume_aligned(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u), &w, 4u); }
 
 // One pass: the forces, then the body's step. false: the car's tick is not one for the core.
 // gravity: the Drive's, or what magnets made of it. goes: false for a car that is through with this tick: nothing happens to it (asked here, so that the warp's
@@ -566,7 +566,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = goes && car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
                            odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
-        if (!plain) return !goes || (!AnyCar ? MoveAnyCar(state, whole, kept, dt, newTick) : MoveAnyhow(state, whole, kept, dt, newTick));
+        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick);
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass

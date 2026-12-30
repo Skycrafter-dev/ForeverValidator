@@ -62,18 +62,13 @@ struct Lane {
     Sums &scratch;
     CudaCarKept &kept;
     // (What functions of their own get the address of lies outside: the compiler keeps the rest in registers then, and not all of it in memory.)
-    // (Not so with the plain core, whose registers are all in use: a RTX 5060 is 1.5 % slower with it.)
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+    // (With one of them in it the reference to the state is read back from memory too: every load of the state goes through an address of any kind, word by word.)
     race::CoreTriggers &triggers;
-#endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     ScriptRun &scripts;
     ReplayScriptInputs &scriptInputs;   // (the tick's)
 #endif
     nl::Mine mine;
-#if !defined(FOREVERVALIDATOR_CORE_WIDE)
-    race::CoreTriggers triggers;
-#endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
     // need of each (null: there is one set, and it is in the constant memory).
@@ -135,6 +130,7 @@ struct Lane {
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
+        if constexpr (nl::AnyCar) search.any = memory.any;
         nl::TableSearch::Cells cells;
         const bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
         search.PublishPlace(pose, wheelY);
