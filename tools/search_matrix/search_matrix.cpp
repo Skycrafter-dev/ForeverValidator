@@ -409,6 +409,14 @@ Program ToPoint(const Vector3 &p) {
 
 const char *const kNoGates = "the search sessions have no Gates evaluator (ForeverTAS refuses the target on every GPU and Twin engine)";
 
+// The world's axes turned by 20, 35 and 15 degrees about x, y and z.
+std::array<PhysicsSandboxCudaVector3, 3> TurnedAxes() {
+    const double toRadians = 3.14159265358979323846 / 180.0;
+    const double cx = std::cos(20.0 * toRadians), sx = std::sin(20.0 * toRadians), cy = std::cos(35.0 * toRadians), sy = std::sin(35.0 * toRadians),
+                 cz = std::cos(15.0 * toRadians), sz = std::sin(15.0 * toRadians);
+    return {{{cz * cy, sz * cy, -sy}, {cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx}, {cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx}}};
+}
+
 std::vector<Kind> Kinds() {
     using Objective = PhysicsSandboxCudaScriptedObjectiveKind;
     std::vector<Kind> all;
@@ -458,6 +466,14 @@ std::vector<Kind> Kinds() {
         e.entrySpeed = speed; c.evaluator = e; };
     add("shape-time", "mid", [shape](const Context &x, Configuration &c) { shape(x, c, false); });
     add("shape-speed", "mid", [shape](const Context &x, Configuration &c) { shape(x, c, true); });
+    add("shape-turned", "mid", [shape](const Context &x, Configuration &c) {
+        shape(x, c, false);
+        auto &e = std::get<PhysicsSandboxCudaCustomVolumeEntryEvaluator>(c.evaluator);
+        e.turned = true;
+        e.axes = TurnedAxes();
+        const auto &[a, b, d] = e.axes;
+        const Vector3 p = x.At(0.85).position;   // (its middle where the plain one has it)
+        e.origin = {p.x - (5.0 * a.x + 4.0 * b.x + 5.0 * d.x), p.y - (5.0 * a.y + 4.0 * b.y + 5.0 * d.y), p.z - (5.0 * a.z + 4.0 * b.z + 5.0 * d.z)}; });
     asks("stunt-points", "mid", [](const Context &x, Configuration &c) -> std::string {
         c.evaluator = PhysicsSandboxCudaStuntPointsEvaluator{};
         return x.map.first.stuntsScore ? "" : "not a stunts map"; }, Drive::OneByOne, true);
@@ -504,6 +520,13 @@ std::vector<Kind> Kinds() {
         return Scripted(Objective::Max, {I(Op::TriggerEntrySpeed, Val::Position, trigger_zone::kBox, 0.0, 2.0),
                                          I(Op::ConstantVector, Val::Speed, p.x - 4.0, p.y - 4.0, p.z - 4.0),
                                          I(Op::ConstantVector, Val::Speed, p.x + 4.0, p.y + 4.0, p.z + 4.0)}); });
+    custom("custom-turned", [](const Context &x) {
+        const Vector3 p = x.At(0.85).position;
+        std::vector<Instruction> program{I(Op::TriggerEntrySpeed, Val::Position, trigger_zone::kTurnedBox, 0.0, 6.0),
+                                         I(Op::ConstantVector, Val::Speed, -4.0, -3.0, -5.0), I(Op::ConstantVector, Val::Speed, 4.0, 3.0, 5.0),
+                                         I(Op::ConstantVector, Val::Speed, p.x, p.y, p.z)};
+        for (const auto &axis : TurnedAxes()) program.push_back(I(Op::ConstantVector, Val::Speed, axis.x, axis.y, axis.z));
+        return Scripted(Objective::Max, std::move(program)); });
     custom("custom-trigger", [](const Context &) {
         return Scripted(Objective::Min, {I(Op::CarTriggerDistance, Val::Speed, -1.0)}); }, Drive::OneByOneWithChecks);
 
