@@ -941,10 +941,54 @@ bool HoldsCarWithNestedLists(const std::string &packs,
     return true;
 }
 
+// On a card's backend the processor drives a sandbox with scripts. It says when
+// the race ended as the optimized CPU backend does.
+bool TellsFinishOnCard(const std::string &packs, const std::string &path,
+                       SimulationBackend card) {
+    const auto fail = [&path](const std::string &problem) {
+        std::cerr << path << ": finish on a card: " << problem << '\n';
+        return false;
+    };
+    const AssetBytes bytes = ReadBytes(path);
+    if (bytes.empty()) return fail("file missing");
+    std::optional<std::uint64_t> finish;
+    for (const SimulationBackend backend :
+         {SimulationBackend::OptimizedCpu, card}) {
+        auto source = OpenInstalledPackDirectory(packs);
+        if (!source) return fail(source.Error().diagnostic);
+        PhysicsSandboxOptions options;
+        options.backend = backend;
+        auto created = CreatePhysicsSandbox(std::move(source).Value(), options);
+        if (!created) return fail(created.Error().diagnostic);
+        PhysicsSandbox sandbox = std::move(created).Value();
+        ReplayIdentity identity;
+        identity.name = path;
+        const auto loaded =
+                sandbox.LoadReplay({bytes.data(), bytes.size()}, identity);
+        if (!loaded) return fail(loaded.Error().diagnostic);
+        const auto state = sandbox.AdvanceTicks(static_cast<std::uint32_t>(
+                loaded.Value().durationMs / 10u - loaded.Value().tick));
+        if (!state) return fail(state.Error().diagnostic);
+        if (!state.Value().raceCompleted || !state.Value().finishTime ||
+            state.Value().finishTimeMs !=
+                    state.Value().finishTime->estimatedNs / 1000000u) {
+            return fail("no exact finish time");
+        }
+        const std::uint64_t time = state.Value().finishTime->estimatedNs;
+        if (time != finish.value_or(time)) {
+            return fail(std::to_string(time) + " ns instead of " +
+                        std::to_string(*finish));
+        }
+        finish = time;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
-    // <replays folder> [maps, or reference|optimized-cpu|sandbox|cuda|hip, and
+    // <replays folder> [maps, or cuda-finish|hip-finish, or
+    // reference|optimized-cpu|sandbox|cuda|hip, and
     // -1 to -12: a twelfth of the replays, so that no test takes long; the
     // sandbox in 24 parts, maps in 3]. cuda and hip only when named: they need a
     // graphics card.
@@ -1065,6 +1109,17 @@ int main(int argc, char **argv) {
         }
         if (only.empty() || only == "sandbox" + sandboxShare) {
             passed = SandboxFollows(packs, tracks, replay, bytes) && passed;
+        }
+    }
+    for (const auto &[part, backend] :
+         {std::pair{"cuda-finish", SimulationBackend::Cuda},
+          std::pair{"hip-finish", SimulationBackend::Hip}}) {
+        for (const char *file : {"tmunlimiter-20-scripts.Replay.Gbx",
+                                 "tmunlimiter-20-script-finish.Replay.Gbx"}) {
+            if (only == part) {
+                passed = TellsFinishOnCard(packs, replays + file, backend) &&
+                         passed;
+            }
         }
     }
     if (only.empty() || only == "invalid") {

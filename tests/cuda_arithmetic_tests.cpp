@@ -2,7 +2,9 @@
 
 #include <iostream>
 
-int main() {
+// With an argument: every value of the functions in pairs of binary32 values,
+// not every seventh.
+int main(int argc, char **) {
     const forevervalidator::CudaBackendDiagnostics device =
             forevervalidator::QueryCudaBackendDiagnostics();
     if (!device.IsReady()) {
@@ -10,7 +12,8 @@ int main() {
         return 1;
     }
     const forevervalidator::simulation::CudaArithmeticCertification result =
-            forevervalidator::simulation::CertifyCudaArithmetic(1000000u);
+            forevervalidator::simulation::CertifyCudaArithmetic(1000000u,
+                                                              argc > 1);
     if (!result.passed) {
         std::cerr << result.diagnostic
                   << " checked=" << result.checkedValues

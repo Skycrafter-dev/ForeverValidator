@@ -978,9 +978,7 @@ bool AppendCar(const CudaHostStaticConfiguration &car,
                          packed.collisionShapes) &&
            AppendSection(car.materials, bytes, packed.materials) &&
            AppendSection(car.materialIndexByNaturalId, bytes,
-                         packed.materialIndexByNaturalId) &&
-           AppendSection(car.fakeContactTextureRgb, bytes,
-                         packed.fakeContactTextureRgb);
+                         packed.materialIndexByNaturalId);
 }
 
 }  // namespace
@@ -1081,6 +1079,17 @@ bool PackCudaStaticConfiguration(
                             bytes, shapesOfSetup.back())) {
                     return false;
                 }
+            }
+        }
+        // The textures come last: they are most of the bytes and hardly ever
+        // read, and the search core keeps only what is before them in
+        // constant memory (core/cuda_core_arguments.cuh).
+        for (std::size_t index = 0u; index < cars.size(); ++index) {
+            const CudaHostStaticConfiguration &car =
+                    index == 0u ? source : source.otherCars[index - 1u];
+            if (!AppendSection(car.fakeContactTextureRgb, bytes,
+                               cars[index].fakeContactTextureRgb)) {
+                return false;
             }
         }
         for (CudaPackedStaticConfigurationHeader &car : cars) {
@@ -1199,7 +1208,8 @@ CudaCandidateScripts UnpackCudaCandidateScripts(
 
 CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
                                           std::uint32_t memoryWords,
-                                          bool keeps) noexcept {
+                                          bool keeps,
+                                          std::uint32_t stackWords) noexcept {
     // The car's configuration has 64 bit members.
     const auto align = [](std::uint32_t words) { return (words + 3u) & ~3u; };
     CudaRaceScriptPlaces places;
@@ -1209,7 +1219,10 @@ CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
         places.kept = places.stack;
         places.stack *= 2u;
     }
-    places.car = align(places.stack + packed.stackWords);
+    places.stackWords = stackWords == 0u
+            ? packed.stackWords
+            : std::min(stackWords, packed.stackWords);
+    places.car = align(places.stack + places.stackWords);
     places.keys = places.car +
                   align(sizeof(CudaPackedStaticConfigurationHeader) / 4u);
     const std::uint32_t keys =
@@ -1223,9 +1236,10 @@ CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
     places.shapes = places.materials +
                     align(packed.materialCount *
                           sizeof(VehicleMaterialDefinition) / 4u);
-    places.words = places.shapes +
-                   align(packed.shapeCount *
-                         sizeof(CudaVehicleCollisionShape) / 4u);
+    places.installed = places.shapes +
+                       align(packed.shapeCount *
+                             sizeof(CudaVehicleCollisionShape) / 4u);
+    places.words = places.installed + 4u;
     return places;
 }
 

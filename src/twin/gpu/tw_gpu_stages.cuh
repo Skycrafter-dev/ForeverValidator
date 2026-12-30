@@ -28,6 +28,7 @@ struct CarShapesG;
 namespace tw::gpu::dev {
 
 struct DevWorld;
+struct NearKept;
 
 // CarForces, then CarIntegrateR with the force stage's pose rotation (TwinStages::Forces + Integrate, fv policy).
 __device__ void ForcesIntegrate(const model::CarForceConsts &k, const model::WaterZone *water, const race::TwRaceMap &race, model::TwinState &s,
@@ -49,6 +50,9 @@ __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const floa
 // ... none of which is a sphere
 __device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                              GpuContacts &out);
+// ... with the lane's kept list of the triangles around it (tw_gpu_near.cuh)
+__device__ void DetectScaledKept(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                                 const float vel[3], NearKept &kept, GpuContacts &out);
 // ... of a map with blocks that move, with them (tw_gpu_k_moving.cu). False: none is near, `out` not written.
 __device__ bool DetectMoving(const DevWorld &w, const model::MovingBlocks &blocks, const CarShapesG &car, const model::TwinState &s, const model::M3 &R,
                              GpuContacts &out);

@@ -150,8 +150,10 @@ struct CudaVehicleState {
 namespace cuda::facts {
 
 __device__ inline std::uint32_t WheelCount(
-        const CudaVehicleState &vehicle) {
-    return vehicle.wheels.count;
+        const CudaVehicleState &) {
+    // Every car has OfficialVehicleWheelCount wheels; the kernels refuse a state
+    // with another number. A constant spares a load at every wheel.
+    return 4u;
 }
 
 }  // namespace cuda::facts
@@ -188,6 +190,27 @@ struct CudaDynamicBodyState {
     bool dynamicActive = false;
     std::uint32_t dynamicType = 0u;
 };
+
+#if defined(__CUDACC__) || defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
+// All that is read of the state a step began with (CudaDynamicBodyState::write)
+// where nobody looks at the car but the search itself.
+__device__ inline void CopyPlace(const CHmsDyna::CHmsStateDyna &from,
+                                 CHmsDyna::CHmsStateDyna &to) {
+    to.rotation = from.rotation;
+    to.position = from.position;
+}
+
+// The same for the tick before's (CudaDynamicBodyState::temporary), which a
+// search's conditions read.
+__device__ inline void CopyMotion(const CHmsDyna::CHmsStateDyna &from,
+                                  CHmsDyna::CHmsStateDyna &to) {
+    to.rotationQuat = from.rotationQuat;
+    to.rotation = from.rotation;
+    to.position = from.position;
+    to.linearSpeed = from.linearSpeed;
+    to.angularSpeed = from.angularSpeed;
+}
+#endif
 
 struct CudaRacePhysicsState {
     CTrackManiaPlayer::RuntimeClone player{};
@@ -313,6 +336,29 @@ struct CudaCandidateState : CudaCandidatePhysicsState {
             GmVec3,
             CudaCollisionReplacementOverflowCapacity>
             collisionReplacementOverflow{};
+};
+
+// The state of a stunt search's candidate, and of the winner driven again: a
+// GPU keeps room for it in every thread that it can hold (CudaCandidateState:
+// 0.7 GB on a card with 2 GB). Neither reads the stunt events, so a search only
+// counts them (their number has a limit), and the winner's go straight to where
+// its CudaCandidateState is made.
+struct CudaSearchStuntState : CudaCandidatePhysicsState {
+    struct EventCount {
+        std::uint32_t count = 0u;
+    };
+    CudaStuntState stunts{};
+    EventCount stuntEvents{};
+};
+
+struct CudaCaptureState : CudaCandidatePhysicsState {
+    struct EventsElsewhere {
+        std::uint32_t count = 0u;
+        ReplayStuntEvent *values = nullptr;
+    };
+    CudaVehiclePassthroughState vehiclePassthrough{};
+    CudaStuntState stunts{};
+    EventsElsewhere stuntEvents{};
 };
 
 static_assert(std::is_standard_layout_v<CudaCandidatePhysicsState>);

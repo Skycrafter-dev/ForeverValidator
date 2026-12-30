@@ -45,6 +45,7 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
             "was found")
     endif()
     enable_language(CUDA)
+    include(cmake/CudaCompilerFaults.cmake)
     find_package(CUDAToolkit REQUIRED)
     if(NOT ("${FOREVERVALIDATOR_CUDA_SPLIT_COMPILE_JOBS}"
             MATCHES "^[1-9][0-9]*$"))
@@ -71,6 +72,7 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
         REQUIRED)
     if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
         find_package(CUDAToolkit REQUIRED)
+        include(cmake/CudaCompilerFaults.cmake)
     endif()
 endif()
 
@@ -190,7 +192,8 @@ target_sources(forevervalidator_core PRIVATE
     src/simulation/backends/hip/generated/hip_backend.cpp)
 if(FOREVERVALIDATOR_ENABLE_HIP)
     file(GLOB FOREVERVALIDATOR_HIP_DEVICE_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/core/*.cu")
     file(GLOB FOREVERVALIDATOR_HIP_HOST_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/hip/generated/*.cpp")
     list(REMOVE_ITEM FOREVERVALIDATOR_HIP_HOST_SOURCES
@@ -454,6 +457,15 @@ if(FOREVERVALIDATOR_ENABLE_CUDA)
         target_sources(forevervalidator_core PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/cuda_search_executor.cu")
     endif()
+    target_sources(forevervalidator_core PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_table.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_wide.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_cars_table.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_clips_table.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/simulation/backends/cuda/core/cuda_search_core_scripts.cu")
     target_link_libraries(forevervalidator_core PUBLIC CUDA::cudart)
     target_compile_definitions(forevervalidator_core PUBLIC
         FOREVERVALIDATOR_HAS_CUDA=1)
@@ -640,6 +652,7 @@ if(FOREVERVALIDATOR_BUILD_TWIN AND FOREVERVALIDATOR_BUILD_TWIN_GPU AND NOT FOREV
         set(TW_GPU_HIP ON)
     else()
         enable_language(CUDA)
+        include(cmake/CudaCompilerFaults.cmake)
         find_package(CUDAToolkit REQUIRED)
     endif()
 endif()
@@ -768,6 +781,13 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-race-clip-plan
              COMMAND forevervalidator-race-clip-plan-tests)
 
+    add_executable(forevervalidator-cuda-exact-math-pair-tests
+        tests/cuda_exact_math_pair_tests.cpp)
+    forevervalidator_configure_target(forevervalidator-cuda-exact-math-pair-tests)
+    target_include_directories(forevervalidator-cuda-exact-math-pair-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME forevervalidator-cuda-exact-math-pair
+             COMMAND forevervalidator-cuda-exact-math-pair-tests)
+
     add_executable(forevervalidator-thin-triangle-contact-tests
         tests/thin_triangle_contact_tests.cpp)
     target_link_libraries(forevervalidator-thin-triangle-contact-tests PRIVATE
@@ -795,6 +815,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-recorded-replay-tests)
     target_include_directories(forevervalidator-recorded-replay-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     set(recorded_gpu_parts)
+    if(FOREVERVALIDATOR_ENABLE_CUDA)
+        list(APPEND recorded_gpu_parts cuda-finish)
+    endif()
+    if(FOREVERVALIDATOR_ENABLE_HIP)
+        list(APPEND recorded_gpu_parts hip-finish)
+    endif()
     foreach(share RANGE 1 12)
         if(FOREVERVALIDATOR_ENABLE_CUDA)
             list(APPEND recorded_gpu_parts cuda-${share})
@@ -1036,6 +1062,19 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator-cuda-scene-pair-corpora-tests)
     add_test(NAME forevervalidator-cuda-scene-pair-corpora
              COMMAND forevervalidator-cuda-scene-pair-corpora-tests)
+
+    add_executable(forevervalidator-cuda-map-table-tests
+        tests/cuda_map_table_tests.cpp)
+    target_include_directories(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(
+        forevervalidator-cuda-map-table-tests PRIVATE
+        forevervalidator_core)
+    forevervalidator_configure_target(
+        forevervalidator-cuda-map-table-tests)
+    add_test(NAME forevervalidator-cuda-map-table
+             COMMAND forevervalidator-cuda-map-table-tests)
 
     add_executable(forevervalidator-ordered-search-admission-tests
         tests/ordered_search_admission_tests.cpp)
@@ -1398,6 +1437,21 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             forevervalidator-cuda-finish-time-origin-tests)
         add_test(NAME forevervalidator-cuda-finish-time-origin
                  COMMAND forevervalidator-cuda-finish-time-origin-tests)
+
+        add_executable(forevervalidator-cuda-map-fill-tests
+            tests/cuda_map_fill_tests.cpp
+            tests/cuda_map_fill_tests.cu)
+        target_include_directories(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(
+            forevervalidator-cuda-map-fill-tests PRIVATE
+            forevervalidator_core
+            CUDA::cudart)
+        forevervalidator_configure_target(
+            forevervalidator-cuda-map-fill-tests)
+        add_test(NAME forevervalidator-cuda-map-fill
+                 COMMAND forevervalidator-cuda-map-fill-tests)
 
         add_executable(forevervalidator-cuda-search-winner-reduction-tests
             tests/cuda_search_winner_reduction_tests.cu)

@@ -5,6 +5,7 @@
 #include "simulation/backends/cuda/cuda_scene_storage.h"
 #include "simulation/backends/cuda/cuda_search_executor.h"
 #include "simulation/backends/cuda/cuda_static_configuration.h"
+#include "simulation/runtime/replay_simulation_session.h"
 
 #include <cuda_runtime_api.h>
 
@@ -18,6 +19,29 @@
 namespace {
 
 using namespace forevervalidator::simulation;
+
+// The states as the rest of the program reads them, every value bit for bit.
+// (Not their memory: a GPU leaves in the unused bytes between the fields what
+// its registers held.)
+bool SameState(const CudaCandidateState &left, const CudaCandidateState &right) {
+    ReplaySimulationInstanceClone a, b;
+    const CudaStateConversionResult decodedLeft =
+            DecodeCudaCandidateState(left, &a);
+    if (decodedLeft != DecodeCudaCandidateState(right, &b)) {
+        return false;
+    }
+    if (decodedLeft != CudaStateConversionResult::Success) {
+        std::cerr << "the captured states cannot be read\n";
+        return false;
+    }
+    return left.candidateId == right.candidateId &&
+            left.finishTime.present == right.finishTime.present &&
+            (!left.finishTime.present ||
+             std::memcmp(&left.finishTime.value, &right.finishTime.value,
+                         sizeof(left.finishTime.value)) == 0) &&
+            ReplaySimulationInstanceSemanticHash(a) ==
+                    ReplaySimulationInstanceSemanticHash(b);
+}
 
 bool SameResult(const CudaSearchBatchExecution &left,
                 const CudaSearchBatchExecution &right) {
@@ -42,8 +66,7 @@ bool SameResult(const CudaSearchBatchExecution &left,
                     sizeof(left.best.detail1)) != 0 ||
         left.best.stateCaptured != right.best.stateCaptured ||
         (left.best.stateCaptured &&
-         std::memcmp(left.best.state.get(), right.best.state.get(),
-                     sizeof(*left.best.state)) != 0) ||
+         !SameState(*left.best.state, *right.best.state)) ||
         left.best.inputs.size() != right.best.inputs.size()) {
         return false;
     }

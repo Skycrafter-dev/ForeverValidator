@@ -30,10 +30,18 @@ enum ArithmeticOperation : std::uint32_t {
     RandomState,
     RandomNatural,
     OperationCount,
+    Quotient = OperationCount,  // (only in pairs)
 };
 
 struct ArithmeticOutputs {
     std::uint32_t bits[OperationCount]{};
+};
+
+struct PairMismatch {
+    std::uint32_t input = UINT32_MAX;
+    std::uint32_t operation = 0u;
+    std::uint32_t expected = 0u;
+    std::uint32_t actual = 0u;
 };
 
 struct SquareRootMismatch {
@@ -126,6 +134,56 @@ __global__ void ExhaustiveSquareRootKernel(
     }
 }
 
+constexpr std::uint32_t PairPasses = 7u;
+constexpr std::uint32_t PairLargest = 0x42000000u;  // 32
+
+__device__ std::uint32_t MixOnCard(std::uint32_t value) {
+    value ^= value >> 16u;
+    value *= 0x7feb352du;
+    value ^= value >> 15u;
+    value *= 0x846ca68bu;
+    value ^= value >> 16u;
+    return value;
+}
+
+// The functions in pairs of binary32 values against the binary64 ways, for the
+// binary32 values from 0 to 32 that belong to the pass, with both signs, and
+// for as many quotients.
+__global__ void PairFunctionsKernel(PairMismatch *mismatch,
+                                    std::uint32_t pass) {
+    const std::uint32_t first =
+            (blockIdx.x * blockDim.x + threadIdx.x) * PairPasses + pass;
+    const std::uint32_t stride = gridDim.x * blockDim.x * PairPasses;
+    const auto check = [&](std::uint32_t operation, std::uint32_t input,
+                           float actual, float expected) {
+        if (FloatBits(actual) != FloatBits(expected) &&
+            atomicCAS(&mismatch->input, UINT32_MAX, input) == UINT32_MAX) {
+            mismatch->operation = operation;
+            mismatch->expected = FloatBits(expected);
+            mismatch->actual = FloatBits(actual);
+        }
+    };
+    using namespace cuda::exact;
+    for (std::uint32_t bits = first; bits <= PairLargest; bits += stride) {
+        const std::uint32_t input = bits | (MixOnCard(bits) & 0x80000000u);
+        const float value = __uint_as_float(input);
+        const SinCosResult wide = detail::SinCosWide<>(value);
+        const SinCosResult both = SinCos(value);
+        check(Sin, input, cuda::exact::Sin(value), wide.sine);
+        check(Cos, input, cuda::exact::Cos(value), wide.cosine);
+        check(SinCosSin, input, both.sine, wide.sine);
+        check(SinCosCos, input, both.cosine, wide.cosine);
+        if (fabsf(value) <= 1.0f) {
+            check(Asin, input, cuda::exact::Asin(value),
+                  detail::AsinWide<>(value));
+        }
+        const float left = __uint_as_float(MixOnCard(input + 0x9e3779b9u));
+        const float right = __uint_as_float(MixOnCard(input + 0x3c6ef372u));
+        check(Quotient, input, DivideRounded(left, right),
+              detail::DivideWide<>(left, right));
+    }
+}
+
 std::uint32_t Bits(float value) {
     std::uint32_t result = 0u;
     std::memcpy(&result, &value, sizeof(result));
@@ -189,7 +247,7 @@ std::array<std::uint32_t, OperationCount> CpuOutputs(
 }  // namespace
 
 CudaArithmeticCertification CertifyCudaArithmetic(
-        std::uint32_t sampleCount) noexcept {
+        std::uint32_t sampleCount, bool everyValue) noexcept {
     CudaArithmeticCertification result;
     if (sampleCount == 0u) {
         result.diagnostic = "CUDA arithmetic sample count is zero";
@@ -204,6 +262,7 @@ CudaArithmeticCertification CertifyCudaArithmetic(
         std::uint32_t *deviceInputs = nullptr;
         ArithmeticOutputs *deviceOutputs = nullptr;
         SquareRootMismatch *deviceSquareRootMismatch = nullptr;
+        PairMismatch *devicePairMismatch = nullptr;
         cudaError_t error = cudaMalloc(
                 reinterpret_cast<void **>(&deviceInputs),
                 inputs.size() * sizeof(inputs[0]));
@@ -225,6 +284,14 @@ CudaArithmeticCertification CertifyCudaArithmetic(
                     sizeof(*deviceSquareRootMismatch));
         }
         if (error == cudaSuccess) {
+            error = cudaMalloc(reinterpret_cast<void **>(&devicePairMismatch),
+                               sizeof(*devicePairMismatch));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMemset(devicePairMismatch, 0xff,
+                               sizeof(*devicePairMismatch));
+        }
+        if (error == cudaSuccess) {
             error = cudaMemcpy(
                     deviceInputs, inputs.data(),
                     inputs.size() * sizeof(inputs[0]),
@@ -243,6 +310,13 @@ CudaArithmeticCertification CertifyCudaArithmetic(
                     deviceSquareRootMismatch);
             error = cudaGetLastError();
         }
+        const std::uint32_t passes = everyValue ? PairPasses : 1u;
+        for (std::uint32_t pass = 0u; pass < passes && error == cudaSuccess;
+             ++pass) {
+            PairFunctionsKernel<<<4096u, 256u>>>(devicePairMismatch, pass);
+            error = cudaGetLastError();
+            if (error == cudaSuccess) error = cudaDeviceSynchronize();
+        }
         if (error == cudaSuccess) {
             error = cudaMemcpy(
                     outputs.data(), deviceOutputs,
@@ -257,6 +331,12 @@ CudaArithmeticCertification CertifyCudaArithmetic(
                     sizeof(squareRootMismatch),
                     cudaMemcpyDeviceToHost);
         }
+        PairMismatch pairMismatch;
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(&pairMismatch, devicePairMismatch,
+                               sizeof(pairMismatch), cudaMemcpyDeviceToHost);
+        }
+        cudaFree(devicePairMismatch);
         cudaFree(deviceSquareRootMismatch);
         cudaFree(deviceOutputs);
         cudaFree(deviceInputs);
@@ -278,6 +358,17 @@ CudaArithmeticCertification CertifyCudaArithmetic(
                     squareRootMismatch.expected;
             result.actualBits =
                     squareRootMismatch.actual;
+        }
+        result.checkedValues += static_cast<std::uint64_t>(
+                PairLargest / PairPasses + 1u) * passes;
+        if (pairMismatch.input != UINT32_MAX) {
+            if (result.mismatchedValues == 0u) {
+                result.firstMismatchOperation = pairMismatch.operation;
+                result.firstMismatchInput = pairMismatch.input;
+                result.expectedBits = pairMismatch.expected;
+                result.actualBits = pairMismatch.actual;
+            }
+            ++result.mismatchedValues;
         }
         for (std::uint32_t index = 0u;
              index < sampleCount;

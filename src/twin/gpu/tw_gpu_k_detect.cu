@@ -1,5 +1,6 @@
 // Twin GPU engine: C's collision (tw_gpu_stages.cuh, tw_gpu_collide.cuh).
 #include "tw_gpu_collide.cuh"
+#include "tw_gpu_near.cuh"
 #include "tw_gpu_stages.cuh"
 #include "tw_gpu_arch.cuh"
 
@@ -88,6 +89,10 @@ __device__ void DetectSized(const DevWorld &w, const CarShapesG &car, const floa
 __device__ void DetectScaled(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
                              GpuContacts &out) {
     DetectT<false>(w, car, pos, R, absorb, out, nullptr);
+}
+__device__ void DetectScaledKept(const DevWorld &w, const CarShapesG &car, const float pos[3], const model::M3 &R, const float absorb[4],
+                                 const float vel[3], NearKept &kept, GpuContacts &out) {
+    if (!DetectNear(w, car, pos, R, absorb, vel, kept, out)) DetectScaled(w, car, pos, R, absorb, out);
 }
 
 }  // namespace tw::gpu::dev

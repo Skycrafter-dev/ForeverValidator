@@ -42,6 +42,10 @@ struct HipPackedSceneHeader {
     HipSceneSection actorBlocks{};
     HipSceneSection surfaceNames{};
     HipSceneSection names{};
+    HipSceneSection meshLeaves{};
+    HipSceneSection meshLeafNormals{};
+    HipSceneSection meshCells{};
+    HipSceneSection surfacePlaces{};
 };
 
 struct HipSceneTransferMetrics {

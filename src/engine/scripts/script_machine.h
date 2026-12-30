@@ -75,7 +75,7 @@ public:
         }
         sp_ -= count;
         for (std::uint32_t index = 0u; index < count; ++index) {
-            stack_[sp_ + index] = arguments[index];
+            At(sp_ + index) = arguments[index];
         }
         Enter(function);
         Execute();
@@ -93,6 +93,9 @@ public:
         return state_ == ScriptResult::TooLong;
     }
 
+    // Whether a script needed what stackGap leaves out.
+    FV_SCRIPT_HD bool NeedsStack() const { return needsStack_; }
+
     FV_SCRIPT_HD std::uint32_t Returned() const {
         return static_cast<std::uint32_t>(value_);
     }
@@ -107,7 +110,10 @@ public:
     // arguments.
     FV_SCRIPT_HD std::uint32_t Argument(std::uint32_t index) const {
         const std::uint32_t at = sp_ + index;
-        return at < program_.stackWords ? stack_[at] : 0u;
+        return at < program_.stackWords &&
+                               at >= program_.stackGap + program_.stackFrames
+                       ? stack_[at - program_.stackGap]
+                       : 0u;
     }
     FV_SCRIPT_HD float RealArgument(std::uint32_t index) const {
         return math::FloatOf(Argument(index));
@@ -177,7 +183,7 @@ public:
         if (address >= StackBase) {
             const std::uint32_t word = (address - StackBase) / 4u;
             if (word < program_.stackWords && word >= frames_ * FrameWords) {
-                at = stack_ + word;
+                at = &At(word);
             }
         } else if (address < ConstantBase) {
             at = memory_.At(address);
@@ -571,7 +577,7 @@ private:
     FV_SCRIPT_HD const std::uint32_t *Readable(std::uint32_t address) {
         if (address >= StackBase) {
             const std::uint32_t word = (address - StackBase) / 4u;
-            return word < program_.stackWords ? stack_ + word : nullptr;
+            return word < program_.stackWords ? &At(word) : nullptr;
         }
         if (address >= ConstantBase) {
             const std::uint32_t word = (address - ConstantBase) / 4u;
@@ -653,16 +659,27 @@ private:
         }
     }
 
-    FV_SCRIPT_HD std::uint32_t &Word(std::int32_t place) {
-        const std::uint32_t at = fp_ - static_cast<std::uint32_t>(place);
+    // Where a word of the stack is.
+    FV_SCRIPT_HD std::uint32_t &At(std::uint32_t at) {
+        const std::uint32_t lowest = program_.stackGap + program_.stackFrames;
+        if (at - lowest < program_.stackWords - lowest) {
+            return stack_[at - program_.stackGap];
+        }
+        if (at < program_.stackFrames) return stack_[at];
         // The last word is for places that a damaged script could name.
-        return stack_[at < program_.stackWords ? at
-                                               : program_.stackWords - 1u];
+        if (at < lowest) StopForStack();
+        return stack_[program_.stackWords - program_.stackGap - 1u];
+    }
+    FV_SCRIPT_CALL void StopForStack() {
+        needsStack_ = true;
+        Stop(ScriptResult::TooMuchMemory);
+    }
+
+    FV_SCRIPT_HD std::uint32_t &Word(std::int32_t place) {
+        return At(fp_ - static_cast<std::uint32_t>(place));
     }
     FV_SCRIPT_HD std::uint32_t &Top(std::uint32_t index = 0u) {
-        const std::uint32_t at = sp_ + index;
-        return stack_[at < program_.stackWords ? at
-                                               : program_.stackWords - 1u];
+        return At(sp_ + index);
     }
     FV_SCRIPT_HD std::int32_t Whole(std::int32_t place) {
         return static_cast<std::int32_t>(Word(place));
@@ -712,6 +729,13 @@ private:
         const std::uint32_t bottom = (frames_ + 1u) * FrameWords;
         if (sp_ < bottom || sp_ - bottom < function.stackWords) {
             Stop(ScriptResult::TooMuchMemory);
+            return;
+        }
+        if (program_.stackGap != 0u &&
+            (bottom > program_.stackFrames ||
+             sp_ - function.stackWords <
+                     program_.stackGap + program_.stackFrames)) {
+            StopForStack();
             return;
         }
         std::uint32_t *frame = stack_ + frames_ * FrameWords;
@@ -857,6 +881,7 @@ private:
     }
 
     FV_SCRIPT_CALL void Execute();
+    FV_SCRIPT_HD std::uint32_t ExecuteCommon(std::uint32_t left);
     FV_SCRIPT_CALL void ExecuteRare(const ScriptOp &op);
     FV_SCRIPT_HD void CallHost(const ScriptOp &op, std::uint32_t words) {
         host_.Call(*this, op.value, op.second);
@@ -877,7 +902,7 @@ private:
         }
         sp_ -= Words;
         for (std::uint32_t index = 0u; index < Words; ++index) {
-            stack_[sp_ + index] = eventArguments_[index];
+            At(sp_ + index) = eventArguments_[index];
         }
         Enter(function, EventFrame);
     }
@@ -897,6 +922,7 @@ private:
     std::uint32_t frames_ = 0u;
     std::uint32_t event_ = ScriptModuleInfo::None;
     std::uint32_t eventArguments_[2] = {0u, 0u};
+    bool needsStack_ = false;
 };
 
 }  // namespace forevervalidator::scripts

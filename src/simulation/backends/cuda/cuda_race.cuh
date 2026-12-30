@@ -27,14 +27,16 @@ __device__ inline void SetSpawn(
     race.player.currentSpawnLocation = spawn;
 }
 
+template <typename Candidate>
 __device__ inline void ClearFreewheel(
-        CudaCandidatePhysicsState &candidate) {
+        Candidate &candidate) {
     candidate.vehicle.controls.forcedLowSpeedFriction = false;
     ++candidate.race.progress.freewheelClearCount;
 }
 
+template <typename Candidate>
 __device__ inline bool AcceptCheckpointSlot(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         std::uint32_t checkpointIndex,
         std::uint32_t checkpointSlot,
         const GmIso4 &spawn,
@@ -76,9 +78,9 @@ __device__ inline bool AcceptCheckpointSlot(
     return true;
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Checkpoint(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts) {
     CudaRacePhysicsState &race = candidate.race;
@@ -111,9 +113,9 @@ __device__ inline void Checkpoint(
     }
 }
 
-template <typename Scripts>
+template <typename Candidate, typename Scripts>
 __device__ inline void Finish(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts) {
     CudaRacePhysicsState &race = candidate.race;
@@ -167,9 +169,9 @@ __device__ inline void Finish(
 
 }  // namespace detail
 
-template <typename Scripts = const NoRaceScripts>
+template <typename Scripts = const NoRaceScripts, typename Candidate>
 __device__ inline void OnTriggerContact(
-        CudaCandidatePhysicsState &candidate,
+        Candidate &candidate,
         const CudaSceneActor &actor,
         Scripts &scripts = NoRaceScripts{}) {
     if (!actor.hasCheckpoint ||
@@ -197,6 +199,92 @@ __device__ inline void OnTriggerContact(
         return;
     }
 }
+
+// How far a car was before a tick.
+struct ProgressBefore {
+    std::uint32_t lapCheckpoints = 0u;
+    std::uint32_t events = 0u;
+    std::uint32_t laps = 0u;
+    std::uint32_t finishes = 0u;
+};
+
+// Words of a record, 16 bytes at a time where they lie so, and eight such loads under way together.
+__device__ __forceinline__ void LoadWords(const std::uint32_t *from, std::uint32_t *to, std::uint32_t count) {
+    std::uint32_t w = 0u;
+    for (; w < count && (reinterpret_cast<std::uintptr_t>(from + w) & 15u) != 0u; ++w) to[w] = from[w];
+#pragma unroll 1
+    for (; w + 32u <= count; w += 32u) {
+        uint4 four[8];
+#pragma unroll
+        for (std::uint32_t q = 0u; q < 8u; ++q) four[q] = *reinterpret_cast<const uint4 *>(from + w + 4u * q);
+#pragma unroll
+        for (std::uint32_t q = 0u; q < 8u; ++q) { to[w + 4u * q] = four[q].x; to[w + 4u * q + 1u] = four[q].y; to[w + 4u * q + 2u] = four[q].z; to[w + 4u * q + 3u] = four[q].w; }
+    }
+#pragma unroll 1
+    for (; w + 4u <= count; w += 4u) {
+        const uint4 four = *reinterpret_cast<const uint4 *>(from + w);
+        to[w] = four.x; to[w + 1u] = four.y; to[w + 2u] = four.z; to[w + 3u] = four.w;
+    }
+#pragma unroll 1
+    for (; w < count; ++w) to[w] = from[w];
+}
+
+// The search core's own way with triggers: the car's race is only in its record, as the core loads it. The first trigger that
+// the car touches brings it here, and it goes back when the record is saved.
+class CoreTriggers {
+public:
+    __device__ __forceinline__ CoreTriggers() {}
+    __device__ __forceinline__ void Reset(const std::uint32_t *stateWords) {   // (where the car's race is read when it is wanted)
+        words_ = stateWords; here_ = false; touched_ = false;
+    }
+    __device__ __forceinline__ void BeginTick() { touched_ = false; }
+    __device__ __forceinline__ bool Touched() const { return touched_; }     // in this tick
+    __device__ __forceinline__ bool Here() const { return here_; }
+    __device__ __forceinline__ const CudaRacePhysicsState &Race() const { return its_.car.race; }
+    __device__ __forceinline__ const ProgressBefore &Before() const { return before_; }
+    // Whether the tick took a checkpoint or a finish.
+    __device__ __forceinline__ bool Took() const {
+        return touched_ && (its_.car.race.progress.totalCheckpointEventCount != before_.events || its_.car.race.progress.finishCount != before_.finishes);
+    }
+    // Whether the contact ends the car's low speed friction.
+    __device__ __noinline__ bool Touch(const CudaSceneActor *actor, std::uint32_t tickTimeMs) {
+        if (!here_) { Move(nullptr); here_ = true; }
+        auto &car = its_.car;
+        if (!touched_) {
+            const ReplayRaceProgress &at = car.race.progress;
+            before_ = {at.currentLapCheckpointCount, at.totalCheckpointEventCount, at.completedLapCount, at.finishCount};
+            touched_ = true;
+        }
+        car.world.tickTimeMs = tickTimeMs;
+        car.vehicle.controls.forcedLowSpeedFriction = true;
+        OnTriggerContact(car, *actor);
+        return !car.vehicle.controls.forcedLowSpeedFriction;
+    }
+    __device__ __noinline__ void Save(std::uint32_t *stateWords) { words_ = stateWords; Move(stateWords); }
+
+private:
+    struct Car {   // (what OnTriggerContact reads and writes of a car)
+        struct { std::uint32_t tickTimeMs; } world;
+        struct { struct { bool forcedLowSpeedFriction; } controls; } vehicle;
+        CudaRacePhysicsState race;
+    };
+    union Its {
+        Car car;
+        __device__ __forceinline__ Its() {}
+    };
+    __device__ __forceinline__ void Move(std::uint32_t *to) {   // (null: from the words)
+        static_assert(sizeof(CudaRacePhysicsState) % 4u == 0u && offsetof(CudaCandidatePhysicsState, race) % 4u == 0u);
+        auto *const race = reinterpret_cast<std::uint32_t *>(&its_.car.race);
+        constexpr std::uint32_t Words = sizeof(CudaRacePhysicsState) / 4u, At = offsetof(CudaCandidatePhysicsState, race) / 4u;
+        if (to == nullptr) { LoadWords(words_ + At, race, Words); return; }
+#pragma unroll(1)   // (rare, and long otherwise)
+        for (std::uint32_t w = 0u; w < Words; ++w) to[At + w] = race[w];
+    }
+    const std::uint32_t *words_;
+    bool here_, touched_;
+    ProgressBefore before_;
+    Its its_;
+};
 
 }  // namespace forevervalidator::simulation::cuda::race
 

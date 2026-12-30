@@ -251,13 +251,10 @@ __device__ inline void IntegrateStep(
         }
     }
 
-    destination.inverseInertiaWorld =
-            detail::Transpose(destination.rotation);
     destination.inverseInertiaWorld = detail::Compose(
-            destination.inverseInertiaWorld,
-            body.parameters.bodyInertiaLike);
-    destination.inverseInertiaWorld = detail::Compose(
-            destination.inverseInertiaWorld,
+            detail::Compose(
+                    detail::Transpose(destination.rotation),
+                    body.parameters.bodyInertiaLike),
             destination.rotation);
 }
 
@@ -451,6 +448,31 @@ __device__ inline void PostCollision(
     body.current.position.z += replacement.z;
 }
 
+// The place and speeds of a body in variables of their own, which the compiler
+// keeps in registers: a candidate's whole state is in local memory, where every
+// access is a load or a store.
+struct RegisterMotion {
+    GmMat3 rotation;
+    GmVec3 position;
+    GmVec3 linearSpeed;
+    GmVec3 angularSpeed;
+};
+
+__device__ __forceinline__ void LoadMotion(
+        const CHmsDyna::CHmsStateDyna &from, RegisterMotion &to) {
+    to.rotation = from.rotation;
+    to.position = from.position;
+    to.linearSpeed = from.linearSpeed;
+    to.angularSpeed = from.angularSpeed;
+}
+
+// (the place does not change while forces and contacts are worked through)
+__device__ __forceinline__ void StoreSpeeds(
+        const RegisterMotion &from, CHmsDyna::CHmsStateDyna &to) {
+    to.linearSpeed = from.linearSpeed;
+    to.angularSpeed = from.angularSpeed;
+}
+
 // CHmsItem::RefreshCorpusesFromSolid
 __device__ inline void RefreshBodyParameters(
         HipCandidatePhysicsState &candidate) {
@@ -469,6 +491,19 @@ __device__ inline void RefreshBodyParameters(
                     vehicleContactFeedbackScale;
     candidate.body.parameters.localCenterOfMass =
             candidate.body.physicalParameters.localCenterOfMass;
+}
+
+// The same for what may have changed since the first time: a respawn takes the
+// damping, and the forces set the other two.
+__device__ inline void RefreshVaryingBodyParameters(
+        HipCandidatePhysicsState &candidate) {
+    candidate.body.parameters.linearDampingScale =
+            candidate.body.physicalParameters.linearFluidFriction;
+    candidate.body.parameters.angularDampingScale =
+            candidate.body.physicalParameters.physicalResponseCoefA;
+    candidate.body.parameters.forceScale =
+            candidate.body.physicalParameters.
+                    vehicleContactFeedbackScale;
 }
 
 }  // namespace forevervalidator::simulation::hip::dynamics

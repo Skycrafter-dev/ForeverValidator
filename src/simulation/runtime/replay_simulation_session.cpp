@@ -2554,9 +2554,11 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
         forevervalidator::simulation::CudaSearchExecutorConfiguration
                 &&configuration,
         std::uint64_t initialControlCursor,
-        std::string *diagnostic) const {
+        std::string *diagnostic,
+        std::unique_ptr<forevervalidator::simulation::CudaSearchExecutor> previous) const {
 #if !FOREVERVALIDATOR_HAS_CUDA
     (void)configuration;
+    (void)previous;
     (void)initialControlCursor;
     if (diagnostic != nullptr) {
         *diagnostic = "CUDA support is not compiled into this build";
@@ -2606,7 +2608,7 @@ ReplaySimulationSession::CreateCudaSearchExecutor(
     configuration.deviceStaticConfiguration =
             impl->cudaDeviceConfiguration.DeviceData();
     return forevervalidator::simulation::CudaSearchExecutor::Create(
-            configuration, diagnostic);
+            configuration, diagnostic, std::move(previous));
 #endif
 }
 
@@ -2616,7 +2618,8 @@ ReplaySimulationSession::CreateHipSearchExecutor(
         forevervalidator::simulation::CudaSearchExecutorConfiguration
                 &&configuration,
         std::uint64_t initialControlCursor,
-        std::string *diagnostic) const {
+        std::string *diagnostic,
+        std::unique_ptr<forevervalidator::simulation::HipSearchExecutor> previous) const {
     if (impl->backend != forevervalidator::SimulationBackend::Hip ||
         !impl->instance.runtime || !impl->hipDeviceScene.Ready() ||
         !impl->hipDeviceConfiguration.Ready()) {
@@ -2653,7 +2656,7 @@ ReplaySimulationSession::CreateHipSearchExecutor(
     hipConfiguration.deviceStaticConfiguration =
             impl->hipDeviceConfiguration.DeviceData();
     return forevervalidator::simulation::HipSearchExecutor::Create(
-            hipConfiguration, diagnostic);
+            hipConfiguration, diagnostic, std::move(previous));
 }
 #endif
 
