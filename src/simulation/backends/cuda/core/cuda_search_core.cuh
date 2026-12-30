@@ -198,9 +198,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     for (;;) {
     std::uint32_t warp = warps;
     if (threadIdx.x == 0u) {
-        if (*reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps) {
-            if (over) *a.running = 1u; else warp = atomicAdd(a.turns, 1u);
-        }
+        if (!over && *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps) warp = atomicAdd(a.turns, 1u);
     }
     warp = __shfl_sync(Everyone, warp, 0u);
     if (warp >= warps) break;
@@ -249,6 +247,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         a.resumeWords[stride + lane] = tickIndex;
         MoveCoreState<true>(words, stride, state);
+        if (car.triggers.events != 0u) car.triggers.Save();
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
         ResumeRecord<true> record(a.resumeWords, stride, lane, 2u + StateWords);
         TransferCoreRest(record, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
@@ -260,7 +259,6 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         atomicAdd(a.whys + (car.why < CoreWhys ? car.why : 0u), 1u);
         a.resumeWords[lane] = ResumeCold | (tickIndex + 1u);
         a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
-        *a.running = 1u;
         has = false;
         waits = true;
     };
@@ -293,6 +291,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         eventCount = a.eventCounts[slot];
         nextEventTimeMs = nextEvent.timeMs;
         car.left = 0u;
+        car.triggers = cuda::race::CoreTriggers{};
+        car.triggers.words = words;
+        car.triggers.stride = stride;
         kept = CudaCarKept{};   // (another car's)
         has = true;
         if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive))) cold();
@@ -322,7 +323,6 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
         if (waited) {   // (the present kernel had no time for it)
             a.cold[1u + atomicAdd(a.cold, 1u)] = lane;
-            *a.running = 1u;
             waits = true;
         }
         if (paused) { slot = a.who[lane]; load(); }
@@ -381,7 +381,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             continue;
         }
         const CoreLook look{observer, judged};
-        car.Pass(scene, configuration, Constants().car, Constants().answer, memory, near, has, look);
+        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
         const bool gone = goes && !has;
         if (gone) leaves();
         if (goes && !gone && car.left == 0u) {   // its tick is over
@@ -414,9 +414,12 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         }
     }
     if (has) save();
-    if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.running = 1u;
-    over = late();
+    if (has || (!waits && !empty && *reinterpret_cast<volatile std::uint32_t *>(a.taken) < a.candidateCount)) *a.goesOn = 1u;
+    over = a.limits.ticks != 0u && late();
     }
+    // (what the launches before this one left to do in the same round of turns counts too)
+    if (threadIdx.x == 0u && (*reinterpret_cast<volatile std::uint32_t *>(a.goesOn) != 0u || *reinterpret_cast<volatile std::uint32_t *>(a.cold) != 0u ||
+                              *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps)) *a.running = 1u;
 }
 
 const void *CudaCoreSearchKernel() { return reinterpret_cast<const void *>(SimulateSearchCoreKernel); }

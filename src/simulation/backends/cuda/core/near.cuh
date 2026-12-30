@@ -611,6 +611,9 @@ struct Touches {
     std::uint32_t collisionCount = 0u, replacementOverflowCount = 0u;
     float replacementSumX = 0.0f, replacementSumY = 0.0f, replacementSumZ = 0.0f;
     col::OverflowReason overflowReason = col::OverflowReason::None;
+#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
+    forevervalidator::simulation::cuda::race::CoreTriggers *triggers = nullptr;
+#endif
     struct One { GmVec3 separation, impulseNormal, contactPoint; std::uint32_t materialA, materialB, movingShapeIndex, staticSurfaceIndex, staticActorIndex; };
     __device__ __forceinline__ const Touch *Place(std::uint32_t index) const { return back->touch + (index < ContactsInShared ? b->touch[index][threadIdx.x] : back->order[index][threadIdx.x]); }
     __device__ __forceinline__ One Ordered(std::uint32_t index) const {

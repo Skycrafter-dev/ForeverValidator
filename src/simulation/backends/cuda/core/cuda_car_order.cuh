@@ -9,20 +9,31 @@ constexpr std::uint32_t SideBits = 8u, HeightBits = 2u, Cells = 1u << (2u * Side
 struct Box { int low[3], high[3]; };   // in 1/16 m, as whole numbers: their least and most need no loop
 // The records: word w of record r at words[w * lanes + r]. Word 0: 0: a car that goes on; WaitingBit | tick: it waits for the other kernel; otherwise empty.
 constexpr std::uint32_t WaitingBit = 0x40000000u, WaitingMask = 0xc0000000u, EmptyCell = Cells - 2u, WaitingCell = Cells - 1u;
+// A round of turns, as counts on the GPU: the warps that had theirs; whether a car goes on after its turn; the cars that wait for
+// the other kernel; the rounds so far.
+struct Round {
+    std::uint32_t *turns, *goesOn, *waiting, *rounds;
+    // Begins the next one if this one is over.
+    __host__ __device__ bool Next(std::uint32_t lanes) const {
+        if (*turns < lanes / 32u) return false;
+        *turns = *goesOn = *waiting = 0u;
+        ++*rounds;
+        return true;
+    }
+};
 struct View {
     const std::uint32_t *words;
     std::uint32_t lanes, positionWord;
     std::uint32_t *order;
     Box *box;
     std::uint32_t *sums, *counts;
-    std::uint32_t *turns;   // the warps that had their turn; when all had, there is a new order (*again)
-    std::uint32_t *again;
+    Round round;
+    std::uint32_t *again;   // there is to be a new order
     __device__ __forceinline__ float At(std::uint32_t axis, std::uint32_t lane) const { return __uint_as_float(words[static_cast<std::size_t>(positionWord + axis) * lanes + lane]); }
 };
 __device__ __forceinline__ int Sixteenths(float v) { return static_cast<int>(rintf(fminf(fmaxf(v * 16.0f, -1.0e8f), 1.0e8f))); }   // (a place that is no number: anywhere)
 __global__ inline void AgainKernel(View v) {
-    *v.again = *v.turns >= v.lanes / 32u ? 1u : 0u;
-    if (*v.again != 0u) *v.turns = 0u;
+    *v.again = v.round.Next(v.lanes) ? 1u : 0u;
 }
 __global__ inline void BoxKernel(View v) {
     if (*v.again == 0u) return;
@@ -94,9 +105,8 @@ __global__ inline void PlaceKernel(View v) { if (*v.again == 0u) return;
 }
 static_assert(Cells / BlockSize == 1024u);
 #if defined(CORE_SAYS_SAMPLES)   // (the stand-in for a card on the processor: any order will do, this one mixes the cars)
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *turns, std::uint32_t *, cudaStream_t = nullptr) {
-    if (*turns < lanes / 32u) return cudaSuccess;
-    *turns = 0u;
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, const Round &round, std::uint32_t *, cudaStream_t = nullptr) {
+    if (!round.Next(lanes)) return cudaSuccess;
     static std::uint32_t turn = 0u; ++turn;
     const auto key = [&](std::uint32_t r) { const std::uint32_t w = words[r]; return w == 0u ? 0u : (w & WaitingMask) == WaitingBit ? 2u : 1u; };
     for (std::uint32_t i = 0u; i < lanes; ++i) order[i] = i;
@@ -106,8 +116,8 @@ inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lane
 #else
 // When all warps had their turn: leaves order[0 .. lanes): the records of the cars that go on, neighbours side by side; then the empty ones; those that wait last. scratch: ScratchWords words, not kept.
 // Only launches on the stream: no copy to the host, no waiting. positionWord: where the car's position begins in a record.
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *turns, std::uint32_t *scratch, cudaStream_t stream = nullptr) {
-    const View v = {words, lanes, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u, turns, scratch + 6u};
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, const Round &round, std::uint32_t *scratch, cudaStream_t stream = nullptr) {
+    const View v = {words, lanes, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u, round, scratch + 6u};
     const std::uint32_t blocks = (lanes + BlockSize - 1u) / BlockSize;
     static const Box Nothing = {{INT32_MAX, INT32_MAX, INT32_MAX}, {INT32_MIN, INT32_MIN, INT32_MIN}};
     cudaError_t e = cudaMemsetAsync(v.counts, 0, Cells * 4u, stream);
