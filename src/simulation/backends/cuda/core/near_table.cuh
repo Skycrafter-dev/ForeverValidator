@@ -3,6 +3,7 @@
 #pragma once
 #include "simulation/backends/cuda/core/near.cuh"
 #include "simulation/backends/cuda/core/near_exact.cuh"
+#include "simulation/backends/cuda/core/map_sieve.cuh"
 namespace nearlist {
 __device__ __forceinline__ Named ReadNamed(const Named *from) {
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
@@ -76,7 +77,6 @@ struct TableSearch : Search {
     }
     // The map table (maptable.md): the cells of the wheels' centers and of the car's middle. False: the table does not know them.
     static constexpr std::uint32_t MostPieceNumber = 0x3ffffffu;
-    __device__ __forceinline__ static float PlaneRoomOf(std::uint32_t entry) { return fmaf(static_cast<float>(entry >> 30u), 0.75f * BodyRoom, BodyRoom); }   // (TableMaker::Entry)
     template <std::uint32_t Of> struct Bits { static constexpr std::uint32_t Count = Of; };
     static constexpr std::uint32_t MostWheels = 192u;
     struct Cells { std::uint32_t wheel[4], body; float from[3]; bool waits; };   // (from: where the boxes of the body's block are counted from; waits: a block is not there yet)
@@ -266,28 +266,8 @@ struct TableSearch : Search {
                     std::uint32_t found = 0u;
                     if (from + lane < allSifted && (doneSifted & me) == 0u) {
                         const std::uint32_t whose = it >> 27u, h = it >> 24u & 7u;
-                        const float4 *const p4 = b.pose[whose];
-                        const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose]; const float tx = t.x, ty = t.y, tz = t.z;
-                        const float cx = hot.x[h], cy = h < 4u ? reinterpret_cast<const float *>(p4 + 3)[h] : hot.y[h], cz = hot.z[h], widest = hot.widest[h];
-                        const float (&s)[4] = hot.sieve[h];
-                        const float nx = Dot3(p.plane[0], p.plane[1], p.plane[2], r0.x, r0.y, r0.z), ny = Dot3(p.plane[0], p.plane[1], p.plane[2], r1.x, r1.y, r1.z), nz = Dot3(p.plane[0], p.plane[1], p.plane[2], r2.x, r2.y, r2.z);
-                        const float off = fmaf(nz, cz, fmaf(ny, cy, fmaf(nx, cx, Dot3(p.plane[0], p.plane[1], p.plane[2], tx, ty, tz) - p.plane[3])));
-                        const float twist = 0.5f * s[3], sx = s[0] * nx, sy = fmaf(s[1], ny, twist * nz), sz = fmaf(s[2], nz, twist * ny);
-                        const float root = NearRoot(fmaf(sz, nz, fmaf(sy, ny, sx * nx)) + 1.0e-30f), per = root * root, by = off * per;   // (no plane is known: n is 0, and so is by)
-                        const float room = PlaneRoomOf(its.entry), more = h < 4u ? 0.0f : __uint_as_float((its.entry >> 27u & 7u) + 122u << 23u);   // (the entry of a wheel's list has none of these bits)
-                        const float beyond = fmaxf(fabsf(off) - room, 0.0f), left = 1.001f - beyond * beyond * per, loose = widest * room * root + more;
-                        const float ex = fmaf(-sx, by, cx), ey = fmaf(-sy, by, cy), ez = fmaf(-sz, by, cz);
-                        // (how far the ellipse reaches from its middle along a direction of the car's space, and whether that is as far as 'far')
-                        const auto reaches = [&](float x, float y, float z, float far) {
-                            const float along = fmaf(z, sz, fmaf(y, sy, x * sx)), wide = fmaf(-along * along, per, fmaf(y * z, s[3], fmaf(z * z, s[2], fmaf(y * y, s[1], x * x * s[0])))), least = fmaxf(far - loose, 0.0f);
-                            return least * least <= fmaf(wide, left, 1.0e-5f);
-                        };
-                        const auto half = [&](std::uint32_t axis) { const std::uint32_t v = p.half >> 10u * axis & 1023u; return v == 1023u ? 1.0e9f : static_cast<float>(v) * 0.0625f; };
-                        const float x = fmaf(ez, r2.x, fmaf(ey, r1.x, fmaf(ex, r0.x, tx))), y = fmaf(ez, r2.y, fmaf(ey, r1.y, fmaf(ex, r0.y, ty))), z = fmaf(ez, r2.z, fmaf(ey, r1.z, fmaf(ex, r0.z, tz)));
-                        const bool near = (off > -room) & (left > 0.0f) & reaches(r0.x, r1.x, r2.x, fabsf(x - p.middle[0]) - half(0u)) & reaches(r0.y, r1.y, r2.y, fabsf(y - p.middle[1]) - half(1u)) & reaches(r0.z, r1.z, r2.z, fabsf(z - p.middle[2]) - half(2u));
-                        const float side = Dot3(x, y, z, p.side[0], p.side[1], p.side[2]) - p.side[3];
-                        const bool both = reaches(Dot3(p.side[0], p.side[1], p.side[2], r0.x, r0.y, r0.z), Dot3(p.side[0], p.side[1], p.side[2], r1.x, r1.y, r1.z), Dot3(p.side[0], p.side[1], p.side[2], r2.x, r2.y, r2.z), fabsf(side) - BodyRoom);
-                        found = (near & ((side < 0.0f) | both) ? 1u : 0u) | (near & ((side >= 0.0f) | both) ? (its.entry & 1u) << 1u : 0u);
+                        const float4 *const p4 = b.pose[whose]; const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose];
+                        found = Sieve(hot, p, its.entry, h, r0, r1, r2, t.x, t.y, t.z, h < 4u ? reinterpret_cast<const float *>(p4 + 3)[h] : hot.y[h]);
                     }
                     if (lane == 0u) NEAR_TABLE(6, 1); NEAR_TABLE(5, from + lane < allSifted && (doneSifted & me) == 0u);
                     return put(Bits<2u>{}, __popc(found), tests, MostSure, doneSifted, [&](std::uint32_t to) {

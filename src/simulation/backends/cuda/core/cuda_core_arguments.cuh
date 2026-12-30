@@ -68,6 +68,7 @@ struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
     nearlist::Back *nearBack;
+    nearlist::MapTable map;   // (bricks null: this launch goes by the lists. Apart from the scene: the kernel that has the lists alone is not to carry it)
     const CudaCandidateState *branchState;
     const DeviceControlState *mutableBoundaryControls;
     const CudaControlTick *baselineTicks;

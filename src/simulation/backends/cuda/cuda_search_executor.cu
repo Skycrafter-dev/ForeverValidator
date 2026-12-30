@@ -7547,7 +7547,7 @@ struct CudaSearchExecutor::Impl {
         return path;
     }
     // The table for a launch: made or taken over at a session's first one, when its own memory is all there.
-    void PrepareCoreMap(nearlist::Scene &scene) {
+    void PrepareCoreMap(nearlist::MapTable &to) {
         if (coreMapSource != nullptr) {
             const std::unique_ptr<CoreMapSource> source = std::move(coreMapSource);
             const auto began = std::chrono::steady_clock::now();
@@ -7560,7 +7560,7 @@ struct CudaSearchExecutor::Impl {
         }
         if (coreMap.Get() == nullptr) return;
         if (!coreMap.Get()->Fill()) { coreMap.Give(true); static_cast<void>(cudaGetLastError()); return; }
-        scene.map = coreMap.Get()->Table();
+        to = coreMap.Get()->Table();
     }
 #endif
 #endif
@@ -8779,7 +8779,7 @@ struct CudaSearchExecutor::Impl {
         a.scripts = ScriptLaunch();
         a.nearScene = coreScene; a.nearScene.nodes = coreNodes.Get(); a.nearScene.order = coreOrder.Get(); a.nearScene.ground = coreGround.Get();
 #if FOREVERVALIDATOR_CORE_MAP
-        PrepareCoreMap(a.nearScene);
+        PrepareCoreMap(a.map);
 #endif
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
@@ -8837,7 +8837,7 @@ struct CudaSearchExecutor::Impl {
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
-        const bool byTable = a.nearScene.map.bricks != nullptr;
+        const bool byTable = a.map.bricks != nullptr;
         const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
         const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);
         a.resumeWords = coreRecords.Get();

@@ -36,6 +36,9 @@ struct NearMemory {
     const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
     const CudaPackedStaticConfigurationHeader *whole = nullptr;
     const nl::Kind *kinds = nullptr;   // (null: the car has the same shapes in all of its sets of numbers)
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+    const nl::MapTable &map;
+#endif
 };
 
 struct NoLook {
@@ -109,9 +112,9 @@ struct Lane {
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
         nl::TableSearch::Cells cells;
-        const bool known = search.LookUp(memory.scene.map, pose, wheelY, turn, cells);
+        const bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
         search.PublishPlace(pose, wheelY);
-        search.RunTable(memory.scene.map, pose, turn && known, cells);
+        search.RunTable(memory.map, pose, turn && known, cells);
         const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
         const std::uint32_t count = turn && known && search.room ? ordered : nl::NoList;
         if (turn && count == nl::NoList) why = !known ? (cells.waits ? NoBlockYet : NoListHere) : !search.room ? NoRoomHere : UnknownOrder;
