@@ -554,8 +554,10 @@ public:
             std::uint32_t *runningDevice,
             std::uint32_t *runningHost,
             Launch &&launch,
-            Cancel &&cancel) {
+            Cancel &&cancel,
+            double mostScale = 4.0) {
         base_ = base;
+        mostScale_ = mostScale;
         milliseconds_ = milliseconds;
         scale_ = &scale;
         cudaError_t error = Queue(launch, false, Limits(), runningDevice, runningHost);
@@ -668,7 +670,7 @@ private:
                 // (a step at a time: the next slice is queued already)
                 const double step = std::clamp(
                         milliseconds_ / milliseconds, 0.7, 1.4);
-                *scale_ = std::clamp(*scale_ * step, 1.0 / 64.0, 4.0);
+                *scale_ = std::clamp(*scale_ * step, 1.0 / 64.0, mostScale_);
             }
         }
         first_ = (first_ + 1u) % kSlots;
@@ -678,6 +680,7 @@ private:
     std::array<Slice, kSlots> slices_;
     SliceLimits base_;
     double milliseconds_ = 0.0;
+    double mostScale_ = 4.0;
     double *scale_ = nullptr;
     std::uint32_t *runningHost_ = nullptr;
     std::uint32_t first_ = 0u;
@@ -7032,7 +7035,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t CoreLanes() const { return CoreLanes(configuration.maximumBatchSize); }
     static bool AllocateCoreCars(std::size_t candidates, DeviceAllocation<std::uint32_t> &cold, DeviceAllocation<std::uint32_t> &records, DeviceAllocation<std::uint32_t> &order) {
         const std::size_t lanes = CoreLanes(candidates);
-        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords);
+        return cold.Allocate(lanes + 7u + CoreWhys) && records.Allocate(lanes * (CoreRecordWords() + 2u)) && order.Allocate(lanes + cuda::carorder::ScratchWords + lanes / CoreBlockSize);
     }
     static constexpr std::size_t CoreRecordWords() {
         return (SimulationResumeWords<CudaCandidatePhysicsState>() + 7u) / 8u * 8u;
@@ -8224,6 +8227,7 @@ struct CudaSearchExecutor::Impl {
         a.taken = coreCold.Get() + CoreLanes() + 3u;
         a.turns = a.taken + 1u;
         a.whys = a.turns + 1u;
+        a.busy = carOrder.Get() + CoreLanes() + cuda::carorder::ScratchWords;
         a.snapshots = launch.snapshots;
         a.cold = coreCold.Get();
         std::uint32_t *const coldCounts = coreCold.Get() + CoreLanes() + 1u;
@@ -8233,6 +8237,7 @@ struct CudaSearchExecutor::Impl {
         if (!resumed) {
             if (error == cudaSuccess) error = cudaMemsetAsync(a.taken, 0, (4u + CoreWhys) * sizeof(std::uint32_t));
             if (error == cudaSuccess) error = cudaMemsetAsync(a.resumeWords, ResumeNotBegunByte, a.lanes * sizeof(std::uint32_t));
+            if (error == cudaSuccess) error = cudaMemsetAsync(a.busy, 0, a.lanes / CoreBlockSize * sizeof(std::uint32_t));
         }
         // Neighbours into one warp: they share their triangles, and their ticks have as many substeps.
         if (!resumed && error == cudaSuccess) error = cudaMemsetAsync(a.turns, 0x7f, sizeof(std::uint32_t));   // (a new order)
@@ -8736,6 +8741,11 @@ struct CudaSearchExecutor::Impl {
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
+        double simulationMostScale = 4.0;
+#if FOREVERVALIDATOR_SEARCH_CORE
+        // (all of the core's blocks run at once; one that ends early had nothing left to do)
+        if (usesCore && pooled) simulationMostScale = 1.0;
+#endif
         SlicedLaunch simulationSlices;
         const cudaError_t simulationLaunch = Sliced()
                 ? simulationSlices.Run(
@@ -8743,7 +8753,7 @@ struct CudaSearchExecutor::Impl {
                           configuration.launchMilliseconds,
                           simulationTimeScale, sliceRunning.Get(),
                           sliceRunningHost.Get(), launchSimulation,
-                          cancelRequested)
+                          cancelRequested, simulationMostScale)
                 : launchSimulation(false, SliceLimits{}, nullptr);
         if (simulationLaunch != cudaSuccess) {
             result.status = CudaSearchStatus::DeviceFailure;
