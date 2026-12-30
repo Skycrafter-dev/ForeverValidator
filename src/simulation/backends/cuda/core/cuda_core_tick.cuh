@@ -43,11 +43,28 @@ struct Lane {
     CudaCarKept &kept;
     nl::Mine mine;
     race::CoreTriggers triggers;
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+    // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
+    // need of each (null: there is one set, and it is in the constant memory).
+    const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
+    const nl::Drive *clipDrives = nullptr;
+    std::uint32_t clipBodies = 0u;
+    const nl::Drive *itsDrive = nullptr;   // (for the tick)
+#endif
     bool finishes = false;   // the target is the finish
     std::uint32_t why = 0u;
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
     bool held = false;
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
+
+    // The set of numbers that the car has now ('constant': the one in constant memory).
+    __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+        return firstConfiguration + state.raceClips.setup;
+#else
+        return constant;
+#endif
+    }
 
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
@@ -109,7 +126,7 @@ struct Lane {
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
         triggers.BeginTick();
-        if (!state.firstStep) transition::PrepareStep(state, tick, configuration, kept.bodyConstants);
+        if (!state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
@@ -132,7 +149,13 @@ struct Lane {
         auto &body = state.body;
         if (left != 0u && !held) {
             const float step = left == 1u ? remaining : split;
-            if (!nl::MoveCar(drive, configuration, state, kept, step, left == substeps, memory.any, memory.whole)) {
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+            const bool moved = clipDrives != nullptr ? nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, left == substeps)
+                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps, memory.any, memory.whole);
+#else
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, left == substeps);
+#endif
+            if (!moved) {
                 left = 0u; has = false; why = ForcesLeave;
             } else if constexpr (Look::Looks) {
                 look(state);
@@ -166,7 +189,12 @@ struct Lane {
             }
 #endif
         if (answers) {
-            if (!nl::RespondTogether(scene, answer, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
+#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
+            const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
+#else
+            const nl::Answer &its = answer;
+#endif
+            if (!nl::RespondTogether(scene, its, state, touches)) { left = 0u; has = false; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
             else if (finishes && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = false; why = EventHere; }
         }
@@ -176,7 +204,7 @@ struct Lane {
             remaining -= split;
             --left;
             if (left == 0u) {   // the tick ends
-                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
+                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, Own(configuration));
                 state.firstStep = false;
             }
         }
