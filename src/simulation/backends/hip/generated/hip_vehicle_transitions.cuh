@@ -158,28 +158,33 @@ __device__ inline void ResetWheelSnapshot(State &state) {
     state.visualRotation = IdentityMatrix();
 }
 
-__device__ inline void ResetPassthroughFrames(
-        HipCandidatePhysicsState &) {}
+// (only some of the states have the passthrough's)
+template <typename Candidate, typename = void>
+struct HasPassthrough : std::false_type {};
+template <typename Candidate>
+struct HasPassthrough<Candidate, std::void_t<decltype(std::declval<Candidate &>().vehiclePassthrough)>>
+    : std::true_type {};
 
-__device__ inline void ResetPassthroughFrames(
-        HipCandidateState &candidate) {
-    ResetFrame(candidate.vehiclePassthrough.asyncCurrent);
-    ResetFrame(candidate.vehiclePassthrough.asyncPrevious);
+template <typename Candidate>
+__device__ inline void ResetPassthroughFrames(Candidate &candidate) {
+    if constexpr (HasPassthrough<Candidate>::value) {
+        ResetFrame(candidate.vehiclePassthrough.asyncCurrent);
+        ResetFrame(candidate.vehiclePassthrough.asyncPrevious);
+    }
 }
 
-__device__ inline void ResetPassthroughWheels(
-        HipCandidatePhysicsState &) {}
-
-__device__ inline void ResetPassthroughWheels(
-        HipCandidateState &candidate) {
-    for (std::uint32_t index = 0u;
-         index < facts::WheelCount(candidate.vehicle); ++index) {
-        ResetWheelSnapshot(
-                candidate.vehiclePassthrough.
-                        wheels[index].previousAsync);
-        ResetWheelSnapshot(
-                candidate.vehiclePassthrough.
-                        wheels[index].currentAsync);
+template <typename Candidate>
+__device__ inline void ResetPassthroughWheels(Candidate &candidate) {
+    if constexpr (HasPassthrough<Candidate>::value) {
+        for (std::uint32_t index = 0u;
+             index < facts::WheelCount(candidate.vehicle); ++index) {
+            ResetWheelSnapshot(
+                    candidate.vehiclePassthrough.
+                            wheels[index].previousAsync);
+            ResetWheelSnapshot(
+                    candidate.vehiclePassthrough.
+                            wheels[index].currentAsync);
+        }
     }
 }
 
@@ -358,20 +363,22 @@ __device__ inline void ApplyControls(
 }
 
 __device__ inline void RefreshPhysicalParameters(
-        HipCandidatePhysicsState &candidate) {
-    candidate.body.physicalParameters.mass =
-            candidate.body.parameters.mass;
-    candidate.body.physicalParameters.impulseInertia =
-            candidate.body.parameters.bodyInertiaLike;
+        HipCandidatePhysicsState &candidate,
+        bool constantsAreThere = false) {
     candidate.body.physicalParameters.linearFluidFriction =
             candidate.body.parameters.linearDampingScale;
     candidate.body.physicalParameters.physicalResponseCoefA =
             candidate.body.parameters.angularDampingScale;
-    candidate.body.physicalParameters.physicalResponseCoefB =
-            candidate.body.parameters.maxStepDistance;
     candidate.body.physicalParameters.
             vehicleContactFeedbackScale =
             candidate.body.parameters.forceScale;
+    if (constantsAreThere) return;
+    candidate.body.physicalParameters.mass =
+            candidate.body.parameters.mass;
+    candidate.body.physicalParameters.impulseInertia =
+            candidate.body.parameters.bodyInertiaLike;
+    candidate.body.physicalParameters.physicalResponseCoefB =
+            candidate.body.parameters.maxStepDistance;
     candidate.body.physicalParameters.localCenterOfMass =
             candidate.body.parameters.localCenterOfMass;
 }
@@ -397,7 +404,8 @@ template<typename Candidate>
 __device__ inline void PrepareStep(
         Candidate &candidate,
         const HipControlTick &tick,
-        const HipPackedStaticConfigurationHeader *configuration) {
+        const HipPackedStaticConfigurationHeader *configuration,
+        bool bodyConstantsAreThere = false) {
     if (candidate.raceClips.missesControls != 0u) {
         candidate.raceClips.missesControls = 0u;
     } else {
@@ -430,7 +438,7 @@ __device__ inline void PrepareStep(
         candidate.vehicle.integration.speedBlocked = false;
         detail::VehicleReset(candidate, configuration);
     }
-    RefreshPhysicalParameters(candidate);
+    RefreshPhysicalParameters(candidate, bodyConstantsAreThere);
 }
 
 // `controls`: this step's.

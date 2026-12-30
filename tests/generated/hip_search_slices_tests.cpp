@@ -7,6 +7,7 @@
 #include "simulation/backends/hip/generated/hip_scene_storage.h"
 #include "simulation/backends/hip/generated/hip_search_executor.h"
 #include "simulation/backends/hip/generated/hip_static_configuration.h"
+#include "simulation/runtime/replay_simulation_session.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -20,6 +21,29 @@
 namespace {
 
 using namespace forevervalidator::simulation;
+
+// The states as the rest of the program reads them, every value bit for bit.
+// (Not their memory: a GPU leaves in the unused bytes between the fields what
+// its registers held.)
+bool SameState(const HipCandidateState &left, const HipCandidateState &right) {
+    ReplaySimulationInstanceClone a, b;
+    const HipStateConversionResult decodedLeft =
+            DecodeHipCandidateState(left, &a);
+    if (decodedLeft != DecodeHipCandidateState(right, &b)) {
+        return false;
+    }
+    if (decodedLeft != HipStateConversionResult::Success) {
+        std::cerr << "the captured states cannot be read\n";
+        return false;
+    }
+    return left.candidateId == right.candidateId &&
+            left.finishTime.present == right.finishTime.present &&
+            (!left.finishTime.present ||
+             std::memcmp(&left.finishTime.value, &right.finishTime.value,
+                         sizeof(left.finishTime.value)) == 0) &&
+            ReplaySimulationInstanceSemanticHash(a) ==
+                    ReplaySimulationInstanceSemanticHash(b);
+}
 
 bool SameResult(const HipSearchBatchExecution &left,
                 const HipSearchBatchExecution &right) {
@@ -44,8 +68,7 @@ bool SameResult(const HipSearchBatchExecution &left,
                     sizeof(left.best.detail1)) != 0 ||
         left.best.stateCaptured != right.best.stateCaptured ||
         (left.best.stateCaptured &&
-         std::memcmp(left.best.state.get(), right.best.state.get(),
-                     sizeof(*left.best.state)) != 0) ||
+         !SameState(*left.best.state, *right.best.state)) ||
         left.best.inputs.size() != right.best.inputs.size()) {
         return false;
     }

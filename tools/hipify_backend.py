@@ -21,6 +21,45 @@ EXCLUDED = {
 }
 SUFFIXES = {".cu", ".cuh", ".cpp", ".h"}
 HIPIFY_VERSION = "7.2.0"
+# The core's steps of a whole warp (hip_core_adapter.h).
+CORE_WARPS = (
+    ("__ballot_sync", "HipCoreBallot"),
+    ("__any_sync", "HipCoreAny"),
+    ("__shfl_sync", "HipCoreShuffle"),
+    ("__shfl_up_sync", "HipCoreShuffleUp"),
+    ("__shfl_xor_sync", "HipCoreShuffleXor"),
+)
+
+
+# On Radeon cards the search kernel is one function with three entries of different scratch size (hip_scratch_size.h).
+SEARCH_ENTRIES = """#if defined(__HIP_PLATFORM_AMD__)
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, std::size_t Shift, typename... Arguments>
+__global__ __launch_bounds__(SimulationBlockSize) void SimulateSearchCandidatesKernel(Arguments... arguments) {
+    [[maybe_unused]] char shift[Shift != 0u ? Shift : 1u];
+    if constexpr (Shift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
+    SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(arguments...);
+}
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, typename... Arguments>
+const void *SafeSearchCandidatesEntry(void (*)(Arguments...)) {
+#define SEARCH_ENTRY(Shift) reinterpret_cast<const void *>(&SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted, Shift, Arguments...>)
+    static const void *const entries[] = {SEARCH_ENTRY(0u), SEARCH_ENTRY(HipScratchStep), SEARCH_ENTRY(2u * HipScratchStep)};
+#undef SEARCH_ENTRY
+    const void *const safe = HipSafeScratchEntry(entries);
+    return safe != nullptr ? safe : entries[0];
+}
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
+const void *SearchCandidatesEntry() {
+    return SafeSearchCandidatesEntry<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(
+            static_cast<decltype(&SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>)>(nullptr));
+}
+#else
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
+const void *SearchCandidatesEntry() {
+    return reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>);
+}
+#endif
+
+"""
 
 
 def replace_once(source: str, old: str, new: str) -> str:
@@ -97,27 +136,46 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
             '    result.diagnostic = buffer;',
         )
     if source.name == "cuda_search_executor.cu":
-        # the core kernel (cuda/core) is written for warps of 32
-        output = replace_once(
-            output,
-            "#define FOREVERVALIDATOR_SEARCH_CORE 1",
-            "#define FOREVERVALIDATOR_SEARCH_CORE 0",
-        )
+        # the core kernel (core/) is written for warps of 32
+        anchor = '        if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;\n'
+        output = replace_once(output, anchor, anchor +
+            '        if (!HipCoreFitsCard()) return refuse("a card without waves of 32");\n')
         output = replace_once(
             output,
             '#include "simulation/backends/hip/generated/hip_search_executor.h"',
             '#include "simulation/backends/hip/generated/hip_search_executor.h"\n'
-            '#include "simulation/backends/hip/hip_search_arch_adapter.h"',
+            '#include "simulation/backends/hip/hip_search_arch_adapter.h"\n'
+            '#include "simulation/backends/hip/hip_core_adapter.h"',
         )
         output = replace_once(
             output,
             '__global__ __launch_bounds__(\n'
             '        SimulationBlockSize,\n'
             '        SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(',
+            '#if defined(__HIP_PLATFORM_AMD__)\n'
+            '__device__ __noinline__ void SearchCandidates(\n'
+            '#else\n'
             '__global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(\n'
             '        SimulationBlockSize,\n'
-            '        SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(',
+            '        SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(\n'
+            '#endif',
         )
+        output, entries = re.subn(
+            r'reinterpret_cast<const void \*>\(\s*SimulateSearchCandidatesKernel<([^>]*)>\)',
+            r'SearchCandidatesEntry<\1>()', output)
+        if entries != 6:
+            raise ValueError(f"expected six uses of the search kernel, found {entries}")
+        output = replace_once(
+            output,
+            '}  // namespace\n\n#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)\n',
+            SEARCH_ENTRIES + '}  // namespace\n\n#if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)\n',
+        )
+    if source.parent == CUDA / "core":
+        for cuda, hip in CORE_WARPS:
+            output = output.replace(cuda + "(", hip + "(")
+        output = output.replace(
+            "__launch_bounds__(CoreBlockSize, ",
+            "FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, ")
     output = (
         "// Generated from " + source.relative_to(ROOT).as_posix() +
         " by tools/hipify_backend.py. Do not edit.\n" + output
@@ -146,6 +204,11 @@ def main() -> int:
         for path in CUDA.iterdir()
         if path.suffix in SUFFIXES and path.name not in EXCLUDED
     )
+    sources += sorted(
+        (path, HIP / "core" / path.name.replace("cuda", "hip"))
+        for path in (CUDA / "core").iterdir()
+        if path.suffix in SUFFIXES | {".inc"}
+    )
     for test in (
         "cuda_timeline_executor_tests.cpp",
         "cuda_search_branch_state_tests.cu",
@@ -168,7 +231,7 @@ def main() -> int:
         ))
     differences = []
     expected = {destination for _, destination in sources}
-    for directory in (HIP, ROOT / "tests/generated"):
+    for directory in (HIP, HIP / "core", ROOT / "tests/generated"):
         if directory.is_dir():
             for destination in directory.iterdir():
                 if destination.is_file() and destination not in expected:

@@ -105,7 +105,12 @@ struct HipRaceScriptPlaces {
     std::uint32_t keys = 0u;
     std::uint32_t materials = 0u;
     std::uint32_t shapes = 0u;
+    // Whether the car and what follows it are those of the candidate as it is
+    // (the search core keeps them from turn to turn), and RaceScriptRun::
+    // setup, written and materialsWritten then.
+    std::uint32_t installed = 0u;
     std::uint32_t words = 0u;  // of a candidate
+    std::uint32_t stackWords = 0u;  // so much of the stack has a place
 
     static constexpr std::uint32_t Memory = sizeof(HipRaceScriptState) / 4u;
 };
@@ -133,10 +138,12 @@ std::vector<std::uint32_t> PackHipCandidateScripts(
 HipCandidateScripts UnpackHipCandidateScripts(
         const std::vector<std::uint32_t> &words);
 
-// `memoryWords`: at most HipPackedRaceScripts::memoryWords.
+// `memoryWords`: at most HipPackedRaceScripts::memoryWords. stackWords: 0 for
+// the whole stack.
 HipRaceScriptPlaces PlaceHipRaceScripts(const HipPackedRaceScripts &packed,
                                           std::uint32_t memoryWords,
-                                          bool keeps) noexcept;
+                                          bool keeps,
+                                           std::uint32_t stackWords = 0u) noexcept;
 
 }  // namespace forevervalidator::simulation
 

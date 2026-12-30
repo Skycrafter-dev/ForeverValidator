@@ -117,7 +117,7 @@ __device__ __forceinline__ float WheelAt(const float (&y)[4], std::uint32_t w) {
 
 // near_scene.h's LevelOf, in all four bytes of a word. (a float from 2^23 on has the whole number in its lowest bits)
 __device__ __forceinline__ float Unit(float value) {
-#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__)
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
     return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 #else
     return __saturatef(value);
@@ -332,7 +332,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
 
 // About 1 / the root (12 bits and more), of a value above 0.
 __device__ __forceinline__ float NearRoot(float value) {
-#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__)
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
     return 1.0f / sqrtf(value);
 #else
     float near;
