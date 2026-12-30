@@ -295,10 +295,10 @@ private:
         a.pieces = pieces.Get(); a.bricks = bricks.Get(); a.used = used.Get(); a.nobody = nobody; for (int k = 0; k < 3; ++k) a.origin[k] = plan.maker.table.origin[k];
         for (int k = 0; k < 3; ++k) a.size[k] = plan.maker.table.size[k];
         a.reach = plan.reach; a.wanted = wantedNow.Get(); a.candidates = candidatesNow.Get(); a.blocks = static_cast<std::uint32_t>(now.size());
-        a.slots = slots.Get(); a.slotMask = static_cast<std::uint32_t>(slots.Count() - 1u); a.others = others.Get();
+        a.slots = slots.Get(); std::size_t its = 1024u; while (its < slots.Count() && its < now.size() * 1024u) its *= 2u; a.slotMask = static_cast<std::uint32_t>(its - 1u);   // (a block has 576 lists at the most) a.others = others.Get();
         const auto fill = [&] {
             a.wheelCells = wheelCells.Get(); a.bodyCells = bodyCells.Get(); a.lists = lists.Get(); a.bodyLists = bodyLists.Get(); a.boxes = boxes.Get(); a.most[0] = static_cast<std::uint32_t>(lists.Count()); a.most[1] = static_cast<std::uint32_t>(std::min(bodyLists.Count(), boxes.Count()) / 8u);
-            Do(cudaMemsetAsync(slots.Get(), 0, slots.Bytes()));
+            Do(cudaMemsetAsync(slots.Get(), 0, (std::size_t{a.slotMask} + 1u) * sizeof(nearlist::FillSlot)));
             if (error == cudaSuccess) Do(LaunchMapFill(a));
         };
         if (Spare(false)) { fill(); return; }
