@@ -15,7 +15,6 @@ __device__ inline bool IsOver(const ReplayRaceProgress &progress) {
     return progress.raceCompleted || progress.raceGivenUp;
 }
 
-#if defined(FOREVERVALIDATOR_CUDA_CORE_KERNEL)
 // The search core's own way with a trigger: a contact that only counts (OnTriggerContact: the checkpoint was passed before, or
 // the finish line does not count yet) is told to the car's record when that is saved. What else happens at one is the present
 // kernel's. A car that stands in a checkpoint touches it in every tick.
@@ -72,7 +71,6 @@ struct CoreTriggers {
         Word(Prepared) = (Word(Prepared) & ~(0xffu << (8u * (Prepared & 3u)))) | 1u << (8u * (Prepared & 3u));
     }
 };
-#endif
 
 namespace detail {
 
