@@ -122,6 +122,7 @@ inline bool MakeCar(const void *configuration, Car &car) {
     for (int i = 0; i < 8; ++i) {
         const auto &s = shapes[i]; Shape &o = car.shape[i];
         const GmVec3 half = s.localBounds.halfExtents;
+        if (!(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
         if (s.traversalOrder != static_cast<std::uint32_t>(i) || s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) return false;
         if (s.wheelIndex == UINT32_MAX && s.parentShapeIndex != UINT32_MAX) return false;
         if (s.wheelIndex != UINT32_MAX && s.wheelIndex >= 4u) return false;
