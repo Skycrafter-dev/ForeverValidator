@@ -5028,8 +5028,6 @@ __global__ void EncodeSearchCandidateEditsKernel(
 // candidates' words side by side).
 constexpr std::uint32_t ResumePaused = 0u;
 constexpr std::uint32_t ResumeOver = 1u;
-// (any other: not begun)
-constexpr int ResumeNotBegunByte = 2;
 template <bool Saving>
 class ResumeRecord {
 public:
@@ -5219,14 +5217,18 @@ __device__ void StoreCaptureState(
 }
 
 // The blocks of a batch's candidates, taken one after the other by the
-// launch's blocks, of which the GPU runs all at once: a slice goes on where
-// the one before stopped taking them, round and round until all are over. So
-// every slice fills the GPU, whatever the batch's size, and the scratch
-// memory is one lane's of the GPU instead of one candidate's.
+// launch's blocks, of which the GPU runs all at once. One that a slice's end
+// stops is held by its launch block, which goes on with it in the next slice
+// and takes another once it is over. So every slice fills the GPU, whatever
+// the batch's size; the candidates with the most ticks to run (those that
+// begin first, see StartKeys) are over before the last are taken, which
+// leaves few to run alone in the end; and the scratch memory and the records
+// between two slices are one lane's of the GPU instead of one candidate's.
 struct CandidatePool {
-    // how many were taken, and how many when the slice began
+    // how many were taken
     std::uint32_t *taken = nullptr;
-    const std::uint32_t *takenBefore = nullptr;
+    // of each launch block: the one it holds, plus 1 (0: none)
+    std::uint32_t *held = nullptr;
     // (0: no pool, each block of the launch has its own)
     std::uint32_t blocks = 0u;
     std::uint32_t resumeStride = 0u;
@@ -5319,11 +5321,14 @@ __global__ __launch_bounds__(
     const bool sliced = resumedLaunch || limits.Any();
     // Runs one candidate, whole or within the slice's limits; whether it is
     // to go on in a later slice. The worker (this thread) has the scratch
-    // memory, the lane its record between two slices, and the slot the
-    // candidate's inputs and results.
+    // memory and, with a pool, the record between two slices (without one the
+    // lane has it, which is then the same), and the slot the candidate's
+    // inputs and results.
     const std::uint32_t worker =
             blockIdx.x * blockDim.x + threadIdx.x;
     __shared__ std::uint32_t block;
+    // (the block was held from the slice before)
+    __shared__ std::uint32_t held;
     __shared__ std::uint32_t paused;
     // (a candidate of this block's ran in this launch)
     __shared__ std::uint32_t worked;
@@ -5336,11 +5341,8 @@ __global__ __launch_bounds__(
     // a slice after the candidate's first resumes it where the one before
     // left it
     bool resumed = resumedLaunch;
-    if (sliced && (resumedLaunch || pool.blocks != 0u)) {
-        const std::uint32_t progress = resumeWords[lane];
-        if (progress == ResumeOver) return false;
-        resumed = progress == ResumePaused;
-    }
+    if (pool.blocks != 0u) resumed = held != 0u;
+    if (resumed && resumeWords[worker] == ResumeOver) return false;
     worked = 1u;
     const std::uint64_t candidateId = firstCandidateId + slot;
     const CudaSearchInputEvent *events =
@@ -5373,7 +5375,7 @@ __global__ __launch_bounds__(
         statuses[slot] =
                 DeviceCandidateStatus::UnsupportedPhysicsTransition;
         if (sliced) {
-            resumeWords[lane] = ResumeOver;
+            resumeWords[worker] = ResumeOver;
         }
         return false;
     }
@@ -5437,7 +5439,7 @@ __global__ __launch_bounds__(
                                   static_cast<std::size_t>(snapshot) *
                                           snapshots.recordWords,
                 resumed ? pool.resumeStride : 1u,
-                resumed ? lane : 0u);
+                resumed ? worker : 0u);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
@@ -5470,7 +5472,7 @@ __global__ __launch_bounds__(
                 cancellation) != 0u) {
         statuses[slot] = DeviceCandidateStatus::Cancelled;
         candidateBestSamples[slot + 1u] = localBest;
-        if (sliced) resumeWords[lane] = ResumeOver;
+        if (sliced) resumeWords[worker] = ResumeOver;
         return false;
     }
     if (!resumed && finishCheckpointTicks != nullptr) {
@@ -5480,7 +5482,7 @@ __global__ __launch_bounds__(
             state, configurationData, sceneData, scriptLaunch, slot, !resumed);
     // (over, unless this slice ends with it still running)
     if (sliced) {
-        resumeWords[lane] = ResumeOver;
+        resumeWords[worker] = ResumeOver;
     }
     bool paused = false;
     for (std::uint32_t ran = 0u; tickIndex < timelineTickCount;
@@ -5872,12 +5874,12 @@ __global__ __launch_bounds__(
         }
     }
     if (paused) {
-        ResumeRecord<true> record(resumeWords, pool.resumeStride, lane);
+        ResumeRecord<true> record(resumeWords, pool.resumeStride, worker);
         TransferSimulationLoop(
                 record, tickIndex, state, inputCursor,
                 nextEvent, hasNextEvent, controlState, localBest,
                 evaluationIndex, evaluatorReported, windowsMet, targetDone, velocityHold);
-        resumeWords[lane] = ResumePaused;
+        resumeWords[worker] = ResumePaused;
         return true;
     }
     if (configuredEvaluator.conditionWindowCount != 0u &&
@@ -5894,24 +5896,30 @@ __global__ __launch_bounds__(
             if (pool.blocks == 0u) {
                 block = first ? blockIdx.x : UINT32_MAX;
                 if (!first && paused != 0u) *running = 1u;
-            } else if (!first &&
-                       (paused != 0u ||
-                        (limits.time != 0u && worked != 0u &&
-                         SliceTimer() - started >= limits.time))) {
-                // (others may be left that no block has taken. One that has
-                // only seen finished candidates goes on: so a launch with
-                // none left sees them all and says so)
-                if (paused != 0u ||
-                    *reinterpret_cast<volatile std::uint32_t *>(pool.taken) -
-                                    *pool.takenBefore < pool.blocks) {
-                    *running = 1u;
-                }
+            } else if (!first && paused != 0u) {
+                *running = 1u;
                 block = UINT32_MAX;
+            } else if (first && pool.held[blockIdx.x] != 0u) {
+                block = pool.held[blockIdx.x] - 1u;
+                held = 1u;
             } else {
-                block = atomicAdd(pool.taken, 1u) - *pool.takenBefore;
-                block = block < pool.blocks
-                        ? (block + *pool.takenBefore) % pool.blocks
-                        : UINT32_MAX;
+                held = 0u;
+                // (others may be left that no block has taken. One that has
+                // only seen candidates with nothing to run goes on)
+                const bool over = !first && limits.time != 0u &&
+                        worked != 0u &&
+                        SliceTimer() - started >= limits.time;
+                block = *reinterpret_cast<volatile std::uint32_t *>(
+                        pool.taken);
+                if (block < pool.blocks) {
+                    if (over) {
+                        *running = 1u;
+                    } else {
+                        block = atomicAdd(pool.taken, 1u);
+                    }
+                }
+                if (over || block >= pool.blocks) block = UINT32_MAX;
+                pool.held[blockIdx.x] = block + 1u;
             }
             paused = 0u;
         }
@@ -6781,7 +6789,7 @@ struct CudaSearchExecutor::Impl {
     std::uint32_t snapshotInterval = 0u;
     std::uint32_t lastStartTick = 0u;
     // How many candidates have scratch memory at once (ScratchLanes), and
-    // CandidatePool's two counts.
+    // CandidatePool's count and what its launch blocks hold.
     std::uint32_t scratchLanes = 0u;
     DeviceAllocation<std::uint32_t> poolTaken;
     DeviceAllocation<DeviceSample> reducedBest;
@@ -6931,7 +6939,7 @@ struct CudaSearchExecutor::Impl {
                 eventCounts.Bytes() + mutationCounts.Bytes() +
                 statuses.Bytes() + activeCandidates.Bytes() +
                 startTicks.Bytes() + laneOrder.Bytes() + startKeys.Bytes() +
-                simulationResume.Bytes() + scriptWords.Bytes() +
+                scriptWords.Bytes() +
                 temporalHistories.Bytes();
         bytesPerCandidate = perCandidate / configuration.maximumBatchSize + 1u;
     }
@@ -7165,12 +7173,12 @@ struct CudaSearchExecutor::Impl {
         return limits;
     }
 
-    // The words of simulationResume for a batch of this many candidates.
-    std::size_t SimulationResumeSlots(std::size_t candidates) const {
+    // The words of simulationResume for this many lanes.
+    std::size_t SimulationResumeSlots(std::size_t lanes) const {
         if (!Sliced()) {
             return 0u;
         }
-        return candidates *
+        return lanes *
                 (SimulatesStunts()
                          ? SimulationResumeWords<CudaSearchStuntState>()
                          : SimulationResumeWords<CudaCandidatePhysicsState>());
@@ -7499,7 +7507,7 @@ struct CudaSearchExecutor::Impl {
             !nextResponseOrderScratch.Allocate(collisionSlots) ||
             !nextScriptWords.Allocate(ScriptWords(candidates)) ||
             !nextSimulationResume.Allocate(
-                    SimulationResumeSlots(candidates)) ||
+                    newLanes ? SimulationResumeSlots(lanesWanted) : 0u) ||
             !nextTemporalHistories.Allocate(candidates * TemporalWords()) ||
             !nextChunkBests.Allocate((candidates - 1u) / ChunkSize + 1u)) {
             static_cast<void>(cudaGetLastError());
@@ -7551,8 +7559,8 @@ struct CudaSearchExecutor::Impl {
             meshCellScratch = std::move(nextMeshCellScratch);
             responseOrderScratch =
                     std::move(nextResponseOrderScratch);
+            simulationResume = std::move(nextSimulationResume);
         }
-        simulationResume = std::move(nextSimulationResume);
         scriptWords = std::move(nextScriptWords);
         temporalHistories = std::move(nextTemporalHistories);
         configuration.maximumBatchSize = candidateCount;
@@ -8244,18 +8252,12 @@ struct CudaSearchExecutor::Impl {
                 pooled ? std::min(simulationBlocks, ResidentBlocks())
                        : simulationBlocks,
                 simulationResume.Get(), CandidatePool{}, snapshots};
-        simulation.pool.resumeStride =
-                static_cast<std::uint32_t>(configuration.maximumBatchSize);
+        simulation.pool.resumeStride = scratchLanes;
         error = cudaMemsetAsync(poolTaken.Get(), 0, poolTaken.Bytes());
         if (pooled) {
             simulation.pool.taken = poolTaken.Get();
-            simulation.pool.takenBefore = poolTaken.Get() + 1u;
+            simulation.pool.held = poolTaken.Get() + 1u;
             simulation.pool.blocks = simulationBlocks;
-            if (error == cudaSuccess && Sliced()) {
-                error = cudaMemsetAsync(
-                        simulationResume.Get(), ResumeNotBegunByte,
-                        candidateCount * sizeof(std::uint32_t));
-            }
         }
         if (recording && error == cudaSuccess) {
             simulation.pool.resumeStride = 1u;
@@ -8271,12 +8273,6 @@ struct CudaSearchExecutor::Impl {
         const auto launchSimulation = [&](bool resumed,
                                           const SliceLimits &limits,
                                           std::uint32_t *running) {
-            if (pooled) {
-                const cudaError_t copied = cudaMemcpyAsync(
-                        poolTaken.Get() + 1u, poolTaken.Get(),
-                        sizeof(std::uint32_t), cudaMemcpyDeviceToDevice);
-                if (copied != cudaSuccess) return copied;
-            }
             return LaunchSimulation(simulation, resumed || recording, limits,
                                     running);
         };
@@ -9531,7 +9527,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->startKeys.Allocate(candidates) ||
             !impl->startCounts.Allocate(StartKeys::MostBins + 1u) ||
             !impl->batchTally.Allocate(1u) ||
-            !impl->poolTaken.Allocate(2u) ||
+            !impl->poolTaken.Allocate(1u + impl->ResidentBlocks()) ||
             !impl->reducedBest.Allocate(1u) ||
             !impl->chunkBests.Allocate((candidates - 1u) / ChunkSize + 1u) ||
             !impl->collisionScratch.Allocate(collisionTileSlots) ||
@@ -9542,7 +9538,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             !impl->meshCellScratch.Allocate(meshCellSlots) ||
             !impl->responseOrderScratch.Allocate(collisionSlots) ||
             !impl->simulationResume.Allocate(
-                    impl->SimulationResumeSlots(candidates)) ||
+                    impl->SimulationResumeSlots(lanes)) ||
             !impl->temporalHistories.Allocate(candidates * impl->TemporalWords()) ||
             !impl->captureResume.Allocate(
                     impl->Sliced() ? CaptureResumeWords() : 0u) ||
