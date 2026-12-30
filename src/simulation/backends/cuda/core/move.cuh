@@ -186,10 +186,12 @@ inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCa
         CudaCandidatePhysicsState its = start;
         its.body.parameters.mass = h.dynaParameters.mass; its.body.parameters.bodyInertiaLike = h.dynaParameters.inverseBodyInertia;
         its.body.parameters.localCenterOfMass = h.dynaParameters.localCenterOfMass; its.vehicle.gearedDrive.wheelLongitudinalSpan = h.wheelLongitudinalSpan;
+        its.body.physicalParameters.physicalResponseCoefA = h.dynaParameters.angularDampingScale;   // (RefreshPhysicalParameters)
         const auto same = [&](const CudaCandidatePhysicsState &c) {
             const auto &p = c.body.parameters, &q = its.body.parameters;
             return std::memcmp(&p.mass, &q.mass, 4u) == 0 && std::memcmp(&p.bodyInertiaLike, &q.bodyInertiaLike, sizeof(GmMat3)) == 0 && std::memcmp(&p.localCenterOfMass, &q.localCenterOfMass, sizeof(GmVec3)) == 0 &&
-                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0;
+                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0 &&
+                   std::memcmp(&c.body.physicalParameters.physicalResponseCoefA, &its.body.physicalParameters.physicalResponseCoefA, 4u) == 0;
         };
         if (std::none_of(cars.begin(), cars.end(), same)) cars.push_back(its);
     }
@@ -292,17 +294,23 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const CudaPackedStaticConf
 #else
     constexpr auto Handling = CudaHandlingSpecialization::GearedDriveWater;
 #endif
-    if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, false>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)   // (scripts look at the car)
+    constexpr bool Seen = true;
+#else
+    constexpr bool Seen = false;
+#endif
+    if (forevervalidator::simulation::cuda::physics::ForcePass<true, Handling, Seen>(state, configuration, dt, newTick, &kept) != cveh::ForceStatus::Success) return false;
     NoSums sums;
     cdyn::PreCollision<true>(state.body, sums, dt);
     // What the response takes for granted (RespondTogether): that nothing is left of the last contacts, or it is told.
-    bool left = false;
+    bool left = false; std::uint32_t turbos = 0u;
     for (std::uint32_t i = 0u; i < 4u; ++i) {
         const auto &wheel = state.vehicle.wheels.values[i]; const auto &real = wheel.realTime; const GmVec3 &at = wheel.currentPose.translation, &rest = cfacts::Wheel(configuration, i).restSurfacePose.translation, &normal = real.accumulatedContactNormal;
         left = left || real.contactPresent || real.contactMaterial != EPlugSurfaceMaterialId_Concrete || __float_as_uint(real.maxReplacementY) != 0u || (__float_as_uint(normal.x) | __float_as_uint(normal.y) | __float_as_uint(normal.z)) != 0u;
+        turbos |= cresp::TurnsOnTurbo(static_cast<std::uint32_t>(real.contactMaterial)) ? 32u << i : 0u;
         if (at.x != rest.x || at.z != rest.z || at.y != rest.y + -real.damperAbsorb) return false;
     }
-    kept.wheels = left ? 31u : 0u;
+    kept.wheels = left ? 31u | turbos : 0u;
     return true;
 }
 template <typename State>
@@ -853,7 +861,7 @@ __device__ __noinline__ bool MoveClipCar(const Drive *cars, std::uint32_t bodies
         its = nullptr;
         for (std::uint32_t body = 0u; body < bodies; ++body) {
             const Drive &car = cars[setup * bodies + body];
-            if (p.mass == car.mass && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
+            if (p.mass == car.mass && state.body.physicalParameters.physicalResponseCoefA == car.turnDamping && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
                 same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ)) { its = &car; break; }
         }
     }

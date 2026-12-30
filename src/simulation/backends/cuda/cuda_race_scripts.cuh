@@ -65,6 +65,7 @@ struct RaceScriptRun {
     CudaTuningCurveKey *keys = nullptr;
     VehicleMaterialDefinition *materials = nullptr;
     CudaVehicleCollisionShape *shapes = nullptr;
+    std::uint32_t *installed = nullptr;  // CudaRaceScriptPlaces::installed
     std::uint32_t setup = 0xffffffffu;  // that `car` is from
     std::uint32_t written = 0u;         // which numbers scripts wrote in it
     bool materialsWritten = false;
@@ -142,6 +143,9 @@ __device__ inline RaceScriptRun<State> Open(
     program.globalWords = packed.globalWords;
     program.memoryWords = places.memoryWords;
     program.stackWords = packed.stackWords;
+    program.stackGap = packed.stackWords - places.stackWords;
+    program.stackFrames =
+            program.stackGap == 0u ? 0u : places.stackWords / 4u;
     program.longestEvent = CudaPackedRaceScripts::LongestEvent;
     run.tables = race_clips::Tables(first);
     run.tables.scriptDraws = Section<std::uint16_t>(first, packed.draws);
@@ -158,6 +162,7 @@ __device__ inline RaceScriptRun<State> Open(
             words + places.materials);
     run.shapes = reinterpret_cast<CudaVehicleCollisionShape *>(
             words + places.shapes);
+    run.installed = words + places.installed;
     return run;
 }
 
@@ -859,8 +864,9 @@ __device__ __noinline__ bool Run(
         run.state->stopped = 1u;
         if (called.TookTooLong()) run.unsupported = true;
     }
-    if (run.memory[ScriptMemory::Full] != 0u &&
-        run.program.memoryWords < run.packed->memoryWords) {
+    if (called.NeedsStack() ||
+        (run.memory[ScriptMemory::Full] != 0u &&
+         run.program.memoryWords < run.packed->memoryWords)) {
         run.state->outOfMemory = 1u;
     }
     return handled;
@@ -1057,6 +1063,7 @@ __device__ bool RaceScriptRun<State>::FindBlock(
 // launch.
 template<typename State>
 __device__ inline void Restore(RaceScriptRun<State> &run) {
+    run.installed[0] = 0u;
     detail::InstallTuning(run, run.candidate->raceClips.setup);
 }
 

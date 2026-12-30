@@ -246,6 +246,7 @@ public:
         return machine_.Returned();
     }
     FV_SCRIPT_HD bool TookTooLong() const { return machine_.TookTooLong(); }
+    FV_SCRIPT_HD bool NeedsStack() const { return machine_.NeedsStack(); }
 
 private:
     // The function of the module without a name for an event.

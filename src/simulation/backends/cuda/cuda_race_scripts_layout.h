@@ -104,7 +104,12 @@ struct CudaRaceScriptPlaces {
     std::uint32_t keys = 0u;
     std::uint32_t materials = 0u;
     std::uint32_t shapes = 0u;
+    // Whether the car and what follows it are those of the candidate as it is
+    // (the search core keeps them from turn to turn), and RaceScriptRun::
+    // setup, written and materialsWritten then.
+    std::uint32_t installed = 0u;
     std::uint32_t words = 0u;  // of a candidate
+    std::uint32_t stackWords = 0u;  // so much of the stack has a place
 
     static constexpr std::uint32_t Memory = sizeof(CudaRaceScriptState) / 4u;
 };
@@ -132,10 +137,12 @@ std::vector<std::uint32_t> PackCudaCandidateScripts(
 CudaCandidateScripts UnpackCudaCandidateScripts(
         const std::vector<std::uint32_t> &words);
 
-// `memoryWords`: at most CudaPackedRaceScripts::memoryWords.
+// `memoryWords`: at most CudaPackedRaceScripts::memoryWords. stackWords: 0 for
+// the whole stack.
 CudaRaceScriptPlaces PlaceCudaRaceScripts(const CudaPackedRaceScripts &packed,
                                           std::uint32_t memoryWords,
-                                          bool keeps) noexcept;
+                                          bool keeps,
+                                           std::uint32_t stackWords = 0u) noexcept;
 
 }  // namespace forevervalidator::simulation
 

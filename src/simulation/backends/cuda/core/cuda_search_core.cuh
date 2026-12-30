@@ -13,7 +13,11 @@
 #endif
 
 // The wide core: conditions, programs as the target, cars of any kind.
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+#define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
+#define CudaCoreSearchKernel CudaCoreScriptSearchKernel
+#define SetCudaCoreConstants SetCudaCoreScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_WIDE)
 #define SimulateSearchCoreKernel SimulateSearchCoreWideKernel
 #define CudaCoreSearchKernel CudaCoreWideSearchKernel
 #define SetCudaCoreConstants SetCudaCoreWideConstants
@@ -25,6 +29,11 @@ namespace {
 constexpr bool CoreWide = true;
 #else
 constexpr bool CoreWide = false;
+#endif
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+constexpr bool CoreScripted = true;
+#else
+constexpr bool CoreScripted = false;
 #endif
 
 __constant__ __align__(16) unsigned char coreConstants[sizeof(CoreConstants)];
@@ -189,6 +198,14 @@ __device__ __noinline__ void MoveCoreRest(
     rest.template Move<F + 1u, 4u>(flags);
 }
 
+__device__ __forceinline__ CheckpointProgressBefore ProgressOf(const CudaCandidatePhysicsState &state) {
+    const auto &progress = state.race.progress;
+    return {progress.currentLapCheckpointCount, progress.totalCheckpointEventCount, progress.completedLapCount, progress.finishCount};
+}
+__device__ __forceinline__ bool SameProgress(const CheckpointProgressBefore &a, const CheckpointProgressBefore &b) {
+    return a.lapCheckpoints == b.lapCheckpoints && a.events == b.events && a.laps == b.laps && a.finishes == b.finishes;
+}
+
 // The rest of the tick loop, the words after the state's.
 template <typename Record>
 __device__ __noinline__ void TransferCoreRest(
@@ -236,6 +253,9 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         a.candidateBestSamples[slot + 1u] = DeviceSample{};
         return false;
     }
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    cuda::core::StartScripts(a.scripts, slot);
+#endif
     to[1] = tickIndex;
     for (std::uint32_t w = 0u; w < StateWords; ++w) to[2u + w] = state[w];
     to[2u + offsetof(CudaCandidatePhysicsState, candidateId) / 4u] = static_cast<std::uint32_t>(candidateId);
@@ -355,7 +375,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     cuda::core::LaneState itsState;
     CudaCandidatePhysicsState &state = itsState.state;
     SearchStateStorage<CudaCandidatePhysicsState> judgedStorage;
-    CudaCandidatePhysicsState &judged = judgedStorage.value;
+    CudaCandidatePhysicsState &judged = CoreScripted ? state : judgedStorage.value;   // (scripts change the car's race too)
     std::uint32_t *const its = CoreRecordAt(a.resumeWords, a.lanes, a.recordWords, lane), *const words = its + 2u;
     SearchStateStorage<CandidateInputCursor> cursorStorage;
     CandidateInputCursor &inputCursor = cursorStorage.value;
@@ -369,6 +389,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    cuda::core::ScriptsAtHand scriptsAtHand;
+#endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
@@ -383,6 +406,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     // (the wide core's: the conditions' windows met so far, and whether the target has its result)
     std::uint32_t windowsMet = 0u;
     bool targetDone = false;
+    [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
 
@@ -393,6 +417,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         a.candidateBestSamples[slot + 1u] = best;
         a.resumeWords[lane] = ResumeOver;
         has = false;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::SaveScripts(scriptsAtHand);
+#endif
     };
     // The attempt's run is over: what it found counts if it has met its conditions.
     const auto finishes = [&]() {
@@ -411,6 +438,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             flags = (flags & ~0xffff04u) | (targetDone ? 4u : 0u) | (windowsMet & 0xffffu) << 8u;
         }
         if (car.triggers.Here()) car.triggers.Save();
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::SaveScripts(scriptsAtHand);
+#endif
         flags = (flags & ~3u) | (hasNextEvent ? 1u : 0u) | (evaluatorReported ? 2u : 0u);
         MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
     };
@@ -445,7 +475,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
         }
-        if (CoreWide || kind == CudaSearchEvaluatorKind::Distance) {
+        if (!CoreScripted && (CoreWide || kind == CudaSearchEvaluatorKind::Distance)) {
             ResumeRecord<false> whole(its, 1u, 0u, 2u);
             whole.Transfer(judged);
         }
@@ -460,12 +490,18 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
         car.triggers.Reset(words, stride);
         car.finishes = kind == CudaSearchEvaluatorKind::FinishTime;
         kept = CudaCarKept{};   // (another car's)
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::OpenScripts(scriptsAtHand, car.scripts, state, whole, a.scene, a.scripts, slot);
+#endif
         has = true;
         if (!stateBool(offsetof(CudaCandidatePhysicsState, body.dynamicActive)) || (car.finishes && raceCompleted)) cold(tickIndex);
     };
     // This tick is not one for the core. Its beginning is gone: the car drives up to there again from its record.
     const auto leaves = [&]() {
         const std::uint32_t here = tickIndex;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+        cuda::core::TakeBackScripts(scriptsAtHand, car.scripts);
+#endif
         load(true);
         until = here;
     };
@@ -521,14 +557,20 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             if (ready && begins) {
                 const std::int64_t suffixTime = publicTime - a.mutableFromTimeMs;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                car.scriptInputs = ReplayScriptInputs{};
+#endif
                 while (hasNextEvent && nextEventTimeMs <= suffixTime) {
                     ApplyControlEvent(controlState, nextEvent, a.mutableFromTimeMs);
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+                    cuda::race_scripts::AddInput(car.scriptInputs, nextEvent.action, cuda_search_detail::IsActiveSwitch(nextEvent), nextEvent.value);
+#endif
                     hasNextEvent = inputCursor.Next(&nextEvent);
                     nextEventTimeMs = nextEvent.timeMs;
                 }
                 CudaControlTick tick = a.baselineTicks[tickIndex];
                 tick.controls = ControlsFromState(controlState);
-                if (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionEstablishRaceSpawn)) != 0u
+                if ((!CoreScripted && (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & (CudaControlActionResetAtRaceStart | CudaControlActionEstablishRaceSpawn)) != 0u))
 #if defined(FOREVERVALIDATOR_CORE_TEST_LEAVES)
                     || (tickIndex + slot) % FOREVERVALIDATOR_CORE_TEST_LEAVES == 5u   // (a test of the way over the present kernel)
 #endif
@@ -545,10 +587,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     observer = {};
                     if (judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
                         observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
-                                    a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
+                                    a.distanceBounds == nullptr || CoreScripted ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
+                    if constexpr (CoreScripted) progressBefore = ProgressOf(state);
                     car.Begin(configuration, tick);
-                    if constexpr (CoreWide) CopyMotion(state.body.current, judged.body.temporary);
+                    if constexpr (CoreWide && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
                 }
             }
         }
@@ -581,12 +624,33 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                         CheckpointEventAccepted(*a.evaluator, judged, {before.lapCheckpoints, before.events, before.laps, before.finishes}, scene);
             }
             bool goesOn = false;   // nothing of this tick is judged any more
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+            cuda::core::EndTickWithScripts(car.scripts, state, previousPosition, previousVelocity);
+            if (car.scripts.Failed()) {
+                a.statuses[slot] = car.scripts.unsupported ? DeviceCandidateStatus::CapacityExceeded : DeviceCandidateStatus::ScriptMemoryExceeded;
+                ends(localBest);
+                continue;
+            }
+            {
+                const CheckpointProgressBefore now = ProgressOf(state);
+                if (!SameProgress(now, progressBefore)) {
+                    reached = publicTime >= a.evaluationStartTimeMs && (kind == CudaSearchEvaluatorKind::Distance || kind == CudaSearchEvaluatorKind::CheckpointEvent) &&
+                            CheckpointEventAccepted(*a.evaluator, state, progressBefore, scene);
+                }
+                raceCompleted = state.race.progress.raceCompleted;
+                if (state.race.progress.raceGivenUp) {   // (this tick and all later ones count for nothing)
+                    finishes();
+                    continue;
+                }
+            }
+#endif
             if constexpr (CoreWide) {
-                if (whole->raceClips.setupCount != 0u || whole->blockClock != CudaBlockClock::Still) {
+                if (CoreScripted) {
+                } else if (whole->raceClips.setupCount != 0u || whole->blockClock != CudaBlockClock::Still) {
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
-                CopyJudged(state, judged);
+                if constexpr (!CoreScripted) CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr;
                 if (history != nullptr) {

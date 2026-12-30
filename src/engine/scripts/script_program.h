@@ -199,6 +199,11 @@ struct ScriptProgram {
     // Of a race's ScriptMemory and of the stack.
     std::uint32_t memoryWords = 0u;
     std::uint32_t stackWords = 0u;
+    // So many words in the middle of the stack have no place in memory, above
+    // the first stackFrames words: hardly a script comes there. One that does
+    // ends, and ScriptMachine::NeedsStack() tells it from the others.
+    std::uint32_t stackGap = 0u;
+    std::uint32_t stackFrames = 0u;
     // So many instructions may one event take. The mod has no limit; a map
     // that builds its road in the start event needs more than 4 million.
     std::uint32_t longestEvent = 50000000u;

@@ -4484,7 +4484,10 @@ __global__ void PlaceStartsKernel(
     order[atomicAdd(places + keys[slot], 1u)] = slot;
 }
 
-__global__ void GenerateSearchCandidatesKernel(
+__device__ __forceinline__ void GenerateSearchCandidate(
+        const std::uint32_t slot,
+        const std::uint32_t worker,
+        const std::uint32_t workers,
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -4526,11 +4529,6 @@ __global__ void GenerateSearchCandidatesKernel(
         bool *activeCandidates,
         std::uint32_t *startTicks,
         const std::uint32_t *cancellation) {
-    const std::uint32_t slot =
-            blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= candidateCount) {
-        return;
-    }
     // (0 as long as the pipeline does not tell)
     startTicks[slot] = 0u;
     FirstChange firstChange;
@@ -4555,7 +4553,7 @@ __global__ void GenerateSearchCandidatesKernel(
             ? nullptr
             : eligibleIndices +
                       static_cast<std::uint64_t>(slot) * eventCapacity;
-    DeviceMt19937 random(randomStateWords, slot, candidateCount);
+    DeviceMt19937 random(randomStateWords, worker, workers);
     std::uint32_t eventCount = baselineInputCount;
     sparse_events::Candidate sparseCandidate(
             baselineInputs, baselineInputCount,
@@ -5006,6 +5004,60 @@ __global__ void GenerateSearchCandidatesKernel(
     mutationCounts[slot] = mutationCount;
     const bool active = baseline || mutationCount != 0u;
     activeCandidates[slot] = active;
+}
+
+// Each worker makes one candidate after the other, so that the random numbers'
+// state (624 words) is a worker's and not a candidate's: the GPU's cache has
+// room for all of them.
+__global__ void GenerateSearchCandidatesKernel(
+        const std::uint32_t workers,
+        const CudaSearchInputEvent *baselineInputs,
+        std::uint32_t baselineInputCount,
+        std::uint32_t immutableTailInputCount,
+        const CudaSearchModifierConfiguration *modifiers,
+        std::uint32_t modifierCount,
+        const CudaSearchMutationSegment *segments,
+        std::uint32_t segmentCount,
+        std::uint32_t changedSegmentCount,
+        const double *smoothWeights,
+        const DeviceControlState *mutableBoundaryControls,
+        std::uint32_t tickDurationMs,
+        std::uint64_t firstCandidateId,
+        std::uint32_t candidateCount,
+        bool baseline,
+        bool legacyMutationPipeline,
+        bool baselineInputsCanonical,
+        bool compactRandomSteeringPipeline,
+        bool compactEditPipeline,
+        bool sparseMutationPipeline,
+        bool directDeletionPipeline,
+        bool directExistingEventPipeline,
+        std::uint32_t eventCapacity,
+        const std::uint32_t *compactInputIndices,
+        std::uint32_t compactInputCount,
+        std::int32_t *candidateInputValues,
+        DeviceSample *candidateBestSamples,
+        std::uint32_t *randomStateWords,
+        CudaSearchInputEvent *candidateEvents,
+        CudaSearchInputEvent *temporaryEvents,
+        CudaSearchInputEvent *passBaselineEvents,
+        std::uint32_t *eligibleIndices,
+        const std::uint32_t *sharedEligibleIndices,
+        std::uint32_t sharedEligibleCount,
+        cuda::candidate_events::CoalescedEditStorage candidateEdits,
+        sparse_events::Storage sparseCandidateEvents,
+        std::uint32_t *eventCounts,
+        std::uint32_t *mutationCounts,
+        DeviceCandidateStatus *statuses,
+        bool *activeCandidates,
+        std::uint32_t *startTicks,
+        const std::uint32_t *cancellation) {
+    const std::uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
+    if (worker >= workers) return;
+    for (std::uint32_t slot = worker; slot < candidateCount; slot += workers) {
+        GenerateSearchCandidate(
+                slot, worker, workers, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
+    }
 }
 
 __global__ void EncodeSearchCandidateEditsKernel(
@@ -7053,8 +7105,8 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
-    const void *CoreKernel() const { return coreWide ? CudaCoreWideSearchKernel() : CudaCoreSearchKernel(); }
+    bool coreWide = false, coreScripted = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
+    const void *CoreKernel() const { return coreScripted ? CudaCoreScriptSearchKernel() : coreWide ? CudaCoreWideSearchKernel() : CudaCoreSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
         const auto refuse = [](const char *why) {
@@ -7063,7 +7115,12 @@ struct CudaSearchExecutor::Impl {
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
         if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0) return refuse("no slices");
         if (SimulatesStunts()) return refuse("stunts");
-        if (Scripted()) return refuse("a map with scripts");
+        if (Scripted()) {
+            if (packed.scripts.handlesContacts != 0u) return refuse("scripts that handle contacts");
+            if (packed.scripts.changesBlocks != 0u) return refuse("scripts that change blocks");
+            if (packed.scripts.shapeCount != 0u) return refuse("scripts that change the car's size");
+        }
+        coreScripted = Scripted();
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
                 programs.kind == CudaSearchEvaluatorKind::Scripted || packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u ||
                 packed.blockClock != CudaBlockClock::Still || !eightOrderedEllipsoids || !gearedDrive || TemporalWords() != 0u;
@@ -7081,6 +7138,12 @@ struct CudaSearchExecutor::Impl {
         // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
         if (!clips && packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
         coreWide = coreWide || kept > CoreConstants::Room;
+        if (coreScripted) {   // (the contacts' materials are the core's own table)
+            const auto *numbers = reinterpret_cast<const CudaScriptTuning *>(reinterpret_cast<const char *>(car.data()) + packed.scripts.tunings.offset);
+            for (std::uint32_t i = 0u; i < packed.scripts.tunings.count; ++i) {
+                if (numbers[i].kind != CudaScriptTuning::Kind::Unused && numbers[i].kind != CudaScriptTuning::Kind::Curve && numbers[i].place == offsetof(CudaVehicleTuning, contactResponse.singleMaterial)) return refuse("scripts that change the wheels' material");
+            }
+        }
         coreConstants = std::make_unique<CoreConstants>();
         std::memcpy(coreConstants->configuration, car.data(), std::min(kept, CoreConstants::Room));
         nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
@@ -7123,6 +7186,8 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> scriptWords;
     DeviceAllocation<std::uint32_t> scriptStart;
     std::uint32_t scriptMemoryWords = 0u;
+    // A script may use 256 KB of stack, and hardly one uses 1.
+    std::uint32_t scriptStackWords = 1024u;
     CudaCandidateScripts globalBestScripts;
 
     bool Scripted() const { return configuration.scripts.has_value(); }
@@ -7130,8 +7195,10 @@ struct CudaSearchExecutor::Impl {
     CudaRaceScriptPlaces ScriptPlaces() const {
         return PlaceCudaRaceScripts(
                 *configuration.scripts, scriptMemoryWords,
+                // (the core goes back to where its turn began, and has small memories twice anyway: ScriptsAtHand)
+                (FOREVERVALIDATOR_SEARCH_CORE != 0 && scriptMemoryWords > 1024u) ||
                 configuration.evaluator.kind ==
-                        CudaSearchEvaluatorKind::FinishTime);
+                        CudaSearchEvaluatorKind::FinishTime, scriptStackWords);
     }
     CudaRaceScriptLaunch ScriptLaunch() const {
         CudaRaceScriptLaunch launch;
@@ -7801,7 +7868,7 @@ struct CudaSearchExecutor::Impl {
                                     CudaSearchEvaluatorKind::FinishTime
                             ? candidates
                             : 0u) ||
-            !nextRandomStateWords.Allocate(candidates * 624u) ||
+            !nextRandomStateWords.Allocate(static_cast<std::size_t>(GenerationWorkers(static_cast<std::uint32_t>(candidates))) * 624u) ||
             !nextCandidateEvents.Allocate(
                     materializesCandidateEvents ? eventSlots : 0u) ||
             !nextCandidateInputValues.Allocate(
@@ -8011,13 +8078,21 @@ struct CudaSearchExecutor::Impl {
         return cudaSuccess;
     }
 
+    // How many candidates are made at a time.
+    static std::uint32_t GenerationWorkers(std::uint32_t candidates) {
+        return std::min(candidates, 16384u);
+    }
+
     // The launches that make a batch's candidates.
     void GenerateCandidates(std::uint64_t firstCandidateId,
                             std::uint32_t candidateCount,
                             bool baseline) {
         const std::uint32_t candidateBlocks =
                 (candidateCount - 1u) / GenerationBlockSize + 1u;
-        GenerateSearchCandidatesKernel<<<candidateBlocks, GenerationBlockSize>>>(
+        const std::uint32_t workers = GenerationWorkers(candidateCount);
+        GenerateSearchCandidatesKernel
+                <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
+                workers,
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
@@ -8208,6 +8283,7 @@ struct CudaSearchExecutor::Impl {
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
         a.clipBodies = coreBodies;
+        a.scripts = ScriptLaunch();
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();
@@ -8291,12 +8367,13 @@ struct CudaSearchExecutor::Impl {
         if (error == cudaSuccess) error = cudaGetDevice(&device);
         if (error == cudaSuccess) {
             static std::mutex mutex;
-            static std::map<std::pair<int, bool>, std::uint64_t> owners;   // whose constants a GPU has
-            const std::pair<int, bool> here(device, coreWide);
+            static std::map<std::pair<int, int>, std::uint64_t> owners;   // whose constants a GPU has
+            const std::pair<int, int> here(device, coreScripted ? 2 : coreWide ? 1 : 0);
             const std::lock_guard<std::mutex> lock(mutex);
             if (owners[here] != coreId) {
                 owners.erase(here);
-                error = coreWide ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants))
+                error = coreScripted ? SetCudaCoreScriptConstants(coreConstants.get(), sizeof(CoreConstants)) :
+                        coreWide ? SetCudaCoreWideConstants(coreConstants.get(), sizeof(CoreConstants))
                                  : SetCudaCoreConstants(coreConstants.get(), sizeof(CoreConstants));
                 if (error != cudaSuccess) return error;
                 owners[here] = coreId;
@@ -8543,6 +8620,9 @@ struct CudaSearchExecutor::Impl {
                 scriptMemoryWords = std::min(
                         scriptMemoryWords * 2u,
                         configuration.scripts->memoryWords);
+                scriptStackWords = std::min(
+                        scriptStackWords * 4u,
+                        configuration.scripts->stackWords);
                 if (!scriptWords.Allocate(
                             ScriptWords(configuration.maximumBatchSize))) {
                     result.status = CudaSearchStatus::CapacityExceeded;
@@ -9910,7 +9990,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
         std::vector<std::uint32_t> scriptStart;
         if (impl->Scripted()) {
             // Most scripts use a fraction of what they may.
-            constexpr std::uint32_t LeastMemory = 2048u;
+            constexpr std::uint32_t LeastMemory = 1024u;   // (the core has so much at hand: ScriptsAtHand)
             scriptStart = PackCudaCandidateScripts(
                     preparedConfiguration.branchScripts);
             impl->scriptMemoryWords = std::min(
@@ -10019,7 +10099,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
                                     CudaSearchEvaluatorKind::FinishTime
                             ? candidates
                             : 0u) ||
-            !impl->randomStateWords.Allocate(candidates * 624u) ||
+            !impl->randomStateWords.Allocate(static_cast<std::size_t>(impl->GenerationWorkers(static_cast<std::uint32_t>(candidates))) * 624u) ||
             !impl->candidateEvents.Allocate(
                     impl->materializesCandidateEvents
                             ? eventSlots : 0u) ||

@@ -56,6 +56,7 @@ struct CoreArguments {
     // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
     const nearlist::Drive *clipDrives;
     std::uint32_t clipBodies;
+    CudaRaceScriptLaunch scripts;   // (the core's for maps with scripts)
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     // Programs that read the latest ticks: each candidate's experimental::TemporalHistory, and behind it the same as it was when the car's
     // record was written, for a tick that has to be made again ('temporalStride' words for the two; none: null).
