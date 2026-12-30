@@ -9336,8 +9336,8 @@ struct CudaSearchExecutor::Impl {
         if (usesCore && pooled && std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) {
             std::uint32_t whys[CoreWhys]{};
             if (cudaMemcpy(whys, coreCold.Get() + CoreLanes() + 5u, sizeof whys, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                std::fprintf(stderr, "search core: %u attempts, ticks left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
-                             slotCount, whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
+                std::fprintf(stderr, "search core: %u attempts, %u ticks driven, left to the other kernel: %u for their inputs, %u no list, %u no room, %u order, %u response, %u forces, %u a trigger\n",
+                             slotCount, whys[CoreDrove], whys[0], whys[1], whys[2], whys[3], whys[4], whys[5], whys[6]);
             }
         }
 #endif
