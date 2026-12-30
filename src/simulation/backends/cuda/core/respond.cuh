@@ -247,6 +247,10 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     if ((notes & Answered) != 0u) state.vehicle.airControl.refreshMemory = true;
     if ((notes & Sideways) != 0u) state.vehicle.contacts.lateralSlowDownContactActive = true;
     if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactPresent = true;
+#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (for the stunts: whether there were any in the tick)
+    if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactCount = 1u;
+    if ((notes >> Moved & 15u) != 0u) state.vehicle.contacts.wheelContactCount = 1u;
+#endif
     return true;
 }
 }  // namespace nearlist
