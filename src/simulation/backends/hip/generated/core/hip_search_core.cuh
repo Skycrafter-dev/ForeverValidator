@@ -19,10 +19,30 @@
 #define SimulateSearchCoreKernel SimulateSearchCoreScriptKernel
 #define HipCoreSearchKernel HipCoreScriptSearchKernel
 #define SetHipCoreConstants SetHipCoreScriptConstants
+#elif defined(FOREVERVALIDATOR_CORE_CLIPS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreClipsTableKernel
+#define HipCoreSearchKernel HipCoreClipsTableSearchKernel
+#define SetHipCoreConstants SetHipCoreClipsTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS) && defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreCarsTableKernel
+#define HipCoreSearchKernel HipCoreCarsTableSearchKernel
+#define SetHipCoreConstants SetHipCoreCarsTableConstants
+#elif defined(FOREVERVALIDATOR_CORE_CLIPS)
+#define SimulateSearchCoreKernel SimulateSearchCoreClipsKernel
+#define HipCoreSearchKernel HipCoreClipsSearchKernel
+#define SetHipCoreConstants SetHipCoreClipsConstants
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS)
+#define SimulateSearchCoreKernel SimulateSearchCoreCarsKernel
+#define HipCoreSearchKernel HipCoreCarsSearchKernel
+#define SetHipCoreConstants SetHipCoreCarsConstants
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
 #define SimulateSearchCoreKernel SimulateSearchCoreWideKernel
 #define HipCoreSearchKernel HipCoreWideSearchKernel
 #define SetHipCoreConstants SetHipCoreWideConstants
+#elif defined(FOREVERVALIDATOR_CORE_TABLE)
+#define SimulateSearchCoreKernel SimulateSearchCoreTableKernel
+#define HipCoreSearchKernel HipCoreTableSearchKernel
+#define SetHipCoreConstants SetHipCoreTableConstants
 #endif
 
 namespace {
@@ -32,10 +52,27 @@ constexpr bool CoreWide = true;
 #else
 constexpr bool CoreWide = false;
 #endif
+// (the wide core once more without conditions, programs, stunts and clips: other cars on a plain search)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS) && !defined(FOREVERVALIDATOR_CORE_CLIPS)
+constexpr bool CoreRich = true;
+#else
+constexpr bool CoreRich = false;
+#endif
+// (... and once more without conditions, programs and stunts: race clips on a plain search)
+#if defined(FOREVERVALIDATOR_CORE_CLIPS)
+constexpr bool CoreClips = true;
+#else
+constexpr bool CoreClips = false;
+#endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
 constexpr bool CoreScripted = true;
 #else
 constexpr bool CoreScripted = false;
+#endif
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+constexpr bool CoreByTable = true;    // its cars wait for blocks of the map table
+#else
+constexpr bool CoreByTable = false;
 #endif
 
 __constant__ __align__(16) unsigned char coreConstants[sizeof(CoreConstants)];
@@ -325,7 +362,7 @@ struct CoreRest {
         }
     }
 };
-template <bool Saving, bool Whole = CoreWide>
+template <bool Saving, bool Whole = CoreRich>
 __device__ __noinline__ void MoveCoreRest(
         std::uint32_t *its, CandidateInputCursor &inputCursor, HipSearchInputEvent &nextEvent, DeviceControlState &controlState, DeviceSample &localBest,
         experimental::VelocityHold &velocityHold, std::uint32_t &evaluationIndex, std::uint32_t &flags) {
@@ -354,7 +391,9 @@ __device__ __forceinline__ bool SameProgress(const CheckpointProgressBefore &a, 
 __device__ __forceinline__ experimental::TemporalHistory *HistoryOf(const CoreArguments &a, std::uint32_t slot, bool kept = false) {
     return reinterpret_cast<experimental::TemporalHistory *>(a.temporalWords + static_cast<std::size_t>(slot) * a.temporalStride + (kept ? a.temporalStride / 2u : 0u));
 }
-__device__ __noinline__ void CopyHistory(const CoreArguments &a, std::uint32_t slot, bool back) {
+// (Functions of their own get the kernel's arguments by value: with an address of theirs somewhere the compiler reads all of them, and what they point to, from
+// memory of any kind, not from the constants and the card's own memory.)
+__device__ __noinline__ void CopyHistory(const CoreArguments a, std::uint32_t slot, bool back) {
     const auto *const from = reinterpret_cast<const std::uint64_t *>(HistoryOf(a, slot, back)); auto *const to = reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot, !back));
     for (std::uint32_t i = 0u; i < a.temporalStride / 2u; ++i) to[i] = from[i];
 }
@@ -422,7 +461,7 @@ __device__ __forceinline__ void GiveLane(const CoreArguments &a, std::uint32_t l
 }
 __device__ __forceinline__ bool HasKeptLane(const CoreArguments &a, std::uint32_t slot) { return HasForks(a) && a.parents[slot] < DrivesAlone; }
 // Leaves the record, which is as the car is now, to those that do something else from this tick on.
-__device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
+__device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
     std::uint32_t next = NextFork(a, slot);
     while (next == tickIndex) {
         const std::uint32_t fork = a.firstForks[slot]++, lane = FreeLane(a), other = static_cast<std::uint32_t>(a.forks[fork]) & ((1u << ForkSlotBits) - 1u);
@@ -447,7 +486,7 @@ __device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, cons
     return next;
 }
 // The first turn of such an attempt.
-__device__ __noinline__ void GoOnFromFork(const CoreArguments &a, std::uint32_t *its, std::uint32_t slot) {
+__device__ __noinline__ void GoOnFromFork(const CoreArguments a, std::uint32_t *its, std::uint32_t slot) {
     CandidateInputCursor before = OwnInputs(a, slot), inputCursor = before;
     HipSearchInputEvent nextEvent{};
     DeviceControlState controlState;
@@ -464,7 +503,7 @@ __device__ __noinline__ void GoOnFromFork(const CoreArguments &a, std::uint32_t 
 
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
-__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
+__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
     if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != HipCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != hip::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
@@ -476,7 +515,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     const std::uint32_t snapshot = a.snapshots.count == 0u ? 0u : a.snapshots.At(slot);
     const std::uint32_t *const there = a.snapshots.words + static_cast<std::size_t>(snapshot) * a.snapshots.recordWords;
     const std::uint32_t tickIndex = snapshot != 0u ? there[1] : 0u;
-    if constexpr (CoreWide) if (a.temporalWords != nullptr) HistoryOf(a, slot)->Clear();
+    if constexpr (CoreRich) if (a.temporalWords != nullptr) HistoryOf(a, slot)->Clear();
     if (a.finishCheckpointTicks != nullptr) a.finishCheckpointTicks[slot] = FinishCheckpointInvalidTick;
     // (it begins too late for a better time than the best one)
     if (tickIndex != 0u && a.evaluator->conditionWindowCount == 0u &&
@@ -514,7 +553,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
     const bool hasNextEvent = TakeOwnInputs(a, slot, tickIndex, inputCursor, nextEvent, controlState, localBest);
     flags = (flags & ~1u) | (hasNextEvent ? 1u : 0u) | (!CoreWide && snapshot != 0u ? CorePartial : 0u);
     MoveCoreRest<true, true>(to, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-    if (CoreWide && a.stunts) {
+    if (CoreRich && a.stunts) {
         const std::uint32_t *const from = snapshot != 0u ? there + CoreStuntsAt : reinterpret_cast<const std::uint32_t *>(&a.branchState->stunts);
         for (std::uint32_t w = 0u; w + 1u < CoreStuntWords; ++w) to[CoreStuntsAt + w] = from[w];
         to[CoreStuntsAt + CoreStuntWords - 1u] = snapshot != 0u ? from[CoreStuntWords - 1u] : a.branchState->stuntEvents.count;
@@ -585,12 +624,17 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     const std::int64_t evaluationEndTimeMs = a.evaluationStartTimeMs + static_cast<std::int64_t>(a.evaluationTickCount - 1u) * a.tickDurationMs;
     const DeviceSample incumbent = a.candidateBestSamples[0];
     const double lastImprovingTimeMs = LastImprovingTimeMs(*a.evaluator, incumbent);
-    const hip::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreWide ? a.kinds : nullptr};
+    const hip::core::NearMemory memory{a.nearScene, a.nearBack, CoreWide ? &Constants().any : nullptr, CoreWide ? static_cast<const HipPackedStaticConfigurationHeader *>(Constants().any.configuration) : nullptr, CoreRich || CoreClips ? a.kinds : nullptr, (CoreRich && !CoreScripted) || CoreClips ? Constants().clipCars : nearlist::ClipCars{}
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+        , a.map
+#endif
+    };
 
     bool over = false;    // the time is up
     bool empty = false;   // the batch has no more
     const auto late = [&]() { return a.limits.time != 0u && HipCoreAny(Everyone, SliceTimer() - started >= a.limits.time); };
     std::uint32_t warp = warps, idle = 0u, again = 0u;   // again: the warp had a turn in this round already
+    std::uint32_t barren = 0u;   // turns, one after the other, in which all cars waited for blocks
     for (;;) {
     nearlist::Depart(near, steps);
     __threadfence();   // (what this warp wrote is there before another may take its cars)
@@ -600,7 +644,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         warp = warps;
         // When all had their turn and there is time left, they have another one in the same order, those that are not at it still:
         // a launch's blocks end together. (Not when there is little left to do: a new order fills the warps then.)
-        const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u;
+        const bool more = FOREVERVALIDATOR_CORE_MORE != 0 && a.limits.time != 0u && idle < 2u && (!CoreByTable || barren < 2u);
         for (std::uint32_t tries = 0u; !over && warps != 0u && tries < 8u && warp == warps; ++tries) {
             const std::uint32_t turn = *reinterpret_cast<volatile std::uint32_t *>(a.turns) < warps || more ? atomicAdd(a.turns, 1u) : UINT32_MAX;
             if (turn == UINT32_MAX || (turn >= warps && !more)) break;
@@ -633,26 +677,32 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     std::int64_t nextEventTimeMs = 0;
     HipCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
-    hip::core::Lane<decltype(sums)> car{state, sums, kept};
+    hip::race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     hip::core::ScriptsAtHand scriptsAtHand;
+    hip::core::ScriptRun scripts;
+    ReplayScriptInputs scriptInputs;
+    hip::core::Lane<decltype(sums)> car{state, sums, kept, triggers, scripts, scriptInputs};
+#else
+    hip::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
     car.clipBodies = a.clipBodies;
 #endif
     // The tick at hand.
     GmVec3 previousPosition{}, previousVelocity{};
+    [[maybe_unused]] GmMat3 begunRotation;   // (with race clips)
     double checkDistance = 1e300;
     std::uint32_t checks = 0u;
     DistanceCheckObserver observer;
     std::uint32_t windowsMet = 0u;   // (the wide core's: the conditions' windows met so far)
     [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
-    double previousValues[CoreWide ? HipSearchMaximumPreviousValues : 1u];
-    const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
+    double previousValues[CoreRich ? HipSearchMaximumPreviousValues : 1u];
+    const std::uint32_t windowCount = CoreRich ? a.evaluator->conditionWindowCount : 0u;
     // (a program, a condition, a history or the stunts may read all of a car; the other targets only its place and its race)
-    const bool judgesAll = CoreWide && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == HipSearchEvaluatorKind::Scripted || a.evaluator->previousValueCount != 0u ||
+    const bool judgesAll = CoreRich && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == HipSearchEvaluatorKind::Scripted || a.evaluator->previousValueCount != 0u ||
                                                          a.temporalWords != nullptr || a.stunts);
 
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
@@ -668,10 +718,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     // The attempt's run is over: what it found counts if it has met its conditions.
     const auto finishes = [&]() {
-        if (CoreWide && windowCount != 0u && !ConditionWindowsMet(*a.evaluator, windowsMet)) ends(DeviceSample{}); else ends(localBest);
+        if (CoreRich && windowCount != 0u && !ConditionWindowsMet(*a.evaluator, windowsMet)) ends(DeviceSample{}); else ends(localBest);
     };
     std::uint32_t forkAt = UINT32_MAX;   // where it leaves its record to another attempt
     std::uint32_t until = UINT32_MAX;   // the car goes on up to this tick only, which the present kernel has to make
+    std::uint32_t pauses = 0u;          // (or one that waits for a later launch: CoreWaited, CoreRefused)
     const auto save = [&]() {
         constexpr std::uint32_t CursorAt = offsetof(HipCandidatePhysicsState, controlCursor) / 4u;
         std::uint64_t made = words[static_cast<std::size_t>(CursorAt) * stride] | static_cast<std::uint64_t>(words[static_cast<std::size_t>(CursorAt + 1u) * stride]) << 32u;
@@ -680,7 +731,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         words[static_cast<std::size_t>(CursorAt) * stride] = static_cast<std::uint32_t>(made);
         words[static_cast<std::size_t>(CursorAt + 1u) * stride] = static_cast<std::uint32_t>(made >> 32u);
         its[1] = tickIndex;
-        if constexpr (CoreWide) {
+        if constexpr (CoreRich) {
             flags = (flags & ~0xffff04u) | (car.targetDone ? 4u : 0u) | (windowsMet & 0xffffu) << 8u;
         }
         if (car.triggers.Here()) { car.triggers.Save(words); flags |= CoreOwnRace; }
@@ -688,8 +739,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         hip::core::SaveScripts(scriptsAtHand);
 #endif
         flags = (flags & ~3u) | (car.hasNextEvent ? 1u : 0u) | (car.evaluatorReported ? 2u : 0u);
-        MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-        if (CoreWide && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsAt + w] = its[CoreStuntsNow + w];
+        {
+        HipSearchInputEvent event = nextEvent; std::uint32_t index = evaluationIndex, bits = flags;   // (copies: what has no address stays in registers)
+        MoveCoreRest<true>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
+        }
+        if (CoreRich && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsAt + w] = its[CoreStuntsNow + w];
     };
     const auto cold = [&](std::uint32_t last) {   // the present kernel goes on with the record, up to the end of this tick
 #if defined(CORE_SAYS_SAMPLES)
@@ -734,14 +788,18 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
-        MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
+        {
+            HipSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
+            MoveCoreRest<false>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
+            nextEvent = event; evaluationIndex = index; flags = bits;
+        }
         // (the quads that are not the car's own, and its race)
         const bool partial = !CoreWide && (flags & CorePartial) != 0u;
         const std::uint32_t *const rest = partial ? a.snapshots.words + static_cast<std::size_t>(a.snapshots.At(slot)) * a.snapshots.recordWords : its;
         const std::uint32_t *const race = (flags & CoreOwnRace) != 0u ? its : rest;
         MoveCoreState<false>(its, state, rest);
-        if (CoreWide && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsNow + w] = its[CoreStuntsAt + w];
-        if constexpr (CoreWide) {
+        if (CoreRich && a.stunts) for (std::uint32_t w = 0u; w < CoreStuntWords; ++w) its[CoreStuntsNow + w] = its[CoreStuntsAt + w];
+        if constexpr (CoreRich) {
             car.targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
         }
@@ -764,7 +822,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 hip::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
         }
-        if constexpr (CoreWide) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
+        if constexpr (CoreRich) if (a.temporalWords != nullptr) CopyHistory(a, slot, again);
         car.mine = nearlist::Mine{};   // (other cars had their turn there)
         car.hasNextEvent = (flags & 1u) != 0u;
         car.evaluatorReported = (flags & 2u) != 0u;
@@ -824,19 +882,23 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
 
     car.stops = 0u;
     std::uint32_t ticks = 0u, drove = 0u;
+#if defined(LANE_SAYS)
+    std::uint32_t said[4]{};
+#endif
     for (std::uint32_t round = 0u;; ++round) {
         // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
         // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
-        const bool between = !HipCoreAny(Everyone, car.has && car.left != 0u);
+        const bool between = !HipCoreAny(Everyone, car.has && car.left != 0u) || static_cast<std::uint32_t>(__popc(HipCoreBallot(Everyone, car.has && car.left == 0u))) >= a.beginsAt;
         if (between && ticks != 0u) car.stops = car.stops || late();   // (a turn makes one tick at the least: a launch whose time is up before the first one would be repeated for ever)
         if (between && !car.stops) {
             const std::uint32_t missing = __popc(HipCoreBallot(Everyone, !car.has && !car.waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !HipCoreAny(Everyone, car.has))) {
                 nearlist::Depart(near, steps);
-                if (!car.has && !car.waits && take()) { until = UINT32_MAX; load(); }
+                if (!car.has && !car.waits && take()) { until = UINT32_MAX; pauses = 0u; load(); }
             }
             if (car.has && car.left == 0u && tickIndex == until) {
                 if (tickIndex != firstTick) save();
+                if (CoreByTable && pauses != 0u) { atomicAdd(a.whys + pauses, 1u); *a.goesOn = 1u; car.has = false; car.waits = true; } else
                 cold(tickIndex);
             }
             if (car.has && car.left == 0u && tickIndex >= a.timelineTickCount) finishes();
@@ -869,16 +931,17 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 HipControlTick tick = a.baselineTicks[tickIndex];
                 tick.controls = ControlsFromState(controlState);
                 if ((!CoreScripted && (tick.respawnAtCheckpointCount != 0u || (tick.actionFlags & (HipControlActionResetAtRaceStart | HipControlActionEstablishRaceSpawn)) != 0u))
-                    || (CoreWide && a.stunts && (tick.actionFlags & HipControlActionSuppressVehicleForceCallbacks) != 0u)
+                    || (CoreRich && a.stunts && (tick.actionFlags & HipControlActionSuppressVehicleForceCallbacks) != 0u)
 #if defined(FOREVERVALIDATOR_CORE_TEST_LEAVES)
                     || (tickIndex + slot) % FOREVERVALIDATOR_CORE_TEST_LEAVES == 5u   // (a test of the way over the present kernel)
 #endif
                     ) {
                     car.why = 0u;
+                    pauses = 0u;
                     leaves();
                 } else {
                     car.judging = judges && !car.targetDone && publicTime >= a.evaluationStartTimeMs;
-                    if constexpr (CoreWide) ReadPreviousValues(*a.evaluator, judged, previousValues);
+                    if constexpr (CoreRich) ReadPreviousValues(*a.evaluator, judged, previousValues);
                     previousPosition = state.body.current.position;
                     previousVelocity = state.body.current.linearSpeed;
                     checks = 0u;
@@ -891,7 +954,8 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     }
                     if constexpr (CoreScripted) progressBefore = ProgressOf(state);
                     car.Begin(configuration, tick);
-                    if constexpr (CoreWide && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
+                    if constexpr (CoreRich && !CoreScripted) CopyMotion(state.body.current, judged.body.temporary);
+                    if constexpr (CoreClips) begunRotation = state.body.current.rotation;
                 }
             }
         }
@@ -900,12 +964,15 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             if (car.stops || !HipCoreAny(Everyone, car.has || (!car.waits && !empty))) break;
             continue;
         }
+#if defined(LANE_SAYS)
+        ++said[0]; said[1] += __popc(HipCoreBallot(Everyone, car.goes != 0u)); said[2] += __popc(HipCoreBallot(Everyone, car.has != 0u)); said[3] += between ? 1u : 0u;
+#endif
         nearlist::Arrive(near, steps);
         const CoreLook<decltype(car)> look{observer, judged, car};
         car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, steps, look);
         const bool gone = car.goes && !car.has;
         std::int64_t stuntPoints = -1;
-        if constexpr (CoreWide) {
+        if constexpr (CoreRich) {
             if (car.goes && !gone && car.left == 0u) {
                 if (a.stunts) {
                     if (!EndTickWithStunts(its, state, judged, controlState, a.baselineTicks[tickIndex], a.prestartDurationMs)) {
@@ -918,7 +985,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 state.vehicle.contacts.bodyContactNormalSum = {};
             }
         }
-        if (gone) leaves();
+        if (gone) { if constexpr (CoreByTable) pauses = car.why == hip::core::NoBlockYet ? CoreWaited : car.why == hip::core::NoListHere ? CoreRefused : 0u; leaves(); }
         if (car.goes && !gone && car.has && car.left == 0u) {   // its tick is over
             ++drove;
 #if defined(CORE_SAYS_SAMPLES)
@@ -960,7 +1027,11 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 }
             }
 #endif
-            if constexpr (CoreWide) {
+            if constexpr (CoreClips) {
+                EndTickWithClips(whole, state, begunRotation, car.raceCompleted);
+                if (kind == HipSearchEvaluatorKind::Distance) judged.raceClips = state.raceClips;
+            }
+            if constexpr (CoreRich) {
                 if (CoreScripted) {
                 } else if (whole->raceClips.setupCount != 0u || whole->blockClock != HipBlockClock::Still) {
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, car.raceCompleted);
@@ -1009,7 +1080,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                 }
             }
             // (with windows of conditions the run goes on until their end, only to judge them)
-            const bool stays = CoreWide && windowCount != 0u && publicTime < a.evaluator->conditionWindowsEndMs;
+            const bool stays = CoreRich && windowCount != 0u && publicTime < a.evaluator->conditionWindowsEndMs;
             if (goesOn) {
             } else if (reached) {
                 DeviceSample sample{};
@@ -1028,7 +1099,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
                     look.Place(state);
                     bool reported = car.evaluatorReported != 0u;
                     DeviceSample sample = EvaluateState(*a.evaluator, judged, previousPosition, previousVelocity, static_cast<double>(publicTime - a.tickDurationMs),
-                                                        static_cast<double>(publicTime), CoreWide && a.stunts ? StuntsOf(its).stuntsScore : 0u, &reported, checks != 0u ? &checkDistance : nullptr);
+                                                        static_cast<double>(publicTime), CoreRich && a.stunts ? StuntsOf(its).stuntsScore : 0u, &reported, checks != 0u ? &checkDistance : nullptr);
                     car.evaluatorReported = reported;
                     if (holdVelocity && sample.valid) {
                         sample.valid = velocityHold.Observe(tickIndex, static_cast<std::uint32_t>(a.evaluator->values[7]), a.evaluator->values[8], sample.score);
@@ -1050,10 +1121,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         }
     }
     if (drove != 0u) atomicAdd(a.whys + CoreDrove, drove);
+#if defined(LANE_SAYS)
+    if (nearlist::WarpLane() == 0u) for (std::uint32_t k = 0u; k < 4u; ++k) atomicAdd(a.whys + CoreRounds + k, said[k]);
+#endif
     nearlist::Depart(near, steps);
     if (car.has) save();
     // (no time was left to drive up to that tick once more: or it might never come to it)
-    if (car.has && until != UINT32_MAX) cold(until);
+    if (car.has && until != UINT32_MAX && !(CoreByTable && pauses != 0u)) cold(until);
+    if constexpr (CoreByTable) barren = HipCoreAny(Everyone, drove != 0u) ? 0u : barren + 1u;
     if (car.has || (!car.waits && !empty && left())) *a.goesOn = 1u;
     over = a.limits.ticks != 0u && late();
     }

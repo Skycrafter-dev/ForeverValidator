@@ -35,7 +35,19 @@ struct ScriptsAtHand {
 
     __device__ __forceinline__ static void Copy(std::uint32_t *to, const std::uint32_t *from) {
         const std::uint32_t used = HipRaceScriptPlaces::Memory + from[HipRaceScriptPlaces::Memory + ::forevervalidator::scripts::ScriptMemory::HeapTop];
-        for (std::uint32_t word = 0u; word < used; ++word) to[word] = from[word];
+        // (as many loads as can be under way at once: one after the other each would be waited for)
+        constexpr std::uint32_t Together = 16u;
+        std::uint32_t word = 0u;
+#pragma unroll 1
+        for (; word + Together <= used; word += Together) {
+            std::uint32_t some[Together];
+#pragma unroll
+            for (std::uint32_t k = 0u; k < Together; ++k) some[k] = from[word + k];
+#pragma unroll
+            for (std::uint32_t k = 0u; k < Together; ++k) to[word + k] = some[k];
+        }
+#pragma unroll 1
+        for (; word < used; ++word) to[word] = from[word];
     }
 };
 

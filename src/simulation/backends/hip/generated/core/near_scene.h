@@ -30,15 +30,15 @@ static_assert(sizeof(Node) == 256u);
 struct alignas(16) Piece { GmVec3 corners[4]; std::uint32_t cell, second, thin, bends; };
 static_assert(sizeof(Piece) == 64u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
-struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
+struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; float rows[4]; std::uint32_t nose; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx; rows, nose: of one of Car::plain, near_exact.cuh
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
 // boxes: their upper and lower sides in levels (Level), a byte a shape with its highest bit set, the wheels' word and the others': x upper, x lower, z upper, z lower; tall: the others' y, upper, lower.
 // levels: scale and begin of the upward count, over where the shapes' upper sides are, and of the downward one, over the lower sides, for x, z, the others' y and the height of a wheel (whose half is in the begins). wheel: the wheels' support across and around the axis; support: the others', xx yy zz yz.
-struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; };  // begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
+struct alignas(16) Hot { float x[8], z[8]; std::uint32_t boxes[8]; float levels[4][4], support[4][4], wheel[2]; std::uint32_t tall[2]; float y[8], unit[8][4], least[8]; std::uint32_t shape[8]; float begin; float sieve[8][4], widest[8]; };  // sieve: the support of all eight, xx yy zz yz; widest: the largest radius; begin: of the wheels' own heights; unit: into a space where the ellipsoid is the unit sphere, turned as is shortest: (x * 0, y * 1 + z * 2, z * 3); least: 1 / the least radius
 // A place as one of 127 levels, never falling where the place rises (scale below 0: never rising); not a number: 0.
 constexpr float MostLevel = 126.0f;
 inline std::uint32_t LevelOf(float place, float scale, float begin) { const float at = std::fmaf(place, scale, begin); return static_cast<std::uint32_t>(std::fmaf(at > 0.0f ? (at < 1.0f ? at : 1.0f) : 0.0f, MostLevel, 8388608.0f) - 8388608.0f); }
-struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; std::uint32_t plain; };   // plain: a bit for each of Hot's, whether near_exact.cuh knows its way in the car: an ellipsoid only pitched, or the nose, which stands on its end
 // What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
 // curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
@@ -46,7 +46,81 @@ struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint
 // Where race clips give the car other shapes: the car of each of its sets of numbers.
 struct Kind { Car car; AnyShapes any; };
 struct Ground;
+// Whether the narrow core asks the map table (0: every car goes the way through the lists).
+// (off on Radeon cards: none has run it yet, and the kernels that fill it have no guard for the size of their scratch memory)
+#if !defined(FOREVERVALIDATOR_CORE_MAP)
+#if defined(__HIP_PLATFORM_AMD__)
+#define FOREVERVALIDATOR_CORE_MAP 0
+#else
+#define FOREVERVALIDATOR_CORE_MAP 1
+#endif
+#endif
+// The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
+#ifndef TABLE_WHEEL_BITS
+#define TABLE_WHEEL_BITS 4u   // (3u: cells of half a meter, for cards with little memory)
+#endif
+// Whether a surface stands straight (near_exact.cuh): the ways into the mesh and out of it turn by quarters about the height, to the bit, and are each other's inverse. 0: no; else 8, 1 and 2 where x and z of the mesh have the other sign, 4 at an odd quarter.
+inline std::uint32_t StandsStraight(const HipSceneSurfacePlace &place) {
+    const GmMat3 &m = place.worldToLocal.rotation, &w = place.localToWorld.rotation;
+    const float in[9] = {m.basisX.x, m.basisX.y, m.basisX.z, m.basisY.x, m.basisY.y, m.basisY.z, m.basisZ.x, m.basisZ.y, m.basisZ.z}, out[9] = {w.basisX.x, w.basisY.x, w.basisZ.x, w.basisX.y, w.basisY.y, w.basisZ.y, w.basisX.z, w.basisY.z, w.basisZ.z};
+    for (int k = 0; k < 9; ++k) if (in[k] != out[k] || !(in[k] == 0.0f || std::fabs(in[k]) == 1.0f)) return 0u;
+    if (in[4] != 1.0f || in[1] != 0.0f || in[3] != 0.0f || in[5] != 0.0f || in[7] != 0.0f) return 0u;
+    const bool odd = in[0] == 0.0f;
+    const float x = odd ? in[6] : in[0], z = odd ? in[2] : in[8];
+    if (x == 0.0f || z == 0.0f || (odd ? in[8] : in[2]) != 0.0f || (odd ? 0.0f : in[6]) != 0.0f) return 0u;
+    const GmVec3 &at = place.localToWorld.translation, &back = place.worldToLocal.translation;
+    if (back.x != -x * (odd ? at.z : at.x) || back.y != -at.y || back.z != -z * (odd ? at.x : at.z)) return 0u;
+    return 8u | (x < 0.0f ? 1u : 0u) | (z < 0.0f ? 2u : 0u) | (odd ? 4u : 0u);
+}
 // (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
+constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 2032u, WantedMost = 4095u;
+constexpr float BlockSize = 4.0f, BodyRoom = 0.02f, HalfSteps = 25.0f, TurnLeast = 1.0f / 512.0f;
+struct alignas(8) Named { std::uint32_t surface, cell; };
+// All that near_exact.cuh wants of a triangle whose surface stands straight, by the same number as 'named': its corners in the mesh's space with the surface's signs (TurnedSign), where the mesh's zero is, the surface's box. Its own box is that of its corners, to the bit (else StandsStraight's bits are 0: the general way reads the box itself).
+// what: StandsStraight's | the material << 8 | 1 << 16 a trigger's; record: Touch::record.
+struct alignas(16) MapFace { float corner0[3]; std::uint32_t what; float corner1[3]; std::uint32_t record; float corner2[3]; std::uint32_t surface; float at[3]; std::uint32_t actor; float center[3], half[3]; std::uint32_t cell, unused; };
+static_assert(sizeof(MapFace) == 96u);
+inline std::vector<MapFace> MakeFaces(const void *packed, const std::vector<std::uint32_t> &order, const std::vector<Named> &named) {
+    const auto &h = *static_cast<const HipPackedSceneHeader *>(packed); const auto *const base = static_cast<const char *>(packed);
+    const auto *surfaces = reinterpret_cast<const HipSceneSurface *>(base + h.surfaces.offset); const auto *places = reinterpret_cast<const HipSceneSurfacePlace *>(base + h.surfacePlaces.offset);
+    const auto *leaves = reinterpret_cast<const HipSceneMeshLeaf *>(base + h.meshLeaves.offset); const auto *materials = reinterpret_cast<const std::uint32_t *>(base + h.materials.offset);
+    std::vector<MapFace> out(named.size());
+    for (std::size_t i = 0u; i < named.size(); ++i) {
+        MapFace &f = out[i]; std::memset(static_cast<void *>(&f), 0, sizeof f);
+        if (named[i].surface == NoSurface) continue;   // (nobody asks for it)
+        const auto &p = places[named[i].surface]; const auto &s = surfaces[named[i].surface]; const auto &leaf = leaves[named[i].cell]; bool boxed = true;
+        for (int k = 0; k < 3; ++k) {
+            const float a = (&leaf.vertices[0].x)[k], b = (&leaf.vertices[1].x)[k], c = (&leaf.vertices[2].x)[k], low = std::fmin(a, std::fmin(b, c)), high = std::fmax(a, std::fmax(b, c));
+            boxed = boxed && (&leaf.bounds.center.x)[k] == (low + high) * 0.5f && (&leaf.bounds.halfExtents.x)[k] == (high - low) * 0.5f;
+        }
+        const std::uint32_t straight = boxed ? StandsStraight(p) : 0u, local = static_cast<std::uint16_t>(leaf.material);
+        const auto put = [](float (&to)[3], const GmVec3 &v, std::uint32_t signs) { const float from[3] = {v.x, v.y, v.z}; std::uint32_t w[3]; std::memcpy(w, from, 12u); w[0] ^= signs << 31u; w[2] ^= signs >> 1u << 31u; std::memcpy(to, w, 12u); };
+        put(f.corner0, leaf.vertices[0], straight & 3u); put(f.corner1, leaf.vertices[1], straight & 3u); put(f.corner2, leaf.vertices[2], straight & 3u);
+        put(f.at, p.localToWorld.translation, 0u); put(f.center, p.worldBounds.center, 0u); put(f.half, p.worldBounds.halfExtents, 0u);
+        const std::uint32_t material = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+        f.what = (material < 256u ? straight : 0u) | (material & 255u) << 8u | (p.contactRank >> 29u == 0u ? 1u << 16u : 0u);
+        f.record = order[named[i].surface] + named[i].cell; f.surface = named[i].surface; f.actor = p.actorIndex; f.cell = named[i].cell;
+    }
+    return out;
+}
+// A flat piece of the map, a triangle or two: n, n . point; its box in the world: the middle and half its size, 9 bits an axis in steps of 1/HalfSteps of a meter (511: as large as may be), then two bits for how far the exact test can see its plane turned (TurnLeast, 16 times as much for each step), one for whether it has two triangles, and two for how much more room than a wheel the body needs for the plane, its flattest shape being flatter: 1 + 3 / 4 of them; the line between its two triangles (of one alone: its longest side), m and m . point,
+// m in the piece's plane and away from the first triangle. n is as long as makes BodyRoom the right allowance for the plane, down to 0; m is 0 where the line is less sure than BodyRoom. Its triangles are named[piece * 2] and the next one.
+struct alignas(16) FlatPiece { float plane[4], middle[3]; std::uint32_t half; float side[4]; };
+// The box of a piece of a body's list, for a first look at eight at a time: from the block's corner less BoxAside, in steps, x | y << 10 | z << 20, the lower side rounded down, the upper one up, with the highest bit of each ten set (BoxHigh).
+struct alignas(8) PieceBox { std::uint32_t low, high; };
+constexpr float BoxAside = 6.0f, StepsAMeter = 32.0f;
+constexpr std::uint32_t BoxHigh = 1u << 9u | 1u << 19u | 1u << 29u;
+// A cell of the body's: two planes, n and n . point; a car whose body is wholly before one of them (BodyRoom counted) can touch nothing that is behind it. The list is in four parts of whole eights: what only the first plane has behind it, what none has, what only the second has, what both have.
+// all: how many eights << 24 | from where on, in eights; parts: the lengths of the first three, 8 bits each. No plane is known: it is (0 0 0 1), and nothing is before it.
+struct alignas(16) BodyCell { float floor[2][4]; std::uint32_t all, parts, unused[2]; };
+struct MapTable {
+    std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
+    const std::uint32_t *wheelCells; const BodyCell *bodyCells; const Named *named; const FlatPiece *pieces; const MapFace *faces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on, or, of a single wheel's piece, itself; a list: pieces, the wheels' counted in fours, the body's in eights with their boxes beside them; the last ones filled up with a piece that nothing meets. The first four of 'lists' are such ones)
+    float origin[3]; std::uint32_t size[3];   // (size: in blocks)
+    float middle[3];            // (in the car: the point whose cell the body asks)
+};
+// Where a wheel's cell is in its block: the 32 of a cache line are 4 by 2 by 4 of them, the lines of a layer beside each other.
+__host__ __device__ __forceinline__ std::uint32_t CellOf(std::uint32_t x, std::uint32_t y, std::uint32_t z) { return (x & 3u) | (z & 3u) << 2u | (y & 1u) << 4u | (x >> 2u) << 5u | (z >> 2u) << (WheelBits + 3u) | (y >> 1u) << (2u * WheelBits + 1u); }
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const HipSceneSurfacePlace *places; const HipSceneMeshLeaf *leaves; const std::uint32_t *materials; };
 inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground *ground, std::uint32_t root, const void *packed, const void *there) {   // (packed: on the host; there: where the kernel reads it)
     const auto &h = *static_cast<const HipPackedSceneHeader *>(packed); const auto *const at = static_cast<const char *>(there);
@@ -331,6 +405,10 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         else for (int k = 0; k < 4; ++k) hot.support[i - 4][k] = s[k < 3 ? k : 4];
     }
     hot.wheel[0] = across; hot.wheel[1] = around;
+    for (int i = 0; i < 8; ++i) {
+        for (int k = 0; k < 4; ++k) hot.sieve[i][k] = i >= 4 ? hot.support[i - 4][k] : k == 0 ? across : k == 3 ? 0.0f : around;
+        const float *r = car.shape[hot.shape[i]].radius; hot.widest[i] = std::max(r[0], std::max(r[1], r[2])) * 1.0001f;
+    }
     for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
         const float half = std::sqrt(i < 4 ? (a == 0 ? across : around) : hot.support[i - 4][a]) * 1.0002f + 0.002f, center = a == 0 ? hot.x[i] : a == 1 ? hot.y[i] : hot.z[i];
         low[a][i] = center - half; high[a][i] = center + half;
@@ -353,6 +431,29 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
     for (int i = 0; i < 8; ++i) std::fprintf(stderr, "shape %d x %.3f %.3f y %.3f %.3f z %.3f %.3f\n", i, low[0][i], high[0][i], low[1][i], high[1][i], low[2][i], high[2][i]);
 #endif
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
+    car.plain = 0u;
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        const std::uint32_t s = car.hot.shape[i];
+        Shape &o = car.shape[s];
+        const float (&a)[9] = o.axis;
+        const bool pitched = a[0] == 1.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f && a[6] == 0.0f && (o.wheel >= 4u || (a[4] == 1.0f && a[5] == 0.0f && a[7] == 0.0f && a[8] == 1.0f));
+        const bool nose = a[0] == 0.0f && a[1] == 0.0f && a[2] == 1.0f && a[4] == 0.0f && a[5] == 0.0f && a[6] == 0.0f && a[3] != 0.0f && a[7] != 0.0f && o.wheel >= 4u;
+        o.rows[0] = nose ? a[3] : a[4]; o.rows[1] = a[5]; o.rows[2] = a[7]; o.rows[3] = a[8]; o.nose = nose ? 1u : 0u;
+        if (s < count && (pitched || nose) && (any == nullptr || ((any->spheres >> s & 1u) == 0u && any->parents[s] == 0u))) car.plain |= 1u << i;
+    }
+    if (any != nullptr) for (std::uint32_t i = 0u; i < 8u; ++i) car.plain |= (any->spheres >> car.hot.shape[i] & 1u) << (8u + i);   // (and which of Hot's are spheres, for the map table)
     return true;
+}
+// For the map table, where a car has less than eight shapes: those that are not there lie where another one is, and reach nowhere (a root of less than nothing: near_table.cuh's boxes leave out what is no number, its planes find it on no side).
+inline bool ShapeThere(const Car &car, std::uint32_t hot) { return car.hot.y[hot] < 9.0e4f; }
+inline void TableCar(Car &car) {
+    std::uint32_t there = 4u;
+    while (there < 8u && !ShapeThere(car, there)) ++there;
+    if (there == 8u) return;
+    for (std::uint32_t i = 4u; i < 8u; ++i) if (!ShapeThere(car, i)) {
+        car.hot.x[i] = car.hot.x[there]; car.hot.y[i] = car.hot.y[there]; car.hot.z[i] = car.hot.z[there];
+        for (int k = 0; k < 3; ++k) car.hot.support[i - 4u][k] = -1.0f;
+        car.hot.support[i - 4u][3] = 0.0f;
+    }
 }
 }  // namespace nearlist

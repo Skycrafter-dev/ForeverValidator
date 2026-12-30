@@ -23,8 +23,9 @@ namespace cdyn = forevervalidator::simulation::hip::dynamics;
 
 // What of the car's configuration is worth another form: made by the host, the same for all cars of a search, in constant memory.
 struct Stretch { float position, span, inverse, value, next; };   // span and inverse 0: the value all along
-struct SpeedRow { Stretch grip, steer, slipping, gear[2]; float slowDown, unused; };
+struct SpeedRow { Stretch grip, steer, slipping, gear[2], slowDown; };
 struct SmallCurve { float bounds[6], unused[2]; Stretch at[7]; };
+struct LongCurve { float bounds[15], unused; Stretch at[16]; };   // (other cars' than Stadium's: the wide core)
 // Four numbers that are used together: one load from the constant memory (this card's arithmetic takes none from there itself).
 struct alignas(16) Four { float x, y, z, w; };
 __device__ __forceinline__ Four All(const Four &f) {
@@ -69,6 +70,7 @@ struct Drive {
     std::uint64_t fakeAt;               // the texture's address (CoreConfiguration)
     float turnDamping; std::uint32_t settled;   // (settled: RefreshBodyParameters changes nothing but the two scales)
     std::uint32_t covered;              // 0: such a car is not driven here
+    LongCurve longSide, longAir;        // (sideSlow and airZScale where those are too short: AnyShapes::curves 8 and 16)
 };
 
 inline bool MakeStretch(const HipPackedStaticConfigurationHeader &h, HipTuningCurveId id, std::vector<float> &bounds, std::vector<Stretch> &at) {
@@ -98,6 +100,13 @@ inline bool MakeSmall(const HipPackedStaticConfigurationHeader &h, HipTuningCurv
     if (!MakeStretch(h, id, bounds, at) || bounds.size() > most) return false;
     for (std::size_t i = 0u; i < 6u; ++i) to.bounds[i] = i < bounds.size() ? bounds[i] : INFINITY;
     for (std::size_t i = 0u; i < 7u; ++i) to.at[i] = i < at.size() ? at[i] : at.back();
+    return true;
+}
+inline bool MakeLong(const HipPackedStaticConfigurationHeader &h, HipTuningCurveId id, LongCurve &to) {
+    std::vector<float> bounds; std::vector<Stretch> at;
+    if (!MakeStretch(h, id, bounds, at) || bounds.size() > 15u) return false;
+    for (std::size_t i = 0u; i < 15u; ++i) to.bounds[i] = i < bounds.size() ? bounds[i] : INFINITY;
+    for (std::size_t i = 0u; i < 16u; ++i) to.at[i] = i < at.size() ? at[i] : at.back();
     return true;
 }
 inline bool MakeDriveInto(const HipPackedStaticConfigurationHeader &h, const HipCandidatePhysicsState &start, Drive &d, AnyShapes *any) {
@@ -147,18 +156,15 @@ inline bool MakeDriveInto(const HipPackedStaticConfigurationHeader &h, const Hip
             for (const float b : bounds[c]) below += std::lower_bound(all.begin(), all.end(), b) - all.begin() < static_cast<std::ptrdiff_t>(r) ? 1u : 0u;
             s[c] = at[c][below];
         }
-        if (s[5].span != 0.0f) {   // (the Stadium car's has steps)
-            if (any == nullptr) return false;
-            any->curves |= 1u;
-        }
-        d.speeds[r] = {s[0], s[1], s[2], {s[3], s[4]}, s[5].value, 0.0f};
+        if (s[5].span != 0.0f && any == nullptr) return false;   // (the Stadium car's has steps)
+        d.speeds[r] = {s[0], s[1], s[2], {s[3], s[4]}, s[5]};
     }
     if (!MakeSmall(h, HipTuningCurveId::SuspensionDamperAbsorbModulation, d.damper, 4u) || !MakeSmall(h, HipTuningCurveId::BurnoutRolloverLateralFromSpeedRatio, d.rollover, 5u) || !MakeSmall(h, HipTuningCurveId::BurnoutRolloverFromSpeed, d.burnout)) return false;
-    if (!MakeSmall(h, HipTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow)) { if (any == nullptr) return false; any->curves |= 2u; }
+    if (!MakeSmall(h, HipTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow)) { if (any == nullptr) return false; any->curves |= MakeLong(h, HipTuningCurveId::LateralContactSlowDownFromSpeed, d.longSide) ? 8u : 2u; }
     SmallCurve air;
     if (MakeSmall(h, HipTuningCurveId::AirControlZScale, air) && !std::isfinite(air.bounds[0])) d.airZScale = air.at[0].value;
     else if (any == nullptr) return false;
-    else any->curves |= 4u;
+    else any->curves |= MakeLong(h, HipTuningCurveId::AirControlZScale, d.longAir) ? 16u : 4u;
     const auto *values = reinterpret_cast<const float *>(base + h.transmissionValues.offset);
     const auto fill = [&](HipTransmissionArrayId id, float *to) { const auto &a = g.transmissionArrays[static_cast<std::size_t>(id)]; for (std::uint32_t i = 0u; i < 8u; ++i) to[i] = i < a.valueCount ? values[a.firstValue + i] : 0.0f; };
     fill(HipTransmissionArrayId::GearSpeedRatio, d.ratio); fill(HipTransmissionArrayId::UpshiftThreshold, d.up); fill(HipTransmissionArrayId::DownshiftThreshold, d.down);
@@ -268,6 +274,13 @@ __device__ __forceinline__ float On(const SmallCurve &curve, float input) {
     return On(*reinterpret_cast<const Stretch *>(reinterpret_cast<const char *>(curve.at) + at), input);
 }
 
+__device__ __forceinline__ float On(const LongCurve &curve, float input) {
+    std::uint32_t at = 0u;
+#pragma unroll
+    for (std::uint32_t step = 8u; step != 0u; step >>= 1u) at += input > curve.bounds[at + step - 1u] ? step : 0u;
+    return On(curve.at[at], input);
+}
+
 // A curve too long for these (the wide core).
 template <typename = void>
 __device__ __noinline__ float AnyCurve(const HipPackedStaticConfigurationHeader *configuration, HipTuningCurveId id, float input) { return forevervalidator::simulation::hip::tuning::Evaluate(configuration, id, input); }
@@ -364,6 +377,14 @@ __device__ __noinline__ bool MoveAnyCar(State &state, const HipPackedStaticConfi
     }
     kept.wheels = left ? 31u | turbos : 0u;
     return true;
+}
+// (What 'kept' is stays in the caller's registers: only a copy has an address.)
+template <typename State>
+__device__ __forceinline__ bool MoveAnyhow(State &state, const HipPackedStaticConfigurationHeader *configuration, HipCarKept &kept, float dt, bool newTick) {
+    HipCarKept its = kept;
+    const bool moved = MoveAnyCar(state, configuration, its, dt, newTick);
+    kept = its;
+    return moved;
 }
 __device__ __noinline__ static std::uint32_t PixelAt(float coordinate, float period, std::uint32_t dimension) { return cfor::FakeContactTextureIndex(coordinate, period, dimension); }
 template <typename State>
@@ -490,9 +511,9 @@ __device__ __forceinline__ void RunEngine(const Drive &car, const ReplayVehicleE
 __device__ __forceinline__ std::uint32_t LoadFlags(const CSceneVehicleCar::SSimulationWheel::SRealTimeState &r) {
     static_assert(offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) % 4u == 0u && offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactMaterial) == offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) + 1u &&
                   offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, slipping) == offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent) + 2u);
-    std::uint32_t w; __builtin_memcpy(&w, reinterpret_cast<const char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u); return w;
+    std::uint32_t w; __builtin_memcpy(&w, __builtin_assume_aligned(reinterpret_cast<const char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u), 4u); return w;
 }
-__device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), &w, 4u); }
+__device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(__builtin_assume_aligned(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), 4u), &w, 4u); }
 
 // One pass: the forces, then the body's step. false: the car's tick is not one for the core.
 // gravity: the Drive's, or what magnets made of it. goes: false for a car that is through with this tick: nothing happens to it (asked here, so that the warp's
@@ -544,7 +565,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float sum = (linear.x + linear.y + linear.z) + (angular.x + angular.y + angular.z);
         const bool plain = goes && car.covered != 0u && (updates & !blockedOnce & !blockedTwice & looks & rolls & runs & !guarded & !(special > Epsilon)) && !wet &&
                            odd == 0u && most < 1.0e8f && sum == sum && !Faint(speed.x) && !Faint(speed.z) && dt > 1.0e-7f && dt < 1.0e3f;
-        if (!plain) return !goes || MoveAnyCar(state, whole, kept, dt, newTick);
+        if (!plain) return !goes || MoveAnyhow(state, whole, kept, dt, newTick);
     }
     if (kept.wheels > 15u) kept.wheels = 15u;   // (it has gone on)
     // BeginForcePass
@@ -641,7 +662,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         if ((last <= tick) & (tick - last < tuning.slipResponse.lateralSlowDownTickWindow)) {
             const float length = quick::Root(fmaxf((speed.y * speed.y + speed.x * speed.x) + speed.z * speed.z, 1.0e-20f));
             if (Epsilon < length) {
-                const float inverse = quick::Inverse(length), scale = -(AnyCar && (any->curves & 2u) != 0u ? AnyCurve(whole, HipTuningCurveId::LateralContactSlowDownFromSpeed, length * 3.6f) : On<6u>(car.sideSlow, length * 3.6f));
+                const float inverse = quick::Inverse(length), scale = -(AnyCar && (any->curves & 10u) != 0u ? ((any->curves & 8u) != 0u ? On(car.longSide, length * 3.6f) : AnyCurve(whole, HipTuningCurveId::LateralContactSlowDownFromSpeed, length * 3.6f)) : On<6u>(car.sideSlow, length * 3.6f));
                 push({scale * (speed.x * inverse), speed.y * inverse * scale, scale * (inverse * speed.z)});
             }
         }
@@ -789,9 +810,10 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
                 if (spinning) twist({bx.x * spin.y, bx.y * spin.y, bx.z * spin.y});
                 // ApplyDirtSlide
                 if (slide.drags) push({-0.1f * speed.x, -0.1f * speed.y, -0.1f * speed.z});
-                if (slide.pushes) {
-#pragma unroll 1
-                    for (std::uint32_t w = 0u; w < 4u; ++w) if ((slips >> w & 1u) != 0u) pushTurning(dirtPush[w >> 1u], dirtTurn[w]);
+                if (slide.pushes) {   // (all of them are asked for before the first is needed)
+                    const GmVec3 front = dirtPush[0], rear = dirtPush[1], turns[4] = {dirtTurn[0], dirtTurn[1], dirtTurn[2], dirtTurn[3]};
+#pragma unroll
+                    for (std::uint32_t w = 0u; w < 4u; ++w) if ((slips >> w & 1u) != 0u) pushTurning(w < 2u ? front : rear, turns[w]);
                 }
             }
             push({side.x * wanted, side.y * wanted, side.z * wanted});
@@ -861,7 +883,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float slippingPull = slipping4.z * On(bySpeed.slipping, kmh), gearPull = On(reverse ? bySpeed.gear[1] : bySpeed.gear[0], kmh);
         const float drawn = (1.0f - mix) * slippingPull + gearPull * mix, blended = engineState == CSceneVehicleCarEngineControlState_GearShift ? 0.0f : drawn;
         const float boost = gearPull * v.turbo.impulseScale, turbo = boosted ? boost : 0.0f;
-        const float slowdown = steers.z * fabsf(steering) * (AnyCar && (any->curves & 1u) != 0u ? AnyCurve(whole, HipTuningCurveId::SteerSlowDownFromSpeed, kmh) : bySpeed.slowDown) * (reverse ? -1.0f : 1.0f);
+        const float slowdown = steers.z * fabsf(steering) * (AnyCar ? On(bySpeed.slowDown, kmh) : bySpeed.slowDown.value) * (reverse ? -1.0f : 1.0f);
         TwoFloats burning{0.0f, 1.0f};
         if (phase != CSceneVehicleCarBurnoutPhase_Inactive) { const bool spins = phase == CSceneVehicleCarBurnoutPhase_TimedSpin; burning = SpinDrive(configuration, spins, tick - (spins ? v.gearedDrive.burnoutStartTick : v.gearedDrive.burnoutExitStartTick)); }
         float pushed = burning.x + burning.y * (turbo + (gateA * driving + (reverse ? -1.0f : 0.0f) * driving * gateB) * blended) - slowdown;
@@ -913,7 +935,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     if (ground) {   // it only remembers
         v.airControl.memoryTick = tick; v.airControl.memoryAngular = turn;
         static_assert(EPlugSurfaceMaterialId_Concrete == 0);
-        if ((touched & 0x640000c0u) != 0u) { TouchTurbo(state, configuration, tick); boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive; }
+        if ((touched & 0x64000080u) != 0u) { TouchTurbo(state, configuration, tick); boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive; }
     } else {
         GmVec3 twisting = {-turn.x, -turn.y, -turn.z};
         if (v.airControl.refreshMemory) {
@@ -925,7 +947,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             const float nowY = against && !strong ? was : turn.y, nowX = Epsilon < gateB && 0.0f < v.airControl.memoryAngular.x ? 0.0f : turn.x;
             v.airControl.memoryAngular.y = nowY; v.airControl.memoryAngular.x = nowX;
             if (strong) twisting = {twisting.x * 3.0f, twisting.y * 3.0f, 3.0f * twisting.z};
-            twisting.z *= AnyCar && (any->curves & 4u) != 0u ? AnyCurve(whole, HipTuningCurveId::AirControlZScale, fabsf(turn.z)) : car.airZScale;
+            twisting.z *= AnyCar && (any->curves & 20u) != 0u ? ((any->curves & 16u) != 0u ? On(car.longAir, fabsf(turn.z)) : AnyCurve(whole, HipTuningCurveId::AirControlZScale, fabsf(turn.z))) : car.airZScale;
             angular = toWorld({nowX, nowY, turn.z});
         }
         const float length = quick::Root(fmaxf(twisting.z * twisting.z + (twisting.x * twisting.x + twisting.y * twisting.y), 1.0e-20f));
@@ -988,6 +1010,32 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         current.inverseInertiaWorld = inertia;
     }
     return !strange;
+}
+
+// The car's sets of numbers with race clips in the constant memory: where they are, in bytes from the core's Drive on.
+struct ClipCars { std::uint32_t headers, stride, table, bodies; };   // (table: for each set and body where its Drive is, 0: none; 0: there are none)
+// Which of them a car has for the tick: its header, its Drive and its Answer, in the same bytes. Drive 0: none is just this one (MoveCar goes the general
+// way then, the Drive there says so); answer 0: the forces may change the body yet.
+struct ClipCar { std::uint32_t header, drive, answer; };
+template <typename State>
+__device__ __forceinline__ ClipCar FindClipCar(const char *base, const ClipCars &cars, const State &state) {
+    const std::uint32_t setup = state.raceClips.setup, *const table = reinterpret_cast<const std::uint32_t *>(base + cars.table) + setup * cars.bodies;
+    const auto &p = state.body.parameters; const auto &later = state.body.physicalParameters;
+    ClipCar r{cars.headers + setup * cars.stride, 0u, 0u};
+    // (all that it is compared with is asked for at once)
+    const float mass = p.mass, cap = state.vehicle.linearSpeedCap, half = state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f, damping = later.physicalResponseCoefA, massLater = later.mass;
+    const GmVec3 center = p.localCenterOfMass, centerLater = later.localCenterOfMass; const GmMat3 inertia = p.bodyInertiaLike, inertiaLater = later.impulseInertia;
+    const auto same = [](const GmVec3 &a, const GmVec3 &b) { return (a.x == b.x) & (a.y == b.y) & (a.z == b.z); };
+    const auto alike = [&](const GmMat3 &a, const GmMat3 &b) { return same(a.basisX, b.basisX) & same(a.basisY, b.basisY) & same(a.basisZ, b.basisZ); };
+    const bool stays = (mass == massLater) & same(center, centerLater) & alike(inertia, inertiaLater);
+#pragma unroll 1
+    for (std::uint32_t body = 0u; body < cars.bodies; ++body) {
+        const std::uint32_t at = table[body];
+        const Drive &car = *reinterpret_cast<const Drive *>(base + at);
+        if ((at != 0u) & (mass == car.mass) & (damping == car.turnDamping) & (cap == car.cap) & (half == car.halfSpan) & same(center, car.center) & alike(inertia, car.inertia)) { r.drive = at; break; }
+    }
+    if (r.drive != 0u && stays) r.answer = r.drive + static_cast<std::uint32_t>(offsetof(Drive, answer));
+    return r;
 }
 
 // The same for a car whose numbers race clips change: which of MakeClipDrives' it drives by is looked up as a tick begins ('its': none

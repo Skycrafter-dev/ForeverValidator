@@ -12,6 +12,9 @@
 #include "simulation/backends/hip/generated/core/hip_core_scripts.cuh"
 #endif
 #include "simulation/backends/hip/generated/core/near.cuh"
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+#include "simulation/backends/hip/generated/core/near_table.cuh"
+#endif
 #include "simulation/backends/hip/generated/core/respond.cuh"
 #include "simulation/backends/hip/generated/core/order.cuh"
 #include "simulation/backends/hip/generated/core/move.cuh"
@@ -21,7 +24,7 @@ namespace forevervalidator::simulation::hip::core {
 namespace nl = ::nearlist;
 
 // What ends a car's way here (0: nothing).
-enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves };
+enum : std::uint32_t { NoListHere = 1u, NoRoomHere, UnknownOrder, ResponseLeaves, ForcesLeave, EventHere, TickLeaves, NoBlockYet };
 
 // (no constructor runs: it is copied in member by member, and stays in registers)
 union LaneState {
@@ -35,6 +38,10 @@ struct NearMemory {
     const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
     const HipPackedStaticConfigurationHeader *whole = nullptr;
     const nl::Kind *kinds = nullptr;   // (null: the car has the same shapes in all of its sets of numbers)
+    nl::ClipCars clips{};              // (with race clips: the sets of numbers in the constant memory)
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+    const nl::MapTable &map;
+#endif
 };
 
 struct NoLook {
@@ -42,24 +49,36 @@ struct NoLook {
     __device__ __forceinline__ void operator()(const HipCandidatePhysicsState &) const {}
 };
 
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+// A car whose numbers are worked out from what it has now.
+template <typename State>
+__device__ __noinline__ bool RespondAnyhow(const HipPackedSceneHeader *scene, const HipPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, HipCarKept &kept) {
+    const nl::Answer its = nl::AnswerOf(numbers, state.body.parameters, exact::Divide(1.0f, state.body.parameters.mass));
+    return nl::RespondTogether(scene, its, state, touches, kept);
+}
+#endif
+
 template <typename Sums>
 struct Lane {
     HipCandidatePhysicsState &state;
     Sums &scratch;
     HipCarKept &kept;
+    // (What functions of their own get the address of lies outside: the compiler keeps the rest in registers then, and not all of it in memory.)
+    // (With one of them in it the reference to the state is read back from memory too: every load of the state goes through an address of any kind, word by word.)
+    race::CoreTriggers &triggers;
+#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+    ScriptRun &scripts;
+    ReplayScriptInputs &scriptInputs;   // (the tick's)
+#endif
     nl::Mine mine;
-    race::CoreTriggers triggers;
-#if defined(FOREVERVALIDATOR_CORE_WIDE)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
     // need of each (null: there is one set, and it is in the constant memory).
     const HipPackedStaticConfigurationHeader *firstConfiguration = nullptr;
     const nl::Drive *clipDrives = nullptr;
     std::uint32_t clipBodies = 0u;
     const nl::Drive *itsDrive = nullptr;   // (for the tick)
-#endif
-#if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-    ScriptRun scripts;
-    ReplayScriptInputs scriptInputs;   // (the tick's)
+    nl::ClipCar itsClips{};                // (the same if they are in the constant memory: NearMemory::clips)
 #endif
     std::uint32_t why = 0u;
     // What every round asks, in one word: apart, each is read from the stack again, and the warp waits for each.
@@ -83,7 +102,7 @@ struct Lane {
     __device__ __forceinline__ const HipPackedStaticConfigurationHeader *Own([[maybe_unused]] const HipPackedStaticConfigurationHeader *constant) const {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
         return Numbers(scripts);
-#elif defined(FOREVERVALIDATOR_CORE_WIDE)
+#elif defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
         return firstConfiguration + state.raceClips.setup;
 #else
         return constant;
@@ -96,8 +115,34 @@ struct Lane {
 #else
     static constexpr bool Seen = false;
 #endif
+    // (whether race clips may give the car other shapes)
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
+    static constexpr bool Kinds = true;
+#else
+    static constexpr bool Kinds = false;
+#endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
+#if defined(FOREVERVALIDATOR_CORE_TABLE)
+    __device__ __forceinline__ std::uint32_t Contacts(const HipPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &, bool, bool turn) {
+        const std::uint32_t thread = nl::WarpLane();
+        nl::Back *const back = memory.back + nl::WarpAt();
+        const auto &w = state.vehicle.wheels.values;
+        const float wheelY[4] = {w[0].currentPose.translation.y, w[1].currentPose.translation.y, w[2].currentPose.translation.y, w[3].currentPose.translation.y};
+        const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
+        const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
+        nl::TableSearch search{{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u}};
+        if constexpr (nl::AnyCar) search.any = memory.any;
+        nl::TableSearch::Cells cells;
+        const bool known = search.LookUp(memory.map, pose, wheelY, turn, cells);
+        search.PublishPlace(pose, wheelY);
+        search.RunTable(memory.map, pose, turn && known, cells);
+        const std::uint32_t ordered = nl::OrderAll(scene, block, back, strict);
+        const std::uint32_t count = turn && known && search.room ? ordered : nl::NoList;
+        if (turn && count == nl::NoList) why = !known ? (cells.waits ? NoBlockYet : NoListHere) : !search.room ? NoRoomHere : UnknownOrder;
+        return count;
+    }
+#else
     __device__ __forceinline__ std::uint32_t Contacts(const HipPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, nl::Steps &steps, bool alive, bool turn) {
         const std::uint32_t thread = nl::WarpLane();
         nl::Back *const back = memory.back + nl::WarpAt();
@@ -106,7 +151,7 @@ struct Lane {
         const GmIso4 pose = {state.body.current.rotation, state.body.current.position};
         const bool strict = kept.wheels > 31u;   // (else the forces left every wheel without a material: none stands on a turbo)
         GmVec3 lower, upper;
-        if (nl::AnyCar && memory.kinds != nullptr) {
+        if (Kinds && memory.kinds != nullptr) {
             GmVec3 its[2]; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]};
             nl::KindBox(memory.kinds[state.raceClips.setup], where, heights, its[0], its[1]);
             lower = its[0]; upper = its[1];
@@ -141,7 +186,7 @@ struct Lane {
         bool room = true;
         if constexpr (nl::StepWarps != 1u) {
             // In step with the block's other warps: they do not wait for this one's lists, they find their contacts in the meantime. Its cars have theirs in the next round.
-            const bool kinds = nl::AnyCar && memory.kinds != nullptr;
+            const bool kinds = Kinds && memory.kinds != nullptr;
             nl::Search search{scene, car, memory.scene, block, back, thread, (1u << thread) - 1u};
             if constexpr (nl::AnyCar) search.any = memory.any;
             search.Together();
@@ -157,7 +202,7 @@ struct Lane {
         } else if (lists) makeLists();
         const bool listed = turn && mine.count != nl::NoList;
         if constexpr (nl::StepWarps == 1u) {
-        if (nl::AnyCar && memory.kinds != nullptr) {
+        if (Kinds && memory.kinds != nullptr) {
             const nl::Mine list = mine; const GmIso4 where = pose; const float heights[4] = {wheelY[0], wheelY[1], wheelY[2], wheelY[3]}; const GmVec3 its[2] = {lower, upper};
             room = nl::RunKinds(scene, car, memory.kinds, memory.scene, block, back, thread, state.raceClips.setup, list, turn, where, heights, its[0], its[1]);
         } else {
@@ -176,6 +221,7 @@ struct Lane {
         if (turn && count == nl::NoList) why = !listed ? NoListHere : !room ? NoRoomHere : UnknownOrder;
         return count;
     }
+#endif
 
     // The length of the tick's substeps, and of the last one.
     float split = 0.0f, remaining = 0.0f;
@@ -220,10 +266,38 @@ struct Lane {
         {
             const float step = left == 1u ? remaining : split;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
-            const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
+            const bool moved = !goes || nl::MoveAnyhow(state, Numbers(scripts), kept, step, first != 0u);
+#elif defined(FOREVERVALIDATOR_CORE_OTHERS)
+            const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
-            const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
-                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
+#if defined(FOREVERVALIDATOR_CORE_CLIPS)
+            const nl::ClipCars &clips = memory.clips;
+            constexpr bool there = true;
+#else
+            const nl::ClipCars &clips = memory.clips;
+            const bool there = clips.table != 0u;   // (the sets of numbers are in the constant memory)
+#endif
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            const std::uint32_t usual = static_cast<std::uint32_t>(reinterpret_cast<const char *>(configuration) - base);
+            if (there) {
+                if (goes && first != 0u) itsClips = nl::FindClipCar(base, clips, state);
+            }
+            const std::uint32_t at = there ? itsClips.drive : 0u, header = there ? itsClips.header : usual;
+            const nl::Drive &its = *reinterpret_cast<const nl::Drive *>(base + at);
+            const auto *const numbers = reinterpret_cast<const HipPackedStaticConfigurationHeader *>(base + header);
+            GmVec3 gravity = its.gravity;
+            if (there && numbers->raceClips.gravityVaries != 0u) gravity = state.raceClips.gravity;
+#if defined(FOREVERVALIDATOR_CORE_CLIPS)
+            const bool moved = nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, memory.whole + state.raceClips.setup, goes);
+#else
+            const bool moved = clipDrives != nullptr ? !goes || [&] {
+                HipCarKept itsKept = kept; const nl::Drive *drives = itsDrive;
+                const bool does = nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, itsKept, drives, step, first != 0u);
+                kept = itsKept; itsDrive = drives;
+                return does;
+            }()
+                                                     : nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, there ? memory.whole + state.raceClips.setup : memory.whole, goes);
+#endif
 #else
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, nullptr, nullptr, goes);
 #endif
@@ -262,7 +336,7 @@ struct Lane {
                 }
             }
 #endif
-#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && !defined(FOREVERVALIDATOR_CORE_WIDE)
+#if !defined(FOREVERVALIDATOR_CORE_SCRIPTED) && (!defined(FOREVERVALIDATOR_CORE_WIDE) || defined(FOREVERVALIDATOR_CORE_OTHERS))
         if (!nl::RespondTogether(scene, answer, state, touches, kept, answers)) { left = 0u; has = 0u; why = ResponseLeaves; }
         // (a finish: the present kernel keeps what its refinement needs)
         else if (finishes != 0u && answers && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
@@ -270,8 +344,17 @@ struct Lane {
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
-#else   // (race clips change the car's numbers: from the car as it is)
-            const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
+#else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
+            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(base + (clips ? static_cast<std::ptrdiff_t>(itsClips.answer) : reinterpret_cast<const char *>(&answer) - base));   // (the answer lies before the drive)
+            if (!known) {
+                nl::Touches itsTouches = touches; HipCarKept itsKept = kept;
+                const bool answered = RespondAnyhow(scene, *Own(configuration), state, itsTouches, itsKept);
+                kept = itsKept;
+                if (!answered) { left = 0u; has = 0u; why = ResponseLeaves; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+            } else
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)
