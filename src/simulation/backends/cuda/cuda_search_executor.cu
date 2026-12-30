@@ -7096,8 +7096,9 @@ struct SearchAhead {
         }();
         return most;
     }
-    // The size that the last search came to stay at: the next session (a
-    // promoted best's) need not wait again.
+    // The size that the last search came to stay at: the next session, if it
+    // starts from a promoted best, need not wait again.
+    bool goesOn = false;   // (such a session)
     static std::atomic<std::uint32_t> &Settled() {
         static std::atomic<std::uint32_t> settled{0u};
         return settled;
@@ -7113,6 +7114,7 @@ struct SearchAhead {
             since = 0u;
         }
         if (count != size) {
+            if (size != 0u) Settled().store(0u, std::memory_order_relaxed);   // (sizes are tried out)
             size = count;
             alike = 0u;
             lastSlots = 0u;
@@ -7125,7 +7127,7 @@ struct SearchAhead {
     // How many attempts to run for a batch, before Called.
     std::uint32_t Slots(std::uint64_t from, std::uint32_t count, std::uint64_t perBaseline) const {
         const bool follows = size == count && from == next;
-        if (!follows || (alike < SettledAfter && Settled().load(std::memory_order_relaxed) != count) || mostSlots / 2u < count) return count;
+        if (!follows || (alike < SettledAfter && !(goesOn && Settled().load(std::memory_order_relaxed) == count)) || mostSlots / 2u < count) return count;
         // What a promotion drops is never much more than what was gone through since the last.
         const std::uint32_t growth = lastMilliseconds < 0.125 * LongestMilliseconds ? 4u : 2u;
         std::uint64_t slots = std::min<std::uint64_t>(mostSlots, since * (growth - 1u));
@@ -7984,8 +7986,16 @@ struct CudaSearchExecutor::Impl {
         if (wanted <= configuration.maximumBatchSize) return wanted;
         std::size_t available = 0u, total = 0u;
         if (cudaMemGetInfo(&available, &total) != cudaSuccess) return candidateCount;
-        const std::uint64_t room = (CardFreeMemory(available) + BatchBytes(configuration.maximumBatchSize)) / 2u;
-        while (wanted > configuration.maximumBatchSize && BatchBytes(wanted) > room) wanted = wanted / 2u / candidateCount * candidateCount;
+        const std::uint64_t held = BatchBytes(configuration.maximumBatchSize), unused = CardFreeMemory(available), room = (unused + held) / 2u;
+        // (and it stays free what an allocation has to leave, and beside it the kernel's own stacks: a caller that looks at the free memory
+        // before each batch must not take the batch for too large)
+        const std::uint64_t lanes = std::min<std::uint64_t>(candidateCount, std::uint64_t{simulationKernelMetrics.activeBlocksPerMultiprocessor} * SimulationBlockSize * multiprocessorCount);
+        const std::uint64_t kept = std::max<std::uint64_t>(std::uint64_t{512} << 20, total / 100u * 15u) + lanes * simulationKernelMetrics.localBytesPerThread / 20u * 23u + (std::uint64_t{64} << 20);
+        const auto fits = [&](std::uint32_t attempts) {
+            const std::uint64_t bytes = BatchBytes(attempts), more = bytes > held ? (bytes - held) / 20u * 23u : 0u;
+            return bytes <= room && more + kept <= unused;
+        };
+        while (wanted > configuration.maximumBatchSize && !fits(wanted)) wanted = wanted / 2u / candidateCount * candidateCount;
         if (wanted < candidateCount) return candidateCount;
         if (wanted <= configuration.maximumBatchSize || ResizeBatchCapacity(wanted, nullptr)) return wanted;
         ahead.mostSlots = configuration.maximumBatchSize;
@@ -10745,6 +10755,7 @@ std::unique_ptr<CudaSearchExecutor> CudaSearchExecutor::Create(
             }
             impl->initialUploadBytes += sizeof(*distanceBounds);
         }
+        impl->ahead.goesOn = preparedConfiguration.incumbent.has_value();
         if (preparedConfiguration.incumbent) {
             const CudaSearchIncumbent &incumbent =
                     *preparedConfiguration.incumbent;
