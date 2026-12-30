@@ -8481,7 +8481,7 @@ struct CudaSearchExecutor::Impl {
     // How many candidates a launch goes through that makes their inputs, reads
     // them or puts them in order: none is to hold the card for long.
     std::uint32_t InputsAtOnce() const {
-        std::uint32_t count = sparse_events::MadeAtOnce;
+        std::uint32_t count = std::max<std::uint32_t>(sparse_events::MadeAtOnce, GenerationBlockSize);   // (whole blocks)
         while (count > 2048u && count > 600u * multiprocessorCount) count /= 2u;
         return count;
     }
@@ -8503,7 +8503,7 @@ struct CudaSearchExecutor::Impl {
         ForInputs(candidateCount, [&](std::uint32_t first, std::uint32_t) {
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
-                GenerationWorkers(candidateCount), first, first + std::min(workers, candidateCount - first),
+                GenerationWorkers(candidateCount), first, first + std::min(InputsAtOnce(), candidateCount - first),
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
