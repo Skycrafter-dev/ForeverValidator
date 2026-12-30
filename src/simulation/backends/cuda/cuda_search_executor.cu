@@ -6668,6 +6668,7 @@ struct CudaSearchExecutor::Impl {
     DeviceAllocation<std::uint32_t> coreOrder;
     DeviceAllocation<nearlist::Ground> coreGround;
     DeviceAllocation<nearlist::Drive> coreDrives;   // (with race clips only)
+    std::uint32_t coreBodies = 0u;
     DeviceAllocation<nearlist::Back> coreNear;
     DeviceAllocation<std::uint32_t> coreCold;
     DeviceAllocation<std::uint32_t> coreRecords;   // CoreArguments::resumeWords, and behind them who
@@ -6731,7 +6732,7 @@ struct CudaSearchExecutor::Impl {
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
         std::vector<nearlist::Drive> drives;
-        if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any);
+        if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
@@ -7828,6 +7829,7 @@ struct CudaSearchExecutor::Impl {
         CoreArguments a{};
         a.scene = configuration.deviceScene;
         a.clipDrives = coreDrives.Get();
+        a.clipBodies = coreBodies;
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();
         a.branchState = branchState.Get();

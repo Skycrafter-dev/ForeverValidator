@@ -161,20 +161,30 @@ inline Drive MakeDrive(const void *configuration, const CudaCandidatePhysicsStat
     if (!MakeDriveInto(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), start, d, any)) d.covered = 0u;
     return d;
 }
-// With race clips: one for each set of the car's numbers, with the body that is worked out from it.
-inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCandidatePhysicsState &start, AnyShapes *any) {
+// With race clips: for each set of the car's numbers one with each of the bodies that a car may have with it (clips may change the
+// one and leave the other): 'bodies' in a row.
+inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCandidatePhysicsState &start, AnyShapes *any, std::uint32_t &bodies) {
     const auto *first = static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
-    std::vector<Drive> all;
-    for (std::uint32_t setup = 0u; setup < std::max(first->raceClips.setupCount, 1u); ++setup) {
+    const std::uint32_t setups = std::max(first->raceClips.setupCount, 1u);
+    std::vector<CudaCandidatePhysicsState> cars{start};
+    for (std::uint32_t setup = 0u; setup < first->raceClips.setupCount && setups * (cars.size() + 1u) <= 256u; ++setup) {   // (race_clips::detail::CopyBody, UpdateBody)
         const auto &h = first[setup];
         CudaCandidatePhysicsState its = start;
-        if (first->raceClips.setupCount != 0u) {   // (race_clips::detail::CopyBody, InstallSetup and UpdateBody)
-            its.body.parameters.mass = h.dynaParameters.mass; its.body.parameters.bodyInertiaLike = h.dynaParameters.inverseBodyInertia;
-            its.body.parameters.localCenterOfMass = h.dynaParameters.localCenterOfMass;
-            its.vehicle.linearSpeedCap = h.linearSpeedCap; its.vehicle.gearedDrive.wheelLongitudinalSpan = h.wheelLongitudinalSpan;
-        }
-        all.push_back(MakeDrive(&h, its, any));
-        if (h.car != first[start.raceClips.setup].car) all.back().covered = 0u;   // (another car's box in the water, its gears ..)
+        its.body.parameters.mass = h.dynaParameters.mass; its.body.parameters.bodyInertiaLike = h.dynaParameters.inverseBodyInertia;
+        its.body.parameters.localCenterOfMass = h.dynaParameters.localCenterOfMass; its.vehicle.gearedDrive.wheelLongitudinalSpan = h.wheelLongitudinalSpan;
+        const auto same = [&](const CudaCandidatePhysicsState &c) {
+            const auto &p = c.body.parameters, &q = its.body.parameters;
+            return std::memcmp(&p.mass, &q.mass, 4u) == 0 && std::memcmp(&p.bodyInertiaLike, &q.bodyInertiaLike, sizeof(GmMat3)) == 0 && std::memcmp(&p.localCenterOfMass, &q.localCenterOfMass, sizeof(GmVec3)) == 0 &&
+                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0;
+        };
+        if (std::none_of(cars.begin(), cars.end(), same)) cars.push_back(its);
+    }
+    bodies = static_cast<std::uint32_t>(cars.size());
+    std::vector<Drive> all;
+    for (std::uint32_t setup = 0u; setup < setups; ++setup) for (CudaCandidatePhysicsState its : cars) {
+        if (first->raceClips.setupCount != 0u) its.vehicle.linearSpeedCap = first[setup].linearSpeedCap;   // (InstallSetup)
+        all.push_back(MakeDrive(first + setup, its, any));
+        if (first[setup].car != first[start.raceClips.setup].car) all.back().covered = 0u;   // (another car's box in the water, its gears ..)
     }
     return all;
 }
@@ -797,19 +807,22 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     return true;
 }
 
-// The same for a car whose numbers race clips change: one Drive for each set of them (MakeClipDrives), for the car with the body that
-// belongs to it. 'fits': whether it has that body.
+// The same for a car whose numbers race clips change: which of MakeClipDrives' it drives by is looked up as a tick begins ('its': none
+// has just this body, null).
 template <typename State>
-__device__ __noinline__ bool MoveClipCar(const Drive *cars, const CudaPackedStaticConfigurationHeader *first, const AnyShapes *any, State &state, CudaCarKept &kept, bool &fits, float dt, bool newTick) {
+__device__ __noinline__ bool MoveClipCar(const Drive *cars, std::uint32_t bodies, const CudaPackedStaticConfigurationHeader *first, const AnyShapes *any, State &state, CudaCarKept &kept, const Drive *&its, float dt, bool newTick) {
     const std::uint32_t setup = state.raceClips.setup;
-    const Drive &car = cars[setup];
     if (newTick) {
         const auto &p = state.body.parameters;
         const auto same = [](const GmVec3 &a, const GmVec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
-        fits = p.mass == car.mass && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
-               same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ);
+        its = nullptr;
+        for (std::uint32_t body = 0u; body < bodies; ++body) {
+            const Drive &car = cars[setup * bodies + body];
+            if (p.mass == car.mass && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
+                same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ)) { its = &car; break; }
+        }
     }
-    if (!fits) return MoveAnyCar(state, first + setup, kept, dt, newTick);
-    return MoveCar(car, first[setup].raceClips.gravityVaries != 0u ? state.raceClips.gravity : car.gravity, first + setup, state, kept, dt, newTick, any, first + setup);
+    if (its == nullptr) return MoveAnyCar(state, first + setup, kept, dt, newTick);
+    return MoveCar(*its, first[setup].raceClips.gravityVaries != 0u ? state.raceClips.gravity : its->gravity, first + setup, state, kept, dt, newTick, any, first + setup);
 }
 }  // namespace nearlist

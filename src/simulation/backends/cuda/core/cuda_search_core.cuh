@@ -362,6 +362,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
     car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
+    car.clipBodies = a.clipBodies;
 #endif
     // The tick at hand.
     GmVec3 previousPosition{}, previousVelocity{};
