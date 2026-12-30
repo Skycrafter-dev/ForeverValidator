@@ -5137,6 +5137,8 @@ __device__ __forceinline__ void GenerateSearchCandidate(
 // room for all of them.
 __global__ void GenerateSearchCandidatesKernel(
         const std::uint32_t workers,
+        const std::uint32_t firstSlot,   // (a launch makes one for each worker: a large batch in one would hold the card for long)
+        const std::uint32_t endSlot,
         const CudaSearchInputEvent *baselineInputs,
         std::uint32_t baselineInputCount,
         std::uint32_t immutableTailInputCount,
@@ -5180,7 +5182,7 @@ __global__ void GenerateSearchCandidatesKernel(
         const std::uint32_t *cancellation) {
     const std::uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
     if (worker >= workers) return;
-    for (std::uint32_t slot = worker; slot < candidateCount; slot += workers) {
+    for (std::uint32_t slot = firstSlot + worker; slot < endSlot; slot += workers) {
         GenerateSearchCandidate(
                 slot, worker, workers, baselineInputs, baselineInputCount, immutableTailInputCount, modifiers, modifierCount, segments, segmentCount, changedSegmentCount, smoothWeights, mutableBoundaryControls, tickDurationMs, firstCandidateId, candidateCount, baseline, legacyMutationPipeline, baselineInputsCanonical, compactRandomSteeringPipeline, compactEditPipeline, sparseMutationPipeline, directDeletionPipeline, directExistingEventPipeline, eventCapacity, compactInputIndices, compactInputCount, candidateInputValues, candidateBestSamples, randomStateWords, candidateEvents, temporaryEvents, passBaselineEvents, eligibleIndices, sharedEligibleIndices, sharedEligibleCount, candidateEdits, sparseCandidateEvents, eventCounts, mutationCounts, statuses, activeCandidates, startTicks, cancellation);
     }
@@ -8430,9 +8432,10 @@ struct CudaSearchExecutor::Impl {
         const std::uint32_t candidateBlocks =
                 (candidateCount - 1u) / GenerationBlockSize + 1u;
         const std::uint32_t workers = GenerationWorkers(candidateCount);
+        for (std::uint32_t first = 0u; first < candidateCount; first += std::min(workers, candidateCount - first))
         GenerateSearchCandidatesKernel
                 <<<(workers - 1u) / GenerationBlockSize + 1u, GenerationBlockSize>>>(
-                workers,
+                workers, first, first + std::min(workers, candidateCount - first),
                 baselineInputs.Get(),
                 static_cast<std::uint32_t>(
                         configuration.baselineInputs.size()),
