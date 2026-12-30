@@ -7937,7 +7937,7 @@ struct CudaSearchExecutor::Impl {
         int activeBlocks = 0;
         if (error == cudaSuccess) error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                 &activeBlocks, kernel, blockSize, sharedBytes);
-        if (error == cudaSuccess && activeBlocks == 0 && warpsOfBlock != nullptr) error = cudaErrorLaunchOutOfResources;   // (a multiprocessor has no room for a block)
+        if (error == cudaSuccess && activeBlocks == 0 && warpsOfBlock != nullptr) error = cudaErrorInvalidValue;   // (a multiprocessor has no room for a block)
         if (error != cudaSuccess) {
             if (diagnostic != nullptr) {
                 *diagnostic = CudaFailure(
