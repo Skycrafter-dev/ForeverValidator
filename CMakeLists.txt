@@ -69,6 +69,7 @@ if(FOREVERVALIDATOR_ENABLE_HIP)
         REQUIRED)
     if(CMAKE_HIP_PLATFORM STREQUAL "nvidia")
         find_package(CUDAToolkit REQUIRED)
+        include(cmake/CudaCompilerFaults.cmake)
     endif()
 endif()
 
