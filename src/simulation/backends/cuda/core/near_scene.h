@@ -213,7 +213,7 @@ inline Built MakeScene(const void *packed, bool *skewed = nullptr) {
                 // The pieces in the tree's order, four in a node's place.
                 const std::size_t to = out.nodes.size();
                 std::uint32_t number = static_cast<std::uint32_t>(to) * 4u;
-                if (to >= 1u << 29u) return bad("too many triangles");
+                if (to >= 1u << 28u) return bad("too many triangles");
                 for (std::size_t n = from; n < to; ++n) for (int k = 0; k < 8; ++k) {
                     const std::uint32_t child = out.nodes[n].child[k];
                     if (child == NoNode || (child & LeafBit) == 0u) continue;
