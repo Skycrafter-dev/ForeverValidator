@@ -5548,9 +5548,13 @@ template <
         HipHandlingSpecialization Handling,
         bool EightOrderedEllipsoids,
         bool Scripted>
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __noinline__ void SearchCandidates(
+#else
 __global__ FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(
         SimulationBlockSize,
         SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(
+#endif
         const void *__restrict__ sceneData,
         const void *__restrict__ configurationData,
         const HipCandidateState *__restrict__ branchState,
@@ -6988,6 +6992,33 @@ __global__ void FinalizeSearchBatchKernel(
 }
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, std::size_t Shift, typename... Arguments>
+__global__ __launch_bounds__(SimulationBlockSize) void SimulateSearchCandidatesKernel(Arguments... arguments) {
+    [[maybe_unused]] char shift[Shift != 0u ? Shift : 1u];
+    if constexpr (Shift != 0u) asm volatile("" : : "r"(static_cast<void *>(shift)) : "memory");
+    SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(arguments...);
+}
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted, typename... Arguments>
+const void *SafeSearchCandidatesEntry(void (*)(Arguments...)) {
+#define SEARCH_ENTRY(Shift) reinterpret_cast<const void *>(&SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted, Shift, Arguments...>)
+    static const void *const entries[] = {SEARCH_ENTRY(0u), SEARCH_ENTRY(HipScratchStep), SEARCH_ENTRY(2u * HipScratchStep)};
+#undef SEARCH_ENTRY
+    const void *const safe = HipSafeScratchEntry(entries);
+    return safe != nullptr ? safe : entries[0];
+}
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
+const void *SearchCandidatesEntry() {
+    return SafeSearchCandidatesEntry<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>(
+            static_cast<decltype(&SearchCandidates<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>)>(nullptr));
+}
+#else
+template <typename State, bool SimulateStunts, HipHandlingSpecialization Handling, bool EightOrderedEllipsoids, bool Scripted>
+const void *SearchCandidatesEntry() {
+    return reinterpret_cast<const void *>(SimulateSearchCandidatesKernel<State, SimulateStunts, Handling, EightOrderedEllipsoids, Scripted>);
+}
+#endif
+
 }  // namespace
 
 #if defined(FOREVERVALIDATOR_HIP_SCRIPT_KERNELS)
@@ -6996,24 +7027,20 @@ const void *HipScriptSearchKernel(bool stunts, bool eightOrderedEllipsoids) {
     constexpr auto Handling = HipHandlingSpecialization::Generic;
     if (stunts) {
         return eightOrderedEllipsoids
-                ? reinterpret_cast<const void *>(
-                          SimulateSearchCandidatesKernel<
+                ? SearchCandidatesEntry<
                                   HipSearchStuntState, true, Handling, true,
-                                  true>)
-                : reinterpret_cast<const void *>(
-                          SimulateSearchCandidatesKernel<
+                                  true>()
+                : SearchCandidatesEntry<
                                   HipSearchStuntState, true, Handling, false,
-                                  true>);
+                                  true>();
     }
     return eightOrderedEllipsoids
-            ? reinterpret_cast<const void *>(
-                      SimulateSearchCandidatesKernel<
+            ? SearchCandidatesEntry<
                               HipCandidatePhysicsState, false, Handling, true,
-                              true>)
-            : reinterpret_cast<const void *>(
-                      SimulateSearchCandidatesKernel<
+                              true>()
+            : SearchCandidatesEntry<
                               HipCandidatePhysicsState, false, Handling, false,
-                              true>);
+                              true>();
 }
 
 const void *HipScriptFinishKernel(bool eightOrderedEllipsoids) {
@@ -7710,21 +7737,19 @@ struct HipSearchExecutor::Impl {
             }
         }
         if (SimulatesStunts()) {
-            return reinterpret_cast<const void *>(
-                    SimulateSearchCandidatesKernel<
+            return SearchCandidatesEntry<
                             HipSearchStuntState,
                             true,
                             Handling,
                             EightOrderedEllipsoids,
-                            false>);
+                            false>();
         }
-        return reinterpret_cast<const void *>(
-                SimulateSearchCandidatesKernel<
+        return SearchCandidatesEntry<
                         HipCandidatePhysicsState,
                         false,
                         Handling,
                         EightOrderedEllipsoids,
-                        false>);
+                        false>();
     }
 
     template <HipHandlingSpecialization Handling>
