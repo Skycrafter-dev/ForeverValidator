@@ -97,6 +97,7 @@ struct CoreArguments {
     std::int64_t mutableFromTimeMs;
     std::int64_t evaluationStartTimeMs;
     std::uint64_t firstCandidateId;
+    std::uint32_t beginsAt;   // so many cars of a warp that wait for their next tick begin it, while others are within theirs still (32: they all wait for the last one; FOREVERVALIDATOR_CORE_BEGINS_AT)
     std::uint32_t turnTicks, turnRounds;   // a warp stays together for so many ticks and rounds at least (FOREVERVALIDATOR_CORE_TURN, _ROUNDS)
     std::uint32_t candidateCount;
     std::uint32_t eventCapacity;
