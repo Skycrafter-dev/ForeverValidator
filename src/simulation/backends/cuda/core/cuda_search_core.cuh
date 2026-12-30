@@ -302,11 +302,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 #if !defined(FOREVERVALIDATOR_CORE_REFILL)
 #define FOREVERVALIDATOR_CORE_REFILL 1
 #endif
-// How many cars have to be ready for their next tick before they begin it while others still have substeps to go. 32: all begin
-// together. (What a tick does once, at its begin and in its first substep, costs the warp a round's time for one car as for 32.)
-#if !defined(FOREVERVALIDATOR_CORE_START)
-#define FOREVERVALIDATOR_CORE_START 32
-#endif
 
 // All cars at hand have their turn one warp after the other, in the order that puts neighbours together, until the launch's time is
 // up; the next launch goes on behind the last one that had its turn, and makes a new order when all had theirs.
@@ -526,8 +521,11 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     bool stops = false;
     std::uint32_t ticks = 0u;
     for (std::uint32_t round = 0u;; ++round) {
-        if (!stops && (round & 3u) == 3u) stops = late();
-        if (!stops) {
+        // Between two ticks of the warp. (Its cars begin their ticks together: what a tick does once, at its begin and in its first substep, costs the warp a round's time
+        // for one car as for 32. In the rounds between, nothing of this is to be done, and nothing it wants is loaded.)
+        const bool between = !__any_sync(Everyone, has && car.left != 0u);
+        if (between) stops = stops || late();
+        if (between && !stops) {
             const std::uint32_t missing = __popc(__ballot_sync(Everyone, !has && !waits && !empty));
             if (missing != 0u && (missing >= FOREVERVALIDATOR_CORE_REFILL || !__any_sync(Everyone, has))) {
                 if (!has && !waits && take()) { until = UINT32_MAX; load(); }
@@ -540,9 +538,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             const std::int64_t publicTime = a.branchTimeMs + static_cast<std::int64_t>(tickIndex + 1u) * a.tickDurationMs;
             if (has && !targetDone && car.left == 0u && tickIndex != 0u && static_cast<double>(publicTime - a.tickDurationMs) >= lastImprovingTimeMs) ends(DeviceSample{});
             const bool ready = has && car.left == 0u;
-            const std::uint32_t cars = __popc(__ballot_sync(Everyone, ready));
-            bool begins = cars >= FOREVERVALIDATOR_CORE_START || !__any_sync(Everyone, has && car.left != 0u);
-            if (begins && cars != 0u) {
+            bool begins = __any_sync(Everyone, ready);
+            if (begins) {
                 stops = ticks >= a.limits.ticks || (ticks >= FOREVERVALIDATOR_CORE_TURN && round >= FOREVERVALIDATOR_CORE_ROUNDS);
                 begins = !stops;
                 ++ticks;

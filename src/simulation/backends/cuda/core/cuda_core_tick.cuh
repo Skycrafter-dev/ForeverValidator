@@ -83,7 +83,7 @@ struct Lane {
 #endif
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
-    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn, float ticksMs) {
+    __device__ __forceinline__ std::uint32_t Contacts(const CudaPackedSceneHeader *scene, const nl::Car &car, const NearMemory &memory, nl::Block &block, bool alive, bool turn) {
         const std::uint32_t thread = threadIdx.x;
         nl::Back *const back = memory.back + blockIdx.x;
         const auto &w = state.vehicle.wheels.values;
@@ -100,6 +100,7 @@ struct Lane {
             // need it now; then half as many cars, those first that were held before, and so on.
             const std::uint32_t before = __ballot_sync(0xffffffffu, turn && held), others = __ballot_sync(0xffffffffu, turn && !held), below = (1u << thread) - 1u;
             const std::uint32_t rank = held ? __popc(before & below) : __popc(before) + __popc(others & below);
+            const float ticksMs = static_cast<float>(state.world.schemePeriodMs);
             std::uint32_t attempt = crowd != 0u ? crowd + 1u : 0u;
             for (;; ++attempt) {
                 const std::uint32_t cars = attempt < 2u ? 32u : 32u >> (attempt - 1u);
@@ -187,7 +188,7 @@ struct Lane {
             }
         }
         __syncthreads();
-        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u, static_cast<float>(state.world.schemePeriodMs));
+        const std::uint32_t found = Contacts(scene, itsCar, memory, block, has, left != 0u);
         if (left != 0u && found == nl::NoList) { left = 0u; has = false; }
         const bool answers = left != 0u && !held;
         nl::Touches touches{&block, memory.back + blockIdx.x, &itsCar, found};
