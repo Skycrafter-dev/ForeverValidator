@@ -8896,13 +8896,13 @@ struct HipSearchExecutor::Impl {
         a.running = running;
         a.lanes = std::min(CoreLanes(launch.candidateCount), CoreLanes());
         // (of a warp, or of coreStep warps: the kernel spreads them over the blocks)
+#if FOREVERVALIDATOR_CORE_MAP
         // (one launch in sixteen goes by the lists at the least: cars may wait for that, where the table has nothing and never will)
         coreLaunches = resumed ? coreLaunches + 1u : 0u;
         // (and the one after a launch that asked for many blocks: so many cars wait for them)
-#if FOREVERVALIDATOR_CORE_MAP
         const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u && !coreMap.Get()->ByLists() && (left == 0u || left > CoreMap::Least());
 #else
-        const bool byTable = a.map.bricks != nullptr && coreLaunches % 16u != 15u;
+        const bool byTable = false;
 #endif
         const std::uint32_t blockWarps = byTable ? 1u : coreStep > 1u && (left == 0u ? launch.candidateCount : left) <= CoreAloneBelow() ? 1u : coreStep;
         const std::uint32_t blocks = byTable ? CoreTableBlocks(a.lanes / CoreBlockSize) : blockWarps == coreStep ? CoreBlocks(a.lanes / CoreBlockSize) : std::min(CoreBlocks(UINT32_MAX) * coreStep, a.lanes / CoreBlockSize);

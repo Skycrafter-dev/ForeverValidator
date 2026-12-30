@@ -90,7 +90,10 @@ def safe(scratch):
     return scratch != 0 and (scratch * 32 + 1023) // 1024 % 4 != 0
 
 
-KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCoreWideKernel", "new, clips, other cars, conditions"), ("SearchCoreKernel", "new, Stadium"),
+TABLE = "by the map table (off on Radeon cards)"
+KINDS = (("SearchCoreScriptKernel", "new, maps with scripts"), ("SearchCoreClipsKernel", "new, race clips"), ("SearchCoreCarsKernel", "new, other cars"),
+         ("SearchCoreWideKernel", "new, clips and other cars with conditions, programs or stunts"), ("SearchCoreKernel", "new, Stadium"),
+         ("SearchCoreTableKernel", TABLE), ("SearchCoreClipsTableKernel", TABLE), ("SearchCoreCarsTableKernel", TABLE),
          ("GenerateSearchCandidatesKernel", "making attempts"), ("SimulateSearchCandidatesKernel", "old"),
          ("RefineSearchFinishTimesKernel", "exact finish time"))
 UNUSED = "exact finish time, maps with scripts (none of the nine searches uses it)"
@@ -112,7 +115,7 @@ def look_at_scratch(program, say):
     for (kind, _), entries in sorted(groups.items()):
         sizes = [size for _, size in sorted(entries)]
         used = next((size for size in sizes if safe(size)), None)
-        if used is None and kind != UNUSED: good = False
+        if used is None and kind not in (UNUSED, TABLE): good = False
         text = "%s bytes a thread" % format(used, ",") if used else "NO SAFE SIZE (%s)" % ", ".join(map(str, sizes))
         if text not in lines.setdefault(kind, []): lines[kind].append(text)
     say("Scratch memory that the search kernels are about to use:")
