@@ -16,7 +16,7 @@
 //   -k KIND,...     only these kinds (a name, or a prefix ending in *); -K KIND,...: all but these
 //   -b N,...        attempts per batch (default 256,16384,max: 256 is what ForeverTAS starts with; max: the largest that fits, from 131072 down)
 //   -n N            measured batches (default: 65536 attempts' worth, 3 to 12)
-//   -s SECONDS      no further batch of a row once its batches took this long (default 6)
+//   -s SECONDS      no further batch of a row once its batches took this long (default 2; more than 2: as many batches as that takes)
 //   -t N            CPU threads (default: all)
 //   -c N            attempts whose ticks are counted for engines that do not count them (default 256, 0: no count)
 //   -e N            every attempt: attempts 1..N one by one, each in a session without an incumbent, so none is cut
@@ -645,7 +645,7 @@ struct Options {
     std::vector<std::string> only, without;
     std::vector<std::uint32_t> batches{256u, 16384u, 0u};   // 0: the largest that fits
     std::uint32_t measured = 0u, threads = std::max(1u, std::thread::hardware_concurrency()), counted = 256u, each = 0u;
-    double seconds = 6.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
+    double seconds = 2.0, launchMs = 30.0, mostMs = 0.0;   // (mostMs: a longer launch ends the program, exit 5)
     std::string after, samples;
     bool asksCard = false;
 };
@@ -831,7 +831,7 @@ std::optional<Failure> RunSearch(const Options &o, const std::string &label, con
     // (an ordered batch ends at its first winner: as ForeverTAS, 32 attempts at first, twice as many after a batch without one, else twice what counted)
     const bool ordered = kind.mode == Mode::Ordered;
     std::uint32_t width = ordered ? std::min(32u, batch) : batch;
-    const std::uint32_t wanted = o.measured != 0u ? o.measured : std::clamp(65536u / batch, 3u, 12u) * (ordered ? 32u : 1u);
+    const std::uint32_t wanted = o.measured != 0u ? o.measured : (o.seconds > 2.0 ? 4096u : std::clamp(65536u / batch, 3u, 12u) * (ordered ? 32u : 1u));
     std::uint64_t next = 0u;
     for (std::uint32_t i = 0u; i <= wanted; ++i) {
         const auto from = Clock::now();
