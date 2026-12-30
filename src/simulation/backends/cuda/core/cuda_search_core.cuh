@@ -44,13 +44,14 @@ __device__ __forceinline__ const CoreConstants &Constants() { return *reinterpre
 // car. full: all of its members are at hand when a turn ends, so it is written in one piece.
 constexpr std::uint32_t CoreStateQuads = (2u + ResumeWords<CudaCandidatePhysicsState>() + 3u) / 4u;
 struct CoreQuads {
-    bool own[CoreStateQuads]{}, full[CoreStateQuads]{};
+    bool own[CoreStateQuads]{}, full[CoreStateQuads]{}, idle[CoreStateQuads]{};
     constexpr CoreQuads() {
         bool there[16u * CoreStateQuads]{}, known[16u * CoreStateQuads]{};
         const auto mark = [](bool *bytes, std::uint32_t offset, std::size_t size) { for (std::size_t b = 0u; b < size; ++b) bytes[8u + offset + b] = true; };
 #define CORE_ALL(offset, member) mark(there, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
 #define CORE_NEED(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member));
 #define CORE_HOT(offset, member) mark(known, offset, sizeof(std::declval<CudaCandidatePhysicsState &>().member)); own[(8u + offset) / 16u] = true;
+#define CORE_IDLE(index) idle[index] = !CoreScripted;
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
         own[0] = own[(8u + offsetof(CudaCandidatePhysicsState, controlCursor)) / 16u] = true;
         own[CoreStateQuads - 1u] = true;   // (the words after the state's begin in it)
@@ -66,10 +67,19 @@ constexpr std::uint64_t CoreOwnBits(std::uint32_t first) {
     for (std::uint32_t q = 0u; q < 64u; ++q) if (first + q < CoreStateQuads && coreQuads.own[first + q]) bits |= std::uint64_t{1} << q;
     return bits;
 }
-template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQuads.own[Q], Full = coreQuads.full[Q]; };   // (constants of their own: device code has no table)
+template <std::uint32_t Q> struct CoreQuad { static constexpr bool Own = coreQuads.own[Q], Full = coreQuads.full[Q], Idle = coreQuads.idle[Q]; };   // (constants of their own: device code has no table)
 template <std::uint32_t K> struct CoreOwnMask { static constexpr std::uint64_t Bits = CoreOwnBits(64u * K); };
 // In a record's flags: what is not its own is in its snapshot; its race is its own though.
 constexpr std::uint32_t CorePartial = 8u, CoreOwnRace = 16u;
+
+#if defined(CORE_SAYS_SAMPLES)
+// The stand-in for a card on the processor: what lies in an object before a part of it is loaded. Two runs with other values there (FOREVERVALIDATOR_CORE_FILL)
+// have to tell the same.
+inline void CoreFill(void *at, std::size_t size) {
+    static const std::uint32_t fill = std::getenv("FOREVERVALIDATOR_CORE_FILL") != nullptr ? static_cast<std::uint32_t>(std::strtoul(std::getenv("FOREVERVALIDATOR_CORE_FILL"), nullptr, 0)) : 0xe7e7e7e7u;
+    for (std::size_t w = 0u; w < size / 4u; ++w) static_cast<std::uint32_t *>(at)[w] = fill;
+}
+#endif
 
 // Between a candidate's state at hand and its record. What does not live from one tick to the next is not written back.
 // its: the car's record, 16 bytes aligned; the state is behind its two first words. rest: the record that has the quads which are not its own.
@@ -110,8 +120,8 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
         else reinterpret_cast<unsigned char *>(&word(offset & ~3u))[offset & 3u] = static_cast<unsigned char>(member);
     };
     if constexpr (Saving && CoreWide) {   // (another kind of car changes other members, and a program may read them)
-#define CORE_QUAD(index) if (index != 0u) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
-#define CORE_ALL(offset, member) put(s.member, offset);
+#define CORE_QUAD(index) if constexpr (index != 0u && !CoreQuad<index == 0u ? 0u : index - 1u>::Idle) flush(index - 1u); part[0] = part[1] = part[2] = part[3] = 0u;
+#define CORE_ALL(offset, member) if constexpr (!CoreQuad<(8u + offset) / 16u>::Idle) put(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
         flush(CoreStateQuads - 1u);
     } else if constexpr (Saving) {
@@ -120,14 +130,14 @@ __device__ __forceinline__ void MoveCoreState(std::uint32_t *its, CudaCandidateP
 #define CORE_HOT(offset, member) if constexpr (CoreQuad<(8u + offset) / 16u>::Full) put(s.member, offset); else store(s.member, offset);
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
     } else {
+#if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
+        CoreFill(&s, sizeof s);
+#endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
 #define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(its)[index];
-#define CORE_ALL(offset, member) load(s.member, offset);
+#define CORE_ALL(offset, member) if constexpr (!CoreQuad<(8u + offset) / 16u>::Idle) load(s.member, offset);
 #else
 #define CORE_QUAD(index) quad = reinterpret_cast<const uint4 *>(CoreQuad<index>::Own ? its : rest)[index];
-#if defined(CORE_SAYS_SAMPLES)   // (whoever reads a member that is not loaded shall be seen)
-        std::memset(static_cast<void *>(&s), 0xe7, sizeof s);
-#endif
 #define CORE_NEED(offset, member) load(s.member, offset);
 #endif
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
@@ -334,7 +344,7 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
         for (std::uint32_t q = 0u; q < CoreStateQuads; ++q) reinterpret_cast<uint4 *>(to)[q] = reinterpret_cast<const uint4 *>(there)[q];
     } else {
 #if defined(CORE_SAYS_SAMPLES)   // (whoever reads there what is not the car's own shall be seen)
-        std::memset(to, 0xe7, 16u * CoreStateQuads);
+        CoreFill(to, 16u * CoreStateQuads);
 #endif
 #define CORE_QUAD(index) if constexpr (CoreQuad<index>::Own) reinterpret_cast<uint4 *>(to)[index] = reinterpret_cast<const uint4 *>(there)[index];
 #include "simulation/backends/cuda/core/cuda_core_words.inc"
@@ -587,15 +597,20 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
             windowsMet = flags >> 8u & 0xffffu;
         }
         if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) {
-            // (a distance looks at the car's place, the race and the car's kind only: the race and all behind it)
+            // (a distance looks at the car's place, where its wheels are on it, the race and the car's kind only: that, the race and all behind it)
             constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, After = Race + sizeof judged.race / 4u;
 #if defined(CORE_SAYS_SAMPLES)
-            std::memset(static_cast<void *>(&judged), 0xe7, sizeof judged);
+            CoreFill(&judged, sizeof judged);
 #endif
             auto *const to = reinterpret_cast<std::uint32_t *>(&judged);
             if (judgesAll) {
                 cuda::race::LoadWords(words, to, StateWords);
             } else {
+                using Wheel = std::remove_reference_t<decltype(judged.vehicle.wheels.values[0])>;
+                constexpr std::uint32_t Count = offsetof(CudaCandidatePhysicsState, vehicle.wheels.count) / 4u,
+                                        Pose = (offsetof(CudaCandidatePhysicsState, vehicle.wheels.values) + offsetof(Wheel, currentPose)) / 4u;
+                to[Count] = rest[2u + Count];
+                for (std::uint32_t w = 0u; w < 4u; ++w) cuda::race::LoadWords(rest + 2u + Pose + w * sizeof(Wheel) / 4u, to + Pose + w * sizeof(Wheel) / 4u, sizeof(GmIso4) / 4u);
                 cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
