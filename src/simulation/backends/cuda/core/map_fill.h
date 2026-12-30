@@ -15,7 +15,7 @@ struct alignas(16) FillPiece {
     std::int32_t anchor[3];  // in blocks, from the table's origin
     float normal[3], offset, room[2], box[2], extent;   // (offset: of the plane, from the anchor block's corner; room, box: for a wheel and for the body)
     std::uint32_t kind;      // 1: two triangles, 2: its plane is known
-    std::uint32_t more;      // what its entry in a body's list has in its highest bits (TableMaker::Entry)
+    std::uint32_t unused;
 };
 static_assert(sizeof(FillPiece) == 128u);
 struct FillWanted { std::uint32_t at, first, count, number; };   // a block: its place in the index, its candidates, its number among the blocks (one that no piece reaches is EmptyBlock)
@@ -33,12 +33,12 @@ __host__ __device__ inline float FillClamp(float v, float l, float h) { return v
 __host__ __device__ inline float FillSize(float v) { return v < 0.0f ? -v : v; }
 
 // A piece as a block sees it. pad: more than all rounding of what follows (24 bits, some ten operations on numbers up to 'extent').
-struct FillLocal { FillVec corner[2][3], normal; float offset, room[2], box[2], pad; std::uint32_t kind, more; };
+struct FillLocal { FillVec corner[2][3], normal; float offset, room[2], box[2], pad; std::uint32_t kind; };
 __host__ __device__ inline FillLocal FillLocalOf(const FillPiece &p, const std::int32_t (&block)[3]) {
     FillLocal l;
     const FillVec by = {static_cast<float>(p.anchor[0] - block[0]) * BlockSize, static_cast<float>(p.anchor[1] - block[1]) * BlockSize, static_cast<float>(p.anchor[2] - block[2]) * BlockSize};
     for (int half = 0; half < 2; ++half) for (int i = 0; i < 3; ++i) l.corner[half][i] = FillVec{p.corner[half][i][0], p.corner[half][i][1], p.corner[half][i][2]} + by;
-    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = p.offset + FillDot(l.normal, by); l.kind = p.kind; l.more = p.more; for (int k = 0; k < 2; ++k) { l.room[k] = p.room[k]; l.box[k] = p.box[k]; }
+    l.normal = {p.normal[0], p.normal[1], p.normal[2]}; l.offset = p.offset + FillDot(l.normal, by); l.kind = p.kind; for (int k = 0; k < 2; ++k) { l.room[k] = p.room[k]; l.box[k] = p.box[k]; }
     l.pad = 3.0e-6f * (p.extent + FillSize(by.x) + FillSize(by.y) + FillSize(by.z) + 16.0f);
     return l;
 }
@@ -214,7 +214,7 @@ struct MapFillPlan {
             pieces.push_back(f); lows.insert(lows.end(), lo, lo + 3); highs.insert(highs.end(), hi, hi + 3);
             kept.push_back(p);
         }
-        maker.pieces.swap(kept); for (std::uint32_t i = 0u; i < pieces.size(); ++i) pieces[i].more = maker.Entry(i) & ~0x07ffffffu; maker.flat.clear(); maker.named.clear();
+        maker.pieces.swap(kept); maker.flat.clear(); maker.named.clear();
         for (const TableMaker::Placed &p : maker.pieces) maker.AddBody(p);
         maker.AddNobody();   // (the last one)
         flat.swap(maker.flat); names.swap(maker.named);

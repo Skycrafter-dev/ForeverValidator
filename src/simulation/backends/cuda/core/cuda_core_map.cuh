@@ -61,7 +61,7 @@ public:
         Do(cudaMemcpy(wheelCells.Get() + nearlist::RimBlock * nearlist::WheelCells, refused.data(), nearlist::WheelCells * 4u, cudaMemcpyHostToDevice));
         { std::vector<nearlist::BodyCell> none(nearlist::FirstBlock * nearlist::BodyCells, nearlist::BodyCell{{{0, 0, 0, 1}, {0, 0, 0, 1}}, nearlist::TooMany << 24u, 0u, {}}); for (std::size_t i = 0u; i < nearlist::BodyCells; ++i) none[nearlist::EmptyBlock * nearlist::BodyCells + i].all = 0u;
             Do(cudaMemcpy(bodyCells.Get(), none.data(), none.size() * sizeof none[0], cudaMemcpyHostToDevice)); }
-        nobody = static_cast<std::uint32_t>(2u * count);
+        nobody = static_cast<std::uint32_t>(count);
         Do(cudaMemcpy(faces.Get(), plan.faces.data(), faces.Bytes(), cudaMemcpyHostToDevice));
         reached = plan.Reached(); plan.Rims(around.surfaces, reached);
         plan.pieces = {}; plan.flat = {}; plan.names = {}; plan.faces = {};

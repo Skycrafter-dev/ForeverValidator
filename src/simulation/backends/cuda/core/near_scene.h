@@ -67,12 +67,12 @@ inline std::uint32_t StandsStraight(const CudaSceneSurfacePlace &place) {
 }
 // (places, leaves, materials: where these sections of the packed scene are; asked of its header they would cost every round of the exact collision a wait.)
 constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 254u, MostBodyPieces = 2032u, WantedMost = 4095u;
-constexpr float BlockSize = 4.0f, BodyRoom = 0.02f, HalfSteps = 50.0f, TurnLeast = 1.0f / 512.0f;
+constexpr float BlockSize = 4.0f, BodyRoom = 0.02f, HalfSteps = 25.0f, TurnLeast = 1.0f / 512.0f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
-// All that near_exact.cuh wants of a triangle whose surface stands straight, by the same number as 'named': its corners in the mesh's space with the surface's signs (TurnedSign), where the mesh's zero is, the surface's box and its own.
+// All that near_exact.cuh wants of a triangle whose surface stands straight, by the same number as 'named': its corners in the mesh's space with the surface's signs (TurnedSign), where the mesh's zero is, the surface's box. Its own box is that of its corners, to the bit (else StandsStraight's bits are 0: the general way reads the box itself).
 // what: StandsStraight's | the material << 8 | 1 << 16 a trigger's; record: Touch::record.
-struct alignas(16) MapFace { float corner0[3]; std::uint32_t what; float corner1[3]; std::uint32_t record; float corner2[3]; std::uint32_t surface; float at[3]; std::uint32_t actor; float center[3], half[3], ownCenter[3], ownHalf[3]; std::uint32_t cell, unused[3]; };
-static_assert(sizeof(MapFace) == 128u);
+struct alignas(16) MapFace { float corner0[3]; std::uint32_t what; float corner1[3]; std::uint32_t record; float corner2[3]; std::uint32_t surface; float at[3]; std::uint32_t actor; float center[3], half[3]; std::uint32_t cell, unused; };
+static_assert(sizeof(MapFace) == 96u);
 inline std::vector<MapFace> MakeFaces(const void *packed, const std::vector<std::uint32_t> &order, const std::vector<Named> &named) {
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *const base = static_cast<const char *>(packed);
     const auto *surfaces = reinterpret_cast<const CudaSceneSurface *>(base + h.surfaces.offset); const auto *places = reinterpret_cast<const CudaSceneSurfacePlace *>(base + h.surfacePlaces.offset);
@@ -81,9 +81,9 @@ inline std::vector<MapFace> MakeFaces(const void *packed, const std::vector<std:
     for (std::size_t i = 0u; i < named.size(); ++i) {
         MapFace &f = out[i]; std::memset(static_cast<void *>(&f), 0, sizeof f);
         if (named[i].surface == NoSurface) continue;   // (nobody asks for it)
-        const auto &p = places[named[i].surface]; const auto &s = surfaces[named[i].surface]; const auto &leaf = leaves[named[i].cell]; const std::uint32_t straight = StandsStraight(p), local = static_cast<std::uint16_t>(leaf.material);
+        const auto &p = places[named[i].surface]; const auto &s = surfaces[named[i].surface]; const auto &leaf = leaves[named[i].cell]; bool boxed = true; for (int k = 0; k < 3; ++k) { const float a = (&leaf.vertices[0].x)[k], b = (&leaf.vertices[1].x)[k], c = (&leaf.vertices[2].x)[k], low = std::fmin(a, std::fmin(b, c)), high = std::fmax(a, std::fmax(b, c)); boxed = boxed && (&leaf.bounds.center.x)[k] == (low + high) * 0.5f && (&leaf.bounds.halfExtents.x)[k] == (high - low) * 0.5f; }
         const auto put = [](float (&to)[3], const GmVec3 &v, std::uint32_t signs) { const float from[3] = {v.x, v.y, v.z}; std::uint32_t w[3]; std::memcpy(w, from, 12u); w[0] ^= signs << 31u; w[2] ^= signs >> 1u << 31u; std::memcpy(to, w, 12u); };
-        put(f.corner0, leaf.vertices[0], straight & 3u); put(f.corner1, leaf.vertices[1], straight & 3u); put(f.corner2, leaf.vertices[2], straight & 3u); put(f.ownCenter, leaf.bounds.center, straight & 3u); put(f.ownHalf, leaf.bounds.halfExtents, 0u);
+        put(f.corner0, leaf.vertices[0], straight & 3u); put(f.corner1, leaf.vertices[1], straight & 3u); put(f.corner2, leaf.vertices[2], straight & 3u);
         put(f.at, p.localToWorld.translation, 0u); put(f.center, p.worldBounds.center, 0u); put(f.half, p.worldBounds.halfExtents, 0u);
         const std::uint32_t material = local < s.materialCount ? materials[s.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
         f.what = (material < 256u ? straight : 0u) | (material & 255u) << 8u | (p.contactRank >> 29u == 0u ? 1u << 16u : 0u);
@@ -91,7 +91,8 @@ inline std::vector<MapFace> MakeFaces(const void *packed, const std::vector<std:
     }
     return out;
 }
-// A flat piece of the map, a triangle or two: n, n . point; its box in the world: the middle and half its size, 10 bits an axis in steps of 1/HalfSteps of a meter (1023: as large as may be), and in the two highest bits how far the exact test can see its plane turned: TurnLeast, 16 times as much for each step; the line between its two triangles (of one alone: its longest side), m and m . point,
+// A flat piece of the map, a triangle or two: n, n . point; its box in the world: the middle and half its size, 9 bits an axis in steps of 1/HalfSteps of a meter (511: as large as may be), then two bits for how far the exact test can see its plane turned (TurnLeast, 16 times as much for each step), one for whether it has two triangles, and two for how much more room than a
+// wheel the body needs for the plane, its flattest shape being flatter: 1 + 3 / 4 of them; the line between its two triangles (of one alone: its longest side), m and m . point,
 // m in the piece's plane and away from the first triangle. n is as long as makes BodyRoom the right allowance for the plane, down to 0; m is 0 where the line is less sure than BodyRoom. Its triangles are named[piece * 2] and the next one.
 struct alignas(16) FlatPiece { float plane[4], middle[3]; std::uint32_t half; float side[4]; };
 // The box of a piece of a body's list, for a first look at eight at a time: from the block's corner less BoxAside, in steps, x | y << 10 | z << 20, the lower side rounded down, the upper one up, with the highest bit of each ten set (BoxHigh).
@@ -103,10 +104,12 @@ constexpr std::uint32_t BoxHigh = 1u << 9u | 1u << 19u | 1u << 29u;
 struct alignas(16) BodyCell { float floor[2][4]; std::uint32_t all, parts, unused[2]; };
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells; const BodyCell *bodyCells; const Named *named; const FlatPiece *pieces; const MapFace *faces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on; a list: a piece * 2 | whether it has two triangles; the body's have their own array, are counted in eights and have their boxes beside them)
+    const std::uint32_t *wheelCells; const BodyCell *bodyCells; const Named *named; const FlatPiece *pieces; const MapFace *faces; const std::uint32_t *lists, *bodyLists; const PieceBox *boxes;   // (a cell's word: how many << 24 | from where on, or, of one alone, itself; a list: pieces, the wheels' in fours, the body's in eights with their boxes beside them; the last ones filled up with a piece that nothing meets)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
     float middle[3];            // (in the car: the point whose cell the body asks)
 };
+// Where a wheel's cell is in its block: the 32 of a cache line are 4 by 2 by 4 of them, the lines of a layer beside each other.
+__host__ __device__ __forceinline__ std::uint32_t CellOf(std::uint32_t x, std::uint32_t y, std::uint32_t z) { return (x & 3u) | (z & 3u) << 2u | (y & 1u) << 4u | (x >> 2u) << 5u | (z >> 2u) << WheelBits + 3u | (y >> 1u) << 2u * WheelBits + 1u; }
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; const CudaSceneSurfacePlace *places; const CudaSceneMeshLeaf *leaves; const std::uint32_t *materials; };
 inline Scene SceneOf(const Node *nodes, const std::uint32_t *order, const Ground *ground, std::uint32_t root, const void *packed, const void *there) {   // (packed: on the host; there: where the kernel reads it)
     const auto &h = *static_cast<const CudaPackedSceneHeader *>(packed); const auto *const at = static_cast<const char *>(there);

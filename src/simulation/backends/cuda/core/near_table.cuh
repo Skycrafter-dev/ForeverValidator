@@ -50,8 +50,11 @@ struct TableSearch : Search {
         const GmMat3 r = {{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}};
         const GmVec3 center = cd::TransformPoint({r, {b.place[whose].x, b.place[whose].y, b.place[whose].z}}, {shape.center[0], h < 4u ? reinterpret_cast<const float *>(p + 3)[h] : shape.center[1], shape.center[2]});
         const auto vec = [](const float (&v)[3]) { return GmVec3{v[0], v[1], v[2]}; };
-        const LeanFace its = LeanFace{vec(f.at), f.what, vec(f.center), vec(f.half), {vec(f.corner0), vec(f.corner1), vec(f.corner2)}, vec(f.ownCenter), vec(f.ownHalf)};
-        const LeanFound found = LeanContact(LeanTurn(r, shape, h >= 4u), center, shape, 0u, its, general, [&] { return WaysOf(ShapeWorld<false>(whose, shape, s), shape, cd::ReadScene(parts.places + f.surface), its); });
+        const auto least = [](float a, float b, float c) { return fminf(a, fminf(b, c)); };
+        const auto most = [](float a, float b, float c) { return fmaxf(a, fmaxf(b, c)); };
+        const GmVec3 c0 = vec(f.corner0), c1 = vec(f.corner1), c2 = vec(f.corner2), low = {least(c0.x, c1.x, c2.x), least(c0.y, c1.y, c2.y), least(c0.z, c1.z, c2.z)}, high = {most(c0.x, c1.x, c2.x), most(c0.y, c1.y, c2.y), most(c0.z, c1.z, c2.z)};
+        const LeanFace its = LeanFace{vec(f.at), f.what, vec(f.center), vec(f.half), {c0, c1, c2}, cd::Scale(cd::Add(low, high), 0.5f), cd::Scale(cd::Subtract(high, low), 0.5f)};
+        const LeanFound found = LeanContact(LeanTurn(r, shape, h >= 4u), center, shape, 0u, its, general, [&] { return WaysOf(ShapeWorld<false>(whose, shape, s), shape, cd::ReadScene(parts.places + f.surface), its, cd::ReadScene(parts.leaves + f.cell).bounds); });
         const bool is = (from + lane < count) & found.found;
         const std::uint32_t who = __ballot_sync(0xffffffffu, is);
         if (is) {
@@ -96,7 +99,7 @@ struct TableSearch : Search {
             const std::uint32_t x = axis(r.basisX.x, r.basisY.x, r.basisZ.x, t.x, m.origin[0], m.size[0]), y = axis(r.basisX.y, r.basisY.y, r.basisZ.y, t.y, m.origin[1], m.size[1]); if (h == 4u) height = its; const std::uint32_t z = axis(r.basisX.z, r.basisY.z, r.basisZ.z, t.z, m.origin[2], m.size[2]);
             const std::uint32_t bits = h < 4u ? WheelBits : BodyBits, low = (1u << bits) - 1u;
             place[h] = (x >> bits) + m.size[0] * ((y >> bits) + m.size[1] * (z >> bits));
-            in[h] = (x & low) | (y & low) << bits | (z & low) << 2u * bits;
+            in[h] = h < 4u ? CellOf(x & low, y & low, z & low) : (x & low) | (y & low) << bits | (z & low) << 2u * bits;
             if (h == 4u) { cells.from[0] = static_cast<float>(x >> bits) * BlockSize + (m.origin[0] - BoxAside); cells.from[1] = static_cast<float>(y >> bits) * BlockSize + (m.origin[1] - BoxAside); cells.from[2] = static_cast<float>(z >> bits) * BlockSize + (m.origin[2] - BoxAside); }
             block[h] = m.bricks[place[h]];
         }
@@ -142,13 +145,18 @@ struct TableSearch : Search {
 #endif
         return known;
     }
-    // The table's way. Its pools in shared memory, words of 32 bits, the car << 27 in each: the eights of the body's lists (which), the pieces whose boxes meet the body's (the place in 'bodyLists'), the pairs (the place in 'lists' or 'bodyLists', the shape << 24),
+    // The table's way. Its pools in shared memory, words of 32 bits, the car << 27 in each: the eights of the body's lists (which), the pieces whose boxes meet the body's, the pairs (the piece, the shape << 24),
     // and the triangles for the exact test (the place in 'named', the shape << 24).
     static constexpr std::uint32_t MostAsked = (sizeof(b.pair) + sizeof(b.hit)) / 4u, MostSifted = 224u, MostSure = 160u, MostPieces = 128u, MostEights = MostAsked - MostSifted - MostSure - MostPieces;
     __device__ __forceinline__ void RunTable(const MapTable &m, const GmIso4 &pose, bool turn, const Cells &cells) {
         std::uint32_t *const asked = reinterpret_cast<std::uint32_t *>(b.pair), *const sure = asked + MostSifted, *const pieces = sure + MostSure, *const eights = pieces + MostPieces;
         const Hot &hot = car.hot;
         clean = __ballot_sync(0xffffffffu, turn && Clean(pose.rotation));
+        // (the first names of the wheels' lists: they come while the body's box is made)
+        const uint4 *const lists = reinterpret_cast<const uint4 *>(m.lists);
+        uint4 names[4];
+#pragma unroll
+        for (std::uint32_t h = 0u; h < 4u; ++h) { names[h] = uint4{cells.wheel[h] & 0xffffffu, 0u, 0u, 0u}; if (turn && cells.wheel[h] >> 25u != 0u) names[h] = lists[cells.wheel[h] & 0xffffffu]; }
         // The box around the body in the world, in the steps of its cell's boxes.
         {
             const GmMat3 &r = pose.rotation; const GmVec3 &t = pose.translation;
@@ -177,9 +185,10 @@ struct TableSearch : Search {
             const std::uint32_t left = slot < most ? most - slot : 0u;
             return mine < left ? mine : left;
         };
-        struct Listed { std::uint32_t it, entry; };
-        struct Eight { uint4 two[4]; };
+        struct Eight { uint4 two[4], names[2]; };
+        struct Plane { float4 plane, rest; };
         std::uint32_t eight = 0u, allEights = 0u, piece = 0u, allPieces = 0u, sift = 0u, allSifted = 0u, tests = 0u, doneEights = 0u, donePieces = 0u, doneSifted = 0u;
+        bool more4 = true;
         const std::uint32_t me = 1u << lane;
         // Words for a pool, in the threads' order. False: there is no room for all; those from the front that fit are in it, and 'done' says whose, till the round has come again.
         const auto put = [&](auto bits, std::uint32_t its, std::uint32_t &pooled, std::uint32_t most, std::uint32_t &done, const auto &write) {
@@ -192,9 +201,35 @@ struct TableSearch : Search {
             done |= front;
             return false;
         };
-        for (;;) {   // (nearly always once)
-            if (sift >= allSifted) {
-                sift = allSifted = 0u;
+        for (;;) {   // (nearly always twice: the wheels, then the body; what is less than a round of the wheels' pairs waits for the body's)
+            if (sift + 32u > allSifted) {
+                const std::uint32_t rest = allSifted - sift;
+                if (rest != 0u && sift != 0u) { const std::uint32_t its = asked[sift + lane]; SyncWarp(); if (lane < rest) asked[lane] = its; }
+                sift = 0u; allSifted = rest;
+                if (more4) {   // the wheels: every piece that their cells name, of as many cars as there is room for
+                    std::uint32_t all = rest, slot = Places<8u>(waits, all);
+                    const bool fits = slot + waits <= MostSifted;
+                    if (all > MostSifted) { const std::uint32_t front = __ballot_sync(0xffffffffu, fits); all = __shfl_sync(0xffffffffu, slot + waits, __popc(front) - 1); }   // (the first of them always fits: MostWheels)
+                    allSifted = all;
+                    if (fits && waits != 0u) {
+                        std::uint32_t *to = asked + slot;
+#pragma unroll
+                        for (std::uint32_t h = 0u; h < 4u; ++h) {
+                            const std::uint32_t count = cells.wheel[h] >> 24u, whose = lane << 27u | h << 24u; uint4 its = names[h];
+#pragma unroll 1
+                            for (std::uint32_t k = 0u; k < count;) {
+                                to[0] = its.x | whose;
+                                if (k + 1u < count) to[1] = its.y | whose;
+                                if (k + 2u < count) to[2] = its.z | whose;
+                                if (k + 3u < count) to[3] = its.w | whose;
+                                const std::uint32_t n = count - k < 4u ? count - k : 4u; to += n; k += n;
+                                if (k < count) its = lists[(cells.wheel[h] & 0xffffffu) + (k >> 2u)];
+                            }
+                        }
+                        waits = 0u;
+                    }
+                    more4 = __any_sync(0xffffffffu, waits != 0u);
+                } else {
                 if (piece >= allPieces) {
                     piece = allPieces = 0u;
                     if (eight >= allEights) {
@@ -206,7 +241,8 @@ struct TableSearch : Search {
                         SyncWarp();
                     }
                     // 1. The body: eight pieces of its cell's list, whichever car's: whose boxes meet the body's.
-                    eight = Rounds(eight, allEights, [&](std::uint32_t i) { return eights[i]; }, [&](std::uint32_t it) { return cd::ReadScene(reinterpret_cast<const Eight *>(m.boxes) + (it & 0xffffffu)); },
+                    eight = Rounds(eight, allEights, [&](std::uint32_t i) { return eights[i]; }, [&](std::uint32_t it) { const uint4 *const boxes = reinterpret_cast<const uint4 *>(m.boxes) + 4u * (it & 0xffffffu), *const its = reinterpret_cast<const uint4 *>(m.bodyLists) + 2u * (it & 0xffffffu);
+                            return Eight{{boxes[0], boxes[1], boxes[2], boxes[3]}, {its[0], its[1]}}; },
                         [&](std::uint32_t from, std::uint32_t it, const Eight &boxes) {
                             const std::uint32_t whose = it >> 27u, least = __float_as_uint(b.pose[whose][0].w), most = __float_as_uint(b.pose[whose][1].w);
                             std::uint32_t found = 0u;
@@ -217,20 +253,30 @@ struct TableSearch : Search {
                             }
                             if (from + lane >= allEights || (doneEights & me) != 0u) found = 0u;
                             NEAR_TABLE(0, from + lane < allEights && (doneEights & me) == 0u); if (lane == 0u) NEAR_TABLE(4, 1);
-                            return put(Bits<4u>{}, __popc(found), allPieces, MostPieces, doneEights, [&](std::uint32_t to) { for (; found != 0u; found &= found - 1u) pieces[to++] = (it << 3u & 0xffffffu) + cd::LowestBit(found) | whose << 27u; });
+                            return put(Bits<4u>{}, __popc(found), allPieces, MostPieces, doneEights, [&](std::uint32_t to) {
+#pragma unroll
+                                for (std::uint32_t i = 0u; i < 2u; ++i) {
+                                    const uint4 n = boxes.names[i]; const std::uint32_t car = whose << 27u;
+                                    if ((found >> 4u * i & 1u) != 0u) pieces[to++] = n.x | car;
+                                    if ((found >> 4u * i & 2u) != 0u) pieces[to++] = n.y | car;
+                                    if ((found >> 4u * i & 4u) != 0u) pieces[to++] = n.z | car;
+                                    if ((found >> 4u * i & 8u) != 0u) pieces[to++] = n.w | car;
+                                }
+                            });
                         });
                     SyncWarp();
                 }
                 // 1b. Such a piece: which of the body's shapes reach its plane.
-                piece = Rounds(piece, allPieces, [&](std::uint32_t i) { const std::uint32_t it = pieces[i]; return Listed{it, m.bodyLists[it & 0xffffffu]}; }, [&](const Listed &it) { return *reinterpret_cast<const float4 *>(m.pieces[it.entry >> 1u & MostPieceNumber].plane); },
-                    [&](std::uint32_t from, const Listed &it, const float4 &p) {
+                piece = Rounds(piece, allPieces, [&](std::uint32_t i) { return pieces[i]; }, [&](std::uint32_t it) { const float4 *const of = reinterpret_cast<const float4 *>(m.pieces + (it & 0xffffffu)); return Plane{of[0], of[1]}; },
+                    [&](std::uint32_t from, std::uint32_t it, const Plane &its) {
+                        const float4 &p = its.plane;
                         std::uint32_t found = 0u;
                         if (from + lane < allPieces && (donePieces & me) == 0u) {
-                            const std::uint32_t whose = it.it >> 27u;
+                            const std::uint32_t whose = it >> 27u;
                             const float4 *const p4 = b.pose[whose];
                             const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose];
                             const float nx = Dot3(p.x, p.y, p.z, r0.x, r0.y, r0.z), ny = Dot3(p.x, p.y, p.z, r1.x, r1.y, r1.z), nz = Dot3(p.x, p.y, p.z, r2.x, r2.y, r2.z), before = Dot3(p.x, p.y, p.z, t.x, t.y, t.z) - p.w;
-                            const float xx = nx * nx, yy = ny * ny, zz = nz * nz, yz = ny * nz, room = PlaneRoomOf(it.entry);
+                            const float xx = nx * nx, yy = ny * ny, zz = nz * nz, yz = ny * nz, room = PlaneRoomOf(__float_as_uint(its.rest.w));
 #pragma unroll
                             for (std::uint32_t k = 0u; k < 4u; ++k) {
                                 const float (&s)[4] = hot.support[k];
@@ -240,53 +286,37 @@ struct TableSearch : Search {
                             }
                         }
                         NEAR_TABLE(1, from + lane < allPieces && (donePieces & me) == 0u);
-                        return put(Bits<3u>{}, __popc(found), allSifted, MostSifted, donePieces, [&](std::uint32_t to) { for (; found != 0u; found &= found - 1u) asked[to++] = it.it | (4u + cd::LowestBit(found)) << 24u; });
+                        return put(Bits<3u>{}, __popc(found), allSifted, MostSifted, donePieces, [&](std::uint32_t to) { for (; found != 0u; found &= found - 1u) asked[to++] = it | (4u + cd::LowestBit(found)) << 24u; });
                     });
-                if (piece >= allPieces && eight >= allEights) {   // the wheels: every piece that their cells name, of as many cars as there is room for
-                    std::uint32_t all = allSifted, slot = Places<8u>(waits, all);
-                    const bool fits = slot + waits <= MostSifted;
-                    if (all > MostSifted) { const std::uint32_t front = __ballot_sync(0xffffffffu, fits); all = __shfl_sync(0xffffffffu, slot + waits, front == 0u ? 0u : __popc(front) - 1); if (front == 0u) all = allSifted; }
-                    allSifted = all;
-                    if (fits && waits != 0u) {
-                        const std::uint32_t n0 = cells.wheel[0] >> 24u, n1 = cells.wheel[1] >> 24u, n2 = cells.wheel[2] >> 24u, n3 = cells.wheel[3] >> 24u, a = n0 > n1 ? n0 : n1, c = n2 > n3 ? n2 : n3, most = a > c ? a : c, car = lane << 27u;
-                        std::uint32_t *const to0 = asked + slot, *const to1 = to0 + n0, *const to2 = to1 + n1, *const to3 = to2 + n2;
-                        const std::uint32_t w0 = (cells.wheel[0] & 0xffffffu) | car, w1 = (cells.wheel[1] & 0xffffffu) | 1u << 24u | car, w2 = (cells.wheel[2] & 0xffffffu) | 2u << 24u | car, w3 = (cells.wheel[3] & 0xffffffu) | 3u << 24u | car;
-#pragma unroll 1
-                        for (std::uint32_t k = 0u; k < most; ++k) {
-                            if (k < n0) to0[k] = w0 + k;
-                            if (k < n1) to1[k] = w1 + k;
-                            if (k < n2) to2[k] = w2 + k;
-                            if (k < n3) to3[k] = w3 + k;
-                        }
-                        waits = 0u;
-                    }
                 }
                 SyncWarp();
             }
+            const bool last = !more4 && piece >= allPieces && eight >= allEights && !__any_sync(0xffffffffu, bodyLeft != 0u);
+            const std::uint32_t now = last ? allSifted : allSifted & ~31u;
             // 2. A shape and a piece. Where the ellipsoid cuts the piece's plane there is an ellipse, and what they touch in is in it: it is in a ball around the ellipse's middle, which has to reach the piece's box and one of its triangles.
-            sift = Rounds(sift, allSifted, [&](std::uint32_t i) { const std::uint32_t it = asked[i]; return Listed{it, ((it >> 26u & 1u) != 0u ? m.bodyLists : m.lists)[it & 0xffffffu]}; }, [&](const Listed &it) { return cd::ReadScene(m.pieces + (it.entry >> 1u & MostPieceNumber)); },
-                [&](std::uint32_t from, const Listed &its, const FlatPiece &p) {
-                    const std::uint32_t it = its.it;
+            sift = Rounds(sift, now, [&](std::uint32_t i) { return asked[i]; }, [&](std::uint32_t it) { return cd::ReadScene(m.pieces + (it & 0xffffffu)); },
+                [&](std::uint32_t from, std::uint32_t it, const FlatPiece &p) {
                     std::uint32_t found = 0u;
-                    if (from + lane < allSifted && (doneSifted & me) == 0u) {
+                    if (from + lane < now && (doneSifted & me) == 0u) {
                         const std::uint32_t whose = it >> 27u, h = it >> 24u & 7u;
-                        const float4 *const p4 = b.pose[whose]; const float4 r0 = p4[0], r1 = p4[1], r2 = p4[2]; const auto &t = b.place[whose];
-                        found = Sieve(hot, p, its.entry, h, r0, r1, r2, t.x, t.y, t.z, h < 4u ? reinterpret_cast<const float *>(p4 + 3)[h] : hot.y[h]);
+                        const float4 *const p4 = b.pose[whose]; const auto &t = b.place[whose];
+                        found = Sieve(hot, p, h, p4[0], p4[1], p4[2], t.x, t.y, t.z, h < 4u ? reinterpret_cast<const float *>(p4 + 3)[h] : hot.y[h]);
                     }
-                    if (lane == 0u) NEAR_TABLE(6, 1); NEAR_TABLE(5, from + lane < allSifted && (doneSifted & me) == 0u);
+                    if (lane == 0u) NEAR_TABLE(6, 1); NEAR_TABLE(5, from + lane < now && (doneSifted & me) == 0u);
                     return put(Bits<2u>{}, __popc(found), tests, MostSure, doneSifted, [&](std::uint32_t to) {
-                        const std::uint32_t name = (its.entry & 0xfffffeu) | (it & 0xff000000u);
+                        const std::uint32_t name = (it & 0x7fffffu) << 1u | (it & 0xff000000u);
                         if ((found & 1u) != 0u) sure[to++] = name;
                         if ((found & 2u) != 0u) sure[to] = name + 1u;
                     });
                 });
-            const bool full = sift < allSifted, more = full || piece < allPieces || eight < allEights || __any_sync(0xffffffffu, (bodyLeft | waits) != 0u);
+            const bool full = sift < now, more = full || !last;
 #if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR)
             if (lane == 0u && (full || !more)) { gTab[2] += tests; gTab[3] += (tests + 31) / 32; }
 #endif
             if (full || !more) {
                 SyncWarp();
-                Rounds(0u, tests, [&](std::uint32_t k) { return sure[k]; }, [&](std::uint32_t it) { return cd::ReadScene(m.faces + (it & 0xffffffu)); },
+                Rounds(0u, tests, [&](std::uint32_t k) { return sure[k]; }, 
+[&](std::uint32_t it) { return cd::ReadScene(m.faces + (it & 0xffffffu)); },
                        [&](std::uint32_t from, std::uint32_t it, const MapFace &face) { NEAR_COUNT(3); ExactOfTable(from, tests, it, face); return true; });
                 tests = 0u;
                 SyncWarp();
