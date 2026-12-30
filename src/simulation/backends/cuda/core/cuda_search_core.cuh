@@ -381,7 +381,9 @@ __device__ __forceinline__ bool SameProgress(const CheckpointProgressBefore &a, 
 __device__ __forceinline__ experimental::TemporalHistory *HistoryOf(const CoreArguments &a, std::uint32_t slot, bool kept = false) {
     return reinterpret_cast<experimental::TemporalHistory *>(a.temporalWords + static_cast<std::size_t>(slot) * a.temporalStride + (kept ? a.temporalStride / 2u : 0u));
 }
-__device__ __noinline__ void CopyHistory(const CoreArguments &a, std::uint32_t slot, bool back) {
+// (Functions of their own get the kernel's arguments by value: with an address of theirs somewhere the compiler reads all of them, and what they point to, from
+// memory of any kind, not from the constants and the card's own memory.)
+__device__ __noinline__ void CopyHistory(const CoreArguments a, std::uint32_t slot, bool back) {
     const auto *const from = reinterpret_cast<const std::uint64_t *>(HistoryOf(a, slot, back)); auto *const to = reinterpret_cast<std::uint64_t *>(HistoryOf(a, slot, !back));
     for (std::uint32_t i = 0u; i < a.temporalStride / 2u; ++i) to[i] = from[i];
 }
@@ -449,7 +451,7 @@ __device__ __forceinline__ void GiveLane(const CoreArguments &a, std::uint32_t l
 }
 __device__ __forceinline__ bool HasKeptLane(const CoreArguments &a, std::uint32_t slot) { return HasForks(a) && a.parents[slot] < DrivesAlone; }
 // Leaves the record, which is as the car is now, to those that do something else from this tick on.
-__device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
+__device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments a, const std::uint32_t *its, std::uint32_t slot, std::uint32_t tickIndex, std::uint32_t flagsAt) {
     std::uint32_t next = NextFork(a, slot);
     while (next == tickIndex) {
         const std::uint32_t fork = a.firstForks[slot]++, lane = FreeLane(a), other = static_cast<std::uint32_t>(a.forks[fork]) & ((1u << ForkSlotBits) - 1u);
@@ -474,7 +476,7 @@ __device__ __noinline__ std::uint32_t LeaveToOthers(const CoreArguments &a, cons
     return next;
 }
 // The first turn of such an attempt.
-__device__ __noinline__ void GoOnFromFork(const CoreArguments &a, std::uint32_t *its, std::uint32_t slot) {
+__device__ __noinline__ void GoOnFromFork(const CoreArguments a, std::uint32_t *its, std::uint32_t slot) {
     CandidateInputCursor before = OwnInputs(a, slot), inputCursor = before;
     CudaSearchInputEvent nextEvent{};
     DeviceControlState controlState;
@@ -491,7 +493,7 @@ __device__ __noinline__ void GoOnFromFork(const CoreArguments &a, std::uint32_t 
 
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
-__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
+__device__ __noinline__ bool BeginCoreCandidate(const CoreArguments a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
     if (!ValidPackedInputs(a.scene, Constants().any.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
@@ -665,16 +667,14 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     std::int64_t nextEventTimeMs = 0;
     CudaCarKept kept;
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
-    [[maybe_unused]] cuda::race::CoreTriggers triggers;
+    cuda::race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     cuda::core::ScriptsAtHand scriptsAtHand;
     cuda::core::ScriptRun scripts;
     ReplayScriptInputs scriptInputs;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers, scripts, scriptInputs};
-#elif defined(FOREVERVALIDATOR_CORE_WIDE)
-    cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #else
-    cuda::core::Lane<decltype(sums)> car{state, sums, kept};
+    cuda::core::Lane<decltype(sums)> car{state, sums, kept, triggers};
 #endif
 #if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_OTHERS)
     car.firstConfiguration = whole;
@@ -729,8 +729,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
         cuda::core::SaveScripts(scriptsAtHand);
 #endif
         flags = (flags & ~3u) | (car.hasNextEvent ? 1u : 0u) | (car.evaluatorReported ? 2u : 0u);
-        if constexpr (!CoreWide) MoveCoreRest<true>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-        else {
+        {
         CudaSearchInputEvent event = nextEvent; std::uint32_t index = evaluationIndex, bits = flags;   // (copies: what has no address stays in registers)
         MoveCoreRest<true>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
         }
@@ -779,8 +778,7 @@ __global__ __launch_bounds__(CoreBlockSize * nearlist::StepWarps, FOREVERVALIDAT
     };
     const auto load = [&]([[maybe_unused]] bool again = false) {   // (again: some ticks were made after the record was written, which do not count)
         tickIndex = firstTick = its[1];
-        if constexpr (!CoreWide) MoveCoreRest<false>(its, inputCursor, nextEvent, controlState, localBest, velocityHold, evaluationIndex, flags);
-        else {
+        {
             CudaSearchInputEvent event{}; std::uint32_t index = 0u, bits = 0u;
             MoveCoreRest<false>(its, inputCursor, event, controlState, localBest, velocityHold, index, bits);
             nextEvent = event; evaluationIndex = index; flags = bits;
