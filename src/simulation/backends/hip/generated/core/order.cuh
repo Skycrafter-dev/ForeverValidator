@@ -57,7 +57,7 @@ inline long long settled = 0;
 #endif
 // How many contacts were found for the caller's car.
 template <class B> __device__ __forceinline__ auto FoundOf(const B &b, int) -> decltype(b.touches[0]) { return b.touches[threadIdx.x]; }
-template <class B> __device__ __forceinline__ std::uint32_t FoundOf(const B &b, long) { return b.place[threadIdx.x].touches; }
+template <class B> __device__ __forceinline__ std::uint32_t FoundOf(const B &b, long) { return AnyCar ? b.place[threadIdx.x].touches & 0xffffu : b.place[threadIdx.x].touches; }
 constexpr std::uint32_t GoneTag = 1u << 31u;
 
 // Rare: contacts that the sort finds equal but the answer does not. The game's sort keeps no order among them: where they end depends on how all of the car's contacts
