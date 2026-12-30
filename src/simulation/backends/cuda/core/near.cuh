@@ -459,7 +459,7 @@ __device__ __forceinline__ std::uint32_t MostOf(std::uint32_t v) {
 struct Search {
     const CudaPackedSceneHeader *packed;
     const Car &car;
-    const Ground *ground;
+    const Scene &parts;
     Block &b;
     Back *back;
     std::uint32_t lane, before, touches = 0u;
@@ -508,9 +508,7 @@ struct Search {
     // 4. The exact collision.
     template <bool Kinds>
     __device__ __forceinline__ void Exact(std::uint32_t from, std::uint32_t pooled, const Asked &it, const Place &where) {
-        const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
-        const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
-        const auto *materials = cd::SceneSection<std::uint32_t>(packed, packed->materials);
+        const auto *const places = parts.places; const auto *const leaves = parts.leaves; const auto *const materials = parts.materials;
         bool found = false, trigger = false, listed = true, sphere = false;
         Touch touch;
         std::uint32_t whose = 0u, s = 0u, material = 0u;
@@ -527,7 +525,7 @@ struct Search {
             radii = {shape.radius[0], shape.radius[1], shape.radius[2]}; inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
-            const Ground its = cd::ReadScene(ground + surface);
+            const Ground its = cd::ReadScene(parts.ground + surface);
             // (cd::PlaceShapeOnMesh; the box of what is around 0 has its place for its center)
             toMesh = cd::Compose(shapeWorld, place.worldToLocal);
             GmIso4 toUnit = cd::Inverse(toMesh);
@@ -819,8 +817,8 @@ struct Search {
 
 // The same where the cars differ in their shapes. (Out of line: the usual way does not pay for it.)
 template <typename = void>
-__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Ground *ground, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
-    Search search{packed, car, ground, b, back, lane, (1u << lane) - 1u};
+__device__ __noinline__ bool RunKinds(const CudaPackedSceneHeader *packed, const Car &car, const Kind *kinds, const Scene parts, Block &b, Back *back, std::uint32_t lane, std::uint32_t kind, const Mine &mine, bool turn, const GmIso4 &pose, const float (&wheelY)[4], const GmVec3 &lower, const GmVec3 &upper) {
+    Search search{packed, car, parts, b, back, lane, (1u << lane) - 1u};
     search.kinds = kinds;
     search.Publish(mine, pose, wheelY, kind);
     __syncthreads();
