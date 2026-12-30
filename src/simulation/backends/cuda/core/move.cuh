@@ -73,7 +73,7 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
     const auto *base = reinterpret_cast<const char *>(&h);
     const auto &t = h.tuning; const auto &g = t.gearedDrive; const auto &p = start.body.parameters; const auto &v = start.vehicle;
     if (t.wheelForceMode != static_cast<std::uint32_t>(CSceneVehicleCarWheelForceMode_FollowAbsorbWithImpulse) || t.handlingModel != static_cast<std::uint32_t>(CSceneVehicleCarHandlingModel_GearedDrive)) return false;
-    if (h.raceClips.gravityVaries != 0u || h.raceClips.setupCount != 0u || h.forceFields.count != 1u || v.wheels.count != 4u) return false;
+    if (h.forceFields.count != 1u || v.wheels.count != 4u) return false;
     const auto &field = *reinterpret_cast<const CudaForceField *>(base + h.forceFields.offset);
     if (field.type != CudaForceFieldType::Uniform || start.body.dynamicType != static_cast<std::uint32_t>(CHmsDyna::EDynamicType_FullAngularDynamics) || !start.body.maxAngularSpeed.present) return false;
     if (!(g.lateralForceScale >= 0.0f) || !(t.feedback.forceDivisor > 0.0f) || !(t.steering.slewRate > 0.0f) || !(t.visual.wheelSpeedBase >= 1.0e-5f) || !(t.visual.wheelSpeedScale >= 0.0f)) return false;
@@ -174,6 +174,33 @@ inline Drive MakeDrive(const void *configuration, const CudaCandidatePhysicsStat
     static Drive none; Drive d = none;
     if (!MakeDriveInto(*static_cast<const CudaPackedStaticConfigurationHeader *>(configuration), start, d, any)) d.covered = 0u;
     return d;
+}
+// With race clips: for each set of the car's numbers one with each of the bodies that a car may have with it (clips may change the
+// one and leave the other): 'bodies' in a row.
+inline std::vector<Drive> MakeClipDrives(const void *configuration, const CudaCandidatePhysicsState &start, AnyShapes *any, std::uint32_t &bodies) {
+    const auto *first = static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
+    const std::uint32_t setups = std::max(first->raceClips.setupCount, 1u);
+    std::vector<CudaCandidatePhysicsState> cars{start};
+    for (std::uint32_t setup = 0u; setup < first->raceClips.setupCount && setups * (cars.size() + 1u) <= 256u; ++setup) {   // (race_clips::detail::CopyBody, UpdateBody)
+        const auto &h = first[setup];
+        CudaCandidatePhysicsState its = start;
+        its.body.parameters.mass = h.dynaParameters.mass; its.body.parameters.bodyInertiaLike = h.dynaParameters.inverseBodyInertia;
+        its.body.parameters.localCenterOfMass = h.dynaParameters.localCenterOfMass; its.vehicle.gearedDrive.wheelLongitudinalSpan = h.wheelLongitudinalSpan;
+        const auto same = [&](const CudaCandidatePhysicsState &c) {
+            const auto &p = c.body.parameters, &q = its.body.parameters;
+            return std::memcmp(&p.mass, &q.mass, 4u) == 0 && std::memcmp(&p.bodyInertiaLike, &q.bodyInertiaLike, sizeof(GmMat3)) == 0 && std::memcmp(&p.localCenterOfMass, &q.localCenterOfMass, sizeof(GmVec3)) == 0 &&
+                   std::memcmp(&c.vehicle.gearedDrive.wheelLongitudinalSpan, &its.vehicle.gearedDrive.wheelLongitudinalSpan, 4u) == 0;
+        };
+        if (std::none_of(cars.begin(), cars.end(), same)) cars.push_back(its);
+    }
+    bodies = static_cast<std::uint32_t>(cars.size());
+    std::vector<Drive> all;
+    for (std::uint32_t setup = 0u; setup < setups; ++setup) for (CudaCandidatePhysicsState its : cars) {
+        if (first->raceClips.setupCount != 0u) its.vehicle.linearSpeedCap = first[setup].linearSpeedCap;   // (InstallSetup)
+        all.push_back(MakeDrive(first + setup, its, any));
+        if (first[setup].car != first[start.raceClips.setup].car) all.back().covered = 0u;   // (another car's box in the water, its gears ..)
+    }
+    return all;
 }
 
 __device__ __forceinline__ float On(const Stretch &s, float input) {
@@ -385,8 +412,9 @@ __device__ __forceinline__ std::uint32_t LoadFlags(const CSceneVehicleCar::SSimu
 __device__ __forceinline__ void StoreFlags(CSceneVehicleCar::SSimulationWheel::SRealTimeState &r, std::uint32_t w) { __builtin_memcpy(reinterpret_cast<char *>(&r) + offsetof(CSceneVehicleCar::SSimulationWheel::SRealTimeState, contactPresent), &w, 4u); }
 
 // One pass: the forces, then the body's step. false: the car's tick is not one for the core.
+// gravity: the Drive's, or what magnets made of it.
 template <typename State>
-__device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const CudaPackedStaticConfigurationHeader *whole = nullptr) {
+__device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity, const CudaPackedStaticConfigurationHeader *configuration, State &state, CudaCarKept &kept, float dt, bool newTick, const AnyShapes *any = nullptr, const CudaPackedStaticConfigurationHeader *whole = nullptr) {
     if constexpr (!AnyCar) whole = configuration;   // (the wide core: with the water's grid, which may be too large for the constants)
     auto &body = state.body; auto &current = body.current; auto &v = state.vehicle; auto &wheels = v.wheels.values;
     const auto &tuning = configuration->tuning; const auto &drive = tuning.gearedDrive;
@@ -433,7 +461,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
     GmVec3 force, torque;
     {
         const float field = forceScale * car.mass, damping = -configuration->zoneLinearDampingCoefficient * linearDamping;
-        force = {linear.x * damping + (car.gravity.x * field + 0.0f), linear.y * damping + (car.gravity.y * field + 0.0f), damping * linear.z + (field * car.gravity.z + 0.0f)};
+        force = {linear.x * damping + (gravity.x * field + 0.0f), linear.y * damping + (gravity.y * field + 0.0f), damping * linear.z + (field * gravity.z + 0.0f)};
         const float turning = -configuration->zoneAngularDampingCoefficient * angularDamping;
         torque = {angular.x * turning, angular.y * turning, turning * angular.z};
     }
@@ -812,5 +840,24 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const CudaPackedStatic
         current.inverseInertiaWorld = cdyn::detail::Compose(cdyn::detail::Compose(cdyn::detail::Transpose(turned), car.inertia), turned);
     }
     return !strange;
+}
+
+// The same for a car whose numbers race clips change: which of MakeClipDrives' it drives by is looked up as a tick begins ('its': none
+// has just this body, null).
+template <typename State>
+__device__ __noinline__ bool MoveClipCar(const Drive *cars, std::uint32_t bodies, const CudaPackedStaticConfigurationHeader *first, const AnyShapes *any, State &state, CudaCarKept &kept, const Drive *&its, float dt, bool newTick) {
+    const std::uint32_t setup = state.raceClips.setup;
+    if (newTick) {
+        const auto &p = state.body.parameters;
+        const auto same = [](const GmVec3 &a, const GmVec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+        its = nullptr;
+        for (std::uint32_t body = 0u; body < bodies; ++body) {
+            const Drive &car = cars[setup * bodies + body];
+            if (p.mass == car.mass && state.vehicle.linearSpeedCap == car.cap && state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f == car.halfSpan && same(p.localCenterOfMass, car.center) &&
+                same(p.bodyInertiaLike.basisX, car.inertia.basisX) && same(p.bodyInertiaLike.basisY, car.inertia.basisY) && same(p.bodyInertiaLike.basisZ, car.inertia.basisZ)) { its = &car; break; }
+        }
+    }
+    if (its == nullptr) return MoveAnyCar(state, first + setup, kept, dt, newTick);
+    return MoveCar(*its, first[setup].raceClips.gravityVaries != 0u ? state.raceClips.gravity : its->gravity, first + setup, state, kept, dt, newTick, any, first + setup);
 }
 }  // namespace nearlist

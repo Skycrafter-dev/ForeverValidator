@@ -53,6 +53,9 @@ struct CoreArguments {
     // (the wide core's: the conditions, and what they and the programs may read of the search)
     const CudaSearchConditionInstruction *condition;
     std::uint32_t conditionInstructionCount;
+    // With race clips: what the forces need of each of the car's sets of numbers with each of its bodies (nearlist::MakeClipDrives).
+    const nearlist::Drive *clipDrives;
+    std::uint32_t clipBodies;
     double lastImprovementTimeSeconds, lastRestartTimeSeconds, currentTimeSeconds;
     std::uint32_t timelineTickCount;
     std::uint32_t tickDurationMs;
@@ -92,6 +95,7 @@ struct CoreArguments {
     std::uint32_t *taken;
     const std::uint32_t *order;
     std::uint32_t *turns;
+    const std::uint32_t *warps;   // how many of them this round has: the first ones of the order
     std::uint32_t *busy;   // for each warp: it is having its turn
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which

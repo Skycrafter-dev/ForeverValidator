@@ -25,7 +25,7 @@ static_assert(sizeof(Node) == 256u);
 // A shape of the car in the car's space. A wheel's height comes from the candidate.
 struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3], perLeast, axis[9], support[6]; std::uint32_t wheel, material; };  // support: the ellipsoid's reach along n, squared: xx yy zz xy yz zx
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
-struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6]; std::uint32_t shape[8]; };
+struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6], low[3][8], high[3][8]; std::uint32_t shape[8]; };  // low, high: the boxes, x y z (y of a wheel from its height)
 struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
 // What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
 // first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
@@ -135,6 +135,7 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
     for (int i = 0; i < static_cast<int>(count); ++i) {
         const auto &s = shapes[i]; Shape &o = car.shape[i];
         GmVec3 half = s.localBounds.halfExtents;
+        if (!(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
         const bool sphere = s.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
         if (s.traversalOrder != static_cast<std::uint32_t>(i)) return false;
         if (!sphere && !(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
@@ -201,6 +202,10 @@ inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullpt
         if (i < 4) { across = std::max(across, s[0]); around = std::max(around, std::max(s[1], s[2])); }
     }
     for (int i = 0; i < 4; ++i) { car.hot.support[i][0] = across; car.hot.support[i][1] = car.hot.support[i][2] = around; }
+    for (int i = 0; i < 8; ++i) for (int a = 0; a < 3; ++a) {
+        const float half = std::sqrt(car.hot.support[i][a]) * 1.0002f + 0.002f, center = a == 0 ? car.hot.x[i] : a == 1 ? (i < 4 ? 0.0f : car.hot.y[i]) : car.hot.z[i];
+        car.hot.low[a][i] = center - half; car.hot.high[a][i] = center + half;
+    }
     car.reach = reach * 1.0001f; car.flatness = flatness * 1.0001f;
     return true;
 }
