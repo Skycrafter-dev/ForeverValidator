@@ -269,9 +269,11 @@ template<typename Candidate>
 __device__ inline void PrepareStep(
         Candidate &candidate,
         const HipControlTick &tick,
-        const HipPackedStaticConfigurationHeader *first) {
+        const HipPackedStaticConfigurationHeader *first,
+        bool bodyConstantsAreThere = false) {
     transition::PrepareStep(
-            candidate, tick, CarConfiguration(first, candidate));
+            candidate, tick, CarConfiguration(first, candidate),
+            bodyConstantsAreThere);
     if ((tick.actionFlags & HipControlActionResetAtRaceStart) != 0u) {
         candidate.raceClips.raceStarted = 1u;
         candidate.raceClips.raceStartTimeMs = tick.timeMs;

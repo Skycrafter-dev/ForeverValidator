@@ -21,6 +21,14 @@ EXCLUDED = {
 }
 SUFFIXES = {".cu", ".cuh", ".cpp", ".h"}
 HIPIFY_VERSION = "7.2.0"
+# The core's steps of a whole warp (hip_core_adapter.h).
+CORE_WARPS = (
+    ("__ballot_sync", "HipCoreBallot"),
+    ("__any_sync", "HipCoreAny"),
+    ("__shfl_sync", "HipCoreShuffle"),
+    ("__shfl_up_sync", "HipCoreShuffleUp"),
+    ("__shfl_xor_sync", "HipCoreShuffleXor"),
+)
 
 
 def replace_once(source: str, old: str, new: str) -> str:
@@ -97,17 +105,16 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
             '    result.diagnostic = buffer;',
         )
     if source.name == "cuda_search_executor.cu":
-        # the core kernel (cuda/core) is written for warps of 32
-        output = replace_once(
-            output,
-            "#define FOREVERVALIDATOR_SEARCH_CORE 1",
-            "#define FOREVERVALIDATOR_SEARCH_CORE 0",
-        )
+        # the core kernel (core/) is written for warps of 32
+        anchor = '        if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;\n'
+        output = replace_once(output, anchor, anchor +
+            '        if (!HipCoreFitsCard()) return refuse("a card without waves of 32");\n')
         output = replace_once(
             output,
             '#include "simulation/backends/hip/generated/hip_search_executor.h"',
             '#include "simulation/backends/hip/generated/hip_search_executor.h"\n'
-            '#include "simulation/backends/hip/hip_search_arch_adapter.h"',
+            '#include "simulation/backends/hip/hip_search_arch_adapter.h"\n'
+            '#include "simulation/backends/hip/hip_core_adapter.h"',
         )
         output = replace_once(
             output,
@@ -118,6 +125,12 @@ def translate(source: pathlib.Path, hipify: str) -> bytes:
             '        SimulationBlockSize,\n'
             '        SimulationKernelMinimumBlocksPerSm) void SimulateSearchCandidatesKernel(',
         )
+    if source.parent == CUDA / "core":
+        for cuda, hip in CORE_WARPS:
+            output = output.replace(cuda + "(", hip + "(")
+        output = output.replace(
+            "__launch_bounds__(CoreBlockSize, ",
+            "FOREVERVALIDATOR_HIP_SEARCH_LAUNCH_BOUNDS(CoreBlockSize, ")
     output = (
         "// Generated from " + source.relative_to(ROOT).as_posix() +
         " by tools/hipify_backend.py. Do not edit.\n" + output
@@ -146,6 +159,11 @@ def main() -> int:
         for path in CUDA.iterdir()
         if path.suffix in SUFFIXES and path.name not in EXCLUDED
     )
+    sources += sorted(
+        (path, HIP / "core" / path.name.replace("cuda", "hip"))
+        for path in (CUDA / "core").iterdir()
+        if path.suffix in SUFFIXES | {".inc"}
+    )
     for test in (
         "cuda_timeline_executor_tests.cpp",
         "cuda_search_branch_state_tests.cu",
@@ -168,7 +186,7 @@ def main() -> int:
         ))
     differences = []
     expected = {destination for _, destination in sources}
-    for directory in (HIP, ROOT / "tests/generated"):
+    for directory in (HIP, HIP / "core", ROOT / "tests/generated"):
         if directory.is_dir():
             for destination in directory.iterdir():
                 if destination.is_file() and destination not in expected:

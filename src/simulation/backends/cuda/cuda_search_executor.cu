@@ -53,8 +53,7 @@
 #include "simulation/backends/cuda/cuda_stunts.cuh"
 #include "simulation/backends/cuda/cuda_vehicle_transitions.cuh"
 
-// 0: every search runs on the kernels of this file alone (as the HIP backend's
-// do: tools/hipify_backend.py).
+// 0: every search runs on the kernels of this file alone.
 #if !defined(FOREVERVALIDATOR_SEARCH_CORE)
 #define FOREVERVALIDATOR_SEARCH_CORE 1
 #endif

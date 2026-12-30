@@ -22,7 +22,7 @@
 #include "simulation/backends/cuda/cuda_exact_math.cuh"
 namespace nearlist {
 namespace quick {
-#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__)
+#if defined(FOREVERVALIDATOR_CUDA_CODE_ON_PROCESSOR) || !defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
 __device__ __forceinline__ float Root(float value) { return sqrtf(value); }
 __device__ __forceinline__ float Inverse(float value) { return 1.0f / value; }
 #else

@@ -1,0 +1,22 @@
+// Generated from src/simulation/backends/cuda/core/cuda_core_kernel.h by tools/hipify_backend.py. Do not edit.
+// The core kernel of the search (hip_search_core.cu), as the runtime launches it: the same sources as the present search
+// kernel, compiled apart, so that all of the physics can be put into one straight kernel.
+#ifndef FOREVERVALIDATOR_SIMULATION_BACKENDS_HIP_CORE_HIP_CORE_KERNEL_H
+#define FOREVERVALIDATOR_SIMULATION_BACKENDS_HIP_CORE_HIP_CORE_KERNEL_H
+
+#include <hip/hip_runtime.h>
+#include <cstddef>
+
+namespace forevervalidator::simulation {
+
+const void *HipCoreSearchKernel();
+const void *HipCoreWideSearchKernel();   // with conditions and programs, any car
+const void *HipCoreScriptSearchKernel();   // the same for a map with scripts
+// Its constants (CoreConstants), in the order of the launches.
+hipError_t SetHipCoreConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCoreWideConstants(const void *constants, std::size_t bytes);
+hipError_t SetHipCoreScriptConstants(const void *constants, std::size_t bytes);
+
+}  // namespace forevervalidator::simulation
+
+#endif
