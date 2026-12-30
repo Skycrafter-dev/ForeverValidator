@@ -96,7 +96,7 @@ public:
     }
     // Another session has it now.
     bool Begin() {
-        rest.clear(); restAt = 0u;
+        pending.clear(); pendingAt = 0u; rest.clear(); restAt = 0u;
         for (Poll &poll : polls) poll.waits = false;
         Do(cudaMemset(wanted.Get(), 0, sizeof(std::uint32_t)));
         asked = renewals = launches = renewedAt = 0u; exhausted = false;
@@ -118,6 +118,7 @@ public:
 
     // Before a launch: the blocks that cars asked for in the ones that are over. False: something failed, the table is not to be used any more.
     bool Fill() {
+        answered = false;
         for (std::uint32_t k = 0u; k < Polls; ++k) {
             Poll &poll = polls[(nextPoll + k) % Polls];
             if (!poll.waits || cudaEventQuery(poll.done.Get()) != cudaSuccess) continue;
@@ -126,10 +127,11 @@ public:
             ++launches;
             if (poll.cleared == cleared && poll.made > madeKnown) { usedNow[0] = words[1u + nearlist::WantedMost]; usedNow[1] = words[2u + nearlist::WantedMost]; madeKnown = poll.made; again = again || Over(); }
             behind = behind || count >= Behind();
-            if (count == 0u && !again) continue;
+            if (count == 0u && !again && (!full || exhausted)) continue;   // (full: what is asked for already may never come, nobody asks again)
             const std::vector<std::uint32_t> now = AndAhead(words + 1u, std::min(count, nearlist::WantedMost));
             asked += std::min(count, nearlist::WantedMost);
-            Fill(now.data(), static_cast<std::uint32_t>(now.size()));
+            pending.insert(pending.end(), now.begin(), now.end());
+            if (!answered) Answer();
             // No room for more: what is there now may be of places that nobody goes to any more. All goes out, and what the run and the cars at hand want comes in again.
             // Should that be too much as well, it happens again after a few launches: then this search is none for the table.
             if (again && !full) {   // (more than was guessed)
@@ -139,10 +141,11 @@ public:
             }
             if (full && !exhausted) {
                 exhausted = renewals != 0u && launches - renewedAt < 16u; renewedAt = launches; ++renewals;
-                if (!exhausted) Renew(now); else rest.clear();
+                if (!exhausted) Renew(now); else { pending.clear(); rest.clear(); pendingAt = restAt = 0u; }
             } else if (count > nearlist::WantedMost) Forget();
         }
-        if (!rest.empty() && !full && !again) Refill();
+        if (!answered && !pending.empty() && !full && !again) Answer();
+        if (!rest.empty() && pending.empty() && !full && !again) Refill();
         return error == cudaSuccess;
     }
     // After one: what was asked for comes to the host.
@@ -195,7 +198,8 @@ private:
     std::vector<bool> there, reached;
     std::vector<GmVec3> run;   // the baseline's places, close to each other
     std::vector<std::uint32_t> rest; std::size_t restAt = 0u;   // blocks round the run that a table made anew in a batch does not have yet (Refill)
-    bool full = false, exhausted = false;
+    std::vector<std::uint32_t> pending; std::size_t pendingAt = 0u;   // asked for by cars, and not made yet (Answer)
+    bool full = false, exhausted = false, answered = false;   // answered: before this launch
     bool behind = false;
     std::function<bool()> pause;   // (Fill of a run)
     std::uint32_t cleared = 0u;
@@ -248,8 +252,18 @@ private:
     // launch ('Refill'), because all of them would hold the card for up to 0.3 s. Who comes to one that is not there yet asks for it.
     void Renew(const std::vector<std::uint32_t> &now) {
         Clear();
-        Fill(now.data(), static_cast<std::uint32_t>(now.size()));
+        pending = now; pendingAt = 0u;
         rest = RunPlaces(); restAt = 0u;
+        Answer();
+    }
+    // What cars asked for: four fillings before a launch, some 28 ms of the card, and the rest before the next ones (thousands of cars that
+    // come to new ground together ask for so much that all of it took up to 0.8 s).
+    void Answer() {
+        answered = true;
+        std::vector<std::uint32_t> places;
+        while (pendingAt < pending.size() && places.size() < 4u * Batch) { const std::uint32_t at = pending[pendingAt++]; if (at < there.size() && !there[at] && !plan.Rim(at)) places.push_back(at); }
+        if (pendingAt == pending.size()) { pending.clear(); pendingAt = 0u; }
+        Fill(places.data(), static_cast<std::uint32_t>(places.size()));
     }
     // Two fillings, some 14 ms of the card.
     void Refill() {
