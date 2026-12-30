@@ -199,8 +199,14 @@ bool BuildTwinWorldPacks(const TwinWorldSource &src, TwinWorldPacks *out, std::s
         return false;
     }
     if (out->race.moreSlots && (!out->clipCars.empty() || out->clips.blocks != nullptr || scripts != nullptr)) {
-        if (diag) *diag = "twin race map: more than " + std::to_string(tw::race::kMaxSlots - 1u) + " checkpoints on a map with clips, moving blocks or scripts";
-        return false;
+        const bool oneSetup = out->clips.carCount == 1u && out->clips.clipCount == 0u && out->clips.groupCount == 0u &&
+                              out->clips.blocks == nullptr && scripts == nullptr;   // (a car of another environment)
+        const std::uint32_t most = oneSetup ? tw::race::kMaxSlotsWithSetup : tw::race::kMaxSlots;
+        if (out->race.requiredCps + 1u > most) {
+            if (diag) *diag = "twin race map: more than " + std::to_string(most - 1u) + " checkpoints on a map with " +
+                              (oneSetup ? "a car of another environment" : "clips, moving blocks or scripts");
+            return false;
+        }
     }
     out->spawnIsos.resize(out->view.spawns.size());
     for (std::size_t i = 0; i < out->view.spawns.size(); ++i)

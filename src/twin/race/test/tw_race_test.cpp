@@ -198,6 +198,17 @@ void TestAcceptedCheckpointJournal() {
         CHECK(s.laps == lap && (s.raceCompleted != 0u) == (lap == 2u), "lap %u of a map with 223 checkpoints", lap);
     }
 
+    // ... with the car of another environment 159, and what its clips' state says stays.
+    MapFixture other(159u, 2u);
+    other.map.moreSlots = true;
+    s = RaceState();
+    std::memset(&s.raceClips, 0, sizeof s.raceClips);
+    s.raceClips.raceStarted = 1u;
+    for (std::uint32_t i = 159u; i-- > 0u;) CHECK(Contact(other.map, s, i) == 1u && Contact(other.map, s, i) == 0u, "checkpoint %u of 159", i);
+    CHECK(s.raceClips.setup == 0u && s.raceClips.lastClip == 0u && s.raceClips.waited == 0u && s.raceClips.blockTicks == 0u, "the setup with 159 checkpoints");
+    CHECK(Contact(other.map, s, other.Finish()) == 1u && s.laps == 1u && s.raceClips.raceStarted == 1u && s.raceClips.setup == 0u, "a lap of 159 checkpoints");
+    CHECK(Contact(other.map, s, 100u) == 1u && s.lapCpCount == 1u, "checkpoint 100 in the second lap");
+
     // Shortcut finish bypasses the slot test but is journaled.
     MapFixture sc(0u, 1u);
     sc.map.shortcutMode = true;

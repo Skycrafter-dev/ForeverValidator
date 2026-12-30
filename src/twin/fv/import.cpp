@@ -115,7 +115,8 @@ bool ImportFvClone(const forevervalidator::experimental::twin::TwinWorld &world,
     }
     RaceClipProgress progress = vehicle.raceClips;
     progress.setup = static_cast<std::uint32_t>(setup);
-    tw::model::SetProgress(packs->clips, out->raceClips, progress);
+    // (moreSlots: one setup and no clips, the slots are there)
+    if (!packs->race.moreSlots) tw::model::SetProgress(packs->clips, out->raceClips, progress);
     if (body != setup) {
         out->raceClips.oldSetup = static_cast<std::uint16_t>(body);
         out->groundedPrev = static_cast<std::uint8_t>(out->groundedPrev | tw::model::kOldFeedback);

@@ -165,7 +165,7 @@ inline TwGoldenError ImportGolden(Find &&find, const TwGoldenContext &ctx, TwinS
                 std::uint32_t more[sizeof(RaceClipState) / 4u] = {};
                 for (std::uint32_t k = f.count; k < g.count; ++k) {
                     if (g.words[k] != 0u && k - f.count >= sizeof more / 4u) return fail(TwGoldenStatus::HighSlots, f.golden);
-                    if (k - f.count < sizeof more / 4u) more[k - f.count] = g.words[k];
+                    if (k - f.count < sizeof more / 4u) more[(k - f.count + 1u) % (sizeof more / 4u)] = g.words[k];   // race::MoreSlotPlace
                 }
                 std::memcpy(&out->raceClips, more, sizeof more);
             } else {
@@ -265,7 +265,12 @@ inline void ExportGolden(const TwinState &s, const TwGoldenContext &ctx, Put &&p
         }
         case TwCodec::SLOTS:
             for (int k = 0; k < 8; ++k) w[k] = k < f.count ? detail::LoadElement(s, f, k) : 0u;
-            if (ctx.requiredCps + 1u > 32u * static_cast<std::uint32_t>(f.count)) std::memcpy(w + f.count, &s.raceClips, sizeof s.raceClips);
+            if (ctx.requiredCps + 1u > 32u * static_cast<std::uint32_t>(f.count)) {
+                constexpr std::uint32_t words = sizeof(RaceClipState) / 4u;
+                std::uint32_t more[words];
+                std::memcpy(more, &s.raceClips, sizeof more);
+                for (std::uint32_t k = 0u; k < words; ++k) w[f.count + k] = more[(k + 1u) % words];
+            }
             put(f.golden, w, 8u);
             break;
         case TwCodec::FINLO: {

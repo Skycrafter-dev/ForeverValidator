@@ -50,7 +50,8 @@ struct WorldCompileInputs {
 // non-mesh collision surfaces in target groups 1/3/4, group-3 static records
 // (board 20 §2.2), race triggers outside group 1, checkpoint identities on
 // non-trigger actors, mesh octrees that do not hold each triangle once, and
-// the race-map limits (TwRaceMapValid: <= 63 checkpoints, 223 without clips, moving blocks and scripts).
+// the race-map limits (TwRaceMapValid: <= 63 checkpoints; without clips, moving blocks and scripts 223, or
+// 159 with a car of another environment).
 bool CompileWorldPack(const WorldCompileInputs &in, tw::world::WorldPack *out, std::string *diag);
 
 // Limits for BuildCudaHostScene when the scene feeds the twin. FV's defaults

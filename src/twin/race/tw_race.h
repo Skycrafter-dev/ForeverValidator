@@ -95,9 +95,12 @@ constexpr std::uint16_t kNoSlot = 0xFFFFu;
 constexpr std::uint16_t kNoSpawn = 0xFFFFu;
 constexpr std::uint32_t kMaxSlots = 64u;  // cpSlots is a u64 bitset: requiredCps + 1 <= 64
 // A map with more, and without clips, moving blocks and scripts, keeps the further slots where TwinState::raceClips is
-// (which such a map never reads or writes): TwRaceMap::moreSlots.
+// (which such a map never reads or writes): TwRaceMap::moreSlots. Its words 1, 2 and 3 first: with the car of another
+// environment such a map has a single setup, and reads and writes words 0 (setup) and 4 (raceStarted) of it alone.
 constexpr std::uint32_t kMoreSlotWords = sizeof(model::RaceClipState) / 4u;
 constexpr std::uint32_t kMaxSlotsWithMore = kMaxSlots + 32u * kMoreSlotWords;
+constexpr std::uint32_t kMaxSlotsWithSetup = kMaxSlots + 32u * 3u;
+TW_HD inline std::uint32_t MoreSlotPlace(std::uint32_t word) { return (word + 1u) % kMoreSlotWords; }
 
 struct TwTrigger {             // one per race-trigger corpus, in FV installation order (= trigger id)
     std::uint8_t role;         // kRole*
@@ -322,7 +325,7 @@ TW_HD inline void SetSlot(TwinState &s, std::uint32_t slot) { s.cpSlots[(slot >>
 TW_HD inline std::uint32_t MoreSlotWord(const TwinState &s, std::uint32_t word) {
     std::uint32_t more[kMoreSlotWords];
     std::memcpy(more, &s.raceClips, sizeof more);
-    return word < kMoreSlotWords ? more[word] : 0u;
+    return word < kMoreSlotWords ? more[MoreSlotPlace(word)] : 0u;
 }
 TW_HD inline bool SlotPassed(const TwRaceMap &m, const TwinState &s, std::uint32_t slot) {
     if (!m.moreSlots || slot < kMaxSlots) return SlotPassed(s, slot);
@@ -332,7 +335,7 @@ TW_HD inline void SetSlot(const TwRaceMap &m, TwinState &s, std::uint32_t slot) 
     if (!m.moreSlots || slot < kMaxSlots) return SetSlot(s, slot);
     std::uint32_t more[kMoreSlotWords];
     std::memcpy(more, &s.raceClips, sizeof more);
-    more[((slot - kMaxSlots) >> 5) % kMoreSlotWords] |= 1u << (slot & 31u);
+    more[MoreSlotPlace((slot - kMaxSlots) >> 5)] |= 1u << (slot & 31u);
     std::memcpy(&s.raceClips, more, sizeof more);
 }
 
@@ -405,7 +408,12 @@ TW_HD inline void OnFinishLine(const TwRaceMap &m, TwinState &s, TwRaceEvents &e
         return;
     }
     s.cpSlots[0] = s.cpSlots[1] = 0u;  // ResetCheckpointSlots: new lap
-    if (m.moreSlots) std::memset(&s.raceClips, 0, sizeof s.raceClips);
+    if (m.moreSlots) {
+        std::uint32_t more[kMoreSlotWords];
+        std::memcpy(more, &s.raceClips, sizeof more);
+        for (std::uint32_t w = 0u; w < (m.requiredCps + 1u > kMaxSlotsWithSetup ? kMoreSlotWords : 3u); ++w) more[MoreSlotPlace(w)] = 0u;
+        std::memcpy(&s.raceClips, more, sizeof more);
+    }
     s.lapCpCount = 0u;
 }
 
