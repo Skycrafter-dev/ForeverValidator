@@ -7080,7 +7080,11 @@ struct SearchAhead {
     // Batches of one size, one after the other, before any is run ahead: a
     // caller that tries sizes out measures each for itself.
     static constexpr std::uint32_t SettledAfter = 8u;
+#if defined(FOREVERVALIDATOR_SEARCH_AHEAD_MILLISECONDS)   // (the processor's stand-in, for which a second is nothing)
+    static constexpr double LongestMilliseconds = FOREVERVALIDATOR_SEARCH_AHEAD_MILLISECONDS;
+#else
     static constexpr double LongestMilliseconds = 1200.0;
+#endif
     static constexpr double LeastGain = 1.08;
 
     // The run at hand: attempts first.. in slots 0..slots-1.
