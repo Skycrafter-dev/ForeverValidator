@@ -496,6 +496,9 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     [[maybe_unused]] CheckpointProgressBefore progressBefore{};   // (with scripts, which may take checkpoints too: before the tick)
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
+    // (a program, a condition, a history or the stunts may read all of a car; the other targets only its place and its race)
+    const bool judgesAll = CoreWide && !CoreScripted && (windowCount != 0u || a.conditionInstructionCount != 0u || kind == CudaSearchEvaluatorKind::Scripted || a.evaluator->previousValueCount != 0u ||
+                                                         a.temporalWords != nullptr || a.stunts);
 
     const auto stateBool = [&](const std::uint32_t *of, std::size_t offset) { return (of[offset / 4u] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     [[maybe_unused]] constexpr std::uint32_t FlagsAt = BestAt + ResumeWords<DeviceSample>() + ResumeWords<experimental::VelocityHold>() + 1u;
@@ -577,17 +580,17 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             car.targetDone = (flags & 4u) != 0u;
             windowsMet = flags >> 8u & 0xffffu;
         }
-        if (!CoreScripted && (CoreWide || kind == CudaSearchEvaluatorKind::Distance)) {
-            // (the plain core's distance looks at the car's place, the race and the car's kind only: the race and all behind it)
-            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, From = CoreWide ? 0u : Race, After = Race + sizeof judged.race / 4u;
+        if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) {
+            // (a distance looks at the car's place, the race and the car's kind only: the race and all behind it)
+            constexpr std::uint32_t Race = offsetof(CudaCandidatePhysicsState, race) / 4u, After = Race + sizeof judged.race / 4u;
 #if defined(CORE_SAYS_SAMPLES)
             std::memset(static_cast<void *>(&judged), 0xe7, sizeof judged);
 #endif
             auto *const to = reinterpret_cast<std::uint32_t *>(&judged);
-            if constexpr (CoreWide) {
+            if (judgesAll) {
                 cuda::race::LoadWords(words, to, StateWords);
             } else {
-                cuda::race::LoadWords(race + 2u + From, to + From, After - From);
+                cuda::race::LoadWords(race + 2u + Race, to + Race, After - Race);
                 cuda::race::LoadWords(rest + 2u + After, to + After, StateWords - After);
             }
         }
@@ -782,7 +785,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     EndTickWithClips(whole, state, judged.body.temporary.rotation, car.raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
-                if constexpr (!CoreScripted) CopyJudged(state, judged);
+                if (!CoreScripted && (judgesAll || kind == CudaSearchEvaluatorKind::Distance)) CopyJudged(state, judged);
                 const std::uint64_t iteration = a.firstCandidateId + slot + 1u;
                 experimental::TemporalHistory *const history = a.temporalWords != nullptr ? HistoryOf(a, slot) : nullptr;
                 if (history != nullptr) {
