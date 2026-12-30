@@ -787,9 +787,10 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
                 if (spinning) twist({bx.x * spin.y, bx.y * spin.y, bx.z * spin.y});
                 // ApplyDirtSlide
                 if (slide.drags) push({-0.1f * speed.x, -0.1f * speed.y, -0.1f * speed.z});
-                if (slide.pushes) {
-#pragma unroll 1
-                    for (std::uint32_t w = 0u; w < 4u; ++w) if ((slips >> w & 1u) != 0u) pushTurning(dirtPush[w >> 1u], dirtTurn[w]);
+                if (slide.pushes) {   // (all of them are asked for before the first is needed)
+                    const GmVec3 front = dirtPush[0], rear = dirtPush[1], turns[4] = {dirtTurn[0], dirtTurn[1], dirtTurn[2], dirtTurn[3]};
+#pragma unroll
+                    for (std::uint32_t w = 0u; w < 4u; ++w) if ((slips >> w & 1u) != 0u) pushTurning(w < 2u ? front : rear, turns[w]);
                 }
             }
             push({side.x * wanted, side.y * wanted, side.z * wanted});
@@ -911,7 +912,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
     if (ground) {   // it only remembers
         v.airControl.memoryTick = tick; v.airControl.memoryAngular = turn;
         static_assert(EPlugSurfaceMaterialId_Concrete == 0);
-        if ((touched & 0x640000c0u) != 0u) { TouchTurbo(state, configuration, tick); boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive; }
+        if ((touched & 0x64000080u) != 0u) { TouchTurbo(state, configuration, tick); boosted = v.turbo.type != CSceneVehicleCar::ETurboType_Inactive; }
     } else {
         GmVec3 twisting = {-turn.x, -turn.y, -turn.z};
         if (v.airControl.refreshMemory) {
@@ -986,6 +987,32 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         current.inverseInertiaWorld = inertia;
     }
     return !strange;
+}
+
+// The car's sets of numbers with race clips in the constant memory: where they are, in bytes from the core's Drive on.
+struct ClipCars { std::uint32_t headers, stride, table, bodies; };   // (table: for each set and body where its Drive is, 0: none; 0: there are none)
+// Which of them a car has for the tick: its header, its Drive and its Answer, in the same bytes. Drive 0: none is just this one (MoveCar goes the general
+// way then, the Drive there says so); answer 0: the forces may change the body yet.
+struct ClipCar { std::uint32_t header, drive, answer; };
+template <typename State>
+__device__ __forceinline__ ClipCar FindClipCar(const char *base, const ClipCars &cars, const State &state) {
+    const std::uint32_t setup = state.raceClips.setup, *const table = reinterpret_cast<const std::uint32_t *>(base + cars.table) + setup * cars.bodies;
+    const auto &p = state.body.parameters; const auto &later = state.body.physicalParameters;
+    ClipCar r{cars.headers + setup * cars.stride, 0u, 0u};
+    // (all that it is compared with is asked for at once)
+    const float mass = p.mass, cap = state.vehicle.linearSpeedCap, half = state.vehicle.gearedDrive.wheelLongitudinalSpan * 0.5f, damping = later.physicalResponseCoefA, massLater = later.mass;
+    const GmVec3 center = p.localCenterOfMass, centerLater = later.localCenterOfMass; const GmMat3 inertia = p.bodyInertiaLike, inertiaLater = later.impulseInertia;
+    const auto same = [](const GmVec3 &a, const GmVec3 &b) { return (a.x == b.x) & (a.y == b.y) & (a.z == b.z); };
+    const auto alike = [&](const GmMat3 &a, const GmMat3 &b) { return same(a.basisX, b.basisX) & same(a.basisY, b.basisY) & same(a.basisZ, b.basisZ); };
+    const bool stays = (mass == massLater) & same(center, centerLater) & alike(inertia, inertiaLater);
+#pragma unroll 1
+    for (std::uint32_t body = 0u; body < cars.bodies; ++body) {
+        const std::uint32_t at = table[body];
+        const Drive &car = *reinterpret_cast<const Drive *>(base + at);
+        if ((at != 0u) & (mass == car.mass) & (damping == car.turnDamping) & (cap == car.cap) & (half == car.halfSpan) & same(center, car.center) & alike(inertia, car.inertia)) { r.drive = at; break; }
+    }
+    if (r.drive != 0u && stays) r.answer = r.drive + static_cast<std::uint32_t>(offsetof(Drive, answer));
+    return r;
 }
 
 // The same for a car whose numbers race clips change: which of MakeClipDrives' it drives by is looked up as a tick begins ('its': none

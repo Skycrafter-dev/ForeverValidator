@@ -33,12 +33,22 @@ struct NearMemory {
     const nl::AnyShapes *any = nullptr;   // (of the wide core, as the next: the configuration with all of its tables)
     const CudaPackedStaticConfigurationHeader *whole = nullptr;
     const nl::Kind *kinds = nullptr;   // (null: the car has the same shapes in all of its sets of numbers)
+    nl::ClipCars clips{};              // (with race clips: the sets of numbers in the constant memory)
 };
 
 struct NoLook {
     static constexpr bool Looks = false;
     __device__ __forceinline__ void operator()(const CudaCandidatePhysicsState &) const {}
 };
+
+#if defined(FOREVERVALIDATOR_CORE_WIDE) && !defined(FOREVERVALIDATOR_CORE_SCRIPTED)
+// A car whose numbers are worked out from what it has now.
+template <typename State>
+__device__ __noinline__ bool RespondAnyhow(const CudaPackedSceneHeader *scene, const CudaPackedStaticConfigurationHeader &numbers, State &state, nl::Touches &touches, CudaCarKept &kept) {
+    const nl::Answer its = nl::AnswerOf(numbers, state.body.parameters, exact::Divide(1.0f, state.body.parameters.mass));
+    return nl::RespondTogether(scene, its, state, touches, kept);
+}
+#endif
 
 template <typename Sums>
 struct Lane {
@@ -54,6 +64,7 @@ struct Lane {
     const nl::Drive *clipDrives = nullptr;
     std::uint32_t clipBodies = 0u;
     const nl::Drive *itsDrive = nullptr;   // (for the tick)
+    nl::ClipCar itsClips{};                // (the same if they are in the constant memory: NearMemory::clips)
 #endif
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
     ScriptRun scripts;
@@ -201,8 +212,19 @@ struct Lane {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const bool moved = !goes || nl::MoveAnyCar(state, Numbers(scripts), kept, step, first != 0u);
 #elif defined(FOREVERVALIDATOR_CORE_WIDE)
+            const nl::ClipCars &clips = memory.clips;
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            const std::uint32_t usual = static_cast<std::uint32_t>(reinterpret_cast<const char *>(configuration) - base);
+            if (clips.table != 0u) {
+                if (goes && first != 0u) itsClips = nl::FindClipCar(base, clips, state);
+            }
+            const std::uint32_t at = clips.table != 0u ? itsClips.drive : 0u, header = clips.table != 0u ? itsClips.header : usual;
+            const nl::Drive &its = *reinterpret_cast<const nl::Drive *>(base + at);
+            const auto *const numbers = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(base + header);
+            GmVec3 gravity = its.gravity;
+            if (clips.table != 0u && numbers->raceClips.gravityVaries != 0u) gravity = state.raceClips.gravity;
             const bool moved = clipDrives != nullptr ? !goes || nl::MoveClipCar(clipDrives, clipBodies, memory.whole, memory.any, state, kept, itsDrive, step, first != 0u)
-                                                     : nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, memory.any, memory.whole, goes);
+                                                     : nl::MoveCar(its, gravity, numbers, state, kept, step, first != 0u, memory.any, clips.table != 0u ? memory.whole + state.raceClips.setup : memory.whole, goes);
 #else
             const bool moved = nl::MoveCar(drive, drive.gravity, configuration, state, kept, step, first != 0u, nullptr, nullptr, goes);
 #endif
@@ -248,8 +270,14 @@ struct Lane {
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_SCRIPTED)
             const nl::Answer its = nl::AnswerOf(*Numbers(scripts), body.parameters, exact::Divide(1.0f, body.parameters.mass));
-#else   // (race clips change the car's numbers: from the car as it is)
-            const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
+#else   // (race clips change the car's numbers: from the car as it is, unless what is at hand is surely that)
+            const char *const base = reinterpret_cast<const char *>(&drive);
+            const bool clips = clipDrives != nullptr || memory.clips.table != 0u, known = !clips || (memory.clips.table != 0u && itsClips.answer != 0u);
+            const nl::Answer &its = *reinterpret_cast<const nl::Answer *>(base + (clips ? itsClips.answer : static_cast<std::uint32_t>(reinterpret_cast<const char *>(&answer) - base)));
+            if (!known) {
+                if (!RespondAnyhow(scene, *Own(configuration), state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
+                else if (finishes != 0u && triggers.Touched() && triggers.Race().progress.raceCompleted) { left = 0u; has = 0u; why = EventHere; }
+            } else
 #endif
             if (!nl::RespondTogether(scene, its, state, touches, kept)) { left = 0u; has = 0u; why = ResponseLeaves; }
             // (a finish: the present kernel keeps what its refinement needs)

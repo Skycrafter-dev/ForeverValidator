@@ -7417,6 +7417,8 @@ struct CudaSearchExecutor::Impl {
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
         std::vector<nearlist::Drive> drives;
         if (clips) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState, any, coreBodies);
+        if (clips && !coreScripted) FillClipCars(*coreConstants, car.data(), drives, coreBodies);
+        if (coreConstants->clipCars.table != 0u) drives.clear();
         coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;

@@ -25,8 +25,13 @@ struct CoreConstants {
     alignas(16) nearlist::Answer answer;
     alignas(16) nearlist::Drive drive;
     static constexpr std::size_t Room = 48u * 1024u;   // (a Stadium map's takes 5 to 8 KB without the texture)
-    alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+    static constexpr std::size_t ClipRoom = 50u * 1024u;
+    union {
+        alignas(16) unsigned char configuration[Room];   // CudaPackedStaticConfigurationHeader and its tables (CoreConfiguration; for the wide core those that have room)
+        alignas(16) unsigned char clips[ClipRoom];       // with race clips in its place: the car's sets of numbers (FillClipCars)
+    };
     alignas(16) nearlist::AnyShapes any;             // (the wide core reads it)
+    nearlist::ClipCars clipCars;                     // where they are, from 'drive' on
 };
 static_assert(sizeof(CoreConstants) <= 65536u);
 
@@ -48,6 +53,37 @@ inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &by
         texture.stride = 0u;
         std::memcpy(at + own, &header, sizeof header);
     }
+}
+
+// Puts the sets of numbers that race clips give the car (setups headers, and their Drives with each of 'bodies' bodies) into the constant memory,
+// each different one once: a car reads its own there by an index. Without room for them they stay in the card's memory (clipCars.table 0).
+inline void FillClipCars(CoreConstants &to, const void *headers, const std::vector<nearlist::Drive> &drives, std::uint32_t bodies) {
+    using Header = CudaPackedStaticConfigurationHeader;
+    to.clipCars = {};
+    const std::size_t setups = drives.size() / std::max(bodies, 1u), stride = (sizeof(Header) + 15u) / 16u * 16u;
+    const std::size_t table = setups * stride, first = (table + drives.size() * sizeof(std::uint32_t) + 15u) / 16u * 16u;
+    if (drives.empty() || first > CoreConstants::ClipRoom) return;
+    const std::size_t base = reinterpret_cast<const unsigned char *>(to.clips) - reinterpret_cast<const unsigned char *>(&to.drive);
+    std::vector<unsigned char> bytes(CoreConstants::ClipRoom);
+    std::size_t end = first;
+    for (std::size_t i = 0u; i < drives.size(); ++i) {
+        std::uint32_t at = 0u;   // (0: the present way)
+        if (drives[i].covered != 0u) {
+            std::size_t k = first;
+            while (k < end && std::memcmp(&bytes[k], &drives[i], sizeof drives[i]) != 0) k += sizeof(nearlist::Drive);
+            if (k == end) {
+                end += sizeof(nearlist::Drive);
+                if (end > bytes.size()) return;
+                std::memcpy(&bytes[k], &drives[i], sizeof drives[i]);
+            }
+            at = static_cast<std::uint32_t>(base + k);
+        }
+        std::memcpy(&bytes[table + i * sizeof at], &at, sizeof at);
+    }
+    for (std::size_t i = 0u; i < setups; ++i) std::memcpy(&bytes[i * stride], static_cast<const Header *>(headers) + i, sizeof(Header));   // (what they say of their tables is not true there)
+    std::memcpy(to.clips, bytes.data(), bytes.size());
+    to.clipCars = {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(stride), static_cast<std::uint32_t>(base + table), bodies};
+    std::memset(static_cast<void *>(&to.drive), 0, sizeof to.drive); to.drive.waterNear = -INFINITY;   // (covered 0: a car that has none of them)
 }
 
 // How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
