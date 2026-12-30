@@ -21,8 +21,9 @@ namespace cdyn = forevervalidator::simulation::cuda::dynamics;
 
 // What of the car's configuration is worth another form: made by the host, the same for all cars of a search, in constant memory.
 struct Stretch { float position, span, inverse, value, next; };   // span and inverse 0: the value all along
-struct SpeedRow { Stretch grip, steer, slipping, gear[2]; float slowDown, unused; };
+struct SpeedRow { Stretch grip, steer, slipping, gear[2], slowDown; };
 struct SmallCurve { float bounds[6], unused[2]; Stretch at[7]; };
+struct LongCurve { float bounds[15], unused; Stretch at[16]; };   // (other cars' than Stadium's: the wide core)
 // Four numbers that are used together: one load from the constant memory (this card's arithmetic takes none from there itself).
 struct alignas(16) Four { float x, y, z, w; };
 __device__ __forceinline__ Four All(const Four &f) {
@@ -67,6 +68,7 @@ struct Drive {
     std::uint64_t fakeAt;               // the texture's address (CoreConfiguration)
     float turnDamping; std::uint32_t settled;   // (settled: RefreshBodyParameters changes nothing but the two scales)
     std::uint32_t covered;              // 0: such a car is not driven here
+    LongCurve longSide, longAir;        // (sideSlow and airZScale where those are too short: AnyShapes::curves 8 and 16)
 };
 
 inline bool MakeStretch(const CudaPackedStaticConfigurationHeader &h, CudaTuningCurveId id, std::vector<float> &bounds, std::vector<Stretch> &at) {
@@ -96,6 +98,13 @@ inline bool MakeSmall(const CudaPackedStaticConfigurationHeader &h, CudaTuningCu
     if (!MakeStretch(h, id, bounds, at) || bounds.size() > most) return false;
     for (std::size_t i = 0u; i < 6u; ++i) to.bounds[i] = i < bounds.size() ? bounds[i] : INFINITY;
     for (std::size_t i = 0u; i < 7u; ++i) to.at[i] = i < at.size() ? at[i] : at.back();
+    return true;
+}
+inline bool MakeLong(const CudaPackedStaticConfigurationHeader &h, CudaTuningCurveId id, LongCurve &to) {
+    std::vector<float> bounds; std::vector<Stretch> at;
+    if (!MakeStretch(h, id, bounds, at) || bounds.size() > 15u) return false;
+    for (std::size_t i = 0u; i < 15u; ++i) to.bounds[i] = i < bounds.size() ? bounds[i] : INFINITY;
+    for (std::size_t i = 0u; i < 16u; ++i) to.at[i] = i < at.size() ? at[i] : at.back();
     return true;
 }
 inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const CudaCandidatePhysicsState &start, Drive &d, AnyShapes *any) {
@@ -145,18 +154,15 @@ inline bool MakeDriveInto(const CudaPackedStaticConfigurationHeader &h, const Cu
             for (const float b : bounds[c]) below += std::lower_bound(all.begin(), all.end(), b) - all.begin() < static_cast<std::ptrdiff_t>(r) ? 1u : 0u;
             s[c] = at[c][below];
         }
-        if (s[5].span != 0.0f) {   // (the Stadium car's has steps)
-            if (any == nullptr) return false;
-            any->curves |= 1u;
-        }
-        d.speeds[r] = {s[0], s[1], s[2], {s[3], s[4]}, s[5].value, 0.0f};
+        if (s[5].span != 0.0f && any == nullptr) return false;   // (the Stadium car's has steps)
+        d.speeds[r] = {s[0], s[1], s[2], {s[3], s[4]}, s[5]};
     }
     if (!MakeSmall(h, CudaTuningCurveId::SuspensionDamperAbsorbModulation, d.damper, 4u) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverLateralFromSpeedRatio, d.rollover, 5u) || !MakeSmall(h, CudaTuningCurveId::BurnoutRolloverFromSpeed, d.burnout)) return false;
-    if (!MakeSmall(h, CudaTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow)) { if (any == nullptr) return false; any->curves |= 2u; }
+    if (!MakeSmall(h, CudaTuningCurveId::LateralContactSlowDownFromSpeed, d.sideSlow)) { if (any == nullptr) return false; any->curves |= MakeLong(h, CudaTuningCurveId::LateralContactSlowDownFromSpeed, d.longSide) ? 8u : 2u; }
     SmallCurve air;
     if (MakeSmall(h, CudaTuningCurveId::AirControlZScale, air) && !std::isfinite(air.bounds[0])) d.airZScale = air.at[0].value;
     else if (any == nullptr) return false;
-    else any->curves |= 4u;
+    else any->curves |= MakeLong(h, CudaTuningCurveId::AirControlZScale, d.longAir) ? 16u : 4u;
     const auto *values = reinterpret_cast<const float *>(base + h.transmissionValues.offset);
     const auto fill = [&](CudaTransmissionArrayId id, float *to) { const auto &a = g.transmissionArrays[static_cast<std::size_t>(id)]; for (std::uint32_t i = 0u; i < 8u; ++i) to[i] = i < a.valueCount ? values[a.firstValue + i] : 0.0f; };
     fill(CudaTransmissionArrayId::GearSpeedRatio, d.ratio); fill(CudaTransmissionArrayId::UpshiftThreshold, d.up); fill(CudaTransmissionArrayId::DownshiftThreshold, d.down);
@@ -264,6 +270,13 @@ __device__ __forceinline__ float On(const SmallCurve &curve, float input) {
 #pragma unroll
     for (std::uint32_t i = 0u; i < Bounds; ++i) at = input > curve.bounds[i] ? (i + 1u) * static_cast<std::uint32_t>(sizeof(Stretch)) : at;
     return On(*reinterpret_cast<const Stretch *>(reinterpret_cast<const char *>(curve.at) + at), input);
+}
+
+__device__ __forceinline__ float On(const LongCurve &curve, float input) {
+    std::uint32_t at = 0u;
+#pragma unroll
+    for (std::uint32_t step = 8u; step != 0u; step >>= 1u) at += input > curve.bounds[at + step - 1u] ? step : 0u;
+    return On(curve.at[at], input);
 }
 
 // A curve too long for these (the wide core).
@@ -647,7 +660,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         if ((last <= tick) & (tick - last < tuning.slipResponse.lateralSlowDownTickWindow)) {
             const float length = quick::Root(fmaxf((speed.y * speed.y + speed.x * speed.x) + speed.z * speed.z, 1.0e-20f));
             if (Epsilon < length) {
-                const float inverse = quick::Inverse(length), scale = -(AnyCar && (any->curves & 2u) != 0u ? AnyCurve(whole, CudaTuningCurveId::LateralContactSlowDownFromSpeed, length * 3.6f) : On<6u>(car.sideSlow, length * 3.6f));
+                const float inverse = quick::Inverse(length), scale = -(AnyCar && (any->curves & 10u) != 0u ? ((any->curves & 8u) != 0u ? On(car.longSide, length * 3.6f) : AnyCurve(whole, CudaTuningCurveId::LateralContactSlowDownFromSpeed, length * 3.6f)) : On<6u>(car.sideSlow, length * 3.6f));
                 push({scale * (speed.x * inverse), speed.y * inverse * scale, scale * (inverse * speed.z)});
             }
         }
@@ -868,7 +881,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
         const float slippingPull = slipping4.z * On(bySpeed.slipping, kmh), gearPull = On(reverse ? bySpeed.gear[1] : bySpeed.gear[0], kmh);
         const float drawn = (1.0f - mix) * slippingPull + gearPull * mix, blended = engineState == CSceneVehicleCarEngineControlState_GearShift ? 0.0f : drawn;
         const float boost = gearPull * v.turbo.impulseScale, turbo = boosted ? boost : 0.0f;
-        const float slowdown = steers.z * fabsf(steering) * (AnyCar && (any->curves & 1u) != 0u ? AnyCurve(whole, CudaTuningCurveId::SteerSlowDownFromSpeed, kmh) : bySpeed.slowDown) * (reverse ? -1.0f : 1.0f);
+        const float slowdown = steers.z * fabsf(steering) * (AnyCar ? On(bySpeed.slowDown, kmh) : bySpeed.slowDown.value) * (reverse ? -1.0f : 1.0f);
         TwoFloats burning{0.0f, 1.0f};
         if (phase != CSceneVehicleCarBurnoutPhase_Inactive) { const bool spins = phase == CSceneVehicleCarBurnoutPhase_TimedSpin; burning = SpinDrive(configuration, spins, tick - (spins ? v.gearedDrive.burnoutStartTick : v.gearedDrive.burnoutExitStartTick)); }
         float pushed = burning.x + burning.y * (turbo + (gateA * driving + (reverse ? -1.0f : 0.0f) * driving * gateB) * blended) - slowdown;
@@ -932,7 +945,7 @@ __device__ __forceinline__ bool MoveCar(const Drive &car, const GmVec3 &gravity,
             const float nowY = against && !strong ? was : turn.y, nowX = Epsilon < gateB && 0.0f < v.airControl.memoryAngular.x ? 0.0f : turn.x;
             v.airControl.memoryAngular.y = nowY; v.airControl.memoryAngular.x = nowX;
             if (strong) twisting = {twisting.x * 3.0f, twisting.y * 3.0f, 3.0f * twisting.z};
-            twisting.z *= AnyCar && (any->curves & 4u) != 0u ? AnyCurve(whole, CudaTuningCurveId::AirControlZScale, fabsf(turn.z)) : car.airZScale;
+            twisting.z *= AnyCar && (any->curves & 20u) != 0u ? ((any->curves & 16u) != 0u ? On(car.longAir, fabsf(turn.z)) : AnyCurve(whole, CudaTuningCurveId::AirControlZScale, fabsf(turn.z))) : car.airZScale;
             angular = toWorld({nowX, nowY, turn.z});
         }
         const float length = quick::Root(fmaxf(twisting.z * twisting.z + (twisting.x * twisting.x + twisting.y * twisting.y), 1.0e-20f));
