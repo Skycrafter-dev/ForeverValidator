@@ -220,6 +220,11 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
                 const float of = AlongNormal(normal, back);
                 back = {normal.x * of, normal.y * of, normal.z * of};
             }
+#if defined(FOREVERVALIDATOR_CORE_WIDE)   // (for the stunts: how it touches in the tick)
+            auto &normals = state.vehicle.contacts.bodyContactNormalSum;
+            normals = {normal.x + normals.x, normal.y + normals.y, normal.z + normals.z};
+            ++state.vehicle.contacts.bodyContactCount;
+#endif
             if (hit) {   // ApplyBodyContactImpulse
                 const GmVec3 straight = {normal.x * along, normal.y * along, along * normal.z};
                 GmVec3 beside = {speed.x - straight.x, speed.y - straight.y, speed.z - straight.z};
@@ -263,7 +268,6 @@ __device__ __forceinline__ bool RespondTogether(const CudaPackedSceneHeader *sce
     if ((notes & Sideways) != 0u) state.vehicle.contacts.lateralSlowDownContactActive = true;
     if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactPresent = true;
 #if defined(FOREVERVALIDATOR_CORE_WIDE)   // (for the stunts: whether there were any in the tick)
-    if ((notes & Body) != 0u) state.vehicle.contacts.bodyContactCount = 1u;
     if ((notes >> Moved & 15u) != 0u) state.vehicle.contacts.wheelContactCount = 1u;
 #endif
     return true;
