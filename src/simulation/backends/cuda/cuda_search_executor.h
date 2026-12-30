@@ -423,6 +423,8 @@ enum class CudaSearchStatus : std::uint32_t {
     UnsupportedPhysicsTransition,
     // Within a batch only: it runs again with more.
     ScriptMemoryExceeded,
+    // Within a batch only: it runs again without the attempts after it.
+    AheadFailed,
 };
 
 struct CudaSearchScoringReading {

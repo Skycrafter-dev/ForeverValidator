@@ -386,14 +386,6 @@ __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uin
 
 }  // namespace
 
-// How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
-// one or two substeps are too short for what the change of cars costs.
-#if !defined(FOREVERVALIDATOR_CORE_TURN)
-#define FOREVERVALIDATOR_CORE_TURN 20
-#endif
-#if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
-#define FOREVERVALIDATOR_CORE_ROUNDS 128
-#endif
 // 0: a launch ends when all cars had their turn, with blocks that wait for the last ones.
 #if !defined(FOREVERVALIDATOR_CORE_MORE)
 #define FOREVERVALIDATOR_CORE_MORE 1
@@ -665,7 +657,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             const bool ready = car.has && car.left == 0u;
             bool begins = __any_sync(Everyone, ready);
             if (begins) {
-                car.stops = ticks >= a.limits.ticks || (ticks >= FOREVERVALIDATOR_CORE_TURN && round >= FOREVERVALIDATOR_CORE_ROUNDS);
+                car.stops = ticks >= a.limits.ticks || (ticks >= a.turnTicks && round >= a.turnRounds);
                 begins = !car.stops;
                 ++ticks;
             }

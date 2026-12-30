@@ -45,6 +45,15 @@ inline void CoreConfiguration(std::vector<std::uint64_t> &words, std::size_t &by
     }
 }
 
+// How many ticks a warp of cars makes in its turn, before other cars have theirs, and how many substeps at the least: ticks of
+// one or two substeps are too short for what the change of cars costs.
+#if !defined(FOREVERVALIDATOR_CORE_TURN)
+#define FOREVERVALIDATOR_CORE_TURN 20
+#endif
+#if !defined(FOREVERVALIDATOR_CORE_ROUNDS)
+#define FOREVERVALIDATOR_CORE_ROUNDS 128
+#endif
+
 struct CoreArguments {
     const void *scene;
     nearlist::Scene nearScene;
@@ -76,6 +85,7 @@ struct CoreArguments {
     std::int64_t mutableFromTimeMs;
     std::int64_t evaluationStartTimeMs;
     std::uint64_t firstCandidateId;
+    std::uint32_t turnTicks, turnRounds;   // a warp stays together for so many ticks and rounds at least (FOREVERVALIDATOR_CORE_TURN, _ROUNDS)
     std::uint32_t candidateCount;
     std::uint32_t eventCapacity;
     DeviceSample *candidateBestSamples;
