@@ -8,8 +8,6 @@ constexpr bool IsCold(std::uint32_t progress) { return (progress & 0xc0000000u) 
 
 constexpr std::uint32_t CoreBlockSize = 32u;
 constexpr std::uint32_t CoreWhys = 8u;
-// Behind a car's record: the region that its list of triangles is good for, and where the list is (nearlist::Mine).
-constexpr std::uint32_t CoreMineWords = sizeof(nearlist::Mine) / 4u;
 
 // What is the same for all cars of a search, in the core kernel's constant memory. One search's at a time: whoever launches
 // puts its own there first, if another's are there (LaunchCore).
@@ -58,14 +56,15 @@ struct CoreArguments {
     const std::uint32_t *cancellation;
     SliceLimits limits;
     std::uint32_t *running;
-    // The cars at hand, 'lanes' of them, from launch to launch: thread t of block k has the car order[32 k + t], so that a warp's
-    // are near each other (no order: the car 32 k + t). Their records (ResumeRecord's words, then CoreMineWords),
+    // The cars at hand, 'lanes' of them, and the warps that had their turn: warp k has the cars order[32 k ...], so that they are near
+    // each other (no order: the cars 32 k ...). Their records (ResumeRecord's words),
     // whose attempts they are, and how many of the batch's attempts have been taken.
     std::uint32_t lanes;
     std::uint32_t *resumeWords;
     std::uint32_t *who;
     std::uint32_t *taken;
     const std::uint32_t *order;
+    std::uint32_t *turns;
     BaselineSnapshots snapshots;
     // the cars that the present kernel has to go on with: how many, then which
     std::uint32_t *cold;

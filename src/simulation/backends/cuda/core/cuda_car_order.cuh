@@ -15,10 +15,17 @@ struct View {
     std::uint32_t *order;
     Box *box;
     std::uint32_t *sums, *counts;
+    std::uint32_t *turns;   // the warps that had their turn; when all had, there is a new order (*again)
+    std::uint32_t *again;
     __device__ __forceinline__ float At(std::uint32_t axis, std::uint32_t lane) const { return __uint_as_float(words[static_cast<std::size_t>(positionWord + axis) * lanes + lane]); }
 };
 __device__ __forceinline__ int Sixteenths(float v) { return static_cast<int>(rintf(fminf(fmaxf(v * 16.0f, -1.0e8f), 1.0e8f))); }   // (a place that is no number: anywhere)
+__global__ inline void AgainKernel(View v) {
+    *v.again = *v.turns >= v.lanes / 32u ? 1u : 0u;
+    if (*v.again != 0u) *v.turns = 0u;
+}
 __global__ inline void BoxKernel(View v) {
+    if (*v.again == 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane >= v.lanes || v.words[lane] != 0u) return;
     const int at[3] = {Sixteenths(v.At(0u, lane)), Sixteenths(v.At(1u, lane)), Sixteenths(v.At(2u, lane))};
@@ -44,7 +51,7 @@ __device__ __forceinline__ std::uint32_t CellOf(const View &v, std::uint32_t lan
     const std::uint32_t cell = along << HeightBits | y;
     return cell < EmptyCell ? cell : EmptyCell - 1u;
 }
-__global__ inline void CountKernel(View v) {
+__global__ inline void CountKernel(View v) { if (*v.again == 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane < v.lanes) atomicAdd(&v.counts[CellOf(v, lane)], 1u);
 }
@@ -64,10 +71,10 @@ template <bool After> __device__ __forceinline__ void Sum(View v) {
     if (After) v.counts[at] = v.sums[blockIdx.x] + sum - own;
     else if (me == BlockSize - 1u) v.sums[blockIdx.x] = sum;
 }
-__global__ inline void SumKernel(View v) { Sum<false>(v); }
-__global__ inline void FirstsKernel(View v) { Sum<true>(v); }
+__global__ inline void SumKernel(View v) { if (*v.again == 0u) return; Sum<false>(v); }
+__global__ inline void FirstsKernel(View v) { if (*v.again == 0u) return; Sum<true>(v); }
 // The blocks' sums into their firsts: 1,024 of them, by one block.
-__global__ inline void MiddleKernel(View v) {
+__global__ inline void MiddleKernel(View v) { if (*v.again == 0u) return;
     __shared__ std::uint32_t part[1024];
     const std::uint32_t me = threadIdx.x;
     std::uint32_t own = v.sums[me], sum = own;
@@ -81,13 +88,15 @@ __global__ inline void MiddleKernel(View v) {
     }
     v.sums[me] = sum - own;
 }
-__global__ inline void PlaceKernel(View v) {
+__global__ inline void PlaceKernel(View v) { if (*v.again == 0u) return;
     const std::uint32_t lane = blockIdx.x * BlockSize + threadIdx.x;
     if (lane < v.lanes) v.order[atomicAdd(&v.counts[CellOf(v, lane)], 1u)] = lane;
 }
 static_assert(Cells / BlockSize == 1024u);
 #if defined(CORE_SAYS_SAMPLES)   // (the stand-in for a card on the processor: any order will do, this one mixes the cars)
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *, cudaStream_t = nullptr) {
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *turns, std::uint32_t *, cudaStream_t = nullptr) {
+    if (*turns < lanes / 32u) return cudaSuccess;
+    *turns = 0u;
     static std::uint32_t turn = 0u; ++turn;
     const auto key = [&](std::uint32_t r) { const std::uint32_t w = words[r]; return w == 0u ? 0u : (w & WaitingMask) == WaitingBit ? 2u : 1u; };
     for (std::uint32_t i = 0u; i < lanes; ++i) order[i] = i;
@@ -95,15 +104,16 @@ inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lane
     return cudaSuccess;
 }
 #else
-// Leaves order[0 .. lanes): the records of the cars that go on, neighbours side by side; then the empty ones; those that wait last. scratch: ScratchWords words, not kept.
+// When all warps had their turn: leaves order[0 .. lanes): the records of the cars that go on, neighbours side by side; then the empty ones; those that wait last. scratch: ScratchWords words, not kept.
 // Only launches on the stream: no copy to the host, no waiting. positionWord: where the car's position begins in a record.
-inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *scratch, cudaStream_t stream = nullptr) {
-    const View v = {words, lanes, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u};
+inline cudaError_t LaunchCarOrder(const std::uint32_t *words, std::uint32_t lanes, std::uint32_t positionWord, std::uint32_t *order, std::uint32_t *turns, std::uint32_t *scratch, cudaStream_t stream = nullptr) {
+    const View v = {words, lanes, positionWord, order, reinterpret_cast<Box *>(scratch), scratch + 8u, scratch + 8u + 1024u, turns, scratch + 6u};
     const std::uint32_t blocks = (lanes + BlockSize - 1u) / BlockSize;
     static const Box Nothing = {{INT32_MAX, INT32_MAX, INT32_MAX}, {INT32_MIN, INT32_MIN, INT32_MIN}};
     cudaError_t e = cudaMemsetAsync(v.counts, 0, Cells * 4u, stream);
     if (e == cudaSuccess) e = cudaMemcpyAsync(v.box, &Nothing, sizeof Nothing, cudaMemcpyHostToDevice, stream);
     if (e != cudaSuccess) return e;
+    AgainKernel<<<1, 1, 0, stream>>>(v);
     BoxKernel<<<blocks, BlockSize, 0, stream>>>(v);
     CountKernel<<<blocks, BlockSize, 0, stream>>>(v);
     SumKernel<<<1024, BlockSize, 0, stream>>>(v);
