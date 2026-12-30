@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -57,6 +58,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 using namespace forevervalidator;
 using namespace forevervalidator::experimental;
@@ -659,6 +664,8 @@ struct Measured {
     std::uint32_t batches = 0u, regs = 0u, promotions = 0u, reruns = 0u;
     std::uint64_t local = 0u, improvements = 0u;
     double longestMs = 0.0, occupancy = 0.0, kernelMs = 0.0, simulationMs = 0.0, mutationMs = 0.0, refineMs = 0.0, winnerMs = 0.0;
+    std::uint64_t driven = 0u;   // ticks, as the exact engine counts them (version 6)
+    std::string way;             // what it said while the session was made and in the last batch
     double hostGenerationMs = 0.0, hostPhysicsMs = 0.0, hostEvaluationMs = 0.0;
     std::vector<std::string> hashes;
 };
@@ -678,12 +685,73 @@ void AddMetrics(Measured &m, const Batch &b) {
     m.improvements += b.mutationImprovementCount;
 }
 
+// What the exact GPU engine says about its way (FOREVERVALIDATOR_CORE_SAYS=1 from version 6 on): stderr of one row.
+class Said {
+public:
+    explicit Said(bool on) {
+#if !defined(_WIN32)
+        if (!on) return;
+        ::setenv("FOREVERVALIDATOR_CORE_SAYS", "1", 0);
+        file_ = std::tmpfile();
+        if (file_ == nullptr) return;
+        std::fflush(stderr);
+        kept_ = ::dup(2);
+        ::dup2(::fileno(file_), 2);
+#else
+        (void)on;
+#endif
+    }
+    ~Said() {
+#if !defined(_WIN32)
+        if (file_ == nullptr) return;
+        std::fflush(stderr);
+        ::dup2(kept_, 2);
+        ::close(kept_);
+        std::fclose(file_);
+#endif
+    }
+    Said(const Said &) = delete;
+    Said &operator=(const Said &) = delete;
+    std::string New() {   // since the last call
+        std::string text;
+#if !defined(_WIN32)
+        if (file_ == nullptr) return text;
+        std::fflush(stderr);
+        char part[4096];
+        for (;;) {
+            const ssize_t n = ::pread(::fileno(file_), part, sizeof part, at_);
+            if (n <= 0) break;
+            text.append(part, std::size_t(n));
+            at_ += n;
+        }
+#endif
+        return text;
+    }
+private:
+    std::FILE *file_ = nullptr;
+    int kept_ = -1;
+    off_t at_ = 0;
+};
+// The sum of the numbers before `what` ("ticks driven").
+std::uint64_t Sum(const std::string &text, const std::string &what) {
+    std::uint64_t sum = 0u;
+    for (std::size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1u)) {
+        std::size_t from = at;
+        while (from > 0u && text[from - 1u] == ' ') --from;
+        std::size_t first = from;
+        while (first > 0u && std::isdigit(static_cast<unsigned char>(text[first - 1u]))) --first;
+        if (first < from) sum += std::stoull(text.substr(first, from - first));
+    }
+    return sum;
+}
+
 struct Failure { std::string message; bool memory = false; };
 
 // One row's search: the baseline, a warm-up batch, then the measured ones.
 std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSandbox &box, Configuration c, std::uint32_t batch, Measured &m) {
     Fnv hash;
     const auto failure = [](const PhysicsSandboxError &e) { return Failure{TextOf(e), IsMemory(e)}; };
+    Said said(o.engine == "cuda" || o.engine == "hip");
     c.maximumBatchSize = batch;
     if (kind.mode == Mode::Promote) c.candidatesPerBaseline = batch;
     const auto t0 = Clock::now();
@@ -697,6 +765,7 @@ std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSand
     m.baselineMs = Seconds(t1, Clock::now()) * 1e3;
     HashBatch(hash, baseline.Value());
     m.hashes.push_back(Hex(hash.h));
+    const std::string made_way = said.New();
     const auto bind = [&](const Batch &b) -> std::optional<Failure> {   // the ordered kind's condition: not slower than the best less 1 m/s
         if (kind.mode != Mode::Ordered || b.bestScoringReadings.empty()) return std::nullopt;
         const auto updated = session->UpdateConditionConstants({{1u, b.bestScoringReadings[0].x - 1.0, 0.0, 0.0}});
@@ -730,6 +799,8 @@ std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSand
             m.promotions += i != 0u;
         }
         const double took = Seconds(from, Clock::now());
+        const std::string now = said.New();
+        m.way = made_way + now;
         if (i == 0u) { m.firstMs = took * 1e3; if (took < o.seconds) continue; }   // (a long one is the measurement too)
         m.seconds += took;
         m.cpuSeconds += CpuSeconds() - cpuFrom;
@@ -737,6 +808,7 @@ std::optional<Failure> RunSearch(const Options &o, const Kind &kind, PhysicsSand
         m.attempts += b.admittedCandidateCount;
         ++m.batches;
         AddMetrics(m, b);
+        m.driven += Sum(now, " ticks driven");
         if (m.seconds >= o.seconds) break;
     }
     return std::nullopt;
@@ -948,7 +1020,8 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                 break;
             }
             // (the Twin's shared beginnings are read from the baseline, not simulated)
-            const double ticks = twin ? double(m.ticks) : perAttempt.value_or(double(timeline)) * double(m.attempts);
+            const double ticks = twin ? double(m.ticks) : m.driven != 0u ? double(m.driven)
+                    : perAttempt.value_or(double(timeline)) * double(m.attempts);
             char path[200];
             if (twin) {
                 std::snprintf(path, sizeof path, "%s, host generation %.2f, judge %.2f us/attempt",
@@ -964,7 +1037,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
             row.Text("status", "ok").Number("batch", batch).Text("asked", asked != 0u ? "given" : "max").Number("batches", m.batches)
                     .Number("attempts", double(m.attempts)).Number("seconds", m.seconds).Number("cpu_seconds", m.cpuSeconds)
                     .Number("attempts_per_s", double(m.attempts) / m.seconds).Number("ticks", ticks).Number("ticks_per_s", ticks / m.seconds)
-                    .Text("ticks_from", twin ? "engine" : perAttempt ? "twin-count" : "window")
+                    .Text("ticks_from", twin || m.driven != 0u ? "engine" : perAttempt ? "twin-count" : "window")
                     .Number("ticks_per_attempt", ticks / double(m.attempts)).Number("shared_ticks", double(m.shared))
                     .Number("launches", double(m.launches)).Number("longest_launch_ms", m.longestMs).Number("resident_bytes", double(m.resident))
                     .Text("path", path).Number("create_ms", m.createMs).Number("baseline_ms", m.baselineMs).Number("first_batch_ms", m.firstMs)
@@ -972,7 +1045,7 @@ void RunKind(const Options &o, Map &map, const Kind &kind) {
                     .Number("refine_ms", m.refineMs).Number("winner_ms", m.winnerMs).Number("host_generation_ms", m.hostGenerationMs)
                     .Number("host_physics_ms", m.hostPhysicsMs).Number("host_evaluation_ms", m.hostEvaluationMs)
                     .Number("improvements", double(m.improvements)).Number("promotions", m.promotions).Number("promotion_seconds", m.setupSeconds)
-                    .Number("around_walls_reruns", m.reruns).Raw("hashes", hashes + "]").Print();
+                    .Number("around_walls_reruns", m.reruns).Number("first_batch_attempts", batch).Text("way", m.way).Raw("hashes", hashes + "]").Print();
             break;
         }
     }

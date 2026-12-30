@@ -60,18 +60,28 @@ def tables(rows, tflops):
                 number(ratio), "*" if ratio < 0.7 else "", number(window), "*" if window is not None and window < 0.7 else "", number(attempts),
                 k[2], k[3], r["batch"], r["attempts_per_s"], r["ticks_per_s"] / 1e6, per, r["ticks"] / r["attempts"],
                 number(r["launches"] / r["batches"], 1) if r.get("launches") else "-", number(r.get("longest_launch_ms"), 1),
-                "%.0f" % (r["resident_bytes"] / 2**20) if r.get("resident_bytes") else "-", r.get("path", "")))
+                "%.0f" % (r["resident_bytes"] / 2**20) if r.get("resident_bytes") else "-", way(r) or r.get("path", "")))
     other = [r for r in rows if r["status"] not in ("ok", "does not apply")]
     if other:
         print("\n## Refused, failed or not run\n\n| engine | map | kind | batch | status | message |\n|---|---|---|---|---|---|")
         for r in other:
             print("| %s | %s | %s | %s | %s | %s |" % (r["engine"], r["map"], r["kind"], r.get("batch", "-"), r["status"], r.get("message", "").replace("|", "/").strip()))
 
+def way(row):
+    """The exact engine's own words on the kernel it took, short."""
+    text = row.get("way", "")
+    for line in text.splitlines():
+        if line.startswith("no search core: "):
+            return "old kernel: " + line[16:]
+    core = next((line for line in text.splitlines() if line.startswith("core: ")), "")
+    table = "map table" if "map table: there" in text else "lists"
+    return (core.split(",")[0] + ", " + table) if core else ""
+
 def against(old, new, across):
     key_of = (lambda r: key(r)[1:]) if across else key
     olds = {key_of(r): r for r in read([old]) if r["status"] == "ok"}
     different = 0
-    print("| engine | batch | map | kind | speed new/old | results |\n|---|---|---|---|---|---|")
+    print("| engine | batch | map | kind | attempts/s new/old | first batch | results | way |\n|---|---|---|---|---|---|---|---|")
     for r in read([new]):
         if r["status"] != "ok" or key_of(r) not in olds:
             continue
@@ -80,8 +90,9 @@ def against(old, new, across):
         n = min(len(a), len(b))
         same = a[:n] == b[:n] and o.get("batch") == r.get("batch")
         different += not same
-        speed = r["ticks_per_s"] / o["ticks_per_s"] if "ticks_per_s" in r and "ticks_per_s" in o else None
-        print("| %s | %s | %s | %s | %s | %s |" % (*key(r), number(speed), "same (%d)" % n if same else "DIFFERENT"))
+        speed = r["attempts_per_s"] / o["attempts_per_s"] if "attempts_per_s" in r and "attempts_per_s" in o else None
+        first = o["first_batch_ms"] / r["first_batch_ms"] if o.get("first_batch_ms") and r.get("first_batch_ms") else None
+        print("| %s | %s | %s | %s | %s | %s | %s | %s |" % (*key(r), number(speed), number(first), "same (%d)" % n if same else "DIFFERENT", way(r)))
     print("\n%d rows differ" % different)
     return different != 0
 
