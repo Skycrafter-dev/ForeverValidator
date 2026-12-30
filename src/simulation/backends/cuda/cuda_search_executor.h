@@ -69,6 +69,10 @@ enum class CudaSearchEvaluatorKind : std::uint32_t {
     CheckpointEvent,
     CustomVolumeEntry,
     Distance,
+    // experimental/gate_entry.h; its gates in customVolumeVertices (7 rows
+    // each), their number customVolumeVertexCount, optionFlags 1: soft, the
+    // weights of a degree and a km/h values 0-1. The twin on the processor's.
+    GateEntry,
 };
 
 enum class CudaSearchConditionOpcode : std::uint32_t {

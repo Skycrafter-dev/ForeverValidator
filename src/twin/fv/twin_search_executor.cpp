@@ -51,6 +51,7 @@
 // Compiled into forevervalidator_core when -DFOREVERVALIDATOR_BUILD_TWIN=ON.
 #include "simulation/backends/twin/twin_backend.h"
 #include <forevervalidator/experimental/pose_secondary.h>
+#include <forevervalidator/experimental/gate_entry.h>
 #include <forevervalidator/experimental/velocity_hold.h>
 
 #include <algorithm>
@@ -812,7 +813,8 @@ public:
         const CudaSearchEvaluatorKind kind = config_.evaluator.kind;
         // the judge's reads beyond the body and the finish (TwinPhysics::ReadFull)
         fullState_ = kind == CudaSearchEvaluatorKind::Scripted || kind == CudaSearchEvaluatorKind::CheckpointEvent ||
-                     kind == CudaSearchEvaluatorKind::Distance || config_.condition.has_value();
+                     kind == CudaSearchEvaluatorKind::Distance || config_.condition.has_value() ||
+                     (kind == CudaSearchEvaluatorKind::GateEntry && GatesReadWheels(config_.evaluator));
         if (fullState_ && source_.options.debugDelegateToOptimizedCpu) {
             return fail("the FV delegate judges velocity, point, pose, volume, stunt and finish targets only");
         }
@@ -1373,6 +1375,21 @@ private:
         }
     }
 
+    static bool GatesReadWheels(const CudaSearchEvaluatorConfiguration &evaluator) {
+        const auto *gates = reinterpret_cast<const experimental::gate_entry::Gate *>(evaluator.customVolumeVertices);
+        return std::any_of(gates, gates + evaluator.customVolumeVertexCount,
+                           [](const experimental::gate_entry::Gate &gate) { return gate.minimumWheels > 0.0; });
+    }
+    static std::uint32_t WheelsOnGround(const CudaCandidatePhysicsState &state) {
+        std::uint32_t count = 0u;
+        for (std::uint32_t wheel = 0u; wheel < 4u; ++wheel) {
+            const CudaSearchConditionValue contact = static_cast<CudaSearchConditionValue>(
+                    static_cast<std::uint32_t>(CudaSearchConditionValue::WheelGroundContact0) + wheel);
+            if (twin_search::ReadScoringField(contact, state).x != 0.0) ++count;
+        }
+        return count;
+    }
+
     // The tick before the one judged, as the kernel keeps it: previousPosition, previousVelocity,
     // checkpointBefore, the body condition programs read as body.temporary, and the other values they read as the
     // previous tick's (the kernel's previousValues).
@@ -1404,6 +1421,7 @@ private:
         std::uint32_t windowsMet = 0u;   // the conditions' `once` rules met
         PreviousTick before;   // previous[] with the rest of the previous tick
         experimental::VelocityHold velocityHold;
+        experimental::gate_entry::State gates;
         std::uint32_t objectiveCount = 0u;   // Scripted: each objective's best so far
         double objectiveScores[CudaSearchMaximumScriptedObjectives] = {};
         double metricValues[CudaSearchMaximumScriptedObjectives] = {};
@@ -1549,6 +1567,47 @@ private:
                 ++evaluationIndex_;
                 return progress.raceCompleted ? Settle() : Verdict::Continue;
             }
+            if (kind == CudaSearchEvaluatorKind::GateEntry) {
+                namespace gate_entry = experimental::gate_entry;
+                // a crossing scores its own time: none on a later tick beats the incumbent's
+                if (incumbent_.valid && incumbent_.score < gate_entry::kMissScoreBase &&
+                    static_cast<double>(publicTime - c.tickDurationMs) >= incumbent_.timeMs) {
+                    return TargetDone(publicTime);
+                }
+                const CHmsDyna::CHmsStateDyna &now = state.body.current;
+                const auto car = [](double timeMs, const GmVec3 &position, const GmVec3 &velocity, float x, float y,
+                                    float z, float w) {
+                    gate_entry::Car made;
+                    made.timeMs = timeMs;
+                    made.x = position.x, made.y = position.y, made.z = position.z;
+                    made.speedKmh = gate_entry::SpeedKmhOf(velocity.x, velocity.y, velocity.z);
+                    made.yawDeg = gate_entry::YawOf(x, y, z, w);
+                    return made;
+                };
+                const gate_entry::Car last = car(static_cast<double>(publicTime - c.tickDurationMs),
+                                                 {before.position[0], before.position[1], before.position[2]},
+                                                 {before.velocity[0], before.velocity[1], before.velocity[2]},
+                                                 before.quat[0], before.quat[1], before.quat[2], before.quat[3]);
+                gate_entry::Car here = car(static_cast<double>(publicTime), now.position, now.linearSpeed,
+                                           now.rotationQuat.x, now.rotationQuat.y, now.rotationQuat.z, now.rotationQuat.w);
+                if (e_.fullState_) here.wheels = WheelsOnGround(state);
+                gate_entry::Settings settings;
+                settings.gates = reinterpret_cast<const gate_entry::Gate *>(c.evaluator.customVolumeVertices);
+                settings.count = c.evaluator.customVolumeVertexCount;
+                settings.soft = (c.evaluator.optionFlags & 1u) != 0u;
+                settings.yawWeight = c.evaluator.values[0];
+                settings.speedWeight = c.evaluator.values[1];
+                DeviceSample sample{};
+                sample.valid = gate_entry::Observe(settings, last, here, progress.raceCompleted, gates_, sample.score,
+                                                   sample.timeMs);
+                Identify(&sample, evaluationIndex_);
+                if (StrictlyBetter(sample, best_, false)) {
+                    best_ = sample;
+                    RememberScoringReadings(state);
+                }
+                ++evaluationIndex_;
+                return gates_.complete != 0u ? TargetDone(publicTime) : Verdict::Continue;
+            }
             if (finishTime && !reported_ && !progress.raceCompleted) {
                 // EvaluateState returns an invalid sample here: skip its
                 // 330-byte DeviceSample (exact; the index still advances).
@@ -1666,6 +1725,7 @@ private:
             for (int a = 0; a < 3; ++a) j->previous[a] = before_.position[a];
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 j->before = before_;
+                j->gates = gates_;
                 j->objectiveCount = best_.scriptedObjectiveCount;
                 for (std::uint32_t i = 0u; i < best_.scriptedObjectiveCount; ++i) {
                     j->objectiveScores[i] = best_.objectiveScores[i];
@@ -1683,6 +1743,7 @@ private:
             }
             if constexpr (std::is_same<J, PrefixJudge>::value) {
                 before_ = j.before;
+                gates_ = j.gates;
             } else {
                 before_ = PreviousTick{};
                 for (int a = 0; a < 3; ++a) before_.position[a] = j.previous[a];
@@ -1778,6 +1839,7 @@ private:
         std::shared_ptr<const PrefixHistory> prefixHistory_;   // ContinueHistory
         std::uint32_t prefixTick_ = 0u;
         experimental::VelocityHold velocityHold_;
+        experimental::gate_entry::State gates_;
         bool targetDone_ = false;
     };
 
