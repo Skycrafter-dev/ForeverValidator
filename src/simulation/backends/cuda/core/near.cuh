@@ -56,9 +56,9 @@ static_assert(sizeof(Touch) == 64u);
 struct alignas(16) Ground { std::uint32_t firstMaterial, materialCount, order, unused; };
 // A triangle's box in steps of the region: least and most, 9 bits an axis; the bit above is set in most.
 struct alignas(8) Box { std::uint32_t least, most; };
-// A flat piece of a list, in global memory: the corners from the center of its region. One triangle, or two (near_scene.h, PairUp): the corners 0, 1, 2 and 0, 2, 3, in the way round of their meshes; of one alone the last corner is the first.
+// A flat piece of a list, in global memory: the corners from the center of its region. One triangle, or two (near_scene.h, PairUp): the corners 0, 1, 2 and 0, 2, 3, in the way round of their meshes; of one alone the last corner is the first. (near_scene.h's Piece, placed)
 // rooms: for the triangle's plane (a thin triangle's turns easily) and for its points, 16 bits each (Rooms). surface: above its 27 bits (SiteShift) how often the point's room is to be doubled for the triangle's box.
-// second: the second one's cell, and above its 27 bits what is not needed any more; NoNode: there is none.
+// second: the second one's cell; NoNode: there is none.
 struct alignas(16) Record { GmVec3 corners[4]; std::uint32_t rooms, second, cell, surface; };
 static_assert(sizeof(Record) == 64u && offsetof(Record, rooms) == 48u);
 struct alignas(16) Place { std::uint32_t rooms, second, cell, surface; };
@@ -75,14 +75,14 @@ __device__ __forceinline__ std::uint32_t Doublings(std::uint32_t rooms, float bo
 // What a warp has in global memory.
 struct Back {
     Record record[MostRecords];
-    std::uint32_t hit[3][MostRecords];
+    std::uint32_t hit[2][MostRecords];
     Box box[MostRecords + 32u];
     Touch touch[MostContacts];
     // The cars' contacts: the first value, and the place * 16 + the shape * 2 + a face's own; after ordering the place alone.
     struct Tag { float first; std::uint32_t what; } tag[ContactsOfCar][32];
     std::uint32_t order[ContactsOfCar][32];  // what has no room in Block::touch
     std::uint32_t aside[4][32];  // Block::its, range and first, while hits are worked off and lists are left
-    std::uint32_t stack[2][StackItems];  // while lists are made: nodes of the trees, the region << 16 | the surface
+    std::uint32_t stack[2][StackItems];  // while lists are made: where the trees go on, a node * 8 + the child (LeafBit: from the root), the region << 27 | the surface
 };
 constexpr std::uint32_t BackWords = sizeof(Back) / 4u;
 // What a warp has in shared memory. The parts of a union are never in use together.
@@ -136,38 +136,45 @@ __device__ __forceinline__ void CarBox(const Car &car, const GmIso4 &pose, const
     upper = cd::Add(box.center, box.halfExtents);
 }
 
-// (PlaceNearTriangle of the present list, without its plane) False: no shape in the region can touch it.
-__device__ __forceinline__ bool PlaceTriangle(const CudaSceneMeshLeaf &leaf, const GmIso4 &toWorld, const GmBoxAligned &region, float reach, float flatness, GmVec3 (&corners)[3], float &room, float &point, float &box) {
+// Whether a surface is only turned: the triangles of others are tested exactly, always.
+__device__ __forceinline__ bool Turned(const GmMat3 &r) {
+    const auto off = [](const GmVec3 &a, const GmVec3 &b, float is) { return fabsf(cd::Dot(a, b) - is); };
+    return fmaxf(fmaxf(off(r.basisX, r.basisX, 1.0f), off(r.basisY, r.basisY, 1.0f)), off(r.basisZ, r.basisZ, 1.0f)) < 2.2e-6f && fmaxf(fmaxf(off(r.basisX, r.basisY, 0.0f), off(r.basisY, r.basisZ, 0.0f)), off(r.basisZ, r.basisX, 0.0f)) < 2.2e-6f;
+}
+
+// (PlaceNearTriangle of the present list, for a flat piece) False: no shape in the region can touch it.
+__device__ __forceinline__ bool PlacePiece(const Piece &piece, const GmIso4 &toWorld, const GmBoxAligned &region, float reach, float flatness, GmVec3 (&corners)[4], float &room, float &point, float &box) {
     constexpr float Epsilon = 1.1920928955078125e-7f;
-    const GmVec3 edge01 = cd::TransformDirection(toWorld.rotation, cd::Subtract(leaf.vertices[1], leaf.vertices[0]));
-    const GmVec3 edge02 = cd::TransformDirection(toWorld.rotation, cd::Subtract(leaf.vertices[2], leaf.vertices[0]));
-    const GmVec3 cross = cd::Cross(edge01, edge02);
     const auto length = [](const GmVec3 &v) { return quick::Root(fmaxf(cd::Dot(v, v), 1.0e-26f)); };
     const auto size = [](const GmVec3 &v) { return (fabsf(v.x) + fabsf(v.y)) + fabsf(v.z); };
-    const float crossLength = length(cross);
-    const GmVec3 start = cd::Subtract(cd::TransformPoint(toWorld, leaf.vertices[0]), region.center);
-    corners[0] = start; corners[1] = cd::Add(start, edge01); corners[2] = cd::Add(start, edge02);
-    const float far = length(start) + length(region.halfExtents);
-    const float common = 4.0f * Epsilon * (1.0f + size(region.center) + size(region.halfExtents) + 3.0f * size(toWorld.translation));
-    const float corner = 7.0f * Epsilon * (2.0f * fmaxf(fmaxf(size(leaf.vertices[0]), size(leaf.vertices[1])), size(leaf.vertices[2])) + far);
-    const float length01 = length(edge01), length02 = length(edge02), sides = 2.0f * (length01 + length02);
-    const float tilt = 4.0f * Epsilon * flatness * length01 * length02;
+    const auto most = [](float a, float b, float c, float d) { return fmaxf(fmaxf(a, b), fmaxf(c, d)); };
+    const auto least = [](float a, float b, float c, float d) { return fminf(fminf(a, b), fminf(c, d)); };
+    const GmVec3 start = cd::Subtract(cd::TransformPoint(toWorld, piece.corners[0]), region.center);
+    const auto edge = [&](const GmVec3 &to) { return cd::TransformDirection(toWorld.rotation, cd::Subtract(to, piece.corners[0])); };
+    const GmVec3 edge1 = edge(piece.corners[1]), edge2 = edge(piece.corners[2]), edge3 = edge(piece.corners[3]);
+    corners[0] = start; corners[1] = cd::Add(start, edge1); corners[2] = cd::Add(start, edge2); corners[3] = cd::Add(start, edge3);
+    const float tilted = __uint_as_float(piece.thin & 0xffff0000u), sides = __uint_as_float(piece.thin << 16u), bend = __uint_as_float(piece.bends & 0xffff0000u);
+    // (any corner may be the one that the exact collision begins with)
+    const float farthest = quick::Root(fmaxf(most(cd::Dot(corners[0], corners[0]), cd::Dot(corners[1], corners[1]), cd::Dot(corners[2], corners[2]), cd::Dot(corners[3], corners[3])), 1.0e-26f));
+    const float far = farthest + length(region.halfExtents);
     room = point = box = cd::NearNoRoom;
-    if (!(crossLength > 1.0e-12f)) return true;
-    const float perLength = quick::Inverse(crossLength);
+    if (!(tilted < 1.0e12f)) return true;
+    if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !(__uint_as_float(piece.bends << 16u) * far < 0.0005f)) return true;   // Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
+    const float common = 4.0f * Epsilon * (1.0f + size(region.center) + size(region.halfExtents) + 3.0f * size(toWorld.translation));
+    const float corner = 7.0f * Epsilon * (2.0f * most(size(piece.corners[0]), size(piece.corners[1]), size(piece.corners[2]), size(piece.corners[3])) + far);
+    const float tilt = 4.0f * Epsilon * flatness * tilted * far, near = 5.0e-5f * reach + 2.0e-6f * far;
     // How far the triangle that the exact collision sees can be from this one (its corners' errors), and for its box what its computed normal, which it takes for right, may be turned at the triangle's far end.
-    point = common + 2.0f * (5.0e-5f * reach + 2.0e-6f * far + 3.0f * corner) + 0.001f;
-    box = point + 4.0f * tilt * far * perLength;
-    const float own = 5.0e-5f * reach + 2.0e-6f * far + corner * (3.0f + 2.0f * reach * sides * perLength) + tilt * far * perLength;
-    room = common + 2.0f * own + 0.001f;
-    if (!(common + own < 0.9f * cd::NearPlaneRoundings)) return true;
-    const GmVec3 direction = cd::Scale(cross, perLength);
+    point = common + 2.0f * (near + 3.0f * corner) + 0.001f;
+    box = point + 4.0f * tilt;
+    const float own = near + corner * (3.0f + 2.0f * reach * sides) + tilt, turned = bend * (far + reach);
+    room = common + 2.0f * own + turned + 0.001f;   // ('own' of the plane that the sieve makes, of both triangles the first one's, and of the one that the exact collision makes)
+    if (!(common + own + turned < 0.9f * cd::NearPlaneRoundings)) return true;
+    const GmVec3 cross = cd::Cross(edge1, edge2), direction = cd::Scale(cross, quick::Inverse(length(cross)));
     const float distance = cd::Dot(direction, start);
     const float across = (fabsf(direction.x) * region.halfExtents.x + fabsf(direction.y) * region.halfExtents.y) + fabsf(direction.z) * region.halfExtents.z;
-    if (across - distance < -cd::NearPlaneRoom || -across - distance > reach + cd::NearPlaneRoom) return false;
-    const auto apart = [&](float a, float b, float c, float half) { return fminf(fminf(a, b), c) > half + box || fmaxf(fmaxf(a, b), c) < -(half + box); };
-    return !(apart(corners[0].x, corners[1].x, corners[2].x, region.halfExtents.x) || apart(corners[0].y, corners[1].y, corners[2].y, region.halfExtents.y) ||
-             apart(corners[0].z, corners[1].z, corners[2].z, region.halfExtents.z));
+    const auto apart = [&](float a, float b, float c, float d, float half) { return (least(a, b, c, d) > half + box) | (most(a, b, c, d) < -(half + box)); };
+    return !((across - distance < -cd::NearPlaneRoom) | (-across - distance > reach + cd::NearPlaneRoom) | apart(corners[0].x, corners[1].x, corners[2].x, corners[3].x, region.halfExtents.x) |
+             apart(corners[0].y, corners[1].y, corners[2].y, corners[3].y, region.halfExtents.y) | apart(corners[0].z, corners[1].z, corners[2].z, corners[3].z, region.halfExtents.z));
 }
 
 __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
@@ -177,26 +184,12 @@ __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
     for (std::uint32_t k = 0u; k < 4u; ++k) reinterpret_cast<uint4 *>(to)[k] = w[k];
 }
 
-// Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
-__device__ __forceinline__ bool NormalAgrees(const CudaPackedSceneHeader *packed, std::uint32_t cell, const CudaSceneMeshLeaf &leaf, const GmMat3 &toWorld, const GmBoxAligned &region, const GmVec3 &start) {
-    const GmVec3 cross = cd::Cross(cd::TransformDirection(toWorld, cd::Subtract(leaf.vertices[1], leaf.vertices[0])), cd::TransformDirection(toWorld, cd::Subtract(leaf.vertices[2], leaf.vertices[0])));
-    const float size = sqrtf(cd::Dot(cross, cross)), per = 1.0f / size, far = sqrtf(cd::Dot(start, start)) + sqrtf(cd::Dot(region.halfExtents, region.halfExtents));
-    const GmVec3 off = cd::Subtract(cd::TransformDirection(toWorld, cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal), cd::Scale(cross, per));
-    return size > 1.0e-12f && ((fabsf(off.x) + fabsf(off.y)) + fabsf(off.z)) * far < 0.0005f;
-}
-
-// Whether a surface is only turned: the triangles of others are tested exactly, always.
-__device__ __forceinline__ bool Turned(const GmMat3 &r) {
-    const auto off = [](const GmVec3 &a, const GmVec3 &b, float is) { return fabsf(cd::Dot(a, b) - is); };
-    return fmaxf(fmaxf(off(r.basisX, r.basisX, 1.0f), off(r.basisY, r.basisY, 1.0f)), off(r.basisZ, r.basisZ, 1.0f)) < 2.2e-6f && fmaxf(fmaxf(off(r.basisX, r.basisY, 0.0f), off(r.basisY, r.basisZ, 0.0f)), off(r.basisZ, r.basisX, 0.0f)) < 2.2e-6f;
-}
-
 // New lists for all cars of the warp that are still driving.
 __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
                                        const GmVec3 &upper, Mine &mine) {
     const std::uint32_t lane = threadIdx.x;
     const auto *places = cd::SceneSection<CudaSceneSurfacePlace>(packed, packed->surfacePlaces);
-    const auto *leaves = cd::SceneSection<CudaSceneMeshLeaf>(packed, packed->meshLeaves);
+    const auto *pieces = reinterpret_cast<const Piece *>(nodes);
     NEAR_ROUND(10, 1);
     // Who shares with whom. (the records are not needed any more)
     float (*const boxes)[32] = b.region;
@@ -226,7 +219,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     if (members != 0u && lane == cd::LowestBit(members)) {
         b.site[0][site] = low.x; b.site[1][site] = low.y; b.site[2][site] = low.z; b.site[3][site] = high.x; b.site[4][site] = high.y; b.site[5][site] = high.z;
     }
-    if (lane < sites) { stack[0][lane] = root; stack[1][lane] = lane << SiteShift | NoSurface; }
+    if (lane < sites) { stack[0][lane] = LeafBit; stack[1][lane] = lane << SiteShift | NoSurface; }
     if (lane == 0u) { b.top = root == NoNode ? 0u : sites; b.hits = 0u; b.failed = 0u; }
     __syncthreads();
     const auto region = [&b](std::uint32_t at) {
@@ -250,6 +243,12 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         if (lane == 0u) b.top = top - take;
         __syncthreads();
         if (have) {
+            // (what is the child, and whose, is read here, by all threads at once, and not where it is put on the stack, one after the other)
+            const bool first = (at & LeafBit) != 0u;
+            const Node *const from = nodes + (first ? 0u : at >> 3u);
+            const std::uint32_t child = from->child[at & 7u], its = from->surface[at & 7u];
+            if ((where & NoSurface) == NoSurface && !first) where = (where & ~NoSurface) | its;
+            at = first ? root : child;
             const Node node = cd::ReadScene(nodes + at);
             const std::uint32_t surface = where & NoSurface;
             GmBoxAligned box = region(where >> SiteShift);
@@ -269,8 +268,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 if (slot + __popc(inner) > StackItems) b.failed = 1u;
                 else for (; inner != 0u; inner &= inner - 1u, ++slot) {
                     const std::uint32_t k = cd::LowestBit(inner);
-                    stack[0][slot] = nodes[at].child[k];   // (from there: an index into the copy would put it into the thread's memory)
-                    stack[1][slot] = surface != NoSurface ? where : (where & ~NoSurface) | nodes[at].surface[k];
+                    stack[0][slot] = at << 3u | k;
+                    stack[1][slot] = where;
                 }
             }
             if (leaf != 0u) {
@@ -279,8 +278,7 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
                 if (slot + __popc(leaf) > MostRecords) b.failed = 1u;
                 else for (; leaf != 0u; leaf &= leaf - 1u, ++slot) {
                     back->hit[0][slot] = where;
-                    back->hit[1][slot] = nodes[at].child[cd::LowestBit(leaf)] & ~LeafBit;
-                    back->hit[2][slot] = nodes[at].surface[cd::LowestBit(leaf)];
+                    back->hit[1][slot] = at << 3u | cd::LowestBit(leaf);
                 }
             }
         }
@@ -300,45 +298,19 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
     b.start[lane] = before; b.next[lane] = before;
     __syncthreads();
     for (std::uint32_t i = lane; i < hits; i += 32u) {
-        const std::uint32_t where = back->hit[0][i], cell = back->hit[1][i], second = back->hit[2][i], surface = where & NoSurface, at = where >> SiteShift;
+        const std::uint32_t where = back->hit[0][i], surface = where & NoSurface, at = where >> SiteShift;
+        const std::uint32_t from = back->hit[1][i];
+        const Piece piece = cd::ReadScene(pieces + (nodes[from >> 3u].child[from & 7u] & ~LeafBit));
         const GmIso4 toWorld = cd::ReadScene(places + surface).localToWorld;
         const std::uint32_t rank = atomicAdd(&b.next[at], 1u);
-        const GmBoxAligned area = region(at);
-        const bool two = second != NoNode;
-        GmVec3 p0{}, p1{}, p2{}, p3{}, upright{};
-        float room = 0.0f, point = 0.0f, box = 0.0f;
-        bool near = false;
-#pragma unroll 1
-        for (std::uint32_t half = 0u; half < (two ? 2u : 1u); ++half) {
-            const std::uint32_t its = half == 0u ? cell : second & NoSurface;
-            const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + its);
-            GmVec3 corners[3];
-            float ownRoom, ownPoint, ownBox;
-            bool comes = PlaceTriangle(leaf, toWorld, area, reach, flatness, corners, ownRoom, ownPoint, ownBox);
-            if constexpr (AnyCar) if (!Turned(toWorld.rotation) || !NormalAgrees(packed, its, leaf, toWorld.rotation, area, corners[0])) { comes = true; ownRoom = ownPoint = ownBox = cd::NearNoRoom; }
-            near = near | comes;
-            // (the common side is the first one's from its third corner to its first one, and the second one's from its first one on)
-            std::uint32_t begins = !two ? 0u : half == 0u ? (second >> 27u & 3u) + 1u : second >> 29u & 3u;
-            begins = begins == 3u ? 0u : begins;
-            const auto corner = [&](std::uint32_t k) { const std::uint32_t c = begins + k; return c == 0u || c == 3u ? corners[0] : c == 1u || c == 4u ? corners[1] : corners[2]; };
-            const GmVec3 c0 = corner(0u), c1 = corner(1u), c2 = corner(2u);
-            const GmVec3 cross = cd::Cross(cd::Subtract(c1, c0), cd::Subtract(c2, c0));
-            const GmVec3 own = cd::Scale(cross, quick::Inverse(quick::Root(fmaxf(cd::Dot(cross, cross), 1.0e-26f))));
-            if (half == 0u) { p0 = c0; p1 = c1; p2 = c2; p3 = c0; upright = own; room = ownRoom; point = ownPoint; box = ownBox; }
-            else {
-                // The second one is asked with the first one's corners and, by boxes, with its plane: the rooms are for both, for how far the corners are apart and how far the planes come apart in the region.
-                const auto most = [](const GmVec3 &a, const GmVec3 &b) { return fmaxf(fmaxf(fabsf(a.x - b.x), fabsf(a.y - b.y)), fabsf(a.z - b.z)); };
-                const auto size = [](const GmVec3 &v) { return (fabsf(v.x) + fabsf(v.y)) + fabsf(v.z); };
-                const float gap = 2.0f * fmaxf(most(p0, c0), most(p2, c1));
-                p3 = c2;
-                point = fmaxf(point, ownPoint) + gap; box = fmaxf(box, ownBox) + gap;
-                room = room + ownRoom + gap + 1.01f * size(cd::Subtract(upright, own)) * (size(p0) + size(area.halfExtents) + reach);
-            }
-        }
+        GmVec3 corners[4];
+        float room, point, box;
+        const bool near = PlacePiece(piece, toWorld, region(at), reach, flatness, corners, room, point, box);
+        const GmVec3 &p0 = corners[0], &p1 = corners[1], &p2 = corners[2], &p3 = corners[3];
         Record record;
         record.corners[0] = p0; record.corners[1] = p1; record.corners[2] = p2; record.corners[3] = p3;
         record.rooms = Rooms(room, point);
-        record.second = second; record.cell = cell; record.surface = surface | Doublings(record.rooms, box) << SiteShift;
+        record.second = piece.second; record.cell = piece.cell; record.surface = surface | Doublings(record.rooms, box) << SiteShift;
         WriteRecord(back->record + rank, record);
         std::uint32_t least = 0u, most = 0u;
         const auto axis = [&](float x, float y, float z, float w, float low, float high, std::uint32_t shift) {
