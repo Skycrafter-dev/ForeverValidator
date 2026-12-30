@@ -34,8 +34,13 @@ inline long long rounds[16];
 #endif
 constexpr std::uint32_t MostRecords = 4096u, StackItems = NEAR_STACK, NoList = 0xffffffffu;
 #ifndef NEAR_HITS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define NEAR_HITS 384u   // (there a block of twelve warps has 48 KB of shared memory at the most)
+#define NEAR_PAIRS 256u
+#else
 #define NEAR_HITS 768u
 #define NEAR_PAIRS 448u
+#endif
 #endif
 constexpr std::uint32_t MostHits = NEAR_HITS, MostPairs = NEAR_PAIRS;  // that are in the stages at once
 constexpr std::uint32_t MostContacts = 4096u, ContactsOfCar = 128u, ContactsInShared = 16u;  // of a warp, of a car
@@ -111,8 +116,13 @@ static_assert(sizeof(Block) <= 5120u);  // (16 warps on a multiprocessor of an R
 // What the warps of a block share besides (step.cuh), behind their Blocks: where each one's hits end in the row of all, in two tables, one of this round and one of the last; the first of a warp's hits that is of the lanes from 16 on; how many contacts a warp has;
 // which ones take a part of the hits; the last round after which hits were left.
 struct Common { std::uint32_t end[2][16], half[16], touches[16], helps[2], again[2]; };
-constexpr std::uint32_t SharedBytesOf(std::uint32_t warps) { return static_cast<std::uint32_t>(sizeof(Block)) * warps + (warps != 1u ? static_cast<std::uint32_t>(sizeof(Common)) : 0u); }   // of a block of warps
-constexpr std::uint32_t SharedBytes = SharedBytesOf(StepWarps);
+constexpr std::uint32_t SmallBlockBytes = 3968u;   // (before Volta)
+constexpr std::uint32_t SharedBytesOf(std::uint32_t warps, bool small) { return (small ? SmallBlockBytes : 5120u) * warps + (warps != 1u ? static_cast<std::uint32_t>(sizeof(Common)) : 0u); }   // of a block of warps, for the launch
+constexpr std::uint32_t SharedBytes = static_cast<std::uint32_t>(sizeof(Block)) * StepWarps + (StepWarps != 1u ? static_cast<std::uint32_t>(sizeof(Common)) : 0u);
+#if defined(__CUDA_ARCH__)
+static_assert(StepWarps == 1u || SharedBytes <= SharedBytesOf(StepWarps, __CUDA_ARCH__ < 700));
+static_assert(__CUDA_ARCH__ >= 700 || SharedBytes <= 49152u);
+#endif
 __device__ __forceinline__ Common *CommonOf(Block *blocks) { return reinterpret_cast<Common *>(blocks + StepWarps); }
 // (before the first round: the block's threads each a word)
 __device__ __forceinline__ void ClearCommon(Block *blocks) {
