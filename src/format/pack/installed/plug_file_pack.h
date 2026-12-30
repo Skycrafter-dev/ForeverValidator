@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "format/pack/installed/byte_buffer.h"
@@ -109,9 +110,6 @@ public:
             const CPlugFileFidContainer_SFileDesc *file,
             char *out,
             std::size_t outSize) const;
-    int FileDescPathMatches(
-            const CPlugFileFidContainer_SFileDesc *file,
-            const char *selectedPath) const;
     const CPlugFileFidContainer_SFileDesc *FindFileDescByPath(
             const char *selectedPath) const;
     int SelectedPathForPlainRef(
@@ -127,7 +125,11 @@ public:
             ByteBuffer *out) const;
 
 private:
+    // The first file of each path: a map's blocks look up thousands.
+    int IndexFilePaths();
+
     std::string packName_;
+    std::unordered_map<std::string, u32> fileOfPath_;
 };
 
 #endif
