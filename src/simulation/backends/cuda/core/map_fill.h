@@ -127,6 +127,7 @@ struct MapFillPlan {
         }
         maker.pieces.swap(kept); maker.body.clear(); maker.named.clear();
         for (const TableMaker::Placed &p : maker.pieces) maker.AddBody(p);
+        maker.AddNobody();   // (the last one)
         bodies.swap(maker.body); names.swap(maker.named);
         // the bins
         std::vector<std::uint32_t> count(std::size_t(bins[0]) * bins[1] * bins[2] + 1u, 0u);

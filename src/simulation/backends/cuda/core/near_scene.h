@@ -49,13 +49,16 @@ struct Ground;
 #define FOREVERVALIDATOR_CORE_MAP 1
 #endif
 // The map table: which triangles a wheel can touch whose center is in a cell of the world, and which flat pieces the car's body can reach from a cell of its middle. bricks null: there is none.
-constexpr std::uint32_t TooMany = 255u, WheelBits = 4u, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 60u, MostBodyPieces = 254u, WantedMost = 4095u;
+#ifndef TABLE_WHEEL_BITS
+#define TABLE_WHEEL_BITS 4u   // (3u: cells of half a meter, for cards with little memory)
+#endif
+constexpr std::uint32_t TooMany = 255u, WheelBits = TABLE_WHEEL_BITS, BodyBits = 2u, WheelCells = 1u << 3u * WheelBits, BodyCells = 1u << 3u * BodyBits, MostWheelNames = 60u, MostBodyPieces = 1016u, WantedMost = 4095u;
 constexpr float BlockSize = 4.0f, BodyRoom = 0.02f;
 struct alignas(8) Named { std::uint32_t surface, cell; };
 struct alignas(16) BodyPiece { float plane[4], ball[4]; };   // (n, n . point; middle, radius)
 struct MapTable {
     std::uint32_t *bricks, *wanted;   // (which block is where: 0 nobody asked for it, 1 it is asked for; what is asked for: how many, then their places in 'bricks')
-    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
+    const std::uint32_t *wheelCells, *bodyCells; const Named *named; const BodyPiece *body; const std::uint32_t *bodyList;   // (a body cell's list, in fours, the number in the cell's word counts them: a piece * 2 | whether it has two triangles, which are named[piece * 2] and the next one)
     float origin[3]; std::uint32_t size[3];   // (size: in blocks)
     float middle[3], bodyReach[4];            // (in the car: the point whose cell the body asks; the largest radius of the four others, plus BodyRoom)
 };

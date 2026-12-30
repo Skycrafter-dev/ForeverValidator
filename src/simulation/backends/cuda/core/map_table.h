@@ -98,7 +98,8 @@ struct TableMaker {
         wheelReach += 0.001; bodyAll += BodyRoom;
         bricks.assign(number, 0u); wanted.assign(1u + WantedMost, 0u); wheelCells.assign(2u * WheelCells, TooMany << 24u); bodyCells.assign(2u * BodyCells, TooMany << 24u); ofBlock.assign(2u, 0u);
         if (region == nullptr) for (const Placed &t : pieces) AddBody(t);
-        bodyList.push_back(0u);
+        AddNobody();
+        bodyList.assign(4u, nobody);
         good = true;
     }
     static void Sides(const Placed &t, int half, V (&to)[3]) { to[0] = t.corner[0]; to[1] = t.corner[1 + half]; to[2] = t.corner[2 + half]; }
@@ -125,8 +126,8 @@ struct TableMaker {
             if (list.size() > MostBodyPieces) word = TooMany << 24u;
             else if (!list.empty()) {
                 auto found = bodyLists.find(list);
-                if (found == bodyLists.end()) { found = bodyLists.emplace(list, static_cast<std::uint32_t>(bodyList.size())).first; for (const std::uint32_t i : list) bodyList.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); }
-                word = found->second < 1u << 24u ? static_cast<std::uint32_t>(list.size()) << 24u | found->second : TooMany << 24u;
+                if (found == bodyLists.end()) { found = bodyLists.emplace(list, static_cast<std::uint32_t>(bodyList.size() / 4u)).first; for (const std::uint32_t i : list) bodyList.push_back(i << 1u | (pieces[i].two ? 1u : 0u)); while (bodyList.size() % 4u != 0u) bodyList.push_back(nobody); }
+                word = found->second < 1u << 24u ? static_cast<std::uint32_t>((list.size() + 3u) / 4u) << 24u | found->second : TooMany << 24u;
             }
             if (near.empty()) continue;
             for (std::uint32_t c = 0u; c < small * small * small; ++c) {
@@ -142,6 +143,8 @@ struct TableMaker {
         }
         wheelCells.insert(wheelCells.end(), wheel.begin(), wheel.end()); bodyCells.insert(bodyCells.end(), bodies.begin(), bodies.end()); ofBlock.push_back(at); bricks[at] = number;
     }
+    std::uint32_t nobody = 0u;   // (what fills a list's last four: a piece that nothing meets)
+    void AddNobody() { nobody = static_cast<std::uint32_t>(body.size()) << 1u; named.push_back({NoSurface, 0u}); named.push_back({NoSurface, 0u}); body.push_back({{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}}); }
     void AddBody(const Placed &t) {
         const V m = Times(Plus(t.low, t.high), 0.5); double r = 0.0; for (int i = 0; i < 4; ++i) r = std::fmax(r, Length(Minus(t.corner[i], m)));
         named.push_back({t.surface, t.cell[0]}); named.push_back({t.surface, t.two ? t.cell[1] : t.cell[0]});
