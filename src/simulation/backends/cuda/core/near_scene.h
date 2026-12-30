@@ -12,6 +12,12 @@
 #include "simulation/backends/cuda/cuda_static_configuration.h"
 namespace nearlist {
 using namespace forevervalidator::simulation;
+// The wide core (cuda_search_core_wide.cu) drives any car, the other one the Stadium car's shapes alone: eight ellipsoids in the body's own space.
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+constexpr bool AnyCar = true;
+#else
+constexpr bool AnyCar = false;
+#endif
 constexpr std::uint32_t NoNode = 0xffffffffu, LeafBit = 0x80000000u, NoSurface = 0xffffu;
 // Eight boxes. child: a node; in a mesh's tree LeafBit | the triangle's cell in the mesh; under the surfaces' tree the root of a mesh, whose surface is in 'surface'.
 struct alignas(16) Node { float lowX[8], highX[8], lowY[8], highY[8], lowZ[8], highZ[8]; std::uint32_t child[8]; std::uint32_t surface[8]; };
@@ -21,6 +27,10 @@ struct Shape { float center[3], perRadius[3], radius[3], half[3], low[3], high[3
 // The shapes for the sieve: the four wheels in the wheels' order, then the others.
 struct alignas(16) Hot { float x[8], y[8], z[8], support[8][6]; std::uint32_t shape[8]; };
 struct Car { Hot hot; Shape shape[8]; float low[3], high[3];  /* of all shapes but the wheels' heights */ float wheelHalf; float reach, flatness; };
+// What the shapes of other cars have besides: spheres (a bit each), and shapes that hang on another one, whose places are put together from the
+// first one down, in floats, each time. parents: up to four of them, the first one lowest, a number + 1 in each byte.
+// curves: MakeDrive's, which of them are looked up in the general way: 1 what steering costs, 2 what a touch from the side costs, 4 the turn in the air. configuration: on the card, with all of its tables.
+struct AnyShapes { std::uint32_t spheres, parents[8]; GmIso4 local[8]; std::uint32_t curves; const void *configuration; };
 struct Ground;
 struct Scene { const Node *nodes; const std::uint32_t *order; const Ground *ground; std::uint32_t root; };
 struct Built { std::vector<Node> nodes; std::vector<std::uint32_t> order; std::vector<std::uint32_t> ground; std::uint32_t root = NoNode; bool good = true; const char *why = ""; };
@@ -95,7 +105,7 @@ inline Built MakeScene(const void *packed) {
             // a place that is no rigid motion?
             const auto &w = places[cell.surfaceIndex].localToWorld.rotation, &m = places[cell.surfaceIndex].worldToLocal.rotation;
             const float *a = &w.basisX.x, *b = &m.basisX.x;
-            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1e-6f) return bad("a surface whose place is not rigid"); }
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) { float sum = 0; for (int k = 0; k < 3; ++k) sum += b[3 * r + k] * a[3 * k + c]; if (std::fabs(sum - (r == c ? 1.0f : 0.0f)) > 1.9e-6f) return bad("a surface whose place is not rigid"); }
             if (!seen.insert(cell.surfaceIndex).second) return bad("a surface twice");
             out.order[cell.surfaceIndex] = static_cast<std::uint32_t>(++order) - s.firstOctreeCell; order += s.octreeCellCount;
             auto found = roots.find(s.firstOctreeCell);
@@ -112,19 +122,36 @@ inline Built MakeScene(const void *packed) {
     if (!top.empty()) out.root = Build(top, 0u, top.size(), out.nodes);
     return out;
 }
-inline bool MakeCar(const void *configuration, Car &car) {
+// 'any': not only the Stadium car.
+inline bool MakeCar(const void *configuration, Car &car, AnyShapes *any = nullptr) {
     const auto &h = *static_cast<const CudaPackedStaticConfigurationHeader *>(configuration);
     const auto *shapes = reinterpret_cast<const CudaVehicleCollisionShape *>(static_cast<const std::byte *>(configuration) + h.collisionShapes.offset);
-    if (h.collisionShapes.count != 8u) return false;
+    const std::uint32_t count = h.collisionShapes.count;
+    if (any == nullptr ? count != 8u : count < 4u || count > 8u) return false;
+    if (any != nullptr) std::memset(static_cast<void *>(any), 0, sizeof *any);
     float reach = 0.0f, flatness = 1.0f;
     for (int a = 0; a < 3; ++a) { car.low[a] = 1e30f; car.high[a] = -1e30f; }
     car.wheelHalf = 0.0f;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < static_cast<int>(count); ++i) {
         const auto &s = shapes[i]; Shape &o = car.shape[i];
-        const GmVec3 half = s.localBounds.halfExtents;
-        if (!(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
-        if (s.traversalOrder != static_cast<std::uint32_t>(i) || s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) return false;
-        if (s.wheelIndex == UINT32_MAX && s.parentShapeIndex != UINT32_MAX) return false;
+        GmVec3 half = s.localBounds.halfExtents;
+        const bool sphere = s.surfaceType == static_cast<std::uint32_t>(GmSurf::EGmSurfType::Sphere);
+        if (s.traversalOrder != static_cast<std::uint32_t>(i)) return false;
+        if (!sphere && !(half.x > 0.01f && half.y > 0.01f && half.z > 0.01f && half.x < 100.0f && half.y < 100.0f && half.z < 100.0f)) return false;   // (the short roots of the exact collision: UnitContact)
+        if (any == nullptr) {
+            if (s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid) || (s.wheelIndex == UINT32_MAX && s.parentShapeIndex != UINT32_MAX)) return false;
+        } else {
+            if (!sphere && s.surfaceType != static_cast<std::uint32_t>(GmSurf::EGmSurfType::Ellipsoid)) return false;
+            if (sphere && (half.x != half.y || half.z != half.y)) return false;
+            any->local[i] = s.localPose;
+            if (sphere) any->spheres |= 1u << i;
+            if (s.wheelIndex == UINT32_MAX) for (std::uint32_t p = s.parentShapeIndex, depth = 0u; p != UINT32_MAX; p = shapes[p].parentShapeIndex) {
+                if (p >= count || shapes[p].wheelIndex != UINT32_MAX || ++depth > 4u) return false;
+                any->parents[i] = any->parents[i] << 8u | (p + 1u);
+            }
+        }
+        const GmVec3 exact = half;
+        if (sphere && half.y > 1.0f) half = {half.x * half.y, half.y * half.y, half.z * half.y};   // (so far away the exact collision still takes the end of an edge, EmitEndpointB)
         if (s.wheelIndex != UINT32_MAX && s.wheelIndex >= 4u) return false;
         if (s.localBounds.center.x != 0.0f || s.localBounds.center.y != 0.0f || s.localBounds.center.z != 0.0f) return false;
         const GmIso4 pose = s.wheelIndex == UINT32_MAX ? s.bodyPose : h.wheels.wheels[s.wheelIndex].restSurfacePose;
@@ -135,7 +162,7 @@ inline bool MakeCar(const void *configuration, Car &car) {
         o.perLeast = 0.0f; o.wheel = s.wheelIndex == UINT32_MAX ? 4u : s.wheelIndex;
         for (int a = 0; a < 9; ++a) o.axis[a] = r[a];
         for (int a = 0; a < 3; ++a) {
-            o.center[a] = t[a]; o.perRadius[a] = 1.0f / e[a]; o.radius[a] = e[a]; o.perLeast = std::max(o.perLeast, o.perRadius[a]);
+            o.center[a] = t[a]; o.perRadius[a] = 1.0f / e[a]; o.radius[a] = (&exact.x)[a]; o.perLeast = std::max(o.perLeast, o.perRadius[a]);
             float x = r[a] * e[0], y = r[3 + a] * e[1], z = r[6 + a] * e[2];
             o.half[a] = std::sqrt(x * x + y * y + z * z) * 1.0001f + 0.0005f;
             if (o.wheel == 4u || a != 1) { car.low[a] = std::min(car.low[a], t[a] - o.half[a]); car.high[a] = std::max(car.high[a], t[a] + o.half[a]); }
@@ -149,6 +176,12 @@ inline bool MakeCar(const void *configuration, Car &car) {
             o.support[3] += 2.0f * m * x[0] * x[1]; o.support[4] += 2.0f * m * x[1] * x[2]; o.support[5] += 2.0f * m * x[2] * x[0];
         }
         o.material = s.wheelIndex != UINT32_MAX && h.tuning.contactResponse.singleMaterial < EPlugSurfaceMaterialId_Count ? static_cast<std::uint32_t>(h.tuning.contactResponse.singleMaterial) : s.surfaceMaterial;
+    }
+    for (std::uint32_t i = count; i < 8u; ++i) {   // (a shape that nothing ever comes near)
+        Shape &o = car.shape[i];
+        std::memset(static_cast<void *>(&o), 0, sizeof o);
+        o.center[1] = 1.0e5f; o.axis[0] = o.axis[4] = o.axis[8] = 1.0f; o.wheel = 4u; o.perLeast = 1.0f;
+        for (int a = 0; a < 3; ++a) { o.perRadius[a] = 1.0f; o.radius[a] = 1.0e-3f; }
     }
     std::uint32_t others = 4u, wheels = 0u;
     for (std::uint32_t i = 0u; i < 8u; ++i) {

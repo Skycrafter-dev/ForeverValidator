@@ -7043,7 +7043,7 @@ struct CudaSearchExecutor::Impl {
 
     // Whether the search is one that the core kernel can run, and what that
     // needs. Not having the memory is no failure: the present kernel runs it.
-    bool coreWide = false;   // the core with conditions and programs (cuda_search_core_wide.cu)
+    bool coreWide = false;   // the core with conditions and programs, and for cars other than Stadium's (cuda_search_core_wide.cu)
     const void *CoreKernel() const { return coreWide ? CudaCoreWideSearchKernel() : CudaCoreSearchKernel(); }
     void PrepareCore(const CudaPackedStaticConfigurationHeader &packed, const cudaDeviceProp &properties) {
         const auto &programs = configuration.evaluator;
@@ -7051,15 +7051,14 @@ struct CudaSearchExecutor::Impl {
             if (std::getenv("FOREVERVALIDATOR_CORE_SAYS") != nullptr) std::fprintf(stderr, "no search core: %s\n", why);
         };
         if (std::getenv("FOREVERVALIDATOR_NO_SEARCH_CORE") != nullptr) return;
-        if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0 || SimulatesStunts() || Scripted() || !eightOrderedEllipsoids ||
-            !gearedDrive ||
+        if (!Sliced() || FOREVERVALIDATOR_SEARCH_POOL == 0 || SimulatesStunts() || Scripted() ||
             TemporalWords() != 0u || packed.raceClips.setupCount != 0u ||
             packed.raceClips.gravityVaries != 0u) {
             refuse("not a plain search");
             return;
         }
         coreWide = (configuration.condition && configuration.condition->plainInstructionCount != 0u) || programs.conditionWindowCount != 0u ||
-                programs.kind == CudaSearchEvaluatorKind::Scripted;
+                programs.kind == CudaSearchEvaluatorKind::Scripted || !eightOrderedEllipsoids || !gearedDrive;
         CudaPackedSceneHeader head{};
         if (cudaMemcpy(&head, configuration.deviceScene, sizeof head, cudaMemcpyDeviceToHost) != cudaSuccess || head.movers.count != 0u) return refuse("moving blocks");
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
@@ -7067,17 +7066,21 @@ struct CudaSearchExecutor::Impl {
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
         std::size_t kept = packed.totalSize;
         CoreConfiguration(car, kept, configuration.deviceStaticConfiguration);
-        if (kept > CoreConstants::Room) return refuse("a large configuration");
+        // (all but the water's grid has to have room in the constants; the wide core reads that one where it is)
+        if (packed.forceFields.offset + packed.forceFields.count * sizeof(CudaForceField) > CoreConstants::Room) return refuse("a large configuration");
+        coreWide = coreWide || kept > CoreConstants::Room;
         coreConstants = std::make_unique<CoreConstants>();
-        std::memcpy(coreConstants->configuration, car.data(), kept);
+        std::memcpy(coreConstants->configuration, car.data(), std::min(kept, CoreConstants::Room));
+        nearlist::AnyShapes *const any = coreWide ? &coreConstants->any : nullptr;
+        if (!nearlist::MakeCar(car.data(), coreConstants->car, any)) return refuse("the car");
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
-        coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState);
+        coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState, any);
+        coreConstants->any.configuration = configuration.deviceStaticConfiguration;
         static std::atomic<std::uint64_t> searches{0u};
         coreId = ++searches;
         const nearlist::Built built = nearlist::MakeScene(scene.data());
         std::string ignored;
-        if (!built.good || !nearlist::MakeCar(car.data(), coreConstants->car) ||
-            !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the car" : built.why);
+        if (!built.good || !LoadSimulationKernelMetrics(CoreKernel(), properties, &coreKernelMetrics, &ignored)) return refuse(built.good ? "the kernel" : built.why);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) ||

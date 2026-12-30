@@ -164,6 +164,14 @@ __device__ __forceinline__ void WriteRecord(Record *to, const Record &from) {
     for (std::uint32_t k = 0u; k < 3u; ++k) reinterpret_cast<uint4 *>(to)[k] = w[k];
 }
 
+// Where a sphere is asked with the mesh's own normal, which has to be the triangle's; else nothing is known of it.
+__device__ __forceinline__ bool NormalAgrees(const CudaPackedSceneHeader *packed, std::uint32_t cell, const CudaSceneMeshLeaf &leaf, const GmMat3 &toWorld, const GmBoxAligned &region, const GmVec3 &start) {
+    const GmVec3 cross = cd::Cross(cd::TransformDirection(toWorld, cd::Subtract(leaf.vertices[1], leaf.vertices[0])), cd::TransformDirection(toWorld, cd::Subtract(leaf.vertices[2], leaf.vertices[0])));
+    const float size = sqrtf(cd::Dot(cross, cross)), per = 1.0f / size, far = sqrtf(cd::Dot(start, start)) + sqrtf(cd::Dot(region.halfExtents, region.halfExtents));
+    const GmVec3 off = cd::Subtract(cd::TransformDirection(toWorld, cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal), cd::Scale(cross, per));
+    return size > 1.0e-12f && ((fabsf(off.x) + fabsf(off.y)) + fabsf(off.z)) * far < 0.0005f;
+}
+
 // New lists for all cars of the warp that are still driving.
 __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packed, const Node *nodes, std::uint32_t root, float reach, float flatness, Block &b, Back *back, bool alive, const GmVec3 &lower,
                                        const GmVec3 &upper, Mine &mine) {
@@ -279,7 +287,8 @@ __device__ __noinline__ static void MakeLists(const CudaPackedSceneHeader *packe
         const GmBoxAligned area = region(at);
         Record record;
         float room, point, box;
-        const bool near = PlaceTriangle(leaf, toWorld, area, reach, flatness, record.corners, room, point, box);
+        bool near = PlaceTriangle(leaf, toWorld, area, reach, flatness, record.corners, room, point, box);
+        if constexpr (AnyCar) if (!NormalAgrees(packed, cell, leaf, toWorld.rotation, area, record.corners[0])) { near = true; room = point = box = cd::NearNoRoom; }
         record.rooms = Rooms(room, point);
         record.cell = cell; record.surface = surface;
         WriteRecord(back->record + rank, record);
@@ -415,6 +424,7 @@ struct Search {
     Back *back;
     std::uint32_t lane, before, touches = 0u;
     bool room = true;
+    const AnyShapes *any = nullptr;   // (of the wide core)
 #ifdef CORE_TIMES
     col::CudaCollisionSearchScratch *times = nullptr;
 #endif
@@ -429,12 +439,19 @@ struct Search {
         b.place[lane].x = pose.translation.x; b.place[lane].y = pose.translation.y; b.place[lane].z = pose.translation.z; b.place[lane].touches = 0u;
     }
     // Where a car's shape is, by the exact code's own operations.
-    __device__ __forceinline__ GmIso4 ShapeWorld(std::uint32_t whose, const Shape &shape) const {
+    __device__ __forceinline__ GmIso4 ShapeWorld(std::uint32_t whose, const Shape &shape, std::uint32_t s) const {
         const float4 *const p = b.pose[whose];
         const float4 r0 = p[0], r1 = p[1], r2 = p[2];
         const GmVec3 t = {b.place[whose].x, b.place[whose].y, b.place[whose].z};
         const GmIso4 inCar = {{{shape.axis[0], shape.axis[1], shape.axis[2]}, {shape.axis[3], shape.axis[4], shape.axis[5]}, {shape.axis[6], shape.axis[7], shape.axis[8]}},
                               {shape.center[0], shape.wheel < 4u ? reinterpret_cast<const float *>(p + 3)[shape.wheel] : shape.center[1], shape.center[2]}};
+        if constexpr (AnyCar) {
+            GmIso4 on = {{{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}}, {t.x, t.y, t.z}}, its = inCar;
+            std::uint32_t parents = any->parents[s];
+            if (parents != 0u) its = any->local[s];
+            for (; parents != 0u; parents >>= 8u) on = cd::Compose(any->local[(parents & 255u) - 1u], on);
+            return cd::Compose(its, on);
+        }
         return cd::Compose(inCar, GmIso4{{{r0.x, r0.y, r0.z}, {r1.x, r1.y, r1.z}, {r2.x, r2.y, r2.z}}, {t.x, t.y, t.z}});
     }
 
@@ -450,15 +467,35 @@ struct Search {
             whose = it >> 27u; s = it >> 24u & 7u;
             const std::uint32_t cell = where.cell, surface = where.surface;
             const Shape &shape = car.shape[s];
-            const GmIso4 shapeWorld = ShapeWorld(whose, shape);
+            const GmIso4 shapeWorld = ShapeWorld(whose, shape, s);
             const GmVec3 radii = {shape.radius[0], shape.radius[1], shape.radius[2]}, inverseRadii = {shape.perRadius[0], shape.perRadius[1], shape.perRadius[2]};
             const CudaSceneSurfacePlace place = cd::ReadScene(places + surface);
             const CudaSceneMeshLeaf leaf = cd::ReadScene(leaves + cell);
             const Ground its = cd::ReadScene(ground + surface);
+            bool sphere = false;
+            if constexpr (AnyCar) {
+                sphere = (any->spheres >> s & 1u) != 0u;
+                if (sphere && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds)) {
+                    const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<true>(place.worldToLocal, radii, {}, shapeWorld);
+                    cd::SphereContact contact;
+                    GmVec3 face = cd::ReadScene(cd::SceneSection<CudaSceneMeshLeafNormal>(packed, packed->meshLeafNormals) + cell).normal;
+                    if (cd::BoundsIntersect(placed.box, leaf.bounds) && cd::CollideLeaf<true>(placed, radii.y, leaf.vertices, face, contact)) {
+                        touch.normal = cd::TransformDirection(place.localToWorld.rotation, contact.normal);
+                        touch.separation = cd::TransformDirection(place.localToWorld.rotation, contact.separation);
+                        touch.point = cd::TransformPoint(place.localToWorld, contact.point);
+                        touch.face = face;
+                        const std::uint32_t local = cd::LocalMaterialIndex(GmLocalMaterialIndex::FromIndex(static_cast<std::uint16_t>(leaf.material)));
+                        const std::uint32_t material = local < its.materialCount ? materials[its.firstMaterial + local] : static_cast<std::uint32_t>(EPlugSurfaceMaterialId_Concrete);
+                        touch.what = material | (contact.primary ? 1u << 8u : 0u) | s << 9u | (place.contactRank >> 29u == 0u ? 1u << 12u : 0u);
+                        touch.surface = surface; touch.actor = place.actorIndex; touch.record = its.order + cell;
+                        found = true;
+                    }
+                }
+            }
             const cd::ShapeOnMesh placed = cd::PlaceShapeOnMesh<false>(place.worldToLocal, radii, inverseRadii, shapeWorld);
             cd::SphereContact contact;
             GmVec3 face;
-            if (cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds) && cd::BoundsIntersect(placed.box, leaf.bounds) &&
+            if (!(AnyCar && sphere) && cd::BoundsIntersect(cd::TransformBox({{0.0f, 0.0f, 0.0f}, radii}, shapeWorld), place.worldBounds) && cd::BoundsIntersect(placed.box, leaf.bounds) &&
                 UnitContact(cd::TransformPoint(placed.meshToUnit, leaf.vertices[0]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[1]), cd::TransformPoint(placed.meshToUnit, leaf.vertices[2]), face, contact)) {
                 // (AddLeafContact)
                 const GmIso4 again = cd::Inverse(cd::Inverse(placed.toMesh));
