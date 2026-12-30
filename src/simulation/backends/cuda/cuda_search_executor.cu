@@ -6710,9 +6710,10 @@ struct CudaSearchExecutor::Impl {
         std::vector<std::uint64_t> scene((head.totalSize + 7u) / 8u), car((packed.totalSize + 7u) / 8u);
         if (cudaMemcpy(scene.data(), configuration.deviceScene, head.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(car.data(), configuration.deviceStaticConfiguration, packed.totalSize, cudaMemcpyDeviceToHost) != cudaSuccess) return refuse("copying");
-        if (packed.totalSize > CoreConstants::Room) return refuse("a large configuration");
         coreConstants = std::make_unique<CoreConstants>();
-        std::memcpy(coreConstants->configuration, car.data(), packed.totalSize);
+        const bool large = packed.totalSize > CoreConstants::Room;   // (then it is read where it is)
+        if (!large) std::memcpy(coreConstants->configuration, car.data(), packed.totalSize);
+        coreWide = coreWide || large;
         coreConstants->answer = nearlist::MakeAnswer(car.data(), configuration.branchState);
         coreConstants->drive = nearlist::MakeDrive(car.data(), configuration.branchState);
         static std::atomic<std::uint64_t> searches{0u};
@@ -6730,7 +6731,7 @@ struct CudaSearchExecutor::Impl {
             }
         }
         std::vector<nearlist::Drive> drives;
-        if (packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState);
+        if (packed.raceClips.setupCount != 0u || packed.raceClips.gravityVaries != 0u || large) drives = nearlist::MakeClipDrives(car.data(), configuration.branchState);
         coreRoot = built.root;
         const std::size_t surfaces = built.ground.size() * 4u / sizeof(nearlist::Ground);
         if (!coreNodes.Allocate(built.nodes.size()) || !coreOrder.Allocate(built.order.size()) || !coreGround.Allocate(surfaces) || !coreDrives.Allocate(drives.size()) ||
@@ -7820,6 +7821,7 @@ struct CudaSearchExecutor::Impl {
     cudaError_t LaunchCore(SimulationLaunch launch, bool resumed, const SliceLimits &limits, std::uint32_t *running) {
         CoreArguments a{};
         a.scene = configuration.deviceScene;
+        a.configuration = configuration.deviceStaticConfiguration;
         a.clipDrives = coreDrives.Get();
         a.nearScene = {coreNodes.Get(), coreOrder.Get(), coreGround.Get(), coreRoot};
         a.nearBack = coreNear.Get();

@@ -148,7 +148,7 @@ __device__ __noinline__ void TransferCoreRest(
 // A candidate's record as it begins (as SimulateSearchCandidatesKernel's): the branch or one of the baseline's snapshots, its own
 // inputs, nothing scored. False: it can't be driven at all.
 __device__ __noinline__ bool BeginCoreCandidate(const CoreArguments &a, std::uint32_t lane, std::uint32_t slot, double lastImprovingTimeMs) {
-    if (!ValidPackedInputs(a.scene, Constants().configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
+    if (!ValidPackedInputs(a.scene, a.configuration) || a.branchState->schemaVersion != CudaCandidateState::SchemaVersion ||
         a.branchState->vehicle.wheels.count != cuda::facts::WheelCount(a.branchState->vehicle)) {
         a.statuses[slot] = DeviceCandidateStatus::UnsupportedPhysicsTransition;
         return false;
@@ -237,6 +237,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     const std::uint64_t started = a.limits.time != 0u ? SliceTimer() : 0u;
     const auto *scene = static_cast<const CudaPackedSceneHeader *>(a.scene);
     const auto *const configuration = reinterpret_cast<const CudaPackedStaticConfigurationHeader *>(Constants().configuration);
+    [[maybe_unused]] const auto *const whole = static_cast<const CudaPackedStaticConfigurationHeader *>(a.configuration);
     const CudaSearchEvaluatorKind kind = a.evaluator->kind;
     const bool maximize = MaximizesScore(kind, a.evaluator->optionFlags);
     const bool holdVelocity = kind == CudaSearchEvaluatorKind::Velocity && (a.evaluator->optionFlags & experimental::kVelocityHoldOptionFlag) != 0u;
@@ -281,7 +282,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     struct { std::uint32_t replacementOverflowCount; float replacementSumX, replacementSumY, replacementSumZ; } sums;
     cuda::core::Lane<decltype(sums)> car{state, sums, kept};
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
-    car.firstConfiguration = configuration;
+    car.firstConfiguration = whole;
     car.clipDrives = a.clipDrives;
 #endif
     // The tick at hand.
@@ -296,8 +297,6 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
     double previousValues[CoreWide ? CudaSearchMaximumPreviousValues : 1u];
     const std::uint32_t windowCount = CoreWide ? a.evaluator->conditionWindowCount : 0u;
 
-    // (race clips give the car another one: all their headers stand one after the other)
-    const auto CarConfiguration = [&]() { return CoreWide ? configuration + state.raceClips.setup : configuration; };
     const auto stateBool = [&](std::size_t offset) { return (words[(offset / 4u) * stride] >> (8u * (offset & 3u)) & 0xffu) != 0u; };
     bool has = false;       // there is a car
     bool waits = false;     // it waits for the present kernel
@@ -455,10 +454,10 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
                     checkDistance = 1e300;
                     observer = {};
                     if (judging && kind == CudaSearchEvaluatorKind::Distance && publicTime <= evaluationEndTimeMs) {
-                        observer = {a.evaluator, CarConfiguration(), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
+                        observer = {a.evaluator, car.Own(configuration), &judged.race.checkpointSlotsPassed, &checkDistance, &checks, a.distanceBounds,
                                     a.distanceBounds == nullptr ? 1e300 : DistanceCutoff(*a.evaluator, judged, localBest, incumbent)};
                     }
-                    car.Begin(CarConfiguration(), tick);
+                    car.Begin(configuration, tick);
                     if constexpr (CoreWide) CopyMotion(state.body.current, judged.body.temporary);
                 }
             }
@@ -469,7 +468,7 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             continue;
         }
         const CoreLook look{observer, judged};
-        car.Pass(scene, CarConfiguration(), Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
+        car.Pass(scene, configuration, Constants().car, Constants().answer, Constants().drive, memory, near, has, look);
         const bool gone = goes && !has;
         if (gone) leaves();
         if (goes && !gone && car.left == 0u) {   // its tick is over
@@ -493,8 +492,8 @@ __global__ __launch_bounds__(CoreBlockSize, FOREVERVALIDATOR_CORE_MINIMUM_BLOCKS
             }
             bool goesOn = false;   // nothing of this tick is judged any more
             if constexpr (CoreWide) {
-                if (configuration->raceClips.setupCount != 0u || configuration->blockClock != CudaBlockClock::Still) {
-                    EndTickWithClips(configuration, state, judged.body.temporary.rotation, raceCompleted);
+                if (whole->raceClips.setupCount != 0u || whole->blockClock != CudaBlockClock::Still) {
+                    EndTickWithClips(whole, state, judged.body.temporary.rotation, raceCompleted);
                     judged.raceClips = state.raceClips;
                 }
                 CopyJudged(state, judged);

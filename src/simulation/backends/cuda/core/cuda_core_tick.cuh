@@ -42,7 +42,8 @@ struct Lane {
     nl::Mine mine;
     race::CoreTriggers triggers;
 #if defined(FOREVERVALIDATOR_CORE_WIDE)
-    // With race clips: the first of the car's sets of numbers, and what the forces need of each.
+    // The configuration outside of the constant memory, with race clips the first of the car's sets of numbers; and what the forces
+    // need of each (null: there is one set, and it is in the constant memory).
     const CudaPackedStaticConfigurationHeader *firstConfiguration = nullptr;
     const nl::Drive *clipDrives = nullptr;
 #endif
@@ -51,6 +52,15 @@ struct Lane {
     // The warp's lists had no room for this car's: it has made its forces and waits for the next round with its contacts.
     bool held = false;
     std::uint32_t crowd = 0u, tries = 0u;   // (the same for the warp: at how many cars a time its lists fitted last, 32 >> crowd)
+
+    // The set of numbers that the car has now ('constant': the one in constant memory).
+    __device__ __forceinline__ const CudaPackedStaticConfigurationHeader *Own([[maybe_unused]] const CudaPackedStaticConfigurationHeader *constant) const {
+#if defined(FOREVERVALIDATOR_CORE_WIDE)
+        return firstConfiguration + state.raceClips.setup;
+#else
+        return constant;
+#endif
+    }
 
     static constexpr std::uint32_t Later = nl::NoList - 1u;
     // The contacts of the cars whose turn it is. Every thread of the warp comes here. Later: next round.
@@ -111,7 +121,7 @@ struct Lane {
         state.world.schemePeriodMs = tick.periodMs;
         state.world.tickTimeMs = tick.timeMs;
         triggers.BeginTick();
-        if (!state.firstStep) transition::PrepareStep(state, tick, configuration, kept.bodyConstants);
+        if (!state.firstStep) transition::PrepareStep(state, tick, Own(configuration), kept.bodyConstants);
         state.vehicle.mobil.absorbContactEnabled = true;
         state.vehicle.mobil.physicsUpdatesEnabled = (tick.actionFlags & CudaControlActionSuppressVehicleForceCallbacks) == 0u;
         const float dt = __int2float_rn(static_cast<std::int32_t>(state.world.schemePeriodMs)) * 0.001f;
@@ -174,7 +184,7 @@ struct Lane {
 #endif
         if (answers) {
 #if defined(FOREVERVALIDATOR_CORE_WIDE)   // (race clips change the car's numbers: from the car as it is)
-            const nl::Answer its = nl::AnswerOf(*configuration, body.parameters, exact::Divide(1.0f, body.parameters.mass));
+            const nl::Answer its = clipDrives != nullptr ? nl::AnswerOf(*Own(configuration), body.parameters, exact::Divide(1.0f, body.parameters.mass)) : answer;
 #else
             const nl::Answer &its = answer;
 #endif
@@ -188,7 +198,7 @@ struct Lane {
             remaining -= split;
             --left;
             if (left == 0u) {   // the tick ends
-                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, configuration);
+                if (state.vehicle.mobil.physicsUpdatesEnabled) vehicle::AfterContactsWithoutSnapshots<false>(state, Own(configuration));
                 state.firstStep = false;
             }
         }
